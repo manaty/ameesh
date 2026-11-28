@@ -138,12 +138,13 @@ def _canon_read(cfg):
     return out, unknown
 
 
-def hook_for(cfg, canons, host):
+def hook_for(cfg, canons, host, *, global_hook=True):
     """The adapter command of `host`, or None.
 
     Precedence: the per-host configuration, then the Host card, then the
     global configuration. Two different Host cards for one host are a
-    configuration error: a hook is never chosen by canon order."""
+    configuration error: a hook is never chosen by canon order.
+    `global_hook=False` (#8443) skips the global configuration."""
     per_host = getattr(cfg, "lifecycle_hooks", None) or {}
     if isinstance(per_host, dict):
         value = per_host.get(host)
@@ -162,8 +163,10 @@ def hook_for(cfg, canons, host):
         raise ValueError("host %s declares %d different lifecycle hooks" % (host, len(cards)))
     if cards:
         return cards[0]
-    global_hook = getattr(cfg, "lifecycle_hook", "") or ""
-    return global_hook.strip() or None
+    if not global_hook:
+        return None
+    value = getattr(cfg, "lifecycle_hook", "") or ""
+    return value.strip() or None
 
 
 def _argv(command):
@@ -808,43 +811,113 @@ def release_check_text(result):
     return "\n".join(lines)
 
 
-def adapter_lot_hosts(cfg, db, listing, *, canons):
-    """#8384: hosts where L165 must not open a team lot.
+def _scanner_hook(cfg, canons, host):
+    """#8443: the hook of `host` as its own release scanner reads it.
 
-    A declared lifecycle hook means the host may be withdrawn at any hour
-    (automatic drain, or an operator window announced by the adapter): a lot
-    taken there just before the window is exactly the R1 v3 incident of
-    27/11, where the probe of ameesh-agents-3 took #8312 at 22:57Z, three
-    minutes before the drain. Explicit assignment still places work there;
-    only the automatic take is closed (reviews and mail are unchanged). The
-    read is `hook_for`: a mesh-wide `lifecycle_hook` closes L165 on every
-    host, as it makes every host withdrawable.
+    Only the runner of a host starts its automatic withdrawal (`once`,
+    `local_host`), with its own configuration. For its own host a reader
+    uses `hook_for` unchanged. For another host, the mesh-wide
+    `lifecycle_hook` of the reader's configuration says nothing: it makes the
+    reader withdrawable, not the other host (the hub's notifier and the
+    runner of AG2 must read AG1 alike). The Host card and an explicit
+    `lifecycle_hooks[host]` entry are kept; the card is the shared
+    declaration (vm-adapter README, #7656)."""
+    own = host == (getattr(cfg, "host", None) or None)
+    return hook_for(cfg, canons, host, global_hook=own)
 
-    A host in `returning` with claims closed is also closed to the take: only
-    its probe may claim, and giving it a lot would stop the health turn.
+
+def _auto_drain_due(cfg, db, canons, host, *, hook, control, listing, holds,
+                    now):
+    """#8443: True when `_auto_drain` would withdraw `host` now or within
+    `host_release_settle` (the hysteresis `idle_after_s` is reached).
+
+    Same reads as `_auto_drain`: a fresh reading, the guarded idle
+    projection, `auto_drain_blocker`. Any unreadable evidence is no drain
+    (the scanner refuses it too), so it never closes the take."""
+    if control is not None and control.get("mode") not in (None, "available"):
+        return False
+    reading = _fresh_reading(cfg, db, host, now=now)
+    if reading is None:
+        return False
+    try:
+        footprint = host_idle.snapshot(cfg, db, canons, {host: reading},
+                                       now=now, listing=listing, guards=True,
+                                       hosts=[host]).get(host)
+    except Exception:  # noqa: BLE001 - the scanner refuses the drain as well
+        return False
+    if not footprint or footprint.get("unknown"):
+        return False
+    since = resources.finite_float(footprint.get("idle_since"))
+    if since is None:
+        return False
+    margin = float(getattr(cfg, "host_release_settle", 60.0) or 0.0)
+    if now - since < float(cfg.idle_after_s) - margin:
+        return False
+    return auto_drain_blocker(dict(footprint, state="idle"), control,
+                              hook=hook, held=(holds or {}).get(host)) is None
+
+
+def adapter_lot_hosts(cfg, db, listing, *, canons, now=None):
+    """#8384, #8443: hosts where L165 must not open a team lot now.
+
+    A host with a lifecycle hook is closed to the automatic take only while
+    a window is open or imminent, never permanently: a host woken by #8419
+    for a startable lot must be able to take it, or it rests, is withdrawn
+    again after `idle_after_s` and woken at the next pass (#8443). The
+    windows are:
+
+    * a drain in progress (`draining`, `lost`; also in `closed_hosts`,
+      repeated here so the guard stands alone). A manual drain is the
+      operator's announced window; the gate's own drain request (`ameesh
+      guard drain`) closes the host through `closed_hosts`;
+    * `returning` with claims closed: only its probe may claim, and giving
+      it a lot would stop the health turn;
+    * an automatic withdrawal whose hysteresis is reached (`_auto_drain_due`):
+      the R1 v3 race of 27/11, a lot taken minutes before the withdrawal.
+
+    The R1 entry guard of `host drain` (#8384) stays the protection of a
+    manual window. Explicit assignment still places work; reviews and mail
+    are unchanged. The hook is read as the host's own scanner reads it
+    (`_scanner_hook`), so every runner and the notifier decide alike.
 
     Returns `{host: reason}`. An ambiguous hook (two Host cards) is a reason
     to refuse, never to guess; an unreadable control read is no extra host
     (the caller already read the same listing for `closed_hosts`).
     """
+    now = time.time() if now is None else float(now)
     out = {}
-    for host in sorted({str(row.get("host")) for row in listing or ()
-                        if row.get("host")}):
-        try:
-            hook = hook_for(cfg, canons, host)
-        except ValueError:
-            out[host] = "host lifecycle hook ambiguous"
-            continue
-        if hook:
-            out[host] = "host lifecycle hook declared"
     try:
         controls = {str(row["host"]): row
                     for row in storage.of(db).host_lifecycle.listing() or ()}
     except Exception:  # noqa: BLE001 - the caller's own control read decides
         controls = {}
     for host, control in controls.items():
-        if control.get("mode") == "returning" and not control.get("claims_open"):
-            out.setdefault(host, "host returning with claims closed")
+        mode = control.get("mode")
+        if mode in ("draining", "lost"):
+            out[host] = "host window open (%s)" % mode
+        elif mode == "returning" and not control.get("claims_open"):
+            out[host] = "host returning with claims closed"
+    holds = None
+    for host in sorted({str(row.get("host")) for row in listing or ()
+                        if row.get("host")}):
+        if host in out:
+            continue
+        try:
+            hook = _scanner_hook(cfg, canons, host)
+        except ValueError:
+            out[host] = "host lifecycle hook ambiguous"
+            continue
+        if not hook:
+            continue
+        if holds is None:
+            try:
+                holds = host_holds.live(db)
+            except Exception:  # noqa: BLE001 - a held host is closed elsewhere
+                holds = {}
+        if _auto_drain_due(cfg, db, canons, host, hook=hook,
+                           control=controls.get(host), listing=listing,
+                           holds=holds, now=now):
+            out[host] = "automatic withdrawal due"
     return out
 
 

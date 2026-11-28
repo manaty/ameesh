@@ -92,11 +92,15 @@ class AdapterTakeTest(_Lots):
         return [row["agent"] for row in self.take()]
 
     def test_c_hote_a_hook_declare_ne_prend_aucun_lot_equipe(self):
+        """#8443 : la fermeture vaut pendant la fenêtre (ici un retrait
+        automatique dû), plus en permanence."""
         self.agent("adapter1", team="nexlink", host="vm-adapter")
         self.agent("plain1", team="nexlink", host="vm-plain")
         self.lot("travail", app="nexlink")
 
-        self.assertEqual(self.take_agents(), ["plain1"])
+        with mock.patch.object(host_release, "_auto_drain_due",
+                               return_value=True):
+            self.assertEqual(self.take_agents(), ["plain1"])
 
     def test_c_la_sonde_d_un_retour_ferme_ne_prend_aucun_lot(self):
         self.agent("probe1", team="nexlink", host="vm-probe")
