@@ -31,21 +31,27 @@ _spec = importlib.util.spec_from_file_location(
 script = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(script)
 
-#: le contrôle attendu, tel qu'il doit tourner à chaque gel
+#: le contrôle attendu, tel qu'il doit tourner à chaque gel ; #8490 (#8487) :
+#: par `--sans-base`, un saut ou une connexion le rougit
 CHECK = ("classement des colonnes #5697",
-         ["-m", "unittest", "-q", "tests.test_cluster.ContratDesColonnesTest"])
+         ["scripts/freeze-checks.py", script.SANS_BASE,
+          "tests.test_cluster.ContratDesColonnesTest"])
 #: la colonne témoin, ni accordée dans le contrat ni classée dans EXCLUES
 COLUMN = "temoin_8485"
 
 
 def copied_tree(case: unittest.TestCase) -> pathlib.Path:
-    """L'arbre extrait du gel : `src`, `tests` et `deploy` d'un arbre ameesh,
+    """L'arbre extrait du gel : `src`, `tests`, `deploy` et le script de gel,
     sans `.git` ni cache d'interpréteur, dans un dossier jetable."""
     root = pathlib.Path(tempfile.mkdtemp(prefix="ameesh-8485-"))
     case.addCleanup(shutil.rmtree, root, True)
     for rel in ("src", "tests", "deploy"):
         shutil.copytree(REPO / rel, root / rel,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # #8490 : le contrôle passe par le script de gel de l'arbre extrait
+    (root / "scripts").mkdir()
+    shutil.copyfile(REPO / "scripts" / "freeze-checks.py",
+                    root / "scripts" / "freeze-checks.py")
     return root
 
 
