@@ -91,8 +91,11 @@ class MigrateDryRunJsonTest(PgTestCase):
         self.assertIn("marked non-additive", entry["non_additive"])
         self.assertNotIn(switch.version, migrations.applied(self.db))
 
-    def test_a_modified_migration_lists_both_checksums(self):
-        known = migrations.discover()[0]
+    def test_a_modified_migration_lists_both_checksums_and_reasons(self):
+        # 518 est le témoin noyau d'un fichier non additif : l'entrée modified
+        # porte aussi ses raisons, pas seulement les entrées pending (#8370).
+        known = next(m for m in migrations.discover() if m.version == 518)
+        self.assertIn("marked non-additive", migrations.non_additive(known))
         applied = "deadbeef"
         self.db.execute(
             "UPDATE schema_migrations SET checksum = %s WHERE version = %s",
@@ -104,6 +107,7 @@ class MigrateDryRunJsonTest(PgTestCase):
         self.assertIsNone(entry["module"])
         self.assertEqual(entry["label"], known.label)
         self.assertEqual(entry["checksum"], known.checksum)
+        self.assertEqual(entry["non_additive"], migrations.non_additive(known))
         self.assertEqual(entry["applied_checksum"], applied)
         self.assertEqual(document["pending"], [])
 
@@ -141,6 +145,7 @@ class MigrateDryRunJsonTest(PgTestCase):
         entry = next(row for row in document["modified"] if row["module"] == "dev")
         self.assertEqual(entry["label"], migration.label)
         self.assertEqual(entry["checksum"], migration.checksum)
+        self.assertEqual(entry["non_additive"], [])
         self.assertEqual(entry["applied_checksum"], "deadbeef")
         self.assertEqual([row for row in document["pending"]
                           if row["module"] == "dev"], [])
