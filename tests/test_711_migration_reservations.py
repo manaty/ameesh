@@ -13,7 +13,7 @@ from ameesh import fire, packet_guard, migration_reservations as reservations, m
 from ameesh.db import DbError
 from ameesh.storage.postgres import work as pg_work
 
-from .support import PgTestCase
+from .support import PgTestCase, scaled
 from .test_l122_numeros_de_migration import _commit, _depot, _git, NEXLINK
 
 
@@ -495,25 +495,41 @@ class ScopedReservationsTest(PgTestCase):
         # #3490: the fenced exception journals a note (lot row lock) before
         # writing its fire milestone. A move already owns the repo lock.
         lot = self.a['id']
+        # #8491: the fire milestone resolves the provenance of its head
+        # (freeze_gate._proof_repo) inside its transaction. Run from the lot's
+        # repository, as a fire from the lot's checkout would: from the
+        # agent's partial clone, probing the current directory for that head
+        # wakes a lazy fetch of the promisor (tens of seconds) and the move
+        # below legitimately waits for it.
+        previous = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, previous)
         work.set_branch(self.db, lot, 'lot/fire-witness', target='develop', actor='dev')
         work.reserve_migration(self.db, lot, 400, repo=self.repo)
         storage.of(self.db).work.add_milestone(
             lot, 'frozen', sha=self.sha, actor='dev', verdict=None, note='freeze')
         errors, results = [], []
         declared, proceed = threading.Event(), threading.Event()
+        # #8491: the waits below are shared with the transaction's lock bound
+        # (10 s), and scale with a loaded bench (#5629): under psql each
+        # request is a process, so a 5 s wall-clock bound turned a slow thread
+        # into a red (CI 46188316935, psql part). The real deadlock is named
+        # by the server's detector within ~1 s; these bounds only catch a
+        # genuinely stuck thread.
+        lock_timeout = '%dms' % int(scaled(10) * 1000)
         original = packet_guard.declare
 
         def declare(*args, **kwargs):
             result = original(*args, **kwargs)
             declared.set()
-            if not proceed.wait(timeout=5):
+            if not proceed.wait(timeout=scaled(10)):
                 raise AssertionError('move never started')
             return result
 
         def give():
             conn = self.connect()
             try:
-                conn.execute("SET lock_timeout = '10s'")
+                conn.execute("SET lock_timeout = '%s'" % lock_timeout)
                 results.append(fire.give(
                     conn, lot, sha=self.sha, actor='dev', repo=self.repo,
                     exception='unblock', reason='concurrent fire witness'))
@@ -531,12 +547,12 @@ class ScopedReservationsTest(PgTestCase):
                 mock.patch.object(packet_guard, 'declare', side_effect=declare):
             try:
                 with self.db.transaction() as tx:
-                    tx.execute("SET LOCAL lock_timeout = '10s'")
+                    tx.execute("SET LOCAL lock_timeout = '%s'" % lock_timeout)
                     tx.execute("SELECT pg_advisory_xact_lock(hashtextextended("
                                "current_schema() || ':migration-repo:' || %s, 0))",
                                ('github.com/manaty/nexlink',))
                     thread.start()
-                    self.assertTrue(declared.wait(timeout=5), errors)
+                    self.assertTrue(declared.wait(timeout=scaled(10)), errors)
                     proceed.set()
                     storage.of(tx).work.move(
                         lot, 'build', current='qa', loops=0,
@@ -545,7 +561,7 @@ class ScopedReservationsTest(PgTestCase):
                 errors.append(exc)
             finally:
                 proceed.set()
-                thread.join(timeout=15)
+                thread.join(timeout=scaled(15))
         self.assertFalse(thread.is_alive(), 'fire did not finish')
         self.assertEqual(errors, [])
         self.assertEqual([result['kind'] for result in results], ['fire'])
