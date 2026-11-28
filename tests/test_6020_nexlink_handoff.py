@@ -478,6 +478,42 @@ class HandoffPipelineTests(unittest.TestCase):
         self.assertIn("staging attesté par bureau", self.sent[-1][0])
         self.assertEqual(self.close.call_args.args[1], 77)
 
+    def test_retag_reopens_the_attestation_it_had_refused(self):
+        """#8477: the office attested the new head before the re-tag was
+        declared; once the candidate is re-frozen the same note is accepted."""
+        self.handed_over()
+        new = "b" * 40
+        self.attest(5, sha=new)
+        with self.gh_runs():
+            self.assertEqual(self.run_tick(2000)["result"], "waiting-attestation")
+        self.assertEqual(sorted(self.slot()["pending_nexlink"]["handoff"]["rejected"]), ["5"])
+        run = dict(headSha=new, headBranch="integration/release-11at",
+                   event="workflow_dispatch", status="completed",
+                   conclusion="success", createdAt="2026-01-01")
+
+        def git_result(repo, *args, **kwargs):
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=".ameesh/staging-migrations.json\0" if args[0] == "diff" else "")
+
+        with mock.patch.object(nx, "release_tags", return_value={"11at": new}), \
+                mock.patch.object(rc, "commit_of", return_value=new), \
+                mock.patch.object(rc, "_git", side_effect=git_result), \
+                mock.patch.object(nx, "ci_plan",
+                                  return_value={"parts": [{"workflow": "backend-suite.yml"}]}), \
+                mock.patch.object(nx, "runs", return_value=[run]):
+            nx.retag(self.cfg, self.db, self.project, version="11at", sha=new,
+                     reason="migration declaration", actor="mesh-design", now=2050)
+        handoff = self.slot()["pending_nexlink"]["handoff"]
+        self.assertEqual(self.slot()["pending_nexlink"]["sha"], new)
+        self.assertEqual(handoff["rejected"], {})
+        self.assertIn(new, handoff["instructions"])
+        with self.gh_runs({run_id: dict(head_sha=new) for run_id in RUNS.values()}):
+            report = self.run_tick(2100)
+        self.assertEqual((report["result"], report["staging_attestation"]["event"]),
+                         ("released", 5))
+        self.assertNotIn("pending_nexlink", self.slot())
+
     def test_wrong_attestations_refused_once_each(self):
         self.handed_over()
         self.attest(6, actor="mty-amh-impl-3")
