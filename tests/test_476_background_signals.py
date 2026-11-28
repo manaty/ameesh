@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -734,6 +735,240 @@ class StaleSnapshotTest(unittest.TestCase):
             self.tracker._refresh(self.entry, [row(), row(pid=7002)], now=2)
         self.assertTrue(any("ownership unknown" in note for note in self.notes))
         self.assertTrue(self.entry.unverified)
+
+
+class AdoptedChildTest(unittest.TestCase):
+    """#8488 : un enfant forké après le relevé, puis adopté par le
+    sous-moissonneur quand son parent sort, n'est pas dans la photo. La
+    ressource du tour ne doit pas être close `done` : l'adoption prouve un
+    membre vivant du groupe que le relevé n'a pas vu."""
+
+    def setUp(self):
+        self.notes = []
+        self.runner = SimpleNamespace(db=None, host="test", runner_id="test",
+                                      container_runtime=lambda: None)
+        self.tracker = background.Tracker(self.runner, log=self.notes.append)
+        self.entry = background.Entry(agent="test", turn_id="adopted", pgid=7000,
+                                      ended=0, deadline=100, grace_s=100,
+                                      lineage={7001}, adoption_watched=True)
+
+    def test_live_adopted_child_in_the_group_is_a_late_member(self):
+        with mock.patch.object(platform, "children",
+                               return_value=[{"pid": 7002, "zombie": False}]), \
+                mock.patch.object(os, "getpgid", return_value=7000):
+            self.assertEqual(self.tracker._adopted_member(self.entry), 7002)
+
+    def test_zombie_or_another_group_is_not_a_late_member(self):
+        with mock.patch.object(platform, "children", return_value=[
+                {"pid": 7002, "zombie": True},
+                {"pid": 7003, "zombie": False}]), \
+                mock.patch.object(os, "getpgid", return_value=7001):
+            self.assertIsNone(self.tracker._adopted_member(self.entry))
+
+    def test_a_handled_live_child_is_not_a_late_member(self):
+        # Le relevé a pu manquer un membre déjà tenu : `retained_live` suffit,
+        # ne pas inventer une naissance.
+        handle = fake_handle()
+        handle.start = 10.0
+        self.entry.handles[7002] = handle
+        with mock.patch.object(platform, "children",
+                               return_value=[{"pid": 7002, "zombie": False}]), \
+                mock.patch.object(os, "getpgid", return_value=7000):
+            self.assertIsNone(self.tracker._adopted_member(self.entry))
+
+    def test_without_adoption_watch_no_member_is_claimed(self):
+        self.entry.adoption_watched = False
+        with mock.patch.object(platform, "children") as children:
+            self.assertIsNone(self.tracker._adopted_member(self.entry))
+        children.assert_not_called()
+
+    def test_unreadable_child_list_does_not_claim_a_member(self):
+        with mock.patch.object(platform, "children",
+                               side_effect=platform.NotAvailable("children", "test")):
+            self.assertIsNone(self.tracker._adopted_member(self.entry))
+
+    def test_start_watches_adoption_only_under_a_subreaper(self):
+        with mock.patch.object(background.storage, "of"):
+            entry = self.tracker.start(agent="test", turn_id="watch-off", pgid=7000,
+                                       members=[], containers=[], grace_s=1, now=0)
+        self.assertFalse(entry.adoption_watched)
+        self.tracker.subreaper = True
+        with mock.patch.object(background.storage, "of"):
+            entry = self.tracker.start(agent="test", turn_id="watch-on", pgid=7000,
+                                       members=[], containers=[], grace_s=1, now=0)
+        self.assertTrue(entry.adoption_watched)
+
+    def test_a_late_adopted_child_keeps_the_resource_orphaned(self):
+        job = fake_handle()
+        job.start = 10.0
+        job.live.return_value = False
+        self.entry.handles[7001] = job
+        self.entry.jobs[7001] = background.Job(7001, "job", start=10.0)
+        with mock.patch.object(platform, "children",
+                               return_value=[{"pid": 7002, "zombie": False}]), \
+                mock.patch.object(os, "getpgid", return_value=7000), \
+                mock.patch.object(self.tracker, "_containers"), \
+                mock.patch.object(self.tracker, "_reap_job", return_value=3), \
+                mock.patch.object(self.tracker, "_close") as close, \
+                mock.patch.object(os, "killpg") as killpg:
+            self.tracker._refresh(self.entry, [row()], now=2)
+        killpg.assert_not_called()
+        self.assertTrue(self.entry.unverified)
+        self.assertTrue(any("adopted after the scan" in note for note in self.notes))
+        close.assert_called_once_with(self.entry, "done", 2, survives=False)
+
+    def test_an_adopted_child_in_another_group_does_not_block_done(self):
+        job = fake_handle()
+        job.start = 10.0
+        job.live.return_value = False
+        self.entry.handles[7001] = job
+        with mock.patch.object(platform, "children",
+                               return_value=[{"pid": 7002, "zombie": False}]), \
+                mock.patch.object(os, "getpgid", return_value=7999), \
+                mock.patch.object(self.tracker, "_containers"), \
+                mock.patch.object(self.tracker, "_close") as close, \
+                mock.patch.object(os, "killpg") as killpg:
+            self.tracker._refresh(self.entry, [row()], now=2)
+        killpg.assert_not_called()
+        self.assertFalse(self.entry.unverified)
+        close.assert_called_once_with(self.entry, "done", 2, survives=False)
+
+
+@unittest.skipUnless(platform.is_linux() and hasattr(os, "fork")
+                     and hasattr(os, "pidfd_open"), "real pid witness: Linux")
+class LateChildWitnessTest(unittest.TestCase):
+    """#8488 : le témoin du constat, avec de vrais pid. Le parent attend un
+    déclencheur, fork un enfant, sort ; le relevé est pris avant le fork et
+    servi au suivi après l'adoption."""
+
+    def setUp(self):
+        self.notes = []
+        self.runner = SimpleNamespace(db=None, host="test", runner_id="test",
+                                      container_runtime=lambda: None)
+        self.tracker = background.Tracker(self.runner, log=self.notes.append)
+        support.adopt_orphans(self, self.tracker)
+        if not self.tracker.subreaper:
+            self.skipTest("subreaper unavailable")
+        try:
+            platform.children()
+        except platform.NotAvailable:
+            self.skipTest("adopted child list unavailable")
+        self.addCleanup(self._close_observed)
+
+    def _close_observed(self):
+        with self.tracker.observed_lock:
+            for handle in self.tracker.observed_handles.values():
+                handle.close()
+            self.tracker.observed_handles.clear()
+            self.tracker.observed_children.clear()
+
+    def _waiting_parent(self):
+        lire, ecrire = os.pipe()
+        code = ("import os, sys\n"
+                "os.read(int(sys.argv[1]), 1)\n"
+                "pid = os.fork()\n"
+                "if pid == 0:\n"
+                "    import time; time.sleep(60); os._exit(0)\n"
+                "print(pid, flush=True)\n"
+                "os._exit(0)\n")
+        parent = subprocess.Popen([sys.executable, "-c", code, str(lire)],
+                                  pass_fds=(lire,), stdout=subprocess.PIPE,
+                                  text=True, start_new_session=True)
+        os.close(lire)
+        self.addCleanup(self._close_parent, parent)
+        row = next(p for p in platform.process_table() if p["pid"] == parent.pid)
+        handle = ProcessHandle.open(parent.pid, row["start"])
+        self.assertIsNotNone(handle)
+        self.addCleanup(handle.close)
+        return parent, ecrire, row, handle
+
+    @staticmethod
+    def _close_parent(parent):
+        # Tant que le parent n'est pas moissonné, son pgid ne peut pas être
+        # recyclé : le tuer avec son groupe est sûr (le témoin garde C dedans).
+        if parent.poll() is None:
+            try:
+                os.killpg(parent.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                parent.kill()
+        try:
+            parent.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            parent.kill()
+            parent.wait(timeout=5)
+        parent.stdout.close()
+
+    def _fork_and_exit(self, parent, ecrire):
+        os.write(ecrire, b"x")
+        os.close(ecrire)
+        self.assertTrue(select.select([parent.stdout], [], [], 5)[0])
+        child = int(parent.stdout.readline())
+        self.addCleanup(self._kill_child, child)
+        self.assertEqual(parent.wait(timeout=5), 0)
+        until = time.monotonic() + 5
+        while True:
+            rows = {p["pid"]: p for p in platform.children()}
+            if child in rows and not rows[child]["zombie"]:
+                break
+            self.assertLess(time.monotonic(), until, "child not adopted")
+            time.sleep(0.01)
+        self.assertEqual(os.getpgid(child), parent.pid)
+        return child
+
+    @staticmethod
+    def _kill_child(child):
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            try:
+                if os.waitpid(child, os.WNOHANG)[0]:
+                    return
+            except ChildProcessError:
+                return
+            time.sleep(0.01)
+
+    def _witness(self, snapshot):
+        parent, ecrire, row, handle = self._waiting_parent()
+        with mock.patch.object(background.storage, "of"):
+            entry = self.tracker.start(agent="test", turn_id="late-child",
+                                       pgid=parent.pid, members=[row], containers=[],
+                                       grace_s=60, now=0, handles={parent.pid: handle})
+        self.assertTrue(entry.adoption_watched)
+        child = self._fork_and_exit(parent, ecrire)
+        stale = [row] if snapshot else []
+        with mock.patch.object(background.storage, "of") as store, \
+                mock.patch.object(os, "killpg") as killpg:
+            self.tracker._refresh(entry, stale, now=2)
+        killpg.assert_not_called()
+        self.assertTrue(entry.unverified)
+        self.assertTrue(any("adopted after the scan" in note for note in self.notes))
+        store.return_value.turn_resources.close_turn.assert_called_once_with(
+            "late-child", orphan=True, containers=None)
+        self.assertIsNone(entry.pgid)
+        return entry, child
+
+    def test_stale_snapshot_with_the_parent_still_shown_alive(self):
+        self._witness(snapshot=True)
+
+    def test_child_born_after_an_empty_snapshot(self):
+        self._witness(snapshot=False)
+
+    def test_no_live_member_left_closes_done(self):
+        parent, ecrire, row, handle = self._waiting_parent()
+        with mock.patch.object(background.storage, "of"):
+            entry = self.tracker.start(agent="test", turn_id="no-late-child",
+                                       pgid=parent.pid, members=[row], containers=[],
+                                       grace_s=60, now=0, handles={parent.pid: handle})
+        child = self._fork_and_exit(parent, ecrire)
+        self._kill_child(child)
+        with mock.patch.object(background.storage, "of") as store:
+            self.tracker._refresh(entry, [row], now=2)
+        self.assertFalse(entry.unverified)
+        store.return_value.turn_resources.close_turn.assert_called_once_with(
+            "no-late-child", orphan=False, containers=None)
 
 
 if __name__ == "__main__":
