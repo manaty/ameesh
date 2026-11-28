@@ -125,6 +125,79 @@ class SnapshotContract(unittest.TestCase):
         self.assertEqual(doc["freshness"]["scope"], "local-refs")
         self.assertIsNone(doc["freshness"]["remote_current"])
 
+    def test_a_canon_without_host_or_placement_exports_empty_lists(self):
+        doc = self.cli()
+        self.assertTrue(doc["ok"], doc)
+        self.assertEqual(doc["snapshot"]["hosts"], [])
+        self.assertEqual(doc["snapshot"]["placements"], [])
+
+    def test_host_policy_and_placements_are_additive_sorted_and_redacted(self):
+        # #8336: two Hosts and two admissions. Files are written in reverse
+        # title/agent order: the document sorts them, never the checkout.
+        self.write("canon/hotes/agents-2.md",
+                   "---\ntype: Host\ntitle: ameesh-agents-2\n"
+                   "responsible: human:alice\ntags: [agents]\n"
+                   "policy:\n  max_agents: 1\n---\n")
+        self.write("canon/hotes/agents-1.md",
+                   "---\ntype: Host\ntitle: ameesh-agents-1\n"
+                   "responsible: human:alice\ntags: [agents, ci]\n"
+                   "policy:\n  max_agents: 3\n"
+                   "  resources: {min_mem_available: 1GiB, max_load: 6}\n"
+                   "  lease_ttl: 120\n  volatile: true\n  intermittent: true\n"
+                   "  work_dirs: {helper: /home/MUST_NOT_EXPORT}\n"
+                   "  lifecycle_hook: /opt/MUST_NOT_EXPORT.sh\n---\n")
+        self.write("canon/agents/other.md",
+                   "---\ntype: Agent\ntitle: other\nresponsible: human:alice\n"
+                   "team: acme\ncapabilities: [read]\nharness: codex\n"
+                   "model: codex\nprovider: openai\n---\n")
+        self.write("canon/placements/other-agents-1.md",
+                   "---\ntype: Placement\ntitle: other@agents-1\nagent: other\n"
+                   "hosts: [ameesh-agents-1]\nhost_tags: [ci]\n"
+                   "cwd: /home/MUST_NOT_EXPORT\n---\n")
+        self.write("canon/placements/helper-agents-2.md",
+                   "---\ntype: Placement\ntitle: helper@agents-2\nagent: helper\n"
+                   "host: ameesh-agents-2\n---\n")
+        self.commit = self.commit_all()
+        first, second = self.cli(), self.cli()
+        self.assertTrue(first["ok"], first)
+        self.assertEqual(first["snapshot_id"], second["snapshot_id"])
+        self.assertEqual(first["schema"], "ameesh-canon-snapshot/1")
+        payload = first["snapshot"]
+        self.assertEqual([host["title"] for host in payload["hosts"]],
+                         ["ameesh-agents-1", "ameesh-agents-2"])
+        self.assertEqual(payload["hosts"][0]["tags"], ["agents", "ci"])
+        self.assertEqual(payload["hosts"][0]["policy"], {
+            "max_agents": 3,
+            "resources": {"min_mem_available": 1024 ** 3, "max_load": 6.0},
+            "lease_ttl": 120.0,
+            "volatile": True,
+            "intermittent": True,
+        })
+        self.assertEqual(payload["hosts"][1]["policy"], {
+            "max_agents": 1,
+            "resources": None,
+            "lease_ttl": None,
+            "volatile": False,
+            "intermittent": False,
+        })
+        self.assertEqual([row["agent"] for row in payload["placements"]],
+                         ["helper", "other"])
+        self.assertEqual(payload["placements"][0]["hosts"], ["ameesh-agents-2"])
+        self.assertEqual(payload["placements"][0]["host_tags"], [])
+        self.assertEqual(payload["placements"][1]["hosts"], ["ameesh-agents-1"])
+        self.assertEqual(payload["placements"][1]["host_tags"], ["ci"])
+        self.assertTrue(payload["hosts"][0]["ref"].endswith("@" + self.commit))
+        self.assertTrue(payload["placements"][0]["ref"].endswith("@" + self.commit))
+        # The allow-list keeps local paths and executable hooks out, and the
+        # existing blocks keep their shape (additive revision).
+        self.assertEqual(set(payload["hosts"][0]["policy"]),
+                         {"max_agents", "resources", "lease_ttl",
+                          "volatile", "intermittent"})
+        self.assertEqual(len(payload["members"]), 1)
+        self.assertEqual([row["name"] for row in payload["agents"]],
+                         ["helper", "other"])
+        self.assertNotIn("MUST_NOT_EXPORT", json.dumps(first))
+
     def test_content_id_is_stable_and_matches_exported_json(self):
         first, second = self.cli(), self.cli()
         self.assertEqual(first["snapshot_id"], second["snapshot_id"])

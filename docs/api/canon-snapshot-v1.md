@@ -4,6 +4,8 @@ E1a, [lot #7669 / issue #5862](https://github.com/manaty/ameesh/issues/5862),
 under [the external-module contract](module-contract-v1.md).
 Consumer adoption/removal remains in
 [IMA#1803](https://github.com/thepackengers/issue-manager-agent/issues/1803).
+The additive host/placement blocks come from
+[lot #8336 / issue #6576](https://github.com/manaty/ameesh/issues/6576).
 
 ## Invocation and authority
 
@@ -89,12 +91,37 @@ Every response has these fields:
 | `sources` | Sorted array of `{member, commit, ref, prefix, scope, trust}`. `prefix` is relative to its repository; `scope` is a normalized directory list or null; `trust` is `git-pinned`. No raw remote URL or local checkout path. |
 | `members` | Sorted array of `{title, roles, deputies, superiors, ref, directory}`. Roles/deputies/superiors retain declared lists or null; `ref` binds the card to its source commit. |
 | `agents` | Sorted array of `{name, type, responsible, team, roles, projects, aliases, capabilities, ref, directory}`. Projects and aliases are arrays; nullable declarations retain null. This is the canon directory, not the live registry. |
+| `hosts` | Sorted array of `{title, tags, ref, policy}`. `tags` is an array (empty when the card declares none); `policy` is the declared capacity policy described below. |
+| `placements` | Sorted array of `{title, agent, hosts, host_tags, ref}`. `hosts` is every named admitted host — a legacy `host` field is merged in, without duplicates, in declaration order; `host_tags` is every admitted host tag. Both are arrays, empty when the card declares none. `cwd`, `credential_mode` and the card body stay private. |
 
 `directory` preserves that explicitly named metadata as JSON, or null if
 absent. Other unknown frontmatter and all bodies are excluded. Member
 authenticators and local-account bindings are not exported. Non-JSON metadata
 (including nonfinite numbers) refuses the snapshot instead of coercing
 arbitrary objects into the wire format.
+
+### Host policy and placements (additive, #8336)
+
+`hosts[].policy` is an allow-list of the Host card's `policy`: `max_agents`
+(integer or null), `resources` (the validated thresholds mapping, or null),
+`lease_ttl` (seconds as a number, or null), and the `volatile`/`intermittent`
+booleans (false when undeclared). `resources` holds only the values the canon
+parser validated — byte sizes, load, fractions and percentages — never
+arbitrary frontmatter.
+
+The rest of the host policy stays private: work-directory and housekeeping
+paths, `lifecycle_hook`, `lend`, `slot_reservations`, `sandbox`, `runtime`,
+`shared`/`tenants` and the other account or scheduler fields. A consumer that
+needs a capacity count uses `hosts[].policy.max_agents` with the effective
+`placements[].hosts`/`host_tags`; it no longer imports the Python canon
+loader (`canon.load(...)`) for that calculation.
+
+These blocks are additive to `ameesh-canon-snapshot/1`: `schema`, the existing
+fields and their meaning are unchanged, and a client that ignores unknown
+content fields remains compatible. Adding the blocks changes the content
+digest, which is expected when the content object changes. Hosts are sorted
+by `title`, then `ref`; placements by `agent`, then `title`, then `ref`. A
+canon with no Host or Placement card exports `[]`, never an error.
 
 Content arrays are sorted by member/prefix/commit or identity/card reference.
 The digest is SHA-256 of:
@@ -129,8 +156,9 @@ Fail closed on unknown refusal codes and ignore additive response fields.
 `tests/test_7669_canon_snapshot.py` invokes the public CLI in a separate
 process against disposable Git repositories and an unreachable database DSN.
 It covers metadata/identity projection without private field leakage, stable
-content IDs, stale pins, rewind/unknown ancestors, malformed pins, scope
-broadening, dirty/divergent sources, moving refs and edits during projection,
-untrusted/missing sources, failed and successful fetch, invalid metadata,
-additional-source checks and redacted validation findings. In-flight race
-tests use the internal loader only to inject timing.
+content IDs, host policy and placement projection (stable order, redacted
+paths/hooks, empty lists), stale pins, rewind/unknown ancestors, malformed
+pins, scope broadening, dirty/divergent sources, moving refs and edits during
+projection, untrusted/missing sources, failed and successful fetch, invalid
+metadata, additional-source checks and redacted validation findings. In-flight
+race tests use the internal loader only to inject timing.
