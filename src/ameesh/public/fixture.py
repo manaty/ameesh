@@ -401,8 +401,9 @@ class Fixture:
         one returned by :meth:`canon`, else a placeholder), has a fresh canon
         state on ``host`` and an admitted placement, and holds no lease: it
         is claimable.  ``host`` defaults to the agent's own
-        ``fixture-host-<name>``: the canon state belongs to a host, so agents
-        given the same explicit host share their canon states.
+        ``fixture-host-<name>``, shortened with a digest of the name when the
+        registry bound would be exceeded: the canon state belongs to a host,
+        so agents given the same explicit host share their canon states.
         ``governed=False`` registers a row with no canon reference and no
         placement verdict.  Calling it again rewrites the declared profile; it
         refuses while the agent holds a live lease and releases an expired one.
