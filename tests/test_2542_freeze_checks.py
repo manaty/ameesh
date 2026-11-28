@@ -161,7 +161,8 @@ class ScriptTest(unittest.TestCase):
 
     def test_chaque_test_nomme_existe(self):
         """Un contrôle renommé ou retiré de la suite ne passe pas en silence."""
-        nommes = [arg for _nom, args in script.CHECKS if "unittest" in args
+        nommes = [arg for _nom, args in script.CHECKS
+                  if "unittest" in args or script.SANS_BASE in args
                   for arg in args if arg.startswith("tests.")]
         self.assertTrue(nommes)
         for ident in nommes:

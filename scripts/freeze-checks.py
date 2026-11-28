@@ -70,12 +70,18 @@ l'accorder dans `deploy/sql/role-superviseur.sql` ni la classer dans `EXCLUES`
 condition de diff : statique (fichiers de migration et contrat, ni base ni
 psql), de l'ordre de la seconde.
 
+#8487 : ce contrôle ne doit jamais dépendre d'une base. Il tourne par
+[`SANS_BASE`] : un test sauté, aucun test joué ou une connexion tentée
+(pilote, socket, `psql`) le rougissent en le disant, au lieu d'un vert sans
+rien vérifier ou d'un rouge d'environnement à chaque gel.
+
 Usage : scripts/freeze-checks.py   (à la racine d'un arbre ameesh)
 Sortie : 0 tous verts, 1 au moins un rouge, 2 hors d'un arbre ameesh.
 """
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import subprocess
@@ -104,6 +110,9 @@ COHERENCE_CHECKS = (
     ("table L107 #7671", ["-m", "unittest", "-q",
                           "tests.test_l107_executor_contract.TableTest"]),
 )
+#: #8487 : `freeze-checks.py --sans-base <tests>` joue des tests nommés qui
+#: ne doivent jamais dépendre d'une base ([`run_without_database`])
+SANS_BASE = "--sans-base"
 #: (nom, arguments de l'interpréteur) ; un `unittest` nomme des classes ou
 #: des méthodes de la suite
 CHECKS = (
@@ -143,7 +152,9 @@ CHECKS = (
     # EXCLUES (#8458 0614, #8459 0615, #8422 0616). Il tourne à chaque gel,
     # sans condition de diff : statique (fichiers de migration et contrat, ni
     # base ni psql), de l'ordre de la seconde.
-    ("classement des colonnes #5697", ["-m", "unittest", "-q",
+    # #8487 : joué par [`SANS_BASE`] : un saut ou une connexion le rougit,
+    # jamais un vert à zéro test ni un rouge d'environnement.
+    ("classement des colonnes #5697", ["scripts/freeze-checks.py", SANS_BASE,
                                        "tests.test_cluster.ContratDesColonnesTest"]),
     # #5555 : un `DISTINCT ON` sur quota_gauge_readings hors du seek de
     # `_gauge_heads` trie tout l'historique (19 s/appel, central à 98 % CPU,
@@ -339,12 +350,71 @@ def _run(check, root: str, env: dict) -> tuple:
     return name, code, time.monotonic() - start, output
 
 
+def run_without_database(root: str, idents) -> int:
+    """#8487 : joue les tests `idents` sans base, ou rouge en le disant.
+
+    Un contrôle de gel statique qui deviendrait dépendant d'une base ne doit
+    ni sauter en silence (un vert sans rien vérifier) ni rougir sur
+    l'environnement de l'hôte. Toute connexion (pilote d'ameesh, psycopg,
+    socket, `psql`) est refusée et rougit le contrôle, même si le test
+    attrape l'erreur ; un test sauté, ou aucun test joué, aussi."""
+    import socket
+    import unittest
+    from unittest import mock
+
+    sys.path.insert(0, root)
+    attempts = []
+
+    def refuse(what):
+        def refused(*_args, **_kwargs):
+            attempts.append(what)
+            raise ConnectionRefusedError(
+                "#8487 : contrôle de gel sans base, connexion refusée (%s)" % what)
+        return refused
+
+    class Popen(subprocess.Popen):
+        def __init__(self, args, *rest, **kwargs):
+            argv = [args] if isinstance(args, (str, bytes)) else list(args)
+            if argv and os.path.basename(os.fsdecode(argv[0]).split()[0]) == "psql":
+                refuse("psql")()
+            super().__init__(args, *rest, **kwargs)
+
+    patches = [mock.patch.object(socket.socket, "connect", refuse("socket")),
+               mock.patch.object(socket.socket, "connect_ex", refuse("socket")),
+               mock.patch.object(subprocess, "Popen", Popen)]
+    for module in ("ameesh.db", "psycopg", "psycopg2"):
+        try:
+            loaded = __import__(module, fromlist=["connect"])
+        except ImportError:
+            continue
+        patches.append(mock.patch.object(loaded, "connect", refuse(module)))
+    with contextlib.ExitStack() as stack:
+        for patch in patches:
+            stack.enter_context(patch)
+        suite = unittest.defaultTestLoader.loadTestsFromNames(list(idents))
+        result = unittest.TextTestRunner(stream=sys.stdout, verbosity=1).run(suite)
+    faults = []
+    if not result.testsRun:
+        faults.append("aucun test joué")
+    if result.skipped:
+        faults.append("%d test(s) sauté(s) : %s" % (len(result.skipped), "; ".join(
+            "%s (%s)" % (test.id(), why) for test, why in result.skipped[:5])))
+    if attempts:
+        faults.append("connexion tentée : %s" % ", ".join(sorted(set(attempts))))
+    for fault in faults:
+        print("#8487 : contrôle sans base rouge, %s" % fault)
+    return 0 if result.wasSuccessful() and not faults else 1
+
+
 def main(argv=None) -> int:
     root = os.getcwd()
     if not (os.path.isdir(os.path.join(root, "src", "ameesh"))
             and os.path.isdir(os.path.join(root, "tests"))):
         print("freeze-checks: run from the root of an ameesh tree", file=sys.stderr)
         return 2
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == [SANS_BASE]:
+        return run_without_database(root, argv[1:])
     env = dict(os.environ, PYTHONPATH=os.path.join(root, "src"), AMEESH_REQUIRE_DB="0")
     env.pop(GATE_ENV, None)
     gate, why = gate_checks(root, os.environ)
