@@ -396,12 +396,31 @@ def _out(repo: str, *args: str, timeout: float = 120.0) -> str:
 
 
 def fetch(repo: str, remote: str, target: str) -> None:
-    proc = _git(repo, "fetch", "--quiet", "--tags", "--prune", remote,
+    def cutoff_tags():
+        result = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)",
+                      "refs/tags/release-*")
+        if result.returncode:
+            raise ReleaseError("git list release tags: %s" % (result.stderr or "failed").strip())
+        return dict(line.split(" ", 1) for line in result.stdout.splitlines())
+
+    before = cutoff_tags()
+    proc = _git(repo, "fetch", "--tags", "--prune", remote,
+                "+refs/tags/release-*:refs/tags/release-*",
                 "+refs/heads/%s:refs/remotes/%s/%s" % (target, remote, target),
                 timeout=300.0)
+    after = cutoff_tags()
+    for ref, old in before.items():
+        new = after.get(ref)
+        if new and old != new:
+            print("release fetch: %s moved %s -> %s" % (ref, old, new), file=sys.stderr)
     if proc.returncode:
-        detail = " ".join((proc.stderr or proc.stdout or "").split())[-300:]
-        raise TransientReleaseError("git fetch %s: %s" % (remote, detail or "failed"))
+        output = " ".join((proc.stderr or proc.stdout or "").split())
+        detail = output[-1000:]
+        message = "git fetch %s: %s" % (remote, detail or "failed")
+        if any(marker in output.lower() for marker in
+               ("[rejected]", "would clobber", "non-fast-forward", "cannot lock ref")):
+            raise ReleaseError("release fetch reference conflict: " + message)
+        raise TransientReleaseError(message)
 
 
 def commit_of(repo: str, ref: str) -> str:
