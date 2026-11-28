@@ -237,9 +237,12 @@ class FreezeTree:
                 continue
             if "compileall" in args:
                 continue
-            if args and args[0].startswith("scripts/"):
+            # #8490 : `freeze-checks.py --sans-base <tests>` joue des tests
+            # nommés ; le script lui-même est copié, seuls les tests sont bouchés
+            if args and args[0].startswith("scripts/") \
+                    and freeze_script.SANS_BASE not in args:
                 self.write(args[0], "import sys\nsys.exit(0)\n")
-            elif "unittest" in args:
+            elif "unittest" in args or freeze_script.SANS_BASE in args:
                 for ident in args:
                     if ident.startswith("tests."):
                         self._stub_test(ident)
