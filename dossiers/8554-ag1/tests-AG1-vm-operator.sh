@@ -93,9 +93,18 @@ SQL
   echo "$res" | grep -q '^qui|vm_probe$' && echo "OK   connexion vm_probe depuis AG1" || { echo "ECHEC connexion vm_probe : $res"; ECHEC=1; }
   echo "$res" | grep -q '^porte_ag1|0$' && echo "OK   aucune porte fermée AG1 (justifie quiesce/runners rc 1)" || { echo "ECHEC porte AG1 : $res"; ECHEC=1; }
   echo "$res" | grep -q 'mailbox=refus' && echo "OK   agent_mailbox refusé à vm_probe" || { echo "ECHEC agent_mailbox"; ECHEC=1; }
-  # Refus attendu (avis cx2 v3) : même DSN sans SSL → aucune règle « host »/« hostssl » SCRAM ne doit l'accepter.
-  nossl=$(ssh -F none -o BatchMode=yes "root@$AG1" "runuser -u vm-operator -- psql \"\$(python3 -I -c 'import json;print(json.load(open(\"/etc/ameesh-vm-adapter/remote-database.json\"))[\"dsn\"])') sslmode=disable connect_timeout=10\" -X -At -c 'select 1'" 2>&1)
-  [ "$nossl" != 1 ] && echo "OK   vm_probe sans SSL refusé ($(echo "$nossl" | grep -o 'no pg_hba.conf entry\|rejects connection\|FATAL.*' | head -1))" || { echo "ECHEC vm_probe accepté SANS SSL"; ECHEC=1; }
+  # Refus attendu sans SSL (avis cx2 v3/v3.2) : seulement APRÈS preuve de connexion SSL avec les mêmes paramètres
+  # (identité scram-sha-256:vm_probe, ssl=t), puis code de sortie ≠ 0 ET refus HBA de PostgreSQL « no encryption ».
+  # Toute autre erreur (ssh, DSN, mot de passe, serveur absent) = ECHEC, jamais un faux OK.
+  q() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 "root@$AG1" "runuser -u vm-operator -- psql \"\$(python3 -I -c 'import json;print(json.load(open(\"/etc/ameesh-vm-adapter/remote-database.json\"))[\"dsn\"])') $1 connect_timeout=10\" -X -At -c \"select system_user||'|'||ssl from pg_stat_ssl where pid = pg_backend_pid()\""; }
+  ssl=$(q sslmode=require 2>&1); rc_ssl=$?
+  if [ $rc_ssl -eq 0 ] && [ "$ssl" = 'scram-sha-256:vm_probe|t' ]; then
+    echo "OK   vm_probe en SSL, identité scram-sha-256:vm_probe"
+    nossl=$(q sslmode=disable 2>&1); rc=$?
+    if [ $rc -ne 0 ] && echo "$nossl" | grep -qE 'no pg_hba\.conf entry for host "10\.78\.0\.11", user "vm_probe", database "[^"]+", no encryption|pg_hba\.conf rejects connection for host "10\.78\.0\.11", user "vm_probe"'; then
+      echo "OK   vm_probe sans SSL refusé par pg_hba (rc $rc)"
+    else echo "ECHEC refus sans SSL non prouvé (rc $rc) : $(echo "$nossl" | head -2)"; ECHEC=1; fi
+  else echo "ECHEC connexion SSL vm_probe (rc $rc_ssl) : $(echo "$ssl" | head -2) ; test sans SSL non joué"; ECHEC=1; fi
   ;;
 boot)
   # README étape 5 : preuve SOUS le compte réellement utilisé par previous_boot, sans root ni sudo.

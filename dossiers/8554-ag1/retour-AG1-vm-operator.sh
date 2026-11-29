@@ -7,7 +7,7 @@
 #   sudo ./retour-AG1-vm-operator.sh [--dry-run|--apply] bg <TS BG>    # root BG
 #   ./retour-AG1-vm-operator.sh [--dry-run|--apply] ag1 <TS AG1>       # agent@BG -> root@AG1
 #   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub <TS HUB>  # root hub
-#   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub-pg-hba <TS HBA>  # si H6 posé
+#   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub-pg-hba <TS HBA>  # si H6 posé ; AVANT ag1 (v3.3)
 # v2 : ordre BG, AG1, puis hub. Le hub n'est retiré que si le mode veille est « actif » (aucune dette de
 # veille) ; sinon STOP : la liste synchrone se rétablit d'abord par `mode-veille.sh sortir` (jamais #7314).
 set -euo pipefail
@@ -122,6 +122,9 @@ hub-pg-hba)   # inverse de H6(b) : retire SEULEMENT les 2 lignes de #8554 (comme
   { printf 'set -- %q %q\n' "/root/ameesh-operator-8554-HBA-$TS" "$APPLY"; cat <<'EOS'; } | $HUB_SSH bash -s
 set -euo pipefail; OPS=$1; APPLY=$2; HBA=/etc/postgresql/17/main/pg_hba.conf
 P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1"; }
+recharge() { local t0; t0=$(P 'select pg_conf_load_time()'); pg_ctlcluster 17 main reload   # signal TRAITÉ ?
+  for i in $(seq 20); do [ "$(P "select pg_conf_load_time() > '$t0'::timestamptz")" = t ] && return 0; sleep 1; done
+  echo "reload NON traité en 20 s"; return 1; }
 C='# #8554 H6(b) : vm_probe depuis AG1 seulement (adaptateur VM)'; R='hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256'
 [ -d "$OPS" ] || { echo "reçu H6 absent"; exit 1; }
 [ "$(grep -cxF "$C" "$HBA")" = 1 ] && [ "$(grep -cxF "$R" "$HBA")" = 1 ] || { echo "lignes #8554 absentes ou en double : STOP, lecture humaine"; exit 1; }
@@ -131,9 +134,23 @@ nc=$(grep -nxF "$C" "$HBA" | cut -d: -f1); nr=$(grep -nxF "$R" "$HBA" | cut -d: 
 cp -p "$HBA" "$OPS/pg_hba.conf.avant-retour"
 awk -v a="$nc" -v b="$nr" 'NR!=a && NR!=b' "$OPS/pg_hba.conf.avant-retour" > "$OPS/pg_hba.conf.retour"; cat "$OPS/pg_hba.conf.retour" > "$HBA"
 [ "$(P 'select count(*) from pg_hba_file_rules where error is not null')" = 0 ] || { cp -p "$OPS/pg_hba.conf.avant-retour" "$HBA"; echo "pg_hba invalide : remis, rien rechargé"; exit 1; }
-pg_ctlcluster 17 main reload
-[ "$(P "select count(*) from pg_hba_file_rules where 'vm_probe' = any(user_name) and address = '10.78.0.11'")" = 0 ] && echo "H6 retiré (2 lignes), pg_hba rechargé" || echo "ALERTE : règle H6 encore chargée"
+recharge || { echo "ALERTE : fichier sans H6 mais reload non prouvé"; exit 1; }
+[ "$(P "select count(*) from pg_hba_file_rules where 'vm_probe' = any(user_name) and address = '10.78.0.11'")" = 0 ] && echo "H6 retiré du fichier (2 lignes), reload traité" || { echo "ALERTE : règle H6 encore dans le fichier"; exit 1; }
 EOS
+  # Preuve sur la règle CHARGÉE (avis cx2 v3.2) : connexion réelle de vm_probe depuis AG1, si son passfile est
+  # encore là (d'où l'ordre du retour : H6 AVANT la partie ag1). Attendu : refus HBA de PostgreSQL.
+  [ "$APPLY" = 1 ] || exit 0
+  out=$(ssh -F none -o BatchMode=yes -o ConnectTimeout=10 "root@$AG1" bash -s <<'EOS' 2>&1; echo "rc=$?"
+test -s /var/lib/ameesh-vm-remote/vm_probe.pgpass || { echo "PASSFILE-ABSENT"; exit 0; }
+runuser -u vm-operator -- psql "$(python3 -I -c 'import json;print(json.load(open("/etc/ameesh-vm-adapter/remote-database.json"))["dsn"])') connect_timeout=10" -X -At -c "select system_user"
+EOS
+)
+  case "$out" in
+    *PASSFILE-ABSENT*) echo "NOTE : passfile AG1 déjà détruit, refus non prouvable par connexion";;
+    *'no pg_hba.conf entry for host "10.78.0.11", user "vm_probe"'*|*'pg_hba.conf rejects connection for host "10.78.0.11", user "vm_probe"'*) echo "OK   vm_probe refusé par pg_hba (règle chargée sans H6)";;
+    *'scram-sha-256:vm_probe'*) echo "NOTE : vm_probe encore accepté, par une AUTRE règle que H6 (H6 absent du fichier rechargé) : lecture humaine";;
+    *) echo "ALERTE : résultat inattendu : $(echo "$out" | head -3)"; exit 1;;
+  esac
   ;;
 *) stop "partie inconnue";;
 esac
