@@ -218,8 +218,9 @@ privée : ils passent par le hub.
 
   Sur le poste : `AllowedIPs = 10.77.0.1/32, 10.78.0.0/24` dans
   `/etc/wireguard/ameesh.conf`, puis le DSN multi-hôte d'EP8.4/EP8.5
-  (`host=10.78.0.11,10.78.0.12,10.78.0.10 target_session_attrs=read-write`)
-  pour le poste et `ameesh-approve`. Ce relais n'est pas posé par EP8.2 : il
+  (`host=10.78.0.10,10.78.0.11,10.78.0.12 target_session_attrs=read-write`)
+  pour le poste et `ameesh-approve` : le primaire en tête, les répliques qui
+  peuvent dormir en secours. Ce relais n'est pas posé par EP8.2 : il
   n'a pas d'usage tant que le primaire est le hub, et chaque règle ouverte
   sans usage est une surface de plus.
 - **Hub perdu, primaire ailleurs** : le poste attend le hub. Un pair

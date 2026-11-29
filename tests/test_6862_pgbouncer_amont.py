@@ -82,7 +82,7 @@ class AmontUnitTest(unittest.TestCase):
         self.ini.write_text(INI)
         self.ini.chmod(0o600)
         self.dsn = self.settings / "amont.dsn"
-        self.dsn.write_text("host=10.78.0.11,10.78.0.12,10.78.0.10 dbname=ameesh "
+        self.dsn.write_text("host=10.78.0.10,10.78.0.11,10.78.0.12 dbname=ameesh "
                             "user=ameesh sslmode=require\n")
         self.dsn.chmod(0o600)
         self.state = self.home / ".local/state/pgbouncer"
