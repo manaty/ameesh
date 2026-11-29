@@ -351,17 +351,19 @@ def load_yaml(text: str, *, use_pyyaml: bool | None = None) -> Any:
                 raise YamlError("PyYAML unavailable")
             try:
                 return _normalize(_yaml.load(text, Loader=_StrictLoader))  # noqa: S506 (SafeLoader)
-            except _yaml.YAMLError as fast_exc:
+            except (_yaml.YAMLError, UnicodeError) as fast_exc:
                 if _StrictLoader is _PortableStrictLoader:
                     raise YamlError(" ".join(str(fast_exc).split())) from fast_exc
                 # #8474 : le lecteur C refuse des caractères que le lecteur
                 # Python accepte (échappement `\uD800` : fiche #538). Relecture
                 # au lecteur de référence, mêmes règles ; un document vraiment
-                # invalide échoue des deux côtés.
+                # invalide échoue des deux côtés. #8510 : un surrogate littéral
+                # fait lever au lecteur C un UnicodeEncodeError, hors de la
+                # famille YAMLError ; même repli, puis YamlError.
                 try:
                     return _normalize(_yaml.load(  # noqa: S506 (SafeLoader)
                         text, Loader=_PortableStrictLoader))
-                except _yaml.YAMLError as exc:
+                except (_yaml.YAMLError, UnicodeError) as exc:
                     raise YamlError(" ".join(str(exc).split())) from fast_exc
         return _MiniYaml(text).parse()
     except RecursionError as exc:
