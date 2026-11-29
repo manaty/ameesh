@@ -89,6 +89,29 @@ class LifecycleReadTest(unittest.TestCase):
         self.assertTrue(refusal.startswith(offload.LIFECYCLE_UNREADABLE))
         self.assertIn("database unreachable", refusal)
 
+    def test_a_mediated_config_cannot_prove_eligibility(self):
+        cfg = dataclasses.replace(config_mod.Config(), backend="mediated")
+        with mock.patch.object(config_mod, "load", return_value=cfg), \
+                mock.patch("ameesh.db.connect") as connect:
+            self.assertEqual(offload._lifecycle_refusal(HOST),
+                             offload.LIFECYCLE_UNPROVEN)
+        connect.assert_not_called()
+
+    def test_a_remote_storage_cannot_prove_eligibility(self):
+        # #8553 B1 : le contrat médié ne sert que `host_lifecycle.claims_open`,
+        # borné à l'hôte de l'exécuteur ; la ligne de l'hôte prêteur est hors
+        # de portée. RemoteStorage refuse AVANT tout appel réseau.
+        from ameesh.storage.remote.client import RemoteDb
+        transport = mock.MagicMock()
+        remote_db = RemoteDb(config_mod.Config(), transport)
+        with mock.patch.object(config_mod, "load",
+                               return_value=config_mod.Config()), \
+                mock.patch("ameesh.db.connect", return_value=remote_db):
+            self.assertEqual(offload._lifecycle_refusal(HOST),
+                             offload.LIFECYCLE_UNPROVEN)
+        transport.call.assert_not_called()
+        transport.session_call.assert_not_called()
+
 
 class OffloadGateTest(unittest.TestCase):
     """Le client ne lance aucun job, et le repli est consigné."""
@@ -147,6 +170,47 @@ class OffloadGateTest(unittest.TestCase):
         self.assertIn("lifecycle database unreachable", stderr.getvalue())
         self.assertIn("proceeding without the lifecycle gate", stderr.getvalue())
 
+    def test_a_mediated_backend_refuses_without_any_network_call(self):
+        # Témoin demandé par la revue B1 : RemoteStorage réel, aucun Remote,
+        # aucun appel de transport, repli local consigné.
+        from ameesh.storage.remote.client import RemoteDb
+        transport = mock.MagicMock()
+        remote_db = RemoteDb(config_mod.Config(), transport)
+        opts, argv = offload.parse(["--host", HOST, "--fallback", "local", "--", "true"])
+        stderr = io.StringIO()
+        with mock.patch.object(config_mod, "load",
+                               return_value=config_mod.Config()), \
+                mock.patch("ameesh.db.connect", return_value=remote_db), \
+                mock.patch.object(offload, "run_local", return_value=0) as local, \
+                mock.patch.object(offload, "Remote") as remote, \
+                contextlib.redirect_stderr(stderr):
+            code = offload.cmd_run(opts, argv)
+        self.assertEqual(code, 0)
+        local.assert_called_once_with(["true"])
+        remote.assert_not_called()
+        transport.call.assert_not_called()
+        transport.session_call.assert_not_called()
+        self.assertIn("refused on %s: host eligibility unavailable" % HOST,
+                      stderr.getvalue())
+        self.assertIn("running on this machine", stderr.getvalue())
+
+    def test_a_mediated_backend_with_no_fallback_returns_tempfail(self):
+        from ameesh.storage.remote.client import RemoteDb
+        remote_db = RemoteDb(config_mod.Config(), mock.MagicMock())
+        opts, argv = offload.parse(["--host", HOST, "--fallback", "none", "--", "true"])
+        stderr = io.StringIO()
+        with mock.patch.object(config_mod, "load",
+                               return_value=config_mod.Config()), \
+                mock.patch("ameesh.db.connect", return_value=remote_db), \
+                mock.patch.object(offload, "run_local") as local, \
+                mock.patch.object(offload, "Remote") as remote, \
+                contextlib.redirect_stderr(stderr):
+            code = offload.cmd_run(opts, argv)
+        self.assertEqual(code, offload.EX_TEMPFAIL)
+        local.assert_not_called()
+        remote.assert_not_called()
+        self.assertIn("no fallback", stderr.getvalue())
+
 
 class ClassifierTest(unittest.TestCase):
     def test_a_returning_refusal_is_a_gate_refusal(self):
@@ -159,6 +223,12 @@ class ClassifierTest(unittest.TestCase):
         note = ("ameesh offload: host %s: lifecycle database unreachable; "
                 "proceeding without the lifecycle gate" % HOST)
         self.assertEqual(prevalidation.classify(offload.EX_TEMPFAIL, note), "no-vm")
+
+    def test_an_unproven_eligibility_is_a_gate_refusal(self):
+        note = ("ameesh offload: refused on %s: host eligibility unavailable; "
+                "running on this machine" % HOST)
+        self.assertEqual(prevalidation.classify(offload.EX_TEMPFAIL, note),
+                         "gate-preempted")
 
 
 class PrevalidationReadyTest(unittest.TestCase):
@@ -231,6 +301,19 @@ class PaquetChoiceTest(unittest.TestCase):
                 project="ameesh", hosts=("ameesh-agents-3",))), "")
         self.assertIn("déport des séries heavy : local (ameesh-agents-3 : "
                       "cycle de vie returning)", out.getvalue())
+
+    def test_a_mediated_backend_chooses_local(self):
+        from ameesh.storage.remote.client import RemoteDb
+        remote_db = RemoteDb(config_mod.Config(), mock.MagicMock())
+        with mock.patch.object(auto.shutil, "which", return_value="/bin/ameesh"), \
+                mock.patch("ameesh.config.load",
+                           return_value=config_mod.Config()), \
+                mock.patch("ameesh.db.connect", return_value=remote_db), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(auto.offload_host(auto.Tooling(
+                project="ameesh", hosts=("ameesh-agents-3",))), "")
+        self.assertIn("déport des séries heavy : local (", out.getvalue())
+        self.assertIn("relevés illisibles", out.getvalue())
 
 
 @unittest.skipUnless(platform.is_linux(),
