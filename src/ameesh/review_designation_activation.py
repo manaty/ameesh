@@ -87,7 +87,7 @@ import sys
 import time
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Mapping, Optional, Sequence
+from typing import Iterable, Mapping, Optional, Sequence
 
 from . import alert_briefs
 from . import canon as canon_mod
