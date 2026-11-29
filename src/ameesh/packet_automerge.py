@@ -1906,6 +1906,12 @@ def _gate_locked(cfg, db, lot: int, mine: dict, *, gh, dry_run: bool, actor: str
                                title=fresh.get("title") or "", gh=gh)
     if error is not None:
         return dict(out, result="error", error="merge: %s" % error)
+    try:
+        from . import release_progress
+        release_progress.refresh_matching(cfg, db, slug, base)
+    except Exception:
+        # The merge already happened; the radar retries observation.
+        pass
     consigned = _still_consigned(list(report.get("consigned") or ()), view, fresh,
                                  required, project)
     # #3593 (N1) : les statuts exigés non concluants relus par la preuve du

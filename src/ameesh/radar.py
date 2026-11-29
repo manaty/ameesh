@@ -1392,6 +1392,15 @@ def run_pass(cfg, db, *, cache: Cache | None = None, settings: Settings | None =
                 report["queue"] = run_queue(cfg, db, project, report, cache)
                 if project.land != "off":
                     report["land"] = run_land(cfg, db, project, report, cache, owner)
+                # Refresh even when there are no lots: a human or an incident
+                # may have moved the target outside the work-item journal.
+                try:
+                    from . import release_cutoff, release_progress
+                    release_project = release_cutoff.projects(cfg).get(project.name)
+                    if release_project:
+                        release_progress.observe(db, release_project)
+                except Exception as exc:
+                    report["release_progress_error"] = str(exc)
             report.update(schema=SCHEMA, project=project.name, ts=started,
                           duration_s=round(now() - started, 3), error=error)
             line = write_journal(cfg, project.name, report)

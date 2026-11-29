@@ -304,7 +304,7 @@ def auto_drain_blocker(footprint, control, *, hook, held=None):
 
 
 def release_blocker(control, listing, reading, *, footprint, cfg, now,
-                    adapter_wait=False, ci=None):
+                    adapter_wait=False, ci=None, release_roles=()):
     """Why a draining host cannot yet be declared `idle-drained`, or None.
 
     `adapter_wait` (#5925) is only for the operator's already-queued release:
@@ -318,6 +318,9 @@ def release_blocker(control, listing, reading, *, footprint, cfg, now,
     """
     if listing is None:
         return "agent activity unreadable"
+    if any(row.get('name') in release_roles and row.get('host') == control.get('host')
+           for row in listing):
+        return "release cutoff has unpublished or unknown work"
     known, runs, source = runs_evidence(footprint)
     if not known:
         return "declared runs unknown: " + source
@@ -1106,8 +1109,15 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
             _run_transition(cfg, api, canons, row, "busy", actor=actor,
                             runner=runner, clock=clock)
             return "busy"
+        from . import release_progress
+        try:
+            release_roles, _ = release_progress.due_roles(
+                cfg, db, now=now, horizon=max(float(cfg.idle_after_s), 600.0))
+        except Exception:
+            release_roles = ()
         blocker = release_blocker(row, listing, reading,
-                                  footprint=footprint, cfg=cfg, now=now, ci=ci)
+                                  footprint=footprint, cfg=cfg, now=now, ci=ci,
+                                  release_roles=release_roles)
         if blocker is not None:
             return blocker
         _run_transition(cfg, api, canons, row, "idle-drained", actor=actor,
@@ -1450,6 +1460,20 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
         except Exception:
             listing = []
     out = []
+    try:
+        from . import release_progress
+        _, unknown = release_progress.due_roles(
+            cfg, db, now=now, horizon=max(float(cfg.idle_after_s), 600.0))
+        for project in unknown:
+            out.append(_alert('release_progress_unreadable', project, now, 0.0, 0.0,
+                              'Release coverage for %s is unreadable; the elected release role '
+                              'will be woken for the cutoff.' % project,
+                              orchestrators=list(orchestrators)))
+    except Exception as exc:
+        if (getattr(cfg, 'release', None) or {}).get('role'):
+            out.append(_alert('release_progress_unreadable', None, now, 0.0, 0.0,
+                              'Release calendar or coverage is unreadable: %s' % exc,
+                              orchestrators=list(orchestrators)))
     for control in controls:
         host = control["host"]
         if (canon_unknown and control.get("mode") in ("draining", "returning")
