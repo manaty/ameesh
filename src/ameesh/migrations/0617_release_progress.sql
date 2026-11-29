@@ -4,7 +4,11 @@
 -- NULL means unknown, not an empty or already published target.
 CREATE TABLE release_progress (
     project text PRIMARY KEY,
+    role text,
+    target text,
     target_head text,
     published_head text,
+    landing_sha text,
+    cutoff_at timestamptz,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );

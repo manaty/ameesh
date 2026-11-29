@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import os
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -28,9 +29,40 @@ def record_published(db, project, head):
                "updated_at=clock_timestamp()", (project, head))
 
 
+def record_cutoff(db, project, role, target, head, landing, cutoff_at):
+    """Record the target seen at a completed cutoff, never regress a slot."""
+    _validate(project, head)
+    if not role or not target:
+        raise ValueError("role and target are required")
+    if landing:
+        _validate(project, landing)
+    db.execute(
+        "INSERT INTO release_progress(project,role,target,published_head,landing_sha,cutoff_at) "
+        "VALUES (%s,%s,%s,%s,%s,to_timestamp(%s)) ON CONFLICT(project) DO UPDATE SET "
+        "role=EXCLUDED.role,target=EXCLUDED.target,published_head=EXCLUDED.published_head, "
+        "landing_sha=EXCLUDED.landing_sha,cutoff_at=EXCLUDED.cutoff_at, "
+        "updated_at=clock_timestamp() WHERE release_progress.cutoff_at IS NULL "
+        "OR release_progress.cutoff_at <= EXCLUDED.cutoff_at",
+        (project, role, target, head, landing or None, cutoff_at))
+
+
+def record_report(cfg, db, project, report):
+    """Persist a cutoff using the role name resolved by the elected wrapper."""
+    if db is None:
+        return False
+    from . import role_run
+    role = os.environ.get(role_run.ENV_ROLE, '').strip()
+    if not role or os.environ.get(role_run.ENV_PASS) != 'release':
+        return False
+    head = report.get('target_head') or report.get('head')
+    record_cutoff(db, project.name, role, project.target, head,
+                  report.get('landing_sha'), report['cutoff_at'])
+    return True
+
+
 def unpublished(db, project):
     """Return None for an absent or incomplete fact, otherwise a boolean."""
-    rows = db.query("SELECT target_head, published_head FROM release_progress "
+    rows = db.query("SELECT target_head, published_head, landing_sha FROM release_progress "
                     "WHERE project=%s", (project,))
     if not rows:
         return None
@@ -39,4 +71,5 @@ def unpublished(db, project):
         return None
     if not isinstance(published, str) or not _SHA.fullmatch(published):
         return None
-    return target != published
+    landing = rows[0].get('landing_sha')
+    return target != published and target != landing

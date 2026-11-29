@@ -28,6 +28,19 @@ class ReleaseProgressTests(unittest.TestCase):
         db.rows[0]['target_head'] = 'b' * 40
         self.assertTrue(release_progress.unpublished(db, 'p'))
 
+    def test_release_landing_is_also_covered(self):
+        db = FakeDb([{'target_head': 'b' * 40, 'published_head': 'a' * 40,
+                      'landing_sha': 'b' * 40}])
+        self.assertFalse(release_progress.unpublished(db, 'p'))
+
+    def test_cutoff_records_canonical_role_and_landing(self):
+        db = FakeDb()
+        release_progress.record_cutoff(db, 'p', 'role', 'main', 'a' * 40,
+                                       'b' * 40, 1234)
+        sql, args = db.writes[0]
+        self.assertIn('cutoff_at <= EXCLUDED.cutoff_at', sql)
+        self.assertEqual(args, ('p', 'role', 'main', 'a' * 40, 'b' * 40, 1234))
+
     def test_writers_reject_incomplete_heads(self):
         db = FakeDb()
         for writer in (release_progress.record_target, release_progress.record_published):
