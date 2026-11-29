@@ -21,7 +21,8 @@
 # v3 (mesh-design #238024) : argv EXACTS `entrer ameesh-agents-1` / `sortir ameesh-agents-1` ; l'enveloppeur
 # appelle `mode-veille.sh entrer --pour ameesh-agents-1` (lot #8557) ; partie hub posée UNE fois, après #8557
 # actif en staging et /opt/ameesh/src du hub à jour (préalable vérifié : MV connaît --pour) ; vm_probe direct
-# au PostgreSQL du hub (hostssl scram) ; H6 seulement si la ligne hostssl 10.78.0.0/24 manque (partie hub-pg-hba).
+# au PostgreSQL du hub (hostssl scram) ; H6 seulement si la règle pg_hba EFFECTIVE pour vm_probe depuis 10.78.0.11
+# n'est pas SCRAM (partie hub-pg-hba, preuve par connexion réelle depuis AG1).
 # v2 (mesh-design #238008) : AG1 réplique synchrone (replica: true, mode-veille.sh entrer/sortir via un
 # enveloppeur root sur le HUB manaty-mesh-1 — primaire permanent, noeuds.conf — appelé par une clé SSH
 # forcée vers un compte non root vm-veille + sudoers à deux argv) ; DSN AG1 = 10.78.0.10:5432
@@ -47,7 +48,8 @@ R3() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyCheckin
 # Les pièces locales doivent correspondre à SHA256SUMS (relu, figé).
 # Règle pg_hba EFFECTIVE pour vm_probe@ameesh depuis 10.78.0.11 en SSL (avis cx2 v3) : première règle
 # candidate de pg_hba_file_rules (ordre réel, includes compris). sur=f = correspondance non décidable ici
-# (nom d'hôte, samenet/samehost, mot-clé de base, liste @fichier, expression /regex ; avis cx2 v3.2)
+# (nom d'hôte, samenet/samehost, mot-clé de base, liste @fichier, expression /regex ; avis cx2 v3.2).
+# Les règles IPv6 sont écartées : le client 10.78.0.11 est IPv4 (avis impl-03 B1)
 # → STOP et lecture humaine.
 REGLE_SQL="select rule_number||'|'||file_name||'|'||line_number||'|'||type||'|'||coalesce(address,'')||'|'||auth_method||'|'||case when sur then 't' else 'f' end
 from (select r.*, (address = 'all' or address ~ '^[0-9.]+\$') and not (database && array['samerole','samegroup','sameuser'])
@@ -56,6 +58,7 @@ from (select r.*, (address = 'all' or address ~ '^[0-9.]+\$') and not (database 
    and (database && array['all','ameesh','samerole','samegroup','sameuser'] or exists (select 1 from unnest(database) x where x ~ '^[@/]'))
    and (user_name && array['all','vm_probe'] or exists (select 1 from unnest(user_name) u where u ~ '^[@/]') or exists (select 1 from unnest(user_name) u where u like '+%'
         and pg_has_role('vm_probe', substr(u,2), 'member')))
+   and address !~ ':'      -- IPv6 : jamais pour un client IPv4 (familles distinctes, check_ip ; avis impl-03 B1)
    and (address is null or address !~ '^[0-9.]+\$' or address = 'all'
         or ('10.78.0.11'::inet & coalesce(netmask,'255.255.255.255')::inet) = (address::inet & coalesce(netmask,'255.255.255.255')::inet))
  ) c order by rule_number limit 1"
@@ -398,7 +401,8 @@ echo "== E9 écoute :5432/:6432 : $(ss -ltnpH '( sport = :5432 or sport = :6432 
 echo "   PgBouncer sur le hub : $(systemctl list-units --all --no-legend '*pgbouncer*' 2>/dev/null | awk '{print $1,$3}' | tr '\n' ' ') $(pgrep -a pgbouncer | head -3 | tr '\n' ' ')"
 EFF=$(P "$REGLE_SQL"); echo "   R2 règle effective vm_probe@ameesh ← 10.78.0.11 (n°|fichier|ligne|type|adresse|auth|sûr) : ${EFF:-AUCUNE}"
 case "$EFF" in
-  *'|hostssl|'*'|scram-sha-256|t'|*'|host|'*'|scram-sha-256|t') echo "   R2 : première règle = SCRAM → PAS de H6";;
+  *'|hostssl|'*'|scram-sha-256|t') echo "   R2 : première règle = hostssl SCRAM → PAS de H6";;
+  *'|host|'*'|scram-sha-256|t') echo "   R2 : première règle = host SCRAM → PAS de H6 ; SSL non imposé côté serveur (DSN sslmode=require) : le refus sans SSL de « tests ag1 » sera une NOTE, pas un échec (impl-03 B2)";;
   '') echo "   R2 : aucune règle ne laisse passer vm_probe → H6(b) requis (partie hub-pg-hba)";;
   *'|reject|'*|*'|t') echo "   R2 : première règle ≠ SCRAM ($EFF) → H6(b) requis, inséré AVANT elle (partie hub-pg-hba)";;
   *) echo "   R2 : correspondance non décidable ($EFF) → STOP, lecture humaine, note au lot";;

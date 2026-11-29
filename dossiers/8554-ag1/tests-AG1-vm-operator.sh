@@ -95,7 +95,8 @@ SQL
   echo "$res" | grep -q 'mailbox=refus' && echo "OK   agent_mailbox refusé à vm_probe" || { echo "ECHEC agent_mailbox"; ECHEC=1; }
   # Refus attendu sans SSL (avis cx2 v3/v3.2) : seulement APRÈS preuve de connexion SSL avec les mêmes paramètres
   # (identité scram-sha-256:vm_probe, ssl=t), puis code de sortie ≠ 0 ET refus HBA de PostgreSQL « no encryption ».
-  # Toute autre erreur (ssh, DSN, mot de passe, serveur absent) = ECHEC, jamais un faux OK.
+  # Acceptation SCRAM sans SSL = NOTE (règle host, impl-03 B2). Toute autre erreur (ssh, DSN, mot de passe,
+  # serveur absent) = ECHEC, jamais un faux OK.
   q() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 "root@$AG1" "runuser -u vm-operator -- psql \"\$(python3 -I -c 'import json;print(json.load(open(\"/etc/ameesh-vm-adapter/remote-database.json\"))[\"dsn\"])') $1 connect_timeout=10\" -X -At -c \"select system_user||'|'||ssl from pg_stat_ssl where pid = pg_backend_pid()\""; }
   ssl=$(q sslmode=require 2>&1); rc_ssl=$?
   if [ $rc_ssl -eq 0 ] && [ "$ssl" = 'scram-sha-256:vm_probe|t' ]; then
@@ -103,6 +104,10 @@ SQL
     nossl=$(q sslmode=disable 2>&1); rc=$?
     if [ $rc -ne 0 ] && echo "$nossl" | grep -qE 'no pg_hba\.conf entry for host "10\.78\.0\.11", user "vm_probe", database "[^"]+", no encryption|pg_hba\.conf rejects connection for host "10\.78\.0\.11", user "vm_probe"'; then
       echo "OK   vm_probe sans SSL refusé par pg_hba (rc $rc)"
+    elif [ $rc -eq 0 ] && [ "$nossl" = 'scram-sha-256:vm_probe|f' ]; then
+      # Règle effective « host … scram-sha-256 » (releve-hub) : SSL non imposé côté serveur, garanti par le DSN
+      # (sslmode=require). Constat, pas un échec (impl-03 B2) ; H6 n'est pas posé pour cela.
+      echo "NOTE vm_probe accepté SANS SSL (règle host SCRAM) : SSL garanti par le DSN seul"
     else echo "ECHEC refus sans SSL non prouvé (rc $rc) : $(echo "$nossl" | head -2)"; ECHEC=1; fi
   else echo "ECHEC connexion SSL vm_probe (rc $rc_ssl) : $(echo "$ssl" | head -2) ; test sans SSL non joué"; ECHEC=1; fi
   ;;

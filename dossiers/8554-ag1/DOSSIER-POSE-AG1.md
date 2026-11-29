@@ -1,4 +1,4 @@
-# #8554 — préparation d'AG1 (ameesh-agents-1, 78.232.56.22) pour l'adaptateur VM — v3.4, AUCUN GESTE
+# #8554 — préparation d'AG1 (ameesh-agents-1, 78.232.56.22) pour l'adaptateur VM — v3.5, AUCUN GESTE
 
 ## Résumé de relecture (pour ameesh-cx2 et mty-amh-impl-03)
 
@@ -8,7 +8,7 @@
   - **Temps 2** : la partie hub H1-H5, posée une seule fois, en forme finale, après #8557 actif en staging et `/opt/ameesh/src` du hub à jour. Le script vérifie que `mode-veille.sh` connaît `--pour`.
   - R1 bloque l'activation, pas la préparation.
 - **Réplique.** `replica: true`. Les argv distants sont **exacts** : `entrer ameesh-agents-1` et `sortir ameesh-agents-1`. Ils passent par une clé forcée vers le compte `vm-veille`, avec un sudoers sur ces deux argv. L'enveloppeur appelle `mode-veille.sh entrer --pour ameesh-agents-1` (#8557 : pas de modification de la liste si AG2 est en flux et rattrapée ; aucune attente des tours du mesh) ou `sortir`. `standby_timeout_s` = 90, à poser à l'activation.
-- **Base (R2).** vm_probe va **directement** au PostgreSQL du hub, 10.78.0.10:5432, en hostssl SCRAM. Il n'y a pas de PgBouncer. H6(b) (`hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256` puis `reload`) n'est posé que si la **règle effective** pour vm_probe@ameesh depuis 10.78.0.11 en SSL n'est pas SCRAM. `releve-hub` la lit dans `pg_hba_file_rules` : c'est la première règle candidate dans l'ordre réel, includes compris (v3.2, avis cx2). Une liste `@fichier` ou `/regex` rend la correspondance non décidable : STOP (v3.3). Le passfile est réécrit pour 10.78.0.10:5432 ; le test `pooling` devient optionnel.
+- **Base (R2).** vm_probe va **directement** au PostgreSQL du hub, 10.78.0.10:5432, en hostssl SCRAM. Il n'y a pas de PgBouncer. H6(b) (`hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256` puis `reload`) n'est posé que si la **règle effective** pour vm_probe@ameesh depuis 10.78.0.11 en SSL n'est pas SCRAM. `releve-hub` la lit dans `pg_hba_file_rules` : c'est la première règle candidate dans l'ordre réel, includes compris (v3.2, avis cx2). Une liste `@fichier` ou `/regex` rend la correspondance non décidable : STOP (v3.3). Les règles IPv6 (dont `host all all ::1/128` de Debian) sont écartées : le client est IPv4 (v3.5, impl-03 B1). Une règle effective `host … scram-sha-256` (sans « ssl ») ne demande pas H6. Le test sans SSL en fait alors une NOTE, pas un échec : le SSL est garanti par le DSN `sslmode=require` (v3.5, impl-03 B2). Le passfile est réécrit pour 10.78.0.10:5432 ; le test `pooling` devient optionnel.
 - **Liste synchrone (R4).** Valeur attendue : `ANY 1 ("ameesh-agents-1", "ameesh-agents-2")`. La valeur vive et `application_name` font foi. Un écart = STOP et note au lot.
 - **R5.** La route root vers le hub est nommée par la décision qui cite #8554. #7314 n'est jamais utilisé.
 - **À juger.**
@@ -17,7 +17,7 @@
   - La réécriture du passfile.
   - Le test `veille` : seul `sortir ameesh-agents-1` hors veille est lancé, puis neuf refus attendus.
 
-Bureau (BG), 29/11, v1 ~15:30Z, v2 ~15:45Z, v3.2 ~17:30Z (H6 selon l'avis cx2 v3), v3.3 ~17:45Z (avis cx2 v3.2 : reload et règle chargée prouvés par connexion réelle, test sans SSL strict, @fichier et /regex), v3.4 ~17:30Z réel (avis cx2 v3.3 : codes de retour de la preuve capturés hors errexit ; avant H6, seul un refus pg_hba ou une connexion par une autre méthode est admis, toute autre erreur = STOP ; après pose, tout échec passe par la restauration, et une restauration en échec = ALERTE). `sim-chemins-h6.sh` rejoue 13 chemins (faux ssh/hub, sans réseau, à jouer sur BG) : tous conformes. Rédigé sans aucune commande distante, root, sudo, docker ni courrier.
+Bureau (BG), 29/11, v1 ~15:30Z, v2 ~15:45Z, v3.2 ~17:30Z (H6 selon l'avis cx2 v3), v3.3 ~17:45Z (avis cx2 v3.2 : reload et règle chargée prouvés par connexion réelle, test sans SSL strict, @fichier et /regex), v3.4 ~17:30Z réel (avis cx2 v3.3 : codes de retour de la preuve capturés hors errexit ; avant H6, seul un refus pg_hba ou une connexion par une autre méthode est admis, toute autre erreur = STOP ; après pose, tout échec passe par la restauration, et une restauration en échec = ALERTE). `sim-chemins-h6.sh` rejoue 13 chemins (faux ssh/hub, sans réseau, à jouer sur BG) : tous conformes. v3.5 ~17:40Z (avis impl-03 v3.2 : B1 IPv6, B2 host SCRAM ; SQL rejoué sur 11 cas, dont la ligne Debian ::1 avant la /24). Rédigé sans aucune commande distante, root, sudo, docker ni courrier.
 Code de référence **M = 92b8c24033da676d851cdf3ba09c146479bf3456**. README `deploy/vm-adapter` et `deploy/serveur/replication` lus à ce SHA.
 
 ## 1. Écarts à lever EN LECTURE avant la pose
