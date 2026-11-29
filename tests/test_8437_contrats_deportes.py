@@ -47,7 +47,7 @@ def flow(*tests, fin="succes"):
 
 
 def reset_offload():
-    auto._OFFLOAD.update(at=None, host="", down=set())
+    auto._OFFLOAD.update(at=None, host="", down=set(), why="")
 
 
 class HostChoiceTest(unittest.TestCase):

@@ -57,8 +57,9 @@ def executor(run):
     """#8533: where the contracts ran (offloaded guest or composer host).
 
     h-03, h-05 and h-06 (29/11) could not say whether #8437 had offloaded the
-    series or fallen back to the composer: the projection now names it, and the
-    admitted host whose job was refused, if any. Empty for a run that is not a
+    series or fallen back to the composer: the projection now names it, the
+    admitted host whose job was refused, if any, and the offload choice with
+    its reason (« local (…) » included). Empty for a run that is not a
     merged contract pass."""
     local = getattr(run, "local_host", None)
     if local is None:
@@ -67,6 +68,9 @@ def executor(run):
     refused = getattr(run, "offload_refused", "")
     if refused:
         out["offload_refused"] = refused
+    choice = getattr(run, "offload_choice", "")
+    if choice:
+        out["offload"] = choice
     return out
 
 

@@ -247,6 +247,14 @@ def armer_borne(secondes: float):
     return signal.signal(signal.SIGALRM, _sonner)
 
 
+class ModuleTimeout(unittest.SkipTest):
+    """#8533 : un module a épuisé sa part (`run --module-timeout`).
+
+    Un saut, jamais une erreur : le test interrompu et les suivants du module
+    sont non concluants (canon §3), un module qui ne rend pas la main n'est
+    pas un rouge, et les modules suivants de la part partent."""
+
+
 def modules(tests: pathlib.Path = TESTS) -> list[str]:
     """Les modules que `unittest discover -s tests` trouverait (sans préfixe)."""
     return sorted(p.stem for p in tests.glob("test*.py"))
@@ -647,6 +655,9 @@ class _Result(unittest.TextTestResult):
     measure = None  # L161e : _Mesure de la part, ou None
     #: #3604 : borne par test (secondes) ; None/0 : pas de borne
     test_timeout = None
+    #: #8533 : part d'un module (secondes), comptée depuis son premier test ;
+    #: None/0 : pas de part
+    module_timeout = None
     #: L161f: P0 and P1 modules of the part, for the provisional green
     #: (None: no `impacted` event, the part does not run from a plan)
     impactes: tuple | None = None
@@ -659,7 +670,42 @@ class _Result(unittest.TextTestResult):
         self._impactes_restants = set(self.impactes or ())
         self._impactes_rouges: set[str] = set()
         self._impactes_dit = False
+        self._module, self._module_fin = None, 0.0
+        self._ancien_sigalrm = None
+        if self._par_module():
+            self._ancien_sigalrm = signal.signal(signal.SIGALRM, self._sonner_module)
         super().startTestRun()
+
+    def _par_module(self) -> bool:
+        """#8533 : la part par module, sauf sous la borne par test (mesure)."""
+        return bool(self.module_timeout) and not self.test_timeout \
+            and hasattr(signal, "SIGALRM")
+
+    def _sonner_module(self, signum, frame):
+        """#8533 : le test en cours a dépassé la part de son module."""
+        if self._courant is None:
+            return  # hors d'un test : la borne revient au test suivant
+        raise ModuleTimeout("module %s au-delà de sa part de %g s (#8533)"
+                            % (self._module, self.module_timeout))
+
+    def _borne_module(self, test) -> None:
+        """#8533 : arme la part du module, ou saute le test si elle est épuisée."""
+        module, maintenant = _module_of(test), time.monotonic()
+        if module != self._module:
+            self._module, self._module_fin = module, maintenant + float(self.module_timeout)
+        reste = self._module_fin - maintenant
+        if reste > 0:
+            signal.setitimer(signal.ITIMER_REAL, reste)
+            return
+        raison = "module %s au-delà de sa part de %g s (#8533)" % (module, self.module_timeout)
+
+        def sauter(*_args, **_kwargs):
+            raise ModuleTimeout(raison)
+        sauter.__unittest_skip__ = True
+        sauter.__unittest_skip_why__ = raison
+        # TestCase.run lit la méthode après startTest : le test est sauté sans
+        # setUp ni corps
+        setattr(test, getattr(test, "_testMethodName", "runTest"), sauter)
 
     def _report_impacted(self) -> None:
         """L161f: one `impacted` event, once no P0 or P1 module is left."""
@@ -671,6 +717,10 @@ class _Result(unittest.TextTestResult):
 
     def stopTestRun(self):
         self._report_impacted()
+        if self._par_module():
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if self._ancien_sigalrm is not None:
+                signal.signal(signal.SIGALRM, self._ancien_sigalrm)
         super().stopTestRun()
 
     def startTest(self, test):
@@ -687,6 +737,8 @@ class _Result(unittest.TextTestResult):
         self._statut, self._extrait = "succes", ""
         if self.test_timeout:
             signal.setitimer(signal.ITIMER_REAL, float(self.test_timeout))
+        elif self._par_module():
+            self._borne_module(test)
 
     def _record(self, test, statut: str, err=None) -> None:
         extrait = ""
@@ -744,7 +796,7 @@ class _Result(unittest.TextTestResult):
         self.flow.write("test", **ligne)
 
     def stopTest(self, test):
-        if self.test_timeout:
+        if self.test_timeout or self._par_module():
             signal.setitimer(signal.ITIMER_REAL, 0)
         super().stopTest(test)
         maintenant = time.monotonic()
@@ -824,13 +876,15 @@ def _load(part: list[str], measure: _Measure | None,
 
 
 def _result_class(flow: Flow | None, classes: dict, measure: _Measure | None,
-                  impactes: tuple | None, test_timeout: float | None = None) -> type:
+                  impactes: tuple | None, test_timeout: float | None = None,
+                  module_timeout: float | None = None) -> type:
     """La classe de résultat de la part : chaque clé porte le nom de
     l'attribut que lit `_Result` (`measure`, `flow`, `classes`, `impactes`,
-    `test_timeout`)."""
+    `test_timeout`, `module_timeout`)."""
     return type("_ResultatPart", (_Result,),
                 {"flow": flow, "classes": classes, "measure": measure,
-                 "impactes": impactes, "test_timeout": test_timeout})
+                 "impactes": impactes, "test_timeout": test_timeout,
+                 "module_timeout": module_timeout})
 
 
 def _iter_tests(suite):
@@ -1269,6 +1323,8 @@ def run_parallel(args) -> int | None:
             worker_flow = os.path.join(tmp, f"flux-{i}.jsonl")
             if flow:
                 commande += ["--flow", worker_flow]
+            if getattr(args, "module_timeout", None):
+                commande += ["--module-timeout", str(args.module_timeout)]
             worker_durees = os.path.join(tmp, f"durees-{i}.json")
             if args.output_durations:
                 commande += ["--output-durations", worker_durees]
@@ -1405,7 +1461,8 @@ def run(args) -> int:
     impactes = None if entree is None else tuple(
         m for m in part if classes.get(m, ("P3", ""))[0] in ("P0", "P1"))
     borne = args.test_timeout if measure is not None and hasattr(signal, "SIGALRM") else None
-    resultat_cls = _result_class(flow, classes, measure, impactes, borne)
+    resultat_cls = _result_class(flow, classes, measure, impactes, borne,
+                                 getattr(args, "module_timeout", None))
     runner = unittest.TextTestRunner(verbosity=2, resultclass=resultat_cls)
     ancien_gestionnaire = armer_borne(borne) if borne else None
     debut, resultat = time.monotonic(), None
@@ -1517,6 +1574,10 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--echeance", type=float, default=None,
                            help="#8291 : instant (epoch) où la part parallèle s'arrête "
                            "d'elle-même, non concluante, avant le plafond du job")
+            p.add_argument("--module-timeout", type=float, default=None,
+                           help="#8533 : part de chaque module (secondes, depuis son "
+                           "premier test) ; au-delà, ses tests sont sautés, non "
+                           "concluants, et la part continue")
             p.add_argument("--parallel", type=int, default=1,
                            help="#3754 : N processus de test au moins dans la part, "
                            "chacun son schéma (1 = série, défaut) ; la charge mesurée "

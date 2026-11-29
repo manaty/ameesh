@@ -3384,7 +3384,7 @@ OFFLOAD_PLAN_REL = ".ameesh-paquet-contrats.json"
 OFFLOAD_FALLBACK = ("no-vm", "gate-preempted")
 
 _OFFLOAD_LOCK = threading.Lock()
-_OFFLOAD: dict = {"at": None, "host": "", "down": set()}
+_OFFLOAD: dict = {"at": None, "host": "", "down": set(), "why": ""}
 
 
 def choose_offload_host(readings: dict, *, fresh_s: float = OFFLOAD_FRESH_S,
@@ -3443,9 +3443,14 @@ def offload_host(tooling: Tooling | None = None) -> str:
     toutes les `OFFLOAD_CHOICE_TTL_S` ; une base illisible vaut un repli
     local, jamais un arrêt de la composition."""
     tooling = tooling or _TOOLING
-    if (os.environ.get(OFFLOAD_ENV) or "").strip().lower() in ("0", "off", "none") \
-            or tooling.declared or not tooling.project or not tooling.hosts \
-            or shutil.which("ameesh") is None:
+    # #8533 : un retour anticipé dit aussi sa raison. Sur AG2 (29/11), aucun
+    # journal ne disait pourquoi les contrats n'avaient pas été déportés.
+    early = offload_skipped(tooling)
+    if early:
+        with _OFFLOAD_LOCK:
+            if _OFFLOAD.get("why") != "local (%s)" % early:
+                print("déport des séries heavy : local (%s)" % early, flush=True)
+            _OFFLOAD["why"] = "local (%s)" % early
         return ""
     with _OFFLOAD_LOCK:
         now = time.monotonic()
@@ -3457,11 +3462,27 @@ def offload_host(tooling: Tooling | None = None) -> str:
                 else ("", "hôtes admis indisponibles pour ce lancement")
         except (Exception, SystemExit) as exc:  # noqa: BLE001 — illisible = local
             host, why = "", "relevés illisibles (%s)" % _one_line(str(exc))[:160]
+        choice = "%s (%s)" % (host, why) if host else "local (%s)" % why
         if host != _OFFLOAD["host"] or _OFFLOAD["at"] is None:
-            print("déport des séries heavy : %s" % (
-                "%s (%s)" % (host, why) if host else "local (%s)" % why), flush=True)
-        _OFFLOAD.update(at=now, host=host)
+            print("déport des séries heavy : %s" % choice, flush=True)
+        _OFFLOAD.update(at=now, host=host, why=choice)
         return host
+
+
+def offload_skipped(tooling: Tooling) -> str:
+    """#8533 : pourquoi aucun hôte n'est même candidat au déport, `""` sinon."""
+    switch = (os.environ.get(OFFLOAD_ENV) or "").strip().lower()
+    if switch in ("0", "off", "none"):
+        return "%s=%s" % (OFFLOAD_ENV, switch)
+    if tooling.declared:
+        return "lanceur de contrats déclaré par %s" % (tooling.project or "le projet")
+    if not tooling.project:
+        return "aucun projet (--pause-project absent)"
+    if not tooling.hosts:
+        return "aucun hôte admis dans le bloc prevalidation de %s" % tooling.project
+    if shutil.which("ameesh") is None:
+        return "ameesh absent du PATH (%s)" % (os.environ.get("PATH") or "vide")
+    return ""
 
 
 def offload_down(host: str, why: str) -> None:
@@ -3676,6 +3697,8 @@ class ContractTestRun(TestRun):
     offload_refused: str = ""
     #: #8533 : l'hôte du composeur, qui joue les modules non déportés
     local_host: str = field(default_factory=socket.gethostname)
+    #: #8533 : le choix de déport et sa raison (« local (…) » compris)
+    offload_choice: str = ""
 
     def _summary(self) -> dict[str, int]:
         out: dict[str, int] = {}
@@ -3942,8 +3965,12 @@ def contract_module_share(remaining: int, pending_after: int, budget: float,
     share = contract_tail_share(remaining, pending_after, budget, parallel)
     if pending_after <= 0:
         return share
-    cap = max(CONTRACT_MODULE_MIN_S, int(budget) // CONTRACT_MODULE_SHARE_DIVISOR)
-    return max(1, min(share, cap))
+    return max(1, min(share, contract_module_cap(budget)))
+
+
+def contract_module_cap(budget: float) -> int:
+    """#8533 : la part d'un contrat dans la borne, en local comme en déport."""
+    return max(CONTRACT_MODULE_MIN_S, int(budget) // CONTRACT_MODULE_SHARE_DIVISOR)
 
 
 def run_contract_modules(worktree: Path, modules: list[str], *,
@@ -4056,8 +4083,14 @@ def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
         OFFLOAD_PLAN_REL, [{"driver": OFFLOAD_DRIVER, "part": 1}],
         parts_script=DEFAULT_PARTS_SCRIPT)
     # les lanes du composeur deviennent le plancher `--parallel` de la part
-    # (#3754 : la charge mesurée du guest peut en ouvrir plus)
-    script = script.replace(" --flow ", " --parallel %d --flow " % max(1, parallel), 1)
+    # (#3754 : la charge mesurée du guest peut en ouvrir plus) ; #8533 : chaque
+    # module y reçoit sa part de la borne, comme en local, au lieu de pouvoir
+    # tenir son processus jusqu'à la borne du job
+    bound = ""
+    if len(modules) > 1:
+        bound = " --module-timeout %d" % contract_module_cap(remaining)
+    script = script.replace(" --flow ", " --parallel %d%s --flow "
+                            % (max(1, parallel), bound), 1)
     print("contrats : %d module(s) déportés sur %s, borne %d s (#8437)"
           % (len(modules), host, remaining), flush=True)
     proc, outcome = _offload_call(worktree, host, script, timeout=remaining,
@@ -4427,6 +4460,9 @@ def prepublication_contracts(worktree: Path, *, base: str,
         else:
             run = run_contract_modules(worktree, modules, end=end, parallel=parallel,
                                        host=executor)
+            if isinstance(run, ContractTestRun):
+                with _OFFLOAD_LOCK:
+                    run.offload_choice = _OFFLOAD.get("why") or ""
     except PaquetAutoError as exc:
         # #7950 : la passe n'a pas démarré (budget, créneau, arbre) : ses
         # modules sont « non lancés », jamais un « code de retour None ».
