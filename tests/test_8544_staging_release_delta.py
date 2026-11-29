@@ -38,7 +38,8 @@ class PacketMergeFixture(unittest.TestCase):
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "config", "user.email", "t@example.invalid")
         git(self.repo, "config", "user.name", "t")
-        Path(self.repo, "pyproject.toml").write_text('[project]\nversion = "1.0.0"\n')
+        Path(self.repo, "pyproject.toml").write_text(
+            '[project]\nversion = "1.0.0"\n\n[tool]\nname = "base"\n')
         Path(self.repo, "code.txt").write_text("base\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "base")
@@ -56,7 +57,7 @@ class PacketMergeFixture(unittest.TestCase):
     def landing(self, version="1.1.0", code=None):
         """A cutoff landing on main: version line and notes, `[skip ci]`."""
         Path(self.repo, "pyproject.toml").write_text(
-            '[project]\nversion = "%s"\n' % version)
+            '[project]\nversion = "%s"\n\n[tool]\nname = "base"\n' % version)
         notes = Path(self.repo, "docs/versions") / ("%s.md" % version)
         notes.parent.mkdir(parents=True, exist_ok=True)
         notes.write_text("notes %s\n" % version)
@@ -81,7 +82,7 @@ class PacketMergeFixture(unittest.TestCase):
         notes.parent.mkdir(parents=True, exist_ok=True)
         notes.write_text("notes %s\n" % version)
         Path(self.repo, "pyproject.toml").write_text(
-            '[project]\nversion = "%s"\n' % version)
+            '[project]\nversion = "%s"\n\n[tool]\nname = "base"\n' % version)
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm",
             "release: %s [skip ci]\n\nameesh-release: %s" % (version, version))
@@ -146,6 +147,36 @@ class PacketReleaseHeadTest(PacketMergeFixture):
         amended = git(self.repo, "rev-parse", "HEAD")
         self.assertNotEqual(amended, merge)
         self.assertIsNone(release_cutoff.packet_release_head(self.repo, amended))
+
+    def test_a_merge_rewriting_an_allowed_file_is_refused(self):
+        # B of ameesh-cx2 (#8544): comparing file names admitted an amended
+        # merge that added a dependency next to the landing's version line.
+        self.packet()
+        self.landing()
+        merge = self.merge()
+        Path(self.repo, "pyproject.toml").write_text(
+            '[project]\nversion = "1.1.0"\ndependencies = ["evil"]\n')
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--amend", "--no-edit")
+        amended = git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(amended, merge)
+        self.assertIsNone(release_cutoff.packet_release_head(self.repo, amended))
+
+    def test_a_head_change_next_to_the_landing_is_the_exact_merge(self):
+        # The head changes the tool block, the landing the version line: the
+        # clean merge carries both, and that exact tree is the proof, not a
+        # refusal, because the content is compared, not the file names.
+        git(self.repo, "checkout", "-q", "-B", "integration/paquet-x", self.base)
+        Path(self.repo, "pyproject.toml").write_text(
+            '[project]\nversion = "1.0.0"\n\n[tool]\nname = "packet"\n')
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "lot dependency")
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        self.landing()
+        merge = self.merge()
+        self.assertIsNone(release_cutoff.packet_head(self.repo, merge))
+        self.assertEqual(release_cutoff.packet_release_head(self.repo, merge), head)
 
     def test_the_release_delta_is_green_only_with_the_head_green(self):
         self.packet()

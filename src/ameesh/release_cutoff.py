@@ -1619,6 +1619,32 @@ def packet_head(repo: str, sha: str) -> str | None:
     return head if head is not None and same_tree(repo, sha, head) else None
 
 
+def _clean_merge_tree(repo: str, target: str, head: str) -> str | None:
+    """The tree of the clean merge of `head` into `target`, or None (#8544).
+
+    `merge-tree --write-tree` writes the resulting tree object into a scratch
+    store: the release clone's object database is left untouched (L230), as
+    `verdict_carry` and `radar.trial_merge` do. The merge attributes are read
+    from the target's tree, as a merge into that branch would read them.
+    """
+    objects = _out(repo, "rev-parse", "--path-format=absolute", "--git-path",
+                   "objects")
+    if not objects:
+        return None
+    scratch = tempfile.mkdtemp(prefix="ameesh-release-delta-")
+    try:
+        env = dict(os.environ, GIT_OBJECT_DIRECTORY=scratch,
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+        proc = _git(repo, "-c", "attr.tree=%s" % target, "merge-tree",
+                    "--write-tree", "--no-messages", target, head, env=env)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if proc.returncode:
+        return None
+    tree = (proc.stdout or "").strip()
+    return tree if re.fullmatch(r"[0-9a-f]{40}", tree) else None
+
+
 def packet_release_head(repo: str, sha: str) -> str | None:
     """#8544: the PR head of a packet merge whose delta is only release content.
 
@@ -1629,8 +1655,10 @@ def packet_release_head(repo: str, sha: str) -> str | None:
     still the green PR head plus release metadata. That is proved, not
     assumed: every commit between the head and the merge must be a validated
     cutoff landing (message and content, manaty/home#173 — the same predicate
-    the packet auto-merge uses) and the merge may only touch the files those
-    landings touch, so a conflict resolution adds nothing unreviewed.
+    the packet auto-merge uses), and the merge's tree must be exactly the
+    clean merge of that landing and the tested head. A conflict resolution or
+    an amended merge is therefore refused even when it only rewrites a file
+    the landing also touched (B of ameesh-cx2, #8544).
 
     Read-only and incidental: the cutoff's own rule (`commit_is_green`,
     `last_green`, `tree_green`) is unchanged. Returns the head, or None.
@@ -1642,24 +1670,20 @@ def packet_release_head(repo: str, sha: str) -> str | None:
     listing = _git(repo, "rev-list", "--parents", "%s..%s" % (head, sha))
     if listing.returncode:
         return None
-    permitted: set[str] = set()
+    found = False
     for line in (listing.stdout or "").splitlines():
         row = line.split()
         if not row or row[0] == sha:
             continue
         if len(row) < 2 or not packet_automerge._cutoff_commit(repo, row[0]):
             return None
-        names = _git(repo, "diff", "--name-only", "--no-renames", row[1], row[0])
-        if names.returncode:
-            return None
-        permitted.update(name for name in (names.stdout or "").splitlines() if name)
-    names = _git(repo, "diff", "--name-only", "--no-renames", head, sha)
-    if names.returncode or not permitted:
+        found = True
+    parent = _out(repo, "rev-parse", "--verify", "%s^1" % sha)
+    if not found or not re.fullmatch(r"[0-9a-f]{40}", parent):
         return None
-    if any(name not in permitted
-           for name in (names.stdout or "").splitlines() if name):
-        return None
-    return head
+    expected = _clean_merge_tree(repo, parent, head)
+    own = _out(repo, "rev-parse", "--verify", "%s^{tree}" % sha)
+    return head if expected and expected == own else None
 
 
 def packet_release_green(repo: str, project: "ProjectRelease", sha: str) -> bool:
