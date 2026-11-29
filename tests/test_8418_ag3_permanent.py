@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ameesh import (canon, config, host_idle, host_lifecycle, host_release,
-                    registry, storage, vm_adapter as vm)
+                    registry, storage, vm_adapter as vm, work)
 from ameesh.storage.postgres.vm_adapter import Queue
 from tests.support import PgTestCase, scaled
 from tests.test_5925_vm_adapter import TARGET, policy
@@ -199,6 +199,13 @@ class PermanentCycleTest(PgTestCase):
             "INSERT INTO agent_mailbox(sender, recipient, body, kind, payload)"
             " VALUES ('test', %s, 'reveil', 'request', '{}'::jsonb)", (name,))
 
+    def passive_mail(self, name="worker"):
+        """L125: an undelivered `info` message: it never opens a turn."""
+        self.db.execute(
+            "INSERT INTO agent_mailbox(sender, recipient, body, kind, payload)"
+            " VALUES ('test', %s, 'info', 'event', '{\"info\": true}'::jsonb)",
+            (name,))
+
     # -- the witness -------------------------------------------------------
     def test_auto_drain_stop_then_mail_wakes_and_reopens_claims(self):
         worker = self.agent()
@@ -271,6 +278,67 @@ class PermanentCycleTest(PgTestCase):
         # the runner's return completion (the scanner only reopens claims)
         self.assertEqual(host_lifecycle.complete_returns(self.db), [HOST])
         self.assertEqual(self.control()["mode"], "available")
+
+    def test_8536_resting_lease_and_passive_mail_still_drain_and_halt(self):
+        """The live AG3 shape of 29/11: 0 turn, 1 resting lease, passive mail.
+
+        `mty-amh-impl-11` held `runner-ameesh-cx3@ameesh-agents-3` with its
+        session lot #8465 in `validated`, and five placed agents carried
+        undelivered passive mail. The projection answered `busy`, the scanner
+        never emitted `draining`, so the active vm-adapter timer received no
+        request for 8 h. The same shape must drain, prove the halt and settle.
+        """
+        worker = self.agent()
+        lot = work.add(self.db, title="revu et validé, en attente de fusion",
+                       app="ameesh", assignee=worker)
+        self.db.execute(
+            "UPDATE work_items SET state='validated',"
+            " updated_at=now()-interval '2 hours' WHERE id=%s", (lot["id"],))
+        self.db.execute(
+            "UPDATE agent_registry SET session_work_item=%s,"
+            " lease_owner=%s, lease_epoch=7,"
+            " lease_expires_at=clock_timestamp()+interval '30 minutes'"
+            " WHERE name=%s",
+            (str(lot["id"]), "runner-%s@%s" % (worker, HOST), worker))
+        self.passive_mail(worker)
+        self.quiet_history()
+        self.q.observe(HOST, "running", 90)
+        self.age_observation()
+
+        # 1. the resting lease and the passive mail do not block the scanner.
+        self.once(local_host=HOST, now=time.time())
+        control = self.control()
+        self.assertIsNotNone(control)
+        self.assertEqual((control["mode"], control["automatic"],
+                          control["claims_open"]), ("draining", True, False))
+        self.assertEqual(self.hook_calls[0][0], "draining")
+        self.assertEqual(self.request("draining")["status"], "pending")
+
+        # 2. the runner releases its lease between turns once claims are
+        #    closed (#7799); the acknowledgement and a fresh reading then
+        #    allow the idle-drained request.
+        self.db.execute(
+            "UPDATE agent_registry SET lease_owner=NULL,"
+            " lease_expires_at=NULL WHERE name=%s", (worker,))
+        self.assertEqual(self.tick(), "draining")
+        self.reading()
+        self.once(now=time.time() + 1)
+        self.assertEqual(self.request("draining")["status"], "done")
+        self.assertEqual(self.request("idle-drained")["status"], "pending")
+
+        # 3. the stop evidence still sees the passive mail but no longer
+        #    counts it as work: the VM halts and the control settles.
+        self.assertEqual(self.tick(), "stop prepared")
+        self.assertEqual(self.tick(), "halt prepared")
+        self.assertEqual(self.tick(), "halt sent")
+        self.provider.state.return_value = "stopped in place"
+        self.assertEqual(self.tick(), "halt proven")
+        self.assertEqual(self.tick(), "archiving")
+        self.provider.state.return_value = "stopped"
+        self.assertEqual(self.tick(), "stopped")
+        self.assertEqual(self.request("idle-drained")["status"], "done")
+        self.assertEqual(self.control()["release_state"], "idle-drained")
+        self.assertFalse(self.control()["claims_open"])
 
 
 class WakeCausesTest(unittest.TestCase):
