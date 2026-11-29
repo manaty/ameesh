@@ -56,14 +56,46 @@ class EngineDocOnlyTickTest(unittest.TestCase):
 
     def test_a_packet_that_owes_runs_still_waits_for_its_event(self):
         engine = self.make(owes=True)
-        self.assertEqual(engine.step(3600)["result"], "ci")
+        outcome = engine.step(3600)
+        self.assertEqual(outcome["result"], "ci")
+        self.assertNotIn("recheck", outcome)
         self.assertEqual(self.ports.reads, 0)
         self.assertEqual(self.ports.document["phase"], "ci")
 
-    def test_an_unreadable_owed_set_keeps_the_old_wait(self):
+    def test_an_unreadable_owed_set_asks_a_short_recheck(self):
+        """B cx2 #237798 : une lecture impossible ne garantit aucun réveil."""
         engine = self.make(owes=train.TrainError("clone without the head"))
-        self.assertEqual(engine.step(3600)["result"], "ci")
+        outcome = engine.step(3600)
+        self.assertEqual(outcome["result"], "ci")
+        self.assertIs(outcome.get("recheck"), True)
         self.assertEqual(self.ports.reads, 0)
+        # La lecture revenue, la passe suivante conclut sans dispatch nouveau.
+        self.ports.owes = False
+        self.assertEqual(engine.step(3660)["result"], "landed")
+        self.assertEqual([e[0] for e in self.ports.effects], ["publish", "ci", "promote"])
+
+    def test_an_uncertain_dispatch_without_runs_owed_asks_a_recheck(self):
+        engine = self.make()
+
+        def refuse(plan):
+            raise train.TrainError("API rate limit exceeded")
+
+        self.ports.start_ci = refuse
+        outcome = engine.step(3600)
+        self.assertEqual(outcome["result"], "ci-uncertain", outcome)
+        self.assertIs(outcome.get("recheck"), True)
+        self.assertEqual(engine.step(3660)["result"], "landed")
+
+    def test_an_uncertain_dispatch_with_runs_owed_waits_for_its_event(self):
+        engine = self.make(owes=True)
+
+        def refuse(plan):
+            raise train.TrainError("dispatch uncertain")
+
+        self.ports.start_ci = refuse
+        outcome = engine.step(3600)
+        self.assertEqual(outcome["result"], "ci-uncertain", outcome)
+        self.assertNotIn("recheck", outcome)
 
     def test_a_transient_read_error_asks_a_short_recheck(self):
         engine = self.make()
