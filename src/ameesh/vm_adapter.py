@@ -252,9 +252,6 @@ def enrollment(value, *, local_host=None):
                     or not Path(argv[0]).is_absolute()):
                 raise Refused('fixed absolute operator commands required')
         ZoneInfo(target.get('timezone', 'UTC'))
-        for window in target.get('release_windows', []):
-            if not isinstance(window, str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', window):
-                raise Refused('invalid release window')
     return value
 
 
@@ -453,7 +450,7 @@ def run_probe(argv, timeout, *, pending=False):
 def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, target,
              ci=None, startable=()):
     """Only necessary capacity: immediate work, scheduled wake, CI queue,
-    enrolled release, or a startable unassigned lot (#8419)."""
+    or a startable unassigned lot (#8419)."""
     if host in holds:
         return False
     # #8031: a job the measured CI queue holds on labels this host's runners

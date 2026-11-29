@@ -297,37 +297,5 @@ class WakeCausesTest(unittest.TestCase):
         self.assertTrue(due(control=dict(control, return_ts=now + 60)))  # return_ts
 
 
-class ReleaseWindowWakeTest(unittest.TestCase):
-    """#8499: the scheduled release window stays a wake cause, at a fixed hour.
-
-    `wake_due` asks a drained host back when a configured release window
-    (11:00/23:00 Paris on the enrolled cards) falls inside the wake horizon.
-    That wall clock is what `PermanentCycleTest` must not inherit; pinning it
-    here keeps the rule covered without making the cycle depend on the run
-    hour.
-    """
-
-    # 2026-11-28 21:45Z = 22:45 Paris, exactly 15 min before the 23:00 window.
-    NOW = datetime(2026, 11, 28, 21, 45, tzinfo=timezone.utc).timestamp()
-
-    def due(self, *, now, windows):
-        control = dict(host=HOST, mode="draining", automatic=True,
-                       claims_open=False, return_ts=None)
-        row = dict(name="worker", host=HOST, admitted_hosts=[HOST],
-                   releve="hote", mode="execute", status="idle",
-                   actionable_lots=0, unread=0, urgent_unread=0,
-                   has_pending_prompt=False, restart_requested_ts=None)
-        target = dict(TARGET, probe_agent="probe-ag3", release_windows=windows)
-        return vm.wake_due(HOST, control, [row], [], {HOST: control}, {},
-                           now=now, horizon=900, target=target)
-
-    def test_release_window_wakes_within_horizon_and_only_then(self):
-        self.assertTrue(self.due(now=self.NOW, windows=["23:00"]))
-        # one second earlier the window is 15 min 1 s away: out of horizon.
-        self.assertFalse(self.due(now=self.NOW - 1, windows=["23:00"]))
-        # witness: the same hour with no configured cutoff is no wake.
-        self.assertFalse(self.due(now=self.NOW, windows=[]))
-
-
 if __name__ == "__main__":
     unittest.main()
