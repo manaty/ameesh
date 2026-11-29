@@ -150,7 +150,9 @@ qui rejoue la ci-full ordinaire sur le même porteur, passe par le même chemin
 et la même borne. Une recomposition qui a publié une tête — ou l'a publiée
 puis retirée — n'est jamais lue comme « rien composé » : l'abandon du porteur
 exige la preuve que la branche porte encore sa tête de départ ; à défaut, il
-reste ouvert et un agent lit (#6561).
+reste ouvert et un agent lit (#6561). Un retrait qui n'a rien publié — première
+composition, base « », branche absente et lisible — reste « rien composé »
+(#8525 : les contrats peuvent retirer la seule unité avant toute poussée).
 
 **Porteur clos** (#8290, h-20261126-01) : un porteur clos (abandonné,
 remplacé, livré) n'est jamais recomposé, poussé ni armé. `attempt` relit son
@@ -268,7 +270,8 @@ MARK_TARGET = MARK + "cible avancée avant tests "
 MARK_PUBLISHED = MARK + "tête publiée, abandon refusé "
 #: #6561 : les sorties de `paquet-auto` qui n'ont composé aucune unité sans
 #: publier. « aucune unité après recomposition » n'en fait pas partie : une
-#: composition a été enregistrée, puis toutes ses unités retirées.
+#: composition a été enregistrée, puis toutes ses unités retirées (elle n'est
+#: « rien composé » que si aucune tête n'a été publiée, #8525).
 EMPTY_COMPOSITION_RE = re.compile(
     r"^(aucun lot prêt|aucune unité composée)", re.MULTILINE)
 WITHDRAWN_COMPOSITION_RE = re.compile(
@@ -1989,7 +1992,13 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         # L'abandon (annulation des runs, clôture du porteur) exige la preuve
         # qu'aucune tête neuve n'est publiée sur la branche : elle doit porter
         # encore la tête de départ. Une lecture impossible ne prouve rien.
-        if withdrawn is not None or head != this.base:
+        # #8525 : un retrait avant toute publication (première composition,
+        # base « », branche absente et lisible) n'a publié aucune tête : il est
+        # « rien composé » comme une composition vide. Le refus de #6561 reste
+        # pour une base non vide, une tête différente ou une lecture
+        # impossible (None).
+        unpublished = head == this.base == ""
+        if (withdrawn is not None and not unpublished) or head != this.base:
             where = ("tête %s sur la branche" % head[:12] if head
                      else "aucune tête lisible sur la branche")
             ctx.note(carrier, "%s%s n=%d tête=%s\n\n%s" % (

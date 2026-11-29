@@ -147,10 +147,18 @@ def open_packet_members(db, ids) -> set[int]:
 # `items` is a trusted SQL relation name, like `alias`, never user input.
 # A snapshot may supply a CTE containing all non-terminal lots; the canonical
 # predicates below still decide which of those lots occupy an individual app.
+def _depends_on_sql(item: str, target: str, *, items: str = "work_items") -> str:
+    """#8524 : « `item` dépend de `target` », directement ou par une chaîne de
+    prérequis encore bloquants (import paresseux, #7808)."""
+    from ....storage.postgres.work_dependencies import depends_on_sql
+    return depends_on_sql(item, target, items=items)
+
+
 def overlap_rows_sql(alias: str, *, items: str = "work_items",
                      start_on: bool = False,
                      blocking_only: bool = False,
-                     human_wait_ids=()) -> str:
+                     human_wait_ids=(),
+                     ignore_dependents: bool = True) -> str:
     """Les paires (chemin du lot `alias`, chemin d'un lot occupant du même
     dépôt) qui se chevauchent — corps de `overlapping` et de la garde.
 
@@ -168,7 +176,12 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
 
     #7758 : un occupant exempté (`exempt_sql` : véhicule de paquet, décision,
     découpage) n'occupe rien ; un véhicule n'a pas de delta propre, ses
-    membres sont comptés chacun."""
+    membres sont comptés chacun.
+
+    #8524 : `ignore_dependents` (défaut de la garde) écarte un occupant qui
+    dépend du lot `alias` : il ne peut pas libérer son empreinte avant que le
+    lot ne démarre (cycle dépendance–empreinte). L'affichage
+    (`overlapping`) le garde visible et passe False."""
     rows = ("SELECT o.id, o.state, o.assignee, mine.path, theirs.path AS other_path,"
             "       " + start_on_sql(alias, "o") + " AS start_on,"
             "       (SELECT m.sha FROM work_item_milestones m"
@@ -197,6 +210,9 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
             "   AND NOT " + exempt_sql("o") +
             "   AND NOT " + _SHARED.format(app=alias + ".app", p="mine") +
             "   AND NOT " + _SHARED.format(app=alias + ".app", p="theirs"))
+    if ignore_dependents:
+        # #8524 : le détenteur qui attend le lot ne le retient pas.
+        rows += "   AND NOT " + _depends_on_sql("o.id", alias + ".id", items=items)
     if start_on:
         rows += "   AND NOT " + start_on_sql(alias, "o")
     if blocking_only:
@@ -209,7 +225,8 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
 def overlap_exists_sql(alias: str, *, items: str = "work_items",
                        start_on: bool = False,
                        blocking_only: bool = False,
-                       human_wait_ids=()) -> str:
+                       human_wait_ids=(),
+                       ignore_dependents: bool = True) -> str:
     """Vrai si le lot `alias` chevauche un lot occupant de son dépôt.
 
     `unassigned_lots` (sélection) et `_assign_locked` (sous le verrou du
@@ -217,10 +234,12 @@ def overlap_exists_sql(alias: str, *, items: str = "work_items",
     ignore les occupants validés dont le lot déclare la dépendance (#7760).
     `blocking_only=True` (: #7940) applique la garde de démarrage : une
     attente humaine de plus de 24 h (`human_wait_ids`, lue par
-    `planned_waits.human_waits`) ne retient plus."""
+    `planned_waits.human_waits`) ne retient plus. `ignore_dependents=False`
+    garde la paire visible pour l'affichage (#8524)."""
     return "EXISTS (" + overlap_rows_sql(
         alias, items=items, start_on=start_on, blocking_only=blocking_only,
-        human_wait_ids=human_wait_ids) + ")"
+        human_wait_ids=human_wait_ids,
+        ignore_dependents=ignore_dependents) + ")"
 
 
 #: #4667 : un véhicule de paquet (`integration/**`) n'a pas de delta propre ;
@@ -398,7 +417,10 @@ class WorkFootprints(DevDomain, Contract):
         from .... import planned_waits
         rows = self.db.query(
             "SELECT DISTINCT x.* FROM work_items c, LATERAL ("
-            + overlap_rows_sql("c") + ") x WHERE c.id = %s ORDER BY x.id, x.path",
+            # #8524 : l'affichage garde la paire visible même quand le
+            # détenteur dépend du lot ; seule la garde l'écarte.
+            + overlap_rows_sql("c", ignore_dependents=False)
+            + ") x WHERE c.id = %s ORDER BY x.id, x.path",
             (int(item_id),))
         waits = planned_waits.human_waits(
             self.db, [int(row["id"]) for row in rows])

@@ -1246,7 +1246,12 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
     Les empreintes de tous les lots ouverts sont lues une fois (le lot retenu
     comme ses occupants) ; `slo.footprint_blockers` applique la règle de la
     garde. Un lot retenu n'est pas démarrable : `work assign` le refuse, et
-    `split_startable` le range avec son bloqueur."""
+    `split_startable` le range avec son bloqueur.
+
+    #8524 : les arêtes de dépendance de TOUS les lots sont lues, pas seulement
+    celles des lots en attente : c'est un occupant (le détenteur d'empreinte)
+    qui peut dépendre du lot retenu, et cette chaîne peut passer par un
+    troisième lot."""
     from . import slo
     if not waiting_lots:
         return {}
@@ -1257,16 +1262,22 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
         paths.setdefault(int(row["work_item_id"]), []).append(str(row["path"]))
     # #7760 : les dépendances déclarées sur un lot validé permettent de
     # démarrer sur sa tête gelée ; le prérequis ne retient plus le démarrage.
-    # Une lecture en panne ne devine pas d'exception : les bloquants restent.
+    # #8524 : le graphe complet sert aussi à écarter un détenteur qui dépend
+    # du lot retenu (cycle dépendance–empreinte). Une lecture en panne ne
+    # devine pas d'exception : les bloquants restent.
+    dependencies: dict = {}
     declared: dict = {}
     try:
         edges = getattr(store, "work_dependencies", None)
         if edges is not None:
-            for edge in edges.for_items([int(lot["id"]) for lot in waiting_lots]):
-                if (edge or {}).get("start_on"):
-                    declared.setdefault(int(edge["work_item_id"]), set()).add(
-                        int(edge["blocker_id"]))
+            waiting_ids = {int(lot["id"]) for lot in waiting_lots}
+            for edge in edges.for_items([int(lot["id"]) for lot in lots]):
+                item_id = int(edge["work_item_id"])
+                dependencies.setdefault(item_id, []).append(edge)
+                if (edge or {}).get("start_on") and item_id in waiting_ids:
+                    declared.setdefault(item_id, set()).add(int(edge["blocker_id"]))
     except Exception:  # noqa: BLE001 — lecture en panne : garde inchangée
+        dependencies = {}
         declared = {}
     # #4818 : chemins partagés et plafond de lots en vol de chaque dépôt
     from . import work_footprints
@@ -1275,7 +1286,8 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
     out: dict = {}
     for lot in waiting_lots:
         blockers = slo.footprint_blockers(
-            lot, lots, paths, policies, declared.get(int(lot["id"]), ()))
+            lot, lots, paths, policies, declared.get(int(lot["id"]), ()),
+            dependencies=dependencies)
         if blockers:
             out[int(lot["id"])] = blockers
     return out

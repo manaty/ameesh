@@ -462,7 +462,8 @@ class Passage:
                         % result.get("error"), incident)
             return
         body = ("Train %s (%s) : incident train-object-missing, plan %s.\n%s\n"
-                "Le plan reste en draining et tient la cible. Vérifier la référence "
+                "Le plan tient la cible ; consulter sa phase avec la commande ci-dessous. "
+                "Vérifier la référence "
                 "integration/train-* du plan à la forge et le clone du train de ce "
                 "runner (%s), puis débloquer ou abandonner le plan "
                 "(python -m ameesh.train_cli --project %s show)."
