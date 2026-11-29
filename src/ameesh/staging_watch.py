@@ -1218,6 +1218,26 @@ def executor_ticks(db) -> dict:
     return out
 
 
+def vm_adapter_descends(repos):
+    """Resolve worker venv commit prefixes in the same clone proving ancestry."""
+    from . import canon
+    def descends(ancestor, descendant):
+        import re
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12,64}", value)
+                   for value in (ancestor, descendant)):
+            return False
+        for repo in repos:
+            try:
+                a = canon.git_commit(repo, ancestor)
+                b = canon.git_commit(repo, descendant)
+                if a and b and canon.git_contains(repo, a, b):
+                    return True
+            except canon.GitError:
+                continue
+        return False
+    return descends
+
+
 def vm_adapter_status(tick, sha, canon_ref, *, now, descends=None):
     """#8547: worker evidence, shared by the alert and every staging report.
 
@@ -1260,7 +1280,7 @@ def vm_adapter_report(db, *, cfg, sha, now):
         vm_adapter.WORKER_TICK_EVENT, 60, 1, object='vm-adapter:worker')
     return vm_adapter_status(ticks[0] if ticks else None, sha,
                              staging_executor.canon_commit(cfg), now=now,
-                             descends=git_descends(ancestry_repos(cfg)))
+                             descends=vm_adapter_descends(ancestry_repos(cfg)))
 
 
 def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None):
@@ -1291,7 +1311,7 @@ def vm_adapter_alerts(db, *, cfg, now):
     attested = events.latest_type(release_cutoff.STAGING_EVENT, 60, LIMIT)
     return vm_adapter_findings(ticks[0] if ticks else None, attested,
                                staging_executor.canon_commit(cfg), now=now,
-                               descends=git_descends(ancestry_repos(cfg)))
+                               descends=vm_adapter_descends(ancestry_repos(cfg)))
 
 
 def executor_alerts(db, *, now: float, cfg) -> list[dict]:

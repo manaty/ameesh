@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import contextlib
 import io
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
-from ameesh import alert_briefs, exploitation, notify, staging_watch, vm_adapter
+from ameesh import alert_briefs, events, exploitation, notify, staging_watch, vm_adapter
 from tests.test_1323_actif import charger_actif
 
 
@@ -22,6 +24,32 @@ class WorkerDriftTest(unittest.TestCase):
     def findings(self, evidence, **kwargs):
         return staging_watch.vm_adapter_findings(
             evidence, [{'id': 1, 'data': {'sha': SHA}}], 'same', now=NOW, **kwargs)
+
+    def test_event_type_passes_record_validation(self):
+        store = mock.Mock()
+        with mock.patch.object(events.storage, 'of', return_value=store):
+            events.record(mock.Mock(), vm_adapter.WORKER_TICK_EVENT, 'vm-adapter:worker')
+        self.assertIn(vm_adapter.WORKER_TICK_EVENT, events.TYPES)
+        store.events.record.assert_called_once()
+
+    def test_ahead_venv_prefix_with_real_git_history(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(['git', '-C', repo, *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            git('commit', '--allow-empty', '-m', 'staging')
+            old = git('rev-parse', 'HEAD')
+            git('commit', '--allow-empty', '-m', 'worker')
+            new = git('rev-parse', 'HEAD')
+            descends = staging_watch.vm_adapter_descends([repo])
+            evidence = tick(venv='venv-' + new[:12], running_venv='venv-' + new[:12])
+            self.assertEqual('rattrape', staging_watch.vm_adapter_status(
+                evidence, old, 'same', now=NOW, descends=descends)['state'])
+            self.assertFalse(descends(new, old[:12]))
+            self.assertFalse(descends(old, 'f' * 12))
 
     def test_runtime_and_canon_drift_are_visible(self):
         alert, = self.findings(tick(running_venv='venv-123456789abc', canon_ref='old'))
@@ -113,7 +141,7 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertIn('vm_adapter_drift', notify.TYPE_LABELS)
         alert, = self.findings(None)
         self.assertTrue(exploitation._resolution_unobservable(
-            alert, ['vm_adapter.worker_tick'], mock.Mock()))
+            alert, ['vmadapter.worker'], mock.Mock()))
 
     def test_unavailable_report_is_deferred(self):
         actif = charger_actif()

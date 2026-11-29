@@ -70,7 +70,7 @@ class Refused(ValueError):
     pass
 
 
-WORKER_TICK_EVENT = 'vm_adapter.worker_tick'
+WORKER_TICK_EVENT = 'vmadapter.worker'
 # Snapshot before an installation link can move while this tick is running.
 RUNNING_VENV = os.path.basename(os.path.realpath(sys.prefix))
 

@@ -58,6 +58,7 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
   pilot.gesture        an elected pilot's gesture (merge, queue, assign,
                        packet, decision, or the drill's no-op canary), in the
                        transaction of its lease check
+  vmadapter.worker     VM adapter worker tick and runtime evidence (#8547)
   staging.attested     a complete staging sequence, its active hosts and its
                        commit (no table: written by `actif.py`, #3981)
   staging.sequence     bounded progress snapshot and fixed deadline, written
@@ -131,7 +132,7 @@ from . import storage
 
 CHANNEL = "ameesh_events"
 TYPES = ("lot.updated", "turn.started", "turn.ended", "turn.stages",
-         "turn.context", "agent.updated",
+         "turn.context", "vmadapter.worker", "agent.updated",
          "agent.moved", "agent.attach", "agent.tools", "agent.read",
          "host.memory_unavailable",
          "cost.recorded", "thread.entry", "decision.created", "decision.closed",

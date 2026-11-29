@@ -2895,7 +2895,7 @@ class Notifier:
                 continue
             observer = entry["alert"].get("observation_host")
             if (entry["alert"].get("type") == "vm_adapter_drift"
-                    and "vm_adapter.worker_tick" in unreadable):
+                    and "vmadapter.worker" in unreadable):
                 continue
             if (entry["alert"].get("type") == "staging_interrupted"
                     and "staging.sequence" in unreadable):
@@ -3982,7 +3982,7 @@ class Notifier:
         for key in list(sent):
             if key not in alive:
                 entry = sent[key]
-                if entry.get("type") == "vm_adapter_drift" and "vm_adapter.worker_tick" in unreadable:
+                if entry.get("type") == "vm_adapter_drift" and "vmadapter.worker" in unreadable:
                     continue
                 if entry.get("type") == "staging_interrupted" and "staging.sequence" in unreadable:
                     continue
