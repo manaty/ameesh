@@ -86,6 +86,15 @@ def _lines(rows) -> str:
     return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
 
 
+def _body_list(rows, argv) -> str:
+    """Le corps d'une lecture de liste : JSON par ligne pour `--jq`, un tableau
+    JSON pour `gh api -i` (le client partagé lit le corps entier, #8546)."""
+    rows = list(rows)
+    if "-i" in argv:
+        return json.dumps(rows, ensure_ascii=False)
+    return _lines(rows)
+
+
 def _issue_out(issue: dict) -> dict:
     out = copy.deepcopy(issue)
     out["labels"] = [{"name": n} for n in issue.get("labels", [])]
@@ -156,7 +165,7 @@ def handle(state: dict, argv: list, stdin: str | None = None) -> tuple[int, str,
                          "head": {"ref": pr.get("headRefName") or "", "repo": head_repo},
                          "base": {"repo": {"full_name": name}},
                          "body": pr.get("body") or "", "html_url": pr.get("url") or ""})
-        return 0, _lines(rows), ""
+        return 0, _body_list(rows, argv), ""
     match = re.fullmatch(r"repos/([^/]+/[^/]+)/(labels|issues)(?:/(\d+))?"
                          r"(?:/(sub_issues|sub_issue|comments))?", route)
     if not match:
@@ -170,10 +179,10 @@ def handle(state: dict, argv: list, stdin: str | None = None) -> tuple[int, str,
             repo["comments"].setdefault(str(number), []).append(body.get("body", ""))
             return 0, json.dumps({"id": 1, "body": body.get("body", "")}), ""
         if method == "GET":
-            return 0, _lines({"body": b} for b in repo["comments"].get(str(number), [])), ""
+            return 0, _body_list(({"body": b} for b in repo["comments"].get(str(number), [])), argv), ""
     if kind == "labels":
         if method == "GET":
-            return 0, _lines({"name": n} for n in repo["labels"]), ""
+            return 0, _body_list(({"name": n} for n in repo["labels"]), argv), ""
         if method == "POST":
             if body["name"] in repo["labels"]:
                 return 1, "", "gh: Validation Failed (HTTP 422)"
@@ -187,7 +196,7 @@ def handle(state: dict, argv: list, stdin: str | None = None) -> tuple[int, str,
             label = params.get("labels")
             rows = [_issue_out(i) for i in repo["issues"]
                     if not label or label in i.get("labels", [])]
-            return 0, _lines(rows), ""
+            return 0, _body_list(rows, argv), ""
         if method == "POST":
             n = repo["next"]
             repo["next"] = n + 1
@@ -220,7 +229,7 @@ def handle(state: dict, argv: list, stdin: str | None = None) -> tuple[int, str,
             return 1, "", "gh: Not Found (HTTP 404)"
         children = repo["sub_issues"].setdefault(str(number), [])
         if sub == "sub_issues" and method == "GET":
-            return 0, _lines(_issue_out(by_id[c]) for c in children if c in by_id), ""
+            return 0, _body_list((_issue_out(by_id[c]) for c in children if c in by_id), argv), ""
         if sub == "sub_issues" and method == "POST":
             child = int(body["sub_issue_id"])
             for other in repo["sub_issues"].values():
