@@ -44,11 +44,14 @@ guest gate never decides alone. A database without the lifecycle table (older
 schema) has no return to read and lets the run through. The read is bounded
 by [`LIFECYCLE_CONNECT_TIMEOUT_S`].
 
-The deciding read is made under the per-host guest lock
-(`host_lifecycle.guest_lock_key`), held for the whole job: a return that won
-the lock before the job makes it refuse, and a job that won makes the drain
-defer until the job ends. A host flipping to `returning` between the early
-read and the start cannot slip through.
+The deciding read is made under the shared per-host guest lock
+(`host_lifecycle.guest_lock_key`), held and supervised for the whole job: a
+return that won the lock before the job makes it refuse, and jobs that won
+make the drain defer until they end. Several guest jobs share the host's
+slots. A host flipping to `returning` between the early read and the start
+cannot slip through; if the lock session is lost, the admission is proven
+again with a fresh read, or the job is cancelled on the VM — never left
+running without the lock.
 
 `--timeout` bounds the guest job from its slot; it does not bound the
 client's wait for a slot, the transport or the snapshot. `--wait-timeout`
@@ -88,10 +91,15 @@ PUT_TIMEOUT_S = 1800.0
 #: answers in tens of milliseconds, and a host whose state cannot be proven
 #: open must not receive a job during a return or a drain.
 LIFECYCLE_CONNECT_TIMEOUT_S = 3.0
-#: #8553: per-host guest admission lock, held transaction-scoped for the whole
-#: guest job; `host_lifecycle.drain` takes the same key
-#: (`host_lifecycle.guest_lock_key`) before it withdraws the host, so a return
-#: waits for a guest job and a job never starts under one.
+#: #8553: per-host guest admission lock, shared for the whole guest job and
+#: taken exclusively by `host_lifecycle.drain`
+#: (`host_lifecycle.guest_lock_key`): several guest jobs fit the lending
+#: host's slots, and a return waits for all of them.
+#: #8553: the lock session is pinged at this interval; a lost connection is
+#: re-admitted (a transient blip must not kill a suite) or, when eligibility
+#: cannot be proven again, the job is cancelled on the VM (never left running
+#: without the lock).
+GUEST_LOCK_POLL_S = 0.5
 #: #8553: eligibility cannot be proven — a mediated backend's closed contract
 #: only serves `host_lifecycle.claims_open`, forced to the executor's own host,
 #: so the lending host's row is out of reach: the host is refused and the job
@@ -216,24 +224,49 @@ def _lifecycle_refusal(host: str) -> str:
 
 
 class _GuestAdmission:
-    """#8553: hold the per-host guest lock for the whole guest job.
+    """#8553: share the per-host guest lock for the whole guest job.
 
-    `host_lifecycle.drain` takes the same advisory key before it withdraws a
-    host. The final eligibility read happens *inside* the lock: a drain that
-    won makes it refuse, a job that won makes the drain defer until the job
-    ends. The transaction is scoped to this process: a dead client releases it
-    with its connection, and the guest shell cancels a job whose session is
-    gone. Only this session disables the server's
-    `idle_in_transaction_session_timeout`, since the transaction stays idle for
-    the job's whole length.
+    The lock is **shared** (`pg_try_advisory_xact_lock_shared`): several
+    guest jobs fit in the lending host's slots, as the VM shell already
+    admits them. `host_lifecycle.drain` takes the same key **exclusive**, so
+    a return waits for every guest job and no job starts under one.
+
+    The deciding eligibility read happens *inside* the lock: a drain that won
+    makes it refuse, a job that won makes the drain defer. The lock session
+    is supervised ([`GUEST_LOCK_POLL_S`]): a lost connection is first
+    re-admitted (new shared lock + fresh read), which heals a transient blip
+    without touching the job; when eligibility cannot be proven again, the
+    job is cancelled on the VM and the client exits without a local rerun —
+    a guest job never keeps running without the lock.
     """
 
-    def __init__(self, host: str):
+    def __init__(self, host: str, *, remote=None, state: dict | None = None):
         self.host = host
+        self.remote = remote
+        self.state = state if state is not None else {}
+        self.lost = False
+        self.lost_reason = ""
+        self._pid = 0
         self._conn = None
         self._tx = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._mutex = threading.Lock()
+
+    def backend_pid(self) -> int:
+        """The locking session (test witness: cut this backend)."""
+        return self._pid
 
     def __enter__(self) -> str:
+        refusal = self._admit()
+        if refusal:
+            return refusal
+        self._thread = threading.Thread(target=self._watch, daemon=True,
+                                        name="guest-admission")
+        self._thread.start()
+        return ""
+
+    def _admit(self) -> str:
         try:
             import dataclasses
 
@@ -246,49 +279,99 @@ class _GuestAdmission:
                             or LIFECYCLE_CONNECT_TIMEOUT_S)
             cfg = dataclasses.replace(
                 cfg, connect_timeout=max(1.0, min(timeout, LIFECYCLE_CONNECT_TIMEOUT_S)))
-            self._conn = db_mod.connect(cfg, writer=False)
-            if storage.is_remote(self._conn):
-                self._close()
-                return LIFECYCLE_UNPROVEN
-            self._tx = self._conn.transaction()
-            tx = self._tx.__enter__()
-            # `set_config(..., true)` rather than `SET LOCAL`: the psql driver
-            # sends every read as a JSON subquery, which only accepts SELECT.
-            tx.query("SELECT set_config("
-                     "'idle_in_transaction_session_timeout', '0', true)")
-            rows = tx.query(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok",
-                (host_lifecycle.guest_lock_key(self.host),))
-            if not rows or not rows[0].get("ok"):
-                # A drain (or another admission) holds the host: do not start.
-                self._close()
-                return LIFECYCLE_UNPROVEN
-            refusal = _control_refusal(tx, self.host)
-            if refusal:
-                self._close()
-                return refusal
+            conn = db_mod.connect(cfg, writer=False)
+            try:
+                if storage.is_remote(conn):
+                    conn.close()
+                    return LIFECYCLE_UNPROVEN
+                txm = conn.transaction()
+                tx = txm.__enter__()
+                # `set_config(..., true)` rather than `SET LOCAL`: the psql
+                # driver sends every read as a JSON subquery, which only
+                # accepts SELECT.
+                tx.query("SELECT set_config("
+                         "'idle_in_transaction_session_timeout', '0', true)")
+                rows = tx.query(
+                    "SELECT pg_backend_pid() AS pid, "
+                    "pg_try_advisory_xact_lock_shared("
+                    "hashtextextended(%s,0)) AS ok",
+                    (host_lifecycle.guest_lock_key(self.host),))
+                if not rows or not rows[0].get("ok"):
+                    # A drain holds the host exclusively: do not start.
+                    txm.__exit__(None, None, None)
+                    conn.close()
+                    return LIFECYCLE_UNPROVEN
+                refusal = _control_refusal(tx, self.host)
+                if refusal:
+                    txm.__exit__(None, None, None)
+                    conn.close()
+                    return refusal
+            except BaseException:
+                conn.close()
+                raise
+            with self._mutex:
+                self._conn, self._tx = conn, txm
+                self._pid = int(rows[0]["pid"])
             return ""
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - unproven, never a silent pass
-            self._close()
             return LIFECYCLE_UNREADABLE + _one_line(
                 str(exc) or type(exc).__name__)
 
+    def _watch(self) -> None:
+        while not self._stop.wait(GUEST_LOCK_POLL_S):
+            tx = self._tx
+            if tx is None:
+                return
+            try:
+                tx.query("SELECT 1")
+                continue
+            except Exception:  # noqa: BLE001 - a dead lock session says nothing else
+                pass
+            refusal = self._readmit()
+            if not refusal:
+                continue
+            self._abandon(refusal)
+            return
+
+    def _readmit(self) -> str:
+        self._close()
+        return self._admit()
+
+    def _abandon(self, refusal: str) -> None:
+        self.lost_reason = refusal
+        self.lost = True
+        job = (self.state or {}).get("job")
+        if job and self.remote is not None:
+            # Cancel before this point is read as a free host: a drain
+            # attempted after it must find no live job.
+            self.state["cancel_sent"] = job
+            try:
+                self.remote.cancel(job, timeout=CALL_TIMEOUT_S)
+            except Exception:  # noqa: BLE001 - run_remote also closes the session
+                pass
+        self._close()
+
     def __exit__(self, *_exc) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
         self._close()
 
     def _close(self) -> None:
-        if self._tx is not None:
+        with self._mutex:
+            tx, self._tx = self._tx, None
+            conn, self._conn = self._conn, None
+        if tx is not None:
             try:
-                self._tx.__exit__(None, None, None)
+                tx.__exit__(None, None, None)
             except Exception:  # noqa: BLE001 - the job already ran; the connection unlocks
                 pass
-            self._tx = None
-        if self._conn is not None:
+        if conn is not None:
             try:
-                self._conn.close()
+                conn.close()
             except Exception:  # noqa: BLE001
                 pass
-            self._conn = None
 
 
 def _git(repo: str, *args: str, env: dict | None = None, input: str | None = None,
@@ -482,7 +565,9 @@ def push(remote: Remote, top: str, repo: str, snap: str, *,
 
 def run_remote(remote: Remote, words: list[str], *,
                deadline: float | None = None,
-               wait_budget: float = 0.0) -> tuple[int, dict | None, str | None]:
+               wait_budget: float = 0.0,
+               guard=None,
+               job_state: dict | None = None) -> tuple[int, dict | None, str | None]:
     """Runs `run …` on the VM: stdout passes through, stderr too except the
     protocol lines. Returns (ssh exit code, result object or None, job id
     or None).
@@ -491,6 +576,10 @@ def run_remote(remote: Remote, words: list[str], *,
     push (slot, transport): at the deadline the job is cancelled on the VM,
     the session is closed, and a `timeout` result is returned when none
     arrived. `wait_budget` only labels that budget in the note.
+
+    `guard` (#8553) is the guest admission; `job_state` shares the parsed job
+    id with it. When `guard.lost` is set, the job is cancelled and reported
+    as `guard-lost` — the caller never reruns it locally.
     """
     # the command's stderr shares the stream: only lines tagged with the
     # session's nonce are protocol, a look-alike printed by the command is
@@ -520,6 +609,8 @@ def run_remote(remote: Remote, words: list[str], *,
             kind, _, rest = line[len(tag):].rstrip("\n").partition(" ")
             if kind == "job":
                 state["job"] = rest
+                if job_state is not None:
+                    job_state["job"] = rest
             elif kind == "result":
                 try:
                     result = json.loads(rest)
@@ -562,6 +653,18 @@ def run_remote(remote: Remote, words: list[str], *,
                     _note("the session to %s did not end after the result: closed"
                           % remote.host)
                     return finish(0)
+            if guard is not None and getattr(guard, "lost", False):
+                shared = state if job_state is None else job_state
+                shared["guard_lost"] = True
+                job = state["job"]
+                _note("guest lock lost (%s): cancelling job %s"
+                      % (getattr(guard, "lost_reason", "") or "unproven",
+                         job or "?"))
+                if job and shared.get("cancel_sent") != job:
+                    shared["cancel_sent"] = job
+                    remote.cancel(job, timeout=CALL_TIMEOUT_S)
+                proc.send_signal(signal.SIGTERM)
+                return finish(RESULT_GRACE_S)
             if deadline is not None and time.monotonic() >= deadline:
                 state["timed_out"] = True
                 if state["job"]:
@@ -591,6 +694,14 @@ def run_remote(remote: Remote, words: list[str], *,
         # it is a timeout, not a green run that outlived its budget.
         result = {"outcome": "timeout", "job": state["job"],
                   "reason": "no result within %ds; job cancelled" % int(wait_budget)}
+    lost = guard is not None and getattr(guard, "lost", False)
+    if job_state is not None and job_state.get("guard_lost"):
+        lost = True
+    if lost:
+        # the lock was lost: the job has been cancelled, whatever the shell
+        # answers afterwards; a guest job never outlives its admission.
+        result = {"outcome": "guard-lost", "job": state["job"],
+                  "reason": "guest lock lost; job cancelled"}
     return rc, result, state["job"]
 
 
@@ -656,18 +767,21 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
     for item in opts["env"]:
         words += ["--env", item]
     # #8553: the first read above is only an early refusal. The final one is
-    # inside the per-host guest lock: a drain that won before us makes it
-    # refuse, a job that wins makes the drain defer until the job ends. The
-    # lock is released before any local fallback runs.
-    with _GuestAdmission(host) as admission:
-        if admission:
-            refused = admission
+    # inside the shared per-host guest lock: a drain that won before us makes
+    # it refuse, a job that wins makes the drain defer until every guest job
+    # ends. The lock is released before any local fallback runs.
+    job_state: dict = {}
+    admission = _GuestAdmission(host, remote=remote, state=job_state)
+    with admission as refusal:
+        if refusal:
+            refused = refusal
             rc, result, job = 0, None, None
         else:
             refused = ""
             rc, result, job = run_remote(remote, words + ["--"] + argv,
                                          deadline=deadline,
-                                         wait_budget=opts["wait_timeout"])
+                                         wait_budget=opts["wait_timeout"],
+                                         guard=admission, job_state=job_state)
     if refused:
         if refused.startswith(LIFECYCLE_UNREADABLE):
             return fall_back("refused on %s: host %s (%s)"
@@ -685,6 +799,12 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
               % (host, rc, ", job %s cancelled" % job if job else ""))
         return EX_TEMPFAIL
     outcome = result.get("outcome")
+    if outcome == "guard-lost":
+        # the job was cancelled because its admission could not be proven
+        # again: never rerun it locally as well.
+        _note("guest lock lost on %s: %s; not rerun on this machine"
+              % (host, result.get("reason") or outcome))
+        return EX_TEMPFAIL
     if outcome == "done":
         # from the result (authenticated), not from ssh: a session closed
         # after the result has no exit code of its own

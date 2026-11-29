@@ -15,6 +15,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import io
+import os
+import subprocess
+import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -25,7 +30,7 @@ from ameesh import prevalidation_calls as calls
 from ameesh import storage
 
 from tests.test_4304_paquet_poussee_precoce import paquet_auto as auto
-from tests.test_l159b_offload import OffloadBase
+from tests.test_l159b_offload import AMEESH, OffloadBase
 from tests.support import TEST_DSN
 
 HOST = "ameesh-agents-3"
@@ -262,7 +267,7 @@ class GuestAdmissionTest(unittest.TestCase):
         conn = mock.MagicMock()
         tx = mock.MagicMock()
         conn.transaction.return_value.__enter__.return_value = tx
-        tx.query.side_effect = [[], [{"ok": lock_ok}]]
+        tx.query.side_effect = [[], [{"pid": 4242, "ok": lock_ok}]]
         lifecycle = mock.MagicMock()
         lifecycle.host_lifecycle.get.return_value = row
         if read_error is not None:
@@ -274,6 +279,9 @@ class GuestAdmissionTest(unittest.TestCase):
             mock.patch("ameesh.db.connect",
                        return_value=conn, side_effect=connect_error),
             mock.patch.object(storage, "is_remote", return_value=False),
+            # the supervision thread is the DB witness's job; unit mocks
+            # would exhaust their query side effects.
+            mock.patch.object(offload._GuestAdmission, "_watch", return_value=None),
             of_patch,
         ]
         return conn, tx, patches
@@ -289,7 +297,7 @@ class GuestAdmissionTest(unittest.TestCase):
             conn.close.assert_called_once()
             conn.transaction.return_value.__exit__.assert_called_once()
 
-    def test_a_busy_guest_lock_refuses_the_host(self):
+    def test_a_drain_holding_the_exclusive_lock_refuses_the_host(self):
         conn, _tx, patches = self.admission(lock_ok=False)
         with contextlib.ExitStack() as stack:
             for patch in patches:
@@ -308,7 +316,7 @@ class GuestAdmissionTest(unittest.TestCase):
                 stack.enter_context(patch)
             with offload._GuestAdmission(HOST) as admission:
                 self.assertEqual(admission, "returning")
-        self.assertTrue(any("pg_try_advisory_xact_lock" in str(call)
+        self.assertTrue(any("pg_try_advisory_xact_lock_shared" in str(call)
                             for call in tx.query.call_args_list))
 
     def test_a_read_failure_inside_the_lock_is_unproven_not_a_pass(self):
@@ -320,6 +328,24 @@ class GuestAdmissionTest(unittest.TestCase):
             with offload._GuestAdmission(HOST) as admission:
                 self.assertTrue(admission.startswith(offload.LIFECYCLE_UNREADABLE))
                 self.assertIn("base coupée", admission)
+
+    def test_the_admission_lock_is_shared_between_guest_jobs(self):
+        # auditeur (#238069): plusieurs invités cohabitent dans les places de
+        # l'hôte ; seul `drain` prend la clé en exclusif.
+        _conn, tx, patches = self.admission(
+            row={"mode": "available", "claims_open": True})
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with offload._GuestAdmission(HOST) as admission:
+                self.assertEqual(admission, "")
+        lock_sql = [str(call) for call in tx.query.call_args_list
+                    if "advisory" in str(call)]
+        self.assertTrue(lock_sql)
+        self.assertTrue(all("pg_try_advisory_xact_lock_shared" in sql
+                            for sql in lock_sql))
+        self.assertFalse(any("pg_try_advisory_xact_lock(" in sql
+                             for sql in lock_sql))
 
     def test_a_connect_failure_is_unproven_not_a_pass(self):
         _conn, _tx, patches = self.admission(connect_error=RuntimeError("refus"))
@@ -363,6 +389,33 @@ class AdmissionGateTest(unittest.TestCase):
         remote_run.assert_not_called()
         self.assertIn("refused on %s: host returning" % HOST, err)
         self.assertIn("running on this machine", err)
+
+    def test_a_guard_lost_job_is_not_rerun_locally(self):
+        class Admission:
+            def __enter__(self):
+                return ""
+
+            def __exit__(self, *_exc):
+                return None
+
+        opts, argv = offload.parse(["--host", HOST, "--fallback", "local", "--", "true"])
+        stderr = io.StringIO()
+        with mock.patch.object(offload, "_lifecycle_refusal", return_value=""), \
+                mock.patch.object(offload, "_GuestAdmission", return_value=Admission()), \
+                mock.patch.object(offload, "_git", return_value="/tmp/repo"), \
+                mock.patch.object(offload, "snapshot", return_value="a" * 40), \
+                mock.patch.object(offload, "Remote"), \
+                mock.patch.object(offload, "push"), \
+                mock.patch.object(offload, "run_remote",
+                                  return_value=(0, {"outcome": "guard-lost",
+                                                    "reason": "guest lock lost",
+                                                    "job": "j1"}, "j1")), \
+                mock.patch.object(offload, "run_local") as local, \
+                contextlib.redirect_stderr(stderr):
+            code = offload.cmd_run(opts, argv)
+        self.assertEqual(code, offload.EX_TEMPFAIL)
+        local.assert_not_called()
+        self.assertIn("guest lock lost on %s" % HOST, stderr.getvalue())
 
     def test_an_unreadable_admission_falls_back_with_the_cause(self):
         code, local, remote_run, err = self.run_offload(
@@ -527,6 +580,44 @@ class HostLifecycleWitnessTest(OffloadBase):
         self.assertIn("refused on %s: host returning" % self.HOST, res.stderr)
         self.assertEqual(self.journal(), [])
 
+    def test_cutting_the_lock_backend_cancels_the_job_before_the_drain(self):
+        # cx2 (#238068) : la connexion de verrou meurt pendant le job ; le job
+        # est annulé, puis le retrait peut passer — jamais l'inverse.
+        self.set_row("available", True, "busy")
+        env = self.env(self.HOST)
+        env["PGAPPNAME"] = "l8553-guest-witness"
+        proc = subprocess.Popen(
+            [AMEESH, "offload", "run", "--host", self.HOST, "--fallback", "none",
+             "--", "sh", "-c", "sleep 60"],
+            cwd=self.repo, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not self.running_jobs():
+            time.sleep(0.1)
+        self.assertTrue(self.running_jobs(), "le job invité n'a pas démarré")
+        pid = None
+        while time.monotonic() < deadline and pid is None:
+            rows = self.conn.query(
+                "SELECT pid FROM pg_stat_activity WHERE application_name=%s "
+                "AND state='idle in transaction' AND pid<>pg_backend_pid()",
+                ("l8553-guest-witness",))
+            if rows:
+                pid = rows[0]["pid"]
+            else:
+                time.sleep(0.1)
+        self.assertIsNotNone(pid, "connexion de verrou introuvable")
+        self.set_row("returning", False, "draining")
+        self.conn.query("SELECT pg_terminate_backend(%s)", (pid,))
+        _out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, offload.EX_TEMPFAIL, err)
+        self.assertIn("guest lock lost", err)
+        self.assertNotIn("running on this machine", err)
+        outcomes = [entry.get("outcome") for entry in self.journal()]
+        self.assertIn("cancelled", outcomes, outcomes)
+        row = storage.of(self.conn).host_lifecycle.drain(self.HOST, actor="test")
+        self.assertEqual(row["mode"], "draining")
+
     def test_an_available_open_host_still_gets_the_job(self):
         self.set_row("available", True, "busy")
         res = self.offload("run", "--", "sh", "-c", 'echo "$PWD"', host=self.HOST)
@@ -588,7 +679,8 @@ class GuestAdmissionWitnessTest(unittest.TestCase):
     def test_the_lock_is_held_through_the_job_and_released_after(self):
         probe = []
 
-        def job(_remote, _words, *, deadline=None, wait_budget=0.0):
+        def job(_remote, _words, *, deadline=None, wait_budget=0.0,
+                guard=None, job_state=None):
             probe.append(self.lock_free())
             return 0, {"outcome": "done", "exit": 0}, None
 
@@ -628,11 +720,91 @@ class GuestAdmissionWitnessTest(unittest.TestCase):
         self.assertIn("refused on %s: host returning" % self.HOST,
                       stderr.getvalue())
 
+    def wait_lost(self, admission, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if admission.lost:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_two_guest_admissions_share_the_host(self):
+        # auditeur (#238069) : deux invités simultanés ne s'excluent plus.
+        first = offload._GuestAdmission(self.HOST)
+        second = offload._GuestAdmission(self.HOST)
+        with mock.patch.object(config_mod, "load", return_value=self.cfg):
+            self.assertEqual(first.__enter__(), "")
+            try:
+                self.assertEqual(second.__enter__(), "")
+                try:
+                    self.assertFalse(self.lock_free(),
+                                     "l'exclusif du drain doit être bloqué")
+                finally:
+                    second.__exit__(None, None, None)
+            finally:
+                first.__exit__(None, None, None)
+        self.assertTrue(self.lock_free())
+
+    def test_an_admission_is_refused_after_a_drain(self):
+        row = storage.of(self.conn).host_lifecycle.drain(self.HOST, actor="test")
+        self.assertEqual(row["mode"], "draining")
+        admission = offload._GuestAdmission(self.HOST)
+        with mock.patch.object(config_mod, "load", return_value=self.cfg):
+            with admission as refusal:
+                self.assertEqual(refusal, "draining")
+
+    def test_a_lost_lock_cancels_the_job_then_the_drain_proceeds(self):
+        # cx2 (#238068) : la connexion de verrou tombe pendant le job ; le job
+        # doit être annulé, jamais continuer sans admission.
+        remote = mock.Mock()
+        admission = offload._GuestAdmission(self.HOST, remote=remote,
+                                            state={"job": "j-witness"})
+        with mock.patch.object(config_mod, "load", return_value=self.cfg):
+            self.assertEqual(admission.__enter__(), "")
+            try:
+                old_pid = admission.backend_pid()
+                self.assertGreater(old_pid, 0)
+                with self.assertRaises(RuntimeError):
+                    storage.of(self.conn).host_lifecycle.drain(
+                        self.HOST, actor="test")
+                # la relecture ne peut plus prouver l'hôte, puis la session meurt
+                self.set_row("returning", False, "draining")
+                self.conn.query("SELECT pg_terminate_backend(%s)", (old_pid,))
+                self.assertTrue(self.wait_lost(admission),
+                                "perte du verrou non détectée")
+                remote.cancel.assert_called_once_with(
+                    "j-witness", timeout=offload.CALL_TIMEOUT_S)
+            finally:
+                admission.__exit__(None, None, None)
+        row = storage.of(self.conn).host_lifecycle.drain(self.HOST, actor="test")
+        self.assertEqual(row["mode"], "draining")
+
+    def test_a_transient_lock_loss_is_readmitted_without_cancelling(self):
+        remote = mock.Mock()
+        admission = offload._GuestAdmission(self.HOST, remote=remote,
+                                            state={"job": "j-witness"})
+        with mock.patch.object(config_mod, "load", return_value=self.cfg):
+            self.assertEqual(admission.__enter__(), "")
+            try:
+                old_pid = admission.backend_pid()
+                self.conn.query("SELECT pg_terminate_backend(%s)", (old_pid,))
+                deadline = time.monotonic() + 8.0
+                while (time.monotonic() < deadline
+                       and admission.backend_pid() == old_pid):
+                    time.sleep(0.05)
+                self.assertNotEqual(admission.backend_pid(), old_pid)
+                self.assertFalse(admission.lost)
+                self.assertFalse(self.lock_free(), "verrou partagé non repris")
+            finally:
+                admission.__exit__(None, None, None)
+        remote.cancel.assert_not_called()
+
     def test_drain_defers_while_the_guest_lock_is_held(self):
         holder = db_mod.connect(self.cfg, writer=False)
         try:
             with holder.transaction() as tx:
-                tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                tx.query("SELECT pg_advisory_xact_lock_shared("
+                         "hashtextextended(%s,0))",
                          (host_lifecycle.guest_lock_key(self.HOST),))
                 with self.assertRaises(RuntimeError) as caught:
                     storage.of(self.conn).host_lifecycle.drain(
@@ -642,3 +814,40 @@ class GuestAdmissionWitnessTest(unittest.TestCase):
             holder.close()
         row = storage.of(self.conn).host_lifecycle.drain(self.HOST, actor="test")
         self.assertEqual(row["mode"], "draining")
+
+
+class RunRemoteGuardTest(unittest.TestCase):
+    """#8553 cx2 : le job est annulé quand son admission est perdue."""
+
+    def test_a_lost_guest_lock_cancels_the_job(self):
+        nonce = "0123456789abcdef" * 2
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "fake-ssh")
+            with open(script, "w") as fh:
+                fh.write("#!/bin/sh\n"
+                         "printf 'ameesh-offload: %s session\\n' %s >&2\n"
+                         "printf 'ameesh-offload: %s job j1\\n' %s >&2\n"
+                         "exec sleep 30\n" % (nonce, nonce, nonce, nonce))
+            os.chmod(script, 0o755)
+            remote = mock.Mock()
+            remote.host = "vm"
+            remote.argv.return_value = ["/bin/sh", script]
+            remote.cancel = mock.Mock()
+            guard = mock.Mock()
+            guard.lost = False
+            guard.lost_reason = ""
+
+            def flip():
+                time.sleep(0.2)
+                guard.lost = True
+                guard.lost_reason = "unreadable"
+
+            threading.Thread(target=flip, daemon=True).start()
+            started = time.monotonic()
+            _rc, result, job = offload.run_remote(
+                remote, ["run"], guard=guard, job_state={})
+            self.assertLess(time.monotonic() - started, 15.0)
+            self.assertEqual(job, "j1")
+            self.assertEqual(result["outcome"], "guard-lost")
+            remote.cancel.assert_called_once_with(
+                "j1", timeout=offload.CALL_TIMEOUT_S)

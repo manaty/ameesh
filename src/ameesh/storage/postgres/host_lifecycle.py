@@ -244,7 +244,8 @@ class HostLifecycle(interface.HostLifecycle):
             raise ValueError("force_reason: a non-empty reason of at most 500"
                              " characters expected")
         with self.db.transaction() as tx:
-            # #8553: a guest job holds this key for its whole length. Try, not
+            # #8553: guest jobs hold this key in shared mode for their whole
+            # length; this exclusive try waits for all of them. Try, not
             # block: a deferred drain is retried by its scanner, while a
             # blocking wait would stall the whole release pass. The key lives
             # in the `host_lifecycle` facade, next to `guest_refusal`; the
