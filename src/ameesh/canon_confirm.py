@@ -159,6 +159,11 @@ def confirm(db, cfg, host: str, commit: str, *, canon: str | None = None,
             return refuse("changed", "canon state changed concurrently (%s at %s)"
                           % (again.get("status") or "absent",
                              str(again.get("last_good_commit") or "none")[:12]))
+        if str(again.get("root") or "") != root:
+            # #8356 : même statut et même commit, mais la racine a changé
+            # entre la lecture et l'écriture : le dire plutôt que « too-old ».
+            return refuse("changed-root", "canon root changed concurrently (%s, not %s): "
+                          "run `ameesh canon sync`" % (again.get("root") or "none", root))
         return refuse("too-old", "last full apply is older than %ds: run `ameesh canon sync`"
                       % int(max_span_s))
     result.ok = True

@@ -202,6 +202,16 @@ def branches(project):
     return result
 
 
+def fetch(project, target=None):
+    """Fetch a ref, reconciling the `release-*` tags this model may move.
+
+    #8503: the tag convention is Nexlink's (`TAG_PREFIX`); the core's fetch
+    receives it as a parameter and names no client.
+    """
+    rc.fetch(project.repo, project.remote, target or project.target,
+             tag_prefix=TAG_PREFIX)
+
+
 def release_tags(project):
     """The remote `release-*` tags, version -> commit (peeled when annotated).
 
@@ -369,10 +379,10 @@ def previous_release(project, fallback):
     if not known:
         return fallback
     latest = max(known, key=version_key)
-    # A tag-only version was fetched with the target (`rc.fetch` takes --tags).
+    # A tag-only version was fetched with the target (`fetch` takes --tags).
     if rc._git(project.repo, "ls-remote", "--heads", project.remote,
                "refs/heads/release/" + latest, check=True).stdout.strip():
-        rc.fetch(project.repo, project.remote, "release/" + latest)
+        fetch(project, "release/" + latest)
     return known[latest]
 
 
@@ -445,8 +455,8 @@ def tree_proof_text(sha, proof):
 
 
 def snapshot(project):
-    rc.fetch(project.repo, project.remote, project.target)
-    rc.fetch(project.repo, project.remote, "main")
+    fetch(project)
+    fetch(project, "main")
     head = rc.commit_of(project.repo, "%s/develop" % project.remote)
     main = rc.commit_of(project.repo, "%s/main" % project.remote)
     reading = rc.ci_reading(project, head)
@@ -2147,7 +2157,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                 # local state never recorded this cutoff, after another host
                 # published its tag. Read the durable fact before alarming;
                 # a published tag reconciles the slot, it is not "missed".
-                rc.fetch(project.repo, project.remote, project.target)
+                fetch(project)
                 published = cutoff_tag(project, at, now,
                                        window_s=project.window_s)
                 if published:
@@ -2176,7 +2186,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         elif version and version != pending["version"]:
             raise rc.ReleaseError("a frozen Nexlink cutoff is already in progress")
         ensure_ref(project, "refs/heads/" + pending["integration"], pending["sha"])
-        rc.fetch(project.repo, project.remote, pending["integration"])
+        fetch(project, pending["integration"])
         if "ci_parts" not in pending:
             planned = ci_plan(project, pending)
             pending["ci_parts"] = planned["parts"]

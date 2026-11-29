@@ -36,6 +36,25 @@ ARRETS_DE_BAIL = ("lease lost", "lease deadline reached",
 #: témoin exige donc l'une de ces lignes en plus du motif.
 LIGNES_ARRET = ("harness stopped (", "stop requested (")
 
+#: #8512 : le parent des témoins de `terminate` écrit le pid de son enfant par
+#: fichier temporaire puis `os.replace` ; le pidfile n'apparaît donc complet
+#: qu'une fois le contenu écrit (`exists()` seul peut voir un fichier vide).
+ECRITURE_PID_ATOMIQUE = (
+    "tmp = sys.argv[1] + '.tmp';"
+    "flux = open(tmp, 'w'); flux.write(str(child.pid)); flux.close();"
+    "os.replace(tmp, sys.argv[1]);"
+)
+
+
+def pidfile_entier(pidfile: str) -> int | None:
+    """#8512 : pid entier du pidfile, ou None tant qu'il n'est pas complet."""
+    try:
+        with open(pidfile, encoding="utf-8") as flux:
+            contenu = flux.read().strip()
+    except OSError:
+        return None
+    return int(contenu) if contenu.isdigit() else None
+
 
 def arret_de_bail(ligne: str) -> bool:
     """#2502 : la ligne prouve-t-elle un arrêt de bail (motif + ligne d'arrêt) ?
@@ -1319,15 +1338,11 @@ class RunnerTest(PgTestCase):
              "import os, signal, subprocess, sys, time;"
              "signal.signal(signal.SIGTERM, signal.SIG_IGN);"
              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
-             "open(sys.argv[1], 'w').write(str(child.pid));"
-             "time.sleep(60)", pidfile],
+             + ECRITURE_PID_ATOMIQUE
+             + "time.sleep(60)", pidfile],
             start_new_session=True,
         )
-        for _ in range(50):
-            if os.path.exists(pidfile):
-                break
-            time.sleep(0.1)
-        enfant_pid = int(open(pidfile, encoding="utf-8").read())
+        enfant_pid = self.wait_for(lambda: pidfile_entier(pidfile), timeout=10)
         runner = Runner(self.cfg, self.db, once=True)
         worker = AgentWorker(
             runner,
@@ -1360,15 +1375,11 @@ class RunnerTest(PgTestCase):
              "import os, signal, subprocess, sys, time;"
              "child = subprocess.Popen([sys.executable, '-c',"
              " 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']);"
-             "open(sys.argv[1], 'w').write(str(child.pid));"
-             "time.sleep(60)", pidfile],
+             + ECRITURE_PID_ATOMIQUE
+             + "time.sleep(60)", pidfile],
             start_new_session=True,
         )
-        for _ in range(50):
-            if os.path.exists(pidfile):
-                break
-            time.sleep(0.1)
-        enfant_pid = int(open(pidfile, encoding="utf-8").read())
+        enfant_pid = self.wait_for(lambda: pidfile_entier(pidfile), timeout=10)
         runner = Runner(self.cfg, self.db, once=True)
         worker = AgentWorker(
             runner,
