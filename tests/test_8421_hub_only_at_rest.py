@@ -11,8 +11,8 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 
-from ameesh import (config, host_capacity_alerts, host_idle, storage,
-                    vm_adapter as vm)
+from ameesh import (config, host_capacity_alerts, host_idle, host_release,
+                    storage, vm_adapter as vm)
 
 NOW = 10000
 
@@ -69,6 +69,16 @@ class GuardTest(unittest.TestCase):
                                        protected=['ag2'], baseline_hosts=0)
         self.assertEqual(caps, {'hub': 'services', 'ag1': 'burst',
                                 'ag2': 'burst'})
+
+
+    def test_services_card_does_not_bypass_a_missing_lifecycle_hook(self):
+        # mesh-design, 29/11: a holder on a host without the scanner hook is
+        # never drained, by construction (no hook, no `_auto_drain`). The
+        # services card lifts the guard, not that condition.
+        fp = dict(state='idle', capacity='burst', baseline_guard=False,
+                  unknown=[], runs=0, runs_source='host measure')
+        self.assertEqual(host_release.auto_drain_blocker(fp, None, hook=''),
+                         'no lifecycle hook')
 
 
 class SnapshotTest(unittest.TestCase):
