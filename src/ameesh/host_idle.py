@@ -209,10 +209,16 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
         required = ('lease_live', 'actionable_lots', 'unread', 'status_since_ts')
         if any(agent.get(key) is None for key in required):
             unknown.append('agent activity incomplete: %s' % agent.get('name'))
-        # Runner leases live between turns. Only a lease with an open session
-        # lot is a lot lease; a runner without a lot does not reserve work.
-        lot_lease = (agent.get('lease_live') and agent.get('session_lot_state')
-                     and agent['session_lot_state'] not in DONE
+        # Runner leases live between turns. Only a lease on a lot that still
+        # asks work from its holder reserves the host: `qa`, `validated`,
+        # `blocked` and `waiting_human` wait on another actor, and the mail
+        # that moves them is a wake cause (`return_targets`). The gesture an
+        # assignee still owes there is already counted in `actionable_lots`
+        # (#5161), so this never hides a due correction. #8536: a resting
+        # runner's lease on a `validated` lot kept a burst host `busy` until
+        # the merge, so the automatic withdrawal never fired.
+        lot_lease = (agent.get('lease_live')
+                     and agent.get('session_lot_state') in lifecycle.ACTIVE
                      and str(agent.get('session_work_item')) not in
                      {str(ident) for ident in held_lots})
         lot_lease = lot_lease and str(agent.get('session_work_item')) not in future_wakes
@@ -224,10 +230,14 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                            and (resources.finite_float(lot.get('wake_ts')) or 0) <= now
                            for lot in lots)
         actionable = max(0, int(agent.get('actionable_lots') or 0) - held_actions)
+        # L125: passive mail (`ack`, `cc`, `broadcast`, `radar`, `ci_passif`,
+        # `info`) never opens a turn on its own, so it is not a work condition
+        # and not a wake cause. Counting it kept a resting burst host busy
+        # forever (#8536); active `unread` still opens a turn and stays.
         busy |= bool(lot_lease or agent.get('turn_started_ts')
                      or agent.get('status') in ('running', 'working')
                      or actionable or agent.get('unread')
-                     or agent.get('passive_unread') or agent.get('has_pending_prompt'))
+                     or agent.get('has_pending_prompt'))
         for key in ('status_since_ts', 'last_turn_ts', 'last_turn_recorded_ts'):
             value = resources.finite_float(agent.get(key))
             if value is not None:

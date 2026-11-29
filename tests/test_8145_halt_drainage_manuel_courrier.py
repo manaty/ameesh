@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""A dated manual drain can halt while ordinary active or passive mail waits."""
+"""A dated manual drain can halt while ordinary active mail waits; passive
+mail (L125) never opens a turn and never blocks a halt (#8536)."""
 import dataclasses
 import unittest
 from unittest import mock
@@ -55,5 +56,9 @@ class HaltMailTest(unittest.TestCase):
                         dict(mode='returning')):
             with self.subTest(changes=changes), self.assertRaises(vm.Refused):
                 self.check_stop(dict(control, **changes), agent)
-            with self.subTest(changes=changes, mail='passive'), self.assertRaises(vm.Refused):
-                self.check_stop(dict(control, **changes), passive)
+            with self.subTest(changes=changes, mail='passive'):
+                # #8536: L125, a passive mail never opens a turn. It cannot
+                # keep a host up nor forbid its halt in any drain mode.
+                self.assertEqual(
+                    self.check_stop(dict(control, **changes), passive)['state'],
+                    'idle')
