@@ -57,7 +57,7 @@ class CapacityAlertsTest(unittest.TestCase):
         fps = {'leader': self.footprint(capacity='baseline', baseline_guard=True),
                'reserve': self.footprint(capacity='baseline', baseline_guard=True),
                'extra': self.footprint(capacity='baseline', idle_since=8000)}
-        alert, = self.alerts(fps)
+        alert, = self.alerts(fps, baseline_hosts=2)
         self.assertEqual(alert['type'], 'baseline_oversized')
         self.assertEqual(alert['since'], 8000)
         self.assertEqual(alert['burst_candidates'], ['extra'])
@@ -133,12 +133,13 @@ class CapacityAlertsTest(unittest.TestCase):
         with mock.patch.object(storage, 'of', return_value=store), \
                 mock.patch('ameesh.host_lifecycle.critical_names', return_value={'pilot'}), \
                 mock.patch('ameesh.election.status', return_value=role):
-            footprints = host_idle.snapshot(config.Config(resource_interval=60), 'db',
-                                             [canon], {h: reading for h in ('a', 'b', 'leader')},
-                                             now=NOW, listing=listing)
+            footprints = host_idle.snapshot(
+                config.Config(resource_interval=60, baseline_hosts=2), 'db',
+                [canon], {h: reading for h in ('a', 'b', 'leader')},
+                now=NOW, listing=listing)
         self.assertEqual(footprints['leader']['capacity'], 'burst')
         self.assertTrue(footprints['leader']['baseline_guard'])
-        alerts = subject.project(footprints, listing, now=NOW)
+        alerts = subject.project(footprints, listing, now=NOW, baseline_hosts=2)
         alert, = [a for a in alerts if a['type'] == 'baseline_oversized']
         self.assertEqual(alert['burst_candidates'], ['b'])
 
@@ -163,8 +164,9 @@ class CapacityAlertsTest(unittest.TestCase):
         with mock.patch.object(storage, 'of', return_value=store), \
                 mock.patch('ameesh.host_lifecycle.critical_names') as critical, \
                 mock.patch('ameesh.election.status') as elected:
-            footprints = host_idle.snapshot(config.Config(resource_interval=60), 'db',
-                                             [canon], readings, now=NOW, listing=listing)
+            footprints = host_idle.snapshot(
+                config.Config(resource_interval=60, baseline_hosts=2), 'db',
+                [canon], readings, now=NOW, listing=listing)
         critical.assert_not_called()
         elected.assert_not_called()
         self.assertFalse(any(fp['baseline_guard'] for fp in footprints.values()))

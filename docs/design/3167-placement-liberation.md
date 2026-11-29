@@ -51,15 +51,21 @@ Ce qui existe déjà et sur quoi on s'appuie :
   comme allumée. Un `tarif` incomplet ne chiffre rien et le dit ;
   `tarif_eur_h` seul reste le coût allumé, éteint inconnu.
 - **Baseline et burst** **[owner]**. Un mesh garde au plus `baseline_hosts`
-  hôtes toujours allumés, 2 par défaut : le leader et une réserve pour
-  l'élection (règle owner du 2026-10-22). Tous les autres hôtes sont
-  **burst** : ils n'ont pas vocation à rester allumés sans travail. La fiche
-  d'hôte dit `capacity: baseline | burst`. Une fiche muette vaut `burst`,
+  hôtes toujours allumés. La règle owner du 2026-10-22 en gardait 2 (leader
+  et réserve) ; la décision owner du 2026-11-21 (#229987, #8029) la remplace :
+  **au repos, seul le hub reste allumé**, et `baseline_hosts` vaut 0 par
+  défaut. Le hub porte une carte `capacity: services` (#8030) : toujours
+  allumé, jamais drainé, il prend la place de la garde du leader élu et de sa
+  réserve, qui peuvent dormir et être réveillés par l'adaptateur (#8028,
+  #8421). Tous les autres hôtes sont **burst** : ils n'ont pas vocation à
+  rester allumés sans travail. La fiche d'hôte dit
+  `capacity: baseline | burst | services`. Une fiche muette vaut `burst`,
   avec une garde : tant que le mesh déclare moins de `baseline_hosts`
-  hôtes baseline, les hôtes du leader élu et de sa réserve (agents
-  critiques, `critical_agents`) comptent comme baseline. Sans cette garde,
-  un mesh sans déclaration pourrait se drainer jusqu'au leader. B ne draine
-  **jamais** l'hôte qui porte le leader élu.
+  hôtes baseline **et** qu'aucune carte `capacity: services` n'existe, les
+  hôtes du leader élu et de sa réserve (agents critiques, `critical_agents`)
+  comptent comme baseline. Sans cette garde, un mesh sans déclaration
+  pourrait se drainer jusqu'au leader. B ne draine **jamais** l'hôte qui
+  porte le leader élu ni un hôte `services`.
 
 ## 2. Partie A, #4147 : voir et signaler (lecture seule)
 

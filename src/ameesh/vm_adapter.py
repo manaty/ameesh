@@ -547,6 +547,10 @@ def stalled_role_wakes(queue, targets, controls, *, now):
 def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     """Revalidate native release proof and elected leader/reserve at effect time.
 
+    #8421 (owner decision of 21/11, « hub seul au repos »): a declared
+    `capacity: services` hub takes the elected guard's place, so the leader
+    and its reserve may stop and be woken by the adapter (#8028).
+
     `on_ts` is accepted for the shared call site (#8422): an agent host proves
     its rest from the host reading, a CI host from its measured runners.
     """
@@ -576,11 +580,12 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     if not fp or fp.get('capacity') != 'burst' or fp.get('unknown'):
         raise Refused('idle burst evidence unavailable')
     # Always read elections even when baseline declarations are complete.
+    # #8421 (owner decision of 21/11): a `capacity: services` hub takes the
+    # elected guard's place, so the roles may sleep there and be woken by the
+    # adapter (#8028); without one the leader and its ready reserve stay up.
+    services = host_idle.service_hosts(canons)
     for name in host_lifecycle.critical_names(cfg, db, canons=canons):
-        role = election.status(db, name)
-        reserve = next((c['host'] for c in role['candidates']
-                        if c.get('ready') and c['host'] != role.get('holder')), None)
-        if host in (role.get('holder'), reserve):
+        if host in host_idle.elected_guard(election.status(db, name), services):
             raise Refused('elected leader or reserve protected')
     # #8031: a CI host is stopped only on a readable, fresh queue. An
     # unreadable reading is doubt: it never wakes, but it forbids the halt
