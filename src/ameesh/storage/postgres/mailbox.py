@@ -498,6 +498,25 @@ class Mailbox(interface.Mailbox):
             (sender, recipient, key))
         return int(rows[0]["id"]) if rows else None
 
+    def canon_process_last_fingerprint(self, recipient, canon, path) -> str | None:
+        """#8515 : empreinte du dernier courrier `canon-process` de cette
+        fiche déposé à ce destinataire. Filtre en SQL sur l'événement, le
+        canon et le chemin, puis ne lit que le `payload` de la ligne la plus
+        récente — jamais les corps. Un message antérieur au même contenu ne
+        compte pas : A → B → A rediffuse A."""
+        rows = self.db.query(
+            "SELECT payload->>'fingerprint' AS fingerprint FROM agent_mailbox"
+            " WHERE recipient = %s"
+            "   AND payload->>'event' = 'canon-process'"
+            "   AND payload->>'path' = %s"
+            "   AND COALESCE(payload->>'canon', '') = %s"
+            " ORDER BY id DESC LIMIT 1",
+            (recipient, path, canon or ""))
+        if not rows:
+            return None
+        value = rows[0].get("fingerprint")
+        return value or None
+
     def get(self, message_id) -> dict | None:
         rows = self.db.query("SELECT %s FROM agent_mailbox WHERE id = %%s" % MAIL_COLUMNS,
                              (int(message_id),))
