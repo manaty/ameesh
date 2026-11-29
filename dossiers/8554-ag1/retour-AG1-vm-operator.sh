@@ -7,6 +7,7 @@
 #   sudo ./retour-AG1-vm-operator.sh [--dry-run|--apply] bg <TS BG>    # root BG
 #   ./retour-AG1-vm-operator.sh [--dry-run|--apply] ag1 <TS AG1>       # agent@BG -> root@AG1
 #   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub <TS HUB>  # root hub
+#   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub-pg-hba <TS HBA>  # si H6 posé
 # v2 : ordre BG, AG1, puis hub. Le hub n'est retiré que si le mode veille est « actif » (aucune dette de
 # veille) ; sinon STOP : la liste synchrone se rétablit d'abord par `mode-veille.sh sortir` (jamais #7314).
 set -euo pipefail
@@ -114,6 +115,17 @@ EOS
   RH <<<'systemctl reload ssh; systemctl is-active ssh'
   RH <<<'true' && echo "root@hub OK après retour" || echo "ALERTE : root hub KO après reload (session tenue PID $HOLD)"
   kill "$HOLD" 2>/dev/null || true
+  ;;
+hub-pg-hba)   # inverse de H6(b) : restaure pg_hba.conf d'avant SEULEMENT si le fichier vivant = avant + les 2 lignes de #8554
+  [ -n "${HUB_SSH:-}" ] || stop "HUB_SSH requis"
+  { printf 'set -- %q %q\n' "/root/ameesh-operator-8554-HBA-$TS" "$APPLY"; cat <<'EOS'; } | $HUB_SSH bash -s
+set -euo pipefail; OPS=$1; APPLY=$2; HBA=/etc/postgresql/17/main/pg_hba.conf
+[ -f "$OPS/pg_hba.conf.avant" ] || { echo "reçu H6 absent"; exit 1; }
+{ cat "$OPS/pg_hba.conf.avant"; printf '%s\n' '# #8554 H6(b) : vm_probe depuis AG1 seulement (adaptateur VM)' 'hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256'; } | cmp -s - "$HBA" \
+  || { echo "pg_hba a changé depuis H6 : STOP, retrait manuel de la seule ligne #8554"; exit 1; }
+[ "$APPLY" = 1 ] || { echo "(à blanc) restaurerait pg_hba d'avant H6"; exit 0; }
+cp -p "$OPS/pg_hba.conf.avant" "$HBA"; pg_ctlcluster 17 main reload; echo "H6 retiré, pg_hba rechargé"
+EOS
   ;;
 *) stop "partie inconnue";;
 esac

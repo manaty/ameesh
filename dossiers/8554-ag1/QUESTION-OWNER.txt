@@ -1,6 +1,4 @@
-#8554 v2 – préparer AG1 pour l'adaptateur VM, sans activation (AG1 hors enrollment, aucun arrêt). Gestes root :
-AG1 : compte vm-operator (systemd-journal) ; /opt/ameesh-vm-adapter (92b8c240) ; /var/lib/ameesh-vm-* ; journald persistent s'il manque ; clé dédiée forcée + sshd 55 (reload) ; sudoers poweroff --no-block seul ; cartes (DSN 10.78.0.10) ; ACL --x ; minuteur santé ; passfile vm_probe copié d'AG3, hôte réécrit (rôle inchangé).
-Hub mesh-1, par une route root nommée ici : compte vm-veille ; enveloppeur mode-veille entrer|sortir ; sudoers 2 argv ; clé forcée from=BG + sshd 55 (reload) ; si le relevé l'exige, pg_hba vm_probe depuis AG1.
-AG3 : lecture root du DSN et du passfile.
-BG : clés ag1_vm-operator et hub_vm-veille, known_hosts, cible AG1.
-a) oui, tout ; b) oui, sans hub ni pg_hba ; c) non.
+#8554 v3 – préparer AG1 pour l'adaptateur VM sans activation (AG1 reste hors enrollment, aucun arrêt). Gestes root :
+Maintenant – AG1 : compte vm-operator ; /opt/ameesh-vm-adapter (92b8c240) ; journald persistent s'il manque ; clé forcée + sshd 55 (reload) ; sudoers poweroff --no-block ; cartes (DSN 10.78.0.10) ; ACL --x ; minuteur santé ; passfile vm_probe copié d'AG3, hôte réécrit. AG3 : lecture root. BG : clés, known_hosts, cible. Hub : relevé en lecture, et pg_hba « hostssl ameesh vm_probe 10.78.0.11/32 » seulement si la ligne 10.78.0.0/24 manque.
+Après #8557 – hub (route root nommée ici) : compte vm-veille ; enveloppeur et sudoers limités à « entrer ameesh-agents-1 » et « sortir ameesh-agents-1 » ; clé forcée from=BG + sshd 55 (reload).
+a) oui, tout ; b) oui, sauf le hub ; c) non.

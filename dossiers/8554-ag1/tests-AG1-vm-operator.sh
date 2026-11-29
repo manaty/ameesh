@@ -2,7 +2,7 @@
 # #8554 — preuves de fin de pose AG1 (reprise de tests-AG3 v4.6 B, avec la clé DÉDIÉE de la cible BG).
 # Lecture seule : aucune écriture en base, aucun halt, aucun probe-start. Chaque attendu est asserté (rc 1 si écart).
 #   ./tests-AG1-vm-operator.sh [--dry-run|--apply] fin     # après pose AG1 + passfile + pose BG (agent@BG)
-#   ./tests-AG1-vm-operator.sh [--dry-run|--apply] pooling # à blanc base, via 10.78.0.10:5432 (après passfile)
+#   ./tests-AG1-vm-operator.sh [--dry-run|--apply] pooling # OPTIONNEL (#238024 : PostgreSQL direct) — à blanc base
 #   HUB_SSH='<route root hub>' ./tests-AG1-vm-operator.sh [--dry-run|--apply] veille   # après pose hub + bg
 #   ./tests-AG1-vm-operator.sh [--dry-run|--apply] boot    # après le PROCHAIN redémarrage d'AG1 (preuve boot -1)
 #   ./tests-AG1-vm-operator.sh --apply inscription <fichier entrée AG1 rempli>   # validation hors ligne (aucune écriture)
@@ -165,13 +165,13 @@ veille)
   ENR=$(dirname "$0")/enrollment-entree-ag1.candidat.json
   mapfile -t SORTIR < <(python3 -I -c "import json,sys; [print(a) for a in json.load(open(sys.argv[1]))['targets']['ameesh-agents-1']['standby_exit_argv']]" "$ENR")
   rc=0; timeout 90 "${SORTIR[@]}" >/dev/null 2>&1 || rc=$?
-  [ $rc -eq 0 ] && echo "OK   standby_exit_argv (sortir hors veille, no-op) rc 0 : clé, known_hosts, compte, sudoers, enveloppeur" || { echo "ECHEC sortir rc=$rc"; ECHEC=1; }
+  [ $rc -eq 0 ] && echo "OK   standby_exit_argv (« sortir ameesh-agents-1 » hors veille, no-op) rc 0 : clé, known_hosts, compte, sudoers, enveloppeur" || { echo "ECHEC sortir rc=$rc"; ECHEC=1; }
   H=(-F none -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=$E/ssh/hub_vm-veille.key -o UserKnownHostsFile=$E/ssh/known_hosts_hub -o StrictHostKeyChecking=yes -l vm-veille)
-  HD=${SORTIR[-2]}
-  for c in id etat "entrer extra" "sortir --sans-sauvegarde x" "/bin/sh -c id"; do
+  HD=${SORTIR[-3]}
+  for c in id etat entrer sortir "entrer ameesh-agents-2" "sortir ameesh-agents-2" "entrer ameesh-agents-1 x" "sortir --sans-sauvegarde x" "/bin/sh -c id"; do
     rc=0; ssh "${H[@]}" "$HD" "$c" >/dev/null 2>&1 || rc=$?
     [ $rc -ne 0 ] && [ $rc -ne 255 ] && echo "OK   refus rc=$rc : $c" || { echo "ECHEC « $c » rc=$rc"; ECHEC=1; }; done
-  out=$(ssh "${H[@]}" -tt "$HD" sortir 2>&1); echo "$out" | grep -qi "PTY allocation request failed" && echo "OK   PTY refusé" || { echo "ECHEC PTY"; ECHEC=1; }
+  out=$(ssh "${H[@]}" -tt "$HD" sortir ameesh-agents-1 2>&1); echo "$out" | grep -qi "PTY allocation request failed" && echo "OK   PTY refusé" || { echo "ECHEC PTY"; ECHEC=1; }
   et2=$($HUB_SSH bash -s <<<"${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh} etat" | head -1)
   [ "$et2" = mode=actif ] && echo "OK   mode veille toujours actif (aucune entrée)" || { echo "ECHEC état après test : $et2"; ECHEC=1; }
   ;;

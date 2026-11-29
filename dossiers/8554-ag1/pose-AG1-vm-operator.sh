@@ -18,6 +18,10 @@
 #   HUB_SSH='<route root hub>' ./pose-AG1-vm-operator.sh [--dry-run|--apply] hub          # gestes root hub H1-H5
 # Puis : tests-AG1-vm-operator.sh. Retour : retour-AG1-vm-operator.sh.
 #
+# v3 (mesh-design #238024) : argv EXACTS `entrer ameesh-agents-1` / `sortir ameesh-agents-1` ; l'enveloppeur
+# appelle `mode-veille.sh entrer --pour ameesh-agents-1` (lot #8557) ; partie hub posée UNE fois, après #8557
+# actif en staging et /opt/ameesh/src du hub à jour (préalable vérifié : MV connaît --pour) ; vm_probe direct
+# au PostgreSQL du hub (hostssl scram) ; H6 seulement si la ligne hostssl 10.78.0.0/24 manque (partie hub-pg-hba).
 # v2 (mesh-design #238008) : AG1 réplique synchrone (replica: true, mode-veille.sh entrer/sortir via un
 # enveloppeur root sur le HUB manaty-mesh-1 — primaire permanent, noeuds.conf — appelé par une clé SSH
 # forcée vers un compte non root vm-veille + sudoers à deux argv) ; DSN AG1 = 10.78.0.10:5432
@@ -359,7 +363,10 @@ releve-hub)   # E3/E9/E14 : lecture seule sur le hub (route root de la décision
 RH "$MV" "$VLOGIN" <<'EOS'
 set -u; MV=$1; L=$2; P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
 echo "== hub : $(hostname) ; wg0 $(ip -4 -o addr show wg0 2>/dev/null | awk '{print $4}') ; privé $(ip -4 -o addr | awk '/10\.78\./{print $4}' | tr '\n' ' ')"
-echo "== E3 primaire : in_recovery=$(P 'select pg_is_in_recovery()') ; synchronous_standby_names=« $(P 'show synchronous_standby_names') » ; synchronous_commit=$(P 'show synchronous_commit')"
+SSN=$(P 'show synchronous_standby_names'); ATT='ANY 1 ("ameesh-agents-1", "ameesh-agents-2")'
+echo "== E3 primaire : in_recovery=$(P 'select pg_is_in_recovery()') ; synchronous_standby_names=« $SSN » ; synchronous_commit=$(P 'show synchronous_commit')"
+[ "$SSN" = "$ATT" ] && echo "   R4 OK : liste = valeur attendue (lib.sh #8027)" || echo "   R4 ÉCART (STOP + note au lot) : attendu « $ATT »"
+echo "   application_name en flux : $(P "select string_agg(application_name||'='||sync_state, ' ' order by 1) from pg_stat_replication")"
 echo "   pg_stat_replication (nom|adresse|état|sync|write_lag|flush_lag|replay_lag|retard_octets) :"
 P "select application_name, client_addr, state, sync_state, coalesce(write_lag::text,'-'), coalesce(flush_lag::text,'-'), coalesce(replay_lag::text,'-'), pg_wal_lsn_diff(pg_current_wal_flush_lsn(), replay_lsn) from pg_stat_replication order by 1" | sed 's/^/     /'
 echo "   slots : $(P "select string_agg(slot_name||':'||active, ' ') from pg_replication_slots")"
@@ -368,6 +375,11 @@ d=$(ls -1t /home/ameesh/sauvegardes/ameesh-*.dump 2>/dev/null | head -1); echo "
 echo "   conf.d : $(ls /etc/postgresql/17/main/conf.d/ 2>&1 | tr '\n' ' ') ; Patroni : $(systemctl is-active patroni 2>&1)"
 echo "== E9 écoute :5432/:6432 : $(ss -ltnpH '( sport = :5432 or sport = :6432 )' 2>/dev/null | awk '{print $4, $6}' | tr '\n' ' ')"
 echo "   PgBouncer sur le hub : $(systemctl list-units --all --no-legend '*pgbouncer*' 2>/dev/null | awk '{print $1,$3}' | tr '\n' ' ') $(pgrep -a pgbouncer | head -3 | tr '\n' ' ')"
+HBA=/etc/postgresql/17/main/pg_hba.conf
+if grep -qE '^[[:space:]]*hostssl[[:space:]]+ameesh[[:space:]]+all[[:space:]]+10\.78\.0\.0/24[[:space:]]+scram-sha-256[[:space:]]*$' $HBA; then
+  echo "   R2 : ligne « hostssl ameesh all 10.78.0.0/24 scram-sha-256 » présente → PAS de H6"
+else echo "   R2 : ligne 10.78.0.0/24 ABSENTE → H6(b) requis (partie hub-pg-hba)"; fi
+echo "   mode-veille.sh connaît --pour (#8557) : $(grep -q -- '--pour' "$MV" && echo oui || echo NON) ; /opt/ameesh/src : $(git -C /opt/ameesh/src log -1 --format='%h %cs' 2>/dev/null)"
 echo "   pg_hba (lignes vm_probe / 10.78 / all, sans secret) :"; grep -nE 'vm_probe|10\.78\.|^[^#]*[[:space:]]all[[:space:]]+all' /etc/postgresql/17/main/pg_hba.conf 2>/dev/null | sed 's/^/     /'
 echo "   rôle vm_probe : $(P "select rolname||' login='||rolcanlogin||' scram='||(rolpassword like 'SCRAM-SHA-256\$%') from pg_authid where rolname='vm_probe'")"
 echo "== E14 sshd : compte $L : $(getent passwd "$L" || echo absent) ; drop-ins : $(ls /etc/ssh/sshd_config.d/ | tr '\n' ' ')"
@@ -388,6 +400,9 @@ set -euo pipefail; MV=$1; L=$2
 [ "$(runuser -u postgres -- psql -XAt -c 'select pg_is_in_recovery()')" = f ] || { echo "ce nœud n'est pas primaire : STOP (jamais #7314)"; exit 1; }
 [ "$(stat -c '%F %U' "$MV")" = "regular file root" ] && [ $(( 0$(stat -c '%a' "$MV") & 022 )) -eq 0 ] || { echo "$MV absent ou inscriptible"; exit 1; }
 "$MV" etat | grep -qx 'mode=actif' || { echo "mode veille non « actif »"; exit 1; }
+# #238024 : partie hub seulement après #8557 (entrer --pour) déployé sur le hub.
+grep -q -- '--pour' "$MV" || { echo "$MV sans --pour : #8557 pas encore sur le hub, partie hub reportée"; exit 1; }
+[ -z "${SHA_8557:-}" ] || git -C /opt/ameesh/src merge-base --is-ancestor "$SHA_8557" HEAD || { echo "/opt/ameesh/src ne contient pas #8557"; exit 1; }
 ! getent passwd "$L" >/dev/null || { echo "compte $L existe"; exit 1; }
 for f in /usr/local/sbin/ameesh-mode-veille /usr/local/sbin/ameesh-mode-veille-ssh /etc/sudoers.d/ameesh-vm-veille "/etc/ssh/authorized_keys/$L" /etc/ssh/sshd_config.d/55-ameesh-vm-veille.conf; do
   { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "présent : $f"; exit 1; }; done
@@ -404,28 +419,38 @@ for u in root postgres; do sshd -T -C "user=$u,host=x,addr=127.0.0.1" | sort > "
 # H1 compte non root, sans mot de passe, sans groupe supplémentaire
 useradd --system --shell /bin/sh --home-dir /nonexistent --no-create-home --user-group "$L"; passwd -l "$L" >/dev/null
 [ "$(id -nG "$L")" = "$L" ] || { echo "groupes inattendus"; exit 1; }
-# H2 enveloppeur fixe (README vm-adapter) : attentes sous standby_timeout_s = 90
+# H2 enveloppeur fixe (README vm-adapter, #238024) : deux argv exacts, attentes sous standby_timeout_s = 90.
+# `entrer ameesh-agents-1` → mode-veille.sh entrer --pour ameesh-agents-1 (#8557 : 0 sans toucher la liste si
+# l'autre candidate est en flux et rattrapée ; sinon liste vidée sans attendre les tours du mesh ; flock).
+# `sortir ameesh-agents-1` → mode-veille.sh sortir (idempotent ; à aligner si #8557 ajoute --pour à sortir).
 cat > "$OPS/ameesh-mode-veille" <<SH
 #!/bin/bash
-# #8554 (README vm-adapter « Mode veille de la base ») : entrer|sortir seulement, attentes 40 s < 90 s.
+# #8554 / #8557 : argv exacts « entrer ameesh-agents-1 » et « sortir ameesh-agents-1 » seulement.
 set -euo pipefail
-case \${1:-} in entrer | sortir) ;; *) exit 2 ;; esac
+[ \$# -eq 2 ] && [ "\$2" = ameesh-agents-1 ] || exit 2
 export AMEESH_REPLICATION_ATTENTE_TOURS=40 AMEESH_REPLICATION_ATTENTE_REVEIL=40
-exec $MV "\$1" --raison "vm-adapter #8029 #8554"
+case \$1 in
+  entrer) exec $MV entrer --pour ameesh-agents-1 --raison "vm-adapter #8029 #8554" ;;
+  sortir) exec $MV sortir --raison "vm-adapter #8029 #8554" ;;
+  *) exit 2 ;;
+esac
 SH
-# H3 répartiteur de la clé forcée : SSH_ORIGINAL_COMMAND exactement entrer|sortir, sinon refus
+# H3 répartiteur de la clé forcée : SSH_ORIGINAL_COMMAND exactement l'un des deux argv, sinon refus
 cat > "$OPS/ameesh-mode-veille-ssh" <<'SH'
 #!/bin/bash
-# #8554 : commande forcée de vm-veille ; aucun autre mot, aucun argument, aucun shell.
+# #8554 : commande forcée de vm-veille ; aucun autre mot, aucun shell.
 set -euo pipefail
-case ${SSH_ORIGINAL_COMMAND:-} in entrer | sortir) ;; *) echo "refus" >&2; exit 1 ;; esac
-exec /usr/bin/sudo -n /usr/local/sbin/ameesh-mode-veille "$SSH_ORIGINAL_COMMAND"
+case ${SSH_ORIGINAL_COMMAND:-} in
+  "entrer ameesh-agents-1") exec /usr/bin/sudo -n /usr/local/sbin/ameesh-mode-veille entrer ameesh-agents-1 ;;
+  "sortir ameesh-agents-1") exec /usr/bin/sudo -n /usr/local/sbin/ameesh-mode-veille sortir ameesh-agents-1 ;;
+  *) echo "refus" >&2; exit 1 ;;
+esac
 SH
 for f in ameesh-mode-veille ameesh-mode-veille-ssh; do bash -n "$OPS/$f"; install -m 755 -o root -g root "$OPS/$f" /usr/local/sbin/$f; done
 # H4 sudoers : deux argv exacts
 F="$OPS/ameesh-vm-veille.sudoers"
 printf '%s\n' '# #8554 : mode veille de la base, deux argv seulement' \
-  "$L ALL=(root) NOPASSWD:NOSETENV: /usr/local/sbin/ameesh-mode-veille entrer, /usr/local/sbin/ameesh-mode-veille sortir" > "$F"
+  "$L ALL=(root) NOPASSWD:NOSETENV: /usr/local/sbin/ameesh-mode-veille entrer ameesh-agents-1, /usr/local/sbin/ameesh-mode-veille sortir ameesh-agents-1" > "$F"
 visudo -cf "$F"; install -m 440 -o root -g root "$F" /etc/sudoers.d/ameesh-vm-veille; visudo -c >/dev/null
 # H5 clé forcée (source BG seule) + Match sshd
 [ -d /etc/ssh/authorized_keys ] || touch "$OPS/authorized_keys-dir-cree"
@@ -465,6 +490,27 @@ $HUB_SSH sleep 90 & HOLD=$!; sleep 2
 RH <<<'systemctl reload ssh; systemctl is-active ssh'
 RH <<<'true' && echo "root@hub OK après reload" || { echo "ALERTE root hub KO : session tenue PID $HOLD, retirer 55-ameesh-vm-veille.conf" >&2; wait "$HOLD"; exit 2; }
 kill "$HOLD" 2>/dev/null || true; echo "TS_HUB=$TS"
+;;
+hub-pg-hba)   # H6(b) CONDITIONNEL (#238024) : seulement si la ligne « hostssl ameesh all 10.78.0.0/24 scram-sha-256 »
+              # manque sur le hub ; ajoute « hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256 » + reload.
+RH <<'EOS' || stop "H6 non applicable ou préalable faux"
+set -euo pipefail; HBA=/etc/postgresql/17/main/pg_hba.conf
+[ "$(runuser -u postgres -- psql -XAt -c 'select pg_is_in_recovery()')" = f ] || { echo "non primaire"; exit 1; }
+if grep -qE '^[[:space:]]*hostssl[[:space:]]+ameesh[[:space:]]+all[[:space:]]+10\.78\.0\.0/24[[:space:]]+scram-sha-256[[:space:]]*$' $HBA; then echo "ligne /24 présente : H6 inutile"; exit 1; fi
+! grep -qE '^[[:space:]]*hostssl[[:space:]]+ameesh[[:space:]]+vm_probe[[:space:]]+10\.78\.0\.11/32' $HBA || { echo "ligne vm_probe déjà présente"; exit 1; }
+echo "H6 applicable"
+EOS
+[ $APPLY = 1 ] || { echo "(à blanc : aucun effet)"; exit 0; }
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+RH "/root/ameesh-operator-8554-HBA-$TS" <<'EOS'
+set -euo pipefail; OPS=$1; HBA=/etc/postgresql/17/main/pg_hba.conf; umask 077; install -d -m 700 "$OPS"
+cp -p "$HBA" "$OPS/pg_hba.conf.avant"
+printf '%s\n' '# #8554 H6(b) : vm_probe depuis AG1 seulement (adaptateur VM)' 'hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256' >> "$HBA"
+runuser -u postgres -- psql -XAt -c "select count(*) from pg_hba_file_rules where error is not null" | grep -qx 0 \
+  || { cp -p "$OPS/pg_hba.conf.avant" "$HBA"; echo "pg_hba invalide : restauré, rien rechargé"; exit 1; }
+pg_ctlcluster 17 main reload
+runuser -u postgres -- psql -XAt -c "select count(*) from pg_hba_file_rules where 'vm_probe' = any(user_name) and address='10.78.0.11'" | grep -qx 1 && echo "H6 posé (reçu $OPS ; retour : cp -p $OPS/pg_hba.conf.avant $HBA && pg_ctlcluster 17 main reload)"
+EOS
 ;;
 *) stop "partie inconnue : $PARTIE";;
 esac

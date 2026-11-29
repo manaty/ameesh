@@ -1,5 +1,5 @@
 {
-  "_note": "#8554 v2 : fragment à fusionner À L'ACTIVATION seulement (#8421) : standby_timeout_s au niveau de l'inscription, targets[ameesh-agents-1] ; UUID à lire par l'exécutant, jamais affichés ; destination hub = HUB_DEST relevé (défaut 10.77.0.1).",
+  "_note": "#8554 v3 : fragment à fusionner À L'ACTIVATION seulement (#8421, après #8557 et partie hub) : standby_timeout_s au niveau de l'inscription, targets[ameesh-agents-1] ; argv distants exacts « entrer ameesh-agents-1 » / « sortir ameesh-agents-1 » ; UUID à lire par l'exécutant, jamais affichés ; destination hub = HUB_DEST relevé (défaut 10.77.0.1).",
   "standby_timeout_s": 90,
   "targets": {
     "ameesh-agents-1": {
@@ -88,7 +88,8 @@
         "ServerAliveCountMax=3",
         "--",
         "10.77.0.1",
-        "entrer"
+        "entrer",
+        "ameesh-agents-1"
       ],
       "standby_exit_argv": [
         "/usr/bin/ssh",
@@ -130,7 +131,8 @@
         "ServerAliveCountMax=3",
         "--",
         "10.77.0.1",
-        "sortir"
+        "sortir",
+        "ameesh-agents-1"
       ]
     }
   }
