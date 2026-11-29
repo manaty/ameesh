@@ -232,17 +232,22 @@ def _http_headers(head: str) -> dict:
 
 
 def gh_api_http(gh, argv: list[str], stdin: str | None = None,
-                *, path: str | None = None) -> tuple[int, dict, str]:
+                *, path: str | None = None,
+                timeout: float | None = None) -> tuple[int, dict, str]:
     """Un appel `gh api -i` : (code HTTP, en-têtes, corps) (#8357).
 
     Le code de sortie de `gh` n'est pas le code HTTP : un 304 ou un 403 sort
     en 1 avec ses en-têtes et son corps sur la sortie standard. Lève
     `GithubError` si aucune ligne d'état n'est lisible (gh absent, panne de
-    transport)."""
+    transport). `timeout` borne cet appel, comme `Gh.run` (une page d'issues
+    a son propre délai, #8243)."""
+    # Ne pas ajouter `timeout=None` : les faux `gh` des bancs (et les appels
+    # historiques) attendent la signature exacte quand aucun délai n'est posé.
+    wait = {} if timeout is None else {"timeout": timeout}
     if stdin is None:
-        _code, out, err = gh.run(argv)
+        _code, out, err = gh.run(argv, **wait)
     else:
-        _code, out, err = gh.run(argv, stdin)
+        _code, out, err = gh.run(argv, stdin, **wait)
     head, body = _split_http(out)
     lines = head.splitlines()
     match = _HTTP_STATUS_RE.match(lines[0]) if lines else None
@@ -252,7 +257,8 @@ def gh_api_http(gh, argv: list[str], stdin: str | None = None,
     return int(match.group(1)), _http_headers(head), body
 
 
-def gh_api_response(gh, path: str, *, etag: str | None = None) -> tuple[int, dict, str]:
+def gh_api_response(gh, path: str, *, etag: str | None = None,
+                    timeout: float | None = None) -> tuple[int, dict, str]:
     """`gh api -i` : (code HTTP, en-têtes, corps), `If-None-Match` pour revalider.
 
     Un 304 n'a pas de corps et `gh` sort en code 1 : les en-têtes restent
@@ -262,7 +268,7 @@ def gh_api_response(gh, path: str, *, etag: str | None = None) -> tuple[int, dic
     argv = ["api", str(path), "-i"]
     if etag:
         argv += ["-H", "If-None-Match: %s" % etag]
-    return gh_api_http(gh, argv, path=path)
+    return gh_api_http(gh, argv, path=path, timeout=timeout)
 
 
 def debug_refusal(text: str) -> tuple[int, dict, str] | None:
@@ -1061,8 +1067,9 @@ class Api:
             headers["If-None-Match"] = entry.etag
         return headers
 
-    def get(self, path: str, *, ttl=None):
+    def get(self, path: str, *, ttl=None, timeout=None):
         ttl = self.ttl if ttl is None else float(ttl)
+        timeout = self.timeout if timeout is None else float(timeout)
         now = float(self.clock())
         self.last_read = None
         entry = self.reads.cached(path) if self.reads is not None else None
@@ -1085,7 +1092,7 @@ class Api:
         request = urllib.request.Request(url, method="GET",
                                          headers=self._request_headers(path, entry))
         try:
-            with self._open(request, timeout=self.timeout) as response:
+            with self._open(request, timeout=timeout) as response:
                 body = response.read().decode("utf-8", "replace")
                 headers = getattr(response, "headers", None)
         except urllib.error.HTTPError as exc:
@@ -1143,12 +1150,12 @@ class GhApi:
         self.clock = clock
         self.last_read: ReadMeta | None = None
 
-    def get(self, path: str, *, ttl=None):
+    def get(self, path: str, *, ttl=None, timeout=None):
         ttl = self.ttl if ttl is None else float(ttl)
         now = float(self.clock())
         self.last_read = None
         if self.reads is None:
-            status, _headers, body = gh_api_response(self.gh, path)
+            status, _headers, body = gh_api_response(self.gh, path, timeout=timeout)
             if status >= 400:
                 raise GithubError("GitHub %s: HTTP %d" % (path, status),
                                   status=status, body=body)
@@ -1173,7 +1180,8 @@ class GhApi:
             self.reads.count("refused")
             raise GithubRateLimited(path, until, reserve=self.reads.reserve_only(now, resource))
         status, headers, body = gh_api_response(
-            self.gh, path, etag=entry.etag if entry is not None else None)
+            self.gh, path, etag=entry.etag if entry is not None else None,
+            timeout=timeout)
         if status == 304 and entry is not None:
             self.reads.touch(path, read_ts=now)
             self.reads.note(headers, status=304, now=now, resource=resource)
@@ -1994,16 +2002,65 @@ class _Repo:
 
     `writes` (#8357) route les POST/PATCH par le quota partagé et borne les
     commentaires du passage ; sans lui, les appels directs gardent le
-    comportement des appelants qui n'ont pas d'état d'hôte."""
+    comportement des appelants qui n'ont pas d'état d'hôte.
 
-    def __init__(self, gh, repo: str, dry_run: bool, writes: "_Writes | None" = None):
+    `reads` (#8546) route les LECTURES par le client partagé (`GhApi`) :
+    cache disque, revalidation `If-None-Match` (un 304 ne consomme pas de
+    quota), arrêt au quota épuisé avant toute requête, et attribution des
+    requêtes dans `gh quota`. Sans lui, les lectures restent directes, comme
+    pour un appel manuel hors état d'hôte."""
+
+    def __init__(self, gh, repo: str, dry_run: bool, writes: "_Writes | None" = None,
+                 reads: "SharedReads | None" = None):
         self.gh, self.repo, self.dry_run = gh, repo, dry_run
         self.writes = writes
+        self.reads = reads
+        # le client partage l'horloge du cache : un `read_ts` écrit avec une
+        # autre horloge rendrait toute entrée éternellement fraîche (bancs) ou
+        # périmée (injection d'horloge).
+        self.reader = GhApi(gh, reads=reads, clock=reads.clock) \
+            if reads is not None else None
+
+    def _get_list(self, path: str, *, timeout: float | None = None,
+                  ttl: float | None = None) -> list[dict]:
+        """Une page d'objets, par le cache partagé (#8546) ou `gh` direct."""
+        if self.reader is not None:
+            value = self.reader.get(path, ttl=ttl, timeout=timeout)
+            if value is None:
+                return []
+            if not isinstance(value, list):
+                raise GithubError("gh api %s: a JSON array was expected" % path)
+            return value
+        return _lines(self.gh, ["api", path, "--jq", ".[] | @json"], timeout=timeout)
+
+    def _paged(self, path: str, *, timeout: float | None = None,
+               ttl: float | None = None) -> list[dict]:
+        """Toutes les pages d'un chemin paginé, une page courte terminant.
+
+        Le chemin ne porte ni `per_page` ni `page` : ils sont ajoutés ici,
+        identiques au cache partagé d'un passage à l'autre, donc revalidés par
+        ETag au lieu d'être repayés (#8546)."""
+        rows: list[dict] = []
+        sep = "&" if "?" in path else "?"
+        for page in range(1, ISSUES_MAX_PAGES + 1):
+            chunk = self._get_list("%s%sper_page=%d&page=%d"
+                                   % (path, sep, ISSUES_PAGE, page),
+                                   timeout=timeout, ttl=ttl)
+            rows.extend(chunk)
+            if len(chunk) < ISSUES_PAGE:
+                break
+        else:
+            raise GithubError("gh api %s: more than %d pages"
+                              % (path, ISSUES_MAX_PAGES))
+        return rows
 
     def labels(self) -> set[str]:
-        return {row.get("name") for row in _lines(self.gh, [
-            "api", "--paginate", "repos/%s/labels?per_page=100" % self.repo,
-            "--jq", ".[] | @json"])}
+        if self.reader is None:
+            return {row.get("name") for row in _lines(self.gh, [
+                "api", "--paginate", "repos/%s/labels?per_page=100" % self.repo,
+                "--jq", ".[] | @json"])}
+        return {row.get("name") for row in
+                self._paged("repos/%s/labels" % self.repo, ttl=0)}
 
     def create_label(self, name: str, description: str | None = None) -> None:
         key = name.split(":", 1)[1] if ":" in name else ""
@@ -2016,13 +2073,22 @@ class _Repo:
               json.dumps(payload))
 
     def info(self) -> dict | None:
-        """Le dépôt (`gh api repos/R`), ou None s'il est illisible (L126)."""
-        code, out, _err = self.gh.run(["api", "repos/%s" % self.repo])
-        if code != 0:
-            return None
+        """Le dépôt (`gh api repos/R`), ou None s'il est illisible (L126).
+
+        Une limite de quota n'est pas « illisible » : elle remonte pour que le
+        passage s'arrête et attende le reset (#8546)."""
+        path = "repos/%s" % self.repo
         try:
-            data = json.loads(out) if out.strip() else None
-        except ValueError:
+            if self.reader is not None:
+                data = self.reader.get(path, ttl=0)
+            else:
+                code, out, _err = self.gh.run(["api", path])
+                if code != 0:
+                    return None
+                data = json.loads(out) if out.strip() else None
+        except GithubRateLimited:
+            raise
+        except (GithubError, ValueError):
             return None
         return data if isinstance(data, dict) else None
 
@@ -2043,8 +2109,10 @@ class _Repo:
         return self.writes is None or self.writes.comments_available()
 
     def comments(self, number: int) -> list[dict]:
-        return _lines(self.gh, ["api", "--paginate",
-                               "repos/%s/issues/%d/comments?per_page=100" % (self.repo, number),
+        path = "repos/%s/issues/%d/comments" % (self.repo, number)
+        if self.reader is not None:
+            return self._paged(path, ttl=0)
+        return _lines(self.gh, ["api", "--paginate", path + "?per_page=100",
                                "--jq", ".[] | @json"])
 
     def issues(self) -> list[dict]:
@@ -2058,13 +2126,17 @@ class _Repo:
         # délai de 60 s et échouait toujours (71 s mesurées). L'ordre est
         # explicite pour que la pagination reste stable pendant la lecture, et
         # la fin se reconnaît à une page courte.
+
+        #8546 : chaque page passe par le cache partagé quand il est là. Une
+        # page inchangée est revalidée par `If-None-Match` et son 304 ne coûte
+        # pas de quota ; l'ordre croissant sur `created` fait qu'une nouvelle
+        # issue ne décale que la dernière page.
         """
         rows: list[dict] = []
         for page in range(1, ISSUES_MAX_PAGES + 1):
             path = ("repos/%s/issues?state=all&sort=created&direction=asc"
                     "&per_page=%d&page=%d" % (self.repo, ISSUES_PAGE, page))
-            chunk = _lines(self.gh, ["api", path, "--jq", ".[] | @json"],
-                           timeout=ISSUES_PAGE_TIMEOUT)
+            chunk = self._get_list(path, timeout=ISSUES_PAGE_TIMEOUT, ttl=0)
             rows.extend(chunk)
             if len(chunk) < ISSUES_PAGE:
                 break
@@ -2088,9 +2160,20 @@ class _Repo:
                      json.dumps(payload)) or {}
 
     def sub_issues(self, number: int) -> list[dict] | None:
-        """Les sous-issues, ou None si l'API sub-issues est indisponible."""
+        """Les sous-issues, ou None si l'API sub-issues est indisponible.
+
+        Une limite de quota remonte (le passage s'arrête) ; un 404 de l'API
+        rend None comme avant (#8546)."""
+        path = "repos/%s/issues/%d/sub_issues" % (self.repo, number)
+        if self.reader is not None:
+            try:
+                return self._paged(path, ttl=0)
+            except GithubRateLimited:
+                raise
+            except GithubError:
+                return None
         code, out, _err = self.gh.run([
-            "api", "--paginate", "repos/%s/issues/%d/sub_issues?per_page=100" % (self.repo, number),
+            "api", "--paginate", path + "?per_page=100",
             "--jq", ".[] | @json"])
         if code != 0:
             return None
@@ -2116,12 +2199,16 @@ class _Repo:
         _json(self.gh, ["api", "-X", "DELETE", path, "--input", "-"], json.dumps(payload))
 
 
-def _writes_for(db, gh) -> _Writes:
+def _writes_for(db, gh, reads: "SharedReads | None" = None) -> _Writes:
     """Les écritures d'une projection, derrière le quota partagé de l'hôte.
 
     #8357/#8389 : sans `state_dir`, la fenêtre n'est pas mémorisée, mais le
     plafond par passage et l'espacement des écritures tiennent quand même le
-    débit."""
+    débit. #8546 : les lectures et les écritures d'un même passage partagent
+    le même `SharedReads`, donc le même cache, le même quota et les mêmes
+    compteurs de consommateurs."""
+    if reads is not None:
+        return _Writes(gh, reads=reads)
     state_dir = str(getattr(getattr(db, "cfg", None), "state_dir", "") or "").strip()
     reads = SharedReads(state_dir, caller="github-projection") if state_dir else None
     return _Writes(gh, reads=reads)
@@ -2143,18 +2230,20 @@ def _payload(view: Desired, body: str, issue: dict | None) -> dict:
 
 
 def project_github(db, gh, repo: str, *, dry_run: bool = False,
-                   canon_url: str | None = None) -> dict:
+                   canon_url: str | None = None,
+                   reads: "SharedReads | None" = None) -> dict:
     """Projette le plan sur les issues de `repo`. Rend le compte rendu.
 
     #8389 : les écritures passent par le crédit de contenu partagé. Le crédit
     épuisé arrête la projection proprement : les cartes déjà écrites restent,
-    les suivantes repartent à la prochaine exécution ou fenêtre."""
+    les suivantes repartent à la prochaine exécution ou fenêtre.
+    #8546 : `reads` fait passer les lectures par le cache partagé de l'hôte."""
     check_repo(repo)
     st = storage.of(db)
     packages = st.packages.all()
     items = st.progress.package_items()
     views = desired_views(packages, items, canon_url=canon_url)
-    gh_repo = _Repo(gh, repo, dry_run, writes=_writes_for(db, gh))
+    gh_repo = _Repo(gh, repo, dry_run, writes=_writes_for(db, gh, reads), reads=reads)
     report: dict = {"repo": repo, "dry_run": bool(dry_run), "issues": [], "proposals": [],
                     "labels_created": [], "sub_issues": [], "sub_issues_api": None,
                     "orphans": [], "duplicates": [], "notes": []}
@@ -3172,7 +3261,8 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                  feed: list | None = None,
                  cache: dict | None = None, forge_hosts: Iterable = (),
                  local_host: str | None = None, max_creates: int = MAX_CREATES,
-                 now: float | None = None) -> dict:
+                 now: float | None = None,
+                 reads: "SharedReads | None" = None) -> dict:
     """Une issue par lot du projet `project` dans `repo` (L126). Rend le compte rendu.
 
     Crée l'issue de chaque lot ouvert qui n'en a pas (jamais d'issue neuve
@@ -3181,7 +3271,8 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     promu ou fermé avec un commentaire qui dit pourquoi, et pose `issue_ref`.
     Un lot est du projet par son `issue_ref`, par le marqueur d'une issue du
     dépôt, sinon par son projet (`lot_project`). `dry_run` : lectures seules,
-    rien n'est écrit, ni dans GitHub ni en base."""
+    rien n'est écrit, ni dans GitHub ni en base. `reads` (#8546) fait passer
+    toutes les lectures par le cache partagé de l'hôte."""
     check_repo(repo)
     project = (project or "").strip()
     if not project:
@@ -3189,7 +3280,7 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     settings = settings or Settings()
     st = storage.of(db)
     feed = list(st.work.issue_feed(FEED_LIMIT) if feed is None else feed)
-    gh_repo = _Repo(gh, repo, dry_run, writes=_writes_for(db, gh))
+    gh_repo = _Repo(gh, repo, dry_run, writes=_writes_for(db, gh, reads), reads=reads)
     visibility = repo_visibility(gh_repo, cache=cache, now=now)
     public = visibility != "private"
     report: dict = {"project": project, "repo": repo, "visibility": visibility,
@@ -3546,11 +3637,21 @@ def _tally_lots(report: dict) -> dict:
 #: silencieuse.
 PROJECTION_FAILURES = 3
 PROJECTION_STATE = "github-projection.json"
+#: #8546 : cadence et attente d'un dépôt, gardées sur disque pour survivre aux
+#: passages `--once` (la minuterie de rôle démarre un processus neuf toutes
+#: les 90 s ; un `last` en mémoire repartait vide et faisait un tour complet à
+#: chaque réveil, 40 fois par heure au lieu des 12 du réglage `interval`).
+PROJECTION_CADENCE = "github-projection-cadence.json"
 
 
 def _projection_state_path(cfg) -> str | None:
     state_dir = str(getattr(cfg, "state_dir", "") or "").strip()
     return os.path.join(state_dir, PROJECTION_STATE) if state_dir else None
+
+
+def _projection_cadence_path(cfg) -> str | None:
+    state_dir = str(getattr(cfg, "state_dir", "") or "").strip()
+    return os.path.join(state_dir, PROJECTION_CADENCE) if state_dir else None
 
 
 @contextlib.contextmanager
@@ -3573,6 +3674,59 @@ def _projection_state_read(path: str) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _timestamps(value) -> dict:
+    """Une section `{dépôt: instant}` d'un état de cadence, valeurs illisibles
+    écartées (l'état local ne fait jamais échouer une projection)."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, item in value.items():
+        try:
+            stamp = float(item)
+        except (TypeError, ValueError):
+            continue
+        if stamp > 0:
+            out[str(key)] = stamp
+    return out
+
+
+def _projection_cadence(cfg) -> tuple[dict, dict]:
+    """(dernier tour complet réussi, attente jusqu'à) par dépôt (#8546).
+
+    L'état vit sur disque pour qu'un passage `--once` ne reparte pas d'un
+    `last` vide : sinon la minuterie de 90 s court-circuite `github.interval`
+    et refait un tour complet de tous les dépôts à chaque réveil. Illisible
+    ou absent, il rend des dictionnaires vides comme avant."""
+    path = _projection_cadence_path(cfg)
+    data = _projection_state_read(path) if path else {}
+    return _timestamps(data.get("last")), _timestamps(data.get("backoff"))
+
+
+def _projection_cadence_update(cfg, repo: str, *, last: float | None = None,
+                               backoff: float | None = None,
+                               clear_backoff: bool = False) -> None:
+    """Écrit la cadence d'un dépôt sous verrou, sans jamais lever (#8546)."""
+    path = _projection_cadence_path(cfg)
+    if path is None or not os.path.isdir(os.path.dirname(path)):
+        return
+    try:
+        with _projection_state_lock(path):
+            data = _projection_state_read(path)
+            last_map = _timestamps(data.get("last"))
+            backoff_map = _timestamps(data.get("backoff"))
+            if last is not None:
+                last_map[str(repo)] = float(last)
+            if clear_backoff:
+                backoff_map.pop(str(repo), None)
+            elif backoff is not None:
+                backoff_map[str(repo)] = float(backoff)
+            data["last"] = last_map
+            data["backoff"] = backoff_map
+            _atomic_write(path, data)
+    except (OSError, ValueError):
+        return                      # la cadence est une économie, jamais une panne
 
 
 def _projection_advance(entry, *, failed: bool | None, now: float,
@@ -3639,8 +3793,10 @@ class Projector:
         self.gh = gh
         self.clock = clock or time.time
         self.cache: dict = {}
-        self.last: dict = {}
-        self.backoff: dict = {}
+        #: #8546 : la cadence survit aux passages `--once`. Sans état d'hôte,
+        #: elle reste en mémoire, comme avant.
+        self.last, self.backoff = _projection_cadence(cfg)
+        self._reads: "SharedReads | None" = None
         self.said: set = set()
         self.skip: set = set()
         #: repli quand l'état de l'hôte manque ou ne s'écrit pas : le compteur
@@ -3648,6 +3804,31 @@ class Projector:
         self.failures: dict = {}
         #: #8195 : {id du sujet: empreinte de la section écrite dans son épique}
         self.subjects_written: dict = {}
+
+    def _reader(self) -> "SharedReads | None":
+        """Le cache partagé de l'hôte, un par passage (#8546).
+
+        Toutes les lectures de la projection passent par lui : une page
+        inchangée est revalidée par `If-None-Match` (un 304 ne consomme pas de
+        quota), une limite mémorisée arrête le passage avant toute requête, et
+        chaque réponse est attribuée à `github-projection` dans
+        `ameesh github quota`."""
+        if self._reads is None:
+            state_dir = str(getattr(self.cfg, "state_dir", "") or "").strip()
+            if state_dir:
+                self._reads = SharedReads(state_dir, clock=self.clock,
+                                          caller="github-projection",
+                                          priority="poll", env=os.environ)
+        return self._reads
+
+    def _save_cadence(self, key: str, *, last: float | None = None,
+                      backoff: float | None = None) -> None:
+        """La cadence est tenue par NOM de projet (la clé des réglages),
+        jamais par dépôt : deux projets peuvent partager un dépôt."""
+        if self.dry_run:
+            return
+        _projection_cadence_update(self.cfg, key, last=last, backoff=backoff,
+                                   clear_backoff=backoff is None and last is not None)
 
     def _once(self, key, text: str) -> None:
         if key not in self.said:
@@ -3792,13 +3973,14 @@ class Projector:
                                       settings=settings, mappings=mappings, feed=feed,
                                       cache=self.cache,
                                       forge_hosts=getattr(self.cfg, "forge_hosts", None) or (),
-                                      local_host=here, now=now)
+                                      local_host=here, now=now, reads=self._reader())
             except GithubRateLimited as exc:
                 # #8357 : une limite de quota arrête le passage, pas le rôle.
                 # On attend le reset mémorisé (ou l'intervalle) sans compter
                 # de panne : ce n'est ni une erreur GitHub ni une panne d'hôte.
                 until = float(exc.reset or 0.0)
                 self.backoff[name] = max(now + settings.interval, until)
+                self._save_cadence(name, backoff=self.backoff[name])
                 self._once(("quota", name, until),
                            "GitHub issues %s (%s): quota, pass stopped until %s"
                            % (name, repo, time.strftime("%H:%M:%SZ", time.gmtime(until))
@@ -3806,6 +3988,7 @@ class Projector:
                 continue
             except Exception as exc:  # noqa: BLE001 - GitHub, gh, base : jamais fatal
                 self.backoff[name] = now + settings.interval
+                self._save_cadence(name, backoff=self.backoff[name])
                 detail = _one_line(exc)
                 self._once(("error", name, detail),
                            "GitHub issues %s (%s): failed, retrying in %d s: %s"
@@ -3813,15 +3996,20 @@ class Projector:
                 self._alert_outage(db, name, repo, now, detail)
                 continue
             self.last[name] = now
+            self.backoff.pop(name, None)
             if not self.dry_run:
                 self._projection_state(repo, failed=False, now=now)
+                self._save_cadence(name, last=now)
             if report["errors"]:
                 # une écriture refusée n'est pas retentée à chaque passage
                 self.backoff[name] = now + settings.interval
+                self._save_cadence(name, backoff=self.backoff[name])
             self._journal(report)
             reports.append(report)
-        if not self.dry_run:
+        if not self.dry_run and reports:
             self._subjects(db)
+        if self._reads is not None:
+            self._reads.flush()
         return reports
 
     def _subjects(self, db) -> None:

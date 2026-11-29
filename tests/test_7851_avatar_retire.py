@@ -175,7 +175,8 @@ class StagingPendingRetiredTest(_CanonCase):
         self.project = types.SimpleNamespace(
             name="ameesh", report="bureau", target="main")
         self.report = {"result": "needed", "lots": [6002], "candidate": SHA,
-                       "active": [], "candidate_unblocks": []}
+                       "candidate_ready": True, "regressions": {},
+                       "window_ok": True, "active": [], "candidate_unblocks": []}
 
     def tick(self, rows, send):
         store = _Store(rows)

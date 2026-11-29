@@ -311,6 +311,8 @@ class WaitingTest(ReleaseFixtureMixin, unittest.TestCase):
     def test_apply_uses_lease_and_attests_the_fixes_not_the_waiters(self):
         self.st.work.land_lock = mock.Mock(return_value=7)
         self.st.work.land_unlock = mock.Mock()
+        # Sans `window_ok` dans le rapport : `apply` relit la fenêtre après le
+        # bail et ne dépend pas de la forme du rapport d'`inspect` (#8543).
         report = {"result": "needed", "candidate": self.head, "candidate_ready": True,
                   "regressions": {}, "candidate_unblocks": [1, 2, 3],
                   "waiting": [{"lot": n, "blocker": 3111} for n in (1, 2, 3)]}
@@ -391,6 +393,7 @@ class WaitingTest(ReleaseFixtureMixin, unittest.TestCase):
     def test_timer_alert_is_deduplicated_for_each_recipient_and_rearmed(self):
         project = dataclasses.replace(self.project, report="bureau")  # route d'ameesh (#7634)
         report = {"result": "needed", "lots": [1, 2, 3], "candidate": self.head,
+                  "candidate_ready": True, "regressions": {}, "window_ok": True,
                   "active": self.active}
         cfg = types.SimpleNamespace(state_dir=self.cfg.state_dir,
                                     packet_watch={"projects": {"ameesh": {
@@ -406,6 +409,42 @@ class WaitingTest(ReleaseFixtureMixin, unittest.TestCase):
                 staging_pending.tick(cfg, None, project, now=_paris(22, 32))
             staging_pending.tick(cfg, None, project, now=_paris(22, 33))
             self.assertEqual(send.call_count, 4)
+
+    def test_timer_alerts_only_when_apply_would_act(self):
+        """#8543: un geste `--apply` sans effet ne réveille pas le pilote.
+
+        `apply` returns at once when the candidate is not ready, a host holds
+        newer content or the window is closed. The urgent alert must stay
+        silent then, and drop the stored fingerprint so a later actionable
+        state alerts again.
+        """
+        project = dataclasses.replace(self.project, report="bureau")
+        report = {"result": "needed", "lots": [1, 2, 3], "candidate": self.head,
+                  "candidate_ready": True, "regressions": {}, "window_ok": True,
+                  "active": self.active}
+        cfg = types.SimpleNamespace(state_dir=self.cfg.state_dir,
+                                    packet_watch={"projects": {"ameesh": {
+                                        "notify": ["pilot"]}}})
+        with mock.patch("ameesh.mail.send") as send:
+            for broken in ({"candidate_ready": False}, {"candidate": None},
+                           {"regressions": {"vm": self.old}}, {"window_ok": False}):
+                with self.subTest(broken=broken), \
+                     mock.patch.object(staging_pending, "inspect",
+                                       return_value={**report, **broken}):
+                    staging_pending.tick(cfg, None, project, now=_paris(22, 30))
+                send.assert_not_called()
+            with mock.patch.object(staging_pending, "inspect", return_value=report):
+                staging_pending.tick(cfg, None, project, now=_paris(22, 30))
+                self.assertEqual(send.call_count, 2)
+                staging_pending.tick(cfg, None, project, now=_paris(22, 31))
+                self.assertEqual(send.call_count, 2)
+            with mock.patch.object(staging_pending, "inspect",
+                                   return_value={**report, "candidate_ready": False}):
+                staging_pending.tick(cfg, None, project, now=_paris(22, 32))
+                self.assertEqual(send.call_count, 2)
+            with mock.patch.object(staging_pending, "inspect", return_value=report):
+                staging_pending.tick(cfg, None, project, now=_paris(22, 33))
+                self.assertEqual(send.call_count, 4)
 
 
 class CanonStagingTest(unittest.TestCase):

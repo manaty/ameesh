@@ -19,6 +19,7 @@ from unittest import mock
 
 from ameesh import plan_github
 
+from .fake_github import _with_headers
 from .support import PgTestCase
 
 REPO = "acme/web"
@@ -108,14 +109,22 @@ class _ProjectionGh:
 
     def run(self, argv, stdin=None, timeout=None):
         self.calls.append(list(argv))
-        joined = " ".join(argv)
-        if joined == "api repos/%s" % REPO:
-            return 0, json.dumps({"full_name": REPO, "visibility": "private"}), ""
-        if "/issues?" in joined:
+        path = next((a for a in argv if a.startswith("repos/")), "")
+        if path == REPO:
+            code, out, err = 0, json.dumps(
+                {"full_name": REPO, "visibility": "private"}), ""
+        elif "/issues?" in path:
             if self.fail:
-                return 1, "", "gh: Server Error (HTTP 502)"
-            return 0, "", ""
-        return 0, "", ""
+                code, out, err = 1, "", "gh: Server Error (HTTP 502)"
+            else:
+                code, out, err = 0, "", ""
+        else:
+            code, out, err = 0, "", ""
+        # #8546 : les lectures de la projection passent par `gh api -i` et le
+        # cache partagé ; le faux doit rendre des en-têtes comme le vrai.
+        if "-i" in argv:
+            return _with_headers(list(argv), code, out, err)
+        return code, out, err
 
 
 class ProjectionAlertTest(PgTestCase):
