@@ -117,7 +117,7 @@ Règles encodées :
 | `suivre-primaire.sh` | fait suivre un autre standby au nouveau primaire (`primary_conninfo`/slot), recharge et contrôle |
 | `retour-arriere.sh` | retire la configuration du lot (dont le marqueur de veille), et sur demande les slots et les rôles ; aucune donnée supprimée |
 | `etat.sh` | lecture seule : rôle, mode veille, synchrones, slots, flux, retards, avertissements |
-| `mode-veille.sh` | #8027 : `entrer` (liste synchrone vidée, fin des tours, sauvegarde, consignation), `sortir` (rattrapage puis liste rétablie), `etat` |
+| `mode-veille.sh` | #8027 : `entrer` (liste synchrone vidée, fin des tours, sauvegarde, consignation), `sortir` (rattrapage puis liste rétablie), `etat` ; #8557 : `entrer --pour <nom>` (non-geste si l'autre candidate est rattrapée, sinon liste vidée sans attendre les tours) et `sortir --pour <nom>` |
 
 Tous les scripts tournent en **root** (comme `installer-serveur.sh`) et
 passent les commandes PostgreSQL par `runuser -u postgres`. Les chemins sont
@@ -243,6 +243,34 @@ deploy/serveur/replication/mode-veille.sh sortir
 sortie non nulle = ne pas arrêter les agents, l'état est consigné. Le script
 est idempotent : le rejouer ne change rien d'utile.
 
+### Arrêt d'une seule réplique (`entrer --pour`, #8557)
+
+Le `vm_adapter` arrête les VM une par une (#8420, #8554). Pour l'arrêt d'une
+seule réplique, il appelle `entrer --pour <nom>` ; `<nom>` est le nom de la
+réplique dans `noeuds.conf` (par exemple `ameesh-agents-1`). Un nom absent de
+l'inventaire, le primaire ou un nœud qui n'est pas candidat synchrone est
+refusé avant tout geste.
+
+- Si une **autre** candidate que `<nom>` est en flux et rattrapée
+  (`sync_candidats_rattrapes`), `ANY 1` reste satisfait sans `<nom>` :
+  sortie 0 **sans toucher la liste ni recharger**. L'état consigne
+  `resultat=non-requis`, `pour=<nom>` et `autre=<nom de l'autre candidate>`.
+  La sauvegarde logique n'est pas exigée pour ce non-geste : la durabilité
+  reste portée par l'autre candidate.
+- Sinon la liste est vidée comme pour un repos complet, **sans attendre les
+  tours du mesh** : le quiesce et le contrôle des runners de l'hôte par le
+  `vm_adapter` en tiennent lieu. La sauvegarde logique reste exigée et l'état
+  consigne `tours=non-attendu`.
+
+Un `flock` sur le hub (`/etc/ameesh/mode-veille.lock`) sérialise `entrer` et
+`sortir` : deux arrêts rapprochés ne lisent pas un état intermédiaire, et
+quand la seconde entrée ne voit plus la première réplique en flux, elle vide
+la liste. Un arrêt des deux répliques dans la même vague reste le repos
+complet : `entrer` **sans** `--pour` vide la liste avant les arrêts (#8029).
+
+`sortir --pour <nom>` accepte le nom (même validation) et garde la sémantique
+du réveil ci-dessous ; hors veille, c'est un non-geste qui rend 0.
+
 `entrer` :
 
 1. refuse si le primaire effectif n'est pas le hub (**jamais** arrêter les
@@ -250,7 +278,8 @@ est idempotent : le rejouer ne change rien d'utile.
    primaire sur le hub) ;
 2. exige une sauvegarde logique de moins de 26 h dans
    `/home/ameesh/sauvegardes` (`ameesh-sauvegarde.timer`) ; la dérogation
-   `--sans-sauvegarde "<raison>"` est consignée ;
+   `--sans-sauvegarde "<raison>"` est consignée. Le non-geste `--pour` quand
+   une autre candidate rattrapée porte la durabilité n'exige pas de dump ;
 3. écrit le marqueur `/etc/ameesh/mode-veille` (0644, clé=valeur) **avant** la
    configuration, puis réécrit le fragment avec
    `synchronous_standby_names = ''` et recharge. Le marqueur est relu par
@@ -263,9 +292,12 @@ est idempotent : le rejouer ne change rien d'utile.
    gardent leur bail et ne comptent pas, sinon la veille ne pourrait jamais
    être prise avant l'arrêt des agents. L'attente est bornée par
    `AMEESH_REPLICATION_ATTENTE_TOURS` (600 s par défaut) ; un tour restant est
-   un refus, pas un arrêt forcé ;
+   un refus, pas un arrêt forcé. Avec `--pour`, cette attente est remplacée
+   par le quiesce de l'hôte : aucun tour n'est attendu sur les autres hôtes ;
 6. consigne `mode=veille`, l'heure, le nœud, la liste avant, la sauvegarde, le
-   compte de tours et le résultat dans `/etc/ameesh/mode-veille`.
+   compte de tours (`non-attendu` avec `--pour`), le nom visé (`pour`), une
+   éventuelle autre candidate (`autre`) et le résultat dans
+   `/etc/ameesh/mode-veille`.
 
 Si l'entrée échoue après la pose du marqueur (tours restants, autre
 gestionnaire, rechargement), elle est **annulée** : le marqueur est retiré, la
@@ -275,7 +307,7 @@ laissée dégradée sans échéance. Un rejeu sur une veille **déjà active** n
 défait jamais l'état existant : en cas d'échec, le marqueur et la liste vide
 restent en place.
 
-`sortir` :
+`sortir` (ou `sortir --pour <nom>`, même sémantique) :
 
 1. refuse si le primaire n'est pas le hub ;
 2. attend qu'au moins un candidat synchrone soit **en flux et rattrapé**
@@ -470,7 +502,12 @@ du mode veille (#8027) couvrent le refus hors du hub, la sauvegarde logique,
 la liste vidée et rechargée, l'attente des tours réellement en cours (les
 baux des runners idle ne comptent pas), l'annulation d'une entrée échouée
 avec liste rétablie, le rejeu sur une veille active, le rattrapage au réveil
-et la consignation dans le marqueur.
+et la consignation dans le marqueur. #8557 ajoute le non-geste quand l'autre
+candidate est rattrapée (aucun rechargement, aucune sauvegarde, aucun tour
+attendu), la liste vidée sans attendre les tours quand elle est absente ou en
+retard, le refus d'un nom hors inventaire, `sortir --pour`, et la
+sérialisation de deux entrées concurrentes par le verrou (la doublure de
+rechargement refuse un chevauchement).
 
 ```bash
 PYTHONPATH=src python -m unittest tests.test_6868_replication -v

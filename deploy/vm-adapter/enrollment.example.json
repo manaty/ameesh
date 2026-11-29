@@ -34,8 +34,8 @@
       "reconcile_argv": ["/opt/ameesh-vm-adapter/venv/bin/python", "-I", "/opt/ameesh-vm-adapter/commandes/vm-commande.py", "reconcile", "/etc/ameesh-vm-adapter/cibles/replica-host.json"],
       "probe_agent": "replica-host-probe",
       "replica": true,
-      "standby_enter_argv": ["/usr/bin/sudo", "-n", "/usr/local/sbin/ameesh-mode-veille", "entrer"],
-      "standby_exit_argv": ["/usr/bin/sudo", "-n", "/usr/local/sbin/ameesh-mode-veille", "sortir"]
+      "standby_enter_argv": ["/usr/bin/sudo", "-n", "/usr/local/sbin/ameesh-mode-veille", "entrer", "replica-host"],
+      "standby_exit_argv": ["/usr/bin/sudo", "-n", "/usr/local/sbin/ameesh-mode-veille", "sortir", "replica-host"]
     },
     "ci-host": {
       "kind": "ci",

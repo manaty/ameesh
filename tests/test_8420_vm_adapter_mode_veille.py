@@ -82,8 +82,12 @@ class EnrollmentTest(unittest.TestCase):
         value = vm.enrollment(enrolled, local_host=enrolled['controller_host'])
         target = value['targets']['replica-host']
         self.assertIs(target['replica'], True)
-        self.assertEqual(target['standby_enter_argv'][-1], 'entrer')
-        self.assertEqual(target['standby_exit_argv'][-1], 'sortir')
+        # #8557 : l'enveloppeur ne reçoit que le verbe et le nom de sa cible ;
+        # mode-veille.sh attend --pour <nom> (candidate de noeuds.conf).
+        self.assertEqual(target['standby_enter_argv'][-2:],
+                         ['entrer', 'replica-host'])
+        self.assertEqual(target['standby_exit_argv'][-2:],
+                         ['sortir', 'replica-host'])
         self.assertNotIn('replica', value['targets']['burst-host'])
 
 

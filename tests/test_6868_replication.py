@@ -29,6 +29,11 @@ sur les points sensibles du lot (SQL, droits) :
   consignée, annulation d'une entrée échouée (liste rétablie), rejeu sans
   défaire une veille active, réveil après rattrapage, refus si un autre
   gestionnaire tient la liste ;
+- l'arrêt d'une seule réplique (#8557) : `entrer --pour` ne touche à rien
+  quand l'autre candidate est en flux et rattrapée (aucun rechargement,
+  sauvegarde ni attente des tours), vide la liste sinon sans attendre les
+  tours du mesh, refuse un nom hors inventaire, et sérialise deux entrées
+  concurrentes par un verrou ; `sortir --pour` garde la sémantique du réveil ;
 - aucun mot de passe en argument de processus.
 """
 from __future__ import annotations
@@ -272,6 +277,7 @@ FAKE_PG_CTLCLUSTER = r'''
 import os
 import pathlib
 import sys
+import time
 
 state = pathlib.Path(os.environ["FAKE_STATE"])
 journal = pathlib.Path(os.environ["FAKE_JOURNAL"])
@@ -299,17 +305,31 @@ elif action == "restart":
                 (params / cle).write_text(valeur, encoding="utf-8")
 elif action == "reload":
     # Rechargement réel : SHOW lit le fragment conf.d, comme PostgreSQL.
-    pgconf = os.environ.get("AMEESH_REPLICATION_PGCONF")
-    if pgconf:
-        fragment = pathlib.Path(pgconf) / "conf.d" / "60-ameesh-replication.conf"
-        if fragment.exists():
-            for ligne in fragment.read_text(encoding="utf-8").splitlines():
-                if ligne.strip().startswith("synchronous_standby_names"):
-                    valeur = ligne.split("=", 1)[1].strip().strip("'")
-                    params = state / "params"
-                    params.mkdir(exist_ok=True)
-                    (params / "synchronous_standby_names").write_text(
-                        valeur, encoding="utf-8")
+    # #8557 : deux rechargements ne doivent jamais se chevaucher quand le
+    # verrou de la veille sérialise les entrées (témoin déterministe, sans
+    # mesure de durée).
+    actif = state / "reload_active"
+    if actif.exists():
+        (state / "reload_overlap").write_text("deux reload simultanés\n",
+                                             encoding="utf-8")
+    actif.touch()
+    try:
+        delai = float(os.environ.get("FAKE_RELOAD_SLEEP", "0") or 0)
+        if delai > 0:
+            time.sleep(delai)
+        pgconf = os.environ.get("AMEESH_REPLICATION_PGCONF")
+        if pgconf:
+            fragment = pathlib.Path(pgconf) / "conf.d" / "60-ameesh-replication.conf"
+            if fragment.exists():
+                for ligne in fragment.read_text(encoding="utf-8").splitlines():
+                    if ligne.strip().startswith("synchronous_standby_names"):
+                        valeur = ligne.split("=", 1)[1].strip().strip("'")
+                        params = state / "params"
+                        params.mkdir(exist_ok=True)
+                        (params / "synchronous_standby_names").write_text(
+                            valeur, encoding="utf-8")
+    finally:
+        actif.unlink(missing_ok=True)
 elif action != "reload":
     sys.stderr.write("fake pg_ctlcluster: action inconnue: " + action + "\n")
     sys.exit(2)
@@ -512,6 +532,16 @@ class ReplicationTest(unittest.TestCase):
                              f"{script} {args} : rc={resultat.returncode}\n"
                              f"stdout:\n{resultat.stdout}\nstderr:\n{resultat.stderr}")
         return resultat
+
+    def lancer_script(self, script, *args, env=None):
+        """Lance un script sans attendre : témoin de concurrence (#8557)."""
+        environnement = dict(self.env)
+        if env:
+            environnement.update(env)
+        return subprocess.Popen(
+            [str(REPLICATION / script), *map(str, args)],
+            cwd=str(ROOT), env=environnement, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def journal_texte(self):
         return self.journal.read_text(encoding="utf-8") if self.journal.exists() else ""
@@ -985,6 +1015,179 @@ class ReplicationTest(unittest.TestCase):
         champs = self.etat_veille_champs()
         self.assertEqual(champs["mode"], "actif")
         self.assertEqual(champs["resultat"], "ok")
+
+    def test_mode_veille_pour_autre_candidate_rattrapee_ne_touche_rien(self):
+        # #8557 : AG1 s'arrête, AG2 est en flux et rattrapée : ANY 1 reste
+        # satisfait. Aucun rechargement, aucune sauvegarde ni attente des
+        # tours ne sont requis pour ce non-geste.
+        env = self.hub_primaire(sauvegarde=False, tours=3)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("non requis (autre candidate : ameesh-agents-2)",
+                      entre.stdout)
+        self.assertNotIn("pg_ctlcluster", self.journal_texte())
+        self.assertFalse(self.fragment().exists())
+        self.assertEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"),
+            'ANY 1 ("ameesh-agents-1", "ameesh-agents-2")')
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "actif")
+        self.assertEqual(champs["resultat"], "non-requis")
+        self.assertEqual(champs["autre"], "ameesh-agents-2")
+        self.assertEqual(champs["pour"], "ameesh-agents-1")
+
+    def test_mode_veille_sans_pour_garde_le_repos_complet(self):
+        # #8557 : le raccourci est réservé à --pour ; sans lui, même avec une
+        # autre candidate rattrapée, le repos complet vide la liste et
+        # attend les tours.
+        env = self.hub_primaire(tours=0)
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer", env=env)
+        self.assertNotIn("non requis", entre.stdout)
+        self.assertIn("veille : tours en cours : 0", entre.stdout)
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["tours"], "0")
+        self.assertEqual(champs["pour"], "")
+
+    def test_mode_veille_pour_autre_candidate_absente_ou_en_retard_vide_la_liste(self):
+        # #8557 : sans autre candidate rattrapée, la liste est vidée comme
+        # pour un repos complet, sans attendre les tours du mesh (ici 3).
+        env = self.hub_primaire(tours=3)
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/4000000", "0/4000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("tours du mesh non attendus", entre.stdout)
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"), "")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["tours"], "non-attendu")
+        self.assertEqual(champs["pour"], "ameesh-agents-1")
+        self.assertEqual(champs["resultat"], "ok")
+
+        # Le réveil accepte --pour et rétablit la liste dès qu'une réplique
+        # est en flux et rattrapée.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        reveil = self.run_script("mode-veille.sh", "sortir",
+                                 "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("réplique(s) rattrapée(s) : ameesh-agents-1",
+                      reveil.stdout)
+        self.assertIn("synchronous_standby_names = 'ANY 1",
+                      self.fragment().read_text(encoding="utf-8"))
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "actif")
+        self.assertEqual(champs["resultat"], "ok")
+
+        # Hors veille, sortir --pour reste le non-geste d'aujourd'hui (rc 0).
+        inactif = self.run_script("mode-veille.sh", "sortir",
+                                  "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("mode veille inactif", inactif.stdout)
+
+    def test_mode_veille_pour_refuse_nom_inconnu_ou_non_synchrone(self):
+        env = self.hub_primaire()
+        resultat = self.run_script(
+            "mode-veille.sh", "entrer", "--pour", "inconnu",
+            env=env, attendu=1)
+        self.assertIn("candidate synchrone", resultat.stderr)
+        self.assertIn("inconnu", resultat.stderr)
+        self.assertFalse(self.veille.exists())
+        self.assertFalse(self.fragment().exists())
+        self.assertNotIn("pg_ctlcluster", self.journal_texte())
+        # Le hub lui-même n'est jamais la réplique à arrêter.
+        resultat = self.run_script(
+            "mode-veille.sh", "entrer", "--pour", "manaty-mesh-1",
+            env=env, attendu=1)
+        self.assertIn("nœud local", resultat.stderr)
+        self.assertFalse(self.veille.exists())
+        self.assertFalse(self.fragment().exists())
+        resultat = self.run_script(
+            "mode-veille.sh", "sortir", "--pour", "inconnu",
+            env=env, attendu=1)
+        self.assertIn("candidate synchrone", resultat.stderr)
+        # Le nom est contrôlé avant tout accès à l'inventaire.
+        resultat = self.run_script(
+            "mode-veille.sh", "entrer", "--pour", "a/b",
+            env=env, attendu=1)
+        self.assertIn("nom de réplique invalide", resultat.stderr)
+
+    def test_mode_veille_deux_entrees_concurrentes_se_serialisent(self):
+        # #8557 : deux répliques s'arrêtent ensemble. Le verrou sérialise les
+        # deux entrées ; la doublure de rechargement refuse tout chevauchement.
+        env = self.hub_primaire(tours=0)
+        env.update({"FAKE_RELOAD_SLEEP": "0.4",
+                    "AMEESH_REPLICATION_VERROU_ATTENTE": "30"})
+        processus = [
+            self.lancer_script("mode-veille.sh", "entrer",
+                               "--pour", nom, env=env)
+            for nom in ("ameesh-agents-1", "ameesh-agents-2")
+        ]
+        for proc, nom in zip(processus, ("ameesh-agents-1", "ameesh-agents-2")):
+            sortie, erreur = proc.communicate(timeout=60)
+            for flux in (proc.stdout, proc.stderr):
+                if flux is not None:
+                    flux.close()
+            self.assertEqual(proc.returncode, 0, f"{nom} : {erreur}")
+            self.assertIn("synchronous_standby_names vidé", sortie)
+        self.assertFalse((self.state / "reload_overlap").exists(),
+                         "deux rechargements se sont chevauchés")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "ok")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+
+    def test_mode_veille_pour_non_requis_ne_defait_pas_une_veille_active(self):
+        # #8557 : la seconde entrée est un non-geste ; elle ne doit ni
+        # retirer le marqueur ni reposer la liste de la veille en cours.
+        env = self.hub_primaire(tours=0)
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-2", env=env)
+        self.assertIn("non requis (autre candidate : ameesh-agents-1)",
+                      entre.stdout)
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "ok")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"), "")
+
+    def test_mode_veille_pour_seconde_entree_voit_la_premiere_absente(self):
+        # #8557 : quand la première réplique est déjà arrêtée, la seconde
+        # entrée ne trouve plus d'autre candidate et vide la liste.
+        env = self.hub_primaire(tours=0)
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-1", env=env)
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-2", env=env)
+        self.assertNotIn("non requis", entre.stdout)
+        self.assertIn("tours du mesh non attendus", entre.stdout)
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["pour"], "ameesh-agents-2")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
 
     def test_mode_veille_refuse_un_gestionnaire_externe(self):
         env = self.hub_primaire()

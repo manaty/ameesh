@@ -22,6 +22,7 @@
 #   AMEESH_REPLICATION_ATTENTE_TOURS (secondes, 600 : fin des tours en veille)
 #   AMEESH_REPLICATION_ATTENTE_REVEIL (secondes, 900 : rattrapage au réveil)
 #   AMEESH_REPLICATION_VEILLE   ($ETC/mode-veille : état du mode veille)
+#   AMEESH_REPLICATION_VERROU_ATTENTE (secondes, 120 : attente du verrou de veille)
 #   AMEESH_SAUVEGARDES_DIR      (/home/ameesh/sauvegardes : dumps logiques)
 #   AMEESH_REPLICATION_RUNUSER  (auto : oui si root ; « oui » force le témoin)
 #
@@ -297,6 +298,38 @@ sync_candidats_rattrapes() {
   [[ -n $valeurs ]] || return 0
   liste=$(psql_local -tAc "SELECT application_name FROM pg_stat_replication WHERE state = 'streaming' AND replay_lsn IS NOT NULL AND replay_lsn >= pg_current_wal_flush_lsn() AND application_name IN ($valeurs) ORDER BY application_name" 2>/dev/null) || return 0
   printf '%s' "$liste"
+}
+
+# Vrai si le nom est une candidate synchrone de l'inventaire chargé par
+# lire_noeuds (#8557) : un nom inconnu ou un nœud qui n'est pas candidat
+# synchrone (le hub primaire dans l'inventaire #8027) est refusé.
+est_candidat_synchrone() {
+  local nom=$1 i
+  for ((i = 0; i < ${#NOEUDS_NOMS[@]}; i++)); do
+    [[ ${NOEUDS_NOMS[$i]} == "$nom" && ${NOEUDS_SYNC[$i]} == oui ]] && return 0
+  done
+  return 1
+}
+
+# Candidats synchrones de l'inventaire, sur une ligne (refus lisibles).
+candidats_synchrones() {
+  local i noms=()
+  for ((i = 0; i < ${#NOEUDS_NOMS[@]}; i++)); do
+    [[ ${NOEUDS_SYNC[$i]} == oui ]] && noms+=("${NOEUDS_NOMS[$i]}")
+  done
+  printf '%s' "${noms[*]}"
+}
+
+# Candidats synchrones en flux et rattrapés, sauf $1 : un par ligne. Sert à
+# #8557 : l'arrêt d'une seule réplique ne touche pas la liste si l'autre
+# candidate satisfait déjà ANY 1. Vide si le serveur n'est pas primaire.
+sync_candidats_rattrapes_sauf() {
+  local sauf=$1 rattrapes nom
+  rattrapes=$(sync_candidats_rattrapes) || return 0
+  while IFS= read -r nom; do
+    [[ -n $nom && $nom != "$sauf" ]] && printf '%s\n' "$nom"
+  done <<< "$rattrapes"
+  return 0
 }
 
 # Vrai si la liste synchrone doit être posée : un candidat est en flux et

@@ -1,10 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Mode veille de la base du mesh (lot #8027).
+# Mode veille de la base du mesh (lot #8027 ; arrêt d'une seule réplique
+# #8557).
 #
-#   mode-veille.sh entrer [--raison TEXTE] [--sans-sauvegarde RAISON]
-#   mode-veille.sh sortir [--raison TEXTE]
+#   mode-veille.sh entrer [--pour NOM] [--raison TEXTE] [--sans-sauvegarde RAISON]
+#   mode-veille.sh sortir [--pour NOM] [--raison TEXTE]
 #   mode-veille.sh etat
 #
 # Au repos, seul le hub reste allumé : il doit être le primaire. Avant que le
@@ -13,6 +14,16 @@
 # attendrait un standby éteint — puis attend la fin des tours et consigne
 # l'état. Au réveil, « sortir » attend qu'une réplique soit en flux et ait
 # rejoué le flush courant, puis rétablit la contrainte.
+#
+# « entrer --pour NOM » (#8557) sert à l'arrêt d'une seule réplique par le
+# vm_adapter : NOM doit être une candidate synchrone de l'inventaire. Si une
+# autre candidate que NOM est en flux et rattrapée, ANY 1 reste satisfait :
+# sortie 0 sans toucher la liste ni recharger. Sinon la liste est vidée comme
+# pour un repos complet, sans attendre les tours du mesh (le quiesce et le
+# contrôle des runners de l'hôte par le vm_adapter en tiennent lieu). Un
+# verrou flock sérialise entrer et sortir : deux répliques qui s'arrêtent
+# ensemble ne lisent pas un état intermédiaire ; la seconde voit la première
+# absente et vide la liste.
 #
 # Le script est idempotent et ne fait aucun geste si le primaire n'est pas le
 # hub : dans ce cas le déclencheur doit d'abord ramener le primaire sur le hub
@@ -31,16 +42,19 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: mode-veille.sh entrer [--raison TEXTE] [--sans-sauvegarde RAISON]
-       mode-veille.sh sortir [--raison TEXTE]
+usage: mode-veille.sh entrer [--pour NOM] [--raison TEXTE] [--sans-sauvegarde RAISON]
+       mode-veille.sh sortir [--pour NOM] [--raison TEXTE]
        mode-veille.sh etat
 
   entrer   vide synchronous_standby_names sur le primaire (le hub), attend la
            fin des tours (aucun bail vivant) et consigne l'état. Exige une
            sauvegarde logique de moins de 26 h ; --sans-sauvegarde RAISON
-           déroge, la raison est consignée.
+           déroge, la raison est consignée. Avec --pour NOM (une candidate
+           synchrone de noeuds.conf), ne fait rien si une autre candidate est
+           en flux et rattrapée ; sinon vide la liste sans attendre les tours.
   sortir   attend qu'au moins une réplique synchrone soit en flux et ait
            rejoué le flush courant, rétablit ANY 1, recharge et consigne.
+           --pour NOM est accepté et ne change pas ce comportement.
   etat     lit le marqueur local (aucun geste, aucun secret).
 
 Sortie 0 si le geste peut suivre (arrêt ou réveil des agents), non nulle
@@ -52,8 +66,16 @@ action=${1:-}
 (( $# )) && shift
 raison=""
 sans_sauvegarde=""
+pour=""
 while (( $# )); do
   case $1 in
+    --pour)
+      shift
+      (( $# )) || die "--pour attend le nom d'une réplique"
+      [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] \
+        || die "--pour : nom de réplique invalide « $1 »"
+      pour=$1
+      ;;
     --raison)
       shift
       (( $# )) || die "--raison attend un texte"
@@ -76,6 +98,7 @@ done
 
 case $action in
   etat)
+    [[ -z $pour ]] || die "--pour ne s'applique pas à etat"
     if mode_veille_actif; then
       printf 'mode=veille\n'
       sed -e '/^mode=/d' -- "$VEILLE_ETAT"
@@ -88,10 +111,30 @@ case $action in
   *) usage >&2; exit 2 ;;
 esac
 
+# Verrou du hub (#8557) : deux répliques peuvent s'arrêter ensemble. entrer et
+# sortir se sérialisent ; la seconde lit alors l'état laissé par la première
+# (la première réplique absente) au lieu d'un état intermédiaire. Le verrou
+# est libéré à la sortie du script, y compris par le trap d'annulation.
+prendre_verrou() {
+  local attente=${AMEESH_REPLICATION_VERROU_ATTENTE:-120} dossier
+  dossier=$(dirname -- "$VEILLE_ETAT")
+  [[ -d $dossier ]] || install -d -m 0755 -- "$dossier"
+  exec 9>"$VEILLE_ETAT.lock" || die "verrou de la veille impossible : $VEILLE_ETAT.lock"
+  flock -w "$attente" 9 \
+    || die "verrou de la veille occupé après ${attente}s : une autre réplique entre ou sort ; réessayer"
+}
+
+prendre_verrou
 charger_env
 lire_noeuds
 trouver_primaire
 charger_noeud_local
+if [[ -n $pour ]]; then
+  [[ $pour != "$NOM_LOCAL" ]] \
+    || die "« $pour » est le nœud local ($NOM_LOCAL) : la veille ne s'arrête pas elle-même"
+  est_candidat_synchrone "$pour" \
+    || die "« $pour » n'est pas une candidate synchrone de l'inventaire $NOEUDS (candidates : $(candidats_synchrones)) : refusé"
+fi
 
 veille=0
 mode_veille_actif && veille=1
@@ -137,8 +180,27 @@ consigner() {
     "sync_apres=${sync_apres:-}" \
     "sauvegarde=${sauvegarde:-}" \
     "tours=${tours}" \
+    "pour=${pour:-}" \
     "resultat=${resultat}" \
     "raison=${raison_etat:-}"
+}
+
+# Consigne et journalise le non-geste de #8557 : une autre candidate que NOM
+# est en flux et rattrapée, la liste ANY 1 reste satisfaite sans toucher ni la
+# configuration ni le serveur. Hors veille, l'état repasse en mode=actif avec
+# le résultat ; une veille déjà active n'est jamais défaite par ce non-geste.
+consigner_non_requis() {
+  local autre=$1
+  if (( !veille )); then
+    ecrire_etat actif \
+      "at=$(maintenant)" \
+      "noeud=$NOM_LOCAL" \
+      "primaire=$PRIMAIRE_NOM" \
+      "pour=$pour" \
+      "autre=$autre" \
+      "resultat=non-requis"
+  fi
+  log "veille : non requis (autre candidate : $autre) — liste synchrone inchangée, aucun rechargement"
 }
 
 # Annule une entrée fraîche qui a échoué avant que le déclencheur n'arrête
@@ -231,6 +293,19 @@ attendre_rattrapage() {
 entrer() {
   exiger_primaire
 
+  # #8557 : arrêt d'une seule réplique. Si une autre candidate que NOM est en
+  # flux et rattrapée, ANY 1 reste satisfait sans elle : aucun geste, aucun
+  # rechargement. La sauvegarde n'est pas requise pour ce non-geste (la
+  # durabilité reste portée par l'autre candidate).
+  if [[ -n $pour ]]; then
+    autres=$(sync_candidats_rattrapes_sauf "$pour")
+    autre=${autres%%$'\n'*}
+    if [[ -n $autre ]]; then
+      consigner_non_requis "$autre"
+      return 0
+    fi
+  fi
+
   if (( veille )); then
     sync_avant=$(valeur_veille sync_avant || true)
     sauvegarde=$(valeur_veille sauvegarde || true)
@@ -274,17 +349,30 @@ entrer() {
     die "synchronous_standby_names=$apres après rechargement : un autre gestionnaire (Patroni ?) tient la liste ; veille refusée, agents à ne pas arrêter"
   fi
 
-  if ! restants=$(attendre_tours); then
-    tours_echec=$restants
-    resultat_echec="tours-restants"
-    consigner veille "$restants" "tours-restants"
-    die "tours encore en cours ($restants) après ${ATTENTE_TOURS}s : ne pas arrêter les agents (entrée annulée, liste synchrone rétablie)"
+  if [[ -n $pour ]]; then
+    # #8557 : le quiesce et le contrôle des runners de l'hôte par le
+    # vm_adapter tiennent lieu de l'attente des tours du mesh ; l'arrêt d'une
+    # seule réplique ne doit pas dépendre du travail des autres hôtes.
+    tours_consigne="non-attendu"
+    log "veille : tours du mesh non attendus (--pour $pour) ; le quiesce de l'hôte par vm_adapter en tient lieu"
+  else
+    if ! restants=$(attendre_tours); then
+      tours_echec=$restants
+      resultat_echec="tours-restants"
+      consigner veille "$restants" "tours-restants"
+      die "tours encore en cours ($restants) après ${ATTENTE_TOURS}s : ne pas arrêter les agents (entrée annulée, liste synchrone rétablie)"
+    fi
+    tours_consigne="0"
   fi
-  consigner veille "0" "ok"
+  consigner veille "$tours_consigne" "ok"
 
   log "veille : synchronous_standby_names vidé (avant : ${sync_avant:-aucun})"
-  log "veille : tours en cours : 0 ; sauvegarde : ${sauvegarde:-?}"
-  log "veille : consigné dans $VEILLE_ETAT ; le déclencheur peut arrêter les agents"
+  if [[ -n $pour ]]; then
+    log "veille : sauvegarde : ${sauvegarde:-?} ; consigné dans $VEILLE_ETAT ; le déclencheur peut arrêter $pour"
+  else
+    log "veille : tours en cours : 0 ; sauvegarde : ${sauvegarde:-?}"
+    log "veille : consigné dans $VEILLE_ETAT ; le déclencheur peut arrêter les agents"
+  fi
 }
 
 sortir() {
