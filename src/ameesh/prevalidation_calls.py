@@ -237,6 +237,94 @@ def heavy_queue(cfg, command: str, *, say=None,
         heavy.release(held[1])
 
 
+#: #8537 — l'appel synchrone du gel attend le retour de l'hôte de
+#: prévalidation avant de prendre son créneau heavy (#7161). La limite vient
+#: du canon (`prevalidation.timeout_seconds`), jamais une durée en dur ; la
+#: borne murale de l'appelant la raccourcit. L'hôte est relu dans la base,
+#: pas sondé sur la VM : le retour est écrit par l'adaptateur.
+HOST_WAIT_POLL_S = 10.0
+#: marge gardée avant la borne murale pour rendre la main proprement
+HOST_WAIT_MARGIN_S = PREVALIDATION_QUEUE_MARGIN_S
+
+
+def _host_wait_note(text: str) -> None:
+    print("prévalidation : %s" % text, file=sys.stderr, flush=True)
+
+
+def _ready_prevalidation_hosts(db, hosts):
+    """Les hôtes déclarés déjà disponibles, ou None si la lecture est vaine.
+
+    `available` (ou une ligne absente : l'hôte n'a jamais été retiré) est le
+    retour prouvé par `host_lifecycle` (`complete_return`). Un mode
+    `draining`/`returning`/`lost` n'est pas prêt. Une connexion médiée ou une
+    lecture impossible rend None : l'appelant garde le comportement d'avant
+    (aucune attente), jamais une attente sur un doute."""
+    if db is None:
+        return None
+    from . import storage
+
+    try:
+        lifecycle = getattr(storage.of(db), "host_lifecycle", None)
+        if lifecycle is None:
+            return None
+        rows = {str(row.get("host") or ""): row
+                for row in lifecycle.listing() or ()}
+    except Exception:  # noqa: BLE001 - pas d'attente sur une lecture impossible
+        return None
+    ready = set()
+    for host in hosts:
+        row = rows.get(host)
+        if row is None or str(row.get("mode") or "") in ("", "available"):
+            ready.add(host)
+    return ready
+
+
+def wait_for_prevalidation_host(db, hosts, *, deadline: Deadline | None = None,
+                                limit: float = 0.0, say=None,
+                                sleep=time.sleep, clock=time.monotonic):
+    """#8537 — attendre le retour d'un hôte de prévalidation, hors créneau heavy.
+
+    Le gel vivant arme la cause de retour (`host_release.prevalidation_wake_evidence`,
+    lue par l'adaptateur VM) ; l'appel synchrone, chez l'auteur qui a l'arbre,
+    attend ici qu'un des hôtes déclarés soit `available` **avant** de prendre
+    son créneau heavy. La limite `limit` est celle du canon
+    (`prevalidation.timeout_seconds`) ; la borne murale de l'appelant la
+    raccourcit. Une limite nulle (canon sans durée) n'attend pas.
+
+    Rend ``(hôte revenu ou None, secondes attendues)``. Un hôte déjà prêt, une
+    lecture de cycle de vie impossible ou une limite épuisée ne fait pas
+    attendre : le run part comme avant et rend `no-vm` si l'hôte manque.
+    """
+    started = clock()
+    hosts = [str(host) for host in hosts or () if str(host)]
+    limit = max(0.0, float(limit or 0.0))
+    if not hosts or limit <= 0.0:
+        return None, 0.0
+    ready = _ready_prevalidation_hosts(db, hosts)
+    if ready is None or ready:
+        return None, 0.0
+    if deadline is not None:
+        limit = min(limit, deadline.wall_remaining() - HOST_WAIT_MARGIN_S)
+    if limit <= 0.0:
+        return None, 0.0
+    log = _host_wait_note if say is None else say
+    log("hôte(s) %s en retour, attente bornée à %ds"
+        % (", ".join(hosts), int(limit)))
+    until = started + limit
+    while True:
+        remaining = until - clock()
+        if remaining <= 0.0:
+            return None, clock() - started
+        sleep(min(HOST_WAIT_POLL_S, remaining))
+        ready = _ready_prevalidation_hosts(db, hosts)
+        if ready is None:
+            return None, clock() - started
+        if ready:
+            waited = clock() - started
+            log("hôte revenu : %s (après %ds)" % (sorted(ready)[0], int(waited)))
+            return sorted(ready)[0], waited
+
+
 def _timeout_error(deadline: Deadline, where: str) -> prevalidation.PrevalidationError:
     """Une échéance de l'appelant épuisée : indisponible, motif ``timeout``."""
     return prevalidation.PrevalidationError("run-incomplete", _timed_out(deadline, where))
@@ -1465,7 +1553,8 @@ def describe(report: dict) -> str:
 def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
         branch: str = "", map_path: str = "", repo_slug: str = "", profile: str = "",
         record: bool = True, say=None, warn=None, executable: str = "ameesh",
-        validate=None, deadline: Deadline | None = None) -> dict:
+        validate=None, deadline: Deadline | None = None,
+        wait_host: bool = False) -> dict:
     """Le geste complet : canon, plan du candidat, run sur les hôtes, rapport.
 
     Les hôtes du canon sont essayés dans l'ordre quand l'indisponibilité est
@@ -1489,9 +1578,16 @@ def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
     snapshot, run) ; le temps d'attente de ce créneau est suspendu du budget
     de travail, il n'est jamais un ``run-incomplete``, mais la commande rend
     « en file » avant la borne murale de l'appelant (``Deadline.wall``).
+
+    #8537 : `wait_host` (le gel seulement) attend d'abord le retour d'un hôte
+    de prévalidation, **avant** le créneau heavy, dans la limite du canon
+    (`prevalidation.timeout_seconds`) et sous la borne murale de l'appelant.
     """
     profile = (profile or project or "").strip()
     params = parameters(cfg, project, deadline=deadline)
+    #: #8537 : la limite déclarée au canon, lue AVANT que l'échéance de
+    #: l'appelant ne remplace `timeout_seconds` par le budget restant.
+    declared_wait = float(getattr(params.params, "timeout_seconds", 0) or 0.0)
     if deadline is not None:
         cap = int(getattr(params.params, "timeout_seconds", 0) or 0)
         governed = int(max(1.0, min(cap or deadline.remaining(), deadline.remaining())))
@@ -1511,6 +1607,17 @@ def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
         raise prevalidation.PrevalidationError(
             "no-vm", "aucun hôte de prévalidation autorisé (%s)"
             % ", ".join(declared))
+    host_wait = 0.0
+    if wait_host:
+        #: #8537 : l'hôte peut être endormi ; le gel vivant arme son retour.
+        #: L'attente est hors du créneau heavy : rien n'est retenu pendant
+        #: que la VM démarre.
+        _returned, host_wait = wait_for_prevalidation_host(
+            db, declared, deadline=deadline, limit=declared_wait, say=say)
+        if host_wait and deadline is not None:
+            #: #7161 : attendre n'est pas travailler ; le budget de travail
+            #: est suspendu du temps d'attente, jamais de la borne murale.
+            deadline.pause(host_wait)
     tooling(repo, head, params, deadline=deadline)
     recurrent = seen_elsewhere(db, lot, cfg=cfg, warn=warn)
     carte, cleanup = map_for(repo_slug, repo, explicit=map_path, deadline=deadline)
@@ -1535,14 +1642,26 @@ def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
                                          deadline=deadline)
             if deadline is not None and deadline.expired():
                 raise _timeout_error(deadline, "avant l'hôte")
-            report = _run_hosts(prepared, params, lot=lot, head=head, base=base,
-                                branch=branch, profile=profile, say=say,
-                                executable=executable, validate=validate,
-                                deadline=deadline, recurrent=recurrent)
+            try:
+                report = _run_hosts(prepared, params, lot=lot, head=head, base=base,
+                                    branch=branch, profile=profile, say=say,
+                                    executable=executable, validate=validate,
+                                    deadline=deadline, recurrent=recurrent)
+            except prevalidation.PrevalidationError as exc:
+                #: #8537 : quand l'attente du retour n'a pas suffi, le refus
+                #: nomme le temps déjà donné à l'hôte (non concluant, §3).
+                if host_wait and exc.cause in TRANSPORT_OUTCOMES:
+                    exc.why = (("%s ; hôte attendu %ds" % (exc.why, int(host_wait)))
+                               if exc.why else "hôte attendu %ds" % int(host_wait))
+                raise
             if waited and isinstance(report, dict):
                 #: #7161 : la note du gel dit que la prévalidation a attendu son
                 #: créneau ; la preuve ne le cache pas.
                 report.setdefault("queue_wait_s", round(waited, 1))
+            if host_wait and isinstance(report, dict):
+                #: #8537 : le temps d'attente du retour de l'hôte est une
+                #: preuve du passage, pas une durée cachée.
+                report.setdefault("host_wait_s", round(host_wait, 1))
             if fallback:
                 #: #4071 : le plan de repli est filtré par `validate` avant le run ;
                 #: quand le rapport ne porte pas déjà son bloc (validate simulé),
@@ -2053,7 +2172,7 @@ def _after_freeze(cfg, db, lot: int, sha: str, *, repo: str = "",
                      project=str(item.get("app") or "ameesh"),
                      branch=str(item.get("branch") or ""), map_path=map_path,
                      repo_slug=_repo_slug(cfg, item), say=say, warn=warn,
-                     deadline=deadline)
+                     deadline=deadline, wait_host=True)
     except prevalidation.PrevalidationError as exc:
         if exc.cause == "queued":
             #: #7161 : le gel attend un créneau heavy ; il est déjà écrit et

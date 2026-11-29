@@ -7317,6 +7317,16 @@ class PrevalidationReports(Domain):
         """Le rapport le plus récent du lot (toute tête), ou None."""
 
     @abc.abstractmethod
+    def freezes_without_report(self, limit: int = 100) -> list[dict]:
+        """#8537 : les gels vivants sans rapport de prévalidation sur leur tête.
+
+        Un gel vivant est le dernier jalon `frozen` d'un lot encore en `qa` :
+        ni une tête regelée depuis, ni un lot sorti de la validation. Rend
+        ``work_item_id``, ``app``, ``head_sha`` et ``frozen_ts``, du gel le
+        plus récent au plus ancien. La borne d'âge vient du canon du projet
+        (``prevalidation.timeout_seconds``) : elle ne se suppose pas ici."""
+
+    @abc.abstractmethod
     def failures_since(self, work_item_id: int, seconds: float,
                        limit: int = 500) -> list[dict]:
         """#7988 : les rapports non verts **des autres lots** écrits depuis

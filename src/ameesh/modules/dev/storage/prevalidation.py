@@ -63,6 +63,26 @@ class PrevalidationReports(DevDomain, interface.PrevalidationReports):
             (int(work_item_id),))
         return rows[0] if rows else None
 
+    def freezes_without_report(self, limit: int = 100) -> list[dict]:
+        """#8537 : gel vivant (dernier `frozen`, lot en qa) sans rapport.
+
+        Le prédicat est dérivé du gel, sans ligne de demande : la preuve
+        attendue est le rapport sur la tête gelée. `qualify` qualifie la table
+        du module dans la sous-requête ; `work_items` et
+        `work_item_milestones` restent les tables noyau."""
+        return list(self.db.query(
+            "SELECT w.id AS work_item_id, w.app, f.sha AS head_sha,"
+            " extract(epoch from f.at)::float8 AS frozen_ts"
+            " FROM work_items w"
+            " JOIN LATERAL (SELECT m.sha, m.at FROM work_item_milestones m"
+            "   WHERE m.work_item_id = w.id AND m.kind = 'frozen'"
+            "   ORDER BY m.at DESC, m.id DESC LIMIT 1) f ON true"
+            " WHERE w.state = 'qa'"
+            "   AND NOT EXISTS (SELECT 1 FROM prevalidation_reports p"
+            "       WHERE p.work_item_id = w.id AND p.head_sha = f.sha)"
+            " ORDER BY f.at DESC, w.id LIMIT %s",
+            (int(limit),)) or ())
+
     def failures_since(self, work_item_id: int, seconds: float,
                        limit: int = 500) -> list[dict]:
         return list(self.db.query(

@@ -5146,6 +5146,7 @@
    ],
    "prevalidation": [
     "failures_since",
+    "freezes_without_report",
     "latest",
     "record",
     "report"
