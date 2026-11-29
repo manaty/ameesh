@@ -406,6 +406,161 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
             "retain_until_ts": manifest["retain_until_ts"]}
 
 
+def _opaque_files(top: str, rules, *, check=None,
+                  max_files: int | None = None) -> tuple[list[str], list[str], int]:
+    """Rel paths of every file and link under `top`, outside the build output
+    `rules` and the caches; the excluded directories; the number of `.git`
+    directories left out. An opaque archive has no git to tell tracked from
+    untracked: everything that is not known regenerable goes in, so an
+    unreadable entry, a mount point or too many files refuses (the worktree
+    stays) rather than producing a partial archive."""
+    try:
+        device = os.lstat(top).st_dev
+    except OSError as exc:
+        raise ArchiveRefused("worktree unreadable (%s)" % (exc.strerror or exc)) from exc
+    files: list[str] = []
+    excluded: list[str] = []
+    git_dirs = 0
+    stack = [""]
+    while stack:
+        rel_dir = stack.pop()
+        if check is not None:
+            check()
+        full = os.path.join(top, rel_dir) if rel_dir else top
+        try:
+            with os.scandir(full) as entries:
+                listed = sorted(entries, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise ArchiveRefused("unreadable directory %s (%s)" % (
+                rel_dir or ".", exc.strerror or exc)) from exc
+        for entry in listed:
+            if check is not None:
+                check()
+            rel = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ArchiveRefused("unreadable entry %s (%s)" % (
+                    rel, exc.strerror or exc)) from exc
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_dev != device:
+                    raise ArchiveRefused("mount point inside: %s" % rel)
+                if entry.name == ".git":
+                    git_dirs += 1      # metadata, not work: recorded, never copied
+                    continue
+                if _excluded(top, rel, rules):
+                    excluded.append(rel)
+                    continue
+                stack.append(rel)
+            elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                if _excluded(top, rel, rules):
+                    continue
+                files.append(rel)
+            else:
+                raise ArchiveRefused("%s is neither a file nor a link" % rel)
+            if max_files is not None and len(files) > max_files:
+                raise ArchiveRefused("%d file(s) to archive (limit %d)" % (
+                    len(files), max_files))
+    files.sort()
+    excluded.sort()
+    return files, excluded, git_dirs
+
+
+def _opaque_size(top: str, files: list[str], *, check=None) -> int:
+    total = 0
+    for rel in files:
+        if check is not None:
+            check()
+        try:
+            st = os.lstat(os.path.join(top, rel))
+        except OSError as exc:
+            raise ArchiveRefused("%s unreadable (%s)" % (rel, exc.strerror or exc)) from exc
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+        elif not stat.S_ISLNK(st.st_mode):
+            raise ArchiveRefused("%s is neither a file nor a link" % rel)
+    return total
+
+
+def archive_opaque(path: str, root: str, *, rules=(), lot=None, state: str = "",
+                   branch: str = "", head: str = "", repo: str = "",
+                   now: float | None = None, retention_s: float,
+                   reason: str = "git status unreadable",
+                   max_bytes: int | None = None, max_files: int | None = None,
+                   deadline: float | None = None) -> dict:
+    """Archives a worktree whose git state cannot be read (`git status`
+    fails: broken `.git` pointer, missing administrative directory): the
+    whole tree, minus caches and build output, goes to `tree.tar.gz` with a
+    manifest; no patch nor bundle is claimed. Returns the same shape as
+    `archive()` with `mode = "opaque"`; `ArchiveRefused` when the tree cannot
+    be archived whole (nothing is left behind)."""
+    now = time.time() if now is None else now
+    total_limit = max_bytes
+    max_bytes = MAX_BYTES if max_bytes is None else max_bytes
+    max_files = MAX_FILES if max_files is None else max_files
+
+    def _check() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ArchiveRefused("pass budget reached: archive left for the next pass")
+
+    _check()
+    files, excluded, git_dirs = _opaque_files(
+        path, rules, check=_check, max_files=max_files)
+    size = _opaque_size(path, files, check=_check)
+    if size > max_bytes:
+        raise ArchiveRefused("%d bytes to archive (limit %d)" % (size, max_bytes))
+    if total_limit is not None and size > total_limit:
+        raise ArchiveRefused("%d bytes to archive (limit %d)" % (size, total_limit))
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+    label = re.sub(r"[^0-9A-Za-z._-]", "_", os.path.basename(path.rstrip("/")))[:80] or "wt"
+    name = "%s-lot%s-%s-%s" % (stamp, re.sub(r"[^0-9A-Za-z]", "", str(lot or "")),
+                               label, secrets.token_hex(4))
+    partial = os.path.join(root, PARTIAL_PREFIX + name)
+    final = os.path.join(root, name)
+    _check()
+    try:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        os.chmod(root, 0o700)
+        os.mkdir(partial, 0o700)
+    except OSError as exc:
+        raise ArchiveRefused("archive directory not created (%s)" % exc) from exc
+    try:
+        tar_path = os.path.join(partial, "tree.tar.gz")
+        with tarfile.open(tar_path, "w:gz") as tar:
+            for rel in files:
+                _check()
+                tar.add(os.path.join(path, rel), arcname=rel, recursive=False)
+        with open(tar_path, "rb") as fh:
+            os.fsync(fh.fileno())
+        with tarfile.open(tar_path, "r:gz") as tar:
+            if sorted(m.name for m in tar.getmembers()) != sorted(
+                    os.path.normpath(rel) for rel in files):
+                raise ArchiveRefused("tree.tar.gz does not hold every file")
+        manifest = {
+            "schema": "ameesh-worktree-archive/2", "mode": "opaque",
+            "path": path, "branch": branch, "head": head, "repo": repo,
+            "lot": lot, "lot_state": state,
+            "archived_ts": now, "retain_until_ts": now + float(retention_s),
+            "reason": reason, "files": files, "file_count": len(files),
+            "bytes": size, "excluded": excluded, "skipped_git_dirs": git_dirs,
+            "restore": "mkdir -p <path> && tar -xzf %s/tree.tar.gz -C <path>" % final}
+        _write(os.path.join(partial, "manifest.json"),
+               (json.dumps(manifest, indent=1, sort_keys=True) + "\n").encode())
+        _fsync_dir(partial)
+        os.rename(partial, final)
+        _fsync_dir(root)
+    except BaseException as exc:
+        shutil.rmtree(partial, ignore_errors=True)
+        if isinstance(exc, ArchiveRefused):
+            raise
+        if isinstance(exc, (OSError, tarfile.TarError, ValueError)):
+            raise ArchiveRefused("archive not written (%s)" % exc) from exc
+        raise
+    return {"archive": final, "bytes": disk_bytes(final), "patch_bytes": 0,
+            "files": len(files), "tracked": 0, "commits": 0, "bundle_bytes": 0,
+            "retain_until_ts": manifest["retain_until_ts"], "mode": "opaque"}
+
+
 def disk_bytes(top: str) -> int:
     total = 0
     for current, _dirs, files in os.walk(top):
