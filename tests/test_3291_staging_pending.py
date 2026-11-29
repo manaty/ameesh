@@ -311,8 +311,10 @@ class WaitingTest(ReleaseFixtureMixin, unittest.TestCase):
     def test_apply_uses_lease_and_attests_the_fixes_not_the_waiters(self):
         self.st.work.land_lock = mock.Mock(return_value=7)
         self.st.work.land_unlock = mock.Mock()
+        # Sans `window_ok` dans le rapport : `apply` relit la fenêtre après le
+        # bail et ne dépend pas de la forme du rapport d'`inspect` (#8543).
         report = {"result": "needed", "candidate": self.head, "candidate_ready": True,
-                  "regressions": {}, "candidate_unblocks": [1, 2, 3], "window_ok": True,
+                  "regressions": {}, "candidate_unblocks": [1, 2, 3],
                   "waiting": [{"lot": n, "blocker": 3111} for n in (1, 2, 3)]}
         rules = types.SimpleNamespace(staging=mechanics.Staging(3, 1200, 600),
                                       next_cutoff=lambda now: _paris(23),
@@ -339,7 +341,7 @@ class WaitingTest(ReleaseFixtureMixin, unittest.TestCase):
         self.st.work.land_lock = mock.Mock(return_value=7)
         self.st.work.land_unlock = mock.Mock()
         report = {"result": "needed", "candidate": self.head, "candidate_ready": True,
-                  "regressions": {}, "candidate_unblocks": [1, 2, 3], "window_ok": True,
+                  "regressions": {}, "candidate_unblocks": [1, 2, 3],
                   "waiting": [{"lot": n, "blocker": 3111} for n in (1, 2, 3)]}
         rules = types.SimpleNamespace(staging=mechanics.Staging(3, 1200, 600),
                                       next_cutoff=lambda now: _paris(23),

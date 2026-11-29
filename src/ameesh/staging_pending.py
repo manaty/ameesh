@@ -407,8 +407,14 @@ def _window(rules, now):
                          and packet > policy.before_packet_seconds}
 
 
+def _ready(report) -> bool:
+    """Whether `apply` has a candidate it could stage."""
+    return bool(report.get("candidate") and report.get("candidate_ready")
+                and not report.get("regressions"))
+
+
 def _actionable(report) -> bool:
-    """#8543: whether `apply` would actually stage this report.
+    """#8543: whether `apply` would actually stage this report now.
 
     The timer only wakes a pilot for a gesture that does something: a
     candidate must be ready (it unblocks the threshold's worth of waiting
@@ -417,9 +423,7 @@ def _actionable(report) -> bool:
     state `apply` returns at once — a cutoff or a packet is what moves the
     candidate — so the urgent alert would ask for an effectless gesture.
     """
-    return bool(report.get("candidate") and report.get("candidate_ready")
-                and not report.get("regressions")
-                and report.get("window_ok"))
+    return _ready(report) and bool(report.get("window_ok"))
 
 
 def inspect(cfg, db, project, *, now: float) -> dict:
@@ -478,7 +482,7 @@ def apply(cfg, db, project, *, now: float, actor=None) -> dict:
         raise rc.ReleaseBusy("target lease held by train/release")
     try:
         report = inspect(cfg, db, project, now=now)
-        if report["result"] != "needed" or not _actionable(report):
+        if report["result"] != "needed" or not _ready(report):
             return report
         rules, _source = rc.compiled_rules(cfg, project.name)
         report.update(_window(rules, now + time.monotonic() - started))
