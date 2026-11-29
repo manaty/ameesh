@@ -224,6 +224,10 @@ class SelectedTurnRefusedTest(unittest.TestCase):
             # B 40580/#7034 : l'enveloppe balaie les rapports d'enfants avant
             # le tour ; la doublure n'a pas d'enfants, le rappel est inerte.
             _sweep_child_reports=lambda: None,
+            # #8465 : l'enveloppe solde la dette de réveil du lot servi ; ce
+            # tour-ci est refusé (`_turn_launched` faux), le rappel réel est
+            # couvert par test_8465_lot_wake_courrier.
+            _settle_launched_turn_wake=lambda *a, **k: None,
             # #6487 : l'enveloppe clôt l'entrée de relance A11 dans son
             # `finally` ; ce tour-ci n'en porte pas (`_retry_key` absent), le
             # journal de relance est couvert par test_6487_runner_retry_journal.
