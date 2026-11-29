@@ -3494,7 +3494,7 @@ def doc_only_packet(project, row, repo: str, target: str, sha: str, clone, *, kl
     exécutable). Un projet sans `ci_parts` ne prouve pas « aucune part due » :
     il garde sa CI. Un check rouge sur la tête reste un négatif : `QueueError`,
     comme une preuve illisible. Un check en attente n'est pas attendu."""
-    from . import ci_parts, packet_red, packet_reviews, radar
+    from . import ci_parts, packet_red, packet_reviews, plan_github, radar
     if not getattr(project, "ci_parts", None) or not packet_reviews.is_vehicle(row):
         return None
     if not _no_declared_sensitive_path(klass):
