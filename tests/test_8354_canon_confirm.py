@@ -102,6 +102,21 @@ class ConfirmTest(PgTestCase):
         self.db.execute("UPDATE canon_state SET last_good_at = now() - interval '2 hours'")
         self._refused("too-old")
 
+    def test_root_changed_before_the_write_is_named(self):
+        """#8356 : racine changée entre la lecture et l'UPDATE (statut ok, même
+        commit) : refus « changed-root », pas « too-old », sans écriture."""
+        real = type(self.store).confirm_fresh
+
+        def moved(store, host, canon, **kw):
+            self.db.execute("UPDATE canon_state SET root = %s", (self.repo + "-moved",))
+            return real(store, host, canon, **kw)
+
+        with mock.patch.object(type(self.store), "confirm_fresh", moved):
+            done = canon_confirm.confirm(self.db, self.hcfg, HOST, self.sha)
+        self.assertFalse(done.ok)
+        self.assertEqual(done.code, "changed-root", done.reason)
+        self.assertFalse(placement.canon_fresh(self._state())[0])
+
     def test_unconfigured_root_is_refused(self):
         self.hcfg.canon = os.path.join(self.tmp, "elsewhere")
         self._refused("not-configured")
