@@ -1033,6 +1033,7 @@ class MapTest(unittest.TestCase):
             'test_7726_prod_go',
             'test_7859_avatar_reads',
             'test_7986_rejeu_roles',
+            'test_8511_undefined_names',
             'test_987_relance_hosted',
             'test_cluster',
             'test_contract_registry_ameesh',
