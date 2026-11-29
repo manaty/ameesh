@@ -250,9 +250,124 @@ def armer_borne(secondes: float):
 class ModuleTimeout(unittest.SkipTest):
     """#8533 : un module a épuisé sa part (`run --module-timeout`).
 
-    Un saut, jamais une erreur : le test interrompu et les suivants du module
-    sont non concluants (canon §3), un module qui ne rend pas la main n'est
-    pas un rouge, et les modules suivants de la part partent."""
+    Un saut, jamais une erreur : l'étape interrompue (import, fixture, test)
+    et la suite du module sont non concluantes (canon §3), un module qui ne
+    rend pas la main n'est pas un rouge, et les modules suivants partent."""
+
+
+#: #8533 : une fois la part d'un module épuisée, chaque étape de fin qui
+#: reste (tearDownClass, tearDownModule) a cette borne à son tour
+MODULE_GRACE_S = 30.0
+
+
+class _BorneModule:
+    """#8533 : la part de chaque module, sur tout son cycle.
+
+    `ouvrir` arme SIGALRM pour `secondes` avant l'import ou avant
+    setUpModule/setUpClass, `fermer` le désarme après tearDownClass et
+    tearDownModule : une fixture, un import ou un test qui ne rend pas la main
+    reçoit `ModuleTimeout`. Après l'échéance, les tests et setUpClass restants
+    du module sont sautés sans être joués, et chaque étape de fin a
+    `MODULE_GRACE_S`."""
+
+    def __init__(self, secondes: float):
+        self.secondes = float(secondes)
+        self.module: str | None = None
+        self.expire = False
+        self._ancien = None
+
+    def raison(self) -> str:
+        return "module %s au-delà de sa part de %g s (#8533)" % (self.module, self.secondes)
+
+    def installer(self) -> None:
+        self._ancien = signal.signal(signal.SIGALRM, self._sonner)
+
+    def retirer(self) -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if self._ancien is not None:
+            signal.signal(signal.SIGALRM, self._ancien)
+
+    def ouvrir(self, module: str) -> None:
+        self.module, self.expire = module, False
+        signal.setitimer(signal.ITIMER_REAL, self.secondes)
+
+    def fermer(self) -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        self.module = None
+
+    def _sonner(self, signum, frame):
+        if self.module is None:
+            return
+        self.expire = True
+        signal.setitimer(signal.ITIMER_REAL, MODULE_GRACE_S)
+        raise ModuleTimeout(self.raison())
+
+
+def _sauter(raison: str):
+    def sauter(*_args, **_kwargs):
+        raise ModuleTimeout(raison)
+    sauter.__unittest_skip__ = True
+    sauter.__unittest_skip_why__ = raison
+    return sauter
+
+
+def _suite_bornee(borne: _BorneModule) -> type:
+    """#8533 : la suite d'un module, jouée de bout en bout sous sa part."""
+    class _Suite(unittest.TestSuite):
+        module = ""
+
+        def run(self, result, debug=False):
+            borne.ouvrir(self.module)
+            try:
+                super().run(result, debug)
+                # la fin du module (tearDownClass, tearDownModule) passe ici,
+                # sous sa borne, et non au début du module suivant
+                self._tearDownPreviousClass(None, result)
+                self._handleModuleTearDown(result)
+                result._previousTestClass = None
+            finally:
+                borne.fermer()
+            return result
+
+        def _handleClassSetUp(self, test, result):
+            if borne.expire:
+                # part épuisée : la classe suivante ne prépare plus rien
+                test.__class__.setUpClass = classmethod(lambda cls: None)
+            super()._handleClassSetUp(test, result)
+    return _Suite
+
+
+def _module_nom(nom: str) -> str:
+    """`tests.test_x[.Classe[.test]]` → `test_x`."""
+    return nom.removeprefix("tests.").split(".", 1)[0]
+
+
+def _load_borne(part: list[str], tests: list[str] | None,
+                borne: _BorneModule) -> unittest.TestSuite:
+    """#8533 : un module par suite, chargé sous sa part puis joué sous elle.
+
+    Un import qui dépasse la part donne un test sauté au nom du module (non
+    concluant), jamais une erreur de chargement."""
+    groupes: dict[str, list[str]] = {}
+    for nom in (tests if tests is not None else [f"tests.{m}" for m in part]):
+        groupes.setdefault(_module_nom(nom), []).append(nom)
+    chargeur, classe = unittest.TestLoader(), _suite_bornee(borne)
+    suites = []
+    for module, noms in groupes.items():
+        borne.ouvrir(module)
+        try:
+            charge = chargeur.loadTestsFromNames(noms)
+        except ModuleTimeout as exc:
+            raison = str(exc)
+            cas = type("Import", (unittest.TestCase,),
+                       {"__module__": "tests." + module, "test_import": _sauter(raison)})
+            charge = unittest.TestSuite([cas("test_import")])
+        finally:
+            borne.fermer()
+        suite = classe([charge])
+        suite.module = module
+        suites.append(suite)
+    return unittest.TestSuite(suites)
 
 
 def modules(tests: pathlib.Path = TESTS) -> list[str]:
@@ -655,9 +770,8 @@ class _Result(unittest.TextTestResult):
     measure = None  # L161e : _Mesure de la part, ou None
     #: #3604 : borne par test (secondes) ; None/0 : pas de borne
     test_timeout = None
-    #: #8533 : part d'un module (secondes), comptée depuis son premier test ;
-    #: None/0 : pas de part
-    module_timeout = None
+    #: #8533 : la part par module (`_BorneModule`), ou None
+    borne_module = None
     #: L161f: P0 and P1 modules of the part, for the provisional green
     #: (None: no `impacted` event, the part does not run from a plan)
     impactes: tuple | None = None
@@ -670,42 +784,7 @@ class _Result(unittest.TextTestResult):
         self._impactes_restants = set(self.impactes or ())
         self._impactes_rouges: set[str] = set()
         self._impactes_dit = False
-        self._module, self._module_fin = None, 0.0
-        self._ancien_sigalrm = None
-        if self._par_module():
-            self._ancien_sigalrm = signal.signal(signal.SIGALRM, self._sonner_module)
         super().startTestRun()
-
-    def _par_module(self) -> bool:
-        """#8533 : la part par module, sauf sous la borne par test (mesure)."""
-        return bool(self.module_timeout) and not self.test_timeout \
-            and hasattr(signal, "SIGALRM")
-
-    def _sonner_module(self, signum, frame):
-        """#8533 : le test en cours a dépassé la part de son module."""
-        if self._courant is None:
-            return  # hors d'un test : la borne revient au test suivant
-        raise ModuleTimeout("module %s au-delà de sa part de %g s (#8533)"
-                            % (self._module, self.module_timeout))
-
-    def _borne_module(self, test) -> None:
-        """#8533 : arme la part du module, ou saute le test si elle est épuisée."""
-        module, maintenant = _module_of(test), time.monotonic()
-        if module != self._module:
-            self._module, self._module_fin = module, maintenant + float(self.module_timeout)
-        reste = self._module_fin - maintenant
-        if reste > 0:
-            signal.setitimer(signal.ITIMER_REAL, reste)
-            return
-        raison = "module %s au-delà de sa part de %g s (#8533)" % (module, self.module_timeout)
-
-        def sauter(*_args, **_kwargs):
-            raise ModuleTimeout(raison)
-        sauter.__unittest_skip__ = True
-        sauter.__unittest_skip_why__ = raison
-        # TestCase.run lit la méthode après startTest : le test est sauté sans
-        # setUp ni corps
-        setattr(test, getattr(test, "_testMethodName", "runTest"), sauter)
 
     def _report_impacted(self) -> None:
         """L161f: one `impacted` event, once no P0 or P1 module is left."""
@@ -717,10 +796,6 @@ class _Result(unittest.TextTestResult):
 
     def stopTestRun(self):
         self._report_impacted()
-        if self._par_module():
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            if self._ancien_sigalrm is not None:
-                signal.signal(signal.SIGALRM, self._ancien_sigalrm)
         super().stopTestRun()
 
     def startTest(self, test):
@@ -737,8 +812,11 @@ class _Result(unittest.TextTestResult):
         self._statut, self._extrait = "succes", ""
         if self.test_timeout:
             signal.setitimer(signal.ITIMER_REAL, float(self.test_timeout))
-        elif self._par_module():
-            self._borne_module(test)
+        elif self.borne_module is not None and self.borne_module.expire:
+            # #8533 : part du module épuisée ; TestCase.run lit la méthode
+            # après startTest : le test est sauté sans setUp ni corps
+            setattr(test, getattr(test, "_testMethodName", "runTest"),
+                    _sauter(self.borne_module.raison()))
 
     def _record(self, test, statut: str, err=None) -> None:
         extrait = ""
@@ -796,7 +874,7 @@ class _Result(unittest.TextTestResult):
         self.flow.write("test", **ligne)
 
     def stopTest(self, test):
-        if self.test_timeout or self._par_module():
+        if self.test_timeout:
             signal.setitimer(signal.ITIMER_REAL, 0)
         super().stopTest(test)
         maintenant = time.monotonic()
@@ -877,14 +955,14 @@ def _load(part: list[str], measure: _Measure | None,
 
 def _result_class(flow: Flow | None, classes: dict, measure: _Measure | None,
                   impactes: tuple | None, test_timeout: float | None = None,
-                  module_timeout: float | None = None) -> type:
+                  borne_module: _BorneModule | None = None) -> type:
     """La classe de résultat de la part : chaque clé porte le nom de
     l'attribut que lit `_Result` (`measure`, `flow`, `classes`, `impactes`,
-    `test_timeout`, `module_timeout`)."""
+    `test_timeout`, `borne_module`)."""
     return type("_ResultatPart", (_Result,),
                 {"flow": flow, "classes": classes, "measure": measure,
                  "impactes": impactes, "test_timeout": test_timeout,
-                 "module_timeout": module_timeout})
+                 "borne_module": borne_module})
 
 
 def _iter_tests(suite):
@@ -1457,12 +1535,19 @@ def run(args) -> int:
     os.chdir(REPO)
     measure = _Measure(args.measure) if args.measure else None
     prepare_python_path()
-    suite = _load(part, measure, tests_du_plan)
+    # #8533 : la part par module, hors mesure (la borne par test y règne)
+    borne_module = _BorneModule(args.module_timeout) \
+        if getattr(args, "module_timeout", None) and measure is None \
+        and hasattr(signal, "SIGALRM") else None
+    if borne_module is not None:
+        borne_module.installer()
+        suite = _load_borne(part, tests_du_plan, borne_module)
+    else:
+        suite = _load(part, measure, tests_du_plan)
     impactes = None if entree is None else tuple(
         m for m in part if classes.get(m, ("P3", ""))[0] in ("P0", "P1"))
     borne = args.test_timeout if measure is not None and hasattr(signal, "SIGALRM") else None
-    resultat_cls = _result_class(flow, classes, measure, impactes, borne,
-                                 getattr(args, "module_timeout", None))
+    resultat_cls = _result_class(flow, classes, measure, impactes, borne, borne_module)
     runner = unittest.TextTestRunner(verbosity=2, resultclass=resultat_cls)
     ancien_gestionnaire = armer_borne(borne) if borne else None
     debut, resultat = time.monotonic(), None
@@ -1473,6 +1558,8 @@ def run(args) -> int:
             signal.setitimer(signal.ITIMER_REAL, 0)
             if ancien_gestionnaire is not None:
                 signal.signal(signal.SIGALRM, ancien_gestionnaire)
+        if borne_module is not None:
+            borne_module.retirer()
         if measure is not None:
             measure.stop()
         if flow:

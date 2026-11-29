@@ -16,8 +16,11 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -130,45 +133,101 @@ class ExecutorEvidenceTest(unittest.TestCase):
 
 
 
-def _module(name, **methods):
-    """Un module de test factice `tests.<name>` (une classe `T`)."""
+def _module(name, **attrs):
+    """Un module de test factice `tests.<name>` (une classe `T`), importable."""
     module = types.ModuleType("tests." + name)
-    cls = type("T", (unittest.TestCase,), dict(methods, __module__=module.__name__))
-    module.T = cls
-    return cls
+    module.T = type("T", (unittest.TestCase,), dict(attrs, __module__=module.__name__))
+    return module
 
 
 class LauncherModuleBoundTest(unittest.TestCase):
-    """Le lanceur du guest (`test-parts.py run --module-timeout`)."""
+    """Le lanceur du guest (`test-parts.py run --module-timeout`) : import,
+    fixtures, tests et fin de chaque module sous sa part (cx2 #237739, dev3
+    #237746)."""
 
-    def run_suite(self, *classes, module_timeout=0.3):
-        suite = unittest.TestSuite(
-            unittest.TestLoader().loadTestsFromTestCase(cls) for cls in classes)
-        result_cls = parts._result_class(None, {}, None, None, None, module_timeout)
-        runner = unittest.TextTestRunner(stream=io.StringIO(), resultclass=result_cls)
-        start = time.monotonic()
-        return runner.run(suite), time.monotonic() - start
+    def setUp(self):
+        self.ran: list[str] = []
+        self.tmp = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        import tests
+        tests.__path__.append(str(self.tmp))
+        self.addCleanup(tests.__path__.remove, str(self.tmp))
 
-    def test_a_hung_module_is_skipped_and_the_next_module_runs(self):
-        ran = []
-        hung = _module("test_pendu",
-                       test_1_pendu=lambda self: time.sleep(30),
-                       test_2_suivant=lambda self: ran.append("pendu.2"))
-        next_module = _module("test_suivant",
-                              test_ok=lambda self: ran.append("suivant"))
-        result, seconds = self.run_suite(hung, next_module)
+    def install(self, *modules):
+        import tests
+        for module in modules:
+            short = module.__name__.removeprefix("tests.")
+            sys.modules[module.__name__] = module
+            setattr(tests, short, module)
+            self.addCleanup(sys.modules.pop, module.__name__, None)
+            self.addCleanup(delattr, tests, short)
+        return [module.__name__.removeprefix("tests.") for module in modules]
+
+    def following(self):
+        return _module("test_m8533_suivant",
+                       test_ok=lambda self_: self.ran.append("suivant"))
+
+    def run_part(self, names, seconds=0.3):
+        borne = parts._BorneModule(seconds)
+        borne.installer()
+        try:
+            start = time.monotonic()
+            suite = parts._load_borne(names, None, borne)
+            result_cls = parts._result_class(None, {}, None, None, None, borne)
+            runner = unittest.TextTestRunner(stream=io.StringIO(), resultclass=result_cls)
+            result = runner.run(suite)
+        finally:
+            borne.retirer()
+        return result, time.monotonic() - start
+
+    def assert_bounded(self, result, seconds, skips):
         self.assertLess(seconds, 10)
-        # interrompu puis sauté : non concluant, jamais rouge
-        self.assertEqual((len(result.errors), len(result.failures)), (0, 0))
-        self.assertEqual(len(result.skipped), 2)
+        # sauté : non concluant, jamais rouge
+        self.assertEqual((len(result.errors), len(result.failures)), (0, 0),
+                         result.errors + result.failures)
+        self.assertEqual(len(result.skipped), skips, result.skipped)
         self.assertTrue(all("au-delà de sa part" in why for _, why in result.skipped))
-        self.assertEqual(ran, ["suivant"])
-        self.assertEqual(result.comptes["saute"], 2)
+        self.assertEqual(self.ran, ["suivant"])
 
-    def test_without_the_option_nothing_is_bounded(self):
-        quick = _module("test_rapide", test_ok=lambda self: time.sleep(0.05))
-        result, _ = self.run_suite(quick, module_timeout=None)
-        self.assertEqual((result.testsRun, len(result.skipped)), (1, 0))
+    def test_a_hung_test_skips_the_rest_of_its_module(self):
+        names = self.install(_module(
+            "test_m8533_pendu",
+            test_1_pendu=lambda self_: time.sleep(30),
+            test_2_suivant=lambda self_: self.ran.append("pendu.2")), self.following())
+        result, seconds = self.run_part(names)
+        self.assert_bounded(result, seconds, 2)
+
+    def test_a_hung_class_fixture_is_bounded(self):
+        names = self.install(_module(
+            "test_m8533_fixture",
+            setUpClass=classmethod(lambda cls: time.sleep(30)),
+            test_x=lambda self_: self.ran.append("fixture.x")), self.following())
+        result, seconds = self.run_part(names)
+        self.assert_bounded(result, seconds, 1)
+
+    def test_a_hung_teardown_runs_under_its_own_module_bound(self):
+        names = self.install(_module(
+            "test_m8533_fin",
+            tearDownClass=classmethod(lambda cls: time.sleep(30)),
+            test_x=lambda self_: None), self.following())
+        result, seconds = self.run_part(names)
+        self.assert_bounded(result, seconds, 1)
+        self.assertEqual(result.testsRun, 2)
+
+    def test_a_hung_import_becomes_a_skipped_module(self):
+        (self.tmp / "test_m8533_import.py").write_text(
+            "import time\ntime.sleep(30)\n", encoding="utf-8")
+        self.addCleanup(sys.modules.pop, "tests.test_m8533_import", None)
+        names = ["test_m8533_import"] + self.install(self.following())
+        result, seconds = self.run_part(names)
+        self.assert_bounded(result, seconds, 1)
+        (test, _why), = result.skipped
+        self.assertEqual(parts._module_of(test), "test_m8533_import")
+
+    def test_without_the_option_the_plain_loader_is_kept(self):
+        names = self.install(self.following())
+        suite = parts._load(names, None)
+        self.assertNotIn("_Suite", [type(s).__name__ for s in suite])
 
     def test_run_offers_the_option(self):
         out = subprocess.run([sys.executable, parts.__file__, "run", "--help"],
