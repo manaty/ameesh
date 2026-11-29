@@ -131,6 +131,12 @@ def _as_bounded_positive(value, default):
     return parsed if 1 <= parsed <= 86400 else default
 
 
+def _as_bounded_non_negative(value, default):
+    """Finite non-negative mesh setting (0 is a value); malformed keeps default."""
+    parsed = _as_float(value, default)
+    return parsed if 0 <= parsed <= 86400 else default
+
+
 def _as_share(value, default: float) -> float:
     """Part entre 0 et 1 ; illisible ou hors bornes : défaut."""
     part = _as_float(value, default)
@@ -422,7 +428,11 @@ class Config:
     critical_agents: tuple[str, ...] = ()
     #: #4150: read-only host idle window and protected baseline size.
     idle_after_s: float = 1800.0
-    baseline_hosts: int = 2
+    #: #8421 (owner decision of 21/11, « hub seul au repos »): 0 = no agent
+    #: host is baseline; the mesh's always-on base is the `capacity: services`
+    #: hub, which the elected leader/reserve guard no longer duplicates on a
+    #: burst host. A mesh that keeps baseline agent hosts sets this explicitly.
+    baseline_hosts: int = 0
     #: #4148 (B of #3167): host lifecycle adapter. `lifecycle_hook` applies to
     #: every host of the mesh; `lifecycle_hooks` is the per-host map and wins.
     #: ameesh runs `<command> busy|draining|idle-drained <host>` and owns no
@@ -1332,7 +1342,8 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
             pick("AMEESH_INTERRUPT_SENDERS", "AGENT_MESH_INTERRUPT_SENDERS")
         ) or cfg.interrupt_senders,
         idle_after_s=_as_bounded_positive(pick("AMEESH_IDLE_AFTER_S"), cfg.idle_after_s),
-        baseline_hosts=int(_as_bounded_positive(pick("AMEESH_BASELINE_HOSTS"), cfg.baseline_hosts)),
+        baseline_hosts=int(_as_bounded_non_negative(
+            pick("AMEESH_BASELINE_HOSTS"), cfg.baseline_hosts)),
         lifecycle_hook=str(pick("AMEESH_LIFECYCLE_HOOK", default=cfg.lifecycle_hook)
                            or "").strip(),
         lifecycle_hook_timeout=_as_bounded_positive(

@@ -33,9 +33,54 @@ RUNS_LENDING = 'lending'
 #: projection: neither a baseline reserve nor a burst candidate.
 CAPACITY_NONE = 'none'
 # Service hosts are protected independently of agent placement and baseline.
+#: #8030/#8421: an always-on services host (the hub). It is never drained and,
+#: per the owner decision of 21/11, it takes the place of the elected
+#: leader/reserve guard: the roles may sleep (#8028), the adapter wakes them.
 CAPACITY_SERVICES = 'services'
 #: the capacity classes an idle host can be counted in by the alerts
 CAPACITY_CLASSES = ('baseline', 'burst')
+
+
+def host_cards(canons, host):
+    """The Host cards the canons declare for `host`."""
+    return [card for canon in canons or ()
+            for card in getattr(canon, 'hosts', ()) or ()
+            if getattr(card, 'title', None) == host]
+
+
+def service_hosts(canons):
+    """Hosts a canon declares `capacity: services` (#8030).
+
+    A service host is never drained and carries the mesh's always-on base."""
+    out = set()
+    for canon in canons or ():
+        for host in getattr(canon, 'hosts', ()) or ():
+            title = getattr(host, 'title', None)
+            data = getattr(getattr(host, 'fiche', None), 'data', None) or {}
+            if title is not None and data.get('capacity') == CAPACITY_SERVICES:
+                out.add(title)
+    return out
+
+
+def elected_guard(role, services):
+    """Hosts the elected leader/reserve guard keeps up for `role` (#5914).
+
+    #8421 (owner decision of 21/11, « hub seul au repos »): when the canon
+    declares a `capacity: services` host, that always-on hub is the guard —
+    it is never drained, and the elected roles may sleep and be woken by the
+    adapter (#8028), so a burst host that holds or could hold the lease is no
+    longer kept up. Without a services host, the leader and its first ready
+    reserve are protected exactly as before.
+    """
+    if services:
+        return set(services)
+    holder = role.get('holder')
+    out = {holder} if holder else set()
+    reserve = next((c.get('host') for c in role.get('candidates') or ()
+                    if c.get('ready') and c.get('host') != holder), None)
+    if reserve:
+        out.add(reserve)
+    return out
 
 
 def runs_interface(cfg, canons, host):
@@ -52,9 +97,7 @@ def runs_interface(cfg, canons, host):
     zero there would kill a guest job. Then the per-host configuration wins
     over a non-counting Host card. Two Host cards that disagree declare
     nothing: a run count is never chosen by canon order."""
-    cards = [card for canon in canons or ()
-             for card in getattr(canon, 'hosts', ()) or ()
-             if getattr(card, 'title', None) == host]
+    cards = host_cards(canons, host)
     values = {getattr(getattr(card, 'policy', None), 'runs_interface', None)
               for card in cards}
     values.discard(None)
@@ -338,17 +381,20 @@ def no_agent_reason(cards):
     return reason
 
 
-def capacities(canons, names, *, protected=(), baseline_hosts=2):
+def capacities(canons, names, *, protected=(), baseline_hosts=0):
     """Explicit cards plus critical elected leaders/reserves when underspecified.
 
     A host that admits no agent (#7727) is `none`, outside the count: it can
-    neither fill the baseline nor be proposed as a burst candidate.
+    neither fill the baseline nor be proposed as a burst candidate. A
+    `capacity: services` host (#8030) is `services`, outside both too: it is
+    the always-on hub, and `elected_guard` keeps it in place of the elected
+    leader/reserve when one is declared (#8421).
 
     `costs` maps each host to its `cost_states` (None when unpriced)."""
     out, costs = {}, {}
     for name in names:
-        cards = [host.fiche.data for canon in canons for host in canon.hosts
-                 if host.title == name]
+        cards = [getattr(getattr(card, 'fiche', None), 'data', None) or {}
+                 for card in host_cards(canons, name)]
         if any(c.get('capacity') == CAPACITY_SERVICES for c in cards):
             out[name] = CAPACITY_SERVICES
         elif no_agent_reason(cards):
@@ -499,10 +545,14 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
     # candidate and the election would be discarded (seconds per 30 s pass).
     underspecified = (sum(v == 'baseline' for v in capacity.values())
                       < cfg.baseline_hosts)
-    oversized_possible = (listing is not None
+    # #8421: with no baseline (0), no idle host can exceed it and the alert
+    # projection has no candidate to reclassify: the election read is useless.
+    oversized_possible = (listing is not None and cfg.baseline_hosts > 0
                           and len(candidates) > cfg.baseline_hosts)
     if agents is not None and (guards or underspecified or oversized_possible):
         from . import election, host_lifecycle
+        services = {name for name, value in capacity.items()
+                    if value == CAPACITY_SERVICES}
         try:
             # #4377: the canons of this view, when every configured canon is
             # among them, are the list `critical_names` would load again
@@ -510,13 +560,9 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
             # all-or-nothing read.
             complete = _complete_canons(cfg, canons)
             for name in host_lifecycle.critical_names(cfg, db, canons=complete):
-                role = election.status(db, name)
-                if role.get('holder'):
-                    protected.add(role['holder'])
-                reserve = next((c['host'] for c in role['candidates']
-                                if c.get('ready') and c['host'] != role.get('holder')), None)
-                if reserve:
-                    protected.add(reserve)
+                # #8421: a services host takes the guard's place; without one,
+                # the elected leader and its ready reserve stay protected.
+                protected |= elected_guard(election.status(db, name), services)
         except Exception:  # unavailable inputs must prevent an idle verdict
             agents = None
         capacity, costs = capacities(canons, names, protected=protected,
