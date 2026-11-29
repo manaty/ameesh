@@ -172,6 +172,7 @@ class OffloadedContractsTest(unittest.TestCase):
         self.assertIn("--parallel 2 --flow", call.call_args.args[2])
         self.assertEqual(run.returncode, 0)
         self.assertEqual(run.executor, "ameesh-agents-3")
+        self.assertEqual(run.offload_refused, "")
         self.assertEqual(sorted(m for c in run.children for m in c.modules),
                          sorted(self.MODULES))
 
@@ -186,6 +187,8 @@ class OffloadedContractsTest(unittest.TestCase):
                 host="ameesh-agents-3", tooling=TOOLING)
         self.assertEqual(sorted(c.args[1][0] for c in local.call_args_list), sorted(self.MODULES))
         self.assertEqual(run.executor, "")
+        # #8533 : la preuve dit le repli et l'hôte qui a refusé
+        self.assertEqual(run.offload_refused, "ameesh-agents-3")
         self.assertIn("ameesh-agents-3", auto._OFFLOAD["down"])
 
     def test_a_lost_connection_is_not_rerun(self):
