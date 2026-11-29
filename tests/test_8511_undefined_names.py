@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8511: detect unresolved names even in branches not exercised by tests."""
 import json
+import importlib.util
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
 from collections import Counter
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -29,7 +32,17 @@ def check(*paths):
     return json.loads(result.stdout)
 
 
+def require_ruff(test):
+    if importlib.util.find_spec("ruff") is None:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            test.fail("ruff is required in GitHub Actions")
+        test.skipTest("ruff is not installed; undefined-name check not run")
+
+
 class UndefinedNamesTest(unittest.TestCase):
+    def setUp(self):
+        require_ruff(self)
+
     def test_repository(self):
         findings = check(ROOT / "src", ROOT / "scripts")
         actual = Counter((pathlib.Path(f["filename"]).relative_to(ROOT).as_posix(),
@@ -43,6 +56,20 @@ class UndefinedNamesTest(unittest.TestCase):
             findings = check(witness)
         self.assertEqual([f["message"] for f in findings],
                          ["Undefined name `never_defined`"])
+
+
+class RuffAvailabilityTest(unittest.TestCase):
+    @mock.patch("importlib.util.find_spec", return_value=None)
+    def test_missing_ruff_skips_locally(self, _find_spec):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(unittest.SkipTest):
+                require_ruff(self)
+
+    @mock.patch("importlib.util.find_spec", return_value=None)
+    def test_missing_ruff_fails_in_ci(self, _find_spec):
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            with self.assertRaises(AssertionError):
+                require_ruff(self)
 
 
 if __name__ == "__main__":
