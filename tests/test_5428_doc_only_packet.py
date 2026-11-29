@@ -3,7 +3,7 @@ aucune CI à l'admission ni à l'atterrissage ; tout le reste y retombe."""
 import os
 from unittest import mock
 
-from ameesh import ci_parts, land, merge_queue
+from ameesh import ci_parts, land, merge_queue, plan_github
 
 from .test_1651_ci_parts import _Contract, contexts
 from .test_l160b_radar import _git, _write
@@ -39,13 +39,13 @@ class DocOnlyPacketTest(_Contract):
         self.ready(4)
         return _git(self.repo, "rev-parse", PACKET)
 
-    def enter(self, tip, *, green=False, runs=None, klass=None):
+    def enter(self, tip, *, green=False, runs=None, klass=None, commit_ci=None):
         status = {"number": 7, "url": "u", "head": tip, "green": green, "draft": False}
         with mock.patch.object(merge_queue, "_class_of", return_value=klass or _klass()):
             return merge_queue.enter(None, 4, repo=self.repo, actor="orch",
                                      ci=lambda branch: status, clone=self.clone(),
                                      project=self.project,
-                                     commit_ci=lambda sha: runs or contexts())
+                                     commit_ci=commit_ci or (lambda sha: runs or contexts()))
 
     def test_a_docs_packet_enters_without_ci_and_says_so(self):
         row = self.enter(self.packet())
@@ -113,6 +113,16 @@ class DocOnlyPacketTest(_Contract):
         with self.assertRaisesRegex(merge_queue.QueueError, "is red .*docs-gate"):
             self.enter(self.packet(), runs=dict(contexts(**{"lot/docs-gate": "failed"}),
                                                 negative=["lot/docs-gate"]))
+
+    def test_an_unreadable_ci_is_a_queue_error_not_a_name_error(self):
+        # #8521 : `plan_github` manquait dans ce module ; la clause `except`
+        # levait NameError et masquait la panne gh derrière un plantage.
+        def broken(sha):
+            raise plan_github.GithubError("gh is down")
+
+        with self.assertRaisesRegex(merge_queue.QueueError,
+                                    "unreadable .*try again once gh works"):
+            self.enter(self.packet(), commit_ci=broken)
 
     def test_a_work_branch_keeps_the_ci(self):
         tip_branch = self.lot_touching("docs")

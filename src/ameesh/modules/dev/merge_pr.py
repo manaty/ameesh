@@ -1004,6 +1004,14 @@ def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None,
                                "was written by this call; read it again before retrying"
                                % (error, target, remote_tip[:12] or "?", merge_sha[:12]))
 
+        if db is not None and cfg is not None:
+            try:
+                from ... import release_progress
+                release_progress.refresh_matching(cfg, db, slug, target)
+            except Exception:
+                # A completed push cannot be undone by an observation failure.
+                pass
+
         ok, last, final, merged_sha = False, None, "", ""
         attempts = ATTEMPTS if attempts is None else max(1, int(attempts))
         poll_s = POLL_S if poll_s is None else max(0.0, float(poll_s))

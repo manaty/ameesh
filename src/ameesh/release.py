@@ -735,6 +735,13 @@ def _release_tick(cfg, args, declared) -> int:
                     no_staging=getattr(args, "no_staging", False),
                     version=getattr(args, "version", None))
                 if args.release_command == "tick":
+                    from . import release_progress
+                    try:
+                        release_progress.record_report(cfg, db, project, report)
+                        release_progress.observe(db, project)
+                    except Exception as exc:
+                        print("release-progress %s: %s" % (name, exc), file=sys.stderr)
+                        status = 1
                     from . import staging_pending
                     try:
                         report["staging_pending"] = staging_pending.tick(cfg, db, project, now=now)
