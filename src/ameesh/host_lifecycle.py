@@ -65,6 +65,33 @@ def closed_hosts(db, *, readings=None, holds=None) -> dict:
     return out
 
 
+def guest_refusal(control) -> str:
+    """#8553 : pourquoi cet hôte ne peut pas recevoir un job invité, "" sinon.
+
+    Un job d'offload est un run de l'hôte prêteur : il ne part que si la ligne
+    `host_lifecycle` est `available` **et** que les prises sont ouvertes
+    (absente : l'hôte n'a jamais été retiré). `draining`, `returning`, `lost`
+    et `idle-drained` sont refusés, comme un mode `available` dont les prises
+    seraient restées fermées : le retour et la réconciliation ne doivent
+    jamais courir contre un job invité (#8553).
+
+    Rend le mot qui refuse (`returning`, `idle-drained`, `claims closed`…),
+    pour que l'appelant le nomme tel quel ; aucune lecture de base ici.
+    """
+    if not control:
+        return ""
+    mode = str(control.get("mode") or "")
+    if mode and mode != "available":
+        return mode
+    for key in ("release_state", "hook_state"):
+        state = str(control.get(key) or "")
+        if state in ("draining", "idle-drained"):
+            return state
+    if control.get("claims_open") is False:
+        return "claims closed"
+    return ""
+
+
 def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
           automatic=False, force_short_reason=None, force_reason=None):
     """`actor`: the human the API authenticated (L87); otherwise the session's

@@ -257,10 +257,12 @@ _PART_RE = re.compile(r"^%s([A-Za-z0-9_.:-]+)\s*$" % re.escape(PART_MARK), re.M)
 _FIXTURE_RE = re.compile(r"^(setUp|tearDown)(Class|Module) \(")
 _ENVIRONMENT_RE = re.compile(r"Postgres injoignable")
 #: notes du client offload quand la porte de l'hôte refuse ou arrête un run
-#: (drain) : avant le départ du job (`refused on …`) comme pendant son cours
-#: (`stopped on …`). Un refus de porte n'est pas une VM absente (#2298).
+#: (drain, retour, prises fermées) : avant le départ du job (`refused on …`)
+#: comme pendant son cours (`stopped on …`). Un refus de porte n'est pas une
+#: VM absente (#2298, #8553).
 _GATE_STOP_RE = re.compile(
-    r"^ameesh offload: (?:stopped on|refused on) .*: host (?:stopped|draining)\b",
+    r"^ameesh offload: (?:stopped on|refused on) .*: host "
+    r"(?:stopped|draining|returning|lost|idle-drained|claims closed)\b",
     re.M)
 
 

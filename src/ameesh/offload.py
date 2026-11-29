@@ -32,6 +32,16 @@ unreachable before the job starts, or when it refuses or stops the job
 local`, the default). A timeout, a cancel or a connection lost during the
 job is never rerun: the suite may still be running on the VM.
 
+#8553: the guest job is a run of the lending host, so `run` first reads that
+host's `host_lifecycle` row from the mesh database: the row must be
+`available` with claims open (no row: never withdrawn). `draining`,
+`returning`, `lost` and `idle-drained` refuse before the snapshot is built —
+a return or a reconciliation never races a guest job. An unreadable
+lifecycle is said on stderr and does not block (the guest gate still refuses
+a stopped or draining host); a database without the lifecycle table (older
+schema) cannot hold a return and lets the run through. The read is bounded
+by [`LIFECYCLE_CONNECT_TIMEOUT_S`].
+
 `--timeout` bounds the guest job from its slot; it does not bound the
 client's wait for a slot, the transport or the snapshot. `--wait-timeout`
 bounds that whole local wait (snapshot construction and push included): at
@@ -66,6 +76,13 @@ RESULT_GRACE_S = 10.0
 #: snapshot's upload
 CALL_TIMEOUT_S = 60.0
 PUT_TIMEOUT_S = 1800.0
+#: #8553: the lifecycle read before a guest job is bounded: the mesh database
+#: answers in tens of milliseconds, and a host whose state cannot be proven
+#: open must not receive a job during a return or a drain.
+LIFECYCLE_CONNECT_TIMEOUT_S = 3.0
+#: prefix of an unreadable lifecycle: the run proceeds as before, with a note
+#: (the guest gate still refuses a stopped or draining host).
+LIFECYCLE_UNREADABLE = "unreadable: "
 #: snapshot identity: fixed, so that the same tree gives the same commit id
 SNAP_ENV = {"GIT_AUTHOR_NAME": "ameesh offload", "GIT_AUTHOR_EMAIL": "offload@ameesh",
             "GIT_COMMITTER_NAME": "ameesh offload", "GIT_COMMITTER_EMAIL": "offload@ameesh"}
@@ -107,6 +124,54 @@ def _bounded(cap: float, deadline: float | None) -> float:
 def _note(text: str) -> None:
     sys.stderr.write("ameesh offload: %s\n" % text)
     sys.stderr.flush()
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text or "").split())[:160]
+
+
+def _lifecycle_refusal(host: str) -> str:
+    """#8553: why `host` cannot take a guest job now, "" when it may.
+
+    The rule names `host_lifecycle`: the row must be `available` with claims
+    open (no row: the host was never withdrawn, same reading as
+    `host_lifecycle.closed_hosts`). A database without the lifecycle table
+    (older schema) cannot carry a return and lets the run through. An
+    unreadable database is returned under [`LIFECYCLE_UNREADABLE`]: the caller
+    says it and proceeds as before — the guest gate still refuses a stopped or
+    draining host, and a lifecycle read failure must not disable offload.
+    """
+    try:
+        import dataclasses
+
+        from . import config, db as db_mod, host_lifecycle, storage
+
+        cfg = config.load()
+        timeout = float(getattr(cfg, "connect_timeout", 0.0)
+                        or LIFECYCLE_CONNECT_TIMEOUT_S)
+        cfg = dataclasses.replace(
+            cfg, connect_timeout=max(1.0, min(timeout, LIFECYCLE_CONNECT_TIMEOUT_S)))
+        conn = db_mod.connect(cfg, writer=False)
+        try:
+            try:
+                row = storage.of(conn).host_lifecycle.get(host)
+            except db_mod.SchemaMissing:
+                return ""
+            except db_mod.DbError as exc:
+                # The psql driver reports a missing relation as a plain
+                # DbError (42P01), not as SchemaMissing: a database without
+                # the lifecycle table cannot hold a return, so it lets the
+                # run through like an older schema.
+                if getattr(exc, "sqlstate", None) == "42P01" or (
+                        "does not exist" in str(exc)
+                        and "host_lifecycle" in str(exc)):
+                    return ""
+                raise
+            return host_lifecycle.guest_refusal(row)
+        finally:
+            conn.close()
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - unreadable is said, not fatal
+        return LIFECYCLE_UNREADABLE + _one_line(str(exc) or type(exc).__name__)
 
 
 def _git(repo: str, *args: str, env: dict | None = None, input: str | None = None,
@@ -435,6 +500,16 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
 
     if not host:
         return fall_back("no AMEESH_OFFLOAD_HOST")
+    # #8553: the guest job is a run of the lending host; never start one while
+    # that host is returning, draining or otherwise closed. An unreadable
+    # lifecycle is said and the run proceeds (the guest gate still refuses a
+    # stopped or draining host).
+    refusal = _lifecycle_refusal(host)
+    if refusal.startswith(LIFECYCLE_UNREADABLE):
+        _note("host %s: lifecycle %s; proceeding without the lifecycle gate"
+              % (host, refusal[len(LIFECYCLE_UNREADABLE):]))
+    elif refusal:
+        return fall_back("refused on %s: host %s" % (host, refusal))
     deadline = (time.monotonic() + opts["wait_timeout"]
                 if opts["wait_timeout"] > 0 else None)
     try:

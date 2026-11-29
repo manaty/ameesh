@@ -31,7 +31,7 @@ from unittest import mock
 from ameesh import adapters, offload, platform
 from ameesh.platform import offload_shell
 
-from .support import REPO
+from .support import REPO, TEST_DSN
 
 FAKE_SSH = os.path.join(REPO, "tests", "fakebin", "fake-offload-ssh")
 AMEESH = os.path.join(REPO, "bin", "ameesh")
@@ -86,6 +86,9 @@ class OffloadBase(unittest.TestCase):
     def env(self, host: str = "vm") -> dict:
         env = dict(os.environ, AMEESH_OFFLOAD_SSH=FAKE_SSH,
                    AMEESH_FAKE_OFFLOAD_CONFIG=self.config_path,
+                   # #8553 : le client lit le cycle de vie de l'hôte avant le
+                   # job ; le banc nomme sa base jetable, jamais le poste.
+                   AMEESH_DSN=TEST_DSN,
                    PYTHONPATH=os.path.join(REPO, "src"))
         env.pop("AMEESH_OFFLOAD_HOST", None)
         if host:

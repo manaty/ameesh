@@ -3381,7 +3381,9 @@ def choose_offload_host(readings: dict, *, fresh_s: float = OFFLOAD_FRESH_S,
     `readings` : hôte → dernier relevé (`role_standings_pg.latest_reading`) ou
     None. Un hôte sans relevé frais est réputé arrêté (jamais réveillé pour
     rien), une porte autre qu'`available` refuse, une charge par cœur à
-    `max_load` ou plus le dit saturé."""
+    `max_load` ou plus le dit saturé. #8553 : la ligne `host_lifecycle` du
+    relevé refuse aussi un hôte `returning`/`draining` dont la porte se dit
+    encore ouverte, ou dont les prises sont fermées."""
     best, why = None, []
     for host, row in readings.items():
         if not row:
@@ -3400,6 +3402,13 @@ def choose_offload_host(readings: dict, *, fresh_s: float = OFFLOAD_FRESH_S,
         if gate not in (None, "", "available"):
             why.append("%s : porte %s" % (host, gate))
             continue
+        control = row.get("lifecycle")
+        if control is not None:
+            from ameesh import host_lifecycle
+            refusal = host_lifecycle.guest_refusal(control)
+            if refusal:
+                why.append("%s : cycle de vie %s" % (host, refusal))
+                continue
         if ratio >= max_load:
             why.append("%s : saturé (%.2f par cœur)" % (host, ratio))
             continue
@@ -3412,12 +3421,22 @@ def choose_offload_host(readings: dict, *, fresh_s: float = OFFLOAD_FRESH_S,
 
 def _offload_readings(hosts) -> dict:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from ameesh import config, db, role_standings_pg
+    from ameesh import config, db, role_standings_pg, storage
     conn = db.connect(config.load())
     if conn is None:
         raise RuntimeError("base absente")
     try:
-        return {host: role_standings_pg.latest_reading(conn, host) for host in hosts}
+        # #8553 : le cycle de vie voyage avec le relevé. Une lecture
+        # impossible fait échouer le choix entier, donc repli local.
+        controls = {str(row["host"]): row
+                    for row in storage.of(conn).host_lifecycle.listing()}
+        readings = {}
+        for host in hosts:
+            row = role_standings_pg.latest_reading(conn, host)
+            if row is not None and host in controls:
+                row["lifecycle"] = controls[host]
+            readings[host] = row
+        return readings
     finally:
         conn.close()
 
