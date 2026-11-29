@@ -71,7 +71,11 @@ pas non plus une attente `qa_merge` : le paquet est sa voie d'atterrissage
 (§11 bis/§12), le pilote n'a rien à relancer. Le rapport le classe
 `in_packet` (niveau 0, hors `slow_waits`) ; un porteur terminé, en retenue
 (`blocked`, `waiting_human`, #7445) ou une composition sur une autre tête,
-laisse la ligne revenir.
+laisse la ligne revenir. #8540 : un lot enrôlé dans un paquet de train
+(`packet_allocated`, phase `_TRAIN_CARRYING`) est porté de la même façon ;
+`in_packet` porte alors la génération de file et `in_train` nomme la cible du
+train. Un train en pause, en drainage, invalidé ou terminé rend la ligne au
+pilote.
 
 #3256 B : la section `capacity` (spec `docs/design/3256-debit-file.md` §3) —
 agents réveillables au repos, heures-agent au repos, lots démarrables, lot de
@@ -588,6 +592,84 @@ _CLOSURE_STATES = ("blocked", "waiting_human")
 _TERMINAL_STATES = ("merged", "closed", "delivered")
 #: états finis au journal (promu, fermé) : plus aucune attente (#3672)
 _CLOSED_STATES = ("promoted", "delivered", "closed")
+#: #8540 : les phases d'un train qui portent encore leurs membres enrôlés.
+#: `paused` (CI rouge ou interaction), `draining` (issue terminale seulement),
+#: `invalidated`, `landed` et `empty` ne les porteront plus : leur ligne
+#: `qa_merge` doit revenir au pilote, comme pour un porteur en retenue (#7445).
+_TRAIN_CARRYING = ("composing", "publishing", "ci-intent", "ci", "ready",
+                   "promoting")
+
+
+def _train_packet_members(states, queue_rows) -> list[dict]:
+    """#8540 : les lots enrôlés dans un paquet de train encore porteur.
+
+    L'adhésion est le reçu `packet` de la ligne de file (`packet_allocated`,
+    #3560) : le train a inscrit ce lot et l'atterrit lui-même. Une note de
+    journal ne la remplace pas (« packet enrollment » du 29/11 07:09Z sur
+    #8528). Le document du train dit la phase ; seules les phases qui portent
+    encore (`_TRAIN_CARRYING`) comptent. Un train `paused`, `draining`,
+    `invalidated`, `landed` ou `empty` ne porte plus, et un membre éjecté de
+    la file non plus : leur attente `qa_merge` revient.
+
+    La génération de file et la tête gelée doivent être celles du membre du
+    plan : une recomposition, un regel ou une inscription d'un autre gel ne
+    sont pas couverts par l'ancienne adhésion. Une lecture illisible ou un
+    document malformé ne prouve rien et laisse la ligne revenir.
+    """
+    entries: dict[int, dict] = {}
+    for row in queue_rows or ():
+        try:
+            if str(row.get("state")) not in ("queued", "landing"):
+                continue
+            if not row.get("packet_allocated"):
+                continue
+            ident = int(row["work_item_id"])
+            generation = int(row.get("generation") or 0)
+            sha = str(row.get("frozen_sha") or "")
+        except (KeyError, TypeError, ValueError):
+            continue
+        if generation <= 0 or not sha:
+            continue
+        entries[ident] = {"generation": generation, "frozen_sha": sha,
+                          "target": str(row.get("target") or "")}
+    out: list[dict] = []
+    for state in states or ():
+        document = state.get("document")
+        if isinstance(document, str):
+            try:
+                document = json.loads(document)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(document, Mapping):
+            continue
+        phase = str(document.get("phase") or "")
+        if phase not in _TRAIN_CARRYING:
+            continue
+        plan = document.get("plan")
+        if not isinstance(plan, Mapping):
+            continue
+        target = str(document.get("target") or "")
+        for member in plan.get("members") or ():
+            if not isinstance(member, Mapping):
+                continue
+            try:
+                ident = int(member["work_item_id"])
+                generation = int(member.get("generation") or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            enrolled = entries.get(ident)
+            if enrolled is None or enrolled["generation"] != generation:
+                continue
+            if target and enrolled["target"] and target != enrolled["target"]:
+                continue
+            sha = str(member.get("frozen_sha") or "")
+            if not sha or sha != enrolled["frozen_sha"]:
+                continue
+            out.append({"work_item_id": ident, "frozen_sha": sha,
+                        "package_id": generation, "package_state": phase,
+                        "generation": generation,
+                        "train": str(state.get("target_key") or "")})
+    return out
 
 
 def _open_packet_member(row: Mapping[str, Any],
@@ -597,7 +679,9 @@ def _open_packet_member(row: Mapping[str, Any],
 
     L'appartenance vient de `work_packet_members` (la composition enregistrée,
     #2443) : une recomposition remplace l'ensemble des unités, donc un lot
-    retiré n'est plus membre. Un porteur terminé (`lifecycle.COMPLETED`) ne
+    retiré n'est plus membre. #8540 : les lignes d'un train (`train_packets`)
+    suivent la même lecture, avec la génération de file comme identité.
+    Un porteur terminé (`lifecycle.COMPLETED`) ne
     porte plus rien ; un état absent ne prouve pas un porteur ouvert et laisse
     donc la ligne revenir. Un porteur en retenue (`blocked`, `waiting_human`,
     #7445) est encore rendu ici, mais `build` ne le laisse pas masquer
@@ -1402,6 +1486,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
           ci_unreadable: Iterable[str] = (),
           fixes: Iterable[Mapping[str, Any]] | None = None,
           packets: Iterable[Mapping[str, Any]] = (),
+          train_packets: Iterable[Mapping[str, Any]] = (),
           dependencies: Mapping[int, Iterable[Mapping[str, Any]]] | None = None,
           roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
           families: Iterable[str] = (),
@@ -1505,6 +1590,16 @@ def build(*, items: Iterable[Mapping[str, Any]],
         try:
             packets_by_lot.setdefault(int(packet["work_item_id"]),
                                       []).append(dict(packet))
+        except (KeyError, TypeError, ValueError):
+            continue
+    #: #8540 : l'adhésion au train (`packet_allocated` + phase du document)
+    #: est une seconde voie d'atterrissage ; elle ne se lit pas dans
+    #: `work_packet_members`.
+    train_packets_by_lot: dict[int, list[dict]] = {}
+    for member in train_packets or ():
+        try:
+            train_packets_by_lot.setdefault(int(member["work_item_id"]),
+                                            []).append(dict(member))
         except (KeyError, TypeError, ValueError):
             continue
     # #6215 : le lot de découpage d'un projet épuisé, pour reconnaître un hold
@@ -2081,12 +2176,21 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # porteur. Un porteur `waiting_human` est une attente humaine
             # (décision owner ouverte), donc hors `--check` ; `blocked` est un
             # geste d'agent (pilote) et reste une attente lente.
+            # #8540 : un membre enrôlé dans un paquet de train encore porteur
+            # (`_TRAIN_CARRYING`) est déjà dans sa voie d'atterrissage : le
+            # pilote n'a pas à le ranger dans un prochain paquet (témoin
+            # #8528, unique membre du train nexlink en CI à 09:15Z). Un train
+            # en pause, invalidé, en drainage ou terminé ne le porte plus.
             member = _open_packet_member(row, packets_by_lot)
+            if member is None:
+                member = _open_packet_member(row, train_packets_by_lot)
             packet = None
             if member is not None:
                 carrier = str(member.get("package_state") or "")
                 if carrier not in lifecycle.WAITING:
                     row["in_packet"] = int(member["package_id"])
+                    if member.get("train"):
+                        row["in_train"] = member["train"]
                     continue
                 packet = {"package_id": int(member["package_id"]),
                           "state": carrier}
@@ -3559,6 +3663,17 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     # #7650 : `work_packet_members` est une table du module `dev`.
     packets = [dict(row) for row in
                storage.of(db).work.packet_members_since(qa_window) or ()]
+    #: #8540 : l'adhésion au train se lit au reçu `packet` de la ligne de
+    #: file et à la phase centrale du document (`integration_trains`). Une
+    #: lecture en échec laisse les lignes `qa_merge` revenir (aucune adhésion
+    #: devinée) et se dit dans `unreadable`.
+    train_packets: list[dict] = []
+    try:
+        work = storage.of(db).work
+        train_packets = _train_packet_members(work.train_states(), work.queue())
+    except Exception as exc:  # noqa: BLE001 - lecture nommée, jamais devinée
+        unreadable.append("integration trains unreadable: %s"
+                          % " ".join(str(exc).split())[:200])
     packet_ids = {int(row["work_item_id"]) for row in packets}
     all_ids = sorted(set(ids) | packet_ids)
     if all_ids:
@@ -3732,7 +3847,8 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    ci_slow_s=ci_slow_s, devices=devices, installed=installed,
                    holds=holds, closure_allowed=closure_allowed,
                    ci_unreadable=ci_unreadable, fixes=fixes,
-                   packets=packets, dependencies=dependencies,
+                   packets=packets, train_packets=train_packets,
+                   dependencies=dependencies,
                    roadmap_exhausted=roadmap_exhausted,
                    families=families, decision_coverages=decision_coverages,
                    external_executors=external_executors,
