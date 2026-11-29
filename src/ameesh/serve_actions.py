@@ -338,6 +338,10 @@ def _drain(ctx, db, params, body) -> dict:
                                     actor=actor(ctx))
     except ValueError as exc:
         raise ActionError(400, "bad_body", str(exc)) from exc
+    except RuntimeError as exc:
+        # #8553 : un job invité tient l'hôte, le retrait est différé et sera
+        # retenté par la passe de libération ; ce n'est pas une erreur serveur.
+        raise ActionError(409, "refused", str(exc)) from exc
 
 
 def _lower_cap(ctx, db, params, body) -> dict:

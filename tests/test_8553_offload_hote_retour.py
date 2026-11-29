@@ -247,6 +247,133 @@ class OffloadGateTest(unittest.TestCase):
         self.assertIn("no fallback", stderr.getvalue())
 
 
+class GuestAdmissionTest(unittest.TestCase):
+    """#8553 B de cx2 (#48144) : la lecture finale est dans le verrou invité.
+
+    Le verrou `host-guest:<hôte>` est tenu pour toute la durée du job ; un
+    drain qui l'a pris fait refuser l'admission, un job qui l'a pris fait
+    différer le drain. La lecture de `host_lifecycle` qui décide se fait
+    *après* l'acquisition, donc aucun passage en `returning` entre la première
+    lecture et le départ du job ne peut glisser.
+    """
+
+    def admission(self, *, lock_ok=True, row=None, connect_error=None,
+                  read_error=None):
+        conn = mock.MagicMock()
+        tx = mock.MagicMock()
+        conn.transaction.return_value.__enter__.return_value = tx
+        tx.query.side_effect = [[], [{"ok": lock_ok}]]
+        lifecycle = mock.MagicMock()
+        lifecycle.host_lifecycle.get.return_value = row
+        if read_error is not None:
+            of_patch = mock.patch.object(storage, "of", side_effect=read_error)
+        else:
+            of_patch = mock.patch.object(storage, "of", return_value=lifecycle)
+        patches = [
+            mock.patch.object(config_mod, "load", return_value=config_mod.Config()),
+            mock.patch("ameesh.db.connect",
+                       return_value=conn, side_effect=connect_error),
+            mock.patch.object(storage, "is_remote", return_value=False),
+            of_patch,
+        ]
+        return conn, tx, patches
+
+    def test_a_free_host_is_admitted_and_the_lock_is_released_after(self):
+        conn, _tx, patches = self.admission(
+            row={"mode": "available", "claims_open": True})
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with offload._GuestAdmission(HOST) as admission:
+                self.assertEqual(admission, "")
+            conn.close.assert_called_once()
+            conn.transaction.return_value.__exit__.assert_called_once()
+
+    def test_a_busy_guest_lock_refuses_the_host(self):
+        conn, _tx, patches = self.admission(lock_ok=False)
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with offload._GuestAdmission(HOST) as admission:
+                self.assertEqual(admission, offload.LIFECYCLE_UNPROVEN)
+            conn.close.assert_called_once()
+
+    def test_the_row_is_read_inside_the_lock(self):
+        # The refusal only exists because the read happens after the lock: a
+        # row turned `returning` after the early check is still caught here.
+        _conn, tx, patches = self.admission(
+            row={"mode": "returning", "claims_open": False})
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with offload._GuestAdmission(HOST) as admission:
+                self.assertEqual(admission, "returning")
+        self.assertTrue(any("pg_try_advisory_xact_lock" in str(call)
+                            for call in tx.query.call_args_list))
+
+    def test_a_read_failure_inside_the_lock_is_unproven_not_a_pass(self):
+        _conn, _tx, patches = self.admission(
+            read_error=RuntimeError("base coupée"))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with offload._GuestAdmission(HOST) as admission:
+                self.assertTrue(admission.startswith(offload.LIFECYCLE_UNREADABLE))
+                self.assertIn("base coupée", admission)
+
+    def test_a_connect_failure_is_unproven_not_a_pass(self):
+        _conn, _tx, patches = self.admission(connect_error=RuntimeError("refus"))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with offload._GuestAdmission(HOST) as admission:
+                self.assertTrue(admission.startswith(offload.LIFECYCLE_UNREADABLE))
+                self.assertIn("refus", admission)
+
+
+class AdmissionGateTest(unittest.TestCase):
+    """Le refus d'admission, après l'instantané, ne lance aucun job."""
+
+    def run_offload(self, refusal):
+        class Admission:
+            def __enter__(self):
+                return refusal
+
+            def __exit__(self, *_exc):
+                return None
+
+        opts, argv = offload.parse(["--host", HOST, "--fallback", "local", "--", "true"])
+        stderr = io.StringIO()
+        with mock.patch.object(offload, "_lifecycle_refusal", return_value=""), \
+                mock.patch.object(offload, "_GuestAdmission", return_value=Admission()), \
+                mock.patch.object(offload, "_git", return_value="/tmp/repo"), \
+                mock.patch.object(offload, "snapshot", return_value="a" * 40), \
+                mock.patch.object(offload, "Remote"), \
+                mock.patch.object(offload, "push"), \
+                mock.patch.object(offload, "run_remote") as remote_run, \
+                mock.patch.object(offload, "run_local", return_value=7) as local, \
+                contextlib.redirect_stderr(stderr):
+            code = offload.cmd_run(opts, argv)
+        return code, local, remote_run, stderr.getvalue()
+
+    def test_a_returning_host_refused_by_admission_falls_back(self):
+        code, local, remote_run, err = self.run_offload("returning")
+        self.assertEqual(code, 7)
+        local.assert_called_once_with(["true"])
+        remote_run.assert_not_called()
+        self.assertIn("refused on %s: host returning" % HOST, err)
+        self.assertIn("running on this machine", err)
+
+    def test_an_unreadable_admission_falls_back_with_the_cause(self):
+        code, local, remote_run, err = self.run_offload(
+            offload.LIFECYCLE_UNREADABLE + "verrou illisible")
+        self.assertEqual(code, 7)
+        local.assert_called_once_with(["true"])
+        remote_run.assert_not_called()
+        self.assertIn("refused on %s: host eligibility unavailable (verrou illisible)"
+                      % HOST, err)
+
+
 class ClassifierTest(unittest.TestCase):
     def test_a_returning_refusal_is_a_gate_refusal(self):
         note = ("ameesh offload: refused on %s: host returning; running on this "
@@ -406,3 +533,112 @@ class HostLifecycleWitnessTest(OffloadBase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(res.stdout.startswith(self.vm), res.stderr)
         self.assertTrue(self.journal())
+
+
+@unittest.skipUnless(platform.is_linux(),
+                     "offload : le côté VM est Linux seulement (L68)")
+class GuestAdmissionWitnessTest(unittest.TestCase):
+    """#8553 B de cx2 (#48144) : le verrou invité, sur un banc migré.
+
+    La course visée est celle du retour : la première lecture voit l'hôte
+    disponible, il passe en `returning` avant le départ, et le job ne doit
+    pas partir. Le verrou est le même que celui du `drain`.
+    """
+
+    HOST = "l8553-guest-lock"
+
+    def setUp(self):
+        self.cfg = dataclasses.replace(config_mod.load(), dsn=TEST_DSN)
+        conn = None
+        try:
+            conn = db_mod.connect(self.cfg, writer=False)
+            conn.query("SELECT 1 FROM host_lifecycle LIMIT 0")
+        except Exception as exc:  # noqa: BLE001 - banc non migré
+            if conn is not None:
+                conn.close()
+            self.skipTest("banc sans table host_lifecycle (%s)" % exc)
+        self.conn = conn
+        self.addCleanup(self._cleanup)
+        self.set_row("available", True, "busy")
+
+    def _cleanup(self):
+        try:
+            self.conn.execute("DELETE FROM host_lifecycle WHERE host=%s", (self.HOST,))
+        finally:
+            self.conn.close()
+
+    def set_row(self, mode, claims_open, release_state):
+        self.conn.execute(
+            "INSERT INTO host_lifecycle(host, mode, actor, claims_open, release_state) "
+            "VALUES (%s, %s, 'test', %s, %s) "
+            "ON CONFLICT (host) DO UPDATE SET mode=excluded.mode, actor='test', "
+            "claims_open=excluded.claims_open, release_state=excluded.release_state",
+            (self.HOST, mode, claims_open, release_state))
+
+    def lock_free(self) -> bool:
+        conn = db_mod.connect(self.cfg, writer=False)
+        try:
+            rows = conn.query(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok",
+                (host_lifecycle.guest_lock_key(self.HOST),))
+            return bool(rows and rows[0]["ok"])
+        finally:
+            conn.close()
+
+    def test_the_lock_is_held_through_the_job_and_released_after(self):
+        probe = []
+
+        def job(_remote, _words, *, deadline=None, wait_budget=0.0):
+            probe.append(self.lock_free())
+            return 0, {"outcome": "done", "exit": 0}, None
+
+        opts, argv = offload.parse(
+            ["--host", self.HOST, "--fallback", "none", "--", "true"])
+        with mock.patch.object(config_mod, "load", return_value=self.cfg), \
+                mock.patch.object(offload, "_git", return_value="/tmp/offload-repo"), \
+                mock.patch.object(offload, "snapshot", return_value="a" * 40), \
+                mock.patch.object(offload, "Remote"), \
+                mock.patch.object(offload, "push"), \
+                mock.patch.object(offload, "run_remote", side_effect=job):
+            code = offload.cmd_run(opts, argv)
+        self.assertEqual(code, 0)
+        self.assertEqual(probe, [False], "le job doit tenir le verrou invité")
+        self.assertTrue(self.lock_free(), "le verrou doit être rendu après le job")
+
+    def test_a_flip_to_returning_after_the_early_read_refuses_the_job(self):
+        def flip(*_args, **_kwargs):
+            self.set_row("returning", False, "draining")
+
+        run_remote = mock.Mock()
+        opts, argv = offload.parse(
+            ["--host", self.HOST, "--fallback", "local", "--", "true"])
+        stderr = io.StringIO()
+        with mock.patch.object(config_mod, "load", return_value=self.cfg), \
+                mock.patch.object(offload, "_git", return_value="/tmp/offload-repo"), \
+                mock.patch.object(offload, "snapshot", return_value="a" * 40), \
+                mock.patch.object(offload, "Remote"), \
+                mock.patch.object(offload, "push", side_effect=flip), \
+                mock.patch.object(offload, "run_remote", run_remote), \
+                mock.patch.object(offload, "run_local", return_value=7) as local, \
+                contextlib.redirect_stderr(stderr):
+            code = offload.cmd_run(opts, argv)
+        self.assertEqual(code, 7)
+        local.assert_called_once_with(["true"])
+        run_remote.assert_not_called()
+        self.assertIn("refused on %s: host returning" % self.HOST,
+                      stderr.getvalue())
+
+    def test_drain_defers_while_the_guest_lock_is_held(self):
+        holder = db_mod.connect(self.cfg, writer=False)
+        try:
+            with holder.transaction() as tx:
+                tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                         (host_lifecycle.guest_lock_key(self.HOST),))
+                with self.assertRaises(RuntimeError) as caught:
+                    storage.of(self.conn).host_lifecycle.drain(
+                        self.HOST, actor="test")
+            self.assertIn("drain deferred", str(caught.exception))
+        finally:
+            holder.close()
+        row = storage.of(self.conn).host_lifecycle.drain(self.HOST, actor="test")
+        self.assertEqual(row["mode"], "draining")

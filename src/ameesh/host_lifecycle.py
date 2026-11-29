@@ -65,6 +65,19 @@ def closed_hosts(db, *, readings=None, holds=None) -> dict:
     return out
 
 
+#: #8553 : clé d'admission invitée, par hôte. Un job d'offload la tient
+#: (verrou de transaction) pour toute sa durée ; `drain` prend la même clé
+#: avant de retirer l'hôte. Le gagnant impose l'ordre : un retour ne tombe
+#: jamais sur un job invité, et un job invité ne démarre jamais sous un
+#: drainage. Clé distincte de `host-gate:<hôte>` pour que les relevés de
+#: ressources (`Hosts.record`) continuent pendant le job.
+GUEST_LOCK_PREFIX = "host-guest:"
+
+
+def guest_lock_key(host: str) -> str:
+    return GUEST_LOCK_PREFIX + host
+
+
 def guest_refusal(control) -> str:
     """#8553 : pourquoi cet hôte ne peut pas recevoir un job invité, "" sinon.
 

@@ -244,6 +244,19 @@ class HostLifecycle(interface.HostLifecycle):
             raise ValueError("force_reason: a non-empty reason of at most 500"
                              " characters expected")
         with self.db.transaction() as tx:
+            # #8553: a guest job holds this key for its whole length. Try, not
+            # block: a deferred drain is retried by its scanner, while a
+            # blocking wait would stall the whole release pass. The key lives
+            # in the `host_lifecycle` facade, next to `guest_refusal`; the
+            # local import keeps the storage layer out of the facade's cycle.
+            from ...host_lifecycle import guest_lock_key
+
+            locked = tx.query(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok",
+                (guest_lock_key(host),))
+            if not locked or not locked[0]["ok"]:
+                raise RuntimeError(
+                    "drain deferred: a guest job holds %s (#8553)" % host)
             Hosts._lock_gate(tx, host)
             # A claim or turn that wins this lock finishes before withdrawal;
             # a waiter reevaluates the volatile claim predicate afterwards.

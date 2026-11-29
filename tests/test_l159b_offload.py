@@ -89,6 +89,10 @@ class OffloadBase(unittest.TestCase):
                    # #8553 : le client lit le cycle de vie de l'hôte avant le
                    # job ; le banc nomme sa base jetable, jamais le poste.
                    AMEESH_DSN=TEST_DSN,
+                   # Le CLI enfant tourne dans l'interpréteur du pilote
+                   # courant : sous le pilote psycopg, le `python3` du PATH ne
+                   # l'a pas et la lecture échouerait en repli local (#8553).
+                   AMEESH_PYTHON=sys.executable,
                    PYTHONPATH=os.path.join(REPO, "src"))
         # #8553 : la lecture du cycle de vie suit HOME ; les témoins qui
         # changent HOME (r5 #213) gardent l'entrée du banc par un chemin

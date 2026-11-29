@@ -44,6 +44,12 @@ guest gate never decides alone. A database without the lifecycle table (older
 schema) has no return to read and lets the run through. The read is bounded
 by [`LIFECYCLE_CONNECT_TIMEOUT_S`].
 
+The deciding read is made under the per-host guest lock
+(`host_lifecycle.guest_lock_key`), held for the whole job: a return that won
+the lock before the job makes it refuse, and a job that won makes the drain
+defer until the job ends. A host flipping to `returning` between the early
+read and the start cannot slip through.
+
 `--timeout` bounds the guest job from its slot; it does not bound the
 client's wait for a slot, the transport or the snapshot. `--wait-timeout`
 bounds that whole local wait (snapshot construction and push included): at
@@ -82,6 +88,10 @@ PUT_TIMEOUT_S = 1800.0
 #: answers in tens of milliseconds, and a host whose state cannot be proven
 #: open must not receive a job during a return or a drain.
 LIFECYCLE_CONNECT_TIMEOUT_S = 3.0
+#: #8553: per-host guest admission lock, held transaction-scoped for the whole
+#: guest job; `host_lifecycle.drain` takes the same key
+#: (`host_lifecycle.guest_lock_key`) before it withdraws the host, so a return
+#: waits for a guest job and a job never starts under one.
 #: #8553: eligibility cannot be proven — a mediated backend's closed contract
 #: only serves `host_lifecycle.claims_open`, forced to the executor's own host,
 #: so the lending host's row is out of reach: the host is refused and the job
@@ -139,6 +149,30 @@ def _one_line(text: str) -> str:
     return " ".join(str(text or "").split())[:160]
 
 
+def _control_refusal(source, host: str) -> str:
+    """#8553: the host row read from `source` (connection or transaction).
+
+    A database without the lifecycle table (older schema) has no return to
+    read and lets the run through, like an absent row. Every other error is
+    raised: the caller turns it into an unproven host, never a silent pass.
+    """
+    from . import db as db_mod, host_lifecycle, storage
+
+    try:
+        row = storage.of(source).host_lifecycle.get(host)
+    except db_mod.SchemaMissing:
+        return ""
+    except db_mod.DbError as exc:
+        # The psql driver reports a missing relation as a plain DbError
+        # (42P01), not as SchemaMissing: an older schema cannot hold a
+        # return, so it lets the run through.
+        if getattr(exc, "sqlstate", None) == "42P01" or (
+                "does not exist" in str(exc) and "host_lifecycle" in str(exc)):
+            return ""
+        raise
+    return host_lifecycle.guest_refusal(row)
+
+
 def _lifecycle_refusal(host: str) -> str:
     """#8553: why `host` cannot take a guest job now, "" when it may.
 
@@ -174,25 +208,87 @@ def _lifecycle_refusal(host: str) -> str:
                 # A mediated connection reaches the same closed contract even
                 # when the configuration does not say `mediated` (#8553 B1).
                 return LIFECYCLE_UNPROVEN
-            try:
-                row = storage.of(conn).host_lifecycle.get(host)
-            except db_mod.SchemaMissing:
-                return ""
-            except db_mod.DbError as exc:
-                # The psql driver reports a missing relation as a plain
-                # DbError (42P01), not as SchemaMissing: a database without
-                # the lifecycle table cannot hold a return, so it lets the
-                # run through like an older schema.
-                if getattr(exc, "sqlstate", None) == "42P01" or (
-                        "does not exist" in str(exc)
-                        and "host_lifecycle" in str(exc)):
-                    return ""
-                raise
-            return host_lifecycle.guest_refusal(row)
+            return _control_refusal(conn, host)
         finally:
             conn.close()
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - unreadable is said, not fatal
         return LIFECYCLE_UNREADABLE + _one_line(str(exc) or type(exc).__name__)
+
+
+class _GuestAdmission:
+    """#8553: hold the per-host guest lock for the whole guest job.
+
+    `host_lifecycle.drain` takes the same advisory key before it withdraws a
+    host. The final eligibility read happens *inside* the lock: a drain that
+    won makes it refuse, a job that won makes the drain defer until the job
+    ends. The transaction is scoped to this process: a dead client releases it
+    with its connection, and the guest shell cancels a job whose session is
+    gone. Only this session disables the server's
+    `idle_in_transaction_session_timeout`, since the transaction stays idle for
+    the job's whole length.
+    """
+
+    def __init__(self, host: str):
+        self.host = host
+        self._conn = None
+        self._tx = None
+
+    def __enter__(self) -> str:
+        try:
+            import dataclasses
+
+            from . import config, db as db_mod, host_lifecycle, storage
+
+            cfg = config.load()
+            if getattr(cfg, "backend", "") == "mediated":
+                return LIFECYCLE_UNPROVEN
+            timeout = float(getattr(cfg, "connect_timeout", 0.0)
+                            or LIFECYCLE_CONNECT_TIMEOUT_S)
+            cfg = dataclasses.replace(
+                cfg, connect_timeout=max(1.0, min(timeout, LIFECYCLE_CONNECT_TIMEOUT_S)))
+            self._conn = db_mod.connect(cfg, writer=False)
+            if storage.is_remote(self._conn):
+                self._close()
+                return LIFECYCLE_UNPROVEN
+            self._tx = self._conn.transaction()
+            tx = self._tx.__enter__()
+            # `set_config(..., true)` rather than `SET LOCAL`: the psql driver
+            # sends every read as a JSON subquery, which only accepts SELECT.
+            tx.query("SELECT set_config("
+                     "'idle_in_transaction_session_timeout', '0', true)")
+            rows = tx.query(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok",
+                (host_lifecycle.guest_lock_key(self.host),))
+            if not rows or not rows[0].get("ok"):
+                # A drain (or another admission) holds the host: do not start.
+                self._close()
+                return LIFECYCLE_UNPROVEN
+            refusal = _control_refusal(tx, self.host)
+            if refusal:
+                self._close()
+                return refusal
+            return ""
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - unproven, never a silent pass
+            self._close()
+            return LIFECYCLE_UNREADABLE + _one_line(
+                str(exc) or type(exc).__name__)
+
+    def __exit__(self, *_exc) -> None:
+        self._close()
+
+    def _close(self) -> None:
+        if self._tx is not None:
+            try:
+                self._tx.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001 - the job already ran; the connection unlocks
+                pass
+            self._tx = None
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
 
 
 def _git(repo: str, *args: str, env: dict | None = None, input: str | None = None,
@@ -559,9 +655,25 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
         words += ["--timeout", str(opts["timeout"])]
     for item in opts["env"]:
         words += ["--env", item]
-    rc, result, job = run_remote(remote, words + ["--"] + argv,
-                                 deadline=deadline,
-                                 wait_budget=opts["wait_timeout"])
+    # #8553: the first read above is only an early refusal. The final one is
+    # inside the per-host guest lock: a drain that won before us makes it
+    # refuse, a job that wins makes the drain defer until the job ends. The
+    # lock is released before any local fallback runs.
+    with _GuestAdmission(host) as admission:
+        if admission:
+            refused = admission
+            rc, result, job = 0, None, None
+        else:
+            refused = ""
+            rc, result, job = run_remote(remote, words + ["--"] + argv,
+                                         deadline=deadline,
+                                         wait_budget=opts["wait_timeout"])
+    if refused:
+        if refused.startswith(LIFECYCLE_UNREADABLE):
+            return fall_back("refused on %s: host %s (%s)"
+                             % (host, LIFECYCLE_UNPROVEN,
+                                refused[len(LIFECYCLE_UNREADABLE):]))
+        return fall_back("refused on %s: host %s" % (host, refused))
     if result is None:
         # no result line: the connection broke (ssh 255) or the shell is not
         # ours. The suite may still run there: never rerun it here as well
