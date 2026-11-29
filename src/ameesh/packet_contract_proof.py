@@ -47,8 +47,31 @@ def projection(report, *, base, target):
             # unittest -q: the skip count is known, not the skip reasons).
             node["reason"] = reason(run)
         return node
-    return {"schema": SCHEMA, "head": report.head, "tree": report.tree,
-            "base": base, "target": target, "result": result(report.run)}
+    out = {"schema": SCHEMA, "head": report.head, "tree": report.tree,
+           "base": base, "target": target, "result": result(report.run)}
+    out.update(executor(report.run))
+    return out
+
+
+def executor(run):
+    """#8533: where the contracts ran (offloaded guest or composer host).
+
+    h-03, h-05 and h-06 (29/11) could not say whether #8437 had offloaded the
+    series or fallen back to the composer: the projection now names it, the
+    admitted host whose job was refused, if any, and the offload choice with
+    its reason (« local (…) » included). Empty for a run that is not a
+    merged contract pass."""
+    local = getattr(run, "local_host", None)
+    if local is None:
+        return {}
+    out = {"executor": getattr(run, "executor", "") or "local:" + str(local)}
+    refused = getattr(run, "offload_refused", "")
+    if refused:
+        out["offload_refused"] = refused
+    choice = getattr(run, "offload_choice", "")
+    if choice:
+        out["offload"] = choice
+    return out
 
 
 def reason(run):
