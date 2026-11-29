@@ -110,7 +110,7 @@ class OtherCloneTest(_Land):
 
 
 class EngineIncidentTest(unittest.TestCase):
-    """L'incident garde le plan en `draining` et remonte nommé à l'appelant."""
+    """L'incident conserve la phase de reprise et remonte nommé à l'appelant."""
     def test_publishing_resume_names_missing_object_and_retains_intent(self):
         state = dict(source="s", target="develop", phase="publishing",
                      plan=dict(id="165f1938", head="a" * 40), attempts=[{}])

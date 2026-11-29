@@ -70,8 +70,8 @@ class TrainObjectMissing(TrainError):
     Le clone est propre au propriétaire de la réservation : un plan composé
     et publié par un autre runner n'y existe pas tant qu'il n'est pas
     récupéré. Absent après ce fetch, c'est un incident nommé : le plan reste
-    en `draining` (cible tenue, aucune promotion) et le pilote est prévenu une
-    fois par commit manquant, jamais une boucle muette."""
+    dans sa phase de reprise (`draining` ou `publishing`), sa réservation reste
+    tenue et le pilote est prévenu une fois par commit manquant."""
     def __init__(self, plan_id, sha, why):
         super().__init__(why)
         self.incident = dict(kind="train-object-missing", plan=plan_id, sha=sha)
