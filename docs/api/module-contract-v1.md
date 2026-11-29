@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.13, 28 November 2026**. Scope: an
+Contract revision: **1.14, 29 November 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -64,6 +64,7 @@ read-only `ameesh-prices/1` document of the effective price schedule (per
 model, the per-harness ceiling of an unknown model, and the schedule's source),
 so a consumer stops importing `cost.load_prices`/`cost.max_price_of`; it is
 additive to 1.12 and changes no pricing, reservation or accounting path.
+Revision 1.14 adds the host capacity policy and the placements in `ameesh canon snapshot --json` (#8336, manaty/ameesh#6576): two additive content blocks in `ameesh-canon-snapshot/1`, so a consumer stops importing `canon.load` to count document slots; additive to 1.13.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -833,6 +834,18 @@ observes the documented schema, storage and unavailable refusals without
 importing an internal module. `tests/test_8333_public_connect.py` covers the
 same elements in-process and in a subprocess; the
 [coverage table](module-contract-v1-coverage.md) cites both.
+
+## Host capacity and placements in the canon snapshot (#8336)
+
+`snapshot.hosts` lists each Host with `title`, `tags`, `ref` and a `policy`
+allow-list (`max_agents`, `resources`, `lease_ttl`, `volatile`,
+`intermittent`). `snapshot.placements` lists each admission with `title`,
+`agent`, the effective `hosts` (a legacy `host` field merged in, deduplicated)
+and `host_tags`. Arrays are empty when the canon declares none; the blocks
+are sorted. Work paths, lifecycle hooks, tenant/account fields, `cwd` and
+`credential_mode` stay private. The full field table and compatibility notes
+are in the
+[canon snapshot contract](/docs/api/canon-snapshot-v1.md#host-policy-and-placements-additive-8336).
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
