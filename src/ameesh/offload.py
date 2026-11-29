@@ -38,11 +38,11 @@ host's `host_lifecycle` row from the mesh database: the row must be
 `returning`, `lost` and `idle-drained` refuse before the snapshot is built —
 a return or a reconciliation never races a guest job. When the row cannot be
 proven — a mediated backend only admits `host_lifecycle.claims_open` for the
-executor's own host — the host is refused and the fallback runs locally. A
-genuinely unreadable direct database is said on stderr and does not block
-(the guest gate still refuses a stopped or draining host); a database without
-the lifecycle table (older schema) cannot hold a return and lets the run
-through. The read is bounded by [`LIFECYCLE_CONNECT_TIMEOUT_S`].
+executor's own host, or a direct read fails — the host is refused and the
+fallback runs locally; the read's cause is kept in the refusal note, and the
+guest gate never decides alone. A database without the lifecycle table (older
+schema) has no return to read and lets the run through. The read is bounded
+by [`LIFECYCLE_CONNECT_TIMEOUT_S`].
 
 `--timeout` bounds the guest job from its slot; it does not bound the
 client's wait for a slot, the transport or the snapshot. `--wait-timeout`
@@ -87,8 +87,10 @@ LIFECYCLE_CONNECT_TIMEOUT_S = 3.0
 #: so the lending host's row is out of reach: the host is refused and the job
 #: falls back locally, never a guest job on an unproven host.
 LIFECYCLE_UNPROVEN = "eligibility unavailable"
-#: prefix of an unreadable direct database: the run proceeds as before, with a
-#: note (the guest gate still refuses a stopped or draining host).
+#: prefix of an unreadable direct database: the caller refuses the host under
+#: [`LIFECYCLE_UNPROVEN`] and keeps this cause in the note — a read failure
+#: proves nothing, so no guest job leaves on it (the guest gate does not
+#: consult the lifecycle itself).
 LIFECYCLE_UNREADABLE = "unreadable: "
 #: snapshot identity: fixed, so that the same tree gives the same commit id
 SNAP_ENV = {"GIT_AUTHOR_NAME": "ameesh offload", "GIT_AUTHOR_EMAIL": "offload@ameesh",
@@ -148,9 +150,9 @@ def _lifecycle_refusal(host: str) -> str:
     refuses the host, so the fallback runs locally — a guest job never leaves
     on an unproven host. A direct database without the lifecycle table (older
     schema) cannot carry a return and lets the run through. An unreadable
-    direct database is returned under [`LIFECYCLE_UNREADABLE`]: the caller says
-    it and proceeds as before — the guest gate still refuses a stopped or
-    draining host, and a lifecycle read failure must not disable offload.
+    direct database is returned under [`LIFECYCLE_UNREADABLE`]: the caller
+    refuses the host as unproven and replays the cause in its note, so a read
+    failure never lets a guest job leave.
     """
     try:
         import dataclasses
@@ -525,9 +527,12 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
     # stopped or draining host).
     refusal = _lifecycle_refusal(host)
     if refusal.startswith(LIFECYCLE_UNREADABLE):
-        _note("host %s: lifecycle %s; proceeding without the lifecycle gate"
-              % (host, refusal[len(LIFECYCLE_UNREADABLE):]))
-    elif refusal:
+        # A failed read proves nothing: refuse the host and run here, with the
+        # cause, rather than let the guest gate decide on an unproven host.
+        return fall_back("refused on %s: host %s (%s)"
+                         % (host, LIFECYCLE_UNPROVEN,
+                            refusal[len(LIFECYCLE_UNREADABLE):]))
+    if refusal:
         return fall_back("refused on %s: host %s" % (host, refusal))
     deadline = (time.monotonic() + opts["wait_timeout"]
                 if opts["wait_timeout"] > 0 else None)

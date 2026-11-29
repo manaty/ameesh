@@ -154,21 +154,56 @@ class OffloadGateTest(unittest.TestCase):
         self.assertEqual(code, offload.EX_TEMPFAIL)
         local.assert_not_called()
 
-    def test_an_unreadable_lifecycle_proceeds_with_a_note(self):
-        opts, argv = offload.parse(["--host", HOST, "--fallback", "none", "--", "true"])
+    def test_an_unreadable_lifecycle_falls_back_locally(self):
+        # B de cx2 (#48126) : une lecture en échec ne prouve rien ; repli local.
+        opts, argv = offload.parse(["--host", HOST, "--fallback", "local", "--", "true"])
         stderr = io.StringIO()
         with mock.patch.object(
                 offload, "_lifecycle_refusal",
                 return_value=offload.LIFECYCLE_UNREADABLE + "database unreachable"), \
-                mock.patch.object(offload, "run_local") as local, \
-                mock.patch.object(offload, "_git",
-                                  side_effect=offload.OffloadError("stop here")), \
+                mock.patch.object(offload, "run_local", return_value=0) as local, \
+                mock.patch.object(offload, "Remote") as remote, \
                 contextlib.redirect_stderr(stderr):
+            code = offload.cmd_run(opts, argv)
+        self.assertEqual(code, 0)
+        local.assert_called_once_with(["true"])
+        remote.assert_not_called()
+        self.assertIn("refused on %s: host eligibility unavailable" % HOST,
+                      stderr.getvalue())
+        self.assertIn("database unreachable", stderr.getvalue())
+        self.assertIn("running on this machine", stderr.getvalue())
+
+    def test_an_unreadable_lifecycle_with_no_fallback_returns_tempfail(self):
+        opts, argv = offload.parse(["--host", HOST, "--fallback", "none", "--", "true"])
+        with mock.patch.object(
+                offload, "_lifecycle_refusal",
+                return_value=offload.LIFECYCLE_UNREADABLE + "database unreachable"), \
+                mock.patch.object(offload, "run_local") as local, \
+                mock.patch.object(offload, "Remote") as remote, \
+                contextlib.redirect_stderr(io.StringIO()):
             code = offload.cmd_run(opts, argv)
         self.assertEqual(code, offload.EX_TEMPFAIL)
         local.assert_not_called()
-        self.assertIn("lifecycle database unreachable", stderr.getvalue())
-        self.assertIn("proceeding without the lifecycle gate", stderr.getvalue())
+        remote.assert_not_called()
+
+    def test_a_direct_read_failure_refuses_without_any_remote(self):
+        # Témoin demandé : lecture directe en échec, aucun Remote/run.
+        opts, argv = offload.parse(["--host", HOST, "--fallback", "local", "--", "true"])
+        stderr = io.StringIO()
+        with mock.patch.object(config_mod, "load",
+                               return_value=config_mod.Config()), \
+                mock.patch("ameesh.db.connect",
+                           side_effect=RuntimeError("base injoignable")), \
+                mock.patch.object(offload, "run_local", return_value=0) as local, \
+                mock.patch.object(offload, "Remote") as remote, \
+                contextlib.redirect_stderr(stderr):
+            code = offload.cmd_run(opts, argv)
+        self.assertEqual(code, 0)
+        local.assert_called_once_with(["true"])
+        remote.assert_not_called()
+        self.assertIn("refused on %s: host eligibility unavailable" % HOST,
+                      stderr.getvalue())
+        self.assertIn("base injoignable", stderr.getvalue())
 
     def test_a_mediated_backend_refuses_without_any_network_call(self):
         # Témoin demandé par la revue B1 : RemoteStorage réel, aucun Remote,
@@ -219,10 +254,11 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(prevalidation.classify(offload.EX_TEMPFAIL, note),
                          "gate-preempted")
 
-    def test_an_unreadable_lifecycle_is_not_a_gate_refusal(self):
-        note = ("ameesh offload: host %s: lifecycle database unreachable; "
-                "proceeding without the lifecycle gate" % HOST)
-        self.assertEqual(prevalidation.classify(offload.EX_TEMPFAIL, note), "no-vm")
+    def test_an_unreadable_lifecycle_refusal_is_a_gate_refusal(self):
+        note = ("ameesh offload: refused on %s: host eligibility unavailable "
+                "(database unreachable); running on this machine" % HOST)
+        self.assertEqual(prevalidation.classify(offload.EX_TEMPFAIL, note),
+                         "gate-preempted")
 
     def test_an_unproven_eligibility_is_a_gate_refusal(self):
         note = ("ameesh offload: refused on %s: host eligibility unavailable; "

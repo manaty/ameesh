@@ -90,6 +90,12 @@ class OffloadBase(unittest.TestCase):
                    # job ; le banc nomme sa base jetable, jamais le poste.
                    AMEESH_DSN=TEST_DSN,
                    PYTHONPATH=os.path.join(REPO, "src"))
+        # #8553 : la lecture du cycle de vie suit HOME ; les témoins qui
+        # changent HOME (r5 #213) gardent l'entrée du banc par un chemin
+        # explicite, comme `scripts/test.sh` le fait pour ses sous-processus.
+        pgpass = os.path.expanduser("~/.pgpass")
+        if not env.get("PGPASSFILE") and os.path.exists(pgpass):
+            env["PGPASSFILE"] = pgpass
         env.pop("AMEESH_OFFLOAD_HOST", None)
         if host:
             env["AMEESH_OFFLOAD_HOST"] = host
