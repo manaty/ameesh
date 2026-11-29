@@ -423,6 +423,10 @@ WORKTREE_SIGNAL_REFRESH_S = 12 * 3600.0
 #: deleted; it is re-signaled at most this often (one `tmp_unowned` alert per
 #: path follows it), so the pass no longer repeats it in `skipped` every time
 UNOWNED_REFRESH_S = 12 * 3600.0
+#: #8516: a subtree this pass cannot remove (another owner, read-only
+#: directory) is a stable fact, not a new event: its journal line is rewritten
+#: at most this often instead of every pass (#5858's rule for worktrees).
+UNREMOVABLE_REFRESH_S = 12 * 3600.0
 #: L162 : nombre de plus grosses entrées de /tmp dites quand le tmpfs se remplit
 TMP_TOP = 5
 #: #1547 (N3) : conteneurs hors tour détaillés dans le relevé de ménage — le
@@ -2195,7 +2199,8 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
                 "over_quota": False, "unremovable": 0, "worktrees": [],
                 "worktree_symlinks": [], "truncated": False,
                 "truncated_paths": [], "failed": [], "blocked": False,
-                "mounts_unreadable": True, "budget_reached": False}
+                "mounts_unreadable": True, "budget_reached": False,
+                "unremovable_uid": None, "unremovable_path": ""}
     scan: dict = {}
     found = []
     for directory in directories:
@@ -2221,6 +2226,10 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
     uid = os.geteuid() if hasattr(os, "geteuid") else None
     writable: dict = {}
     candidates: list = []
+    #: #8516 : d'où viennent les octets irrécupérables (premier exemple), pour
+    #: que le journal dise l'UID au lieu de le supposer à chaque passage.
+    unremovable_uid = None
+    unremovable_path = ""
     if not truncated:
         # #530: classify even under the quota — the foreign bytes are reported
         # as soon as they exist instead of reading as zero until the quota is
@@ -2230,6 +2239,9 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
         for item in found:
             if not _removable(item[0], uid, writable):
                 unremovable += item[1]
+                if not unremovable_path:
+                    unremovable_path = item[0]
+                    unremovable_uid = item[3].st_uid if hasattr(item[3], "st_uid") else uid
             else:
                 candidates.append(item)
         counted = before - unremovable
@@ -2372,6 +2384,7 @@ def evict_lru(directories: list[str], root: str, quota: int, *, now: float | Non
                 _prune_empty_dirs(directory, root_dev, mounts=mounts)
     return {"before": before, "after": total, "evicted": evicted, "files": files,
             "over_quota": counted > quota, "unremovable": unremovable,
+            "unremovable_uid": unremovable_uid, "unremovable_path": unremovable_path,
             "worktrees": worktrees, "worktree_symlinks": symlinks,
             "truncated": truncated, "truncated_paths": scan.get("truncated_paths") or [],
             "failed": failed, "blocked": blocked, "mounts_unreadable": False,
@@ -2510,7 +2523,13 @@ def eviction_entries(result: dict, *, kind: str, path: str, quota: int,
     #5858: with `db` and `host`, a worktree left out is signaled when it
     appears, then at most every `WORKTREE_SIGNAL_REFRESH_S` per path, by
     reading the last journal line of that path (`_last_tmp_line`). Without
-    them (dry run, tests, unreadable journal) it is signaled as before."""
+    them (dry run, tests, unreadable journal) it is signaled as before.
+
+    #8516: the same reading silences an `unremovable` line of the same
+    signature (`unremovable_bytes`, `blocked`) for `UNREMOVABLE_REFRESH_S`;
+    the line carries `unremovable_at` (the refresh instant, also on the
+    `evicted` line of that pass), the owner UID and an example path, instead
+    of being rewritten identically at every pass. A changed size speaks."""
     q = resources_mod.fmt_value("q", quota)
     now = time.time() if now is None else float(now)
     out = []
@@ -2530,32 +2549,74 @@ def eviction_entries(result: dict, *, kind: str, path: str, quota: int,
                               "unknown" % q})
     if result["files"]:
         out.append({"kind": kind, "action": "evicted", "path": path,
-                    "bytes": result["evicted"], "agent": agent, "lot": lot, "data": data,
+                    "bytes": result["evicted"], "agent": agent, "lot": lot,
+                    "data": data,
                     "detail": "quota %s: %d oldest file(s) evicted%s" % (
                         q, result["files"],
                         "; %s not removable by this pass" % resources_mod.fmt_value(
                             "q", result["unremovable"]) if result["unremovable"] else "")})
-    if result["blocked"]:
+    # #8516: the bytes of another owner / a read-only directory are a stable
+    # fact, not an event. The same signature is not rewritten at every pass:
+    # the line carries `unremovable_at`, refreshed every UNREMOVABLE_REFRESH_S
+    # (the alert's 24 h window always sees a line younger than the refresh).
+    previous = _last_tmp_line(db, host, path) if result["unremovable"] else None
+    previous_data = (previous or {}).get("data") or {}
+    same_unremovable = (
+        previous is not None
+        and previous.get("action") in ("unremovable", "evicted")
+        and previous_data.get("unremovable_bytes") == result["unremovable"]
+        and bool(previous_data.get("blocked", True)) == bool(result["blocked"]))
+    refreshed_at = previous_data.get("unremovable_at")
+    if same_unremovable and refreshed_at is not None:
+        try:
+            recent = now - float(refreshed_at) < UNREMOVABLE_REFRESH_S
+        except (TypeError, ValueError):
+            recent = False
+    else:
+        recent = False
+    skip_unremovable = bool(result["unremovable"]) and same_unremovable and recent
+    unremovable_data = dict(
+        data,
+        unremovable_at=(refreshed_at if skip_unremovable and refreshed_at is not None
+                        else now),
+        unremovable_uid=result.get("unremovable_uid"),
+        unremovable_path=result.get("unremovable_path") or "")
+    if result["unremovable"] and result["files"]:
+        # an eviction happened in the same pass: carry the refresh instant so
+        # the next pass does not read this `evicted` line as a new event
+        out[-1]["data"] = dict(out[-1]["data"], unremovable_at=unremovable_data[
+            "unremovable_at"], unremovable_uid=result.get("unremovable_uid"),
+            unremovable_path=result.get("unremovable_path") or "")
+    where = ""
+    if result["unremovable"]:
+        owner_uid = result.get("unremovable_uid")
+        example = result.get("unremovable_path") or ""
+        if owner_uid is not None and hasattr(os, "geteuid") \
+                and owner_uid != os.geteuid():
+            where = " (owner %s, e.g. %s)" % (_owner(owner_uid), example)
+        elif example:
+            where = " (read-only directory, e.g. %s)" % example
+    if result["blocked"] and not skip_unremovable:
         detail = ("quota %s exceeded by %s of files this pass cannot remove "
-                  "(other owner or read-only directory): nothing evicted"
-                  % (q, resources_mod.fmt_value("q", result["unremovable"])))
+                  "(other owner or read-only directory%s): nothing evicted"
+                  % (q, resources_mod.fmt_value("q", result["unremovable"]), where))
         if result.get("failed"):
             detail += "; deletion refused for %s" % result["failed"][0]
         out.append({"kind": kind, "action": "unremovable", "path": path,
-                    "bytes": result["unremovable"], "agent": agent, "lot": lot, "data": data,
-                    "detail": detail})
-    elif result["unremovable"]:
+                    "bytes": result["unremovable"], "agent": agent, "lot": lot,
+                    "data": unremovable_data, "detail": detail})
+    elif result["unremovable"] and not skip_unremovable:
         # the quota still holds (the unremovable part alone is under it), but
         # the bytes exist: reported, without raising the alert (`blocked`
         # false in the data)
         detail = ("%s of files this pass cannot remove (other owner or "
-                  "read-only directory); the quota %s still holds"
-                  % (resources_mod.fmt_value("q", result["unremovable"]), q))
+                  "read-only directory%s); the quota %s still holds"
+                  % (resources_mod.fmt_value("q", result["unremovable"]), where, q))
         if result.get("failed"):
             detail += "; deletion refused for %s" % result["failed"][0]
         out.append({"kind": kind, "action": "unremovable", "path": path,
-                    "bytes": result["unremovable"], "agent": agent, "lot": lot, "data": data,
-                    "detail": detail})
+                    "bytes": result["unremovable"], "agent": agent, "lot": lot,
+                    "data": unremovable_data, "detail": detail})
     if result["truncated"]:
         out.append({"kind": kind, "action": "truncated", "path": path,
                     "bytes": result["before"], "agent": agent, "lot": lot, "data": data,
@@ -3165,8 +3226,11 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
 
     La dernière ligne de chaque chemin compte : `signaled` est candidate,
     `deleted` est close (une homonyme recréée hors d'un tour n'est pas à
-    nous). Suppression seulement si `_orphan_verdict` le permet ; sinon
-    l'entrée reste signalée, avec la raison. Rien n'est écrit en base ici."""
+    nous). #8516 : `partial` (suppression partielle, fichiers d'un autre
+    utilisateur restés) est candidate une fois par `UNOWNED_REFRESH_S` et
+    seulement pour le même inode, au lieu d'être retentée à chaque passage.
+    Suppression seulement si `_orphan_verdict` le permet ; sinon l'entrée
+    reste signalée, avec la raison. Rien n'est écrit en base ici."""
     base = resources_mod.system_tmp()
     protected_real = {_real(p) for p in protected if p}
     entries: list[dict] = []
@@ -3185,9 +3249,10 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
             budget.timed_out = True
             break                      # #3802: a bounded host pass
         path = row.get("path") or ""
-        if not path or row.get("action") != "signaled":
+        if not path or row.get("action") not in ("signaled", "partial"):
             continue
-        if row.get("agent") and now - float(row.get("at_ts") or 0) > ORPHAN_LOOKBACK_S:
+        if row.get("action") == "signaled" and row.get("agent") \
+                and now - float(row.get("at_ts") or 0) > ORPHAN_LOOKBACK_S:
             continue   # an attributed signal (before #222) is read for 7 days, as before
         data = row.get("data") or {}
         base_item = {"kind": "orphan", "path": path, "agent": row.get("agent"),
@@ -3198,6 +3263,34 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
                 entries.append(dict(base_item, action="gone", bytes=0, data=data,
                                     detail="unattributed entry gone from /tmp"))
             continue
+        # #8516: a partial deletion left files of another user. The entry is
+        # not retried at every pass: same inode, same state, one attempt per
+        # UNOWNED_REFRESH_S; a recreation or a refresh makes it a candidate
+        # again.
+        if row.get("action") == "partial":
+            try:
+                recent = now - float(row.get("at_ts") or 0) < UNOWNED_REFRESH_S
+            except (TypeError, ValueError):
+                recent = False
+            same_entry = False
+            try:
+                st = os.lstat(path)
+                same_entry = (data.get("ino") is None
+                              or (st.st_ino, st.st_dev) == (data.get("ino"),
+                                                            data.get("dev")))
+            except OSError:
+                same_entry = False
+            if recent and same_entry:
+                size = size_of(path)
+                detail = ("partial deletion (files of another user?); not "
+                          "retried before %s" % fmt_idle(UNOWNED_REFRESH_S))
+                plan.append(dict(base_item, action="garde", bytes=size, detail=detail))
+                present.append({"path": path, "bytes": size, "agent": row.get("agent"),
+                                "at_ts": row.get("at_ts"), "status": "garde",
+                                "detail": detail,
+                                "command": data.get("command")
+                                or "rm -rf -- %s" % shlex.quote(path)})
+                continue
         action, why = _orphan_verdict(row, policy, base=base, registered=registered,
                                       protected=protected_real, running=running, now=now)
         size = size_of(path)
@@ -3238,9 +3331,18 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
                             detail="abandoned /tmp entry: %s" % why,
                             data={"turn": data.get("turn"), "command": item["command"]}))
         if os.path.lexists(path):  # suppression partielle : ce qui reste est dit
-            present.append(dict(item, bytes=size_of(path), status="garde",
-                                detail="partial deletion (files of another "
-                                       "user?)"))
+            remaining = size_of(path)
+            detail = ("partial deletion (files of another user?); %s left, "
+                      "not retried before %s" % (
+                          resources_mod.fmt_value("q", remaining),
+                          fmt_idle(UNOWNED_REFRESH_S)))
+            entries.append(dict(base_item, action="partial", bytes=remaining,
+                                detail=detail,
+                                data=dict(data, ino=data.get("ino"),
+                                          dev=data.get("dev"),
+                                          command=item["command"])))
+            present.append(dict(item, bytes=remaining, status="garde",
+                                detail=detail))
     return entries, plan, present
 
 
@@ -3352,6 +3454,46 @@ def list_worktrees(cwd: str | None, budget: PassBudget | None = None) -> list[di
         elif key == "locked":
             current["locked"] = True
     return out
+
+
+def gitdir_pointer(path: str) -> str:
+    """#8516: the administrative directory named by a linked worktree's
+    `.git` file, even when that directory is gone (a broken pointer), or ''
+    when the marker is not that file / names nothing. Proves which repository
+    a worktree belonged to when Git can no longer answer."""
+    marker = os.path.join(path, ".git")
+    try:
+        if os.path.islink(marker) or not os.path.isfile(marker):
+            return ""
+        with open(marker, encoding="utf-8", errors="replace") as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return ""
+    if not line.startswith("gitdir:"):
+        return ""
+    target = line[len("gitdir:"):].strip()
+    if not target:
+        return ""
+    return os.path.abspath(os.path.join(path, target))
+
+
+def gitdir_broken(path: str) -> bool:
+    """#8516: the linked worktree's `.git` file names an administrative
+    directory that no longer exists — the only state where Git can prove
+    nothing and the opaque archive applies. Any other unreadable status (a
+    timeout under load, a foreign owner refused by `safe.directory`, a lock)
+    is a doubt that keeps the worktree (#3266). An unreadable parent is NOT a
+    disappearance (B impl-11): `os.stat` must answer `ENOENT`."""
+    pointer = gitdir_pointer(path)
+    if not pointer:
+        return False
+    try:
+        os.stat(pointer)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def common_dir(cwd: str, budget: PassBudget | None = None) -> str:
@@ -3536,7 +3678,8 @@ def worktree_state(path: str, budget: PassBudget | None = None, *,
     `HEAD.bundle` pour les commits absents de la forge)."""
     out = {"exists": os.path.isdir(path), "clean": False, "pushed": False,
            "integrated": False, "locked": False, "head": "", "branch": "", "reason": "",
-           "gitdir": "", "submodules": ""}
+           "gitdir": "", "submodules": "", "status_readable": True,
+           "gitmodules": os.path.lexists(os.path.join(path, ".gitmodules"))}
     if not out["exists"]:
         out["reason"] = "directory gone"
         return out
@@ -3544,15 +3687,23 @@ def worktree_state(path: str, budget: PassBudget | None = None, *,
     if gitdir is not None and gitdir.returncode == 0 and gitdir.stdout.strip():
         out["gitdir"] = gitdir.stdout.strip()
         out["locked"] = os.path.exists(os.path.join(out["gitdir"], "locked"))
+    else:
+        # #8516: a broken `.git` pointer still names the administrative
+        # directory it belonged to; the opaque archive keeps that proof.
+        out["gitdir"] = gitdir_pointer(path)
+        if out["gitdir"]:
+            out["locked"] = os.path.exists(os.path.join(out["gitdir"], "locked"))
     out["submodules"] = submodules(path, out["gitdir"])
     # L230: never a write in .git (no index refresh), dry run or not
     status = _git(["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
                   path, budget=budget)
-    if status is None or status.returncode != 0:
+    out["status_readable"] = status is not None and status.returncode == 0
+    if not out["status_readable"]:
         out["reason"] = "git status unreadable"
-        return out
-    dirty = [line for line in status.stdout.splitlines() if line.strip()]
-    out["clean"] = not dirty
+        dirty: list[str] = []
+    else:
+        dirty = [line for line in status.stdout.splitlines() if line.strip()]
+        out["clean"] = not dirty
     head = _git(["rev-parse", "HEAD"], path, budget=budget)
     out["head"] = head.stdout.strip() if head is not None and head.returncode == 0 else ""
     branch = _git(["symbolic-ref", "-q", "--short", "HEAD"], path, budget=budget)
@@ -3592,6 +3743,8 @@ def worktree_state(path: str, budget: PassBudget | None = None, *,
         out["reason"] = "locked (git worktree lock)"
     elif out["submodules"]:
         out["reason"] = "submodules (%s)" % out["submodules"]
+    elif not out["status_readable"]:
+        pass                    # #8516: the opaque archive handles this state
     elif dirty:
         out["reason"] = "%d file(s) modified or untracked" % len(dirty)
     elif not out["integrated"]:
@@ -4592,12 +4745,17 @@ def _lots_ended_ts(db, idents) -> float | None:
     return max(moments) if moments else None
 
 
-def _archive_due(db, idents, archive: dict | None, *, now: float, youngest: float) -> bool:
+def _archive_due(db, idents, archive: dict | None, *, now: float, youngest: float,
+                 orphan: bool = False) -> bool:
     """#3728 : la politique d'archivage est déclarée, TOUS les lots `idents`
-    ont fini depuis plus de `after` et le worktree est inactif depuis autant."""
+    ont fini depuis plus de `after` et le worktree est inactif depuis autant.
+    #8516 : un orphelin n'a aucun lot ; il attend au moins l'inactivité de la
+    règle des orphelins (24 h) et la durée déclarée par l'hôte."""
     if not archive:
         return False
     after = float(archive["after"])
+    if orphan:
+        return now - youngest >= max(after, ORPHAN_WORKTREE_IDLE_S)
     ended_ts = _lots_ended_ts(db, idents)
     return ended_ts is not None and now - ended_ts >= after and now - youngest >= after
 
@@ -4606,16 +4764,21 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                             archive: dict, now: float, dry_run: bool, artifacts, allow,
                             lock_path, journal_path, skip_roots,
                             held: str = "modified or untracked files",
+                            orphan: bool = False, opaque: bool = False,
                             budget: PassBudget | None = None,
                             reserve_s: float = 0.0) -> dict:
     """#3728 : archive puis retrait d'un worktree gardé pour des fichiers
     modifiés ou non suivis (#3734 : ou seulement ignorés ; #4442 : ou des
     commits absents de la forge, alors aussi dans `HEAD.bundle`, `held`).
+    #8516 : `orphan` applique la même voie à un worktree sans lot, `opaque`
+    archive l'arbre entier quand Git ne sait plus lire son état.
     `plan` (action `archivage` en essai, `retrait`, `garde` ou `attend`),
     `entries` du journal, `removed`."""
     from . import housekeeping_archive
     after = float(archive["after"])
-    why = "%s; kept for %s, ended and idle for more than %s" % (why, held, fmt_idle(after))
+    due_after = max(after, ORPHAN_WORKTREE_IDLE_S) if orphan else after
+    why = "%s; kept for %s, %s and idle for more than %s" % (
+        why, held, "orphan" if orphan else "ended", fmt_idle(due_after))
     # #3802 B1 (cx2) : l'archivage et le retrait ne commencent pas dans la
     # réserve gardée aux phases suivantes.
     if budget is not None and budget.reserved(reserve_s):
@@ -4632,13 +4795,21 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
 
     def keep_archive() -> str:
         try:
-            made.update(housekeeping_archive.archive(
-                path, archive["root"], rules=build_artifacts.rules_of(artifacts),
-                lot=base.get("lot"), state=state or "", branch=st.get("branch") or "",
-                head=st.get("head") or "", repo=repo or "", now=now,
-                retention_s=float(archive["retention"]),
-                deadline=(None if budget is None
-                          else budget.deadline - max(0.0, reserve_s))))
+            deadline = None if budget is None else budget.deadline - max(0.0, reserve_s)
+            if opaque:
+                made.update(housekeeping_archive.archive_opaque(
+                    path, archive["root"], rules=build_artifacts.rules_of(artifacts),
+                    lot=base.get("lot"), state=state or "", branch=st.get("branch") or "",
+                    head=st.get("head") or "", repo=repo or "", now=now,
+                    retention_s=float(archive["retention"]),
+                    reason=st.get("reason") or "git status unreadable",
+                    deadline=deadline))
+            else:
+                made.update(housekeeping_archive.archive(
+                    path, archive["root"], rules=build_artifacts.rules_of(artifacts),
+                    lot=base.get("lot"), state=state or "", branch=st.get("branch") or "",
+                    head=st.get("head") or "", repo=repo or "", now=now,
+                    retention_s=float(archive["retention"]), deadline=deadline))
         except (housekeeping_archive.ArchiveRefused, OSError) as exc:
             return "not archived: %s" % exc
         return ""
@@ -4646,8 +4817,9 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
     outcome, freed, note, built = _remove_kept_worktree(
         path, repo or common_dir(path), st["gitdir"], artifacts=artifacts,
         allow=allow, lock_path=lock_path, journal_path=journal_path, skip_roots=skip_roots,
-        idle_before=now - after, idle_note="worktree active within %s" % fmt_idle(after),
-        archive=keep_archive, budget=budget, reserve_s=reserve_s)
+        idle_before=now - due_after,
+        idle_note="worktree active within %s" % fmt_idle(due_after),
+        archive=keep_archive, opaque=opaque, budget=budget, reserve_s=reserve_s)
     entries = [dict(base, kind="artifact", detail="%s; %s" % (why, b.pop("detail")), **b)
                for b in built]
     if outcome in ("garde", "attend"):
@@ -4657,17 +4829,29 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
             shutil.rmtree(made["archive"], ignore_errors=True)
         return {"plan": dict(base, action=outcome, detail="%s; %s" % (why, note)),
                 "entries": entries, "removed": False}
-    detail = "%s: archived to %s (%d tracked change(s), %d untracked file(s), " \
-             "%d unpushed commit(s), kept until %s), deleted (logged trash), " \
-             "git worktree prune%s" % (
-                 why, made.get("archive"), made.get("tracked", 0), made.get("files", 0),
-                 made.get("commits", 0),
-                 time.strftime("%Y-%m-%d", time.gmtime(made.get("retain_until_ts") or now)),
-                 "; %s" % note if note else "")
+    if opaque:
+        detail = "%s: opaque tree archived to %s (%d file(s), %d excluded dir(s), " \
+                 "git state unreadable, kept until %s), deleted (logged trash), " \
+                 "git worktree prune%s" % (
+                     why, made.get("archive"), made.get("files", 0),
+                     len(made.get("excluded") or ()),
+                     time.strftime("%Y-%m-%d",
+                                   time.gmtime(made.get("retain_until_ts") or now)),
+                     "; %s" % note if note else "")
+    else:
+        detail = "%s: archived to %s (%d tracked change(s), %d untracked file(s), " \
+                 "%d unpushed commit(s), kept until %s), deleted (logged trash), " \
+                 "git worktree prune%s" % (
+                     why, made.get("archive"), made.get("tracked", 0),
+                     made.get("files", 0), made.get("commits", 0),
+                     time.strftime("%Y-%m-%d",
+                                   time.gmtime(made.get("retain_until_ts") or now)),
+                     "; %s" % note if note else "")
     entries.append(dict(base, action="archived", bytes=freed, detail=detail, data={
         "archive": made.get("archive"), "archive_bytes": made.get("bytes"),
         "tracked": made.get("tracked"), "files": made.get("files"),
         "commits": made.get("commits"), "bundle_bytes": made.get("bundle_bytes"),
+        "mode": made.get("mode") or "patches",
         "retain_until_ts": made.get("retain_until_ts"), "outcome": outcome}))
     return {"plan": dict(base, action="retrait", bytes=freed, detail=detail),
             "entries": entries, "removed": True}
@@ -4724,7 +4908,11 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
     fini depuis plus de `after` et sans activité depuis autant, ni verrou git,
     ni sous-module, ni processus, est archivé (`housekeeping_archive` : patchs
     et `HEAD.bundle` des commits non poussés) puis retiré — copies étrangères
-    comprises. Absent : il reste gardé.
+    comprises. Absent : il reste gardé. #8516 : un orphelin (aucun lot) suit
+    la même archive après max(`after`, `ORPHAN_WORKTREE_IDLE_S`) d'inactivité ;
+    un état Git illisible (`.git` cassé) passe par `archive_opaque` de l'arbre
+    entier, qui ne prétend ni patch ni bundle, et un état Git lisible avec une
+    branche illisible reste gardé (doute de #3266).
 
     #3802 (B1) : `reserve_s` garde aux phases suivantes cette part du budget ;
     la boucle s'arrête quand il ne reste que cela. `cursor` est le dernier
@@ -4781,6 +4969,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         path, lot = row["path"], row.get("lot")
         branch = row.get("branch") or ""
         branch_checked = False
+        branch_unreadable = False
         # #2182: the agent at the head of an `agent/`/`review/` branch is
         # known from the registry (else from the recorded agent), so its own
         # number is not read as a cited lot (`review/reviewer-02-1234`).
@@ -4811,14 +5000,17 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 continue
             # La branche enregistrée est une trace, pas la vérité : un
             # worktree change de branche après la découverte (`topic` puis
-            # `lot/432`). Relire la branche ACTUELLE avant toute attribution ;
-            # illisible = doute, on garde (#3266, relecture cx3).
+            # `lot/432`). Relire la branche ACTUELLE avant toute attribution.
+            # #8516 : un `.git` dont le répertoire administratif a disparu ne
+            # répond plus, même sur HEAD ; la branche vide ne prouve rien (le
+            # dossier peut encore nommer un lot, sinon la règle des orphelins
+            # s'applique), l'appartenance se prouve plus bas par le pointeur
+            # `.git`, et un état Git lisible avec une branche illisible garde
+            # le worktree (doute inchangé, #3266).
             readable, branch = current_branch(path, budget=window)
             branch_checked = True
             if not readable:
-                plan.append(dict(base, action="garde",
-                                 detail="current branch unreadable; kept"))
-                continue
+                branch, branch_unreadable = "", True
             branch_owner = branch_agent(branch, known_agents) or (row.get("agent") or "")
             # Le dossier peut nommer un AUTRE agent que celui qui a vu
             # apparaître le worktree (`work/<agent>-<lot>` d'un voisin, le
@@ -4926,11 +5118,9 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # l'attribution persistée, il ne change pas la règle de fin de lot.
         if not branch_checked:
             readable, branch = current_branch(path, budget=window)
-            if not readable:
-                plan.append(dict(base, action="garde",
-                                 detail="current branch unreadable; kept"))
-                continue
             branch_checked = True
+            if not readable:   # #8516 : même doute, même voie opaque qu'au-dessus
+                branch, branch_unreadable = "", True
             branch_owner = branch_agent(branch, known_agents) or (row.get("agent") or "")
         branch_idents = cited_lots(branch, agent=branch_owner)
         _named_owner, folder_idents = worktree_named_lots(
@@ -4952,9 +5142,18 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             continue
         # #2180: a reused tracked path may now be a clone, a symlink or a
         # worktree of another repository. Old metadata never authorises it.
+        # #8516: when the `.git` administrative directory is gone, Git cannot
+        # answer `same_repository`; the `.git` pointer still proves the
+        # repository it belonged to (opaque case, checked before any archive).
         from .housekeeping_discovery import _marker
-        if _marker(path) != "linked" or not same_repository(
-                path, row.get("repo") or "", budget=window):
+        linked = _marker(path) == "linked"
+        matched = linked and same_repository(
+            path, row.get("repo") or "", budget=window)
+        if linked and not matched:
+            pointer = gitdir_pointer(path)
+            repo_real = _real(row.get("repo") or "")
+            matched = bool(pointer and repo_real and _under(_real(pointer), repo_real))
+        if not matched:
             plan.append(dict(base, action="garde",
                              detail="linked worktree no longer matches its tracked repository"))
             continue
@@ -4971,6 +5170,19 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             continue
         if st["locked"]:
             plan.append(dict(base, action="garde", detail="%s; %s" % (why, st["reason"])))
+            continue
+        broken = gitdir_broken(path)
+        if (branch_unreadable or not st.get("status_readable", True)) and not broken:
+            # #8516: Git reads the tree but not HEAD, or `git status` failed
+            # while the administrative directory still exists (timeout under
+            # load, `safe.directory`, lock) — the doubt of #3266 still keeps
+            # it. The opaque route is reserved for a proven broken `.git`
+            # pointer, whose archive holds the whole tree and claims no
+            # patch, bundle nor branch.
+            plan.append(dict(base, action="garde", detail=(
+                "%s; current branch unreadable; kept" % why if branch_unreadable
+                else "%s; git status unreadable with its administrative "
+                     "directory present; kept" % why)))
             continue
         in_use, holder_detail = worktree_holders(path, allow=allow)
         if in_use:
@@ -5078,11 +5290,18 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # condition ne demande plus `pushed or integrated` — le bundle couvre
         # précisément le travail non poussé — et les copies étrangères
         # suivent la même fin au lieu d'être écartées avant ce bloc.
+        # #8516 : un orphelin suit la même voie après l'inactivité des
+        # orphelins ; un état Git illisible passe par l'archive opaque de
+        # l'arbre entier (aucun patch ni bundle ne peut être prouvé).
         held_by_archive = None
+        unreadable = not st.get("status_readable", True)
+        opaque = unreadable and broken
+        submodules_hold = bool(st["submodules"]) and not (
+            opaque and st["submodules"] == "git directory of the worktree unknown")
         # Git's clean status excludes ignored files. Integration (including
         # packet evidence) never authorises discarding these local files.
         leftovers = []
-        if st["clean"] and st["integrated"] and not st["submodules"]:
+        if st["clean"] and st["integrated"] and not submodules_hold:
             leftovers = ignored_leftovers(path, build_artifacts.rules_of(artifacts),
                                           budget=window)
             if leftovers is None:
@@ -5090,15 +5309,18 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                                  "ignored files unreadable (git status --ignored)"))
                 continue
         unpushed = bool(st.get("head")) and not st["pushed"] and not st["integrated"]
-        unsaved = not st["clean"] or unpushed or bool(leftovers)
-        if archive and ended and unsaved and st["head"] and not st["locked"] \
-                and not st["submodules"] \
-                and _archive_due(db, idents, archive, now=now, youngest=youngest):
+        unsaved = not st["clean"] or unpushed or bool(leftovers) or unreadable
+        if archive and (ended or orphan) and unsaved and (st["head"] or opaque) \
+                and not st["locked"] and not submodules_hold \
+                and _archive_due(db, idents, archive, now=now, youngest=youngest,
+                                 orphan=orphan):
+            held = ("git state unreadable (opaque tree)" if opaque else
+                    "ignored files only" if leftovers else _unsaved_work(st))
             done = _archive_dirty_worktree(
                 path, row.get("repo") or "", base, why=why, st=st, state=state,
                 archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                 allow=allow, lock_path=lock_path, journal_path=journal_path,
-                skip_roots=skip_roots, held="ignored files only" if leftovers else _unsaved_work(st),
+                skip_roots=skip_roots, held=held, orphan=orphan, opaque=opaque,
                 budget=budget, reserve_s=reserve_s)
             entries += done["entries"]
             if done["plan"]["action"] != "garde":
@@ -5110,7 +5332,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             # dev3 N3: the refusal is the kept reason, in the status and
             # the `kept` line (written when it changes), not only in a plan
             detail = held_by_archive["detail"]
-        if not st["clean"] or not st["integrated"] or st["submodules"] or leftovers:
+        if not st["clean"] or not st["integrated"] or submodules_hold or leftovers \
+                or unreadable:
             if leftovers and held_by_archive is None:
                 detail = "%s; %d ignored file(s) outside build artifacts (%s)" % (
                     detail, len(leftovers), leftovers[0])
@@ -5161,6 +5384,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
 def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow, lock_path,
                           journal_path, skip_roots=(), idle_before: float | None = None,
                           idle_note: str = "worktree active within 24 h", archive=None,
+                          opaque: bool = False,
                           budget: PassBudget | None = None, reserve_s: float = 0.0
                           ) -> tuple[str, int, str, list]:
     """L230/#1665: removal of a kept worktree (lot merged, or orphan), under the
@@ -5217,11 +5441,16 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
             held = again.holders(path)
             refusal = again.doubt() or ("processus dedans (%s)" % ", ".join(held[:3])
                                         if held else "")
-            if refusal or not gitdir:
+            # #8516: an opaque archive is precisely the case where the git
+            # administrative directory may be gone; the `.gitmodules` check
+            # below still refuses a real submodule tree.
+            if refusal or (not gitdir and not opaque):
                 return refusal or "git directory of the worktree unknown"
-            if os.path.lexists(os.path.join(gitdir, "locked")):
+            if gitdir and os.path.lexists(os.path.join(gitdir, "locked")):
                 return "locked (git worktree lock)"
             subs = submodules(path, gitdir)
+            if opaque and subs == "git directory of the worktree unknown":
+                subs = ""
             return "sous-modules (%s)" % subs if subs else ""
 
         def notes(done: dict) -> str:
@@ -5239,26 +5468,27 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
             return "garde", 0, idle_note, built
         if ident is None or found["identity"] != ident:
             return "garde", 0, "directory changed during the pass", built
-        for artifact in found["artifacts"]:
-            inside = [r for r in roots if _under(r, _real(artifact))]
-            refusal = ("contains a managed root (%s)" % inside[0]) if inside else \
-                build_artifacts.tracked(path, artifact, budget=window)
-            if not refusal:
-                try:
-                    done = build_artifacts.remove_artifact(
-                        artifact, path, root=(real, ident), journal=journal, rules=rules,
-                        avoid=avoid, budget=work_budget, check=check)
-                except (OSError, ValueError) as exc:
-                    refusal = str(exc)
-                else:
-                    freed += done["bytes"]
-                    refusal = notes(done) and "partly deleted: %s" % notes(done)
-                    built.append({"path": artifact, "bytes": done["bytes"],
-                                  "action": "partial" if refusal else "deleted",
-                                  "detail": refusal or "regenerable build output",
-                                  "data": {"worktree": path, "trash": done["trash"]}})
-            if refusal:
-                return "garde", freed, "artifact %s: %s" % (artifact, refusal), built
+        if not opaque:
+            for artifact in found["artifacts"]:
+                inside = [r for r in roots if _under(r, _real(artifact))]
+                refusal = ("contains a managed root (%s)" % inside[0]) if inside else \
+                    build_artifacts.tracked(path, artifact, budget=window)
+                if not refusal:
+                    try:
+                        done = build_artifacts.remove_artifact(
+                            artifact, path, root=(real, ident), journal=journal, rules=rules,
+                            avoid=avoid, budget=work_budget, check=check)
+                    except (OSError, ValueError) as exc:
+                        refusal = str(exc)
+                    else:
+                        freed += done["bytes"]
+                        refusal = notes(done) and "partly deleted: %s" % notes(done)
+                        built.append({"path": artifact, "bytes": done["bytes"],
+                                      "action": "partial" if refusal else "deleted",
+                                      "detail": refusal or "regenerable build output",
+                                      "data": {"worktree": path, "trash": done["trash"]}})
+                if refusal:
+                    return "garde", freed, "artifact %s: %s" % (artifact, refusal), built
         if archive is not None:
             refusal = archive()
             if refusal:
