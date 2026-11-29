@@ -544,9 +544,11 @@ def unread_probe(db: Db, recipient: str, limit: int = UNREAD_LIMIT) -> list[dict
     prises fermées, la sonde nommée ne doit ouvrir un tour que pour lui : les
     autres messages restent non lus jusqu'à la réouverture des prises.
 
-    Lecture exacte côté Postgres (`mailbox.unread_probe`, `payload ? 'vm_probe'`) ;
-    un serveur médié d'avant l'opération retombe sur la page active admise,
-    filtrée ici. Cette lecture ne réserve rien et ne marque rien."""
+    Lecture EXACTE (`mailbox.unread_probe`, `payload ? 'vm_probe'`, sans borne
+    de page ; contrat médié 1.19) : un stock de courriers actifs ne peut pas
+    masquer le nonce. Un serveur d'avant cette version retombe sur la page
+    active admise, filtrée ici. Cette lecture ne réserve rien et ne marque
+    rien."""
     from .agent_names import resolve as resolve_agent_name
     from .mediated_executor.contract import NotSupportedRemotely
     recipient = resolve_agent_name(recipient, db=db, operation="mail.unread_probe")

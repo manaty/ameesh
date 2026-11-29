@@ -2012,17 +2012,6 @@ class RecipientRetired(MailboxRefused):
     un seul destinataire remonte le refus."""
 
 
-def _probe_payload(row: Any) -> bool:
-    """#8552 : cette ligne porte-t-elle le courrier de sonde du retour ?
-
-    Même marque que `mail.is_probe` (`payload.vm_probe`, #6298). Le pilote
-    rend la charge utile en dict ; une ligne d'un autre pilote peut la rendre
-    en texte JSON, que le filtre de repli ne décode pas — il ne rend alors
-    aucun message de sonde plutôt que d'en inventer un."""
-    payload = row.get("payload") if hasattr(row, "get") else None
-    return isinstance(payload, dict) and bool(payload.get("vm_probe"))
-
-
 class Mailbox(Domain):
     """Messages durables ; le dépôt réveille le destinataire (NOTIFY en Postgres)."""
 
@@ -2133,6 +2122,7 @@ class Mailbox(Domain):
     def unread_urgent(self, recipient: str, limit: int) -> list[dict]:
         """Messages non remis marqués `payload.urgent`."""
 
+    @abc.abstractmethod
     def unread_probe(self, recipient: str, limit: int, *,
                      since: float) -> list[dict]:
         """#8552 : les non-lus du courrier de sonde d'un retour prises fermées.
@@ -2142,14 +2132,12 @@ class Mailbox(Domain):
         que la sonde nommée peut encore remettre, les autres messages
         restant en attente jusqu'à la réouverture des prises.
 
-        Défaut concret : la page active prioritaire (`unread_priority`),
-        filtrée sur `payload.vm_probe`. Le pilote Postgres sert la lecture
-        exacte (aucune borne de page). Un serveur médié d'avant le contrat
-        1.14 refuse `unread_priority` : l'appelant (`mail.unread_probe`)
-        retombe alors sur la page admise, filtrée de même."""
-        return [row for row in self.unread_priority(
-                    recipient, max(int(limit), 200), since=since)
-                if _probe_payload(row)][:int(limit)]
+        Lecture EXACTE (`payload.vm_probe`), sans borne de page : un stock de
+        courriers actifs antérieurs ne peut pas masquer le nonce. Le pilote
+        Postgres la sert ainsi ; un exécuteur médié la lit par le contrat
+        1.19 (`mailbox.unread_probe`). Un serveur d'avant cette version la
+        refuse (`NotSupportedRemotely`) : l'appelant (`mail.unread_probe`)
+        retombe sur la page active admise, filtrée sur la même marque."""
 
     def review_notice_head(self, sender: str, recipient: str, lot: int) -> str:
         """#8118 : tête gelée dont la demande de relecture attend livraison.

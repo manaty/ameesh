@@ -117,6 +117,17 @@ class ProbeMailReadTest(ProbeMailBase):
                                  mail.unread_probe(self.db, 'burst-other')])
         self.assertIn(ordinary, self.unread_ids())
 
+    def test_the_exact_read_is_not_hidden_behind_200_active_mails(self):
+        # La page active (200 premiers par id) ne doit pas masquer le nonce :
+        # c'est le défaut que la lecture exacte du contrat 1.19 corrige.
+        self.db.execute(
+            "INSERT INTO agent_mailbox(sender,recipient,body,host,kind,payload,"
+            "created_at) SELECT 'dev1',%s,'stock '||g,%s,'request','{}'::jsonb,"
+            "clock_timestamp() FROM generate_series(1,200) g", (PROBE, HOST))
+        probe = self.probe()
+        self.assertEqual([int(row['id']) for row in
+                          mail.unread_probe(self.db, PROBE)], [probe])
+
     def test_reserve_leaves_ordinary_mail_pending_during_the_return(self):
         ordinary = self.ordinary()
         probe = self.probe()
@@ -301,7 +312,7 @@ class ReturnWitnessTest(ProbeMailBase):
 
 
 class ReturnProbeContractTest(unittest.TestCase):
-    """La fenêtre est lisible par un runner médié (contrat 1.18)."""
+    """Fenêtre et lecture exacte servies au runner médié (contrats 1.18/1.19)."""
 
     def test_the_mediated_contract_serves_the_return_probe_read(self):
         op = C.load().get('host_lifecycle.return_probe')
@@ -311,6 +322,17 @@ class ReturnProbeContractTest(unittest.TestCase):
         self.assertEqual(op.forced, {'host': 'executor_host'})
         self.assertEqual(set(op.scope), {'H'})
         self.assertEqual(op.result, {'type': ['string', 'null']})
+
+    def test_the_mediated_contract_serves_the_exact_probe_read(self):
+        op = C.load().get('mailbox.unread_probe')
+        self.assertFalse(op.write)
+        self.assertEqual(op.transport, 'op')
+        self.assertEqual(op.agent_param, 'recipient')
+        self.assertEqual(set(op.scope), {'A'})
+        self.assertEqual({p.name for p in op.params},
+                         {'recipient', 'limit', 'since'})
+        self.assertEqual(op.result, {'type': 'array',
+                                     'items': {'type': 'object'}})
 
 
 class MediatedProbeTest(unittest.TestCase):
@@ -346,16 +368,29 @@ class MediatedProbeTest(unittest.TestCase):
         journal.assert_called_once()
         self.assertIn('old executor server', journal.call_args.args[0])
 
-    def test_a_mediated_runner_filters_the_probe_mail(self):
+    def test_a_mediated_runner_uses_the_exact_probe_read(self):
         transport = exec_fake.GoldenTransport()
         transport.responder.script['agents.resolve_name'] = PROBE
+        transport.responder.script['mailbox.unread_probe'] = [
+            {'id': 2, 'payload': probe_payload()},
+        ]
+        rows = mail.unread_probe(exec_fake.make_db(transport), PROBE)
+        self.assertEqual([int(row['id']) for row in rows], [2])
+        self.assertEqual(transport.ops()[-1], 'mailbox.unread_probe')
+
+    def test_an_old_server_falls_back_to_the_active_page(self):
+        transport = exec_fake.GoldenTransport()
+        transport.responder.script['agents.resolve_name'] = PROBE
+        transport.responder.script['mailbox.unread_probe'] = (
+            C.NotSupportedRemotely('old server'))
         transport.responder.script['mailbox.unread_priority'] = [
             {'id': 1, 'payload': {'ordinary': True}},
             {'id': 2, 'payload': probe_payload()},
         ]
         rows = mail.unread_probe(exec_fake.make_db(transport), PROBE)
         self.assertEqual([int(row['id']) for row in rows], [2])
-        self.assertEqual(transport.ops()[-1], 'mailbox.unread_priority')
+        self.assertEqual(transport.ops()[-2:],
+                         ['mailbox.unread_probe', 'mailbox.unread_priority'])
 
 
 if __name__ == '__main__':

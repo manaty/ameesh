@@ -27,7 +27,9 @@ remise du réveil programmé (#8235, version `1.16.0`, compatible : voir
 « Contrat 1.16 »), puis par le palier de service du tour dans le grand livre
 (#8296, version `1.17.0`, compatible : voir « Contrat 1.17 »), puis par la
 fenêtre de sonde d'un retour lisible par le runner médié (#8552, version
-`1.18.0`, compatible : voir « Contrat 1.18 »).
+`1.18.0`, compatible : voir « Contrat 1.18 »), puis par la lecture exacte du
+courrier de sonde (#8552, version `1.19.0`, compatible : voir
+« Contrat 1.19 »).
 Étude et décision : `docs/design/etudes/executeur-mediee.md`,
 `docs/design/decisions/00xx-executeur-mediee.md`.
 
@@ -1155,3 +1157,20 @@ Déploiement : serveur d'abord. Un ancien serveur refuse l'opération
 est journalisé une fois, et la garde de réservation retient le courrier
 ordinaire. Un ancien client ne lit pas l'opération et garde le comportement
 d'avant.
+
+### Contrat 1.19 : lecture exacte du courrier de sonde (#8552)
+
+Le contrat 1.18 rendait la fenêtre lisible, mais le courrier de sonde restait
+lu par la page active (`mailbox.unread_priority`, 200 premiers messages par
+id) filtrée localement. Un stock de 200 courriers actifs antérieurs masquait
+le nonce : le runner ne réservait rien, ne progressait pas, et le retour
+expirait avant `health_deadline`.
+
+Le contrat 1.19 ajoute `mailbox.unread_probe` (lecture, portée `A`, `limit` et
+`since` comme `unread_priority`) : le serveur rend EXACTEMENT les non-lus
+porteurs de `payload.vm_probe`, sans borne de page. Aucun autre changement
+d'opération ; `mailbox.unread_priority` reste la lecture de repli.
+
+Déploiement : serveur d'abord. Un ancien serveur refuse l'opération
+(`op_not_allowed`, `NotSupportedRemotely`) : le client retombe sur la page
+active filtrée, comme avant 1.19. Un ancien client ne l'appelle pas.
