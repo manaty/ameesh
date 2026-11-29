@@ -360,6 +360,19 @@ class Engine:
             if not callable(validate) or digest(validate(plan)) != digest(plan["transports"]):
                 raise TrainError("qualified transport evidence changed before train effect")
 
+    def _no_run_owed(self, state):
+        """#8541 : vrai seulement si le port CI prouve qu'aucun run n'est dû.
+
+        Un port sans cette lecture, ou une lecture impossible, garde l'attente
+        des événements de run comme avant."""
+        owes = getattr(self.ports, "ci_owes_runs", None)
+        if not callable(owes):
+            return False
+        try:
+            return owes(state["plan"]) is False
+        except TrainError:
+            return False
+
     def _ci(self, state):
         ci = self.ports.ci(state["plan"])
         if ci.get("head") != state["plan"]["head"] \
@@ -580,7 +593,11 @@ class Engine:
                     return {"result": "ci-uncertain", "error": str(exc)}
                 state["phase"] = "ci"
                 state = self._save(state)
-                return {"result": "ci", "plan": state["plan"]}
+                if not self._no_run_owed(state):
+                    return {"result": "ci", "plan": state["plan"]}
+                # #8541 : aucun run dispatché (doc seule prouvé, #8175), donc
+                # aucun événement `ci-terminal` ne viendra : la preuve se lit
+                # dans cette passe, sans tenir la cible jusqu'au créneau.
             if state["phase"] in ("ci", "ci-intent"):
                 self._current(state)
                 ci = self._ci(state)
@@ -665,6 +682,11 @@ class Engine:
                     state = self._save(state)
                 self.ports.notify(str(exc), state)
             refused = {"result": "refused", "error": str(exc)}
+            if state is not None and state.get("phase") == "draining" \
+                    and self._no_run_owed(state):
+                # #8541 : une erreur passagère sur un plan sans run dû ;
+                # aucun événement ne le réveillera, le service repasse vite.
+                refused["recheck"] = True
             if isinstance(exc, TrainObjectMissing):
                 refused["incident"] = dict(exc.incident)
             return refused
