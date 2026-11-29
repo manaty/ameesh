@@ -287,9 +287,10 @@ class _BorneModule:
         if self._ancien is not None:
             signal.signal(signal.SIGALRM, self._ancien)
 
-    def ouvrir(self, module: str) -> None:
+    def ouvrir(self, module: str, secondes: float | None = None) -> None:
         self.module, self.expire = module, False
-        signal.setitimer(signal.ITIMER_REAL, self.secondes)
+        signal.setitimer(signal.ITIMER_REAL,
+                         self.secondes if secondes is None else secondes)
 
     def fermer(self) -> None:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -315,9 +316,11 @@ def _suite_bornee(borne: _BorneModule) -> type:
     """#8533 : la suite d'un module, jouée de bout en bout sous sa part."""
     class _Suite(unittest.TestSuite):
         module = ""
+        #: la part qui reste au module après son import (une seule part)
+        reste = 0.0
 
         def run(self, result, debug=False):
-            borne.ouvrir(self.module)
+            borne.ouvrir(self.module, self.reste)
             try:
                 super().run(result, debug)
                 # la fin du module (tearDownClass, tearDownModule) passe ici,
@@ -328,13 +331,28 @@ def _suite_bornee(borne: _BorneModule) -> type:
             finally:
                 borne.fermer()
             return result
-
-        def _handleClassSetUp(self, test, result):
-            if borne.expire:
-                # part épuisée : la classe suivante ne prépare plus rien
-                test.__class__.setUpClass = classmethod(lambda cls: None)
-            super()._handleClassSetUp(test, result)
     return _Suite
+
+
+def _suite_fixtures(borne: _BorneModule) -> type:
+    """#8533 : la suite de classe du chargeur, celle qui joue les fixtures.
+
+    Après l'échéance de la part, le setUpClass d'une classe suivante n'est
+    plus joué : il lève `ModuleTimeout`, unittest consigne un saut pour la
+    classe, ne lance pas ses tests et ne joue pas son tearDownClass."""
+    class _Fixtures(unittest.TestSuite):
+        def _handleClassSetUp(self, test, result):
+            classe = test.__class__
+            if borne.expire and classe is not getattr(result, "_previousTestClass", None) \
+                    and not getattr(classe, "_ameesh_part_epuisee", False):
+                raison = borne.raison()
+
+                def epuisee(cls):
+                    raise ModuleTimeout(raison)
+                classe.setUpClass = classmethod(epuisee)
+                classe._ameesh_part_epuisee = True
+            super()._handleClassSetUp(test, result)
+    return _Fixtures
 
 
 def _module_nom(nom: str) -> str:
@@ -342,30 +360,41 @@ def _module_nom(nom: str) -> str:
     return nom.removeprefix("tests.").split(".", 1)[0]
 
 
+def _saute(module: str, raison: str) -> unittest.TestSuite:
+    """Un test sauté au nom du module (import interrompu ou part épuisée)."""
+    cas = type("Import", (unittest.TestCase,),
+               {"__module__": "tests." + module, "test_import": _sauter(raison)})
+    return unittest.TestSuite([cas("test_import")])
+
+
 def _load_borne(part: list[str], tests: list[str] | None,
                 borne: _BorneModule) -> unittest.TestSuite:
-    """#8533 : un module par suite, chargé sous sa part puis joué sous elle.
+    """#8533 : un module par suite, chargé puis joué sous une seule part.
 
-    Un import qui dépasse la part donne un test sauté au nom du module (non
-    concluant), jamais une erreur de chargement."""
+    L'import consomme la part du module ; le run n'a que ce qui en reste. Un
+    import qui l'épuise donne un test sauté au nom du module (non concluant),
+    jamais une erreur de chargement."""
     groupes: dict[str, list[str]] = {}
     for nom in (tests if tests is not None else [f"tests.{m}" for m in part]):
         groupes.setdefault(_module_nom(nom), []).append(nom)
     chargeur, classe = unittest.TestLoader(), _suite_bornee(borne)
+    chargeur.suiteClass = _suite_fixtures(borne)
     suites = []
     for module, noms in groupes.items():
+        debut, interrompu = time.monotonic(), False
         borne.ouvrir(module)
         try:
             charge = chargeur.loadTestsFromNames(noms)
         except ModuleTimeout as exc:
-            raison = str(exc)
-            cas = type("Import", (unittest.TestCase,),
-                       {"__module__": "tests." + module, "test_import": _sauter(raison)})
-            charge = unittest.TestSuite([cas("test_import")])
+            charge, interrompu = _saute(module, str(exc)), True
         finally:
             borne.fermer()
+        reste = borne.secondes - (time.monotonic() - debut)
+        if reste <= 0 and not interrompu:
+            charge = _saute(module, "module %s au-delà de sa part de %g s à "
+                            "l'import (#8533)" % (module, borne.secondes))
         suite = classe([charge])
-        suite.module = module
+        suite.module, suite.reste = module, max(reste, 0.001)
         suites.append(suite)
     return unittest.TestSuite(suites)
 

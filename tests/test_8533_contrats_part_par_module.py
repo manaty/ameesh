@@ -224,6 +224,47 @@ class LauncherModuleBoundTest(unittest.TestCase):
         (test, _why), = result.skipped
         self.assertEqual(parts._module_of(test), "test_m8533_import")
 
+    def test_import_and_run_share_one_part(self):
+        """dev3 #48039 : l'import consomme la part, le run n'a que le reste."""
+        (self.tmp / "test_m8533_lent.py").write_text(
+            "import time, unittest\ntime.sleep(1.5)\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_pendu(self):\n        time.sleep(30)\n", encoding="utf-8")
+        self.addCleanup(sys.modules.pop, "tests.test_m8533_lent", None)
+        names = ["test_m8533_lent"] + self.install(self.following())
+        result, seconds = self.run_part(names, seconds=2.0)
+        # deux parts auraient laissé ~3,5 s au module ; une seule en laisse 2
+        self.assertLess(seconds, 3.0)
+        self.assert_bounded(result, 0, 1)
+
+    def two_classes(self, name, second_setup):
+        module = types.ModuleType("tests." + name)
+        module.A = type("A", (unittest.TestCase,), {
+            "__module__": module.__name__,
+            "test_pendu": lambda self_: time.sleep(30)})
+        module.B = type("B", (unittest.TestCase,), {
+            "__module__": module.__name__,
+            "setUpClass": classmethod(second_setup),
+            "test_x": lambda self_: self.ran.append(name + ".B")})
+        return module
+
+    def test_a_failing_class_fixture_after_the_deadline_is_skipped(self):
+        def fails(cls):
+            raise RuntimeError("préparation impossible")
+        names = self.install(self.two_classes("test_m8533_deux_echec", fails),
+                             self.following())
+        result, seconds = self.run_part(names)
+        # le test pendu, puis la classe B sautée sans jouer son setUpClass
+        self.assert_bounded(result, seconds, 2)
+
+    def test_a_hung_class_fixture_after_the_deadline_is_not_played(self):
+        names = self.install(self.two_classes(
+            "test_m8533_deux_pendu", lambda cls: time.sleep(30)), self.following())
+        result, seconds = self.run_part(names)
+        # sans neutralisation, B.setUpClass prendrait MODULE_GRACE_S (30 s)
+        self.assertLess(seconds, parts.MODULE_GRACE_S / 3)
+        self.assert_bounded(result, seconds, 2)
+
     def test_without_the_option_the_plain_loader_is_kept(self):
         names = self.install(self.following())
         suite = parts._load(names, None)
