@@ -1301,8 +1301,10 @@ def forge_ci(repo: str, slug: str, sha: str, *, runs_of=None) -> tuple:
 
     The canon's §11 bis: the commit's own green CI, or the tree of a green
     packet PR head (`release_cutoff.packet_head`: same tree, no conflict
-    resolution). A `[skip ci]` release commit inherits its first parent,
-    as in `release_cutoff.commit_is_green`; a landing merge never does.
+    resolution), or that head when the merge only adds validated cutoff
+    landings to it (`release_cutoff.packet_release_head`, #8544). A
+    `[skip ci]` release commit inherits its first parent, as in
+    `release_cutoff.commit_is_green`; a landing merge never does.
     Commit structure is read in the guarded clone, CI only at the forge."""
     from ameesh import release_cutoff
     runs_of = runs_of or forge_runs
@@ -1317,6 +1319,14 @@ def forge_ci(repo: str, slug: str, sha: str, *, runs_of=None) -> tuple:
             head = release_cutoff.packet_head(repo, current)
             if head and run_verdict(runs_of(slug, head), head, packet=True) is None:
                 return None, "tree of %s is green packet head %s" % (current, head)
+            # #8544: the packet was merged on a cutoff landing, so the trees
+            # differ by the release commit only. The PR head's full suite is
+            # the same proof as above; `packet_release_head` proves the delta
+            # is release content (validated landings, no conflict resolution).
+            head = release_cutoff.packet_release_head(repo, current)
+            if head and run_verdict(runs_of(slug, head), head, packet=True) is None:
+                return None, "release delta of %s over green packet head %s" % (
+                    current, head)
             if (release_cutoff._landing_release(repo, current)
                     or not release_cutoff._release_commit(repo, current)):
                 return CI_REFUSAL + refusal, ""
