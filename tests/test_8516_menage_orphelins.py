@@ -192,6 +192,31 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
 
+    def test_status_illisible_avec_repertoire_administratif_reste_garde(self):
+        """Un `git status` en échec alors que le répertoire administratif
+        existe (délai dépassé sous charge, `safe.directory`, verrou) est un
+        doute : ni archive opaque ni retrait (#3266)."""
+        main = _repo(self.tmp)
+        wt = self._suivi(main, "status-lent", branch="brouillon-status")
+        _write_text(os.path.join(wt, "notes.md"), text="travail\n")
+        now = time.time() + LATER
+        _age_tree(wt, LATER - 3600)
+        real = menage.worktree_state
+
+        def unreadable(path, *args, **kwargs):
+            out = real(path, *args, **kwargs)
+            if path == wt:
+                out = dict(out, status_readable=False, clean=False,
+                           reason="git status unreadable")
+            return out
+
+        with mock.patch.object(menage, "worktree_state", side_effect=unreadable):
+            report = self._pass(now)
+        self.assertEqual(self._plan(report)[wt]["action"], "garde")
+        self.assertIn("git status unreadable", self._plan(report)[wt]["detail"])
+        self.assertTrue(os.path.isdir(wt))
+        self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
+
 
 class UnremovableRefreshTest(PgTestCase):
     def setUp(self) -> None:

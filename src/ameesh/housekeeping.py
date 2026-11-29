@@ -3477,6 +3477,16 @@ def gitdir_pointer(path: str) -> str:
     return os.path.abspath(os.path.join(path, target))
 
 
+def gitdir_broken(path: str) -> bool:
+    """#8516: the linked worktree's `.git` file names an administrative
+    directory that no longer exists — the only state where Git can prove
+    nothing and the opaque archive applies. Any other unreadable status (a
+    timeout under load, a foreign owner refused by `safe.directory`, a lock)
+    is a doubt that keeps the worktree (#3266)."""
+    pointer = gitdir_pointer(path)
+    return bool(pointer) and not os.path.isdir(pointer)
+
+
 def common_dir(cwd: str, budget: PassBudget | None = None) -> str:
     proc = _git(["rev-parse", "--git-common-dir"], cwd, budget=budget)
     if proc is None or proc.returncode != 0 or not proc.stdout.strip():
@@ -5152,13 +5162,18 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         if st["locked"]:
             plan.append(dict(base, action="garde", detail="%s; %s" % (why, st["reason"])))
             continue
-        if branch_unreadable and st.get("status_readable", True):
-            # #8516: Git reads the tree but not HEAD — the doubt of #3266
-            # still keeps it. The opaque route is reserved for an entirely
-            # unreadable git state, whose archive holds the whole tree and
-            # claims no patch, bundle nor branch.
-            plan.append(dict(base, action="garde",
-                             detail="%s; current branch unreadable; kept" % why))
+        broken = gitdir_broken(path)
+        if (branch_unreadable or not st.get("status_readable", True)) and not broken:
+            # #8516: Git reads the tree but not HEAD, or `git status` failed
+            # while the administrative directory still exists (timeout under
+            # load, `safe.directory`, lock) — the doubt of #3266 still keeps
+            # it. The opaque route is reserved for a proven broken `.git`
+            # pointer, whose archive holds the whole tree and claims no
+            # patch, bundle nor branch.
+            plan.append(dict(base, action="garde", detail=(
+                "%s; current branch unreadable; kept" % why if branch_unreadable
+                else "%s; git status unreadable with its administrative "
+                     "directory present; kept" % why)))
             continue
         in_use, holder_detail = worktree_holders(path, allow=allow)
         if in_use:
@@ -5271,7 +5286,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # l'arbre entier (aucun patch ni bundle ne peut être prouvé).
         held_by_archive = None
         unreadable = not st.get("status_readable", True)
-        opaque = unreadable
+        opaque = unreadable and broken
         submodules_hold = bool(st["submodules"]) and not (
             opaque and st["submodules"] == "git directory of the worktree unknown")
         # Git's clean status excludes ignored files. Integration (including
