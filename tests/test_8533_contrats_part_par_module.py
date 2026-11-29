@@ -309,6 +309,20 @@ class LauncherModuleBoundTest(unittest.TestCase):
         self.assert_bounded(result, seconds, 1)
         self.assertIn("RuntimeError à la coupure", result.skipped[0][1])
 
+    def test_an_independent_failure_after_the_cut_stays_red(self):
+        """cx2 #48060 / dev3 : un tearDown qui constate une vraie violation
+        après l'interruption du test reste un échec."""
+        def tear_down(self_):
+            raise AssertionError("violation réelle")
+        names = self.install(_module("test_m8533_violation",
+                                     test_x=lambda self_: time.sleep(30),
+                                     tearDown=tear_down), self.following())
+        result, seconds = self.run_part(names)
+        self.assertLess(seconds, 10)
+        self.assertEqual(len(result.failures), 1, result.failures)
+        self.assertIn("violation réelle", result.failures[0][1])
+        self.assertEqual(self.ran, ["suivant"])
+
     def test_a_real_deadline_racing_the_end_of_a_test_never_escapes(self):
         """dev3 #48048 : test de 49 ms pour une part de 50 ms, vingt fois."""
         following = self.install(self.following())

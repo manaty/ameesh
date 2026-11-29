@@ -313,6 +313,17 @@ class _BorneModule:
         # hors d'une zone gardée : l'étape suivante voit `expire` et saute
 
 
+def _artefact_de_coupure(exc: BaseException | None) -> bool:
+    """#8533 : `exc` vient-elle de l'alarme (elle-même, ou dans sa chaîne) ?"""
+    vus = set()
+    while exc is not None and id(exc) not in vus:
+        if isinstance(exc, (ModuleTimeout, GeneratorExit)):
+            return True
+        vus.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _sauter(raison: str):
     def sauter(*_args, **_kwargs):
         raise ModuleTimeout(raison)
@@ -903,12 +914,16 @@ class _Result(unittest.TextTestResult):
             self._statut, self._extrait = statut, extrait or self._extrait
 
     def _coupe(self, test, err) -> bool:
-        """#8533 : après l'échéance de la part, une erreur est un artefact de
-        la coupure (l'alarme peut tomber dans le code d'unittest et y laisser
-        un `GeneratorExit`, dev3 #48048) : un saut, non concluant, jamais un
-        rouge. Une erreur consignée avant l'échéance reste rouge."""
+        """#8533 : une erreur laissée par la coupure est un saut, non concluant.
+
+        L'alarme peut tomber dans le code d'unittest et y laisser un
+        `GeneratorExit` (dev3 #48048), ou un code peut envelopper
+        `ModuleTimeout`. Seule une erreur dont la chaîne (`__cause__`,
+        `__context__`) contient l'un d'eux, après l'échéance, est convertie :
+        un échec indépendant (une assertion de tearDown après l'interruption,
+        cx2 #48060) reste rouge."""
         borne = self.borne_module
-        if borne is None or not borne.expire:
+        if borne is None or not borne.expire or not _artefact_de_coupure(err[1]):
             return False
         self.addSkip(test, "%s ; %s à la coupure" % (borne.raison(), err[0].__name__))
         return True
