@@ -1,0 +1,201 @@
+#!/bin/bash
+# #8554 — preuves de fin de pose AG1 (reprise de tests-AG3 v4.6 B, avec la clé DÉDIÉE de la cible BG).
+# Lecture seule : aucune écriture en base, aucun halt, aucun probe-start. Chaque attendu est asserté (rc 1 si écart).
+#   ./tests-AG1-vm-operator.sh [--dry-run|--apply] fin     # après pose AG1 + passfile + pose BG (agent@BG)
+#   ./tests-AG1-vm-operator.sh [--dry-run|--apply] pooling # à blanc base, via 10.78.0.10:5432 (après passfile)
+#   HUB_SSH='<route root hub>' ./tests-AG1-vm-operator.sh [--dry-run|--apply] veille   # après pose hub + bg
+#   ./tests-AG1-vm-operator.sh [--dry-run|--apply] boot    # après le PROCHAIN redémarrage d'AG1 (preuve boot -1)
+#   ./tests-AG1-vm-operator.sh --apply inscription <fichier entrée AG1 rempli>   # validation hors ligne (aucune écriture)
+# --dry-run (défaut) : n'affiche que les commandes prévues.
+set -u
+APPLY=0
+case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
+PHASE=${1:?phase fin|boot|inscription}
+AG1=78.232.56.22; HOTE=ameesh-agents-1; PROBE=mty-amh-impl-02; P=/opt/ameesh-vm-adapter/remote; E=/etc/ameesh-vm-adapter
+CIBLE=$E/cibles/ameesh-agents-1.json; CLE=$E/ssh/ag1_vm-operator.key; KH=$E/ssh/known_hosts_ag1
+O=(-F none -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$CLE" -o "UserKnownHostsFile=$KH" -o StrictHostKeyChecking=yes -o ConnectTimeout=8)
+if [ $APPLY = 0 ]; then echo "(à blanc) phase $PHASE : ssh ${O[*]} vm-operator@$AG1 <argv admis/refusés> ; lectures root AG1 ; vm-commande halted"; exit 0; fi
+[ "$(id -un)" = agent ] || { echo "sous agent (compte du worker)"; exit 2; }
+ECHEC=0
+attendu() { local voulu=$1; shift; local rc=0; ssh "${O[@]}" "vm-operator@$AG1" "$@" >/dev/null 2>&1 || rc=$?
+  local ok=0; case $voulu in
+    admis) [ $rc -eq 0 ] && ok=1;;
+    refuse) [ $rc -ne 0 ] && [ $rc -ne 255 ] && ok=1;;   # refus par le dispatch, pas par le transport
+    erreur) [ $rc -eq 1 ] && ok=1;;
+    attente) [ $rc -eq 75 ] && ok=1;;
+    auth) [ $rc -eq 255 ] && ok=1;;
+  esac
+  if [ $ok = 1 ]; then echo "OK   $voulu rc=$rc : $*"; else echo "ECHEC attendu $voulu, rc=$rc : $*"; ECHEC=1; fi; }
+echo "tests #8554 AG1 phase $PHASE $(date -u +%FT%TZ)"
+case $PHASE in
+fin)
+  # BG : fichiers de la cible privés au compte du worker ; cible = pièce relue ; AG1 NON inscrit.
+  for f in "$CLE" "$KH" "$CIBLE"; do [ "$(stat -c '%a %U' "$f")" = "600 agent" ] && echo "OK   $f 0600 agent" || { echo "ECHEC droits $f"; ECHEC=1; }; done
+  cmp -s "$CIBLE" "$(dirname "$0")/cible-ameesh-agents-1.json" && echo "OK   cible posée = pièce relue" || { echo "ECHEC cible ≠ pièce"; ECHEC=1; }
+  python3 -I -c "import json,sys; sys.exit('$HOTE' in json.load(open('$E/enrollment.json'))['targets'])" \
+    && echo "OK   AG1 absent de enrollment.json (pose inactive)" || { echo "ECHEC AG1 inscrit"; ECHEC=1; }
+  # Distant, sous vm-operator, clé dédiée (celle du worker).
+  attendu admis /usr/bin/true
+  attendu admis $P/version-mode
+  attendu admis $P/doctor
+  attendu erreur $P/quiesce          # aucune porte draining/returning sur AG1 : refus fermé
+  attendu erreur $P/runners
+  attendu attente $P/probe-receipt 0123456789abcdef0123456789abcdef   # nonce inconnu : 75 SANS accès base (cartes + état local) ; la base est prouvée en phase pooling
+  attendu refuse id
+  attendu refuse /bin/sh -c id
+  attendu refuse /usr/bin/sudo -n /usr/bin/systemctl status ssh
+  attendu refuse $P/version-mode extra
+  # journalctl -b -1 : admis seulement s'il existe un boot précédent PERSISTANT ; sinon non concluant (phase boot).
+  rc=0; ssh "${O[@]}" "vm-operator@$AG1" /usr/bin/journalctl -b -1 -n 1 -o cat --no-pager >/dev/null 2>&1 || rc=$?
+  [ $rc -eq 0 ] && echo "OK   journalctl -b -1 lu sous vm-operator" || echo "NC   journalctl -b -1 rc=$rc (pas de boot précédent persistant : preuve en phase boot)"
+  out=$(ssh "${O[@]}" -tt "vm-operator@$AG1" /usr/bin/true 2>&1); echo "$out" | grep -qi "PTY allocation request failed" && echo "OK   PTY refusé" || { echo "ECHEC PTY : $out"; ECHEC=1; }
+  # La clé générale de BG n'ouvre PAS vm-operator (clé dédiée seule) ; root@AG1 reste joignable.
+  rc=0; ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$HOME/.ssh/id_ed25519" -o "UserKnownHostsFile=$KH" -o StrictHostKeyChecking=yes "vm-operator@$AG1" /usr/bin/true >/dev/null 2>&1 || rc=$?
+  [ $rc -eq 255 ] && echo "OK   clé générale refusée pour vm-operator" || { echo "ECHEC clé générale rc=$rc"; ECHEC=1; }
+  ssh -F none -o BatchMode=yes "root@$AG1" true && echo "OK   root@AG1" || { echo "ECHEC root@AG1"; ECHEC=1; }
+  # Chaîne opérateur de l'adaptateur, sans verbe ni verrou ni écriture : validation target() + preflight()
+  # (clé, known_hosts, state_dir, ameesh_config privés au worker) puis argv `alive` par Commande.ssh -> 0.
+  # (`halted` rendrait 1 aussi bien sur VM vivante que sur cible refusée : non discriminant.)
+  rc=0; /opt/ameesh-vm-adapter/venv/bin/python -I - "$CIBLE" <<'PY2' || rc=$?
+import runpy, sys
+m = runpy.run_path('/opt/ameesh-vm-adapter/commandes/vm-commande.py')
+c = m['Commande'](m['target'](m['read_json'](sys.argv[1])), natif=None)
+c.preflight()
+sys.exit(0 if c.ssh(c.t['remote']['alive'], alive=True)[0] == 0 else 3)
+PY2
+  [ $rc -eq 0 ] && echo "OK   cible acceptée par vm-commande (target+preflight) et alive rc 0 par son transport" || { echo "ECHEC chaîne vm-commande rc=$rc"; ECHEC=1; }
+  # Lectures root AG1 : sudoers, sshd effectif, ACL, reçu de santé, journald.
+  r=$(ssh -F none -o BatchMode=yes "root@$AG1" 'set -u; L=vm-operator
+    sudo -l -U $L | grep -qF "(root) NOPASSWD: /usr/bin/systemctl poweroff --no-block" || echo "KO sudoers"
+    [ "$(sudo -l -U $L | grep -c NOPASSWD)" = 1 ] || echo "KO sudoers en trop"
+    eff=$(sshd -T -C user=$L,host=localhost,addr=127.0.0.1); echo "$eff" | grep -qx "authorizedkeysfile /etc/ssh/authorized_keys/$L" || echo "KO akf"
+    [ "$(wc -l < /etc/ssh/authorized_keys/$L)" = 1 ] || echo "KO plusieurs clés"
+    for d in /home/ameesh /home/ameesh/.local /home/ameesh/.local/share /home/ameesh/.local/share/ameesh; do
+      getfacl -p "$d" | grep -qx "user:$L:--x" || echo "KO acl $d"; getfacl -p "$d" | grep -q "^default:" && echo "KO defaut $d"; done
+    runuser -u $L -- ls /home/ameesh >/dev/null 2>&1 && echo "KO liste"
+    [ "$(stat -c "%a %U:%G" /var/lib/ameesh-vm-remote/vm_probe.pgpass)" = "600 $L:$L" ] || echo "KO passfile"
+    [ "$(systemd-analyze cat-config systemd/journald.conf | grep -E "^Storage=" | tail -1)" = Storage=persistent ] || echo "KO journald"
+    runuser -u $L -- journalctl --list-boots --no-pager >/dev/null 2>&1 || echo "KO list-boots sous $L"
+    set -- $(stat -c "%a %U:%G %Y" /var/lib/ameesh-vm-health/health.json) $(stat -c "%a %U:%G" /var/lib/ameesh-vm-health) $(date +%s)
+    [ "$1 $2 $4 $5" = "640 ameesh:$L 2750 ameesh:$L" ] && [ $(( $6 - $3 )) -lt 180 ] || echo "KO reçu santé"
+    python3 -I -c "import json; d=json.load(open(\"/var/lib/ameesh-vm-health/health.json\")); assert d[\"version_mode\"] is True and d[\"doctor\"] is True" 2>/dev/null || echo "KO reçu santé rouge"
+    echo fin')
+  [ "$r" = fin ] && echo "OK   sudoers seul, clé unique, ACL --x, passfile 0600, journald persistent, reçu de santé vert et frais" || { echo "ECHEC lectures root AG1 : $r"; ECHEC=1; }
+  # vm_probe depuis AG1 (lecture seule) : connexion, contrat de M' (6 relations), courrier refusé.
+  res=$(ssh -F none -o BatchMode=yes "root@$AG1" "runuser -u vm-operator -- psql \"\$(python3 -I -c 'import json;print(json.load(open(\"/etc/ameesh-vm-adapter/remote-database.json\"))[\"dsn\"])')\" -X -At -v ON_ERROR_STOP=1 -f -" <<'SQL' 2>&1
+SET default_transaction_read_only = on;
+SELECT 'qui|' || current_user;
+SELECT 'porte_ag1|' || count(*) FROM public.host_lifecycle WHERE host = 'ameesh-agents-1' AND mode IN ('draining','returning');
+DO $$ BEGIN PERFORM 1 FROM public.agent_mailbox LIMIT 0; RAISE NOTICE 'mailbox=LISIBLE';
+EXCEPTION WHEN insufficient_privilege THEN RAISE NOTICE 'mailbox=refus'; END $$;
+SQL
+)
+  echo "$res" | grep -q '^qui|vm_probe$' && echo "OK   connexion vm_probe depuis AG1" || { echo "ECHEC connexion vm_probe : $res"; ECHEC=1; }
+  echo "$res" | grep -q '^porte_ag1|0$' && echo "OK   aucune porte fermée AG1 (justifie quiesce/runners rc 1)" || { echo "ECHEC porte AG1 : $res"; ECHEC=1; }
+  echo "$res" | grep -q 'mailbox=refus' && echo "OK   agent_mailbox refusé à vm_probe" || { echo "ECHEC agent_mailbox"; ECHEC=1; }
+  ;;
+boot)
+  # README étape 5 : preuve SOUS le compte réellement utilisé par previous_boot, sans root ni sudo.
+  out=$(ssh "${O[@]}" "vm-operator@$AG1" /usr/bin/journalctl -b -1 -n 1 -o cat --no-pager 2>/dev/null); rc=$?
+  [ $rc -eq 0 ] && python3 -I -c "import json,re,sys; sys.exit(0 if re.fullmatch(json.load(open('$CIBLE'))['previous_boot_end'], sys.argv[1].strip().splitlines()[-1]) else 1)" "$out" \
+    && echo "OK   boot -1 lu sous vm-operator, fin = previous_boot_end ($out)" || { echo "ECHEC boot -1 rc=$rc : « $out »"; ECHEC=1; }
+  n=$(ssh -F none -o BatchMode=yes "root@$AG1" 'runuser -u vm-operator -- journalctl --list-boots --no-pager | wc -l')
+  [ "${n:-0}" -ge 2 ] && echo "OK   list-boots sous vm-operator : $n boots" || { echo "ECHEC list-boots : $n"; ECHEC=1; }
+  ;;
+pooling)
+  # mesh-design #238008 : valider le chemin base de probe-start/probe-receipt À BLANC, avec le pilote réel du
+  # venv (db.connect writer=False, comme vm-remote.py), sous vm-operator, à travers 10.78.0.10:5432 :
+  # SET LOCAL non fuyant d'une transaction à l'autre, verrou de porte transactionnel, vm_probe_send REFUSÉ
+  # (AG1 hors retour : « not enrolled in closed return » attendu, jamais « clean session » ni droit), reçu lu.
+  # Toute transaction est annulée ; rien n'est écrit.
+  res=$(ssh -F none -o BatchMode=yes "root@$AG1" 'runuser -u vm-operator -- /opt/ameesh-vm-adapter/venv/bin/python -I -' <<'PY' 2>&1
+import sys
+from ameesh import config, db as db_mod
+ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+cfg = config.load_file('/etc/ameesh-vm-adapter/remote-database.json', env=ENV)
+db = db_mod.connect(cfg, writer=False)
+class Annule(Exception): pass
+def tx_once(n):
+    try:
+        with db.transaction() as tx:
+            tx.execute("SET LOCAL statement_timeout = '4000ms'"); tx.execute("SET LOCAL lock_timeout = '1000ms'")
+            tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ('host-gate:ameesh-agents-1',))
+            st = tx.query("SELECT current_setting('statement_timeout') AS v")[0]['v']
+            print('tx%d statement_timeout=%s' % (n, st))
+            raise Annule
+    except Annule:
+        pass
+for n in (1, 2, 3):
+    tx_once(n)
+    print('hors-tx%d statement_timeout=%s' % (n, db.query("SELECT current_setting('statement_timeout') AS v")[0]['v']))
+print('verrous_xact_restants=%s' % db.query("SELECT count(*) AS n FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()")[0]['n'])
+try:
+    with db.transaction() as tx:
+        tx.query('SELECT * FROM vm_probe_send(%s,%s,%s,%s,%s)', ('ameesh-agents-1', 'mty-amh-impl-02', 1, 0, '0' * 32))
+        print('send=ACCEPTE'); raise Annule
+except Annule:
+    pass
+except Exception as e:
+    m = str(e)
+    print('send=' + ('refus-porte' if 'not enrolled in closed return' in m else 'clean-session' if 'clean session' in m
+                     else 'droit' if 'permission' in m else 'autre'))
+try:
+    with db.transaction() as tx:
+        n = len(tx.query('SELECT * FROM vm_probe_receipt(%s,%s,%s,%s,%s,%s)', ('ameesh-agents-1', 'mty-amh-impl-02', 1, 0, '0' * 32, 1)))
+        print('recu_lignes=%d' % n); raise Annule
+except Annule:
+    pass
+except Exception:
+    print('recu=erreur')
+PY
+)
+  echo "$res" | sed 's/^/     /'
+  [ "$(echo "$res" | grep -c '^tx[123] statement_timeout=4s$')" = 3 ] && echo "OK   SET LOCAL appliqué dans chaque transaction" || { echo "ECHEC SET LOCAL"; ECHEC=1; }
+  ! echo "$res" | grep -q '^hors-tx[123] statement_timeout=4s$' && echo "OK   SET LOCAL non fuyant hors transaction (pooling)" || { echo "ECHEC SET LOCAL fuit hors transaction"; ECHEC=1; }
+  echo "$res" | grep -q '^verrous_xact_restants=0$' && echo "OK   verrou de porte relâché en fin de transaction" || { echo "ECHEC verrou restant"; ECHEC=1; }
+  echo "$res" | grep -q '^send=refus-porte$' && echo "OK   vm_probe_send atteint la porte et refuse hors retour (rien écrit)" || { echo "ECHEC vm_probe_send : $(echo "$res" | grep '^send=')"; ECHEC=1; }
+  echo "$res" | grep -q '^recu_lignes=0$' && echo "OK   vm_probe_receipt exécutable, 0 ligne" || { echo "ECHEC vm_probe_receipt"; ECHEC=1; }
+  ;;
+veille)
+  # Chaîne BG -> hub de standby_*_argv, SANS entrer : `sortir` hors veille est un no-op idempotent (README
+  # réplication : « mode veille inactif : rien à rétablir »). Exige d'abord l'état « actif » lu par la route root.
+  [ -n "${HUB_SSH:-}" ] || { echo "HUB_SSH requis"; exit 2; }
+  et=$($HUB_SSH bash -s <<<"${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh} etat" | head -1)
+  [ "$et" = mode=actif ] || { echo "ECHEC état mode veille « $et » : test non lancé"; exit 1; }
+  ENR=$(dirname "$0")/enrollment-entree-ag1.candidat.json
+  mapfile -t SORTIR < <(python3 -I -c "import json,sys; [print(a) for a in json.load(open(sys.argv[1]))['targets']['ameesh-agents-1']['standby_exit_argv']]" "$ENR")
+  rc=0; timeout 90 "${SORTIR[@]}" >/dev/null 2>&1 || rc=$?
+  [ $rc -eq 0 ] && echo "OK   standby_exit_argv (sortir hors veille, no-op) rc 0 : clé, known_hosts, compte, sudoers, enveloppeur" || { echo "ECHEC sortir rc=$rc"; ECHEC=1; }
+  H=(-F none -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=$E/ssh/hub_vm-veille.key -o UserKnownHostsFile=$E/ssh/known_hosts_hub -o StrictHostKeyChecking=yes -l vm-veille)
+  HD=${SORTIR[-2]}
+  for c in id etat "entrer extra" "sortir --sans-sauvegarde x" "/bin/sh -c id"; do
+    rc=0; ssh "${H[@]}" "$HD" "$c" >/dev/null 2>&1 || rc=$?
+    [ $rc -ne 0 ] && [ $rc -ne 255 ] && echo "OK   refus rc=$rc : $c" || { echo "ECHEC « $c » rc=$rc"; ECHEC=1; }; done
+  out=$(ssh "${H[@]}" -tt "$HD" sortir 2>&1); echo "$out" | grep -qi "PTY allocation request failed" && echo "OK   PTY refusé" || { echo "ECHEC PTY"; ECHEC=1; }
+  et2=$($HUB_SSH bash -s <<<"${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh} etat" | head -1)
+  [ "$et2" = mode=actif ] && echo "OK   mode veille toujours actif (aucune entrée)" || { echo "ECHEC état après test : $et2"; ECHEC=1; }
+  ;;
+inscription)
+  # Validation HORS LIGNE de l'entrée candidate, fusionnée en mémoire avec l'inscription vivante, par la
+  # fonction du worker (venv réel). Rien n'est écrit ; aucune valeur (UUID) n'est affichée.
+  F=${2:?fichier de l entrée AG1 remplie (0600, hors dépôt)}
+  /opt/ameesh-vm-adapter/venv/bin/python -I - "$E/enrollment.json" "$F" <<'PY' && echo "OK   inscription fusionnée acceptée par enrollment()" || { echo "ECHEC inscription refusée"; ECHEC=1; }
+import json, sys
+from ameesh import vm_adapter
+live = json.load(open(sys.argv[1])); add = json.load(open(sys.argv[2]))
+assert set(add) <= {'_note', 'standby_timeout_s', 'targets'} and set(add['targets']) == {'ameesh-agents-1'}
+assert 'ameesh-agents-1' not in live['targets']
+live['targets'].update(add['targets'])
+if 'standby_timeout_s' in add:
+    live['standby_timeout_s'] = add['standby_timeout_s']
+t = add['targets']['ameesh-agents-1']
+assert t.get('replica') is True, 'AG1 doit être replica: true (#238008)'
+try:
+    vm_adapter.enrollment(live, local_host='bureau-goal')
+except vm_adapter.Refused as e:
+    print('refus :', e); sys.exit(1)
+PY
+  ;;
+*) echo "phase inconnue"; exit 2;;
+esac
+exit $ECHEC
