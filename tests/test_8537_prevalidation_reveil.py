@@ -90,6 +90,21 @@ class DemandStorageTest(PgTestCase):
         self.assertEqual(got[0]["head_sha"], SHA)
         self.assertAlmostEqual(got[0]["waiting_until"], NOW + 60, places=3)
 
+    def test_the_waiting_line_is_marked_non_conclusive(self):
+        self.lot(98537)
+        self.frozen(98537, SHA, NOW - 60)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60, hosts=[HOST])
+        row = self.db.query(
+            "SELECT outcome, ok, causes, report FROM prevalidation_reports"
+            " WHERE work_item_id = %s AND head_sha = %s", (98537, SHA))[0]
+        self.assertEqual(row["outcome"], "waiting-host")
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["causes"],
+                         ["hôte de prévalidation arrêté : attente"])
+        self.assertEqual(row["report"]["schema"], "ameesh-prevalidation/1")
+        self.assertEqual(row["report"]["host"], HOST)
+        self.assertAlmostEqual(row["report"]["waiting_until"], NOW + 60, places=3)
+
     def test_a_final_report_replaces_the_demand(self):
         self.lot(98537)
         self.frozen(98537, SHA, NOW - 60)
@@ -469,6 +484,8 @@ class RunWaitsBeforeHeavyTest(unittest.TestCase):
                 calls, "prepare", side_effect=self._prepare),
             "contract_fallback": mock.patch.object(
                 calls, "contract_fallback", return_value=None),
+            "ready": mock.patch.object(
+                calls, "_ready_prevalidation_hosts", return_value=set()),
             "open": mock.patch.object(
                 calls, "_open_demand", side_effect=self._open),
             "close": mock.patch.object(
@@ -675,6 +692,8 @@ class AfterFreezeSkipTest(unittest.TestCase):
                 calls, "prepare", return_value=self.prepared))
             stack.enter_context(mock.patch.object(
                 calls, "contract_fallback", return_value=None))
+            stack.enter_context(mock.patch.object(
+                calls, "_ready_prevalidation_hosts", return_value=set()))
             stack.enter_context(mock.patch.object(
                 calls, "wait_for_prevalidation_host",
                 return_value=(None, 3.0)))

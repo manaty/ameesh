@@ -1767,10 +1767,15 @@ def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
                 fallback = contract_fallback(prepared, params, head=head, base=base,
                                              deadline=deadline)
                 _require_selection_work(prepared.plan, params)
-            #: la ligne `waiting-host` est ce que l'adaptateur voit ; elle
-            #: meurt avec cet appel, jamais avec une durée en dur.
-            demand = _open_demand(db, lot, head, deadline=deadline,
-                                  window=declared_wait, hosts=declared, warn=warn)
+            #: la ligne `waiting-host` n'est écrite que si l'hôte est
+            #: réellement arrêté : c'est la cause de réveil, pas un état du gel.
+            #: Elle meurt avec cet appel, jamais avec une durée en dur.
+            ready = _ready_prevalidation_hosts(db, declared)
+            demand = None
+            if ready is not None and not ready and declared_wait > 0:
+                demand = _open_demand(db, lot, head, deadline=deadline,
+                                      window=declared_wait, hosts=declared,
+                                      warn=warn)
             #: sans ligne `waiting-host`, aucun réveil ne peut venir : attendre
             #: un hôte endormi ne ferait que consommer la borne de l'appelant.
             host_wait = 0.0

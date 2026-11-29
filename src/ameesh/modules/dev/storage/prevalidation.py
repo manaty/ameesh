@@ -78,22 +78,25 @@ class PrevalidationReports(DevDomain, interface.PrevalidationReports):
         head = str(head_sha or "")
         if lot <= 0 or not head:
             raise ValueError("demande sans clé (lot, tête): %r" % (work_item_id,))
-        payload = {"lot": lot, "sha": head,
-                   "waiting_until": float(waiting_until),
-                   "hosts": [str(host) for host in hosts or ()]}
+        named = [str(host) for host in hosts or ()]
+        payload = {"schema": "ameesh-prevalidation/1",
+                   "host": named[0] if named else "",
+                   "waiting_until": float(waiting_until)}
+        causes = ["hôte de prévalidation arrêté : attente"]
         self.db.execute(
             """
             INSERT INTO prevalidation_reports
                 (work_item_id, head_sha, base_sha, card_commit, schema, outcome, ok,
                  causes, report)
             VALUES (%s, %s, '', '', 'ameesh-prevalidation/1', 'waiting-host', false,
-                    '[]'::jsonb, %s::jsonb)
+                    %s::jsonb, %s::jsonb)
             ON CONFLICT (work_item_id, head_sha) DO UPDATE
-               SET outcome = 'waiting-host', ok = false, causes = '[]'::jsonb,
+               SET outcome = 'waiting-host', ok = false, causes = excluded.causes,
                    report = excluded.report, recorded_at = now()
                WHERE prevalidation_reports.outcome = 'waiting-host'
             """,
-            (lot, head, json.dumps(payload, ensure_ascii=False, sort_keys=True)))
+            (lot, head, json.dumps(causes, ensure_ascii=False),
+             json.dumps(payload, ensure_ascii=False, sort_keys=True)))
 
     def close_demand(self, work_item_id: int, head_sha: str) -> None:
         """#8537 : lève la demande `waiting-host` ; un rapport final n'est jamais touché."""
