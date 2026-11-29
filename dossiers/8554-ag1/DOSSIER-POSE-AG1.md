@@ -1,4 +1,4 @@
-# #8554 — préparation d'AG1 (ameesh-agents-1, 78.232.56.22) pour l'adaptateur VM — v3, AUCUN GESTE
+# #8554 — préparation d'AG1 (ameesh-agents-1, 78.232.56.22) pour l'adaptateur VM — v3.2, AUCUN GESTE
 
 ## Résumé de relecture (pour ameesh-cx2 et mty-amh-impl-03)
 
@@ -8,16 +8,16 @@
   - **Temps 2** : la partie hub H1-H5, posée une seule fois, en forme finale, après #8557 actif en staging et `/opt/ameesh/src` du hub à jour. Le script vérifie que `mode-veille.sh` connaît `--pour`.
   - R1 bloque l'activation, pas la préparation.
 - **Réplique.** `replica: true`. Les argv distants sont **exacts** : `entrer ameesh-agents-1` et `sortir ameesh-agents-1`. Ils passent par une clé forcée vers le compte `vm-veille`, avec un sudoers sur ces deux argv. L'enveloppeur appelle `mode-veille.sh entrer --pour ameesh-agents-1` (#8557 : pas de modification de la liste si AG2 est en flux et rattrapée ; aucune attente des tours du mesh) ou `sortir`. `standby_timeout_s` = 90, à poser à l'activation.
-- **Base (R2).** vm_probe va **directement** au PostgreSQL du hub, 10.78.0.10:5432, en hostssl SCRAM. Il n'y a pas de PgBouncer. H6(b) (`hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256` puis `reload`) n'est posé que si `releve-hub` ne trouve pas `hostssl ameesh all 10.78.0.0/24 scram-sha-256`. Le passfile est réécrit pour 10.78.0.10:5432 ; le test `pooling` devient optionnel.
+- **Base (R2).** vm_probe va **directement** au PostgreSQL du hub, 10.78.0.10:5432, en hostssl SCRAM. Il n'y a pas de PgBouncer. H6(b) (`hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256` puis `reload`) n'est posé que si la **règle effective** pour vm_probe@ameesh depuis 10.78.0.11 en SSL n'est pas SCRAM. `releve-hub` la lit dans `pg_hba_file_rules` : c'est la première règle candidate dans l'ordre réel, includes compris (v3.2, avis cx2). Le passfile est réécrit pour 10.78.0.10:5432 ; le test `pooling` devient optionnel.
 - **Liste synchrone (R4).** Valeur attendue : `ANY 1 ("ameesh-agents-1", "ameesh-agents-2")`. La valeur vive et `application_name` font foi. Un écart = STOP et note au lot.
 - **R5.** La route root vers le hub est nommée par la décision qui cite #8554. #7314 n'est jamais utilisé.
 - **À juger.**
   - L'enveloppeur H2 suppose que `sortir` ne prend pas `--pour` ; c'est à aligner sur la syntaxe finale de #8557.
-  - Les contrôles de `hub-pg-hba` (`pg_hba_file_rules`, restauration si le fichier est invalide).
+  - Les contrôles de `hub-pg-hba` (v3.2) : insertion avant la première règle concurrente, règle effective vérifiée après `reload` (sinon restauration), retour qui ne retire que les deux lignes de #8554.
   - La réécriture du passfile.
   - Le test `veille` : seul `sortir ameesh-agents-1` hors veille est lancé, puis neuf refus attendus.
 
-Bureau (BG), 29/11, v1 ~15:30Z, v2 ~15:45Z. Rédigé sans aucune commande distante, root, sudo, docker ni courrier.
+Bureau (BG), 29/11, v1 ~15:30Z, v2 ~15:45Z, v3.2 ~17:30Z (H6 selon l'avis cx2 v3). Rédigé sans aucune commande distante, root, sudo, docker ni courrier.
 Code de référence **M = 92b8c24033da676d851cdf3ba09c146479bf3456**. README `deploy/vm-adapter` et `deploy/serveur/replication` lus à ce SHA.
 
 ## 1. Écarts à lever EN LECTURE avant la pose
@@ -85,11 +85,13 @@ Gestes :
   - drop-in `55-ameesh-vm-veille.conf` ;
   - `sshd -T` identique avant et après pour root et postgres ;
   - `reload ssh` sous session tenue.
-- **H6(b)** *(temps 1, seulement si la ligne 10.78.0.0/24 manque)* Partie `hub-pg-hba` :
-  - copier `pg_hba.conf`, puis ajouter `hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256` ;
+- **H6(b)** *(temps 1, seulement si la règle effective n'est pas SCRAM)* Partie `hub-pg-hba` :
+  - préalables : primaire, `hba_file` = `/etc/postgresql/17/main/pg_hba.conf`, ligne vm_probe absente. Règle effective lue dans `pg_hba_file_rules` (première règle `host`/`hostssl` candidate). STOP si la correspondance n'est pas décidable (nom d'hôte, samenet, mot-clé de base) ou si la règle concurrente vient d'un fichier inclus ;
+  - copier `pg_hba.conf`, puis insérer le commentaire et `hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256` **avant** la ligne de la règle concurrente (en fin de fichier s'il n'y en a aucune) ;
   - si `pg_hba_file_rules` est en erreur : restaurer, sans recharger ;
-  - sinon `pg_ctlcluster 17 main reload`, puis vérifier la règle ;
-  - inverse : `retour … hub-pg-hba` (restauration seulement si le fichier n'a pas changé depuis).
+  - sinon `pg_ctlcluster 17 main reload`. La règle effective doit alors être H6, sinon restaurer et recharger ;
+  - preuve réelle : `tests ag1` (connexion vm_probe depuis AG1 en SSL, refus sans SSL) ;
+  - inverse : `retour … hub-pg-hba` retire **seulement** les deux lignes de #8554 (présentes une fois, consécutives). Les autres changements du fichier sont conservés. Puis `reload` et contrôle que la règle n'est plus chargée.
 
 Préalables supplémentaires du temps 2 : `mode-veille.sh` connaît `--pour`, et `/opt/ameesh/src` contient #8557 (`SHA_8557` facultatif, vérifié par `merge-base`).
 
@@ -112,7 +114,7 @@ En **root BG** (décision, trace `bg-docker-trace`) :
 2. Décision owner (§7). Elle nomme la route root du hub.
 3. `cle --apply`, puis `ag1` à blanc et `passfile-de-ag3` à blanc.
 4. `ag1 --apply` (G1-G7, G9, G10 ; G4 si besoin).
-5. `hub-pg-hba --apply`, **seulement si** le relevé signale la ligne /24 absente.
+5. `hub-pg-hba --apply`, **seulement si** le relevé dit « H6(b) requis » (règle effective non SCRAM ou absente).
 6. `passfile-de-ag3 --apply <TS>` (G8). `tests --apply pooling` est optionnel.
 7. `sudo … bg --apply` (B1-B3, avec `FP_HUB` et `HUB_DEST` relevés ; la clé `hub_vm-veille` est déjà posée sur BG).
 8. `tests --apply fin`.
@@ -147,7 +149,7 @@ En **root BG** (décision, trace `bg-docker-trace`) :
    - compte et `/opt` retirés ;
    - `reload ssh` sous session tenue.
 3. **Hub (root)** : seulement si la veille est `mode=actif`. Sinon STOP et `sortir` d'abord. Retirer H5 (`sshd -t`), H4 (`visudo -c`), H3, H2 et H1, puis `reload ssh` sous session tenue.
-4. **H6(b)**, s'il a été posé : `retour … hub-pg-hba <TS>` restaure le `pg_hba` d'avant, seulement si le fichier vivant = avant + les deux lignes de #8554, puis `reload`.
+4. **H6(b)**, s'il a été posé : `retour … hub-pg-hba <TS>` retire seulement les deux lignes de #8554, sans écraser les changements ultérieurs, puis `reload`.
 
 ## 6. Tests
 

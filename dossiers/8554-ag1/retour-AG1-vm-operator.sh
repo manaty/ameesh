@@ -116,15 +116,23 @@ EOS
   RH <<<'true' && echo "root@hub OK après retour" || echo "ALERTE : root hub KO après reload (session tenue PID $HOLD)"
   kill "$HOLD" 2>/dev/null || true
   ;;
-hub-pg-hba)   # inverse de H6(b) : restaure pg_hba.conf d'avant SEULEMENT si le fichier vivant = avant + les 2 lignes de #8554
+hub-pg-hba)   # inverse de H6(b) : retire SEULEMENT les 2 lignes de #8554 (commentaire + règle, consécutives,
+              # chacune présente une fois) ; tout autre changement ultérieur du fichier est conservé (avis cx2 v3).
   [ -n "${HUB_SSH:-}" ] || stop "HUB_SSH requis"
   { printf 'set -- %q %q\n' "/root/ameesh-operator-8554-HBA-$TS" "$APPLY"; cat <<'EOS'; } | $HUB_SSH bash -s
 set -euo pipefail; OPS=$1; APPLY=$2; HBA=/etc/postgresql/17/main/pg_hba.conf
-[ -f "$OPS/pg_hba.conf.avant" ] || { echo "reçu H6 absent"; exit 1; }
-{ cat "$OPS/pg_hba.conf.avant"; printf '%s\n' '# #8554 H6(b) : vm_probe depuis AG1 seulement (adaptateur VM)' 'hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256'; } | cmp -s - "$HBA" \
-  || { echo "pg_hba a changé depuis H6 : STOP, retrait manuel de la seule ligne #8554"; exit 1; }
-[ "$APPLY" = 1 ] || { echo "(à blanc) restaurerait pg_hba d'avant H6"; exit 0; }
-cp -p "$OPS/pg_hba.conf.avant" "$HBA"; pg_ctlcluster 17 main reload; echo "H6 retiré, pg_hba rechargé"
+P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1"; }
+C='# #8554 H6(b) : vm_probe depuis AG1 seulement (adaptateur VM)'; R='hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256'
+[ -d "$OPS" ] || { echo "reçu H6 absent"; exit 1; }
+[ "$(grep -cxF "$C" "$HBA")" = 1 ] && [ "$(grep -cxF "$R" "$HBA")" = 1 ] || { echo "lignes #8554 absentes ou en double : STOP, lecture humaine"; exit 1; }
+nc=$(grep -nxF "$C" "$HBA" | cut -d: -f1); nr=$(grep -nxF "$R" "$HBA" | cut -d: -f1)
+[ $((nc + 1)) = "$nr" ] || { echo "lignes #8554 non consécutives : STOP, lecture humaine"; exit 1; }
+[ "$APPLY" = 1 ] || { echo "(à blanc) retirerait les lignes $nc-$nr de $HBA, rien d'autre"; exit 0; }
+cp -p "$HBA" "$OPS/pg_hba.conf.avant-retour"
+awk -v a="$nc" -v b="$nr" 'NR!=a && NR!=b' "$OPS/pg_hba.conf.avant-retour" > "$OPS/pg_hba.conf.retour"; cat "$OPS/pg_hba.conf.retour" > "$HBA"
+[ "$(P 'select count(*) from pg_hba_file_rules where error is not null')" = 0 ] || { cp -p "$OPS/pg_hba.conf.avant-retour" "$HBA"; echo "pg_hba invalide : remis, rien rechargé"; exit 1; }
+pg_ctlcluster 17 main reload
+[ "$(P "select count(*) from pg_hba_file_rules where 'vm_probe' = any(user_name) and address = '10.78.0.11'")" = 0 ] && echo "H6 retiré (2 lignes), pg_hba rechargé" || echo "ALERTE : règle H6 encore chargée"
 EOS
   ;;
 *) stop "partie inconnue";;

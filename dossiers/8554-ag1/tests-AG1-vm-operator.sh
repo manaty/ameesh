@@ -93,6 +93,9 @@ SQL
   echo "$res" | grep -q '^qui|vm_probe$' && echo "OK   connexion vm_probe depuis AG1" || { echo "ECHEC connexion vm_probe : $res"; ECHEC=1; }
   echo "$res" | grep -q '^porte_ag1|0$' && echo "OK   aucune porte fermée AG1 (justifie quiesce/runners rc 1)" || { echo "ECHEC porte AG1 : $res"; ECHEC=1; }
   echo "$res" | grep -q 'mailbox=refus' && echo "OK   agent_mailbox refusé à vm_probe" || { echo "ECHEC agent_mailbox"; ECHEC=1; }
+  # Refus attendu (avis cx2 v3) : même DSN sans SSL → aucune règle « host »/« hostssl » SCRAM ne doit l'accepter.
+  nossl=$(ssh -F none -o BatchMode=yes "root@$AG1" "runuser -u vm-operator -- psql \"\$(python3 -I -c 'import json;print(json.load(open(\"/etc/ameesh-vm-adapter/remote-database.json\"))[\"dsn\"])') sslmode=disable connect_timeout=10\" -X -At -c 'select 1'" 2>&1)
+  [ "$nossl" != 1 ] && echo "OK   vm_probe sans SSL refusé ($(echo "$nossl" | grep -o 'no pg_hba.conf entry\|rejects connection\|FATAL.*' | head -1))" || { echo "ECHEC vm_probe accepté SANS SSL"; ECHEC=1; }
   ;;
 boot)
   # README étape 5 : preuve SOUS le compte réellement utilisé par previous_boot, sans root ni sudo.

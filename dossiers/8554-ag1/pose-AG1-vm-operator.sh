@@ -45,6 +45,18 @@ stop() { echo "STOP: $*" >&2; exit 2; }
 R1() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG1" bash -s -- "$@"; }
 R3() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG3" bash -s -- "$@"; }
 # Les pièces locales doivent correspondre à SHA256SUMS (relu, figé).
+# Règle pg_hba EFFECTIVE pour vm_probe@ameesh depuis 10.78.0.11 en SSL (avis cx2 v3) : première règle
+# candidate de pg_hba_file_rules (ordre réel, includes compris). sur=f = correspondance non décidable ici
+# (nom d'hôte, samenet/samehost, mot-clé de base) → STOP et lecture humaine.
+REGLE_SQL="select rule_number||'|'||file_name||'|'||line_number||'|'||type||'|'||coalesce(address,'')||'|'||auth_method||'|'||case when sur then 't' else 'f' end
+from (select r.*, (address = 'all' or address ~ '^[0-9.]+\$') and not (database && array['samerole','samegroup','sameuser']) as sur
+  from pg_hba_file_rules r where error is null and type in ('host','hostssl')
+   and (database && array['all','ameesh','samerole','samegroup','sameuser'])
+   and (user_name && array['all','vm_probe'] or exists (select 1 from unnest(user_name) u where u like '+%'
+        and pg_has_role('vm_probe', substr(u,2), 'member')))
+   and (address is null or address !~ '^[0-9.]+\$' or address = 'all'
+        or ('10.78.0.11'::inet & coalesce(netmask,'255.255.255.255')::inet) = (address::inet & coalesce(netmask,'255.255.255.255')::inet))
+ ) c order by rule_number limit 1"
 RH() { [ -n "${HUB_SSH:-}" ] || stop "HUB_SSH (route root hub de la décision #8554) non fourni"
   { printf 'set -- '; printf '%q ' "$@"; printf '\n'; cat; } | $HUB_SSH bash -s; }
 verifie_pieces() { (cd "$ICI" && grep -E ' (cible-ameesh-agents-1\.json|enrollment-entree-ag1\.candidat\.json)$' SHA256SUMS | sha256sum -c --quiet -) || stop "pièce ≠ SHA256SUMS"; }
@@ -360,8 +372,8 @@ echo "passfile posé sur AG1 pour $DB_HOST:$DB_PORT (valeur jamais affichée ni 
 ;;
 # ---------------------------------------------------------------------------------------------------
 releve-hub)   # E3/E9/E14 : lecture seule sur le hub (route root de la décision), jamais d'effet.
-RH "$MV" "$VLOGIN" <<'EOS'
-set -u; MV=$1; L=$2; P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
+RH "$MV" "$VLOGIN" "$REGLE_SQL" <<'EOS'
+set -u; MV=$1; L=$2; REGLE_SQL=$3; P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
 echo "== hub : $(hostname) ; wg0 $(ip -4 -o addr show wg0 2>/dev/null | awk '{print $4}') ; privé $(ip -4 -o addr | awk '/10\.78\./{print $4}' | tr '\n' ' ')"
 SSN=$(P 'show synchronous_standby_names'); ATT='ANY 1 ("ameesh-agents-1", "ameesh-agents-2")'
 echo "== E3 primaire : in_recovery=$(P 'select pg_is_in_recovery()') ; synchronous_standby_names=« $SSN » ; synchronous_commit=$(P 'show synchronous_commit')"
@@ -375,10 +387,13 @@ d=$(ls -1t /home/ameesh/sauvegardes/ameesh-*.dump 2>/dev/null | head -1); echo "
 echo "   conf.d : $(ls /etc/postgresql/17/main/conf.d/ 2>&1 | tr '\n' ' ') ; Patroni : $(systemctl is-active patroni 2>&1)"
 echo "== E9 écoute :5432/:6432 : $(ss -ltnpH '( sport = :5432 or sport = :6432 )' 2>/dev/null | awk '{print $4, $6}' | tr '\n' ' ')"
 echo "   PgBouncer sur le hub : $(systemctl list-units --all --no-legend '*pgbouncer*' 2>/dev/null | awk '{print $1,$3}' | tr '\n' ' ') $(pgrep -a pgbouncer | head -3 | tr '\n' ' ')"
-HBA=/etc/postgresql/17/main/pg_hba.conf
-if grep -qE '^[[:space:]]*hostssl[[:space:]]+ameesh[[:space:]]+all[[:space:]]+10\.78\.0\.0/24[[:space:]]+scram-sha-256[[:space:]]*$' $HBA; then
-  echo "   R2 : ligne « hostssl ameesh all 10.78.0.0/24 scram-sha-256 » présente → PAS de H6"
-else echo "   R2 : ligne 10.78.0.0/24 ABSENTE → H6(b) requis (partie hub-pg-hba)"; fi
+EFF=$(P "$REGLE_SQL"); echo "   R2 règle effective vm_probe@ameesh ← 10.78.0.11 (n°|fichier|ligne|type|adresse|auth|sûr) : ${EFF:-AUCUNE}"
+case "$EFF" in
+  *'|hostssl|'*'|scram-sha-256|t'|*'|host|'*'|scram-sha-256|t') echo "   R2 : première règle = SCRAM → PAS de H6";;
+  '') echo "   R2 : aucune règle ne laisse passer vm_probe → H6(b) requis (partie hub-pg-hba)";;
+  *'|reject|'*|*'|t') echo "   R2 : première règle ≠ SCRAM ($EFF) → H6(b) requis, inséré AVANT elle (partie hub-pg-hba)";;
+  *) echo "   R2 : correspondance non décidable ($EFF) → STOP, lecture humaine, note au lot";;
+esac
 echo "   mode-veille.sh connaît --pour (#8557) : $(grep -q -- '--pour' "$MV" && echo oui || echo NON) ; /opt/ameesh/src : $(git -C /opt/ameesh/src log -1 --format='%h %cs' 2>/dev/null)"
 echo "   pg_hba (lignes vm_probe / 10.78 / all, sans secret) :"; grep -nE 'vm_probe|10\.78\.|^[^#]*[[:space:]]all[[:space:]]+all' /etc/postgresql/17/main/pg_hba.conf 2>/dev/null | sed 's/^/     /'
 echo "   rôle vm_probe : $(P "select rolname||' login='||rolcanlogin||' scram='||(rolpassword like 'SCRAM-SHA-256\$%') from pg_authid where rolname='vm_probe'")"
@@ -492,25 +507,42 @@ RH <<<'systemctl reload ssh; systemctl is-active ssh'
 RH <<<'true' && echo "root@hub OK après reload" || { echo "ALERTE root hub KO : session tenue PID $HOLD, retirer 55-ameesh-vm-veille.conf" >&2; wait "$HOLD"; exit 2; }
 kill "$HOLD" 2>/dev/null || true; echo "TS_HUB=$TS"
 ;;
-hub-pg-hba)   # H6(b) CONDITIONNEL (#238024) : seulement si la ligne « hostssl ameesh all 10.78.0.0/24 scram-sha-256 »
-              # manque sur le hub ; ajoute « hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256 » + reload.
-RH <<'EOS' || stop "H6 non applicable ou préalable faux"
-set -euo pipefail; HBA=/etc/postgresql/17/main/pg_hba.conf
-[ "$(runuser -u postgres -- psql -XAt -c 'select pg_is_in_recovery()')" = f ] || { echo "non primaire"; exit 1; }
-if grep -qE '^[[:space:]]*hostssl[[:space:]]+ameesh[[:space:]]+all[[:space:]]+10\.78\.0\.0/24[[:space:]]+scram-sha-256[[:space:]]*$' $HBA; then echo "ligne /24 présente : H6 inutile"; exit 1; fi
+hub-pg-hba)   # H6(b) CONDITIONNEL (#238024) : seulement si la règle EFFECTIVE pour vm_probe@ameesh ← 10.78.0.11
+              # n'est pas SCRAM. Ajoute « hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256 » AVANT la première
+              # règle concurrente (PostgreSQL applique la première qui correspond ; avis cx2 v3), puis reload.
+              # Après reload, la règle effective doit être la nôtre, sinon restauration + reload.
+RH "$REGLE_SQL" <<'EOS' || stop "H6 non applicable ou préalable faux"
+set -euo pipefail; REGLE_SQL=$1; HBA=/etc/postgresql/17/main/pg_hba.conf
+P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1"; }
+[ "$(P 'select pg_is_in_recovery()')" = f ] || { echo "non primaire"; exit 1; }
+[ "$(P 'show hba_file')" = "$HBA" ] || { echo "hba_file ≠ $HBA"; exit 1; }
 ! grep -qE '^[[:space:]]*hostssl[[:space:]]+ameesh[[:space:]]+vm_probe[[:space:]]+10\.78\.0\.11/32' $HBA || { echo "ligne vm_probe déjà présente"; exit 1; }
-echo "H6 applicable"
+EFF=$(P "$REGLE_SQL"); echo "règle effective : ${EFF:-AUCUNE}"
+case "$EFF" in
+  *'|scram-sha-256|t') echo "première règle = SCRAM : H6 inutile"; exit 1;;
+  ''|*'|t') ;;
+  *) echo "correspondance non décidable : lecture humaine"; exit 1;;
+esac
+[ -z "$EFF" ] || [ "$(echo "$EFF" | cut -d'|' -f2)" = "$HBA" ] || { echo "règle concurrente dans un fichier inclus : hors périmètre H6"; exit 1; }
+echo "H6 applicable (insertion avant la ligne $(echo "$EFF" | cut -d'|' -f3), ou en fin si aucune règle)"
 EOS
 [ $APPLY = 1 ] || { echo "(à blanc : aucun effet)"; exit 0; }
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-RH "/root/ameesh-operator-8554-HBA-$TS" <<'EOS'
-set -euo pipefail; OPS=$1; HBA=/etc/postgresql/17/main/pg_hba.conf; umask 077; install -d -m 700 "$OPS"
+RH "/root/ameesh-operator-8554-HBA-$TS" "$REGLE_SQL" <<'EOS'
+set -euo pipefail; OPS=$1; REGLE_SQL=$2; HBA=/etc/postgresql/17/main/pg_hba.conf; umask 077; install -d -m 700 "$OPS"
+P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1"; }
+C='# #8554 H6(b) : vm_probe depuis AG1 seulement (adaptateur VM)'; R='hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256'
 cp -p "$HBA" "$OPS/pg_hba.conf.avant"
-printf '%s\n' '# #8554 H6(b) : vm_probe depuis AG1 seulement (adaptateur VM)' 'hostssl ameesh vm_probe 10.78.0.11/32 scram-sha-256' >> "$HBA"
-runuser -u postgres -- psql -XAt -c "select count(*) from pg_hba_file_rules where error is not null" | grep -qx 0 \
-  || { cp -p "$OPS/pg_hba.conf.avant" "$HBA"; echo "pg_hba invalide : restauré, rien rechargé"; exit 1; }
+EFF=$(P "$REGLE_SQL"); N=$(echo "$EFF" | cut -s -d'|' -f3)
+if [ -n "$N" ]; then awk -v n="$N" -v c="$C" -v r="$R" 'NR==n{print c; print r} {print}' "$OPS/pg_hba.conf.avant" > "$OPS/pg_hba.conf.neuf"
+else { cat "$OPS/pg_hba.conf.avant"; printf '%s\n' "$C" "$R"; } > "$OPS/pg_hba.conf.neuf"; fi
+cat "$OPS/pg_hba.conf.neuf" > "$HBA"
+restaure() { cp -p "$OPS/pg_hba.conf.avant" "$HBA"; pg_ctlcluster 17 main reload; echo "$1 : pg_hba restauré"; exit 1; }
+[ "$(P 'select count(*) from pg_hba_file_rules where error is not null')" = 0 ] || { cp -p "$OPS/pg_hba.conf.avant" "$HBA"; echo "pg_hba invalide : restauré, rien rechargé"; exit 1; }
 pg_ctlcluster 17 main reload
-runuser -u postgres -- psql -XAt -c "select count(*) from pg_hba_file_rules where 'vm_probe' = any(user_name) and address='10.78.0.11'" | grep -qx 1 && echo "H6 posé (reçu $OPS ; retour : cp -p $OPS/pg_hba.conf.avant $HBA && pg_ctlcluster 17 main reload)"
+APRES=$(P "$REGLE_SQL"); echo "règle effective après : $APRES"
+case "$APRES" in *"|$HBA|"*'|hostssl|10.78.0.11|scram-sha-256|t') ;; *) restaure "la règle effective n'est pas H6";; esac
+echo "H6 posé (reçu $OPS ; retour : retour-AG1-vm-operator.sh hub-pg-hba $TS)"
 EOS
 ;;
 *) stop "partie inconnue : $PARTIE";;
