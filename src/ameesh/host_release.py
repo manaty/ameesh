@@ -48,6 +48,7 @@ at every pass.
 """
 from __future__ import annotations
 
+import functools
 import os
 import shlex
 import subprocess
@@ -136,6 +137,145 @@ def _canon_read(cfg):
             continue
         out.append(canon)
     return out, unknown
+
+
+#: #8537 : prévalidation due — un gel vivant sans rapport sur sa tête, assez
+#: récent pour la borne du canon, réveille l'hôte que le canon lui donne.
+@functools.lru_cache(maxsize=256)
+def _prevalidation_block_at(repo: str, commit: str, project: str):
+    """Un canon relu à son commit exact -> ``("block", (hôtes, délai))`` ou
+    ``("absent",)``.
+
+    Une lecture impossible **lève** : `lru_cache` ne retient pas l'échec, donc
+    une panne passagère (dépôt en cours de synchronisation) ne condamne pas
+    l'hôte au doute jusqu'au prochain redémarrage. Aucun repli : un commit
+    mobile ou un projet sans bloc ne devinent rien.
+    """
+    from . import mechanics
+
+    document = mechanics.load(repo, commit, project)
+    block = getattr(document, "prevalidation", None)
+    if block is None:
+        return ("absent",)
+    return ("block", tuple(block.hosts or ()), int(block.timeout_seconds))
+
+
+def prevalidation_block(canons, project):
+    """#8537 : le bloc `prevalidation` effectif du projet, relu au canon.
+
+    Le premier canon lisible qui porte un bloc pour ce projet le donne, comme
+    `prevalidation_calls.parameters` ; le bloc du projet remplace le bloc
+    global en entier (le lecteur l'applique). Rend
+    ``{"state": "block", "hosts": (...), "timeout_seconds": n}``,
+    ``{"state": "absent"}`` quand les canons se lisent et ne soumettent pas ce
+    projet, ou ``{"state": "unknown", "reason": ...}`` au moindre doute (canon
+    illisible, source sans commit exact) : un doute ne réveille pas et
+    interdit l'arrêt.
+    """
+    project = str(project or "").strip()
+    if not project:
+        return {"state": "unknown", "reason": "projet du lot illisible"}
+    errors: list[str] = []
+    for canon in canons or ():
+        for source in getattr(canon, "sources", ()) or ():
+            if (getattr(source, "mode", "") != "git"
+                    or not getattr(source, "repo", "")
+                    or not getattr(source, "commit", "")):
+                errors.append("%s: source de canon sans commit exact"
+                              % (getattr(canon, "root", "") or "canon"))
+                continue
+            if getattr(source, "prefix", ""):
+                errors.append("%s: canon sous un sous-répertoire"
+                              % getattr(source, "repo", ""))
+                continue
+            try:
+                found = _prevalidation_block_at(
+                    str(source.repo), str(source.commit), project)
+            except Exception as exc:  # noqa: BLE001 - un canon illisible ne prouve rien
+                errors.append("%s@%s: %s: %s" % (
+                    source.repo, str(source.commit)[:12],
+                    type(exc).__name__, str(exc)[:200]))
+                continue
+            if found[0] == "block":
+                return {"state": "block", "hosts": found[1],
+                        "timeout_seconds": found[2]}
+    if errors:
+        return {"state": "unknown", "reason": "; ".join(errors[:4])}
+    return {"state": "absent"}
+
+
+def prevalidation_wake_evidence(cfg, db, host, *, now, canons=None,
+                                limit: int = 100):
+    """#8537 : une demande de prévalidation vivante attend-elle `host` ?
+
+    La demande est matérialisée par l'appel du gel (`open_demand`, ligne
+    `waiting-host`), qui la lève à sa sortie quelle que soit l'issue : sans
+    appelant, pas de demande, donc pas de réveil. `due_demands` ne rend que
+    les lignes `waiting-host` non expirées d'un lot encore en `qa`, sur sa
+    tête encore gelée (`waiting_until`, l'échéance réelle de l'appelant,
+    jamais une durée en dur) ; une demande interrompue expire à cette
+    échéance. Reste à vérifier que `host` est bien l'hôte que le bloc
+    `prevalidation` effectif du projet déclare.
+
+    Lecture seule, jamais fatale : un stockage ou un canon illisible est
+    ``unknown`` — pas de réveil, arrêt interdit (règle de #8031) ; un domaine
+    absent est ``inert`` (l'exécuteur médié) ; rien de dû est ``idle`` ; une
+    demande due est ``waiting``, la plus proche échéance nommée.
+    """
+    try:
+        store = storage.of(db)
+        domain = getattr(store, "prevalidation", None)
+        if domain is None:
+            return {"state": "inert"}
+        rows = domain.due_demands(float(now), limit=int(limit))
+        if not isinstance(rows, (list, tuple)):
+            raise TypeError("unreadable demand list")
+    except Exception as exc:  # noqa: BLE001 - le doute, jamais un crash
+        return {"state": "unknown", "reason": "prevalidation queue unreadable (%s)"
+                % type(exc).__name__}
+    if not rows:
+        return {"state": "idle"}
+    if canons is None:
+        canons, unknown = _canon_read(cfg)
+        if unknown:
+            return {"state": "unknown",
+                    "reason": "prevalidation canon unreadable"}
+    if not canons:
+        return {"state": "unknown", "reason": "no canon configured"}
+    blocks: dict[str, dict] = {}
+    unknown = False
+    due: list[dict] = []
+    for row in rows or ():
+        project = str(row.get("app") or "").strip()
+        head = str(row.get("head_sha") or "").strip().lower()
+        until = resources.finite_float(row.get("waiting_until"))
+        if not project or not head or until is None:
+            unknown = True
+            continue
+        if float(now) > until:
+            #: demande périmée (l'appelant a rendu la main) : sans effet.
+            continue
+        block = blocks.get(project)
+        if block is None:
+            block = prevalidation_block(canons, project)
+            blocks[project] = block
+        if block.get("state") == "unknown":
+            unknown = True
+            continue
+        if block.get("state") != "block":
+            continue
+        if host not in (block.get("hosts") or ()):
+            continue
+        due.append({"lot": int(row.get("work_item_id") or 0), "sha": head,
+                    "project": project, "waiting_until": until})
+    if due:
+        oldest = min(due, key=lambda item: (item["waiting_until"], item["lot"]))
+        return {"state": "waiting", "lot": oldest["lot"], "sha": oldest["sha"],
+                "project": oldest["project"], "waiting_until": oldest["waiting_until"]}
+    if unknown:
+        return {"state": "unknown",
+                "reason": "prevalidation due unreadable"}
+    return {"state": "idle"}
 
 
 def hook_for(cfg, canons, host, *, global_hook=True):
@@ -304,7 +444,8 @@ def auto_drain_blocker(footprint, control, *, hook, held=None):
 
 
 def release_blocker(control, listing, reading, *, footprint, cfg, now,
-                    adapter_wait=False, ci=None, release_roles=()):
+                    adapter_wait=False, ci=None, prevalidation=None,
+                    release_roles=()):
     """Why a draining host cannot yet be declared `idle-drained`, or None.
 
     `adapter_wait` (#5925) is only for the operator's already-queued release:
@@ -315,6 +456,10 @@ def release_blocker(control, listing, reading, *, footprint, cfg, now,
     waiting on the labels this host serves, or an unreadable/stale queue, keeps
     the host up: a VM is never stopped on a reading that cannot prove the CI
     queue empty.
+
+    `prevalidation` (#8537) is the same evidence for a freeze waiting for the
+    host's prevalidation: a due freeze keeps it up, and an unreadable reading
+    forbids the halt (doubt) without ever waking it.
     """
     if listing is None:
         return "agent activity unreadable"
@@ -359,6 +504,15 @@ def release_blocker(control, listing, reading, *, footprint, cfg, now,
             ", ".join(ci.get("labels") or ()), ci.get("repo") or "?")
     if ci and ci.get("state") == "unknown":
         return "CI queue unreadable: %s" % (ci.get("reason") or "no measurement")
+    # #8537: a live freeze without a report on its head is capacity evidence
+    # too; its reading is canon-derived, so an unreadable canon is doubt.
+    if prevalidation and prevalidation.get("state") == "waiting":
+        return "prevalidation due for #%s (%s)" % (
+            prevalidation.get("lot") or "?",
+            str(prevalidation.get("sha") or "?")[:12])
+    if prevalidation and prevalidation.get("state") == "unknown":
+        return "prevalidation due unreadable: %s" % (
+            prevalidation.get("reason") or "no measurement")
     return None
 
 
@@ -1080,10 +1234,14 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
     # so the return decision and the stop proof see the same evidence.
     ci = ci_wake_evidence(db, host, now=now,
                           released_ts=resources.finite_float(row.get("released_ts")))
+    #: #8537: same read once for the return decision and the stop proof.
+    prevalidation = prevalidation_wake_evidence(cfg, db, host, now=now,
+                                                canons=canons)
     need_return = (return_targets(row, listing, controls, known_hosts=known,
                                   holds=holds, startable=startable)
                    or row.get("return_requested_ts") is not None
-                   or ci.get("state") == "waiting")
+                   or ci.get("state") == "waiting"
+                   or prevalidation.get("state") == "waiting")
     reading = _fresh_reading(cfg, db, host, now=now,
                              after=row.get("requested_ts"))
     footprint = _host_footprint(cfg, db, canons, host, reading, listing,
@@ -1117,6 +1275,7 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
             release_roles = ()
         blocker = release_blocker(row, listing, reading,
                                   footprint=footprint, cfg=cfg, now=now, ci=ci,
+                                  prevalidation=prevalidation,
                                   release_roles=release_roles)
         if blocker is not None:
             return blocker

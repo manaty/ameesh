@@ -31,6 +31,7 @@ class HaltMailTest(unittest.TestCase):
         with mock.patch.object(vm.storage, 'of', return_value=store), \
              mock.patch.object(vm.host_release, '_canon_read', return_value=([object()], False)), \
              mock.patch.object(vm.host_release, 'ci_wake_evidence', return_value={'state': 'inert'}), \
+             mock.patch.object(vm.host_release, 'prevalidation_wake_evidence', return_value={'state': 'inert'}), \
              mock.patch.object(vm.host_idle, 'snapshot', side_effect=snapshot), \
              mock.patch.object(vm.host_lifecycle, 'critical_names', return_value=[]):
             return vm.stop_evidence(cfg, mock.Mock(), 'vm', control, now=now)

@@ -7317,6 +7317,37 @@ class PrevalidationReports(Domain):
         """Le rapport le plus récent du lot (toute tête), ou None."""
 
     @abc.abstractmethod
+    def open_demand(self, work_item_id: int, head_sha: str, *, waiting_until: float,
+                    hosts: Sequence[str] = ()) -> None:
+        """#8537 : arme la demande de prévalidation d'une tête gelée.
+
+        La ligne `(lot, tête)` porte `outcome='waiting-host'` et, dans
+        `report`, la borne absolue (`waiting_until`, epoch) et les hôtes
+        déclarés. Le gel l'arme juste avant d'attendre son hôte et la lève à
+        la sortie de l'appel, quelle que soit l'issue : aucune demande ne
+        survit à son appelant. Une demande dont le processus meurt sans la
+        lever expire à `waiting_until` et ne réveille plus. Le vrai rapport ou
+        un non concluant la remplace."""
+
+    @abc.abstractmethod
+    def close_demand(self, work_item_id: int, head_sha: str) -> None:
+        """#8537 : lève la demande de cette tête (une ligne `waiting-host` seulement).
+
+        Un rapport final déjà écrit (`record`) n'est jamais effacé : la levée
+        ne touche que l'état d'attente."""
+
+    @abc.abstractmethod
+    def due_demands(self, now: float, limit: int = 100) -> list[dict]:
+        """#8537 : les demandes vivantes, pour l'hôte qui doit les servir.
+
+        Rend ``work_item_id``, ``app``, ``head_sha`` et ``waiting_until`` des
+        lignes `waiting-host` d'un lot encore en `qa`, dont la tête est toujours la
+        tête gelée et dont la borne n'est pas passée. Une tête regelée depuis,
+        un lot sorti de la validation ou une demande expirée ne réveillent
+        plus. La borne vient de l'échéance réelle de l'appelant, jamais d'une
+        durée en dur."""
+
+    @abc.abstractmethod
     def failures_since(self, work_item_id: int, seconds: float,
                        limit: int = 500) -> list[dict]:
         """#7988 : les rapports non verts **des autres lots** écrits depuis

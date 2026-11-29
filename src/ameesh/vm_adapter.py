@@ -448,9 +448,9 @@ def run_probe(argv, timeout, *, pending=False):
 
 
 def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, target,
-             ci=None, startable=()):
+             ci=None, prevalidation=None, startable=()):
     """Only necessary capacity: immediate work, scheduled wake, CI queue,
-    or a startable unassigned lot (#8419)."""
+    a due prevalidation (#8537), or a startable unassigned lot (#8419)."""
     if host in holds:
         return False
     # #8031: a job the measured CI queue holds on labels this host's runners
@@ -458,6 +458,12 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     # `host_release.ci_wake_evidence`; `unknown` never wakes (it only forbids a
     # stop, see `stop_evidence`).
     if ci and ci.get('state') == 'waiting':
+        return True
+    # #8537: a live `waiting-host` demand waits for the host the canon names
+    # as its prevalidation host. `prevalidation` is the evidence read by
+    # `host_release.prevalidation_wake_evidence`; `unknown` never wakes (it
+    # only forbids a stop, like #8031).
+    if prevalidation and prevalidation.get('state') == 'waiting':
         return True
     # #7769: `admitted_hosts` is declarative and nullable (0029). A row outside
     # `canon sync` carries NULL, which `get` returns as-is: NULL means no
@@ -582,6 +588,10 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     # this VM's runners serve. A named lease or turn is reported first.
     ci = host_release.ci_wake_evidence(db, host, now=now,
                                        released_ts=control.get('released_ts'))
+    # #8537: a live `waiting-host` demand keeps this host up; an unreadable
+    # canon/read is doubt and refuses the halt, never a wake.
+    prevalidation = host_release.prevalidation_wake_evidence(
+        cfg, db, host, now=now, canons=canons)
     from . import release_progress
     try:
         release_roles, _ = release_progress.due_roles(
@@ -590,7 +600,9 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
         release_roles = ()
     reason = host_release.release_blocker(control, listing, reading,
                                           footprint=fp, cfg=cfg, now=now,
-                                          adapter_wait=True, ci=ci, release_roles=release_roles)
+                                          adapter_wait=True, ci=ci,
+                                          prevalidation=prevalidation,
+                                          release_roles=release_roles)
     if reason:
         # #7799: the R1 entry guard. `release_blocker` names the placed agents
         # whose lease is still live ("a lease is still held: <agents>"), so the
@@ -634,6 +646,17 @@ def ci_stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     if ci.get('state') != 'idle':
         raise Refused('CI queue unreadable: '
                       + (ci.get('reason') or 'no measurement'))
+    # #8537: a CI target listed as a prevalidation host obeys the same rule;
+    # otherwise this is inert. Doubt never opens the halt.
+    prevalidation = host_release.prevalidation_wake_evidence(
+        cfg, db, host, now=now, canons=canons)
+    if prevalidation.get('state') == 'waiting':
+        raise Refused('prevalidation due for #%s (%s)' % (
+            prevalidation.get('lot') or '?',
+            str(prevalidation.get('sha') or '?')[:12]))
+    if prevalidation.get('state') == 'unknown':
+        raise Refused('prevalidation due unreadable: '
+                      + (prevalidation.get('reason') or 'no measurement'))
     idle_since = max((value for value in (activity.get('last_busy_ts'), on_ts)
                       if isinstance(value, (int, float))), default=None)
     if quiet_s is not None and idle_since is None:
@@ -1057,8 +1080,13 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
         # a stopped CI VM; `unknown` is no wake (the halt refuses it later).
         ci = host_release.ci_wake_evidence(tx, host, now=now,
                                            released_ts=control.get('released_ts'))
+        # #8537: a live freeze without a report on its head wakes the host the
+        # canon gives its project, at the same rank as the CI queue.
+        prevalidation = host_release.prevalidation_wake_evidence(
+            cfg, tx, host, now=now)
         due = wake_due(host, control, listing, lots, controls, holds, now=now,
-                       horizon=delay, target=target, ci=ci, startable=startable)
+                       horizon=delay, target=target, ci=ci,
+                       prevalidation=prevalidation, startable=startable)
         if due or control.get('return_requested_ts') is not None or control['mode'] == 'returning':
             deadline = control.get('return_ts')
             deadline_only = (due and isinstance(deadline, (float, int))
@@ -1066,6 +1094,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                              and not wake_due(host, dict(control, return_ts=None), listing,
                                               lots, controls, holds, now=now,
                                               horizon=delay, target=target, ci=ci,
+                                              prevalidation=prevalidation,
                                               startable=startable))
             if deadline_only:
                 for row in q.pending_all(host):
