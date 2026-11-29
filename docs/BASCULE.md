@@ -1069,11 +1069,17 @@ The `installer` step follows the same practice.
    restarted **one by one**: the unit is stopped first (SIGTERM closes
    admission; the turn in progress drains), the safe point is proven (no
    process left, `MainPID=0`), then it is started. The wait is bounded
-   (#6537, as `vm.sh`, #6528): `ARRET_BORNE` (300 s) per unit, `ARRET_BUDGET`
-   (900 s) for the whole step, no longer `TimeoutStopSec` (35 min); past it,
-   a second SIGTERM to the main process stops the turn and puts its
-   instruction back, then, `ARRET_FORCE_BORNE` (60 s) later, SIGKILL to the
-   unit's group; the forced phases count against the budget too (#6536).
+   (#6537, as `vm.sh`, #6528): `ARRET_BORNE` (1800 s) per unit — the bound the
+   runner announces for its own drain (`AMEESH_DRAIN_SECONDS`, 1800 s by
+   default; #8513), and `ARRET_BUDGET` (0 by default: no extra cap; a positive
+   value caps the whole step), no longer `TimeoutStopSec` (35 min). The second
+   SIGTERM to the main process is sent only after that bound; a 300 s bound
+   used to cut turns the runner was still draining (28/11, two turns lost).
+   Past the bound, it stops the turn and puts its instruction back, then,
+   `ARRET_FORCE_BORNE` (60 s) later, SIGKILL to the
+   unit's group; when a cap is set, the forced phases count against it too
+   (#6536). A host that sets a different `AMEESH_DRAIN_SECONDS` must set
+   `ARRET_BORNE` at least that high (and keep `TimeoutStopSec` above).
    `inactive` proves the safe point; so does `failed` (SIGKILL,
    stop timeout) when the unit's cgroup is empty: that failure is then reset
    and the unit must be `inactive` again before it starts. A process left in

@@ -421,6 +421,13 @@ def stopped():
 if 'stop' in args:
     with (state / 'sequence.log').open('a') as f:
         f.write('stop %s\n' % name)
+    if scenario == 'tour-finit-dans-la-borne':
+        # #8513 : le tour se termine tout seul, lentement (2 s au banc) mais
+        # dans la borne annoncée (1800 s). Aucun second SIGTERM ne doit le
+        # couper.
+        time.sleep(2)
+        (state / ('stopped-' + name)).touch()
+        sys.exit(0)
     if scenario.startswith('tour-long'):
         # #6528 : un tour en cours retient l'arrêt au-delà de la borne ; le
         # `timeout` du script coupe ce client, le job d'arrêt reste en vol.
@@ -579,6 +586,25 @@ DATE = ('#!/bin/sh\n'
         '  exit 0\n'
         'fi\n'
         'exec %s "$@"\n') % (shutil.which('date') or '/bin/date')
+
+#: #8513 : `timeout` du stop d'unité. Le banc simule un tour qui se termine au
+#: bord de la borne annoncée : le client stop rend 0, aucun second signal ne
+#: doit suivre. La borne réellement accordée est consignée pour l'assertion
+#: (pas d'attente murale de 1800 s).
+TIMEOUT = ('#!/usr/bin/env python3\n'
+           'import os, sys\n'
+           'from pathlib import Path\n'
+           'state = Path(os.environ["FAKE_STATE"])\n'
+           'args = sys.argv[1:]\n'
+           'if len(args) >= 4 and args[1].endswith("systemctl") and "stop" in args:\n'
+           '    unit = args[-1]\n'
+           '    name = unit.split("@")[1].removesuffix(".service")\n'
+           '    with (state / "timeout-bound.log").open("a") as f:\n'
+           '        f.write(args[0] + "\\n")\n'
+           '    (state / ("stopped-" + name)).touch()\n'
+           '    sys.exit(0)\n'
+           'real = os.environ["REAL_TIMEOUT"]\n'
+           'os.execv(real, [real] + args)\n')
 
 
 class AgentHostTest(unittest.TestCase):
@@ -989,6 +1015,42 @@ class AgentHostTest(unittest.TestCase):
         seq = (self.state / 'sequence.log').read_text().splitlines()
         self.assertTrue([l for l in seq if l.startswith('stop ')], seq)
         self.assertEqual([l for l in seq if l.startswith('stop-non-borne ')], [])
+
+    def test_turn_that_ends_within_the_announced_bound_is_not_cut(self):
+        """#8513 : un stop lent (2 s au banc) qui finit dans la borne annoncée
+        par l'exécuteur (`AMEESH_DRAIN_SECONDS`, 1800 s) survit au redémarrage
+        roulant : le stop rend la main seul, aucun second SIGTERM, unité
+        redémarrée."""
+        p = self.run_vm(scenario='tour-finit-dans-la-borne')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        log = self.units()
+        self.assertIn('au plus 1800 s', p.stdout)
+        self.assertNotIn('--user kill ', log)
+        for name in ('dev8', 'dev9'):
+            unite = 'ameesh-runner-agent@%s.service' % name
+            self.assertIn('--user stop ' + unite, log)
+            self.assertIn('--user start ' + unite, log)
+            self.assertIn(name + ' : redémarré', p.stdout)
+        self.assertIn("budget d'arrêt sans plafond", p.stdout)
+
+    def test_stop_is_granted_the_announced_drain_bound(self):
+        """#8513 : le `timeout` qui borne le stop reçoit la borne annoncée par
+        l'exécuteur (1800 s), pas 300 s ; un tour qui finit à ce bord n'est pas
+        coupé par un second SIGTERM, et l'unité redémarre."""
+        real = shutil.which('timeout')
+        self.assertIsNotNone(real)
+        timeout = self.bin / 'timeout'
+        timeout.write_text(TIMEOUT)
+        timeout.chmod(0o755)
+        self.env['REAL_TIMEOUT'] = real
+        p = self.run_vm(scenario='lease')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        bounds = (self.state / 'timeout-bound.log').read_text().split()
+        self.assertEqual(bounds, ['1800', '1800'])
+        self.assertNotIn('--user kill ', self.units())
+        for name in ('dev8', 'dev9'):
+            self.assertIn(name + ' : redémarré', p.stdout)
+        self.assertIn("budget d'arrêt sans plafond", p.stdout)
 
     def test_long_turn_is_force_stopped_after_the_bound(self):
         """#6528 : un tour plus long que ARRET_BORNE ne retient plus la coupure
