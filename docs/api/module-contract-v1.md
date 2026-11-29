@@ -179,7 +179,7 @@ The object uses schema `ameesh-migrate-dry-run/1`:
 | `dry_run` | boolean, `true`. |
 | `additive_only` | boolean, the flag given. |
 | `pending` | array of core then module migrations not recorded as applied, in application order. Each entry: `module` (string, or `null` for the core), `version` (integer; module-local for a module migration), `label`, `checksum` (SHA-256 of the SQL file) and `non_additive` (array of reasons; empty when the migration only adds). |
-| `modified` | array of applied migrations whose recorded checksum differs from this code's. Each entry has the same fields plus `applied_checksum` (the recorded value). A non-empty array is exit `1`. |
+| `modified` | array of applied migrations whose recorded checksum differs from this code's. Each entry: `module`, `version`, `label`, `checksum`, `non_additive` (the reasons of this code's SQL file, computed as for `pending`) and `applied_checksum` (the recorded value). A non-empty array is exit `1`; `non_additive` describes the file, it does not add a pending refusal. |
 | `unknown` | array of database versions this code does not know: `module` (string or `null`) and `version`. Informational; it does not by itself change the exit code. |
 
 A consumer checks `schema` before reading and ignores unknown response fields.

@@ -1536,9 +1536,10 @@ class DryRunReport:
     """Inventaire en lecture seule d'un `migrate --dry-run --json` (#8339).
 
     `pending` garde l'ordre d'application (noyau puis modules) ; `modified`
-    porte l'empreinte enregistrée en base, pour nommer les deux côtés d'une
-    migration appliquée puis modifiée ; `unknown` liste les versions que cette
-    base a et que ce code ne connaît pas, noyau (`module` nul) ou module."""
+    porte l'empreinte enregistrée en base et les raisons non additives du
+    fichier courant, pour nommer les deux côtés d'une migration appliquée puis
+    modifiée ; `unknown` liste les versions que cette base a et que ce code ne
+    connaît pas, noyau (`module` nul) ou module."""
 
     pending: tuple[Migration, ...]
     modified: tuple[tuple[Migration, str], ...]
@@ -1559,6 +1560,7 @@ class DryRunReport:
             "modified": [
                 {"module": migration.module, "version": migration.version,
                  "label": migration.label, "checksum": migration.checksum,
+                 "non_additive": non_additive(migration),
                  "applied_checksum": applied}
                 for migration, applied in self.modified
             ],
