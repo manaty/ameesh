@@ -840,9 +840,39 @@ def _footprint_exact_release(named: Iterable[int],
     return max(stamps) if stamps else None
 
 
+def depends_transitively(edges: dict | None, item_id: int,
+                         target_id: int) -> bool:
+    """#8524 : `item_id` dépend-il de `target_id`, directement ou par une
+    chaîne de prérequis encore bloquants ?
+
+    `edges` est le graphe groupé de `work_dependencies.grouped` :
+    `{lot: [{blocker_id, blocking, …}]}`. Une arête dont le bloqueur est
+    fusionné (`blocking` faux) est satisfaite : elle ne transmet plus la
+    dépendance, et la chaîne s'arrête là (un prérequis fusionné ne fait plus
+    attendre son dépendant d'un prérequis à lui)."""
+    target = int(target_id)
+    if int(item_id) == target:
+        return False
+    seen = {int(item_id)}
+    stack = [int(item_id)]
+    while stack:
+        current = stack.pop()
+        for edge in (edges or {}).get(current, ()) or ():
+            if not edge.get("blocking", True):
+                continue
+            blocker = int(edge["blocker_id"])
+            if blocker == target:
+                return True
+            if blocker not in seen:
+                seen.add(blocker)
+                stack.append(blocker)
+    return False
+
+
 def footprint_blockers(item: dict, lots: Iterable[dict],
                        paths_by_lot: dict, policies: dict | None = None,
-                       declared: Iterable[int] = ()) -> list[dict]:
+                       declared: Iterable[int] = (),
+                       dependencies: dict | None = None) -> list[dict]:
     """Les lots qui retiennent `item` par la garde d'empreinte (#3185, #4561).
 
     Même règle que la garde d'attribution : un lot du même dépôt (`app`), qui
@@ -860,7 +890,14 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
     #7760 : `declared` nomme les bloquants dont `item` a déclaré la dépendance.
     Un occupant `validated` déclaré ne retient plus le DÉMARRAGE (il démarre
     sur sa tête gelée) ; il compte toujours dans le plafond de lots en vol,
-    et la fusion, elle, attend toujours sa fusion."""
+    et la fusion, elle, attend toujours sa fusion.
+
+    #8524 : `dependencies` (`{lot: [arêtes]}`) tranche le cycle
+    dépendance–empreinte. Un occupant qui dépend, même transitivement, du lot
+    retenu ne peut pas avancer avant lui : son empreinte ne retient donc pas
+    le démarrage (sinon A attend l'empreinte de B pendant que B attend A).
+    Il reste compté dans le plafond de lots en vol, qui est une limite de
+    dépôt et non un chevauchement de fichiers."""
     if str(item.get("state") or "") != lifecycle.REQUESTED:
         return []
     if str(item.get("assignee") or "").strip():
@@ -872,6 +909,7 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
     from . import work_footprints
 
     starts_on = {int(ident) for ident in declared or ()}
+    own_id = int(item["id"])
 
     policy = (policies or {}).get(app) or {}
     shared = policy.get("shared_paths") or ()
@@ -879,7 +917,7 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
     occupants = []
     for other in lots or ():
         other_id = int(other["id"])
-        if other_id == int(item["id"]):
+        if other_id == own_id:
             continue
         if str(other.get("app") or "").strip() != app:
             continue
@@ -898,6 +936,11 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
             # membres sont comptés chacun) ; un lot exempté n'occupe rien.
             continue
         occupants.append(row)
+        if dependencies and depends_transitively(dependencies, other_id, own_id):
+            # #8524 : le détenteur attend le lot retenu — son empreinte ne
+            # peut pas être libérée avant lui, elle ne le retient pas. Il
+            # reste dans `occupants` pour le plafond de lots en vol.
+            continue
         if state == lifecycle.VALIDATED and other_id in starts_on:
             # #7760 : la paire démarre sur la tête gelée du validé ; seule la
             # fusion l'attend encore.
