@@ -46,7 +46,6 @@ the tick transaction's 120 s idle timeout.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -253,9 +252,6 @@ def enrollment(value, *, local_host=None):
                     or not Path(argv[0]).is_absolute()):
                 raise Refused('fixed absolute operator commands required')
         ZoneInfo(target.get('timezone', 'UTC'))
-        for window in target.get('release_windows', []):
-            if not isinstance(window, str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', window):
-                raise Refused('invalid release window')
     return value
 
 
@@ -454,7 +450,7 @@ def run_probe(argv, timeout, *, pending=False):
 def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, target,
              ci=None, startable=()):
     """Only necessary capacity: immediate work, scheduled wake, CI queue,
-    enrolled release, or a startable unassigned lot (#8419)."""
+    or a startable unassigned lot (#8419)."""
     if host in holds:
         return False
     # #8031: a job the measured CI queue holds on labels this host's runners
@@ -481,18 +477,11 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
         return True
     if not eligible:
         return False
-    local = datetime.fromtimestamp(now, ZoneInfo(target.get('timezone', 'UTC')))
-    for window in target.get('release_windows', ()):
-        hour, minute = map(int, window.split(':'))
-        for offset in (0, 1):
-            when = (local + timedelta(days=offset)).replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if 0 <= when.timestamp() - now <= horizon:
-                return True
     deadline = control.get('return_ts')
     return isinstance(deadline, (float, int)) and deadline <= now + horizon
 
 
-def elected_wake_due(role, lots, *, now, horizon):
+def elected_wake_due(role, lots, *, now, horizon, release_due=False):
     """A role needs its executor for active mail or a scheduled lot."""
     if (role.get('retired_ts') is not None
             or role.get('releve') not in ('election', 'preference')
@@ -503,11 +492,11 @@ def elected_wake_due(role, lots, *, now, horizon):
                     and lot.get('state') not in host_idle.DONE
                     and isinstance(lot.get('wake_ts'), (int, float))
                     and lot['wake_ts'] <= now + horizon for lot in lots)
-    return bool(role.get('vm_wake_mail_id') or role.get('has_pending_prompt') or scheduled)
+    return bool(role.get('vm_wake_mail_id') or role.get('has_pending_prompt') or scheduled or release_due)
 
 
 def elected_wake_target(role, candidates, lots, targets, holds, *, now, horizon,
-                        stalled=(), open_hosts=()):
+                        stalled=(), open_hosts=(), release_due=False):
     """Choose one enrolled candidate for pending work on a lease-free role.
 
     A sleeping candidate has no fresh standing; its declared placement, not
@@ -517,7 +506,7 @@ def elected_wake_target(role, candidates, lots, targets, holds, *, now, horizon,
     election; waking a drained VM for it would pay for capacity the mesh
     already has.
     """
-    if not elected_wake_due(role, lots, now=now, horizon=horizon):
+    if not elected_wake_due(role, lots, now=now, horizon=horizon, release_due=release_due):
         return None
     if any(c.get('declared') and c.get('admitted') and c.get('ready')
            and c.get('host') in open_hosts for c in candidates):
@@ -593,9 +582,15 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     # this VM's runners serve. A named lease or turn is reported first.
     ci = host_release.ci_wake_evidence(db, host, now=now,
                                        released_ts=control.get('released_ts'))
+    from . import release_progress
+    try:
+        release_roles, _ = release_progress.due_roles(
+            cfg, db, now=now, horizon=max(float(cfg.idle_after_s), 600.0))
+    except Exception:
+        release_roles = ()
     reason = host_release.release_blocker(control, listing, reading,
                                           footprint=fp, cfg=cfg, now=now,
-                                          adapter_wait=True, ci=ci)
+                                          adapter_wait=True, ci=ci, release_roles=release_roles)
     if reason:
         # #7799: the R1 entry guard. `release_blocker` names the placed agents
         # whose lease is still live ("a lease is still held: <agents>"), so the
@@ -680,7 +675,7 @@ def settle_obsolete(db, host):
         (host,))
 
 
-def prepare_elected_wake(db, policy, host, listing, lots, controls, holds):
+def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *, release_roles=()):
     """Persist a role return before contacting the provider, even if it fails."""
     if host in holds:
         return
@@ -699,7 +694,9 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds):
         open_hosts = host_release._open_hosts(controls, known, holds)
         stalled = None
         for role in listing:
-            if not elected_wake_due(role, lots, now=now, horizon=policy['wake_delay_s']):
+            release_due = role.get('name') in release_roles
+            if not elected_wake_due(role, lots, now=now, horizon=policy['wake_delay_s'],
+                                    release_due=release_due):
                 continue
             status = election.status(tx, role['name'])
             if status.get('holder'):
@@ -708,7 +705,7 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds):
                 stalled = stalled_role_wakes(q, policy['targets'], controls, now=now)
             if elected_wake_target(role, status['candidates'], lots, policy['targets'], holds,
                                    now=now, horizon=policy['wake_delay_s'], stalled=stalled,
-                                   open_hosts=open_hosts) == host:
+                                   open_hosts=open_hosts, release_due=release_due) == host:
                 q.return_intent(host)
                 q.request(host, control['generation'], control['release_epoch'], 'busy')
                 scheduled = next((lot for lot in lots if lot.get('assignee') == role['name']
@@ -717,7 +714,8 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds):
                                   and lot['wake_ts'] <= now + policy['wake_delay_s']), None)
                 cause = ({'mail_id': role['vm_wake_mail_id']} if role.get('vm_wake_mail_id')
                          else {'prompt': True} if role.get('has_pending_prompt')
-                         else {'lot_id': scheduled.get('id')} if scheduled else {})
+                         else {'lot_id': scheduled.get('id')} if scheduled
+                         else {'release_cutoff': True} if release_due else {})
                 tx.execute("INSERT INTO ameesh_events(type,object,project,data) "
                            "VALUES ('vm.elected_wake',%s,%s,%s::jsonb)",
                            (host, role.get('project'), json.dumps(
@@ -959,9 +957,15 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
     if not control or control['mode'] not in ('draining', 'returning') or control['claims_open']:
         settle_obsolete(db, host)
         return 'inactive'
+    from . import release_progress
+    try:
+        release_roles, _unknown = release_progress.due_roles(
+            cfg, db, now=time.time(), horizon=policy['wake_delay_s'])
+    except Exception:
+        release_roles = ()
     prepare_elected_wake(db, policy, host, store.operations.listing(),
                          store.operations.open_lots_activity(None), controls,
-                         {h['host']: h for h in store.hosts.holds()})
+                         {h['host']: h for h in store.hosts.holds()}, release_roles=release_roles)
     # #8419: the unassigned startable lots are a wake cause; read them before
     # the lock (the native gate holds no work view open) and once for both
     # `wake_due` calls. Unreadable evidence is no wake (the next tick decides).

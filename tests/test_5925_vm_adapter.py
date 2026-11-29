@@ -182,15 +182,13 @@ class DecisionTest(unittest.TestCase):
         controls['ag1']['generation'] = 2
         self.assertEqual(vm.stalled_role_wakes(queue, ['ag1', 'ag2'], controls, now=1000), set())
 
-    def test_wake_before_lot_and_release_but_not_when_work_can_run_elsewhere(self):
+    def test_wake_before_lot_but_not_when_work_can_run_elsewhere(self):
         now = datetime(2026, 11, 5, 9, 45, tzinfo=timezone.utc).timestamp()  # Paris 10:45
         control = dict(host='burst', mode='draining')
         controls = {'burst': control}
         listing = [dict(name='agent', host='burst', admitted_hosts=['burst'], mode='execute', status='idle')]
         args = dict(now=now, horizon=900, target=TARGET)
-        self.assertTrue(vm.wake_due('burst', control, listing, [], controls, {}, **args))
-        target = dict(TARGET, release_windows=[])
-        args['target'] = target
+        self.assertFalse(vm.wake_due('burst', control, listing, [], controls, {}, **args))
         lots = [dict(assignee='agent', state='intake', wake_ts=now+899)]
         self.assertTrue(vm.wake_due('burst', control, listing, lots, controls, {}, **args))
         self.assertFalse(vm.wake_due('burst', control, listing, lots, controls, {'burst': {}}, **args))

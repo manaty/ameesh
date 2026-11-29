@@ -54,7 +54,8 @@ class WakeDueNullTest(unittest.TestCase):
         listing = [legacy_agent(),
                    dict(name='agent', host=HOST, admitted_hosts=[HOST],
                         mode='execute', status='idle')]
-        self.assertTrue(vm.wake_due(HOST, control, listing, [], controls, {}, **args))
+        lots = [dict(assignee='agent', state='intake', wake_ts=now + 899)]
+        self.assertTrue(vm.wake_due(HOST, control, listing, lots, controls, {}, **args))
 
     def test_null_does_not_break_the_shared_host_exclusion(self):
         now = datetime(2026, 11, 5, 9, 45, tzinfo=timezone.utc).timestamp()
