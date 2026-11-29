@@ -65,7 +65,7 @@ def ameesh() -> tuple[Workflow, ...]:
         event="push",
         called=".github/workflows/tests.yml",
         sources=((".github/workflows/paquet.yml", "fa502a79d4f696b82f77350fbac43b394983e38e"),
-                 (".github/workflows/tests.yml", "abcd04991f0f1ac9b07f7d6ad0349380bc6bf8cd"),
+                 (".github/workflows/tests.yml", "7228959e3572d40ee957e9a0a0743e1cd58937f9"),
                  ("scripts/test-plan.py", "09cc6ef857293ad7045a68829a812585e2bfa2d2"),
                  ("scripts/test-parts.py", "305c23ab2441463ff0bd2d2371f65793b16102c8"),
                  ("scripts/ci-flow.py", "c81e4aff4fcaf1b9ec9a75ba987b3beba50258c2"),
