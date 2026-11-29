@@ -261,7 +261,7 @@ jobs:
           # appelée dans un `if` désactive `errexit`, et le paquet ne doit pas
           # s'installer si les dépendances ont échoué.
           deps=( 'psutil>=5.9' 'psycopg[binary]>=3.1' 'cryptography>=41'
-                 'pyyaml>=6' 'coverage>=7.10' )
+                 'pyyaml>=6' 'coverage>=7.10' 'ruff==0.14.10' )
           installer() {
             python -m pip install --timeout 30 --retries 5 "${deps[@]}" &&
             python -m pip install --no-deps --timeout 30 --retries 5 -e .

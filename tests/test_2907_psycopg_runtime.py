@@ -54,7 +54,7 @@ class PsycopgCacheTest(unittest.TestCase):
         # installer de paquet ni lire le psycopg éventuellement présent du poste.
         with tempfile.TemporaryDirectory(prefix="psycopg-cache-") as tmp:
             root = pathlib.Path(tmp)
-            for name in ("cryptography", "psutil", "coverage", "yaml"):
+            for name in ("cryptography", "psutil", "coverage", "yaml", "ruff"):
                 (root / (name + ".py")).write_text("")
             for version, valid in (("3.1.7", False), ("3.2.0", True),
                                    ("3.2.13", True), ("3.10.0", True),
