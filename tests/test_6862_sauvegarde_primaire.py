@@ -36,7 +36,7 @@ class PrimaryDumpTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.config = pathlib.Path(self.tmp.name) / "config.json"
         self.config.write_text(json.dumps({"dsn": (
-            "host=10.78.0.11,10.78.0.12,10.78.0.10 dbname=ameesh user=ameesh "
+            "host=10.78.0.10,10.78.0.11,10.78.0.12 dbname=ameesh user=ameesh "
             "sslmode=require")}))
 
     def parameters(self, *argv):
@@ -49,7 +49,7 @@ class PrimaryDumpTest(unittest.TestCase):
     def test_primary_flag_requires_a_read_write_server(self):
         parameters = self.parameters("--primary")
         self.assertEqual(parameters["target_session_attrs"], "read-write")
-        self.assertEqual(parameters["host"], "10.78.0.11,10.78.0.12,10.78.0.10")
+        self.assertEqual(parameters["host"], "10.78.0.10,10.78.0.11,10.78.0.12")
 
     def test_without_the_flag_the_dsn_is_unchanged(self):
         self.assertNotIn("target_session_attrs", self.parameters())

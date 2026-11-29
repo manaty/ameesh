@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ameesh import mechanics, release_cutoff, staging_pending
+from ameesh import mechanics, release_cutoff, staging_executor, staging_pending
 from tests import canon_staging
 from tests.test_2448_release_cutoff import MECHANICS, ReleaseFixtureMixin, _paris
 
@@ -307,6 +307,74 @@ class WaitingTest(ReleaseFixtureMixin, unittest.TestCase):
             self.events.pop()
             report = staging_pending.inspect(self.cfg, None, self.project, now=_paris(22, 30))
             self.assertEqual(report["result"], "below-threshold")
+
+    def test_a_packet_merged_on_a_cutoff_landing_is_the_candidate(self):
+        """#8544: la CI push du merge court encore, son code est la tête PR verte.
+
+        La candidate ne retombe plus sur l'atterrissage précédent, qui ne
+        porte pas les correctifs fusionnés.
+        """
+        for ident in range(1, 4):
+            self.hold(ident, "hold: #3111 non actif")
+        rules = types.SimpleNamespace(staging=mechanics.Staging(3, 1200, 600),
+                                      next_cutoff=lambda now: _paris(23),
+                                      next_packet=lambda now: _paris(23))
+        with mock.patch.object(release_cutoff, "compiled_rules", return_value=(rules, None)), \
+             mock.patch.object(staging_pending, "active_hosts", return_value=self.active), \
+             mock.patch.object(release_cutoff, "commit_is_green", return_value=False), \
+             mock.patch.object(release_cutoff, "last_green", return_value=self.old), \
+             mock.patch.object(release_cutoff, "packet_release_green", return_value=True):
+            report = staging_pending.inspect(self.cfg, None, self.project,
+                                             now=_paris(22, 30))
+        self.assertEqual(report["candidate"], self.head)
+        self.assertTrue(report["candidate_ready"])
+
+    def test_an_in_flight_request_covering_the_fixes_is_not_actionable(self):
+        """#8544: la séquence en cours active déjà les correctifs attendus.
+
+        `submit` refuserait tant qu'elle tourne, et une fois finie plus rien
+        n'attend : l'alerte urgente ne doit pas réveiller le pilote. Une
+        requête qui ne contient pas les bloqueurs, bloquée ou périmée, ne
+        couvre rien.
+        """
+        for ident in range(1, 4):
+            self.hold(ident, "hold: #3111 non actif")
+        rules = types.SimpleNamespace(staging=mechanics.Staging(3, 1200, 600),
+                                      next_cutoff=lambda now: _paris(23),
+                                      next_packet=lambda now: _paris(23))
+        project = dataclasses.replace(self.project,
+                                      staging_executor="/tmp/executor-8544.json")
+        request = {"request": "05aa1949", "sha": self.head, "state": "running"}
+
+        def scan(latest):
+            with mock.patch.object(release_cutoff, "compiled_rules",
+                                   return_value=(rules, None)), \
+                 mock.patch.object(staging_pending, "active_hosts",
+                                   return_value=self.active), \
+                 mock.patch.object(release_cutoff, "commit_is_green",
+                                   return_value=True), \
+                 mock.patch.object(staging_executor, "settings",
+                                   return_value={"key": "staging:ameesh",
+                                                 "project": "ameesh"}), \
+                 mock.patch.object(staging_executor, "latest", return_value=latest):
+                return staging_pending.inspect(self.cfg, object(), project,
+                                               now=_paris(22, 30))
+
+        report = scan(request)
+        self.assertTrue(report["candidate_ready"])
+        self.assertEqual(report["staging_request"]["request"], "05aa1949")
+        self.assertFalse(staging_pending._actionable(report))
+        for label, latest in {
+                "older commit": {**request, "sha": self.old},
+                "pending expired": {**request, "state": "pending",
+                                    "deadline": 1},
+                "blocked": {**request, "blocked_reason": "CI red"},
+                "terminal": {**request, "state": "completed"},
+                "empty": None}.items():
+            with self.subTest(label):
+                report = scan(latest)
+                self.assertIsNone(report["staging_request"])
+                self.assertTrue(staging_pending._actionable(report))
 
     def test_apply_uses_lease_and_attests_the_fixes_not_the_waiters(self):
         self.st.work.land_lock = mock.Mock(return_value=7)

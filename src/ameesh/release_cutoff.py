@@ -1592,6 +1592,21 @@ def same_tree(repo: str, left: str, right: str) -> bool:
     return trees[0].stdout.strip() == trees[1].stdout.strip()
 
 
+def _packet_merge_head(repo: str, sha: str) -> str | None:
+    """The head a package merge integrated, before any tree comparison.
+
+    A package merge `M = merge(main, H)` names the packet branch's head as its
+    second parent. Only the merge subject and the parent count are read here;
+    `packet_head` then requires the same tree, `packet_release_head` a
+    release-only delta (#8544).
+    """
+    subject = _out(repo, "log", "-1", "--format=%s", sha)
+    if not _PACKAGE_MERGE.match(subject):
+        return None
+    parents = _out(repo, "rev-list", "--parents", "-n", "1", sha).split()
+    return parents[2] if len(parents) == 3 else None
+
+
 def packet_head(repo: str, sha: str) -> str | None:
     """The head a packet merge integrated, when the merge carries its tree.
 
@@ -1600,14 +1615,86 @@ def packet_head(repo: str, sha: str) -> str | None:
     then proves nothing about the merged content and no proof is inherited
     (#2692). A fast-forward has no merge commit (and its exact CI is H's).
     """
-    subject = _out(repo, "log", "-1", "--format=%s", sha)
-    if not _PACKAGE_MERGE.match(subject):
+    head = _packet_merge_head(repo, sha)
+    return head if head is not None and same_tree(repo, sha, head) else None
+
+
+def _clean_merge_tree(repo: str, target: str, head: str) -> str | None:
+    """The tree of the clean merge of `head` into `target`, or None (#8544).
+
+    `merge-tree --write-tree` writes the resulting tree object into a scratch
+    store: the release clone's object database is left untouched (L230), as
+    `verdict_carry` and `radar.trial_merge` do. The merge attributes are read
+    from the target's tree, as a merge into that branch would read them.
+    """
+    objects = _out(repo, "rev-parse", "--path-format=absolute", "--git-path",
+                   "objects")
+    if not objects:
         return None
-    parents = _out(repo, "rev-list", "--parents", "-n", "1", sha).split()
-    if len(parents) != 3:
+    scratch = tempfile.mkdtemp(prefix="ameesh-release-delta-")
+    try:
+        env = dict(os.environ, GIT_OBJECT_DIRECTORY=scratch,
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+        proc = _git(repo, "-c", "attr.tree=%s" % target, "merge-tree",
+                    "--write-tree", "--no-messages", target, head, env=env)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if proc.returncode:
         return None
-    head = parents[2]
-    return head if same_tree(repo, sha, head) else None
+    tree = (proc.stdout or "").strip()
+    return tree if re.fullmatch(r"[0-9a-f]{40}", tree) else None
+
+
+def packet_release_head(repo: str, sha: str) -> str | None:
+    """#8544: the PR head of a packet merge whose delta is only release content.
+
+    A packet composed before a cutoff landing and merged onto it carries the
+    landing's version and notes in its tree: `packet_head` refuses it (the
+    trees differ) and its own push CI is still running, so the staging
+    candidate used to fall back to the previous landing. The merged content is
+    still the green PR head plus release metadata. That is proved, not
+    assumed: every commit between the head and the merge must be a validated
+    cutoff landing (message and content, manaty/home#173 — the same predicate
+    the packet auto-merge uses), and the merge's tree must be exactly the
+    clean merge of that landing and the tested head. A conflict resolution or
+    an amended merge is therefore refused even when it only rewrites a file
+    the landing also touched (B of ameesh-cx2, #8544).
+
+    Read-only and incidental: the cutoff's own rule (`commit_is_green`,
+    `last_green`, `tree_green`) is unchanged. Returns the head, or None.
+    """
+    head = _packet_merge_head(repo, sha)
+    if head is None or same_tree(repo, sha, head):
+        return None
+    from . import packet_automerge
+    listing = _git(repo, "rev-list", "--parents", "%s..%s" % (head, sha))
+    if listing.returncode:
+        return None
+    found = False
+    for line in (listing.stdout or "").splitlines():
+        row = line.split()
+        if not row or row[0] == sha:
+            continue
+        if len(row) < 2 or not packet_automerge._cutoff_commit(repo, row[0]):
+            return None
+        found = True
+    parent = _out(repo, "rev-parse", "--verify", "%s^1" % sha)
+    if not found or not re.fullmatch(r"[0-9a-f]{40}", parent):
+        return None
+    expected = _clean_merge_tree(repo, parent, head)
+    own = _out(repo, "rev-parse", "--verify", "%s^{tree}" % sha)
+    return head if expected and expected == own else None
+
+
+def packet_release_green(repo: str, project: "ProjectRelease", sha: str) -> bool:
+    """#8544: a packet merge whose only delta over its green PR head is release.
+
+    The exact CI of the merge may still be running (a push run), but its code
+    is the head's: the PR head's own CI proves it, and the delta is the
+    validated release metadata of `packet_release_head`.
+    """
+    head = packet_release_head(repo, sha)
+    return head is not None and commit_is_green(repo, project, head)
 
 
 def _same_job(required: str, actual: str) -> bool:

@@ -19,6 +19,7 @@ from ameesh import work_lifecycle as lifecycle
 
 import datetime
 import json
+import os
 import re
 import sys
 import time
@@ -422,8 +423,52 @@ def _actionable(report) -> bool:
     window must leave room before the next cutoff or packet. In any other
     state `apply` returns at once — a cutoff or a packet is what moves the
     candidate — so the urgent alert would ask for an effectless gesture.
+    #8544: a staging request already under way on a commit carrying every
+    waiting fix is the same effectless gesture: `submit` would refuse while
+    it runs, and once it ends nothing is left waiting.
     """
-    return _ready(report) and bool(report.get("window_ok"))
+    return (_ready(report) and bool(report.get("window_ok"))
+            and not report.get("staging_request"))
+
+
+def _covering_request(report, project, db) -> dict | None:
+    """#8544: the pending/running staging request that already carries the fixes.
+
+    The urgent alert asks the pilot to stage a candidate; when an unfinished
+    request's commit contains every merged blocker of the report, that
+    sequence activates them and nothing waits once it ends. A blocked request
+    is an alarm, and one past its start deadline is never taken: neither
+    covers anything. Any unreadable input covers nothing — the alert stays
+    possible, never silenced by a diagnostic failure.
+    """
+    if db is None or not project.staging_executor or not report.get("waiting"):
+        return None
+    from . import release_cutoff as rc, staging_executor
+    try:
+        options = staging_executor.settings(
+            os.path.expanduser(project.staging_executor))
+        if options.get("project") != project.name:
+            return None
+        request = staging_executor.latest(db, options["key"])
+    except Exception:  # noqa: BLE001 - an unreadable request is not a proof
+        return None
+    if not isinstance(request, dict):
+        return None
+    sha = str(request.get("sha") or "").lower()
+    if (request.get("state") not in ("pending", "running")
+            or not _FULL_SHA.fullmatch(sha)
+            or str(request.get("blocked_reason") or "")
+            or staging_executor.start_expired(request)):
+        return None
+    for row in report["waiting"]:
+        blocker = str(row.get("sha") or "").lower()
+        if not _FULL_SHA.fullmatch(blocker):
+            return None
+        if rc._git(project.repo, "merge-base", "--is-ancestor",
+                   blocker, sha).returncode != 0:
+            return None
+    return {"request": request.get("request"), "sha": sha,
+            "state": request["state"]}
 
 
 def inspect(cfg, db, project, *, now: float) -> dict:
@@ -440,8 +485,13 @@ def inspect(cfg, db, project, *, now: float) -> dict:
     if report["result"] != "needed":
         return report
     head = rc.commit_of(project.repo, "%s/%s" % (project.remote, project.target))
-    candidate = head if rc.commit_is_green(project.repo, project, head) else rc.last_green(
-        project.repo, head, project)
+    # #8544: a packet merged on a cutoff landing has the landing's version and
+    # notes in its tree and its push CI still running. Its code is the green
+    # PR head's, so it is the candidate now; falling back to the landing
+    # (`last_green`) would stage a commit that misses the merged fixes.
+    green = (rc.commit_is_green(project.repo, project, head)
+             or rc.packet_release_green(project.repo, project, head))
+    candidate = head if green else rc.last_green(project.repo, head, project)
     report["candidate"] = candidate
     report.update(_window(rules, now))
     unresolved = []
@@ -459,6 +509,9 @@ def inspect(cfg, db, project, *, now: float) -> dict:
     report["candidate_unblocks"] = sorted(set(report["lots"]) - missing)
     report["candidate_ready"] = (len(report["candidate_unblocks"]) >= policy.waiting_lots_min
                                  and not unresolved)
+    # #8544: an unfinished request already carrying the blockers makes the
+    # urgent alert pointless; the report says which request, for the audit.
+    report["staging_request"] = _covering_request(report, project, db)
     return report
 
 
