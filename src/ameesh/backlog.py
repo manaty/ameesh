@@ -1840,13 +1840,14 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
             orchestras = []
     if lots:
         # #8384 : la prise automatique (L165) ne confie aucun lot d'équipe à un
-        # agent dont l'hôte a un adaptateur déclaré (une fenêtre peut s'ouvrir
-        # à toute heure, incident R1 v3 du 27/11) ou dont la sonde d'un retour
-        # fermé doit rester libre. Relecture désignée et courrier inchangés :
-        # la garde ne s'applique qu'au pool des lots d'équipe, jamais aux
-        # propositions.
+        # agent dont l'hôte à adaptateur est dans une fenêtre ouverte ou
+        # imminente (#8443 : drainage, retour fermé, retrait automatique dû ;
+        # incident R1 v3 du 27/11) ni à la sonde d'un retour fermé. Hors
+        # fenêtre, l'hôte prend comme les autres (un hôte réveillé par #8419
+        # prend le lot qui l'a réveillé). Relecture désignée et courrier
+        # inchangés : la garde ne s'applique qu'au pool des lots d'équipe.
         adapter_hosts = host_release.adapter_lot_hosts(
-            cfg, db, listing, canons=canons)
+            cfg, db, listing, canons=canons, now=now)
         window_probes, window_error = host_release.window_probe_agents(db)
 
         def takes_team_lot(row) -> bool:

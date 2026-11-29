@@ -298,6 +298,11 @@ HEADER_ANY_RE = re.compile(r"^Contract revision:")
 FOLDED_HEADER_RE = re.compile(
     r"^Contract revision: \*\*(\d+\.\d+), ([1-9]\d?) ([A-Z][a-z]+) "
     r"(\d{4})\*\*")
+#: #8473 : l'en-tête du parent dont la parenthèse de résumé est seule et
+#: simple ; le groupe glouton de ``contract_fragments._HEADER_LINE`` irait
+#: jusqu'à la dernière « ) » de la ligne et avalerait la queue
+PARENT_SUMMARY_RE = re.compile(
+    r"^Contract revision: \*\*\d+\.\d+, [^*\n]+\*\* ?\([^()\n]*\)")
 
 
 def _header_error(parent: str, folded: str, header: str) -> str | None:
@@ -308,7 +313,9 @@ def _header_error(parent: str, folded: str, header: str) -> str | None:
     ligne d'en-tête ; la suite de la ligne (« . Scope: … ») est conservée. Le
     contrat parent et l'arbre plié portent donc chacun une seule ligne
     d'en-tête, la date est une date réelle au format anglais, et la queue
-    pliée est celle du parent, à l'octet près.
+    pliée est celle du parent, à l'octet près. #8473 : une parenthèse de
+    résumé suivie d'une autre sur la ligne du parent rend la queue ambiguë
+    (le composeur l'avalerait) : le pliage est refusé.
     """
     from . import contract_fragments
 
@@ -322,6 +329,11 @@ def _header_error(parent: str, folded: str, header: str) -> str | None:
     before = contract_fragments._HEADER_LINE.match(parents[0])
     if before is None:
         return "en-tête du parent illisible"
+    if before.group(0).endswith(")"):
+        summary = PARENT_SUMMARY_RE.match(parents[0])
+        if summary is None or summary.end() != before.end():
+            return ("en-tête du parent ambigu : sa parenthèse de résumé est "
+                    "suivie d'une autre parenthèse sur la ligne")
     match = FOLDED_HEADER_RE.match(header)
     if match is None:
         return "en-tête plié hors de la forme du composeur"
