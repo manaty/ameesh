@@ -74,9 +74,9 @@ class PartPlafonneeTest(unittest.TestCase):
             chemin = pathlib.Path(tmp) / "plan.json"
             chemin.write_text(json.dumps(plan), encoding="utf-8")
             flux = pathlib.Path(tmp) / "flux.jsonl"
-            # Plus de runners que de vCPU : le plafond vaut 1.
+            # Plus de runners que de vCPU sur toute machine : le plafond vaut 1.
             env = dict(os.environ, AMEESH_REQUIRE_DB="0", AMEESH_BALANCE_INTERVAL="0",
-                       **{parts.JOBS_PER_HOST_ENV: str(10 * (os.cpu_count() or 1))})
+                       **{parts.JOBS_PER_HOST_ENV: "1000000"})
             proc = subprocess.run(
                 [sys.executable, str(SCRIPTS / "test-parts.py"), "run",
                  "--plan", str(chemin), "--part", "1", "--driver", "psql",
