@@ -6820,10 +6820,13 @@ class LotSessions(Domain):
     def settle_lot_wake(self, name: str, lot: int, *, launched: bool,
                         reason: str | None = None,
                         max_retries: int = 5) -> dict:
-        """#8458 : clôt la dette d'un réveil de lot après un tour.
+        """#8458 : clôt la dette d'un réveil de lot, au lancement d'un tour sur
+        le lot ou après un tour de réveil qui n'a pas démarré son harnais.
 
         `launched=True` : le harnais est parti — la dette est effacée
-        (`wake_pending` faux, compteur et raison remis à zéro). Sinon : la
+        (`wake_pending` faux, compteur et raison remis à zéro). #8465 : tout
+        tour sur le lot (réveil, courrier, suite, consigne) solde sa dette,
+        pas seulement celui choisi par `_lot_wake_spec`. Sinon : la
         raison du tour non lancé est notée ; quand les rejeux réclamés
         atteignent `max_retries`, la dette est abandonnée (compteur remis à
         zéro) et le délai doublé reprend. Rend `{found, pending, retries,
