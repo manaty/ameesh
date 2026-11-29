@@ -224,6 +224,20 @@ def release_tags(project):
     return versions
 
 
+def local_release_tag(project, target):
+    """Latest release tag reachable from the local target, without network."""
+    proc = rc._git(project.repo, "tag", "--merged", target, "--list",
+                   TAG_PREFIX + "*", check=True)
+    versions = [tag[len(TAG_PREFIX):] for tag in proc.stdout.splitlines()
+                if tag.startswith(TAG_PREFIX)
+                and _VERSION.fullmatch(tag[len(TAG_PREFIX):])]
+    if not versions:
+        return None
+    version = max(versions, key=version_key)
+    tag = TAG_PREFIX + version
+    return {"tag": tag, "commit": rc.commit_of(project.repo, tag)}
+
+
 def tagged_at(project, sha):
     """#6152: `release-*` tag versions naming exactly `sha`."""
     return {value for value, commit in release_tags(project).items() if commit == sha}

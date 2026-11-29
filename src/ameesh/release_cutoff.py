@@ -462,6 +462,38 @@ def latest_tag(repo: str, target: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def unpublished_commits(project: "ProjectRelease") -> bool:
+    """Read local remote-tracking refs and tags only; never fetch or mutate.
+
+    An unreadable ref is an error, not proof that there is no release work.
+    Release models supply their own tag convention.
+    """
+    target = "%s/%s" % (project.remote, project.target)
+    head = commit_of(project.repo, target)
+    provider = release_provider(project.model)
+    if provider is not None:
+        previous = provider.local_release_tag(project, target)
+    else:
+        # Unlike tags(), keep an unreadable tag distinct from an empty list.
+        listing = _git(project.repo, "tag", "--merged", target, "--list", "v*",
+                       check=True).stdout.splitlines()
+        valid = [tag for tag in listing if _TAG.fullmatch(tag)]
+        tag = max(valid, key=lambda name: version_tuple(name[1:])) if valid else None
+        previous = {"commit": commit_of(project.repo, tag)} if tag else None
+    return previous is None or previous["commit"] != head
+
+
+def wake_for_cutoff(project: "ProjectRelease", rules, *, now: float,
+                    horizon: float, unpublished=None) -> bool:
+    """A near or just due release needs a wake only when content changed."""
+    previous = rules.cutoff(now)
+    near = (0 <= now - previous <= project.window_s
+            or 0 <= rules.next_cutoff(now) - now <= horizon)
+    if not near:
+        return False
+    return (unpublished or unpublished_commits)(project)
+
+
 def recent_tag(repo: str, target: str, cutoff: float, now: float) -> dict | None:
     """A tag created at/after the cutoff: that cutoff was already released.
 
