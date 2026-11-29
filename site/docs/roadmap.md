@@ -545,6 +545,7 @@ version.
 - **v1.76.0** (2026-11-27): Migrations 0610, 0611, 0612; Commands lineage, profiles, reservations; +20 internal lots.
 - **v1.77.0** (2026-11-28): Migrations 0613; Commands prices; +19 internal lots.
 - **v1.78.0** (2026-11-28): Migrations 0614, 0615; +21 internal lots.
+- **v1.79.0** (2026-11-29): Migrations 0616, 0617; +33 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
