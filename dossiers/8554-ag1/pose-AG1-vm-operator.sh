@@ -402,7 +402,8 @@ set -euo pipefail; MV=$1; L=$2
 "$MV" etat | grep -qx 'mode=actif' || { echo "mode veille non « actif »"; exit 1; }
 # #238024 : partie hub seulement après #8557 (entrer --pour) déployé sur le hub.
 grep -q -- '--pour' "$MV" || { echo "$MV sans --pour : #8557 pas encore sur le hub, partie hub reportée"; exit 1; }
-[ -z "${SHA_8557:-}" ] || git -C /opt/ameesh/src merge-base --is-ancestor "$SHA_8557" HEAD || { echo "/opt/ameesh/src ne contient pas #8557"; exit 1; }
+[ -n "${SHA_8557:-}" ] || { echo "SHA_8557 obligatoire (commit de #8557 actif en staging, mesh-design #238034)"; exit 1; }
+git -C /opt/ameesh/src merge-base --is-ancestor "$SHA_8557" HEAD || { echo "/opt/ameesh/src ne contient pas #8557"; exit 1; }
 ! getent passwd "$L" >/dev/null || { echo "compte $L existe"; exit 1; }
 for f in /usr/local/sbin/ameesh-mode-veille /usr/local/sbin/ameesh-mode-veille-ssh /etc/sudoers.d/ameesh-vm-veille "/etc/ssh/authorized_keys/$L" /etc/ssh/sshd_config.d/55-ameesh-vm-veille.conf; do
   { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "présent : $f"; exit 1; }; done
