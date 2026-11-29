@@ -273,6 +273,14 @@ class Runtime:
         self._materialize(plan)
         self.ci_adapter.start(plan)
 
+    def ci_owes_runs(self, plan):
+        """#8541 : faux seulement si l'adaptateur prouve qu'aucun run n'est dû."""
+        owes = getattr(self.ci_adapter, "owes_runs", None)
+        if not callable(owes):
+            return True
+        self._materialize(plan)
+        return owes(plan)
+
     def ci(self, plan):
         self._materialize(plan)
         evidence = self.ci_adapter.read(plan)

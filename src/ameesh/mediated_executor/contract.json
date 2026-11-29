@@ -5145,8 +5145,11 @@
     "recorded"
    ],
    "prevalidation": [
+    "close_demand",
+    "due_demands",
     "failures_since",
     "latest",
+    "open_demand",
     "record",
     "report"
    ],

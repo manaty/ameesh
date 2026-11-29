@@ -145,6 +145,7 @@ import pathlib
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1256,6 +1257,57 @@ def supprimer_bases(admin: str, dsns: list[str]) -> None:
         _psql_admin(admin, f'DROP DATABASE IF EXISTS "{base}" WITH (FORCE)')
 
 
+def _compteurs_cpu() -> tuple[int, int] | None:
+    """#8532 : (total, vol) en jiffies depuis /proc/stat, `None` hors Linux."""
+    try:
+        champs = pathlib.Path("/proc/stat").read_text(encoding="ascii").split("\n", 1)[0].split()
+        valeurs = [int(v) for v in champs[1:9]]
+    except (OSError, ValueError, IndexError):
+        return None
+    if champs[0] != "cpu" or len(valeurs) < 8:
+        return None
+    return sum(valeurs), valeurs[7]
+
+
+def _mesure_hote(compteurs_debut: tuple[int, int] | None) -> str:
+    """#8532 : ce qui distingue un hôte CI d'un autre, sur la durée de la part.
+
+    Les mêmes parts durent ~0,6 fois moins sur ameesh-ci-1 que sur ci-2/ci-3,
+    à charge système égale (runs 46219268161 à 46243181570) : le modèle de CPU,
+    la part de temps volé par l'hyperviseur, la pression CPU (PSI) et le swap
+    disent laquelle des causes tient, sans accès à la VM. Champ illisible : `?`.
+    """
+    modele = "?"
+    try:
+        for ligne in pathlib.Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if ligne.startswith("model name"):
+                modele = " ".join(ligne.split(":", 1)[1].split())
+                break
+    except OSError:
+        pass
+    vol = "?"
+    fin = _compteurs_cpu()
+    if compteurs_debut and fin and fin[0] > compteurs_debut[0]:
+        vol = f"{100 * (fin[1] - compteurs_debut[1]) / (fin[0] - compteurs_debut[0]):.1f} %"
+    psi = "?"
+    try:
+        for ligne in pathlib.Path("/proc/pressure/cpu").read_text(encoding="ascii").splitlines():
+            if ligne.startswith("some "):
+                psi = dict(c.split("=", 1) for c in ligne.split()[1:]).get("avg300", "?") + " %"
+    except (OSError, ValueError):
+        pass
+    swap = "?"
+    try:
+        info = {}
+        for ligne in pathlib.Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            cle, _, reste = ligne.partition(":")
+            info[cle] = int(reste.split()[0]) if reste.split() else 0
+        swap = f"{(info['SwapTotal'] - info['SwapFree']) // 1024} MiB"
+    except (OSError, ValueError, KeyError):
+        pass
+    return f"{modele}, vol CPU {vol}, PSI cpu {psi}, swap {swap}"
+
+
 def _charge_systeme() -> str:
     """#3945 : la charge moyenne sur 1 min de l'hôte, pour mesurer sa saturation."""
     try:
@@ -1405,6 +1457,11 @@ def run_parallel(args) -> int | None:
     etiquette = args.label or entree.get("label") or f"{args.driver} {args.part}/{args.parts}"
     os.chdir(REPO)
     prepare_python_path()
+    # #8532 : le plafond se lit avant `_unites_de`, qui importe les modules de
+    # test ; `tests.support` (L142) retire alors de l'environnement toute
+    # variable AMEESH_* hors banc, dont AMEESH_CI_JOBS_PER_HOST : lu après,
+    # le plafond valait toujours `None` (4 processus par part, run 46243181570).
+    plafond, runners_hote = host_cap(), os.environ.get(JOBS_PER_HOST_ENV)
     try:
         unites = _unites_de(part)
     except Exception as exc:  # un module qui n'importe pas : découpage par module
@@ -1421,10 +1478,9 @@ def run_parallel(args) -> int | None:
     unites, pesees = _affiner_unites(unites, pesees, _poids_par_test(args.driver))
     charge = sum(pesees.values())
     processus = min(parallel_count(charge, max(1, args.parallel)), max(1, len(pesees)))
-    plafond = host_cap()
     if plafond is not None and processus > plafond:
         print(f"#3945 : {processus} processus ramenés à {plafond} ({host_cpus()} vCPU, "
-              f"{os.environ.get(JOBS_PER_HOST_ENV)} runners par hôte)", file=sys.stderr, flush=True)
+              f"{runners_hote} runners par hôte)", file=sys.stderr, flush=True)
         processus = plafond
     shards = [s for s in split(pesees, processus) if s]
     if len(shards) <= 1:  # une seule unité : rien à paralléliser
@@ -1444,6 +1500,7 @@ def run_parallel(args) -> int | None:
     admin, bases = bases_par_processus(args.part, len(shards))
     debut = time.monotonic()
     charge_systeme_debut = _charge_systeme()
+    compteurs_debut = _compteurs_cpu()
 
     ferme = threading.Event()  # la `fin` de la part est écrite
 
@@ -1568,6 +1625,8 @@ def run_parallel(args) -> int | None:
               f"charge ~{charge:.0f} s, {len(recus)} test(s), "
               f"{time.monotonic() - debut:.0f} s, hôte {host_cpus()} vCPU, "
               f"charge système {charge_systeme_debut} → {_charge_systeme()}", flush=True)
+        print(f"#8532 : hôte {os.environ.get('RUNNER_NAME') or socket.gethostname()} : "
+              f"{_mesure_hote(compteurs_debut)}", flush=True)
         return 0 if all(code == 0 for code in codes) and not echue else 1
     finally:
         fini.set()

@@ -407,6 +407,25 @@ def _window(rules, now):
                          and packet > policy.before_packet_seconds}
 
 
+def _ready(report) -> bool:
+    """Whether `apply` has a candidate it could stage."""
+    return bool(report.get("candidate") and report.get("candidate_ready")
+                and not report.get("regressions"))
+
+
+def _actionable(report) -> bool:
+    """#8543: whether `apply` would actually stage this report now.
+
+    The timer only wakes a pilot for a gesture that does something: a
+    candidate must be ready (it unblocks the threshold's worth of waiting
+    fixes, with no unresolved host), no host may hold newer content, and the
+    window must leave room before the next cutoff or packet. In any other
+    state `apply` returns at once — a cutoff or a packet is what moves the
+    candidate — so the urgent alert would ask for an effectless gesture.
+    """
+    return _ready(report) and bool(report.get("window_ok"))
+
+
 def inspect(cfg, db, project, *, now: float) -> dict:
     from . import release_cutoff as rc
     rules, _source = rc.compiled_rules(cfg, project.name)
@@ -463,8 +482,7 @@ def apply(cfg, db, project, *, now: float, actor=None) -> dict:
         raise rc.ReleaseBusy("target lease held by train/release")
     try:
         report = inspect(cfg, db, project, now=now)
-        if (report["result"] != "needed" or not report.get("candidate")
-                or not report.get("candidate_ready") or report.get("regressions")):
+        if report["result"] != "needed" or not _ready(report):
             return report
         rules, _source = rc.compiled_rules(cfg, project.name)
         report.update(_window(rules, now + time.monotonic() - started))
@@ -519,7 +537,11 @@ def _notify(cfg, db, project, report):
     from . import mail, release_cutoff as rc, work
     state = rc.load_state(cfg)
     slot = rc.project_state(state, project.name)
-    if report["result"] != "needed":
+    # #8543: an urgent alert is a wake-up for a gesture that will act. When
+    # `apply` would return at once (candidate not ready, host holding newer
+    # content, window closed), no alert is sent and the stored fingerprint is
+    # dropped, so the next actionable state alerts again.
+    if report["result"] != "needed" or not _actionable(report):
         if slot.pop("staging_alerts", None) is not None:
             rc.save_state(cfg, state)
         return report

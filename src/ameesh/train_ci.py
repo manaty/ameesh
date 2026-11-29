@@ -859,6 +859,17 @@ class GitHub:
             if proc.returncode:
                 raise TrainError("train dispatch failed or uncertain: %s" % workflow.path)
 
+    def owes_runs(self, plan):
+        """#8541 : ce plan attend-il un run ? Faux pour un doc seule prouvé.
+
+        Un paquet doc seule (#8175) ne dispatche rien : aucun événement
+        `ci-terminal` ne réveillera le service. L'Engine lit alors sa preuve
+        dans la même passe au lieu d'attendre le créneau suivant."""
+        if self._due(plan):
+            return True
+        doc_only = getattr(self.workflows, "doc_only", None)
+        return not (callable(doc_only) and doc_only(plan))
+
     def _runs(self, plan, workflow):
         """Les runs exacts de ce workflow pour la tête et l'événement du plan."""
         name = quote(workflow.path.rsplit("/", 1)[-1], safe="")

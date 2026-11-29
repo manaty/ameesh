@@ -13,12 +13,9 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Existing findings, identified by file and name, not by line number. They are
-# tracked for correction separately; no other undefined name is exempted.
-EXISTING = Counter({
-    ("src/ameesh/merge_queue.py", "Undefined name `plan_github`"),
-    ("src/ameesh/review_designation_activation.py", "Undefined name `Iterable`"),
-})
+# No finding is exempted: #8511's two exemptions were fixed by #8521 and
+# removed here (#8538). Any undefined name now fails the check.
+EXISTING = Counter()
 
 
 def check(*paths):

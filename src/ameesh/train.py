@@ -360,6 +360,27 @@ class Engine:
             if not callable(validate) or digest(validate(plan)) != digest(plan["transports"]):
                 raise TrainError("qualified transport evidence changed before train effect")
 
+    def _owes_runs(self, state):
+        """#8541 : True (un run est dû), False (aucun, doc seule prouvé) ou
+        None (lecture impossible : on ne sait pas si un événement viendra).
+
+        Un port sans cette lecture garde l'attente des événements de run."""
+        owes = getattr(self.ports, "ci_owes_runs", None)
+        if not callable(owes):
+            return True
+        try:
+            owed = owes(state["plan"])
+        except TrainError:
+            return None
+        return owed if isinstance(owed, bool) else None
+
+    def _waiting(self, result, state):
+        """#8541 (B cx2 #237798) : une attente sans run dû prouvé n'a aucun
+        `ci-terminal` garanti pour la réveiller ; le service repasse vite."""
+        if self._owes_runs(state) is not True:
+            result["recheck"] = True
+        return result
+
     def _ci(self, state):
         ci = self.ports.ci(state["plan"])
         if ci.get("head") != state["plan"]["head"] \
@@ -577,10 +598,18 @@ class Engine:
                     self.ports.start_ci(state["plan"])
                 except TrainError as exc:
                     self.ports.notify(str(exc), state)
-                    return {"result": "ci-uncertain", "error": str(exc)}
+                    return self._waiting({"result": "ci-uncertain", "error": str(exc)}, state)
                 state["phase"] = "ci"
                 state = self._save(state)
-                return {"result": "ci", "plan": state["plan"]}
+                owed = self._owes_runs(state)
+                if owed is not False:
+                    result = {"result": "ci", "plan": state["plan"]}
+                    if owed is None:
+                        result["recheck"] = True
+                    return result
+                # #8541 : aucun run dispatché (doc seule prouvé, #8175), donc
+                # aucun événement `ci-terminal` ne viendra : la preuve se lit
+                # dans cette passe, sans tenir la cible jusqu'au créneau.
             if state["phase"] in ("ci", "ci-intent"):
                 self._current(state)
                 ci = self._ci(state)
@@ -665,6 +694,10 @@ class Engine:
                     state = self._save(state)
                 self.ports.notify(str(exc), state)
             refused = {"result": "refused", "error": str(exc)}
+            if state is not None and state.get("phase") == "draining":
+                # #8541 : une erreur passagère sur un plan sans run dû prouvé ;
+                # aucun événement garanti ne le réveillera.
+                self._waiting(refused, state)
             if isinstance(exc, TrainObjectMissing):
                 refused["incident"] = dict(exc.incident)
             return refused

@@ -414,6 +414,10 @@ class Passage:
             # règle du membre parti (invalidation sans promotion), sans
             # attendre un geste du pilote.
             deadline = min(deadline, now + PAUSED_RECHECK_S)
+        if isinstance(result, dict) and result.get("recheck") is True:
+            # #8541 : un plan sans run dû n'a aucun événement `ci-terminal`
+            # pour le réveiller ; une erreur passagère se relit vite.
+            deadline = min(deadline, now + PASSAGE_RETRY_S)
         return result, deadline
 
     def _notify_paused(self, db, runtime, result):

@@ -41,7 +41,7 @@ class HostIdleTest(unittest.TestCase):
     def test_each_work_condition_prevents_idle(self):
         for change in ({'status': 'running'}, {'turn_started_ts': 9990},
                        {'session_lot_state': 'build'}, {'actionable_lots': 1},
-                       {'unread': 1}, {'passive_unread': 1}, {'has_pending_prompt': True}):
+                       {'unread': 1}, {'has_pending_prompt': True}):
             with self.subTest(change=change):
                 self.assertEqual(self.project(agents=[self.agent(**change)])['state'], 'busy')
         self.assertEqual(self.project(reading=self.reading(turns_in_progress=1))['state'], 'busy')
@@ -50,6 +50,47 @@ class HostIdleTest(unittest.TestCase):
         self.assertEqual(self.project(lots=[dict(state='blocked', wake_ts=NOW + 1800)])['state'], 'idle')
         self.assertEqual(self.project(lots=[dict(state='blocked', wake_ts=NOW + 1801)])['state'], 'idle')
         self.assertEqual(self.project(lots=[dict(state='closed', wake_ts=NOW - 1)])['state'], 'idle')
+
+    def test_8536_passive_mail_is_not_work_and_never_opens_a_turn(self):
+        """L125: a passive mail is read at the next turn, not a reason for one.
+
+        #8536: counting it made a resting burst host `busy` for as long as it
+        had any undelivered ack/copy/broadcast, so it could never drain.
+        """
+        out = self.project(agents=[self.agent(passive_unread=7)])
+        self.assertEqual(out['state'], 'idle')
+        self.assertEqual(out['leases'], 0)
+        # The active unread still opens a turn: it keeps the host up.
+        self.assertEqual(self.project(agents=[self.agent(unread=1)])['state'], 'busy')
+
+    def test_8536_a_resting_lease_on_a_lot_waiting_on_others_is_free(self):
+        """A live runner lease is work only while its session lot asks work.
+
+        #8536: `mty-amh-impl-11` held `runner-ameesh-cx3@ameesh-agents-3` with
+        session lot #8465 in `validated`, 0 turn: the burst host stayed `busy`
+        for hours. `qa`/`validated`/`blocked`/`waiting_human` wait on another
+        actor; the mail that moves them is a wake cause.
+        """
+        for state in ('qa', 'validated', 'blocked', 'waiting_human',
+                      'delivered', 'merged', 'closed'):
+            with self.subTest(state=state):
+                out = self.project(agents=[self.agent(session_work_item='42',
+                                                      session_lot_state=state)])
+                self.assertEqual(out['state'], 'idle')
+                self.assertEqual(out['leases'], 0)
+        for state in ('intake', 'build'):
+            with self.subTest(state=state):
+                out = self.project(agents=[self.agent(session_work_item='42',
+                                                      session_lot_state=state)])
+                self.assertEqual(out['state'], 'busy')
+                self.assertEqual(out['leases'], 1)
+        # A gesture still owed on a waiting lot is in `actionable_lots`: the
+        # lease stays free but the host is not idle.
+        out = self.project(agents=[self.agent(session_work_item='42',
+                                              session_lot_state='qa',
+                                              actionable_lots=1)])
+        self.assertEqual(out['state'], 'busy')
+        self.assertEqual(out['leases'], 0)
 
     def test_held_nonactionable_session_does_not_reserve_host(self):
         lot = dict(id=42, state='build', assignee='worker', updated_ts=7000)
