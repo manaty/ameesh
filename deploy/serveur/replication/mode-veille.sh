@@ -21,9 +21,12 @@
 # sortie 0 sans toucher la liste ni recharger. Sinon la liste est vidée comme
 # pour un repos complet, sans attendre les tours du mesh (le quiesce et le
 # contrôle des runners de l'hôte par le vm_adapter en tiennent lieu). Un
-# verrou flock sérialise entrer et sortir : deux répliques qui s'arrêtent
-# ensemble ne lisent pas un état intermédiaire ; la seconde voit la première
-# absente et vide la liste.
+# verrou flock sérialise entrer et sortir ; il est refusé sans attente par
+# défaut (le worker rejoue au tick suivant). Chaque non-requis pour NOM, comme
+# chaque entrée normale --pour NOM, mémorise NOM comme partante : une entrée
+# suivante ne la compte plus comme l'autre candidate et vide la liste, ce qui
+# couvre deux arrêts décidés avant que la première réplique ait disparu du
+# flux ; un sortir réussi retire les marques.
 #
 # Le script est idempotent et ne fait aucun geste si le primaire n'est pas le
 # hub : dans ce cas le déclencheur doit d'abord ramener le primaire sur le hub
@@ -52,6 +55,8 @@ usage: mode-veille.sh entrer [--pour NOM] [--raison TEXTE] [--sans-sauvegarde RA
            déroge, la raison est consignée. Avec --pour NOM (une candidate
            synchrone de noeuds.conf), ne fait rien si une autre candidate est
            en flux et rattrapée ; sinon vide la liste sans attendre les tours.
+           Un non-requis, comme une entrée normale, mémorise NOM comme
+           partante pour l'entrée suivante.
   sortir   attend qu'au moins une réplique synchrone soit en flux et ait
            rejoué le flush courant, rétablit ANY 1, recharge et consigne.
            --pour NOM est accepté et ne change pas ce comportement.
@@ -112,16 +117,25 @@ case $action in
 esac
 
 # Verrou du hub (#8557) : deux répliques peuvent s'arrêter ensemble. entrer et
-# sortir se sérialisent ; la seconde lit alors l'état laissé par la première
-# (la première réplique absente) au lieu d'un état intermédiaire. Le verrou
-# est libéré à la sortie du script, y compris par le trap d'annulation.
+# sortir se sérialisent. Par défaut le verrou tenu est refusé sans attente : le
+# worker du vm_adapter rejoue au tick suivant, et sa borne (standby_timeout_s)
+# n'est jamais consommée par une attente. AMEESH_REPLICATION_VERROU_ATTENTE
+# peut donner une attente bornée pour un opérateur. Le verrou est libéré à la
+# sortie du script, y compris par le trap d'annulation.
 prendre_verrou() {
-  local attente=${AMEESH_REPLICATION_VERROU_ATTENTE:-120} dossier
+  local attente=${AMEESH_REPLICATION_VERROU_ATTENTE:-0} dossier
+  [[ $attente =~ ^[0-9]+$ ]] \
+    || die "AMEESH_REPLICATION_VERROU_ATTENTE invalide : « $attente » (secondes entières)"
   dossier=$(dirname -- "$VEILLE_ETAT")
   [[ -d $dossier ]] || install -d -m 0755 -- "$dossier"
   exec 9>"$VEILLE_ETAT.lock" || die "verrou de la veille impossible : $VEILLE_ETAT.lock"
-  flock -w "$attente" 9 \
-    || die "verrou de la veille occupé après ${attente}s : une autre réplique entre ou sort ; réessayer"
+  if (( attente == 0 )); then
+    flock -n 9 \
+      || die "verrou de la veille déjà tenu : une autre réplique entre ou sort ; réessayer au prochain tick"
+  else
+    flock -w "$attente" 9 \
+      || die "verrou de la veille occupé après ${attente}s : une autre réplique entre ou sort ; réessayer"
+  fi
 }
 
 prendre_verrou
@@ -146,6 +160,7 @@ marqueur_pose=0
 nouvelle_entree=0
 resultat_echec=""
 tours_echec="?"
+partants=""
 
 maintenant() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
@@ -201,6 +216,63 @@ consigner_non_requis() {
       "resultat=non-requis"
   fi
   log "veille : non requis (autre candidate : $autre) — liste synchrone inchangée, aucun rechargement"
+}
+
+# Marques des partantes (#8557, B1 de revue) : un non-requis pour NOM, comme
+# une entrée normale pour NOM, note NOM. L'entrée suivante ne compte plus NOM
+# comme « l'autre candidate » et vide la liste même si NOM n'a pas encore
+# disparu du flux ; sans cela, deux arrêts décidés avant que la première
+# réplique ne tombe pouvaient tous deux ne rien faire, puis laisser la liste
+# ANY 1 sans aucun standby (COMMIT bloqués). Les marques sont lues et écrites
+# sous le verrou ; une marque illisible ou non écrite fait échouer l'entrée,
+# pour que le worker du vm_adapter n'arrête pas la réplique.
+charger_partants() {
+  partants=""
+  [[ -e $MARQUES_PARTANTS ]] || return 0
+  [[ -r $MARQUES_PARTANTS ]] \
+    || die "marques de partantes illisibles : $MARQUES_PARTANTS (entrée refusée)"
+  partants=$(sed -e '/^[[:space:]]*$/d' -- "$MARQUES_PARTANTS") \
+    || die "marques de partantes illisibles : $MARQUES_PARTANTS (entrée refusée)"
+  return 0
+}
+
+est_partant() {
+  local nom=$1
+  [[ -n $partants ]] || return 1
+  grep -qxF -- "$nom" <<< "$partants"
+}
+
+marquer_partant() {
+  local nom=$1 dossier tmp nouveau
+  dossier=$(dirname -- "$MARQUES_PARTANTS")
+  [[ -d $dossier ]] || install -d -m 0755 -- "$dossier"
+  tmp=$(mktemp "$dossier/.mode-veille-partants.XXXXXX") \
+    || die "temporaire impossible pour les marques de partantes dans $dossier"
+  if [[ -n $partants ]]; then
+    nouveau=$(printf '%s\n%s\n' "$partants" "$nom" | sort -u) \
+      || { rm -f -- "$tmp"; die "tri des marques de partantes impossible : $MARQUES_PARTANTS (entrée refusée)"; }
+  else
+    nouveau=$nom
+  fi
+  printf '%s\n' "$nouveau" > "$tmp" \
+    || { rm -f -- "$tmp"; die "écriture des marques de partantes impossible : $MARQUES_PARTANTS (entrée refusée)"; }
+  chmod 0644 -- "$tmp" \
+    || { rm -f -- "$tmp"; die "mode des marques de partantes impossible : $tmp"; }
+  if (( EUID == 0 )); then
+    chown root:root -- "$tmp" \
+      || { rm -f -- "$tmp"; die "propriétaire des marques de partantes impossible : $tmp"; }
+  fi
+  mv -f -- "$tmp" "$MARQUES_PARTANTS" \
+    || { rm -f -- "$tmp"; die "pose de la marque de partante impossible : $MARQUES_PARTANTS (entrée refusée)"; }
+  partants=$nouveau
+}
+
+# Best-effort : une marque qui reste ne fait que vider la liste un peu plus
+# tôt à l'entrée suivante (sûr, jamais bloquant) ; un réveil réussi la retire.
+demarquer_tous_partants() {
+  partants=""
+  [[ ! -e $MARQUES_PARTANTS ]] || rm -f -- "$MARQUES_PARTANTS" 2>/dev/null || true
+  return 0
 }
 
 # Annule une entrée fraîche qui a échoué avant que le déclencheur n'arrête
@@ -296,11 +368,27 @@ entrer() {
   # #8557 : arrêt d'une seule réplique. Si une autre candidate que NOM est en
   # flux et rattrapée, ANY 1 reste satisfait sans elle : aucun geste, aucun
   # rechargement. La sauvegarde n'est pas requise pour ce non-geste (la
-  # durabilité reste portée par l'autre candidate).
+  # durabilité reste portée par l'autre candidate). NOM est marquée partante
+  # pour que l'entrée de l'autre réplique vide la liste même si NOM est encore
+  # visible en flux (B1 de revue) ; une marque non écrite fait échouer
+  # l'entrée, donc le worker n'arrête rien.
   if [[ -n $pour ]]; then
+    charger_partants
     autres=$(sync_candidats_rattrapes_sauf "$pour")
-    autre=${autres%%$'\n'*}
+    autre=""
+    if [[ -n $autres ]]; then
+      while IFS= read -r nom; do
+        [[ -n $nom ]] || continue
+        if est_partant "$nom"; then
+          log "veille : $nom déjà partante, ignorée comme autre candidate pour $pour"
+          continue
+        fi
+        autre=$nom
+        break
+      done <<< "$autres"
+    fi
     if [[ -n $autre ]]; then
+      marquer_partant "$pour"
       consigner_non_requis "$autre"
       return 0
     fi
@@ -364,6 +452,12 @@ entrer() {
     fi
     tours_consigne="0"
   fi
+  # La liste est vide : la marque de partante est posée maintenant. Un échec
+  # d'écriture fait échouer l'entrée (le worker n'arrête pas) ; sur une entrée
+  # fraîche le trap rétablit la liste et le marqueur d'état.
+  if [[ -n $pour ]]; then
+    marquer_partant "$pour"
+  fi
   consigner veille "$tours_consigne" "ok"
 
   log "veille : synchronous_standby_names vidé (avant : ${sync_avant:-aucun})"
@@ -379,6 +473,7 @@ sortir() {
   exiger_primaire
 
   if (( !veille )); then
+    demarquer_tous_partants
     log "mode veille inactif : rien à rétablir"
     return 0
   fi
@@ -416,6 +511,7 @@ sortir() {
   fi
   sync_apres=$apres
   consigner actif "0" "ok"
+  demarquer_tous_partants
 
   log "réveil : réplique(s) rattrapée(s) : $(printf '%s' "$rattrapes" | paste -sd, -)"
   log "réveil : synchronous_standby_names rétabli : $apres"

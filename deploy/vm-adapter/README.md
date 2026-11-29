@@ -966,9 +966,12 @@ Commande opérateur. `mode-veille.sh` tourne en root sur le hub, et ses
 attentes (`ATTENTE_TOURS` 600 s, `ATTENTE_REVEIL` 900 s) dépassent la borne
 du worker. Les argv pointent donc sur un enveloppeur fixe, root:root 0755,
 qui raccourcit ces attentes sous `standby_timeout_s` et ne sert que **sa**
-réplique. Le worker rejoue à chaque tick, et un processus tué au délai ne
-passe pas par le retour arrière du script. Exemple, sur le hub, pour
-`ameesh-agents-1` (#8554) :
+réplique. Le verrou du hub n'est pas attendu par défaut : deux entrées
+concurrentes (les deux répliques) se sérialisent, et celle qui trouve le
+verrou tenu rend non nul tout de suite — le worker rejoue au tick suivant,
+sans consommer `standby_timeout_s` en attente. Le worker rejoue à chaque
+tick, et un processus tué au délai ne passe pas par le retour arrière du
+script. Exemple, sur le hub, pour `ameesh-agents-1` (#8554) :
 
 ```bash
 #!/bin/bash
@@ -982,8 +985,7 @@ case $verbe in entrer | sortir) ;; *) exit 2 ;; esac
 # n'autorise que ces deux argv exacts.
 [[ $hote == ameesh-agents-1 ]] || exit 2
 export AMEESH_REPLICATION_ATTENTE_TOURS=40 \
-  AMEESH_REPLICATION_ATTENTE_REVEIL=40 \
-  AMEESH_REPLICATION_VERROU_ATTENTE=30
+  AMEESH_REPLICATION_ATTENTE_REVEIL=40
 exec /opt/ameesh/src/deploy/serveur/replication/mode-veille.sh "$verbe" \
   --pour "$hote" --raison "vm-adapter #8029 #8554"
 ```

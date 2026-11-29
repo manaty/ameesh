@@ -117,7 +117,7 @@ Règles encodées :
 | `suivre-primaire.sh` | fait suivre un autre standby au nouveau primaire (`primary_conninfo`/slot), recharge et contrôle |
 | `retour-arriere.sh` | retire la configuration du lot (dont le marqueur de veille), et sur demande les slots et les rôles ; aucune donnée supprimée |
 | `etat.sh` | lecture seule : rôle, mode veille, synchrones, slots, flux, retards, avertissements |
-| `mode-veille.sh` | #8027 : `entrer` (liste synchrone vidée, fin des tours, sauvegarde, consignation), `sortir` (rattrapage puis liste rétablie), `etat` ; #8557 : `entrer --pour <nom>` (non-geste si l'autre candidate est rattrapée, sinon liste vidée sans attendre les tours) et `sortir --pour <nom>` |
+| `mode-veille.sh` | #8027 : `entrer` (liste synchrone vidée, fin des tours, sauvegarde, consignation), `sortir` (rattrapage puis liste rétablie), `etat` ; #8557 : `entrer --pour <nom>` (non-geste si une autre candidate non partante est rattrapée, sinon liste vidée sans attendre les tours et marque de partante) et `sortir --pour <nom>` |
 
 Tous les scripts tournent en **root** (comme `installer-serveur.sh`) et
 passent les commandes PostgreSQL par `runuser -u postgres`. Les chemins sont
@@ -261,12 +261,28 @@ refusé avant tout geste.
   tours du mesh** : le quiesce et le contrôle des runners de l'hôte par le
   `vm_adapter` en tiennent lieu. La sauvegarde logique reste exigée et l'état
   consigne `tours=non-attendu`.
+- Chaque non-requis **marque `<nom>` partante** dans
+  `/etc/ameesh/mode-veille.partants` (0644, un nom par ligne, écriture
+  atomique). L'entrée suivante ne compte plus une partante comme « l'autre
+  candidate » et vide donc la liste **même si l'arrêt déjà décidé n'a pas
+  encore fait disparaître la réplique du flux**. Sans cette marque, deux
+  arrêts décidés avant la première extinction pouvaient tous deux ne rien
+  faire, puis laisser `ANY 1` sans aucun standby : les `COMMIT` bloquent
+  (B1 de revue #8557). Une entrée normale `--pour` marque aussi la réplique
+  qu'elle laisse arrêter ; un échec d'écriture de la marque fait échouer
+  l'entrée, pour que le worker n'arrête pas la réplique. Un `sortir` réussi
+  (ou hors veille) retire toutes les marques.
 
 Un `flock` sur le hub (`/etc/ameesh/mode-veille.lock`) sérialise `entrer` et
-`sortir` : deux arrêts rapprochés ne lisent pas un état intermédiaire, et
-quand la seconde entrée ne voit plus la première réplique en flux, elle vide
-la liste. Un arrêt des deux répliques dans la même vague reste le repos
-complet : `entrer` **sans** `--pour` vide la liste avant les arrêts (#8029).
+`sortir`. Il est **non bloquant par défaut** : si une autre entrée ou sortie
+le tient, le script rend non nul immédiatement et le worker rejoue au tick
+suivant, sans consommer `standby_timeout_s` en attente ;
+`AMEESH_REPLICATION_VERROU_ATTENTE` (secondes) donne une attente bornée pour
+un opérateur. Deux arrêts rapprochés ne lisent donc pas un état
+intermédiaire, et quand la seconde entrée ne voit plus la première réplique
+en flux, elle vide la liste. Un arrêt des deux répliques dans la même vague
+reste le repos complet : `entrer` **sans** `--pour` vide la liste avant les
+arrêts (#8029).
 
 `sortir --pour <nom>` accepte le nom (même validation) et garde la sémantique
 du réveil ci-dessous ; hors veille, c'est un non-geste qui rend 0.
@@ -297,7 +313,8 @@ du réveil ci-dessous ; hors veille, c'est un non-geste qui rend 0.
 6. consigne `mode=veille`, l'heure, le nœud, la liste avant, la sauvegarde, le
    compte de tours (`non-attendu` avec `--pour`), le nom visé (`pour`), une
    éventuelle autre candidate (`autre`) et le résultat dans
-   `/etc/ameesh/mode-veille`.
+   `/etc/ameesh/mode-veille` ; avec `--pour`, marque la réplique visée
+   partante dans `mode-veille.partants` (cf. ci-dessus).
 
 Si l'entrée échoue après la pose du marqueur (tours restants, autre
 gestionnaire, rechargement), elle est **annulée** : le marqueur est retiré, la
@@ -318,7 +335,8 @@ restent en place.
 3. retire le marqueur, réécrit le fragment (`ANY 1` avec les agents en flux),
    recharge, vérifie que la liste n'est plus vide ; en cas d'échec, le
    marqueur de veille est reposé (état sûr : liste vide) ;
-4. consigne `mode=actif`, la liste rétablie, les répliques rattrapées.
+4. consigne `mode=actif`, la liste rétablie, les répliques rattrapées, puis
+   retire les marques de partantes ; un échec de `sortir` les conserve.
 
 Branché sur le `vm_adapter` (#8420), `sortir` est rejoué : une entrée réussie
 laisse une dette durable sur la ligne de contrôle de la réplique

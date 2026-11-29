@@ -22,7 +22,8 @@
 #   AMEESH_REPLICATION_ATTENTE_TOURS (secondes, 600 : fin des tours en veille)
 #   AMEESH_REPLICATION_ATTENTE_REVEIL (secondes, 900 : rattrapage au réveil)
 #   AMEESH_REPLICATION_VEILLE   ($ETC/mode-veille : état du mode veille)
-#   AMEESH_REPLICATION_VERROU_ATTENTE (secondes, 120 : attente du verrou de veille)
+#   AMEESH_REPLICATION_VERROU_ATTENTE (secondes, 0 : verrou refusé sans attente ;
+#                                > 0 : attente bornée, pour un opérateur)
 #   AMEESH_SAUVEGARDES_DIR      (/home/ameesh/sauvegardes : dumps logiques)
 #   AMEESH_REPLICATION_RUNUSER  (auto : oui si root ; « oui » force le témoin)
 #
@@ -44,6 +45,9 @@ ATTENTE=${AMEESH_REPLICATION_ATTENTE:-60}
 ATTENTE_TOURS=${AMEESH_REPLICATION_ATTENTE_TOURS:-600}
 ATTENTE_REVEIL=${AMEESH_REPLICATION_ATTENTE_REVEIL:-900}
 VEILLE_ETAT=${AMEESH_REPLICATION_VEILLE:-$AMEESH_REPLICATION_ETC/mode-veille}
+# Marques des répliques dont l'arrêt est décidé (#8557, B1 de revue) : un
+# fichier à côté de l'état, écrit atomiquement par mode-veille.sh.
+MARQUES_PARTANTS=$VEILLE_ETAT.partants
 SAUVEGARDES_DIR=${AMEESH_SAUVEGARDES_DIR:-/home/ameesh/sauvegardes}
 SAUVEGARDE_MAX_AGE_S=${AMEESH_SAUVEGARDE_MAX_AGE_S:-93600}  # 26 h
 
