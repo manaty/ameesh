@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from ameesh import release_progress
 
@@ -48,6 +50,24 @@ class ReleaseProgressTests(unittest.TestCase):
                 writer(db, 'p', 'abc')
             writer(db, 'p', 'a' * 40)
         self.assertEqual(len(db.writes), 2)
+
+    def test_report_records_only_content_actually_covered(self):
+        db = FakeDb()
+        project = SimpleNamespace(name='p', target='main')
+        report = dict(result='released', base='a' * 40, target_head='b' * 40,
+                      landing_sha='c' * 40, cutoff_at=1234)
+        from ameesh import role_run
+        with mock.patch.dict('os.environ', {role_run.ENV_ROLE: 'release-role',
+                                            role_run.ENV_PASS: 'release'}):
+            self.assertTrue(release_progress.record_report(None, db, project, report))
+            self.assertEqual(db.writes[-1][1],
+                             ('p', 'release-role', 'main', 'a' * 40, None, 1234))
+            report['base'] = report['target_head']
+            release_progress.record_report(None, db, project, report)
+            self.assertEqual(db.writes[-1][1][4], 'c' * 40)
+            report['result'] = 'refused-no-green'
+            self.assertFalse(release_progress.record_report(None, db, project, report))
+            self.assertEqual(len(db.writes), 2)
 
 
 if __name__ == '__main__':

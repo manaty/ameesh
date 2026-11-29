@@ -3653,6 +3653,7 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
     report = {"schema": SCHEMA, "result": "released", "project": project.name,
               "version": plan.version, "tag": tag, "release_sha": version_sha,
               "landing_sha": landed["landing"], "target_head": plan.head,
+              "base": plan.base,
               "cutoff_at": at, "label": label,
               "canon_commit": plan.canon_commit, "floor": plan.floor,
               "floor_reason": plan.floor_reason, "previous": plan.previous,

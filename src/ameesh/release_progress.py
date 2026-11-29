@@ -54,9 +54,15 @@ def record_report(cfg, db, project, report):
     role = os.environ.get(role_run.ENV_ROLE, '').strip()
     if not role or os.environ.get(role_run.ENV_PASS) != 'release':
         return False
-    head = report.get('target_head') or report.get('head')
+    # A failed cutoff has not published anything.  In particular the target
+    # can be red while the release contains only its last green ancestor.
+    if report.get('result') not in ('released', 'nothing-new'):
+        return False
+    head = report.get('base')
+    target_head = report.get('target_head')
+    landing = report.get('landing_sha') if head == target_head else None
     record_cutoff(db, project.name, role, project.target, head,
-                  report.get('landing_sha'), report['cutoff_at'])
+                  landing, report['cutoff_at'])
     return True
 
 
