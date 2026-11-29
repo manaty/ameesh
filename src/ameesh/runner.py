@@ -8284,6 +8284,34 @@ class AgentWorker(threading.Thread):
                       "%d replays, the next wake follows the doubled delay"
                       % (self.name, lot, reason, self.LOT_WAKE_RETRY_MAX))
 
+    def _settle_launched_turn_wake(self, spec: dict) -> None:
+        """#8465 : un tour lancé sur un lot solde la dette de réveil de ce lot,
+        quelle que soit la voie qui a ouvert le tour.
+
+        `_settle_lot_wake` ne s'applique qu'aux tours choisis par
+        `_lot_wake_spec` ; un courrier (ou une suite, une consigne) peut
+        lancer un tour dans la session du lot (`session_work_item`) dont le
+        réveil compté n'avait pas lancé son harnais. La dette restait alors
+        due et la passe suivante rejouait un réveil, hors délai de repos
+        (#8458, `LOT_WAKE_RETRY_MAX`). Seule la dette du lot de CE tour est
+        effacée : celles des autres lots restent dues."""
+        if not getattr(self, "_turn_launched", False):
+            return
+        lot = str(spec.get("lot")
+                  or (self.agent or {}).get("session_work_item") or "").strip()
+        if not lot.isdigit():
+            return
+        try:
+            out = storage.of(self.db).lot_sessions.settle_lot_wake(
+                self.name, int(lot), launched=True)
+        except db_mod.DbError as exc:
+            log_async("[%s] wake debt on lot #%s not cleared at launch (%s)"
+                      % (self.name, lot, db_mod.explain(exc)))
+            return
+        if out.get("found"):
+            log_async("[%s] wake debt on lot #%s cleared: %s turn launched"
+                      % (self.name, lot, spec.get("kind") or "?"))
+
     def _turn_not_started_reason(self, result) -> str:
         """#8423 : pourquoi le tour n'a pas lancé son harnais, au mieux de ce
         que le worker sait (les sorties les plus détaillées ont déjà leur
@@ -9085,6 +9113,8 @@ class AgentWorker(threading.Thread):
                 self._forget_wake_claim()
             if spec.get("lot_wake"):
                 self._settle_lot_wake(spec, result)
+            else:
+                self._settle_launched_turn_wake(spec)
             self._settle_runner_retry(spec)
             if (getattr(self, "agent", None) or {}).get("created_by"):
                 # B 40615 : toute sortie du tour (préparation refusée, échec
