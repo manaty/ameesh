@@ -52,7 +52,7 @@ Ce qui existe déjà et sur quoi on s'appuie :
   `tarif_eur_h` seul reste le coût allumé, éteint inconnu.
 - **Baseline et burst** **[owner]**. Un mesh garde au plus `baseline_hosts`
   hôtes toujours allumés. La règle owner du 2026-10-22 en gardait 2 (leader
-  et réserve) ; la décision owner du 2026-11-21 (#229987, #8029) la remplace :
+  et réserve) ; la décision owner du 2026-11-21 23:01Z, consignée sur #8026 (#8029), la remplace :
   **au repos, seul le hub reste allumé**, et `baseline_hosts` vaut 0 par
   défaut. Le hub porte une carte `capacity: services` (#8030) : toujours
   allumé, jamais drainé, il prend la place de la garde du leader élu et de sa

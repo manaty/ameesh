@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8421 (tranche 4 de #8029) : hub seul au repos.
 
-Décision owner du 21/11 (#229987) : au repos, seul le hub `manaty-mesh-1`
+Décision owner du 21/11 23:01Z, consignée sur #8026 : au repos, seul le hub `manaty-mesh-1`
 reste allumé. Une carte Host `capacity: services` (#8030) porte cette base
 toujours allumée : elle prend la place du détenteur élu et de sa réserve,
 qui peuvent dormir et être réveillés par l'adaptateur (#8028). Sans carte
