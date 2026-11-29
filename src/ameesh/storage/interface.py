@@ -2020,17 +2020,19 @@ class Mailbox(Domain):
         """L'id du message de `sender` à `recipient` déposé sous cette
         Idempotency-Key (`payload.idempotency_key`, §16 #3889), ou None."""
 
-    def canon_process_seen(self, recipient: str, canon: str, path: str,
-                           fingerprint: str, limit: int = 200) -> bool:
-        """#8515 : ce destinataire a-t-il déjà reçu ce bloc de règles ?
+    def canon_process_last_fingerprint(self, recipient: str, canon: str,
+                                       path: str) -> str | None:
+        """#8515 : empreinte du DERNIER bloc de règles servi à ce destinataire.
 
-        Vrai si un de ses `limit` derniers messages est le courrier
-        `canon-process` du système portant le même `canon`, le même `path` et
-        la même empreinte de contenu. Le pilote Postgres lit `payload` seul
-        (jamais le corps) ; un stockage qui ne sert pas cette lecture rend
-        False : l'absence de preuve ne supprime jamais un envoi.
+        Relit le courrier `canon-process` le plus récent de la fiche (`canon`,
+        `path`) déposé à ce destinataire ; None s'il n'y en a aucun, ou si ce
+        courrier ne porte pas d'empreinte (format antérieur). C'est le seul
+        contenu qui compte : après A → B, un retour à A est un changement pour
+        le destinataire et doit repartir. Le pilote Postgres lit `payload`
+        seul (jamais le corps) ; un stockage qui ne sert pas cette lecture
+        rend None : l'absence de preuve ne supprime jamais un envoi.
         """
-        return False
+        return None
 
     @abc.abstractmethod
     def lock_recipient(self, recipient: str) -> dict | None:

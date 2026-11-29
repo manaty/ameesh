@@ -776,6 +776,26 @@ class PushProcessTest(_TmpMixin, PgTestCase):
                          (0, 2), second.processes)
         self.assertEqual(len(self._sujets("orchestre")), 1)
 
+    def test_un_retour_au_texte_anterieur_est_rediffuse(self):
+        # #8515 (B relecture) : l'idempotence porte sur le DERNIER contenu
+        # servi, pas sur un contenu déjà vu. A, puis B, puis retour à A : le
+        # retour est un changement pour le destinataire, qui n'a que B ; un
+        # contenu identique plus ancien ne l'absorbe pas.
+        self.sync()
+        corps = "# Processus de lot\n\n- règle %s\n"
+        for regle in ("A", "B", "A"):
+            self._change(corps % regle)
+            rapport = self.sync()
+            self.assertEqual((rapport.processes.sent,
+                              rapport.processes.deduplicated), (2, 0),
+                             rapport.processes)
+        recus = self._sujets("orchestre")
+        self.assertEqual(len(recus), 3, recus)
+        empreintes = [m["payload"]["fingerprint"] for m in recus]
+        self.assertEqual(empreintes[0], empreintes[2])
+        self.assertNotEqual(empreintes[0], empreintes[1])
+        self.assertIn("règle A", recus[2]["body"])
+
     def test_une_regle_urgente_ignore_la_fenetre(self):
         # #8267 : `urgent: true` dans le frontmatter part tout de suite.
         self.sync()

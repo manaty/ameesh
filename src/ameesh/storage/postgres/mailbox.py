@@ -498,34 +498,24 @@ class Mailbox(interface.Mailbox):
             (sender, recipient, key))
         return int(rows[0]["id"]) if rows else None
 
-    def canon_process_seen(self, recipient, canon, path, fingerprint,
-                           limit=200) -> bool:
-        """#8515 : le même bloc de règles a-t-il déjà été déposé à ce
-        destinataire ? Lecture des `payload` seuls des derniers messages
-        (index destinataire/date), jamais des corps."""
-        if not fingerprint:
-            return False
+    def canon_process_last_fingerprint(self, recipient, canon, path) -> str | None:
+        """#8515 : empreinte du dernier courrier `canon-process` de cette
+        fiche déposé à ce destinataire. Filtre en SQL sur l'événement, le
+        canon et le chemin, puis ne lit que le `payload` de la ligne la plus
+        récente — jamais les corps. Un message antérieur au même contenu ne
+        compte pas : A → B → A rediffuse A."""
         rows = self.db.query(
-            "SELECT payload FROM agent_mailbox"
-            " WHERE recipient = %s ORDER BY created_at DESC LIMIT %s",
-            (recipient, max(1, int(limit))))
-        for row in rows:
-            payload = row.get("payload")
-            if isinstance(payload, str):
-                try:
-                    payload = json.loads(payload)
-                except (TypeError, ValueError):
-                    continue
-            if not isinstance(payload, dict):
-                continue
-            if (payload.get("event") != "canon-process"
-                    or payload.get("fingerprint") != fingerprint
-                    or (payload.get("path") or "") != path):
-                continue
-            if (payload.get("canon") or "") != (canon or ""):
-                continue
-            return True
-        return False
+            "SELECT payload->>'fingerprint' AS fingerprint FROM agent_mailbox"
+            " WHERE recipient = %s"
+            "   AND payload->>'event' = 'canon-process'"
+            "   AND payload->>'path' = %s"
+            "   AND COALESCE(payload->>'canon', '') = %s"
+            " ORDER BY id DESC LIMIT 1",
+            (recipient, path, canon or ""))
+        if not rows:
+            return None
+        value = rows[0].get("fingerprint")
+        return value or None
 
     def get(self, message_id) -> dict | None:
         rows = self.db.query("SELECT %s FROM agent_mailbox WHERE id = %%s" % MAIL_COLUMNS,

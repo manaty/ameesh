@@ -2563,9 +2563,9 @@ class ProcessSync:
     poussées en message `event` aux agents de l'hôte (réveil regroupé C9) :
     leur prochain tour les lit.
 
-    #8515 : un même bloc de règles n'est déposé qu'une fois par destinataire
-    (empreinte de contenu, pas de commit) ; `deduplicated` compte les envois
-    ainsi évités."""
+    #8515 : le même bloc de règles n'est pas redéposé au destinataire tant
+    # qu'il est le dernier qu'il a reçu (empreinte de contenu, pas de commit) ;
+    # `deduplicated` compte les envois ainsi évités."""
 
     #: titres des fiches poussées
     changed: list[str] = field(default_factory=list)
@@ -2577,8 +2577,8 @@ class ProcessSync:
     informed: int = 0
     #: #8267 : fiches retenues le temps que leurs révisions se stabilisent
     held: int = 0
-    #: #8515 : envois supprimés parce que le même bloc de règles avait déjà
-    #: été déposé au destinataire (idempotence sur le contenu)
+    #: #8515 : envois supprimés parce que le dernier bloc de règles servi au
+    #: destinataire est le même (idempotence sur le contenu)
     deduplicated: int = 0
     #: diff git illisible : aucune poussée, les règles restent lues par le brief
     error: str = ""
@@ -2611,11 +2611,6 @@ PROCESS_PUSH_GROUP_S = 50 * 60.0
 #: avance le repère. La fenêtre de 50 min est une attente de stabilité, pas
 #: une famine.
 PROCESS_PUSH_GROUP_MAX_S = 4 * 3600.0
-#: #8515 : messages récents relus dans la boîte d'un destinataire avant de lui
-#: redéposer le même bloc de règles. L'empreinte porte sur le contenu de la
-#: fiche (frontmatter sans `updated:` et sections), pas sur le commit : deux
-#: révisions du canon qui servent le même bloc n'envoient qu'un courrier.
-PROCESS_PUSH_DEDUP_SCAN = 200
 #: #6425 : marque de coupe d'un extrait trop long ; le lien de la fiche suit.
 PROCESS_PUSH_CUT = "… [cut at %d bytes — read the whole card at the link below]"
 #: #6640 : nom de la « section » du frontmatter (hors `updated:`, qui bouge à
@@ -2693,9 +2688,10 @@ def _rules_fingerprint(text: str) -> str:
     `updated:` et sections, dans l'ordre).
 
     Elle ne dépend pas du commit : deux révisions qui aboutissent au même
-    contenu ont la même empreinte, et le courrier n'est déposé qu'une fois au
-    même destinataire. C'est l'idempotence demandée sur le contenu servi, pas
-    sur la suite des révisions."""
+    contenu ont la même empreinte, et ce contenu n'est pas redéposé tant qu'il
+    est le dernier reçu par le destinataire. C'est l'idempotence demandée sur
+    le contenu servi, pas sur la suite des révisions : après A puis B, un
+    retour à A est un changement et repart."""
     sections = _process_sections(text)
     blob = "\n\n".join("%s\n%s" % (key, texte) for key, texte in sections)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -2843,17 +2839,19 @@ def _process_push(process, old: str, source) -> ProcessPush | None:
 
 def _process_content_seen(db, recipient: str, canon_id: str, path: str,
                           fingerprint: str) -> bool:
-    """#8515 : ce destinataire a-t-il déjà reçu ce bloc de règles ?
+    """#8515 : ce bloc de règles est-il le dernier déjà servi au destinataire ?
 
-    Le stockage relit les `PROCESS_PUSH_DEDUP_SCAN` derniers messages du
-    destinataire (payload seul) et compare l'empreinte de contenu ; le commit,
-    la base et le diff n'entrent pas dans la comparaison. Une erreur de
+    Le stockage relit le dernier courrier `canon-process` de cette fiche
+    (payload seul) et compare son empreinte de contenu ; le commit, la base et
+    le diff n'entrent pas dans la comparaison. Un contenu identique servi plus
+    tôt ne compte pas : après A → B, le retour à A doit repartir. Une erreur de
     lecture remonte : le sync échoue et sera rejoué, plutôt que de pousser à
     l'aveugle ou de continuer dans une transaction annulée."""
     if not fingerprint:
         return False
-    return bool(storage.of(db).mailbox.canon_process_seen(
-        recipient, canon_id, path, fingerprint, PROCESS_PUSH_DEDUP_SCAN))
+    dernier = storage.of(db).mailbox.canon_process_last_fingerprint(
+        recipient, canon_id, path)
+    return dernier is not None and dernier == fingerprint
 
 
 def _fold(text: str) -> str:
@@ -2961,11 +2959,12 @@ def sync_processes(db: Db, canon: Canon, host: str, agents: list[str]) -> Proces
 
     #8515 : l'envoi est idempotent sur le **contenu servi**. Chaque courrier
     porte l'empreinte du bloc de règles de la fiche (frontmatter sans
-    `updated:` et sections, pas le commit) ; un destinataire qui a déjà reçu
-    cette empreinte ne reçoit rien, même si une autre révision du canon la
-    lui sert à nouveau (base ré-ancrée, deux fusions rapprochées, retour au
-    même texte). Le rapport compte ces envois `deduplicated`, séparés des
-    `sent`.
+    `updated:` et sections, pas le commit) ; un destinataire dont le dernier
+    courrier de cette fiche porte la même empreinte ne reçoit rien, même si
+    une autre révision du canon la lui sert à nouveau (base ré-ancrée, deux
+    fusions rapprochées). Un contenu plus ancien ne compte pas : A → B → A
+    rediffuse A, que le destinataire n'a pas reçu en dernier. Le rapport
+    compte ces envois `deduplicated`, séparés des `sent`.
 
     #1464 : un repère qui n'appartient à aucune des deux histoires (canon
     réécrit, repère d'un autre canon) ne peut plus produire de diff ; il est
@@ -3082,10 +3081,11 @@ def sync_processes(db: Db, canon: Canon, host: str, agents: list[str]) -> Proces
             for name in sorted(set(agents)):
                 if name in done.skipped_retired:
                     continue
-                # #8515 : même bloc de règles déjà déposé à ce destinataire —
+                # #8515 : le dernier bloc servi à ce destinataire est le même —
                 # aucune seconde diffusion, même si le commit ou la base ont
                 # changé. Le repère avance tout de même (claim_commit plus
-                # haut) : le contenu a été traité.
+                # haut) : le contenu a été traité. Un contenu identique plus
+                # ancien ne suffit pas (A → B → A repart).
                 if _process_content_seen(tx, name, canon_ident,
                                          process.fiche.path, push.fingerprint):
                     done.deduplicated += 1
