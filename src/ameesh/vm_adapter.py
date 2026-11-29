@@ -459,10 +459,10 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     # stop, see `stop_evidence`).
     if ci and ci.get('state') == 'waiting':
         return True
-    # #8537: a live freeze without a report on its head waits for the host the
-    # canon names as its prevalidation host. `prevalidation` is the evidence
-    # read by `host_release.prevalidation_wake_evidence`; `unknown` never wakes
-    # (it only forbids a stop, like #8031).
+    # #8537: a live `waiting-host` demand waits for the host the canon names
+    # as its prevalidation host. `prevalidation` is the evidence read by
+    # `host_release.prevalidation_wake_evidence`; `unknown` never wakes (it
+    # only forbids a stop, like #8031).
     if prevalidation and prevalidation.get('state') == 'waiting':
         return True
     # #7769: `admitted_hosts` is declarative and nullable (0029). A row outside
@@ -588,8 +588,8 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     # this VM's runners serve. A named lease or turn is reported first.
     ci = host_release.ci_wake_evidence(db, host, now=now,
                                        released_ts=control.get('released_ts'))
-    # #8537: a live freeze without a report (canon-derived) keeps this host up;
-    # an unreadable canon/read is doubt and refuses the halt, never a wake.
+    # #8537: a live `waiting-host` demand keeps this host up; an unreadable
+    # canon/read is doubt and refuses the halt, never a wake.
     prevalidation = host_release.prevalidation_wake_evidence(
         cfg, db, host, now=now, canons=canons)
     from . import release_progress

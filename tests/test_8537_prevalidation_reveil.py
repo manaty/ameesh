@@ -1,21 +1,29 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#8537 : un gel vivant sans rapport de prévalidation réveille son hôte.
+"""#8537 : un gel qui attend vraiment sa prévalidation réveille son hôte.
 
-Le prédicat est **dérivé du gel** (pas de ligne de demande) : lot encore en
-`qa`, dernier jalon `frozen`, aucun rapport de prévalidation sur cette tête,
-gel plus récent que la borne du canon (`prevalidation.timeout_seconds`), et
-l'hôte déclaré par le bloc `prevalidation` effectif du projet. Il arme la
-cause de retour de `wake_due` (même rang que la file CI, #8031) ; une lecture
-impossible ne réveille pas et interdit l'arrêt. L'appel synchrone du gel
-attend ensuite le retour de l'hôte, hors créneau heavy, dans la limite du
-canon.
+La cause de réveil n'est plus dérivée du gel : l'appel synchrone du gel écrit
+une ligne ``waiting-host`` (avec ``waiting_until``) dans
+``prevalidation_reports``, sur la clé (lot, tête), juste avant d'attendre son
+hôte. ``wake_due`` ne lit que ces lignes non expirées ; le vrai rapport ou un
+non concluant les remplace, et la ligne est levée à la sortie de l'appel quelle
+que soit l'issue. Une lecture impossible ne réveille pas et interdit l'arrêt.
+
+Témoins de la relecture (auditeur B1, ameesh-cx2) :
+
+* (a) un porteur ``integration/**`` déjà testé par son composeur est « sauté »
+  avant l'appel : ni run, ni demande, donc pas de réveil ;
+* (b) sans arbre portant la tête, sans cible lisible, sans ``--sha`` ou sans
+  outillage, le refus tombe avant la demande ;
+* (c) un transport qui échoue (``no-vm``, ``gate-preempted``,
+  ``transport-lost``) lève la demande et nomme le temps déjà donné à l'hôte ;
+  aucun réveil ne survit à l'appelant.
 """
 from __future__ import annotations
 
 import itertools
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -45,12 +53,8 @@ def block(*hosts, timeout=3600):
     return {"state": "block", "hosts": tuple(hosts), "timeout_seconds": timeout}
 
 
-def rows(*values):
-    return list(values)
-
-
-class FreezesWithoutReportTest(PgTestCase):
-    """Le prédicat de stockage sur un schéma Postgres réel (0450)."""
+class DemandStorageTest(PgTestCase):
+    """La demande matérialisée sur un schéma Postgres réel (0450)."""
 
     def setUp(self):
         super().setUp()
@@ -76,45 +80,93 @@ class FreezesWithoutReportTest(PgTestCase):
                            "sha": sha, "outcome": "green", "ok": True,
                            "causes": []})
 
-    def test_a_live_freeze_without_report_is_due(self):
+    def test_an_open_demand_is_due(self):
         self.lot(98537)
         self.frozen(98537, SHA, NOW - 60)
-        got = self.store.freezes_without_report()
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60, hosts=[HOST])
+        got = self.store.due_demands(NOW)
         self.assertEqual([row["work_item_id"] for row in got], [98537])
         self.assertEqual(got[0]["app"], "nexlink")
         self.assertEqual(got[0]["head_sha"], SHA)
-        self.assertAlmostEqual(got[0]["frozen_ts"], NOW - 60, places=3)
+        self.assertAlmostEqual(got[0]["waiting_until"], NOW + 60, places=3)
 
-    def test_a_report_on_the_head_closes_the_demand(self):
+    def test_a_final_report_replaces_the_demand(self):
         self.lot(98537)
         self.frozen(98537, SHA, NOW - 60)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60)
         self.report(98537, SHA)
-        self.assertEqual(self.store.freezes_without_report(), [])
+        self.assertEqual(self.store.due_demands(NOW), [])
+        self.assertEqual(self.store.report(98537, SHA)["outcome"], "green")
+
+    def test_close_demand_lifts_it_without_erasing_a_report(self):
+        self.lot(98537)
+        self.frozen(98537, SHA, NOW - 60)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60)
+        self.store.close_demand(98537, SHA)
+        self.assertEqual(self.store.due_demands(NOW), [])
+        self.report(98537, SHA)
+        self.store.close_demand(98537, SHA)
+        self.assertEqual(self.store.report(98537, SHA)["outcome"], "green")
+
+    def test_an_expired_demand_is_not_due(self):
+        self.lot(98537)
+        self.frozen(98537, SHA, NOW - 60)
+        self.store.open_demand(98537, SHA, waiting_until=NOW - 1)
+        self.assertEqual(self.store.due_demands(NOW), [])
+
+    def test_a_re_frozen_head_drops_the_old_demand(self):
+        self.lot(98537)
+        self.frozen(98537, SHA, NOW - 120)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60)
+        self.frozen(98537, "b" * 40, NOW - 30)
+        self.assertEqual(self.store.due_demands(NOW), [])
+
+    def test_a_lot_out_of_qa_is_not_due(self):
+        self.lot(98537, state="build")
+        self.frozen(98537, SHA, NOW - 60)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60)
+        self.assertEqual(self.store.due_demands(NOW), [])
 
     def test_a_report_on_another_head_does_not_close_it(self):
         self.lot(98537)
         self.frozen(98537, SHA, NOW - 60)
         self.report(98537, "b" * 40)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60)
         self.assertEqual([row["work_item_id"] for row in
-                          self.store.freezes_without_report()], [98537])
+                          self.store.due_demands(NOW)], [98537])
 
-    def test_only_the_latest_freeze_and_only_qa(self):
+    def test_open_demand_does_not_overwrite_a_final_report(self):
         self.lot(98537)
-        self.frozen(98537, "b" * 40, NOW - 120)
-        self.frozen(98537, SHA, NOW - 30)
-        self.lot(98538, state="build")
-        self.frozen(98538, "c" * 40, NOW - 10)
-        got = self.store.freezes_without_report()
-        self.assertEqual([(row["work_item_id"], row["head_sha"]) for row in got],
-                         [(98537, SHA)])
+        self.frozen(98537, SHA, NOW - 60)
+        self.report(98537, SHA)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60)
+        self.assertEqual(self.store.due_demands(NOW), [])
+        self.assertEqual(self.store.report(98537, SHA)["outcome"], "green")
 
-    def test_most_recent_freeze_first_and_limit(self):
-        for ident, at in ((98537, NOW - 300), (98538, NOW - 60)):
+    def test_a_previous_waiting_host_is_rewritten(self):
+        self.lot(98537)
+        self.frozen(98537, SHA, NOW - 60)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 10)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 120)
+        got = self.store.due_demands(NOW)
+        self.assertAlmostEqual(got[0]["waiting_until"], NOW + 120, places=3)
+
+    def test_waiting_host_is_never_read_as_a_report(self):
+        self.lot(98537)
+        self.frozen(98537, SHA, NOW - 60)
+        self.store.open_demand(98537, SHA, waiting_until=NOW + 60)
+        self.assertIsNone(self.store.report(98537, SHA))
+        self.assertIsNone(self.store.latest(98537))
+        self.assertEqual(self.store.failures_since(999, 3600), [])
+
+    def test_due_demands_order_and_limit(self):
+        for ident, until in ((98537, NOW + 300), (98538, NOW + 60)):
             self.lot(ident)
-            self.frozen(ident, SHA, at)
-        got = self.store.freezes_without_report(limit=1)
+            self.frozen(ident, SHA, NOW - 60)
+            self.store.open_demand(ident, SHA, waiting_until=until)
+        got = self.store.due_demands(NOW, limit=1)
         self.assertEqual([row["work_item_id"] for row in got], [98538])
-        got = self.store.freezes_without_report()
+        got = self.store.due_demands(NOW)
         self.assertEqual([row["work_item_id"] for row in got], [98538, 98537])
 
 
@@ -150,9 +202,9 @@ class PrevalidationBlockTest(unittest.TestCase):
 
 
 class PrevalidationWakeEvidenceTest(unittest.TestCase):
-    def fake(self, rows, *, canons=None):
+    def fake(self, rows):
         store = SimpleNamespace(prevalidation=SimpleNamespace(
-            freezes_without_report=lambda limit=100: list(rows)))
+            due_demands=lambda now, limit=100: list(rows)))
         return mock.patch.object(host_release.storage, "of", return_value=store)
 
     def evidence(self, rows, *, blocks=None, canons=None, host=HOST, now=NOW):
@@ -168,10 +220,10 @@ class PrevalidationWakeEvidenceTest(unittest.TestCase):
                 return host_release.prevalidation_wake_evidence(
                     None, object(), host, now=now, canons=canons or [canon(source())])
 
-    def test_a_recent_live_freeze_for_the_host_waits(self):
+    def test_a_live_demand_for_the_host_waits(self):
         got = self.evidence(
             [{"work_item_id": 8537, "app": "nexlink", "head_sha": SHA,
-              "frozen_ts": NOW - 60}],
+              "waiting_until": NOW + 60}],
             blocks={"nexlink": ("block", (HOST,), 3600)})
         self.assertEqual(got["state"], "waiting")
         self.assertEqual((got["lot"], got["sha"], got["project"]),
@@ -180,27 +232,27 @@ class PrevalidationWakeEvidenceTest(unittest.TestCase):
     def test_another_host_is_not_a_wake_cause(self):
         got = self.evidence(
             [{"work_item_id": 8537, "app": "nexlink", "head_sha": SHA,
-              "frozen_ts": NOW - 60}],
+              "waiting_until": NOW + 60}],
             blocks={"nexlink": ("block", ("ameesh-agents-1",), 3600)})
         self.assertEqual(got["state"], "idle")
 
-    def test_a_stale_freeze_no_longer_wakes(self):
+    def test_an_expired_demand_no_longer_wakes(self):
         got = self.evidence(
             [{"work_item_id": 8537, "app": "nexlink", "head_sha": SHA,
-              "frozen_ts": NOW - 4000}],
+              "waiting_until": NOW - 1}],
             blocks={"nexlink": ("block", (HOST,), 3600)})
         self.assertEqual(got["state"], "idle")
 
     def test_a_project_without_a_block_is_idle(self):
         got = self.evidence(
             [{"work_item_id": 8537, "app": "omarchy", "head_sha": SHA,
-              "frozen_ts": NOW - 60}])
+              "waiting_until": NOW + 60}])
         self.assertEqual(got["state"], "idle")
 
     def test_an_unreadable_canon_is_doubt(self):
         got = self.evidence(
             [{"work_item_id": 8537, "app": "nexlink", "head_sha": SHA,
-              "frozen_ts": NOW - 60}],
+              "waiting_until": NOW + 60}],
             blocks={"nexlink": RuntimeError("boom")})
         self.assertEqual(got["state"], "unknown")
 
@@ -220,6 +272,12 @@ class PrevalidationWakeEvidenceTest(unittest.TestCase):
 
     def test_an_empty_reading_is_idle(self):
         self.assertEqual(self.evidence([])["state"], "idle")
+
+    def test_a_row_without_a_reading_is_doubt(self):
+        got = self.evidence(
+            [{"work_item_id": 8537, "app": "nexlink", "head_sha": SHA}],
+            blocks={"nexlink": ("block", (HOST,), 3600)})
+        self.assertEqual(got["state"], "unknown")
 
 
 class WakeAndBlockerTest(unittest.TestCase):
@@ -343,65 +401,293 @@ class HostWaitTest(unittest.TestCase):
 
 
 class RunWaitsBeforeHeavyTest(unittest.TestCase):
-    def test_wait_host_runs_before_the_heavy_slot(self):
-        order = []
-        params = Parameters(params=SimpleNamespace(hosts=(HOST, ),
-                                                   timeout_seconds=60),
-                            repo="/canon", commit="c" * 40, project="nexlink")
+    """#8537 : plan d'abord, demande, attente hors créneau, run ensuite."""
 
-        @contextmanager
-        def heavy(*_args, **_kwargs):
-            order.append("heavy")
+    def setUp(self):
+        self.order = []
+        self.heavy_active = 0
+        self.slots = 0
+        self.params = Parameters(
+            params=Prevalidation(classes=("P0",), contracts=(), hosts=(HOST,),
+                                 timeout_seconds=60),
+            repo="/canon", commit="c" * 40, project="nexlink")
+        self.prepared = SimpleNamespace(
+            plan={"classes": {"test_x": ["P0"]}, "parts": {},
+                  "contract": [], "selection": {"mode": "impacted"}},
+            path="/tree/plan.json", tree="/tree",
+            close=lambda **_kwargs: None)
+
+    @contextmanager
+    def _slot(self):
+        self.slots += 1
+        label = "slot%d" % self.slots
+        self.order.append("enter:" + label)
+        self.heavy_active += 1
+        try:
             yield 0.0
+        finally:
+            self.heavy_active -= 1
+            self.order.append("exit:" + label)
 
-        def wait(*_args, **_kwargs):
-            order.append("wait")
-            return HOST, 3.0
+    def _heavy_queue(self, *_args, **_kwargs):
+        return self._slot()
 
-        def prepare(*_args, **_kwargs):
-            raise RuntimeError("stop after the heavy slot")
+    def _prepare(self, *_args, **_kwargs):
+        self.assertEqual(self.heavy_active, 1)
+        self.order.append("prepare")
+        return self.prepared
 
-        with mock.patch.object(calls, "parameters", return_value=params), \
-                mock.patch.object(calls, "wait_for_prevalidation_host",
-                                  side_effect=wait), \
-                mock.patch.object(calls, "tooling"), \
-                mock.patch.object(calls, "seen_elsewhere", return_value={}), \
-                mock.patch.object(calls, "map_for", return_value=(None, None)), \
-                mock.patch.object(calls, "heavy_queue", side_effect=heavy), \
-                mock.patch.object(calls, "prepare", side_effect=prepare):
-            with self.assertRaises(RuntimeError):
-                calls.run(object(), object(), 8537, repo="/tree", head=SHA,
-                          base="b" * 40, project="nexlink", wait_host=True)
-        self.assertEqual(order, ["wait", "heavy"])
+    def _open(self, *_args, **_kwargs):
+        self.assertEqual(self.heavy_active, 0)
+        self.order.append("demand")
+        return object()
+
+    def _close(self, store, *_args, **_kwargs):
+        if store is not None:
+            self.order.append("close")
+
+    def _wait(self, *_args, **_kwargs):
+        self.assertEqual(self.heavy_active, 0)
+        self.order.append("wait")
+        return HOST, 3.0
+
+    def _run(self, *_args, **_kwargs):
+        self.assertEqual(self.heavy_active, 1)
+        self.order.append("run")
+        return {"ok": True, "outcome": "run-green", "causes": []}
+
+    def _patchers(self):
+        return {
+            "parameters": mock.patch.object(
+                calls, "parameters", return_value=self.params),
+            "tooling": mock.patch.object(calls, "tooling"),
+            "seen_elsewhere": mock.patch.object(
+                calls, "seen_elsewhere", return_value={}),
+            "map_for": mock.patch.object(
+                calls, "map_for", return_value=(None, None)),
+            "prepare": mock.patch.object(
+                calls, "prepare", side_effect=self._prepare),
+            "contract_fallback": mock.patch.object(
+                calls, "contract_fallback", return_value=None),
+            "open": mock.patch.object(
+                calls, "_open_demand", side_effect=self._open),
+            "close": mock.patch.object(
+                calls, "_close_demand", side_effect=self._close),
+            "wait": mock.patch.object(
+                calls, "wait_for_prevalidation_host", side_effect=self._wait),
+            "hosts": mock.patch.object(
+                calls, "_run_hosts", side_effect=self._run),
+            "heavy": mock.patch.object(
+                calls, "heavy_queue", side_effect=self._heavy_queue),
+        }
+
+    def _run_lot(self, *, deadline=None, wait_host=True, overrides=None):
+        patchers = self._patchers()
+        patchers.update(overrides or {})
+        with ExitStack() as stack:
+            for patcher in patchers.values():
+                stack.enter_context(patcher)
+            return calls.run(object(), object(), 8537, repo="/tree", head=SHA,
+                             base="b" * 40, project="nexlink",
+                             deadline=deadline, wait_host=wait_host)
+
+    def test_plan_then_demand_then_wait_then_run(self):
+        self._run_lot()
+        self.assertEqual(self.order, [
+            "enter:slot1", "prepare", "exit:slot1",
+            "demand", "wait",
+            "enter:slot2", "run", "exit:slot2", "close"])
 
     def test_the_host_wait_does_not_eat_the_work_budget(self):
-        params = Parameters(params=Prevalidation(classes=("P0",), contracts=(),
-                                                 hosts=(HOST,),
-                                                 timeout_seconds=60),
-                            repo="/canon", commit="c" * 40, project="nexlink")
         deadline = calls.Deadline(420.0, wall=time.monotonic() + 570.0)
         before = deadline.at
-
-        @contextmanager
-        def heavy(*_args, **_kwargs):
-            yield 0.0
-
-        with mock.patch.object(calls, "parameters", return_value=params), \
-                mock.patch.object(calls, "wait_for_prevalidation_host",
-                                  return_value=(HOST, 3.0)), \
-                mock.patch.object(calls, "tooling"), \
-                mock.patch.object(calls, "seen_elsewhere", return_value={}), \
-                mock.patch.object(calls, "map_for", return_value=(None, None)), \
-                mock.patch.object(calls, "heavy_queue", side_effect=heavy), \
-                mock.patch.object(calls, "prepare",
-                                  side_effect=RuntimeError("stop after the slot")):
-            with self.assertRaises(RuntimeError):
-                calls.run(object(), object(), 8537, repo="/tree", head=SHA,
-                          base="b" * 40, project="nexlink", deadline=deadline,
-                          wait_host=True)
+        self._run_lot(deadline=deadline)
         #: #7161 : l'attente du retour est suspendue du budget, comme celle du
         #: créneau heavy ; la borne murale, elle, n'est pas repoussée.
         self.assertAlmostEqual(deadline.at - before, 3.0, delta=0.2)
+
+    def test_the_historical_path_has_one_slot_and_no_demand(self):
+        self._run_lot(wait_host=False)
+        self.assertEqual(self.order, [
+            "enter:slot1", "prepare", "run", "exit:slot1"])
+
+    def test_a_transport_refusal_lifts_the_demand_and_names_the_wait(self):
+        for cause in calls.TRANSPORT_OUTCOMES:
+            with self.subTest(cause=cause):
+                self.order.clear()
+                self.slots = 0
+                self.heavy_active = 0
+
+                def refused(*_args, **_kwargs):
+                    self.assertEqual(self.heavy_active, 1)
+                    self.order.append("run")
+                    raise calls.prevalidation.PrevalidationError(
+                        cause, "agent endormi")
+
+                overrides = {"hosts": mock.patch.object(
+                    calls, "_run_hosts", side_effect=refused)}
+                with self.assertRaises(
+                        calls.prevalidation.PrevalidationError) as got:
+                    self._run_lot(overrides=overrides)
+                self.assertEqual(got.exception.cause, cause)
+                self.assertIn("agent endormi", got.exception.why)
+                self.assertIn("hôte attendu 3s", got.exception.why)
+                self.assertEqual(self.order[-1], "close")
+
+    def test_no_demand_when_the_selection_has_no_declared_class(self):
+        self.prepared.plan = {"classes": {"test_x": ["P2"]}, "parts": {},
+                              "contract": [], "selection": {"mode": "impacted"}}
+        with self.assertRaises(calls.prevalidation.PrevalidationError) as got:
+            self._run_lot()
+        self.assertEqual(got.exception.cause, "selection-unsafe")
+        self.assertNotIn("demand", self.order)
+        self.assertNotIn("wait", self.order)
+
+    def test_no_demand_when_the_project_is_not_tooled(self):
+        missing = calls.prevalidation.PrevalidationError(
+            "tooling-missing", "plan absent au SHA")
+        overrides = {"tooling": mock.patch.object(
+            calls, "tooling", side_effect=missing)}
+        with self.assertRaises(calls.prevalidation.PrevalidationError) as got:
+            self._run_lot(overrides=overrides)
+        self.assertEqual(got.exception.cause, "tooling-missing")
+        self.assertEqual(self.order, [])
+        self.assertNotIn("demand", self.order)
+
+    def test_no_demand_when_the_caller_wall_is_already_spent(self):
+        deadline = calls.Deadline(0.0)
+        with self.assertRaises(calls.prevalidation.PrevalidationError) as got:
+            self._run_lot(deadline=deadline)
+        self.assertEqual(got.exception.cause, "run-incomplete")
+        self.assertEqual(self.order, [])
+        self.assertNotIn("demand", self.order)
+
+
+class _FakeDemandDomain:
+    """Le domaine `prevalidation` minimal : une ligne par (lot, tête)."""
+
+    def __init__(self):
+        self.rows = {}
+        self.opened = []
+
+    def open_demand(self, lot, head, *, waiting_until, hosts=()):
+        self.opened.append((lot, head, waiting_until, tuple(hosts)))
+        self.rows[(int(lot), str(head))] = float(waiting_until)
+
+    def close_demand(self, lot, head):
+        self.rows.pop((int(lot), str(head)), None)
+
+
+class AfterFreezeSkipTest(unittest.TestCase):
+    """Témoins (a)/(b)/(c) : la demande naît et meurt avec l'appel du gel."""
+
+    ITEM = {"id": 8537, "app": "nexlink", "branch": "lot/8537-x",
+            "branch_target": "main", "assignee": "mty-amh-impl-08"}
+
+    def setUp(self):
+        self.domain = _FakeDemandDomain()
+        self.journal = []
+        self.params = Parameters(
+            params=Prevalidation(classes=("P0",), contracts=(), hosts=(HOST,),
+                                 timeout_seconds=60),
+            repo="/canon", commit="c" * 40, project="nexlink")
+        self.prepared = SimpleNamespace(
+            plan={"classes": {"test_x": ["P0"]}, "parts": {},
+                  "contract": [], "selection": {"mode": "impacted"}},
+            path="/tree/plan.json", tree="/tree",
+            close=lambda **_kwargs: None)
+
+    @contextmanager
+    def _slot(self, *_args, **_kwargs):
+        yield 0.0
+
+    def _stack(self):
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(
+            calls.work, "get", return_value=dict(self.ITEM)))
+        stack.enter_context(mock.patch.object(
+            storage, "of", return_value=SimpleNamespace(prevalidation=self.domain)))
+        stack.enter_context(mock.patch.object(
+            calls, "_journal", side_effect=lambda _db, _lot, text, **_k:
+            self.journal.append(text)))
+        return stack
+
+    def test_a_carrier_already_tested_by_its_composer_never_arms_a_demand(self):
+        with self._stack() as stack:
+            run = stack.enter_context(mock.patch.object(calls, "run"))
+            stack.enter_context(mock.patch.object(
+                calls, "composer_tested", return_value={"manifest": "m", "tests": 3}))
+            got = calls.after_freeze(None, object(), 8537, SHA)
+        self.assertEqual(got["state"], "skipped")
+        run.assert_not_called()
+        self.assertEqual(self.domain.opened, [])
+        self.assertEqual(self.domain.rows, {})
+
+    def _unavailable_before_run(self, **patches):
+        with self._stack() as stack:
+            run = stack.enter_context(mock.patch.object(calls, "run"))
+            stack.enter_context(mock.patch.object(
+                calls, "composer_tested", return_value=None))
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(calls, name, **value))
+            got = calls.after_freeze(None, object(), 8537, SHA)
+        self.assertEqual(got["state"], "unavailable")
+        run.assert_not_called()
+        self.assertEqual(self.domain.opened, [])
+        self.assertEqual(self.domain.rows, {})
+
+    def test_no_tree_carrying_the_head_never_arms_a_demand(self):
+        self._unavailable_before_run(repository={"return_value": ""})
+
+    def test_an_unreadable_target_never_arms_a_demand(self):
+        self._unavailable_before_run(repository={"return_value": "/tree"},
+                                     target_base={"return_value": ""})
+
+    def test_a_freeze_without_sha_never_arms_a_demand(self):
+        with self._stack() as stack:
+            run = stack.enter_context(mock.patch.object(calls, "run"))
+            got = calls.after_freeze(None, object(), 8537, "")
+        self.assertEqual(got["state"], "unavailable")
+        run.assert_not_called()
+        self.assertEqual(self.domain.opened, [])
+
+    def test_a_transport_refusal_opens_then_lifts_the_demand(self):
+        def refused(*_args, **_kwargs):
+            raise calls.prevalidation.PrevalidationError("no-vm", "agent endormi")
+
+        with self._stack() as stack:
+            stack.enter_context(mock.patch.object(
+                calls, "composer_tested", return_value=None))
+            stack.enter_context(mock.patch.object(
+                calls, "repository", return_value="/tree"))
+            stack.enter_context(mock.patch.object(
+                calls, "target_base", return_value="b" * 40))
+            stack.enter_context(mock.patch.object(
+                calls, "parameters", return_value=self.params))
+            stack.enter_context(mock.patch.object(calls, "tooling"))
+            stack.enter_context(mock.patch.object(
+                calls, "seen_elsewhere", return_value={}))
+            stack.enter_context(mock.patch.object(
+                calls, "map_for", return_value=(None, None)))
+            stack.enter_context(mock.patch.object(
+                calls, "heavy_queue", side_effect=self._slot))
+            stack.enter_context(mock.patch.object(
+                calls, "prepare", return_value=self.prepared))
+            stack.enter_context(mock.patch.object(
+                calls, "contract_fallback", return_value=None))
+            stack.enter_context(mock.patch.object(
+                calls, "wait_for_prevalidation_host",
+                return_value=(None, 3.0)))
+            stack.enter_context(mock.patch.object(
+                calls, "_run_hosts", side_effect=refused))
+            got = calls.after_freeze(None, object(), 8537, SHA)
+
+        self.assertEqual(got["state"], "unavailable")
+        self.assertIn("hôte attendu 3s", got["why"])
+        self.assertEqual(len(self.domain.opened), 1)
+        self.assertGreater(self.domain.opened[0][2], time.time())
+        self.assertEqual(self.domain.rows, {})
+        self.assertTrue(any("hôte attendu 3s" in text for text in self.journal))
 
 
 if __name__ == "__main__":

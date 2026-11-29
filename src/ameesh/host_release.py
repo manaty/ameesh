@@ -206,27 +206,30 @@ def prevalidation_block(canons, project):
 
 def prevalidation_wake_evidence(cfg, db, host, *, now, canons=None,
                                 limit: int = 100):
-    """#8537 : un gel vivant attend-il la prévalidation de `host` ?
+    """#8537 : une demande de prévalidation vivante attend-elle `host` ?
 
-    Le prédicat est **dérivé du gel**, sans ligne de demande : un lot encore
-    en `qa`, son dernier jalon `frozen` (`freezes_without_report`), aucun
-    rapport de prévalidation sur cette tête, un gel plus récent que la borne
-    du canon du projet (`prevalidation.timeout_seconds`, jamais une durée en
-    dur) et `host` déclaré par le bloc `prevalidation` effectif du projet.
+    La demande est matérialisée par l'appel du gel (`open_demand`, ligne
+    `waiting-host`), qui la lève à sa sortie quelle que soit l'issue : sans
+    appelant, pas de demande, donc pas de réveil. `due_demands` ne rend que
+    les lignes `waiting-host` non expirées d'un lot encore en `qa`, sur sa
+    tête encore gelée (`waiting_until`, l'échéance réelle de l'appelant,
+    jamais une durée en dur) ; une demande interrompue expire à cette
+    échéance. Reste à vérifier que `host` est bien l'hôte que le bloc
+    `prevalidation` effectif du projet déclare.
 
     Lecture seule, jamais fatale : un stockage ou un canon illisible est
     ``unknown`` — pas de réveil, arrêt interdit (règle de #8031) ; un domaine
-    absent est ``inert`` (l'exécuteur médié) ; rien de dû est ``idle`` ; un gel
-    dû est ``waiting``, le plus ancien nommé.
+    absent est ``inert`` (l'exécuteur médié) ; rien de dû est ``idle`` ; une
+    demande due est ``waiting``, la plus proche échéance nommée.
     """
     try:
         store = storage.of(db)
         domain = getattr(store, "prevalidation", None)
         if domain is None:
             return {"state": "inert"}
-        rows = domain.freezes_without_report(limit=int(limit))
+        rows = domain.due_demands(float(now), limit=int(limit))
         if not isinstance(rows, (list, tuple)):
-            raise TypeError("unreadable freeze list")
+            raise TypeError("unreadable demand list")
     except Exception as exc:  # noqa: BLE001 - le doute, jamais un crash
         return {"state": "unknown", "reason": "prevalidation queue unreadable (%s)"
                 % type(exc).__name__}
@@ -245,9 +248,12 @@ def prevalidation_wake_evidence(cfg, db, host, *, now, canons=None,
     for row in rows or ():
         project = str(row.get("app") or "").strip()
         head = str(row.get("head_sha") or "").strip().lower()
-        frozen_ts = resources.finite_float(row.get("frozen_ts"))
-        if not project or not head or frozen_ts is None:
+        until = resources.finite_float(row.get("waiting_until"))
+        if not project or not head or until is None:
             unknown = True
+            continue
+        if float(now) > until:
+            #: demande périmée (l'appelant a rendu la main) : sans effet.
             continue
         block = blocks.get(project)
         if block is None:
@@ -260,16 +266,12 @@ def prevalidation_wake_evidence(cfg, db, host, *, now, canons=None,
             continue
         if host not in (block.get("hosts") or ()):
             continue
-        timeout = resources.finite_float(block.get("timeout_seconds"))
-        if timeout is None or now - frozen_ts > timeout:
-            #: demande périmée (ou borne illisible) : elle ne réveille plus.
-            continue
         due.append({"lot": int(row.get("work_item_id") or 0), "sha": head,
-                    "project": project, "frozen_ts": frozen_ts})
+                    "project": project, "waiting_until": until})
     if due:
-        oldest = min(due, key=lambda item: (item["frozen_ts"], item["lot"]))
+        oldest = min(due, key=lambda item: (item["waiting_until"], item["lot"]))
         return {"state": "waiting", "lot": oldest["lot"], "sha": oldest["sha"],
-                "project": oldest["project"], "oldest_ts": oldest["frozen_ts"]}
+                "project": oldest["project"], "waiting_until": oldest["waiting_until"]}
     if unknown:
         return {"state": "unknown",
                 "reason": "prevalidation due unreadable"}

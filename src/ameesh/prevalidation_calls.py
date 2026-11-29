@@ -1550,6 +1550,109 @@ def describe(report: dict) -> str:
     return " — ".join(bit for bit in bits if bit) or str(report.get("outcome") or "?")
 
 
+def _selection_has_work(plan, params) -> bool:
+    """#8537 : le plan a-t-il un module des classes du canon ou un contrat ?
+
+    Sans module des classes déclarées ni contrat, la prévalidation n'a rien à
+    prouver : réveiller un hôte pour elle annulerait #8536. Le plan de repli
+    (#3800) porte, lui, ses modules en P0 dès qu'il existe. Un plan sans bloc
+    `classes` lisible est laissé à `validate` : ici on ne refuse que ce qui est
+    prouvé vide, jamais sur un doute."""
+    if not isinstance(plan, dict):
+        return True
+    classes = plan.get("classes")
+    if not isinstance(classes, dict):
+        return True
+    declared = tuple(getattr(getattr(params, "params", params),
+                            "classes", ()) or ())
+    expected = {str(name) for name, entry in classes.items()
+                if isinstance(entry, (list, tuple)) and entry
+                and str(entry[0]) in declared}
+    expected |= {str(name) for name in (plan.get("contract") or ())}
+    return bool(expected)
+
+
+def _require_selection_work(plan, params) -> None:
+    """#8537 : refuser avant le réveil une sélection prouvée hors canon.
+
+    `validate` refait le contrôle complet avant le run distant ; ici seul le
+    filtre des classes déclarées et des contrats est avancé, pour ne pas tenir
+    une VM éveillée pour une sélection qui n'a rien du canon (relecture cx2).
+    Un doute sur le plan n'est pas un refus : `validate` le jugera."""
+    if not _selection_has_work(plan, params):
+        raise prevalidation.PrevalidationError(
+            "selection-unsafe",
+            "aucun module des classes déclarées ni contrat dans la sélection")
+
+
+def _open_demand(db, lot: int, head: str, *, deadline: Deadline | None,
+                 window: float, hosts, warn=None):
+    """#8537 : arme la demande de prévalidation, bornée par l'appelant.
+
+    Rend le domaine de stockage (pour la lever), ou None quand la demande ne
+    peut pas être écrite : le gel reste écrit et le run part comme avant, mais
+    l'hôte ne sera pas réveillé par elle. Une écriture impossible est signalée,
+    jamais fatale au gel."""
+    if db is None:
+        return None
+    remaining = deadline.wall_remaining() if deadline is not None else float(window or 0.0)
+    if remaining <= 0.0:
+        return None
+    try:
+        from . import storage
+        store = storage.of(db).prevalidation
+        store.open_demand(int(lot), str(head or "").strip().lower(),
+                          waiting_until=time.time() + remaining,
+                          hosts=tuple(hosts or ()))
+        return store
+    except Exception as exc:  # noqa: BLE001 - la demande est un réveil, pas le run
+        if warn is not None:
+            warn("prévalidation : demande non armée — %s" % exc)
+        return None
+
+
+def _close_demand(store, lot: int, head: str, *, warn=None) -> None:
+    """#8537 : lève la demande, quelle que soit l'issue de l'appel."""
+    if store is None:
+        return
+    try:
+        store.close_demand(int(lot), str(head or "").strip().lower())
+    except Exception as exc:  # noqa: BLE001 - une demande expirée est sans effet
+        if warn is not None:
+            warn("prévalidation : demande non levée — %s" % exc)
+
+
+def _run_hosts_annotated(prepared, params, *, host_wait: float, **kwargs):
+    """#8537 : `_run_hosts`, et le temps déjà donné à l'hôte dans le refus."""
+    try:
+        return _run_hosts(prepared, params, **kwargs)
+    except prevalidation.PrevalidationError as exc:
+        if host_wait and exc.cause in TRANSPORT_OUTCOMES:
+            exc.why = (("%s ; hôte attendu %ds" % (exc.why, int(host_wait)))
+                       if exc.why else "hôte attendu %ds" % int(host_wait))
+        raise
+
+
+def _annotate_report(report, *, waited: float, host_wait: float,
+                     fallback: dict | None):
+    """#8537 : la preuve ne cache ni l'attente de l'hôte ni celle du créneau."""
+    if not isinstance(report, dict):
+        return report
+    if waited:
+        report.setdefault("queue_wait_s", round(waited, 1))
+    if host_wait:
+        report.setdefault("host_wait_s", round(host_wait, 1))
+    if fallback:
+        played = dict(fallback)
+        if isinstance(report.get("planned"), list):
+            played["modules"] = list(report["planned"])
+        if "excluded" in report:
+            played["excluded"] = list(report.get("excluded") or ())
+        report.setdefault("fallback", played)
+        report.setdefault("selection", "contract")
+    return report
+
+
 def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
         branch: str = "", map_path: str = "", repo_slug: str = "", profile: str = "",
         record: bool = True, say=None, warn=None, executable: str = "ameesh",
@@ -1579,9 +1682,13 @@ def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
     de travail, il n'est jamais un ``run-incomplete``, mais la commande rend
     « en file » avant la borne murale de l'appelant (``Deadline.wall``).
 
-    #8537 : `wait_host` (le gel seulement) attend d'abord le retour d'un hôte
-    de prévalidation, **avant** le créneau heavy, dans la limite du canon
-    (`prevalidation.timeout_seconds`) et sous la borne murale de l'appelant.
+    #8537 : `wait_host` (le gel seulement) calcule d'abord le plan — pour ne
+    pas réveiller un hôte sans sélection à jouer — puis écrit la ligne
+    `waiting-host` de la demande (`open_demand`), attend le retour d'un hôte
+    déclaré hors de tout créneau heavy, et la lève à sa sortie quelle que
+    soit l'issue. La demande porte `waiting_until`, l'échéance réelle de
+    l'appelant : interrompue, elle expire avec lui au lieu de tenir une VM
+    éveillée pour rien. Le vrai rapport ou un non concluant la remplace.
     """
     profile = (profile or project or "").strip()
     params = parameters(cfg, project, deadline=deadline)
@@ -1607,73 +1714,87 @@ def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
         raise prevalidation.PrevalidationError(
             "no-vm", "aucun hôte de prévalidation autorisé (%s)"
             % ", ".join(declared))
-    host_wait = 0.0
-    if wait_host:
-        #: #8537 : l'hôte peut être endormi ; le gel vivant arme son retour.
-        #: L'attente est hors du créneau heavy : rien n'est retenu pendant
-        #: que la VM démarre.
-        _returned, host_wait = wait_for_prevalidation_host(
-            db, declared, deadline=deadline, limit=declared_wait, say=say)
-        if host_wait and deadline is not None:
-            #: #7161 : attendre n'est pas travailler ; le budget de travail
-            #: est suspendu du temps d'attente, jamais de la borne murale.
-            deadline.pause(host_wait)
     tooling(repo, head, params, deadline=deadline)
     recurrent = seen_elsewhere(db, lot, cfg=cfg, warn=warn)
     carte, cleanup = map_for(repo_slug, repo, explicit=map_path, deadline=deadline)
     prepared = None
+    demand = None
     try:
-        if deadline is not None and deadline.expired():
-            raise _timeout_error(deadline, "avant la file heavy")
-        #: #7161 : le plan, le snapshot et le run invité passent par la file
-        #: des suites lourdes de l'hôte (`ameesh heavy`, L131). L'attente d'un
-        #: créneau est suspendue de l'échéance : elle n'est jamais un
-        #: `run-incomplete`, et le run garde le budget qu'il avait.
-        with heavy_queue(cfg, "prévalidation #%d %s"
-                         % (lot, (head or "?")[:12]),
-                         say=say, deadline=deadline) as waited:
+        if not wait_host:
+            #: chemin historique (paquet, reprise) : plan et run dans un seul
+            #: créneau heavy, aucune demande ni attente d'hôte.
             if deadline is not None and deadline.expired():
-                raise _timeout_error(deadline, "avant l'arbre du SHA")
-            prepared = prepare(repo, head, base, map_path=carte,
-                               plan_script=getattr(params.params, "plan_script", None)
-                               or DEFAULT_PLAN_SCRIPT,
-                               project=params.project, deadline=deadline)
-            fallback = contract_fallback(prepared, params, head=head, base=base,
-                                         deadline=deadline)
+                raise _timeout_error(deadline, "avant la file heavy")
+            #: #7161 : le plan, le snapshot et le run invité passent par la file
+            #: des suites lourdes de l'hôte (`ameesh heavy`, L131). L'attente d'un
+            #: créneau est suspendue de l'échéance : elle n'est jamais un
+            #: `run-incomplete`, et le run garde le budget qu'il avait.
+            with heavy_queue(cfg, "prévalidation #%d %s"
+                             % (lot, (head or "?")[:12]),
+                             say=say, deadline=deadline) as waited:
+                if deadline is not None and deadline.expired():
+                    raise _timeout_error(deadline, "avant l'arbre du SHA")
+                prepared = prepare(repo, head, base, map_path=carte,
+                                   plan_script=getattr(params.params, "plan_script", None)
+                                   or DEFAULT_PLAN_SCRIPT,
+                                   project=params.project, deadline=deadline)
+                fallback = contract_fallback(prepared, params, head=head, base=base,
+                                             deadline=deadline)
+                if deadline is not None and deadline.expired():
+                    raise _timeout_error(deadline, "avant l'hôte")
+                report = _run_hosts_annotated(
+                    prepared, params, host_wait=0.0, lot=lot, head=head, base=base,
+                    branch=branch, profile=profile, say=say,
+                    executable=executable, validate=validate,
+                    deadline=deadline, recurrent=recurrent)
+                _annotate_report(report, waited=waited, host_wait=0.0,
+                                 fallback=fallback)
+        else:
+            #: #8537 : le plan d'abord, dans son créneau, pour ne pas réveiller
+            #: un hôte sans sélection à jouer ; l'attente de l'hôte reste hors
+            #: de tout créneau heavy.
+            if deadline is not None and deadline.expired():
+                raise _timeout_error(deadline, "avant la file heavy")
+            with heavy_queue(cfg, "prévalidation #%d %s"
+                             % (lot, (head or "?")[:12]),
+                             say=say, deadline=deadline) as waited_plan:
+                if deadline is not None and deadline.expired():
+                    raise _timeout_error(deadline, "avant l'arbre du SHA")
+                prepared = prepare(repo, head, base, map_path=carte,
+                                   plan_script=getattr(params.params, "plan_script", None)
+                                   or DEFAULT_PLAN_SCRIPT,
+                                   project=params.project, deadline=deadline)
+                fallback = contract_fallback(prepared, params, head=head, base=base,
+                                             deadline=deadline)
+                _require_selection_work(prepared.plan, params)
+            #: la ligne `waiting-host` est ce que l'adaptateur voit ; elle
+            #: meurt avec cet appel, jamais avec une durée en dur.
+            demand = _open_demand(db, lot, head, deadline=deadline,
+                                  window=declared_wait, hosts=declared, warn=warn)
+            #: sans ligne `waiting-host`, aucun réveil ne peut venir : attendre
+            #: un hôte endormi ne ferait que consommer la borne de l'appelant.
+            host_wait = 0.0
+            if demand is not None:
+                _returned, host_wait = wait_for_prevalidation_host(
+                    db, declared, deadline=deadline, limit=declared_wait, say=say)
+            if host_wait and deadline is not None:
+                #: #7161 : attendre n'est pas travailler ; le budget de travail
+                #: est suspendu du temps d'attente, jamais de la borne murale.
+                deadline.pause(host_wait)
             if deadline is not None and deadline.expired():
                 raise _timeout_error(deadline, "avant l'hôte")
-            try:
-                report = _run_hosts(prepared, params, lot=lot, head=head, base=base,
-                                    branch=branch, profile=profile, say=say,
-                                    executable=executable, validate=validate,
-                                    deadline=deadline, recurrent=recurrent)
-            except prevalidation.PrevalidationError as exc:
-                #: #8537 : quand l'attente du retour n'a pas suffi, le refus
-                #: nomme le temps déjà donné à l'hôte (non concluant, §3).
-                if host_wait and exc.cause in TRANSPORT_OUTCOMES:
-                    exc.why = (("%s ; hôte attendu %ds" % (exc.why, int(host_wait)))
-                               if exc.why else "hôte attendu %ds" % int(host_wait))
-                raise
-            if waited and isinstance(report, dict):
-                #: #7161 : la note du gel dit que la prévalidation a attendu son
-                #: créneau ; la preuve ne le cache pas.
-                report.setdefault("queue_wait_s", round(waited, 1))
-            if host_wait and isinstance(report, dict):
-                #: #8537 : le temps d'attente du retour de l'hôte est une
-                #: preuve du passage, pas une durée cachée.
-                report.setdefault("host_wait_s", round(host_wait, 1))
-            if fallback:
-                #: #4071 : le plan de repli est filtré par `validate` avant le run ;
-                #: quand le rapport ne porte pas déjà son bloc (validate simulé),
-                #: il dit au moins les modules réellement planifiés et les exclus.
-                played = dict(fallback)
-                if isinstance(report.get("planned"), list):
-                    played["modules"] = list(report["planned"])
-                if "excluded" in report:
-                    played["excluded"] = list(report.get("excluded") or ())
-                report.setdefault("fallback", played)
-                report.setdefault("selection", "contract")
+            with heavy_queue(cfg, "prévalidation #%d %s"
+                             % (lot, (head or "?")[:12]),
+                             say=say, deadline=deadline) as waited_run:
+                report = _run_hosts_annotated(
+                    prepared, params, host_wait=host_wait, lot=lot, head=head,
+                    base=base, branch=branch, profile=profile, say=say,
+                    executable=executable, validate=validate,
+                    deadline=deadline, recurrent=recurrent)
+                _annotate_report(report, waited=waited_plan + waited_run,
+                                 host_wait=host_wait, fallback=fallback)
     finally:
+        _close_demand(demand, lot, head, warn=warn)
         if prepared is not None:
             prepared.close(timeout=TRAIN_CLEANUP_TIMEOUT if deadline is None
                            else max(1.0, deadline.timeout(TRAIN_CLEANUP_TIMEOUT)))
