@@ -18,13 +18,16 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from tests.support import PgTestCase
 from tests.test_5925_vm_adapter import policy
+from . import exec_fake
 from ameesh import mail, registry, storage, vm_adapter as vm
+from ameesh.mediated_executor import contract as C
 from ameesh.runner import AgentWorker, Runner
 from ameesh.storage.postgres.vm_adapter import Queue
 
@@ -197,6 +200,19 @@ class ProbeTurnSelectionTest(ProbeMailBase):
         self.open_claims()
         self.assertFalse(worker.probe_return_window())
 
+    def test_a_suite_turn_waits_until_claims_reopen(self):
+        # Aucun courrier : même une suite après plafond ne doit pas ouvrir un
+        # tour avant l'accusé du retour.
+        self.returning()
+        _runner, worker = self.worker()
+        worker.suite = 'plafond de tours atteint'
+        self.assertIsNone(worker.pick())
+        self.assertEqual(worker.suite, 'plafond de tours atteint')
+        self.open_claims()
+        spec = worker.pick()
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec['kind'], 'suite')
+
 
 class ReturnWitnessTest(ProbeMailBase):
     """AG3 du 29/11 : le courrier actif arrive avant le nonce, le retour passe."""
@@ -282,6 +298,64 @@ class ReturnWitnessTest(ProbeMailBase):
                          ('done', 'healthy and reconciled'))
         self.assertEqual(self.control(), ('returning', False, PROBE))
         self.assertIn(ordinary, self.unread_ids())
+
+
+class ReturnProbeContractTest(unittest.TestCase):
+    """La fenêtre est lisible par un runner médié (contrat 1.18)."""
+
+    def test_the_mediated_contract_serves_the_return_probe_read(self):
+        op = C.load().get('host_lifecycle.return_probe')
+        self.assertFalse(op.write)
+        self.assertEqual(op.transport, 'op')
+        self.assertIsNone(op.agent_param)
+        self.assertEqual(op.forced, {'host': 'executor_host'})
+        self.assertEqual(set(op.scope), {'H'})
+        self.assertEqual(op.result, {'type': ['string', 'null']})
+
+
+class MediatedProbeTest(unittest.TestCase):
+    """Témoin médié : courrier prioritaire préexistant, aucun tour non-sonde."""
+
+    def worker(self, value):
+        transport = exec_fake.GoldenTransport()
+        transport.responder.script['host_lifecycle.return_probe'] = value
+        worker = object.__new__(AgentWorker)
+        threading.Thread.__init__(worker, name=PROBE)
+        worker.db = exec_fake.make_db(transport)
+        worker.runner = SimpleNamespace(host=HOST, mediated=True)
+        return worker, transport
+
+    def test_the_mediated_runner_reads_the_probe_window(self):
+        worker, transport = self.worker(PROBE)
+        self.assertTrue(worker.probe_return_window())
+        self.assertEqual(transport.ops()[-1], 'host_lifecycle.return_probe')
+        self.assertEqual(transport.calls[-1][1]['args'], [HOST])
+
+    def test_another_agent_and_an_open_return_are_not_the_window(self):
+        worker, _transport = self.worker('burst-other')
+        self.assertFalse(worker.probe_return_window())
+        worker, _transport = self.worker(None)
+        self.assertFalse(worker.probe_return_window())
+
+    def test_an_old_server_does_not_make_the_worker_conclude(self):
+        worker, _transport = self.worker(
+            C.NotSupportedRemotely('old server'))
+        with mock.patch('ameesh.runner.log_async') as journal:
+            self.assertFalse(worker.probe_return_window())
+            self.assertFalse(worker.probe_return_window())
+        journal.assert_called_once()
+        self.assertIn('old executor server', journal.call_args.args[0])
+
+    def test_a_mediated_runner_filters_the_probe_mail(self):
+        transport = exec_fake.GoldenTransport()
+        transport.responder.script['agents.resolve_name'] = PROBE
+        transport.responder.script['mailbox.unread_priority'] = [
+            {'id': 1, 'payload': {'ordinary': True}},
+            {'id': 2, 'payload': probe_payload()},
+        ]
+        rows = mail.unread_probe(exec_fake.make_db(transport), PROBE)
+        self.assertEqual([int(row['id']) for row in rows], [2])
+        self.assertEqual(transport.ops()[-1], 'mailbox.unread_priority')
 
 
 if __name__ == '__main__':

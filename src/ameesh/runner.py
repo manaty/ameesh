@@ -2337,19 +2337,29 @@ class AgentWorker(threading.Thread):
         arrivée avant le nonce ouvrait un long tour, le nonce n'était plus
         remis avant `health_deadline`).
 
-        Un exécuteur médié ne lit pas cette colonne (`host_lifecycle.return_probe`
-        hors contrat) : il ne conclut pas ici. La garde de réservation du
-        serveur (#8552, `mailbox.reserve`) retient alors le courrier
-        ordinaire, et le tour choisi sur du courrier non-sonde est annulé
-        faute de réservation. Une lecture impossible lève
+        Un exécuteur médié lit la même fenêtre par le contrat 1.18
+        (`host_lifecycle.return_probe`, portée H, hôte forcé). Un serveur
+        d'avant cette version refuse la lecture (`NotSupportedRemotely`) :
+        le runner ne conclut pas ici, la garde de réservation du serveur
+        (#8552, `mailbox.reserve`) retient le courrier ordinaire, et le cas
+        est journalisé une fois. Une lecture impossible lève
         (`db_mod.Unavailable`) : la boucle de l'exécuteur la traite en panne
         de base, comme `host_claims_closed`.
-        """
+
+        Un runner sans hôte (doublure de test, exécuteur d'un autre âge) ne
+        conclut pas non plus : sans ligne d'hôte, aucune fenêtre ne peut le
+        restreindre."""
         from .mediated_executor.contract import NotSupportedRemotely
+        host = getattr(self.runner, "host", None)
+        if not host:
+            return False
         try:
-            probe = storage.of(self.db).host_lifecycle.return_probe(
-                self.runner.host)
-        except (NotSupportedRemotely, NotImplementedError):
+            probe = storage.of(self.db).host_lifecycle.return_probe(host)
+        except (NotSupportedRemotely, NotImplementedError) as exc:
+            if not getattr(self, "_probe_read_unavailable", False):
+                self._probe_read_unavailable = True
+                log_async("[%s] return probe read unavailable (%s): old executor "
+                          "server, probe-only gate not applied" % (self.name, exc))
             return False
         return probe == self.name
 

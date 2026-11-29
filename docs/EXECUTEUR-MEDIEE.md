@@ -25,7 +25,9 @@ courrier du jour et les actifs servis avant le stock (#8112, version
 `1.15.0`, compatible : voir « Contrat 1.15 »), puis par la date réelle de
 remise du réveil programmé (#8235, version `1.16.0`, compatible : voir
 « Contrat 1.16 »), puis par le palier de service du tour dans le grand livre
-(#8296, version `1.17.0`, compatible : voir « Contrat 1.17 »).
+(#8296, version `1.17.0`, compatible : voir « Contrat 1.17 »), puis par la
+fenêtre de sonde d'un retour lisible par le runner médié (#8552, version
+`1.18.0`, compatible : voir « Contrat 1.18 »).
 Étude et décision : `docs/design/etudes/executeur-mediee.md`,
 `docs/design/decisions/00xx-executeur-mediee.md`.
 
@@ -1131,3 +1133,25 @@ Déploiement : sans ordre imposé. Un ancien client omet `service_tier` et le
 serveur écrit `null` ; un ancien serveur refuse le paramètre inconnu
 (`bad_args`) et le client réessaie sans lui — le coût du tour reste compté,
 seul le palier est perdu et journalisé.
+
+### Contrat 1.18 : fenêtre de sonde d'un retour lisible par le runner médié (#8552)
+
+Pendant un retour `returning` prises fermées, l'adaptateur VM nomme une sonde
+(`return_probe`, 0552) et ne dépose que son nonce de santé. Le runner de la
+sonde doit ne remettre que ce courrier et ne tenir aucun autre tour avant
+`VM-PROBE-ACK` ; un runner du mesh le lit par `host_lifecycle.return_probe`.
+Un runner médié ne pouvait pas lire cette colonne (hors contrat) : il
+choisissait le courrier ordinaire, la garde de réservation le refusait, et il
+pouvait ne jamais sélectionner le nonce avant `health_deadline`.
+
+Le contrat 1.18 ajoute `host_lifecycle.return_probe` (lecture, portée `H`,
+hôte forcé à celui de l'exécuteur) : rend le nom de la sonde seulement tant
+que `mode='returning'` et `claims_open` faux, `null` sinon. Aucun autre
+changement d'opération ; la garde de réservation du serveur
+(`mailbox.reserve`) reste en second rideau.
+
+Déploiement : serveur d'abord. Un ancien serveur refuse l'opération
+(`op_not_allowed`, `NotSupportedRemotely`) : le runner ne conclut pas, le cas
+est journalisé une fois, et la garde de réservation retient le courrier
+ordinaire. Un ancien client ne lit pas l'opération et garde le comportement
+d'avant.

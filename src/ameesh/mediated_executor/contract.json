@@ -1,6 +1,6 @@
 {
  "schema": "ameesh-exec-contract/1",
- "version": "1.17.0",
+ "version": "1.18.0",
  "prefix": "/api/exec/v1",
  "description": "Contrat de l'API d'exécuteur médiée (L107) : la liste FERMÉE des opérations de storage.interface qu'un exécuteur d'appareil peut appeler, leur portée et leur fencing. Référence : docs/EXECUTEUR-MEDIEE.md.",
  "scopes": {
@@ -3407,6 +3407,43 @@
    ]
   },
   {
+   "name": "host_lifecycle.return_probe",
+   "write": false,
+   "transport": "op",
+   "scope": [
+    "H"
+   ],
+   "fence": false,
+   "param_agent": null,
+   "forced": {
+    "host": "executor_host"
+   },
+   "params": [
+    {
+     "name": "host",
+     "kind": "positional",
+     "schema": {
+      "type": "string"
+     },
+     "required": true
+    }
+   ],
+   "result": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "refusal": null,
+   "idempotency": {
+    "key": "none",
+    "natural": true
+   },
+   "rules": [
+    "hôte forcé à celui de l'exécuteur ; rend le nom de la sonde seulement pendant un retour prises fermées (#8552)"
+   ]
+  },
+  {
    "name": "keys.info",
    "write": false,
    "transport": "op",
@@ -4760,7 +4797,7 @@
    "watches": "CI watches: mesh server only",
    "handoffs": "host handoff controller: mesh server only",
    "lot_sessions": "session parking, activity wake listing and the wake-replay debt (#8458): runner of the mesh server only; scheduled lot wakes pass by lot_sessions.due_wakes/claim_wake/consume_wake",
-   "host_lifecycle": "host withdrawal and loss recovery: mesh server only, except the claims_open read (#7799); return_probe is read by the server-side reservation guard (#8552)",
+   "host_lifecycle": "host withdrawal and loss recovery: mesh server only, except the claims_open read (#7799) and the return probe read of a closed return (#8552)",
    "github_watch": "GitHub intake cursors and deduplication: notifier host only",
    "notify_liveness": "notifier liveness and off-notifier brief claims (#3007): mesh server only",
    "fingerprints": "failure fingerprints watch (#3885): mesh server only, read by the elected role",
@@ -5427,7 +5464,6 @@
     "reconcile_loss",
     "reopen_return",
     "release_locks",
-    "return_probe",
     "transition_journal",
     "undrain",
     "wait_transition"

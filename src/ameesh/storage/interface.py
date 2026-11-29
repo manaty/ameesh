@@ -6102,10 +6102,11 @@ class HostLifecycle(Domain):
         while that window is live (`mode='returning' AND NOT claims_open`);
         an open or draining host returns None, so a stale name can never
         restrict a runner. The probe's runner reads it to serve the health
-        mail alone until `VM-PROBE-ACK` (#8552). An executor server that does
-        not serve this read refuses it (`NotSupportedRemotely`); the server
-        side reservation guard (`mailbox.reserve`) still holds the ordinary
-        mail there."""
+        mail alone until `VM-PROBE-ACK` (#8552). Served to a mediated runner
+        by contract 1.18 (`host_lifecycle.return_probe`, scope H, forced
+        host); an older executor server refuses it (`NotSupportedRemotely`),
+        and the server side reservation guard (`mailbox.reserve`) still holds
+        the ordinary mail there."""
 
     @abc.abstractmethod
     def drain(self, host: str, *, actor: str, duration: int | None = None,
