@@ -310,7 +310,7 @@ class Repository:
         except (GitError, OSError):
             return False
 
-    def materialize(self, plan):
+    def materialize(self, plan, *, require_head=True):
         """#8480 : la tête gelée et la base du plan, lisibles dans ce clone.
 
         Le clone est propre au propriétaire de la réservation : un plan composé
@@ -330,13 +330,14 @@ class Repository:
         self.clone.ensure()
         source = land._origin(self.project) or self.project.repo
         fetched = []
-        proc = resolutions._run(self.clone.path, "fetch", "--quiet", "--no-tags", source,
-                                "+refs/heads/%s:refs/ameesh/trains/%s" % (train, train),
-                                "+refs/heads/%s:%s" % (branch, land.FRESH_REF),
-                                timeout=FETCH_TIMEOUT)
-        if proc.returncode:
-            fetched.append(resolutions._err(proc)[-200:])
-        missing = [sha for sha in wanted if not self._present(sha)]
+        for refspec in ("+refs/heads/%s:refs/ameesh/trains/%s" % (train, train),
+                        "+refs/heads/%s:%s" % (branch, land.FRESH_REF)):
+            proc = resolutions._run(self.clone.path, "fetch", "--quiet", "--no-tags",
+                                    source, refspec, timeout=FETCH_TIMEOUT)
+            if proc.returncode:
+                fetched.append(resolutions._err(proc)[-200:])
+        missing = [sha for sha in wanted if (require_head or sha != plan["head"])
+                   and not self._present(sha)]
         if missing:
             raise TrainObjectMissing(plan.get("id"), missing[0],
                 "train object missing after fetch: %s of plan %s is not in %s even after "
@@ -369,7 +370,8 @@ class Repository:
                 raise TrainError("reconstructed composition added an unplanned main sync")
             rebuilt = {key: rebuilt[key] for key in ("head", "tree")}
             if rebuilt != {"head": plan["head"], "tree": plan["tree"]}:
-                raise TrainError("reconstructed train differs from persisted intent")
+                raise TrainObjectMissing(plan.get("id"), plan["head"],
+                                         "reconstructed train differs from persisted intent")
         tree = plan_git._out(self.clone.path, "rev-parse", plan["head"] + "^{tree}")
         if tree != plan["tree"]:
             raise TrainError("train head does not contain the recorded tree")
@@ -403,14 +405,14 @@ class Repository:
     def published(self, plan):
         """#6978 : la tête que nomme la référence immuable du plan sur le dépôt
         distant, "" si elle est absente ; `TrainError` si elle est illisible."""
-        self.materialize(plan)
+        self.materialize(plan, require_head=False)
         _branch, ref = self._validate(plan)
         return self._read(land._origin(self.project) or self.project.repo, ref)
 
     def publish(self, plan, *, key, epoch, owner, workflows):
         # Publication itself triggers push workflows. Reject a known stale
         # contract locally, before even updating the remote lease reference.
-        self.materialize(plan)
+        self.materialize(plan, require_head=False)
         self._validate(plan)
         train_ci.verify_local(self.clone.path, plan, workflows)
         branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)

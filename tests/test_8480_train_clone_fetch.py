@@ -90,13 +90,23 @@ class OtherCloneTest(_Land):
         self.assertEqual(self.repository.published(self.plan), self.plan["head"])
         self.assertEqual(self.present(), self.plan["head"])
 
-    def test_publication_methods_name_an_unavailable_head(self):
-        for method in (lambda: self.repository.published(self.plan),
-                       lambda: self.repository.publish(self.plan, key="k", epoch=1,
-                                                       owner="runner", workflows=[])):
-            with self.subTest(method=method), self.assertRaises(train.TrainObjectMissing) as caught:
-                method()
-            self.assertEqual(caught.exception.incident["sha"], self.plan["head"])
+    def test_unpublished_plan_is_reconstructed_and_can_be_published(self):
+        self.assertIsNone(self.present())
+        self.assertEqual(self.repository.published(self.plan), "")
+        self.assertEqual(self.present(), self.plan["head"])
+        mine = resolutions.Replayer(self.repo, os.path.join(self.tmp, "second.clone"))
+        repository = train_git.Repository(self.project, mine)
+        repository.target("main")
+        self.assertFalse(repository._present(self.plan["head"]))
+        with mock.patch.object(train_git.train_ci, "verify_local"):
+            repository.publish(self.plan, key="k", epoch=1, owner="runner", workflows=[])
+        self.assertEqual(repository.published(self.plan), self.plan["head"])
+
+    def test_divergent_reconstruction_names_the_missing_head(self):
+        plan = dict(self.plan, head="a" * 40)
+        with self.assertRaises(train.TrainObjectMissing) as caught:
+            self.repository.published(plan)
+        self.assertEqual(caught.exception.incident["sha"], plan["head"])
 
 
 class EngineIncidentTest(unittest.TestCase):
