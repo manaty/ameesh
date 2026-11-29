@@ -305,11 +305,14 @@ class Paquet:
 
     def __init__(self, root):
         self.root = Path(root)
+        # mkdir and TemporaryDirectory may inherit SGID from the guest parent.
+        self.root.chmod(0o700)
         self.python, self.python_version, self.verifie_root = _python_du_banc()
         self.version_courte = '%d.%d' % tuple(
             int(partie) for partie in self.python_version.split('.')[:2])
         self.wheelhouse = self.root / 'wheelhouse'
         self.wheelhouse.mkdir(mode=0o700)
+        self.wheelhouse.chmod(0o700)
         self.ameesh = _roue(
             self.wheelhouse, 'ameesh', '1.0', requires=('tiny-dep>=1.0',),
             scripts=('ameesh', 'agent-mail'), module_name='ameesh',
@@ -321,6 +324,7 @@ class Paquet:
         self.depot, self.sha = _depot(self.root)
         self.sortie = self.root / 'sorties'
         self.sortie.mkdir(mode=0o700)
+        self.sortie.chmod(0o700)
         self._build = dict(
             path=self.ameesh['path'], name=self.ameesh['filename'],
             version=self.ameesh['version'], sha256=self.ameesh['sha256'])
