@@ -1124,36 +1124,31 @@ class PaquetAutoBanc(unittest.TestCase):
         # #8417 : le pliage réel du composeur passe le contrôle partagé
         self.assertFold(worktree, composition, "contrat-deux")
 
-    def test_a_fold_without_date_uses_the_day(self) -> None:
+    def test_a_fold_without_date_uses_the_module_clock(self) -> None:
         # #8506 : le tic horaire ne passe aucune date de composition ; le
-        # pliage doit prendre celle du jour au lieu de lever NameError sur
-        # `datetime` (utilisé au niveau module sans import, #8395).
-        from ameesh import contract_fragments
-
+        # pliage doit prendre celle de l'horloge du module au lieu de lever
+        # NameError sur `datetime` (utilisé au niveau module sans import,
+        # #8395). L'horloge est figée : aucune fixture ne dépend du jour (H3).
         self.install_contract()
         first = self.contract_lot(
             4, "adds: `ameesh quatre --json` (#4): a read; it is additive to "
                "{previous}.\n")
-        before = datetime.date.today()
         worktree = self.worktree("contrat-sans-date")
-        composition = paquet_auto.compose_candidates(
-            worktree, [paquet_auto.Candidate(4, first)], 99,
-            compose_script=COMPOSE, record_package=False,
-            log=lambda _line: None)
-        after = datetime.date.today()
+        fixed = datetime.datetime(2026, 11, 29, 12, 0, 0)
+        with mock.patch.object(paquet_auto, "datetime",
+                               mock.Mock(now=lambda: fixed)):
+            composition = paquet_auto.compose_candidates(
+                worktree, [paquet_auto.Candidate(4, first)], 99,
+                compose_script=COMPOSE, record_package=False,
+                log=lambda _line: None)
         self.assertIsNotNone(composition.contract)
         base, revision, _ = self.contract_revisions()
         self.assertEqual(composition.contract.revisions,
                          [(revision, 4, "fragment")])
         text = (worktree / "docs/api/module-contract-v1.md").read_text(
             encoding="utf-8")
-        headers = {
-            "Contract revision: **%s, %s**" % (
-                revision, contract_fragments.english_date(day.isoformat()))
-            for day in {before, after}
-        }
-        self.assertTrue(any(header in text for header in headers),
-                        "en-tête daté du jour absent : %s" % headers)
+        self.assertIn("Contract revision: **%s, 29 November 2026**" % revision,
+                      text)
         self.assertIn("additive to %s" % base, text)
         self.assertFold(worktree, composition, "contrat-sans-date")
 
