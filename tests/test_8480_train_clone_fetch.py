@@ -84,9 +84,51 @@ class OtherCloneTest(_Land):
         self.assertEqual(runtime.ci(self.plan), {"status": "pending"})
         self.assertEqual(seen, [self.plan["head"]])
 
+    def test_publication_methods_fetch_the_frozen_head_before_validation(self):
+        self.publish()
+        self.assertIsNone(self.present())
+        self.assertEqual(self.repository.published(self.plan), self.plan["head"])
+        self.assertEqual(self.present(), self.plan["head"])
+
+    def test_publication_methods_name_an_unavailable_head(self):
+        for method in (lambda: self.repository.published(self.plan),
+                       lambda: self.repository.publish(self.plan, key="k", epoch=1,
+                                                       owner="runner", workflows=[])):
+            with self.subTest(method=method), self.assertRaises(train.TrainObjectMissing) as caught:
+                method()
+            self.assertEqual(caught.exception.incident["sha"], self.plan["head"])
+
 
 class EngineIncidentTest(unittest.TestCase):
     """L'incident garde le plan en `draining` et remonte nommé à l'appelant."""
+    def test_publishing_resume_names_missing_object_and_retains_intent(self):
+        state = dict(source="s", target="develop", phase="publishing",
+                     plan=dict(id="165f1938", head="a" * 40), attempts=[{}])
+        ports = mock.Mock()
+        ports.acquire.return_value = 7
+        ports.load.return_value = state
+        ports.delivered.return_value = False
+        ports.publish.side_effect = train.TrainObjectMissing("165f1938", "a" * 40, "missing")
+        ports.save.side_effect = lambda doc, *a, **k: doc
+        engine = train.Engine(ports, source="s", target="develop",
+                              policy=train.Policy(enabled=True))
+        with mock.patch.object(train.Engine, "_current"), \
+                mock.patch.object(train.Engine, "_members_delivered", return_value=False), \
+                mock.patch.object(train.Engine, "_expired_reservation", return_value=None), \
+                mock.patch.object(train.Engine, "_save", side_effect=lambda doc: doc):
+            result = engine.step(3600)
+        self.assertEqual(result["result"], "refused")
+        self.assertEqual(result["incident"]["sha"], "a" * 40)
+        self.assertEqual(state["phase"], "publishing")
+        ports.release.assert_not_called()
+
+    def test_unpublished_does_not_hide_missing_object(self):
+        engine = object.__new__(train.Engine)
+        engine.ports = mock.Mock()
+        engine.ports.published.side_effect = train.TrainObjectMissing("165f1938", "a" * 40, "missing")
+        with self.assertRaises(train.TrainObjectMissing):
+            engine._unpublished({"plan": {}})
+
     def test_draining_keeps_the_target_and_names_the_incident(self):
         state = dict(source="s", target="develop", phase="draining",
                      plan=dict(id="165f1938", head="a" * 40), attempts=[{}])

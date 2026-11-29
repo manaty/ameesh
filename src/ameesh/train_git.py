@@ -403,12 +403,14 @@ class Repository:
     def published(self, plan):
         """#6978 : la tête que nomme la référence immuable du plan sur le dépôt
         distant, "" si elle est absente ; `TrainError` si elle est illisible."""
+        self.materialize(plan)
         _branch, ref = self._validate(plan)
         return self._read(land._origin(self.project) or self.project.repo, ref)
 
     def publish(self, plan, *, key, epoch, owner, workflows):
         # Publication itself triggers push workflows. Reject a known stale
         # contract locally, before even updating the remote lease reference.
+        self.materialize(plan)
         self._validate(plan)
         train_ci.verify_local(self.clone.path, plan, workflows)
         branch, ref, url, lease_ref, mine = self._lease(plan, key, epoch, owner)

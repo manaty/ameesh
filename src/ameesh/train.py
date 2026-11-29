@@ -558,6 +558,8 @@ class Engine:
                         return self._publication_refused(state, exc)
                     self.ports.notify(str(exc), state)
                     return {"result": "publication-uncertain", "error": str(exc)}
+                except TrainObjectMissing:
+                    raise
                 except TrainError as exc:
                     # A push may have succeeded despite a lost response.
                     # Keep the immutable publication intent for reconciliation.
@@ -653,9 +655,12 @@ class Engine:
                 # Keeping a failed promotion's intent makes uncertainty
                 # durable even if notifying the pilot fails.
                 if state.get("phase") != "promoting":
+                    previous_phase = state.get("phase")
                     state["phase"] = ("draining" if state.get("phase") in
                         ("publishing", "ci-intent", "ci", "ready", "draining")
                         else "invalidated")
+                    if isinstance(exc, TrainObjectMissing) and previous_phase == "publishing":
+                        state["phase"] = "publishing"
                     state["error"] = str(exc)
                     state = self._save(state)
                 self.ports.notify(str(exc), state)
@@ -1069,6 +1074,8 @@ class Engine:
             return False
         try:
             return published(state["plan"]) == ""
+        except TrainObjectMissing:
+            raise
         except TrainError:
             return False
 
