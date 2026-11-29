@@ -167,15 +167,22 @@ class LauncherModuleBoundTest(unittest.TestCase):
         return _module("test_m8533_suivant",
                        test_ok=lambda self_: self.ran.append("suivant"))
 
-    def run_part(self, names, seconds=0.3):
+    def run_part(self, names, seconds=0.3, hook=None):
         borne = parts._BorneModule(seconds)
         borne.installer()
         try:
             start = time.monotonic()
             suite = parts._load_borne(names, None, borne)
             result_cls = parts._result_class(None, {}, None, None, None, borne)
+            if hook is not None:
+                result_cls = type("Hooked", (result_cls,), {"stopTest": hook(borne)})
             runner = unittest.TextTestRunner(stream=io.StringIO(), resultclass=result_cls)
-            result = runner.run(suite)
+            try:
+                result = runner.run(suite)
+            except unittest.SkipTest as exc:
+                # ModuleTimeout est un SkipTest : échappé, il sauterait ce
+                # témoin au lieu de le faire échouer
+                self.fail("la part entière est tombée : %s" % exc)
         finally:
             borne.retirer()
         return result, time.monotonic() - start
@@ -264,6 +271,56 @@ class LauncherModuleBoundTest(unittest.TestCase):
         # sans neutralisation, B.setUpClass prendrait MODULE_GRACE_S (30 s)
         self.assertLess(seconds, parts.MODULE_GRACE_S / 3)
         self.assert_bounded(result, seconds, 2)
+
+    def test_a_deadline_between_two_tests_does_not_bring_the_part_down(self):
+        """dev3 #48048 : l'échéance tombe dans stopTest, hors de tout test."""
+        names = self.install(_module(
+            "test_m8533_entre",
+            test_1=lambda self_: None,
+            test_2=lambda self_: self.ran.append("entre.2")), self.following())
+
+        def hook(borne):
+            fired = []
+
+            def stop_test(result, test):
+                super(type(result), result).stopTest(test)
+                if not fired and borne.module == "test_m8533_entre":
+                    fired.append(True)
+                    borne._sonner(parts.signal.SIGALRM, None)
+            return stop_test
+        result, seconds = self.run_part(names, seconds=5.0, hook=hook)
+        # test_1 joué, puis l'échéance : test_2 ne joue pas, le module est
+        # sauté (non concluant) et le module suivant part
+        self.assert_bounded(result, seconds, 1)
+        (test, _why), = result.skipped
+        self.assertEqual(parts._module_of(test), "test_m8533_entre")
+
+    def test_an_error_left_by_the_cut_is_not_red(self):
+        """dev3 #48048 : l'alarme laisse une autre exception que la sienne
+        (`GeneratorExit` dans unittest, ou un code qui l'enveloppe)."""
+        def wraps(self_):
+            try:
+                time.sleep(30)
+            except unittest.SkipTest as exc:
+                raise RuntimeError("enveloppée") from exc
+        names = self.install(_module("test_m8533_enveloppe", test_x=wraps),
+                             self.following())
+        result, seconds = self.run_part(names)
+        self.assert_bounded(result, seconds, 1)
+        self.assertIn("RuntimeError à la coupure", result.skipped[0][1])
+
+    def test_a_real_deadline_racing_the_end_of_a_test_never_escapes(self):
+        """dev3 #48048 : test de 49 ms pour une part de 50 ms, vingt fois."""
+        following = self.install(self.following())
+        for attempt in range(20):
+            self.ran.clear()
+            name = "test_m8533_course%d" % attempt
+            names = self.install(_module(name, test_x=lambda self_: time.sleep(0.049)))
+            names += following
+            result, _seconds = self.run_part(names, seconds=0.05)
+            self.assertEqual((len(result.errors), len(result.failures)), (0, 0),
+                             result.errors + result.failures)
+            self.assertEqual(self.ran, ["suivant"], attempt)
 
     def test_without_the_option_the_plain_loader_is_kept(self):
         names = self.install(self.following())

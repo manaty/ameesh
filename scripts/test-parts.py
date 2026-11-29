@@ -274,6 +274,10 @@ class _BorneModule:
         self.secondes = float(secondes)
         self.module: str | None = None
         self.expire = False
+        #: l'alarme ne lève que si ce drapeau est posé : il ne l'est que dans
+        #: le corps d'un `try` qui attrape `ModuleTimeout` (dev3 #48048 : une
+        #: alarme servie dans le code du lanceur faisait tomber la part)
+        self.actif = False
         self._ancien = None
 
     def raison(self) -> str:
@@ -293,15 +297,20 @@ class _BorneModule:
                          self.secondes if secondes is None else secondes)
 
     def fermer(self) -> None:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        self.actif = False
         self.module = None
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
     def _sonner(self, signum, frame):
         if self.module is None:
             return
         self.expire = True
+        # la suite reste bornée, et le `except` qui attrape a ce délai pour
+        # reposer `actif` avant toute nouvelle alarme
         signal.setitimer(signal.ITIMER_REAL, MODULE_GRACE_S)
-        raise ModuleTimeout(self.raison())
+        if self.actif:
+            raise ModuleTimeout(self.raison())
+        # hors d'une zone gardée : l'étape suivante voit `expire` et saute
 
 
 def _sauter(raison: str):
@@ -320,17 +329,44 @@ def _suite_bornee(borne: _BorneModule) -> type:
         reste = 0.0
 
         def run(self, result, debug=False):
+            fin = []
             borne.ouvrir(self.module, self.reste)
             try:
+                borne.actif = True
                 super().run(result, debug)
-                # la fin du module (tearDownClass, tearDownModule) passe ici,
-                # sous sa borne, et non au début du module suivant
-                self._tearDownPreviousClass(None, result)
-                self._handleModuleTearDown(result)
-                result._previousTestClass = None
+                self._fin(result, fin)
+                borne.actif = False
+            except ModuleTimeout as exc:
+                # échéance entre deux étapes (boucle de la suite, startTest,
+                # stopTest) : personne ne l'attrape plus haut ; les tests
+                # restants ne jouent pas, le module le dit. Le gestionnaire a
+                # réarmé `MODULE_GRACE_S` : la fin du module reste bornée.
+                borne.actif = False
+                self._epuise(result, str(exc))
+                if not fin:
+                    try:
+                        borne.actif = True
+                        self._fin(result, fin)
+                        borne.actif = False
+                    except ModuleTimeout as encore:
+                        borne.actif = False
+                        self._epuise(result, str(encore))
             finally:
                 borne.fermer()
+                result._previousTestClass = None
             return result
+
+        def _fin(self, result, fin: list) -> None:
+            """La fin du module (tearDownClass, tearDownModule), ici, sous sa
+            borne, et non au début du module suivant."""
+            fin.append(True)
+            self._tearDownPreviousClass(None, result)
+            self._handleModuleTearDown(result)
+
+        def _epuise(self, result, raison: str) -> None:
+            """Un saut au nom du module : il ne peut plus paraître vert."""
+            borne.expire = True
+            _cas_saute(self.module, raison, "test_part_epuisee")(result)
     return _Suite
 
 
@@ -360,11 +396,15 @@ def _module_nom(nom: str) -> str:
     return nom.removeprefix("tests.").split(".", 1)[0]
 
 
-def _saute(module: str, raison: str) -> unittest.TestSuite:
+def _cas_saute(module: str, raison: str, nom: str = "test_import") -> unittest.TestCase:
     """Un test sauté au nom du module (import interrompu ou part épuisée)."""
-    cas = type("Import", (unittest.TestCase,),
-               {"__module__": "tests." + module, "test_import": _sauter(raison)})
-    return unittest.TestSuite([cas("test_import")])
+    cas = type("PartEpuisee", (unittest.TestCase,),
+               {"__module__": "tests." + module, nom: _sauter(raison)})
+    return cas(nom)
+
+
+def _saute(module: str, raison: str) -> unittest.TestSuite:
+    return unittest.TestSuite([_cas_saute(module, raison)])
 
 
 def _load_borne(part: list[str], tests: list[str] | None,
@@ -384,8 +424,11 @@ def _load_borne(part: list[str], tests: list[str] | None,
         debut, interrompu = time.monotonic(), False
         borne.ouvrir(module)
         try:
+            borne.actif = True
             charge = chargeur.loadTestsFromNames(noms)
+            borne.actif = False
         except ModuleTimeout as exc:
+            borne.actif = False
             charge, interrompu = _saute(module, str(exc)), True
         finally:
             borne.fermer()
@@ -859,11 +902,26 @@ class _Result(unittest.TextTestResult):
         if _SEVERITY.index(statut) >= _SEVERITY.index(self._statut):
             self._statut, self._extrait = statut, extrait or self._extrait
 
+    def _coupe(self, test, err) -> bool:
+        """#8533 : après l'échéance de la part, une erreur est un artefact de
+        la coupure (l'alarme peut tomber dans le code d'unittest et y laisser
+        un `GeneratorExit`, dev3 #48048) : un saut, non concluant, jamais un
+        rouge. Une erreur consignée avant l'échéance reste rouge."""
+        borne = self.borne_module
+        if borne is None or not borne.expire:
+            return False
+        self.addSkip(test, "%s ; %s à la coupure" % (borne.raison(), err[0].__name__))
+        return True
+
     def addError(self, test, err):
+        if self._coupe(test, err):
+            return
         super().addError(test, err)
         self._record(test, "erreur", err)
 
     def addFailure(self, test, err):
+        if self._coupe(test, err):
+            return
         super().addFailure(test, err)
         self._record(test, "echec", err)
 
