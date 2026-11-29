@@ -8,6 +8,7 @@ from ameesh import release_cutoff as rc
 from ameesh.modules.nexlink import release as nx
 
 OLD, NEW = 'a' * 40, 'b' * 40
+OLD_CHECKSUM, NEW_CHECKSUM = 'd' * 64, 'e' * 64
 
 
 class RetagTests(unittest.TestCase):
@@ -15,9 +16,17 @@ class RetagTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cfg = types.SimpleNamespace(state_dir=self.tmp.name)
-        self.project = rc.ProjectRelease('nexlink', '/unused', model='nexlink')
-        self.pending = dict(version='11ck', sha=OLD, main='c' * 40,
-                            integration='integration/release-11ck', handoff={'to': 'agent'})
+        self.project = rc.ProjectRelease('nexlink', '/unused', model='nexlink',
+                                         staging_handoff='bureau')
+        self.handoff = dict(
+            to='bureau', at=1, deadline=3600, reported=True,
+            rejected={'5': 'attested commit aaaa is not the frozen candidate aaaa'},
+            migrations=[{'target': 'hub', 'version': 540, 'name': '540_old',
+                         'checksum': OLD_CHECKSUM}],
+            instructions='old handoff on %s --migration hub:540:%s'
+                         % (OLD, OLD_CHECKSUM))
+        self.pending = dict(version='11ck', sha=OLD, main='c' * 40, tag='release-11ck',
+                            integration='integration/release-11ck', handoff=self.handoff)
         rc.save_state(self.cfg, {'schema': rc.SCHEMA, 'projects': {'nexlink': {'pending_nexlink': self.pending}}})
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -29,8 +38,13 @@ class RetagTests(unittest.TestCase):
                     'status': 'completed', 'conclusion': 'success', 'createdAt': '2026-01-01', 'databaseId': 1}
         self.runs = self.stack.enter_context(mock.patch.object(nx, 'runs', return_value=[self.run]))
         self.migrations = self.stack.enter_context(mock.patch.object(nx, 'migration_requirements', return_value={'hub': []}))
-        self.stack.enter_context(mock.patch.object(nx, 'handoff_preflight', return_value={'migrations': []}))
-        self.stack.enter_context(mock.patch.object(nx, '_announce'))
+        self.preflight = {'migrations': [{'target': 'hub', 'version': 541, 'name': '541_new',
+                                          'checksum': NEW_CHECKSUM}],
+                          'migration_safety': []}
+        self.stack.enter_context(mock.patch.object(nx, 'handoff_preflight',
+                                                   return_value=self.preflight))
+        self.announce = self.stack.enter_context(
+            mock.patch.object(nx, '_announce', return_value={'bureau': True}))
         self.paths = '.ameesh/staging-migrations.json\0'
 
     def git_result(self, repo, *args, **kwargs):
@@ -50,6 +64,34 @@ class RetagTests(unittest.TestCase):
         self.assertEqual(pending['retags'][0]['old_sha'], OLD)
         self.migrations.assert_called_with(self.project, NEW, self.pending['main'])
         self.assertEqual(nx.verify_attestation(self.project, pending, {'sha': OLD})[0], 'reject')
+
+    def test_retag_refreshes_the_handoff_and_reannounces_it(self):
+        """#8477: the bureau gets the new head's migrations and command, and
+        the refusals are re-examined instead of ignored forever."""
+        self.retag()
+        handoff = self.saved()['handoff']
+        self.assertEqual(handoff['rejected'], {})
+        self.assertEqual(handoff['migrations'], self.preflight['migrations'])
+        self.assertNotIn('waiting', handoff)
+        self.assertIn(NEW, handoff['instructions'])
+        self.assertIn('--migration hub:541:' + NEW_CHECKSUM, handoff['instructions'])
+        self.assertNotIn(OLD_CHECKSUM, handoff['instructions'])
+        self.assertTrue(handoff['reported'])
+        body = self.announce.call_args.args[3]
+        self.assertIn('re-tag déclaré', body)
+        self.assertIn(NEW, body)
+        self.assertIn('--migration hub:541:' + NEW_CHECKSUM, body)
+        self.assertNotIn(OLD_CHECKSUM, body)
+        self.assertEqual(self.announce.call_args.kwargs['also'], ('bureau',))
+
+    def test_retag_leaves_the_handoff_due_when_the_bureau_was_not_reached(self):
+        """#8477: a failed delivery keeps `reported` false, so the next tick
+        re-sends the refreshed instructions (`_handoff_reannounce`)."""
+        self.announce.return_value = {}
+        self.retag()
+        handoff = self.saved()['handoff']
+        self.assertFalse(handoff['reported'])
+        self.assertIn('--migration hub:541:' + NEW_CHECKSUM, handoff['instructions'])
 
     def test_forbidden_delta(self):
         self.paths = 'src/app.py\0'
@@ -101,7 +143,11 @@ class StaleIntegrationTests(unittest.TestCase):
             self.assertEqual(git(clone, 'rev-parse', 'refs/remotes/origin/' + ref), old)
             project = rc.ProjectRelease('nexlink', str(clone), model='nexlink')
             cfg = types.SimpleNamespace(state_dir=str(root / 'state'))
-            pending = dict(version='11ck', sha=old, main=old, integration=ref, handoff={'to': 'agent'})
+            pending = dict(version='11ck', sha=old, main=old, integration=ref,
+                           tag='release-11ck',
+                           handoff={'to': 'agent', 'at': 1, 'deadline': 3600,
+                                    'reported': True, 'rejected': {},
+                                    'migrations': [], 'instructions': 'old'})
             rc.save_state(cfg, {'schema': rc.SCHEMA, 'projects': {'nexlink': {'pending_nexlink': pending}}})
             run = dict(headSha=new, headBranch=ref, event='workflow_dispatch', status='completed',
                        conclusion='success', createdAt='2026-01-01')

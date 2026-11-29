@@ -17,6 +17,7 @@ from unittest import mock
 
 from tests import support  # isolate host config before product imports
 from tests.test_7701_public_fixture import ADMIN, bench_can_create_database, psql
+from ameesh import config as config_mod
 from ameesh.public import _fixture_states as states_mod
 from ameesh.public import fixture as fixture_mod
 
@@ -56,6 +57,26 @@ class StateBoundaryTest(unittest.TestCase):
                 self.fixture.agent_state("ima-agent", "cost", **options)
         with self.assertRaises(fixture_mod.FixtureRefused):
             self.fixture.agent("ima-agent", host="bad host")
+
+    def test_a_long_agent_name_gets_a_plain_derived_host(self):
+        # A registry name may use all 64 characters while a host is capped at
+        # 64 too: the derived host shortens the name, it never refuses it.
+        self.fixture._created = True
+        self.fixture._db = object()
+        hosts = []
+        for name in ("a" * 52, "a" * 64):
+            with mock.patch.object(states_mod, "register", return_value={}) as register:
+                self.fixture.agent(name)
+            host = register.call_args.kwargs["host"]
+            self.assertLessEqual(len(host), states_mod.MAX_HOST_LEN)
+            self.assertRegex(host, config_mod.NAME_RE)
+            hosts.append(host)
+        self.assertNotEqual(hosts[0], hosts[1])
+        # Short names keep the plain host; long names sharing a prefix differ.
+        self.assertEqual(states_mod.default_host("a" * 51),
+                         states_mod.DEFAULT_HOST_PREFIX + "a" * 51)
+        self.assertNotEqual(states_mod.default_host("b" * 52 + "x"),
+                            states_mod.default_host("b" * 52 + "y"))
 
     def test_a_core_failure_is_a_state_error_without_the_dsn(self):
         self.fixture._created = True
@@ -129,6 +150,18 @@ class FixtureStatesDatabaseTest(unittest.TestCase):
         self.assertTrue(report["canon"]["ref_matches"])
         self.assertTrue(report["placement"]["ok"])
         self.assertFalse({"canon_stale", "placement_refused"} & set(report["reasons"]))
+
+    def test_a_long_agent_name_is_registered_on_its_own_plain_host(self):
+        # 64 characters is the registry maximum; the derived host is exactly
+        # 64 too and the core accepts it without an explicit host.
+        name = "long-" + "a" * 59
+        report = self.fixture.agent(name)
+        host = states_mod.default_host(name)
+        self.assertEqual(len(host), states_mod.MAX_HOST_LEN)
+        self.assertEqual(report["placement"]["ref"], "hosts/%s.md" % host)
+        self.assertTrue(report["canon"]["fresh"])
+        self.assertTrue(report["placement"]["ok"])
+        self.assertIsNone(report["lease"]["owner"])
 
     def test_the_lease_states_and_their_reverse(self):
         live = self.state("lease_live")
@@ -227,6 +260,31 @@ class FixtureStatesDatabaseTest(unittest.TestCase):
         self.assertEqual(settled["budget"]["kept"], 0)
         self.assertAlmostEqual(settled["budget"]["settled"], 1.5)
         self.state("spend_clear")
+
+    def test_a_zero_envelope_is_refused_not_turned_into_the_default(self):
+        # The core's daily envelope is strictly positive (account_budgets
+        # check): a zero limit cannot be stored and must not silently become
+        # the 100 USD default. The fixture refuses it before writing anything.
+        account = "zero-account-8341"
+        with self.assertRaises(fixture_mod.FixtureStateError) as caught:
+            self.state("reservation_open", account=account, usd=1, limit_usd=0)
+        self.assertIn("strictly positive", str(caught.exception))
+        self.assertEqual(self.fixture._db.query(
+            "SELECT count(*) AS n FROM account_budgets WHERE billing_account = %s",
+            (account,))[0]["n"], 0)
+
+    def test_a_full_envelope_refuses_the_next_reservation(self):
+        # A real positive envelope still tests exhaustion: the first
+        # reservation fills it, the next one is over it.
+        account = "full-account-8341"
+        opened = self.state("reservation_open", account=account, usd=1,
+                            limit_usd=1)
+        self.assertEqual(opened["budget"]["usd"], 1)
+        self.assertEqual(opened["budget"]["reserved"], 1)
+        with self.assertRaises(fixture_mod.FixtureStateError) as caught:
+            self.state("reservation_open", account=account, usd=0.01,
+                       limit_usd=1)
+        self.assertIn("envelope full", str(caught.exception))
 
     def test_a_cost_row_is_recorded(self):
         cost = self.state("cost", usd=0.4, input_tokens=10, output_tokens=2)

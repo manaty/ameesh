@@ -231,6 +231,10 @@ class Entry:
     #: direct children present before cleanup; newly adopted children are uncertain
     children_before: set = field(default_factory=set)
     watching_adoption: bool = False
+    #: #8488 : le sous-moissonneur peut prouver l'adoption d'un enfant né
+    #: après le relevé ; False quand cette preuve n'existe pas (pas de
+    #: sous-moissonneur, ou entrée construite hors `start`)
+    adoption_watched: bool = False
     #: tick and runner shutdown must not close a handle during signalling
     process_lock: object = field(default_factory=threading.RLock, repr=False)
     #: autres processus vivants du groupe (descendants des racines)
@@ -429,7 +433,8 @@ class Tracker:
                       cgroup=cgroup,
                       containers=list(containers),
                       containers_seen={c["id"]: c for c in containers},
-                      containers_at=now, handles=dict(handles or {}))
+                      containers_at=now, handles=dict(handles or {}),
+                      adoption_watched=bool(self.subreaper))
         # A snapshot after reaping proves identity, never turn ownership.
         owned = self._owned_members(entry, members)
         self._capture(entry, owned)
@@ -513,6 +518,20 @@ class Tracker:
                     entry.unverified = any(p["pgid"] == entry.pgid and not p["zombie"]
                                            and not self._exited(entry, p)
                                            for p in table)
+                    if not entry.unverified:
+                        # #8488 : le relevé est une photo. Un enfant forké
+                        # après lui par un membre encore vivant, puis orphelin
+                        # quand ce membre sort, n'y figure pas : le groupe
+                        # n'est pas prouvé vide. Le sous-moissonneur l'a
+                        # adopté ; c'est une preuve de vie qui ne relit pas le
+                        # numéro de groupe (donc pas un numéro recyclé, #458
+                        # r2). Aucun signal ne lui est adressé.
+                        adopted = self._adopted_member(entry)
+                        if adopted is not None:
+                            entry.unverified = True
+                            self.log("[%s] background pid %s adopted after the "
+                                     "scan; the turn's group is not proven empty"
+                                     % (entry.agent, adopted))
                 entry.pgid = None
                 # Detached members remain ours through their retained handle.
                 for pid, handle in list(entry.handles.items()):
@@ -850,6 +869,35 @@ class Tracker:
         if members:
             self.log("[%s] background group ownership unknown; no signal" % entry.agent)
         return []
+
+    def _adopted_member(self, entry: Entry) -> int | None:
+        """#8488 : pid d'un enfant adopté, vivant dans le groupe du tour.
+
+        Un enfant peut naître d'un membre encore vivant au relevé, après lui :
+        il hérite du groupe, échappe à la photo, puis son parent sort et le
+        sous-moissonneur l'adopte. Cette preuve de vie ne dépend pas d'une
+        relecture du numéro de groupe (donc pas d'un numéro recyclé, #458 r2) :
+        l'enfant est un descendant direct du sous-moissonneur, et son groupe
+        est celui du tour. Aucun signal ne lui est adressé ici : le verdict
+        propre est seulement refusé, la ressource reste orpheline."""
+        if not entry.adoption_watched:
+            return None
+        try:
+            children = platform.children()
+        except Exception:
+            return None
+        for p in children:
+            if p.get("zombie"):
+                continue
+            handle = entry.handles.get(p["pid"])
+            if handle is not None and handle.live():
+                continue        # membre déjà tenu : `retained_live` fait foi
+            try:
+                if os.getpgid(p["pid"]) == entry.pgid:
+                    return int(p["pid"])
+            except OSError:  # sorti entre la liste et la lecture du groupe
+                continue
+        return None
 
     def _capture(self, entry: Entry, members: list[dict]) -> None:
         for pid, handle in list(entry.handles.items()):

@@ -179,7 +179,7 @@ The object uses schema `ameesh-migrate-dry-run/1`:
 | `dry_run` | boolean, `true`. |
 | `additive_only` | boolean, the flag given. |
 | `pending` | array of core then module migrations not recorded as applied, in application order. Each entry: `module` (string, or `null` for the core), `version` (integer; module-local for a module migration), `label`, `checksum` (SHA-256 of the SQL file) and `non_additive` (array of reasons; empty when the migration only adds). |
-| `modified` | array of applied migrations whose recorded checksum differs from this code's. Each entry has the same fields plus `applied_checksum` (the recorded value). A non-empty array is exit `1`. |
+| `modified` | array of applied migrations whose recorded checksum differs from this code's. Each entry: `module`, `version`, `label`, `checksum`, `non_additive` (the reasons of this code's SQL file, computed as for `pending`) and `applied_checksum` (the recorded value). A non-empty array is exit `1`; `non_additive` describes the file, it does not add a pending refusal. |
 | `unknown` | array of database versions this code does not know: `module` (string or `null`) and `version`. Informational; it does not by itself change the exit code. |
 
 A consumer checks `schema` before reading and ignores unknown response fields.
@@ -734,7 +734,7 @@ minor; `ameesh.public.CONTRACT_VERSION` is then at least `"1.7"`.
 
 | Element | Contract |
 | --- | --- |
-| `agent(name, *, host=None, harness="claude", model="fixture-model", team="fixture", responsible="human:fixture", governed=True) -> dict` | Register `name` in the fixture registry and return its state report. A governed agent pins the fixture canon commit (the one `canon()` returned, else a fixed placeholder), has a fresh canon state on `host`, an admitted placement and no lease: it is claimable. `host` defaults to the agent's own `fixture-host-<name>`; agents given the same explicit host share its canon state. `governed=False` registers a row with no canon reference and no placement verdict. Calling it again rewrites the declared profile; it refuses while the agent holds a live lease and releases an expired one. |
+| `agent(name, *, host=None, harness="claude", model="fixture-model", team="fixture", responsible="human:fixture", governed=True) -> dict` | Register `name` in the fixture registry and return its state report. A governed agent pins the fixture canon commit (the one `canon()` returned, else a fixed placeholder), has a fresh canon state on `host`, an admitted placement and no lease: it is claimable. `host` defaults to the agent's own `fixture-host-<name>`, shortened with a digest of the name when the registry bound would be exceeded; agents given the same explicit host share its canon state. `governed=False` registers a row with no canon reference and no placement verdict. Calling it again rewrites the declared profile; it refuses while the agent holds a live lease and releases an expired one. |
 | `agent_state(name, state, **options) -> dict` | Put the registered agent into `state`, one of `AGENT_STATES`, then read it back. Options are strings or numbers, and only the options listed for that state are accepted. The report is described below. |
 | `AGENT_STATES` | The closed list of states, below. A later minor may add a state; it never changes what an existing one means. |
 | `FixtureStateError` (code `state`) | The state was not reached or not observed: agent not registered, claim refused (the report's reasons explain why, e.g. a refused placement), reservation over its envelope. Its message carries no DSN or password. An unknown state, a non-plain agent name or an option that is neither a string nor a number is `FixtureRefused` (code `refused`), as is an option the state does not take. |
@@ -754,6 +754,12 @@ minor; `ameesh.public.CONTRACT_VERSION` is then at least `"1.7"`.
 | `reservation_open` | the core's admission on the billing account (an envelope of 100 USD per day is set when the account has none) | `reservation.state` `open` | `account`, `usd`, `spend_key`, `limit_usd` |
 | `reservation_settled` | the agent's open reservation (or `spend_key`, or a new one) settled after its cost row, like a turn | `reservation.state` `settled`, `budget.settled` | `account`, `usd`, `spend_key`, `cost_usd`, `limit_usd` |
 | `cost` | one row in the cost ledger | `cost.rows` ≥ 1 | `usd`, `input_tokens`, `output_tokens`, `spend_key`, `account` |
+
+`limit_usd` must be strictly positive, as the core's daily envelope is: a zero
+or non-finite limit is refused with `FixtureStateError` before any write, never
+silently replaced by the 100 USD default. A reservation that fills a positive
+envelope tests exhaustion normally: the next one is refused as over its
+envelope.
 
 `reservation_settled` accepts an existing `spend_key` only for the named
 agent and, when supplied, the requested `account`. A foreign key is refused

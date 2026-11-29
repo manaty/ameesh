@@ -23,6 +23,8 @@ account), and each one has its reverse: ``lease_free`` undoes the leases,
 """
 from __future__ import annotations
 
+import hashlib
+import math
 import time
 from typing import Callable, Dict
 
@@ -57,6 +59,10 @@ DEFAULT_LIMIT_USD = 100.0
 #: (``fixture-host-<name>``): the canon state is per host, so a canon state
 #: of one agent never reaches another agent unless they share a host
 DEFAULT_HOST_PREFIX = "fixture-host-"
+#: a host is a plain registry name: ``config.NAME_RE`` caps it at 64 characters
+MAX_HOST_LEN = 64
+#: hex characters of the name digest appended to a shortened host (48 bits)
+HOST_DIGEST_LEN = 12
 DEFAULT_HARNESS = "claude"
 DEFAULT_MODEL = "fixture-model"
 DEFAULT_TEAM = "fixture"
@@ -85,8 +91,19 @@ STATE_OPTIONS = {
 
 
 def default_host(name: str) -> str:
-    """The agent's own fixture host."""
-    return DEFAULT_HOST_PREFIX + name
+    """The agent's own fixture host, a plain host name of at most 64 characters.
+
+    A registered agent name may use all 64 characters, so ``prefix + name`` can
+    overflow the host bound.  A shortened host keeps a readable head of the name
+    and ends with a digest of the whole name: two long names never share a host
+    just because they start the same way.
+    """
+    host = DEFAULT_HOST_PREFIX + name
+    if len(host) <= MAX_HOST_LEN:
+        return host
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:HOST_DIGEST_LEN]
+    head = MAX_HOST_LEN - len(DEFAULT_HOST_PREFIX) - 1 - HOST_DIGEST_LEN
+    return DEFAULT_HOST_PREFIX + name[:head] + "-" + digest
 
 
 class StateNotReached(Exception):
@@ -286,10 +303,21 @@ def _reservation_open(fixture, db, name, row, options):
     usd = float(options.get("usd", 1.0))
     spend_key = str(options.get("spend_key") or _spend_key(name))
     budgets = storage.of(db).budgets
-    if options.get("limit_usd") is not None or not budgets.account_usage(account):
+    limit = options.get("limit_usd")
+    if limit is not None:
+        limit = float(limit)
+        # The core stores a strictly positive daily envelope (account_budgets
+        # check) and its CLI refuses the rest: never turn a zero into the
+        # 100 USD default with `or`, refuse it before writing anything.
+        if not math.isfinite(limit) or limit <= 0:
+            raise StateNotReached(
+                "limit_usd must be strictly positive (the core's daily envelope "
+                "check), got %r" % (options["limit_usd"],))
+    if limit is not None or not budgets.account_usage(account):
         # An envelope is part of the state: without one the account is
         # unbounded and the report would carry no figure.
-        budgets.account_put(account, float(options.get("limit_usd") or DEFAULT_LIMIT_USD),
+        budgets.account_put(account,
+                            DEFAULT_LIMIT_USD if limit is None else limit,
                             actor=_STATE_ACTOR)
     got = budgets.account_reserve(account, name, usd, spend_key)
     if not got.get("ok"):
