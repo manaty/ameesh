@@ -49,6 +49,7 @@ import argparse
 import json
 import math
 import os
+import sys
 from pathlib import Path
 import re
 import selectors
@@ -67,6 +68,26 @@ from .storage.postgres.vm_adapter import IDLE_IN_TRANSACTION_S, Queue
 
 class Refused(ValueError):
     pass
+
+
+WORKER_TICK_EVENT = 'vm_adapter.worker_tick'
+# Snapshot before an installation link can move while this tick is running.
+RUNNING_VENV = os.path.basename(os.path.realpath(sys.prefix))
+
+
+def publish_worker_tick(cfg, db, results, *, failure=None):
+    """Record what this worker actually runs and the outcome of each tick."""
+    from . import version, staging_executor
+    try:
+        venv = os.path.realpath('/opt/ameesh-vm-adapter/venv')
+        data = {'host': cfg.host, 'version': version(),
+                'venv': os.path.basename(venv),
+                'running_venv': RUNNING_VENV,
+                'canon_ref': staging_executor.canon_commit(cfg), 'results': results,
+                'failure': failure}
+        storage.of(db).events.record(WORKER_TICK_EVENT, 'vm-adapter:worker', None, data)
+    except Exception as exc:
+        print('VM adapter tick publication unavailable: ' + type(exc).__name__)
 
 
 # #6074: `vm_adapter_requests.result` markers of the idle-drained request, in
@@ -566,8 +587,12 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
                         if row.get('host') == host else row for row in listing]
     fp = host_idle.snapshot(cfg, db, canons, {host: reading}, now=now,
                             listing=idle_listing, history_s=quiet_s).get(host)
-    if not fp or fp.get('capacity') != 'burst' or fp.get('unknown'):
-        raise Refused('idle burst evidence unavailable')
+    if not fp:
+        raise Refused('idle burst evidence unavailable: host projection missing')
+    if fp.get('capacity') != 'burst':
+        raise Refused('idle burst evidence unavailable: host is not burst')
+    if fp.get('unknown'):
+        raise Refused('idle burst evidence unavailable: ' + '; '.join(fp['unknown']))
     # Always read elections even when baseline declarations are complete.
     # #8421 (owner decision of 21/11): a `capacity: services` hub takes the
     # elected guard's place, so the roles may sleep there and be woken by the
@@ -598,7 +623,10 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
         # keeps the host up instead of an anonymous "no longer idle".
         raise Refused('host no longer idle: ' + reason)
     if fp.get('state') != 'idle':
-        raise Refused('host no longer idle')
+        raise Refused('host no longer idle: state=%s, active turns=%s, leases=%s, '
+                      'idle since=%s, idle threshold=%s s'
+                      % (fp.get('state'), fp.get('active_turns'), fp.get('leases'),
+                         fp.get('idle_since'), fp.get('idle_after_s')))
     return fp
 
 
@@ -1307,6 +1335,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     db = None
     stage = 'config'
+    cfg = None
+    results = {}
+    failure = None
     try:
         cfg = config.load()
         stage = 'base'
@@ -1343,19 +1374,28 @@ def main(argv=None):
         credentials = credential_json(Path(os.environ['CREDENTIALS_DIRECTORY']) / 'scaleway.json')
         stage = 'provider'
         provider = Scaleway(credentials['secret_key'], timeout=policy['io_timeout_s'])
+        results = {}
         for host in policy['targets']:
             try:
                 result = tick_target(cfg, db, policy, host, provider)
+                results[host] = result
                 print(host + ': ' + result)
             except Exception as error:
-                print(host + ': adapter unavailable at tick: ' + failure_cause(error)
+                results[host] = 'adapter unavailable at tick: ' + failure_cause(error)
+                print(host + ': ' + results[host]
                       + '; claims remain closed')
         return 0
     except Exception as error:
+        failure = stage + ': ' + failure_cause(error)
         print('VM adapter unavailable at ' + stage + ': ' + failure_cause(error)
               + '; no acknowledgement')
         return 1
     finally:
+        if args.command == 'worker':
+            if db is not None:
+                publish_worker_tick(cfg, db, results, failure=failure)
+            else:
+                print('VM adapter tick publication unavailable: ' + (failure or stage))
         if db is not None:
             db.close()
 
