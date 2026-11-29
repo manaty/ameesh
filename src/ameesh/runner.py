@@ -2325,6 +2325,34 @@ class AgentWorker(threading.Thread):
                           "server, lease kept between turns" % (self.name, exc))
             return False
 
+    def probe_return_window(self) -> bool:
+        """#8552 : cette identité est-elle la sonde d'un retour prises fermées ?
+
+        Même état que l'admission de la sonde (#6017/#7874) : `returning`,
+        `claims_open` faux, `return_probe` = cet agent. Pendant cette fenêtre,
+        le tour de santé est le SEUL que l'agent peut tenir : le courrier
+        ordinaire, un message humain, une suite et une consigne restent en
+        attente jusqu'à la réouverture des prises, et aucun autre tour ne se
+        tient avant l'accusé `VM-PROBE-ACK` (relevé du 29/11 : une relance
+        arrivée avant le nonce ouvrait un long tour, le nonce n'était plus
+        remis avant `health_deadline`).
+
+        Un exécuteur médié ne lit pas cette colonne (`host_lifecycle.return_probe`
+        hors contrat) : il ne conclut pas ici. La garde de réservation du
+        serveur (#8552, `mailbox.reserve`) retient alors le courrier
+        ordinaire, et le tour choisi sur du courrier non-sonde est annulé
+        faute de réservation. Une lecture impossible lève
+        (`db_mod.Unavailable`) : la boucle de l'exécuteur la traite en panne
+        de base, comme `host_claims_closed`.
+        """
+        from .mediated_executor.contract import NotSupportedRemotely
+        try:
+            probe = storage.of(self.db).host_lifecycle.return_probe(
+                self.runner.host)
+        except (NotSupportedRemotely, NotImplementedError):
+            return False
+        return probe == self.name
+
     def peek(self) -> bool:
         agent = registry.get(self.db, self.name)
         if agent is None or agent.get("status") == "stopped":
@@ -7372,6 +7400,20 @@ class AgentWorker(threading.Thread):
         # `verified`, et le premier tour cible est celui de la consigne
         if not self._conversation_move_open() and not account_turn.continuity(self):
             return None  # #389 r2 : rotation requise mais annulée, rien consommé
+        # #8552 : sonde d'un retour prises fermées — seul son courrier de
+        # sonde ouvre un tour. Les autres messages restent non lus jusqu'à la
+        # réouverture des prises, et aucun tour (courrier ordinaire, humain,
+        # suite ou consigne) ne se tient avant l'accusé `VM-PROBE-ACK`. Sans
+        # cette garde, un courrier actif déposé avant le nonce de santé
+        # ouvrait un long tour et le retour expirait (« health deadline
+        # passed ») alors que l'hôte et le runner étaient sains.
+        if self.probe_return_window():
+            probes = self._live_mail(mail.unread_probe(self.db, self.name))
+            if not probes:
+                return None
+            self.nudged = False
+            self._reprise_attach = False
+            return self._courrier_spec("mail", probes)
         # #811 (B1/R3) : un urgent d'un lot retenu attend comme les autres, et
         # le préfixe retenu ne le masque plus ; les messages primaires passent.
         from . import lot_workdir

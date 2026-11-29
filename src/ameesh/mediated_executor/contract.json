@@ -4760,7 +4760,7 @@
    "watches": "CI watches: mesh server only",
    "handoffs": "host handoff controller: mesh server only",
    "lot_sessions": "session parking, activity wake listing and the wake-replay debt (#8458): runner of the mesh server only; scheduled lot wakes pass by lot_sessions.due_wakes/claim_wake/consume_wake",
-   "host_lifecycle": "host withdrawal and loss recovery: mesh server only, except the claims_open read (#7799)",
+   "host_lifecycle": "host withdrawal and loss recovery: mesh server only, except the claims_open read (#7799); return_probe is read by the server-side reservation guard (#8552)",
    "github_watch": "GitHub intake cursors and deduplication: notifier host only",
    "notify_liveness": "notifier liveness and off-notifier brief claims (#3007): mesh server only",
    "fingerprints": "failure fingerprints watch (#3885): mesh server only, read by the elected role",
@@ -5427,6 +5427,7 @@
     "reconcile_loss",
     "reopen_return",
     "release_locks",
+    "return_probe",
     "transition_journal",
     "undrain",
     "wait_transition"

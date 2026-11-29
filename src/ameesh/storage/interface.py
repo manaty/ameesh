@@ -2012,6 +2012,17 @@ class RecipientRetired(MailboxRefused):
     un seul destinataire remonte le refus."""
 
 
+def _probe_payload(row: Any) -> bool:
+    """#8552 : cette ligne porte-t-elle le courrier de sonde du retour ?
+
+    Même marque que `mail.is_probe` (`payload.vm_probe`, #6298). Le pilote
+    rend la charge utile en dict ; une ligne d'un autre pilote peut la rendre
+    en texte JSON, que le filtre de repli ne décode pas — il ne rend alors
+    aucun message de sonde plutôt que d'en inventer un."""
+    payload = row.get("payload") if hasattr(row, "get") else None
+    return isinstance(payload, dict) and bool(payload.get("vm_probe"))
+
+
 class Mailbox(Domain):
     """Messages durables ; le dépôt réveille le destinataire (NOTIFY en Postgres)."""
 
@@ -2122,6 +2133,24 @@ class Mailbox(Domain):
     def unread_urgent(self, recipient: str, limit: int) -> list[dict]:
         """Messages non remis marqués `payload.urgent`."""
 
+    def unread_probe(self, recipient: str, limit: int, *,
+                     since: float) -> list[dict]:
+        """#8552 : les non-lus du courrier de sonde d'un retour prises fermées.
+
+        Le courrier de santé du retour porte `payload.vm_probe` (#6298) ;
+        pendant un retour `returning` prises fermées, c'est la seule nature
+        que la sonde nommée peut encore remettre, les autres messages
+        restant en attente jusqu'à la réouverture des prises.
+
+        Défaut concret : la page active prioritaire (`unread_priority`),
+        filtrée sur `payload.vm_probe`. Le pilote Postgres sert la lecture
+        exacte (aucune borne de page). Un serveur médié d'avant le contrat
+        1.14 refuse `unread_priority` : l'appelant (`mail.unread_probe`)
+        retombe alors sur la page admise, filtrée de même."""
+        return [row for row in self.unread_priority(
+                    recipient, max(int(limit), 200), since=since)
+                if _probe_payload(row)][:int(limit)]
+
     def review_notice_head(self, sender: str, recipient: str, lot: int) -> str:
         """#8118 : tête gelée dont la demande de relecture attend livraison.
 
@@ -2207,6 +2236,15 @@ class Mailbox(Domain):
         `turn_id` (#2894) : le tour de l'exécuteur qui réserve sa consigne,
         écrit dans `meta.consigne.turn` (additif) pour relier la remise au
         document `ameesh-turn-context/1` ; absent pour une réservation de hook.
+
+        #8552 : tant que le destinataire est la sonde nommée d'un retour
+        `returning` prises fermées (`host_lifecycle.return_probe`, mode
+        `returning`, `claims_open` faux), seuls les messages porteurs de
+        `payload.vm_probe` sont réservables. Le courrier ordinaire reste non
+        lu jusqu'à la réouverture des prises : la sonde ne tient aucun autre
+        tour avant l'accusé `VM-PROBE-ACK` de son retour. Le prédicat se
+        relit dans l'instruction même ; il disparaît dès que les prises
+        rouvrent.
         """
 
     @abc.abstractmethod
@@ -6054,6 +6092,20 @@ class HostLifecycle(Domain):
         a `returning` whose claims stay closed, and under a live release
         fence, except for the fence's own probe agent. The runner worker reads
         it between turns to release its lease on a withdrawn host."""
+
+    @abc.abstractmethod
+    def return_probe(self, host: str) -> str | None:
+        """#8552: the identity a closed return admits alone on `host`.
+
+        The VM adapter names its wake probe (`return_probe`, 0552) once the
+        host is `returning` with claims closed. The value is returned only
+        while that window is live (`mode='returning' AND NOT claims_open`);
+        an open or draining host returns None, so a stale name can never
+        restrict a runner. The probe's runner reads it to serve the health
+        mail alone until `VM-PROBE-ACK` (#8552). An executor server that does
+        not serve this read refuses it (`NotSupportedRemotely`); the server
+        side reservation guard (`mailbox.reserve`) still holds the ordinary
+        mail there."""
 
     @abc.abstractmethod
     def drain(self, host: str, *, actor: str, duration: int | None = None,

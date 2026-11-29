@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#8552 : la sonde d'un retour prises fermées ne remet que son courrier.
+
+Constat du 29/11 : AG3 arrêté par l'adaptateur, réveillé en `returning` prises
+fermées avec `return_probe = mty-amh-impl-15`. Une relance ordinaire, déposée
+avant le nonce de santé, a ouvert un long tour ; le nonce n'a plus été remis
+avant `health_deadline` (« health deadline passed ») alors que l'hôte et le
+runner étaient sains.
+
+Attendu : pendant la fenêtre, le runner de la sonde ne remet que le courrier
+de sonde (`payload.vm_probe`), remet celui-ci en premier, et ne tient aucun
+autre tour avant l'accusé `VM-PROBE-ACK` ; les autres messages restent non lus
+jusqu'à la réouverture des prises. Le témoin rejoue le scénario complet :
+courrier actif déposé avant le nonce, retour réussi.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from tests.support import PgTestCase
+from tests.test_5925_vm_adapter import policy
+from ameesh import mail, registry, storage, vm_adapter as vm
+from ameesh.runner import AgentWorker, Runner
+from ameesh.storage.postgres.vm_adapter import Queue
+
+HOST = 'burst'
+PROBE = 'burst-probe'
+NONCE = 'a8e33c5c' + '0' * 24
+FRESH = mock.patch('ameesh.vm_adapter.host_release._fresh_reading',
+                   return_value={'sampled_ts': 1})
+
+
+def probe_body(nonce=NONCE):
+    return ('VM return health probe. Acknowledge this nonce with agent-mail '
+            'send %s --ack "VM-PROBE-ACK %s" then end this turn. No other '
+            'work is requested.' % (PROBE, nonce))
+
+
+def probe_payload(nonce=NONCE, *, generation=1, epoch=1):
+    return {'vm_probe': {'host': HOST, 'probe_agent': PROBE,
+                         'generation': generation, 'release_epoch': epoch,
+                         'nonce': nonce},
+            'idempotency_key': 'vm-probe-' + nonce}
+
+
+class ProbeMailBase(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db.execute('DELETE FROM vm_adapter_requests')
+        self.db.execute('DELETE FROM vm_adapter_observations')
+        self.db.execute('DELETE FROM host_lifecycle')
+        self.db.execute("INSERT INTO host_lifecycle(host,mode,actor,claims_open,"
+                        "release_state,hook_state) VALUES (%s,'draining','tester',"
+                        "false,'draining','draining')", (HOST,))
+        cwd = os.path.join(self.tmp, 'work', PROBE)
+        os.makedirs(cwd, exist_ok=True)
+        registry.upsert(self.db, PROBE, harness='claude', host=HOST, cwd=cwd,
+                        chantier='ameesh')
+        registry.upsert(self.db, 'burst-other', harness='claude', host=HOST,
+                        cwd=cwd, chantier='ameesh')
+
+    def returning(self, probe=PROBE):
+        self.db.execute("UPDATE host_lifecycle SET mode='returning',"
+                        "return_probe=%s WHERE host=%s", (probe, HOST))
+
+    def open_claims(self):
+        self.db.execute("UPDATE host_lifecycle SET claims_open=true "
+                        "WHERE host=%s", (HOST,))
+
+    def ordinary(self, body='relance du pilote sur le lot 8533'):
+        return mail.send(self.db, 'dev1', PROBE, body)
+
+    def probe(self, *, nonce=NONCE, generation=1, epoch=1, body=None):
+        # Même dépôt que `vm_probe_send` (#6298), sans dépendre du rôle SQL
+        # d'installation : la marque qui compte pour le runner est la charge
+        # utile `vm_probe`.
+        self.db.execute(
+            "INSERT INTO agent_mailbox(sender,recipient,body,host,kind,payload,"
+            "created_at) VALUES ('vm-adapter',%s,%s,%s,'request',%s::jsonb,"
+            "clock_timestamp())",
+            (PROBE, body or probe_body(nonce), HOST,
+             json.dumps(probe_payload(nonce, generation=generation, epoch=epoch))))
+        return int(self.db.query(
+            "SELECT max(id) AS id FROM agent_mailbox WHERE sender='vm-adapter' "
+            "AND recipient=%s", (PROBE,))[0]['id'])
+
+    def unread_ids(self):
+        return [int(row['id']) for row in mail.unread(self.db, PROBE)]
+
+    def worker(self, name=PROBE):
+        cfg = dataclasses.replace(self.cfg, host=HOST)
+        runner = Runner(cfg, self.db, once=True)
+        runner.mail_batch = 0.0
+        runner.event_coalesce = 120.0
+        lease = registry.claim(self.db, name, runner.runner_id, 3600)
+        self.assertIsNotNone(lease)
+        worker = AgentWorker(runner, registry.get(self.db, name), lease)
+        self.addCleanup(worker.watchdog_stop.set)
+        return runner, worker
+
+
+class ProbeMailReadTest(ProbeMailBase):
+    def test_unread_probe_is_the_exact_payload_mail(self):
+        ordinary = self.ordinary()
+        probe = self.probe()
+        self.assertEqual([int(row['id']) for row in
+                          mail.unread_probe(self.db, PROBE)], [probe])
+        self.assertNotIn(probe, [int(row['id']) for row in
+                                 mail.unread_probe(self.db, 'burst-other')])
+        self.assertIn(ordinary, self.unread_ids())
+
+    def test_reserve_leaves_ordinary_mail_pending_during_the_return(self):
+        ordinary = self.ordinary()
+        probe = self.probe()
+        self.returning()
+        jeton = mail.new_token()
+        rows = mail.reserve(self.db, PROBE, None, None, jeton,
+                            ids=[ordinary, probe], porteur='test', ttl_seconds=60)
+        self.assertEqual([int(row['id']) for row in rows], [probe])
+        mail.release(self.db, PROBE, jeton, [probe])
+        # Une réservation sans ids (le chemin du hook) applique la même garde.
+        jeton = mail.new_token()
+        rows = mail.reserve(self.db, PROBE, None, None, jeton, porteur='hook',
+                            ttl_seconds=60)
+        self.assertEqual([int(row['id']) for row in rows], [probe])
+        self.assertIn(ordinary, self.unread_ids())
+
+    def test_claims_reopened_make_ordinary_mail_reservable_again(self):
+        ordinary = self.ordinary()
+        probe = self.probe()
+        self.returning()
+        self.open_claims()
+        jeton = mail.new_token()
+        rows = mail.reserve(self.db, PROBE, None, None, jeton, porteur='test',
+                            ttl_seconds=60)
+        self.assertEqual(sorted(int(row['id']) for row in rows),
+                         sorted([ordinary, probe]))
+
+
+class ProbeTurnSelectionTest(ProbeMailBase):
+    def test_ordinary_mail_alone_opens_no_turn_while_returning(self):
+        self.ordinary()
+        self.returning()
+        _runner, worker = self.worker()
+        self.assertTrue(worker.probe_return_window())
+        self.assertIsNone(worker.pick())
+        # Le courrier ordinaire est resté non lu : personne ne l'a réservé.
+        self.assertEqual(len(self.unread_ids()), 1)
+
+    def test_the_probe_mail_is_the_only_content_of_its_turn(self):
+        ordinary = self.ordinary()
+        self.returning()
+        _runner, worker = self.worker()
+        self.assertIsNone(worker.pick())
+        probe = self.probe()
+        spec = worker.pick()
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec['kind'], 'mail')
+        self.assertEqual(spec['ids'], [probe])
+        self.assertIn('VM return health probe', spec['prompt'])
+        self.assertNotIn('relance du pilote', spec['prompt'])
+        self.assertIn(ordinary, self.unread_ids())
+        # Le tour réservé ne peut réserver que le courrier de sonde.
+        jeton = mail.new_token()
+        rows = mail.reserve(self.db, PROBE, worker.runner.runner_id, worker.epoch,
+                            jeton, ids=spec['ids'], porteur='consigne',
+                            ttl_seconds=60, turn_id='turn-8552')
+        self.assertEqual([int(row['id']) for row in rows], [probe])
+
+    def test_the_window_ends_and_ordinary_mail_resumes(self):
+        ordinary = self.ordinary()
+        self.returning()
+        _runner, worker = self.worker()
+        self.assertIsNone(worker.pick())
+        self.open_claims()
+        self.assertFalse(worker.probe_return_window())
+        spec = worker.pick()
+        self.assertIsNotNone(spec)
+        self.assertIn(ordinary, spec['ids'])
+
+    def test_the_read_is_the_named_probe_not_the_whole_host(self):
+        self.returning()
+        _runner, worker = self.worker()
+        other_runner = Runner(dataclasses.replace(self.cfg, host=HOST),
+                              self.db, once=True)
+        other = AgentWorker(other_runner,
+                            registry.get(self.db, 'burst-other'),
+                            {'lease_epoch': 1})
+        self.addCleanup(other.watchdog_stop.set)
+        self.assertTrue(worker.probe_return_window())
+        self.assertFalse(other.probe_return_window())
+        self.open_claims()
+        self.assertFalse(worker.probe_return_window())
+
+
+class ReturnWitnessTest(ProbeMailBase):
+    """AG3 du 29/11 : le courrier actif arrive avant le nonce, le retour passe."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = dataclasses.replace(self.cfg, idle_after_s=1800)
+        self.q = Queue(self.db)
+        self.provider = mock.Mock()
+        self.provider.state.return_value = 'running'
+        operations = mock.Mock()
+        operations.listing.return_value = []
+        operations.open_lots_activity.return_value = []
+        hosts = mock.Mock()
+        hosts.holds.return_value = []
+        self.store = SimpleNamespace(
+            host_lifecycle=storage.of(self.db).host_lifecycle,
+            operations=operations, hosts=hosts)
+        played = []
+        self.played = played
+
+        def health(argv, timeout, pending=False):
+            if argv == ['/health']:
+                # La commande de santé réelle attend le reçu d'un tour.
+                return True if played else 'pending'
+            return True
+
+        self.health = health
+        control = self.q.control(HOST)
+        self.q.request(HOST, control['generation'], control['release_epoch'],
+                       'busy')
+        self.q.observe(HOST, 'running', 90)
+        self.db.execute("UPDATE vm_adapter_observations SET "
+                        "on_since=clock_timestamp()-interval '2 hours',"
+                        "off_since=clock_timestamp()-interval '2 hours'")
+
+    def tick(self):
+        with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store), \
+                FRESH:
+            return vm.tick_host(self.cfg, self.db, policy(), HOST, self.provider,
+                                probe=self.health,
+                                evidence=lambda *a, **k: {})
+
+    def control(self):
+        control = self.q.control(HOST)
+        return control['mode'], control['claims_open'], self.q.return_probe(HOST)
+
+    def test_an_active_mail_before_the_nonce_does_not_fail_the_return(self):
+        # 14:28Z : la relance ordinaire, cause du réveil, est déjà là.
+        ordinary = self.ordinary()
+        # 14:30Z : l'adaptateur admet la sonde du retour.
+        self.assertEqual(self.tick(), 'probe admitted')
+        self.assertEqual(self.control(), ('returning', False, PROBE))
+        _runner, worker = self.worker()
+        # Le runner ne tient pas de tour sur le courrier ordinaire arrivé avant
+        # le nonce : il reste en attente jusqu'à la réouverture des prises.
+        self.assertIsNone(worker.pick())
+        # 14:36:53Z : le nonce de santé est déposé.
+        probe = self.probe()
+        spec = worker.pick()
+        self.assertEqual(spec['ids'], [probe])
+        # Le tour de sonde : bail, remise du seul courrier de sonde, accusé.
+        self.assertTrue(registry.begin_turn(self.db, PROBE, worker.runner.runner_id,
+                                            worker.epoch, 'health probe'))
+        jeton = mail.new_token()
+        rows = mail.reserve(self.db, PROBE, worker.runner.runner_id, worker.epoch,
+                            jeton, ids=spec['ids'], porteur='consigne',
+                            ttl_seconds=300, turn_id='turn-8552')
+        self.assertEqual([int(row['id']) for row in rows], [probe])
+        mail.deliver(self.db, PROBE, worker.runner.runner_id, worker.epoch, jeton,
+                     [probe])
+        mail.send(self.db, PROBE, PROBE, 'VM-PROBE-ACK ' + NONCE, host=HOST,
+                  payload={'ack': True}, thread=False)
+        self.played.append(True)
+        # Le retour atteint `ready` (preuve de santé et réconciliation) alors
+        # que le courrier ordinaire attend encore : il reste non lu jusqu'à la
+        # réouverture des prises.
+        self.assertEqual(self.tick(), 'ready')
+        busy = self.db.query(
+            "SELECT status,result FROM vm_adapter_requests WHERE host=%s "
+            "AND state='busy' ORDER BY generation DESC LIMIT 1", (HOST,))[0]
+        self.assertEqual((busy['status'], busy['result']),
+                         ('done', 'healthy and reconciled'))
+        self.assertEqual(self.control(), ('returning', False, PROBE))
+        self.assertIn(ordinary, self.unread_ids())
+
+
+if __name__ == '__main__':
+    unittest.main()
