@@ -395,24 +395,39 @@ def _out(repo: str, *args: str, timeout: float = 120.0) -> str:
     return (_git(repo, *args, timeout=timeout).stdout or "").strip()
 
 
-def fetch(repo: str, remote: str, target: str) -> None:
+def fetch(repo: str, remote: str, target: str, *, tag_prefix: str = "") -> None:
+    """Fetch `target`, reconciling the tags a release model says may move.
+
+    #8503: `tag_prefix` is the release model's tag convention (`release-` for
+    Nexlink, none for the core semver engine), never a core constant. A
+    non-empty prefix adds a forced refspec, so a tag moved on the remote is
+    updated locally and the move is traced. Without it, `git fetch --tags`
+    keeps its usual refusal of a moved tag.
+    """
+    if not isinstance(tag_prefix, str):
+        raise ReleaseError("release fetch: tag prefix must be a string")
+    prefix = tag_prefix.strip()
+    if prefix and re.search(r"[\s:*?\[\]\\]", prefix):
+        raise ReleaseError("release fetch: tag prefix is not literal: %r" % (tag_prefix,))
+
     def cutoff_tags():
         result = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)",
-                      "refs/tags/release-*")
+                      "refs/tags/%s*" % prefix)
         if result.returncode:
-            raise ReleaseError("git list release tags: %s" % (result.stderr or "failed").strip())
+            raise ReleaseError("git list %s tags: %s"
+                               % (prefix, (result.stderr or "failed").strip()))
         return dict(line.split(" ", 1) for line in result.stdout.splitlines())
 
-    before = cutoff_tags()
-    proc = _git(repo, "fetch", "--tags", "--prune", remote,
-                "+refs/tags/release-*:refs/tags/release-*",
+    before = cutoff_tags() if prefix else {}
+    forced = ["+refs/tags/%s*:refs/tags/%s*" % (prefix, prefix)] if prefix else []
+    proc = _git(repo, "fetch", "--tags", "--prune", remote, *forced,
                 "+refs/heads/%s:refs/remotes/%s/%s" % (target, remote, target),
                 timeout=300.0)
-    after = cutoff_tags()
+    after = cutoff_tags() if prefix else {}
     for ref, old in before.items():
         new = after.get(ref)
         if new and old != new:
-            print("release fetch: %s moved %s -> %s" % (ref, old, new), file=sys.stderr)
+            print("tag fetch: %s moved %s -> %s" % (ref, old, new), file=sys.stderr)
     if proc.returncode:
         output = " ".join((proc.stderr or proc.stdout or "").split())
         detail = output[-1000:]

@@ -43,22 +43,47 @@ class ReleaseFetchTest(unittest.TestCase):
     def test_retag_is_fetched_and_traced_for_cutoff(self):
         log = io.StringIO()
         with contextlib.redirect_stderr(log):
-            rc.fetch(self.clone, "origin", "main")
+            rc.fetch(self.clone, "origin", "main", tag_prefix="release-")
         self.assertEqual(rc.commit_of(self.clone, "release-11ck"), self.new)
         self.assertEqual(rc.commit_of(self.clone, "refs/remotes/origin/main"), self.new)
         self.assertIn(self.old, log.getvalue())
         self.assertIn(self.new, log.getvalue())
         self.assertIn("refs/tags/release-11ck", log.getvalue())
         with contextlib.redirect_stderr(log):
-            rc.fetch(self.clone, "origin", "main")
+            rc.fetch(self.clone, "origin", "main", tag_prefix="release-")
         self.assertEqual(log.getvalue().count(" moved "), 1)
+
+    def test_nexlink_module_passes_its_own_tag_prefix(self):
+        # #8503: the `release-*` convention lives in the module, not the core.
+        from ameesh.modules.nexlink import release as nx
+
+        project = types.SimpleNamespace(repo=self.clone, remote="origin", target="main")
+        with contextlib.redirect_stderr(io.StringIO()):
+            nx.fetch(project)
+        self.assertEqual(nx.TAG_PREFIX, "release-")
+        self.assertEqual(rc.commit_of(self.clone, "release-11ck"), self.new)
+
+    def test_core_fetch_forces_no_tag_prefix_by_default(self):
+        # #8503: without a module-supplied prefix, the core fetch passes no
+        # forced tag refspec; `git fetch --tags` keeps its own behaviour.
+        calls = []
+
+        def spy(repo, *args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(rc, "_git", side_effect=spy):
+            rc.fetch(self.clone, "origin", "main")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ("fetch", "--tags", "--prune", "origin"))
+        self.assertFalse(any("refs/tags/" in str(arg) for arg in calls[0]))
 
     def test_other_tag_conflict_is_permanent_and_keeps_git_detail(self):
         self.git(self.author, "tag", "-f", "other")
         self.git(self.author, "push", "origin", "+refs/tags/other")
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(rc.ReleaseError) as caught:
-                rc.fetch(self.clone, "origin", "main")
+                rc.fetch(self.clone, "origin", "main", tag_prefix="release-")
         self.assertNotIsInstance(caught.exception, rc.TransientReleaseError)
         self.assertIn("other", str(caught.exception))
         self.assertIn("rejected", str(caught.exception))
