@@ -38,6 +38,7 @@ import datetime as dt
 import json
 import os
 import shutil
+import subprocess
 import time
 import types
 import unittest
@@ -47,8 +48,8 @@ from ameesh import canon, canon_sync, config as config_mod, mail, registry, repr
 from ameesh.runner import AgentWorker, Runner
 
 from .support import FAKEBIN, PgTestCase
-from .test_canon import (EXAMPLE, HAS_PYYAML, _TmpMixin, codes, commit_all, fiche,
-                         git, publish, write)
+from .test_canon import (EXAMPLE, HAS_PYYAML, _TmpMixin, _git_env, codes,
+                         commit_all, fiche, git, publish, write)
 
 RACINE = "processus/lots.md"
 TITRE = "Processus de lot"
@@ -718,6 +719,82 @@ class PushProcessTest(_TmpMixin, PgTestCase):
         self.assertIn("règle B", recus[0]["body"])
         self.assertEqual(canon_sync.state(self.db, "atelier")["process_commit"],
                          head)
+
+    def test_une_fusion_tardive_est_vue_recente_a_l_atterrissage(self):
+        # #8515 : une révision de branche écrite il y a plusieurs heures et
+        # fusionnée maintenant ne doit pas être vue « stable depuis des
+        # heures » — c'est l'atterrissage sur la branche canonique qui compte.
+        self.sync()
+        git(self.clone, "checkout", "-q", "-b", "canon/tardive")
+        write(self.clone, RACINE,
+              carte(body="# Processus de lot\n\n- règle tardive\n"))
+        git(self.clone, "add", "-A")
+        vieux = "2026-11-27T22:58:52+00:00"
+        env = _git_env()
+        env["GIT_AUTHOR_DATE"] = vieux
+        env["GIT_COMMITTER_DATE"] = vieux
+        subprocess.run(["git", "commit", "-q", "-m", "règle tardive"],
+                       cwd=self.clone, env=env, check=True)
+        git(self.clone, "checkout", "-q", "main")
+        git(self.clone, "merge", "-q", "--no-ff", "-m", "fusion tardive",
+            "canon/tardive")
+        git(self.clone, "push", "-q", "origin", "main")
+        git(self.clone, "fetch", "-q", "origin")
+        head = canon.load(self.clone).sources[0].commit
+        # La révision de branche est vieille ; l'atterrissage vient d'avoir
+        # lieu. Sans `first_parent`, le regroupement lisait la première et
+        # poussait aussitôt (constat #8515). Les deux dates viennent de git :
+        # aucune horloge réelle dans l'assertion.
+        revision = canon.git_last_change_ts(self.clone, head, RACINE)
+        atterrissage = canon.git_last_change_ts(self.clone, head, RACINE,
+                                                first_parent=True)
+        self.assertGreater(atterrissage - revision, 3600)
+        with mock.patch.object(canon_sync, "PROCESS_PUSH_GROUP_S", 3000.0):
+            report = self.sync()
+        self.assertEqual((report.processes.sent, report.processes.held), (0, 1))
+        self.assertEqual(self._sujets("orchestre"), [])
+
+    def test_deux_declenchements_sur_le_meme_contenu_un_seul_envoi(self):
+        # #8515 : l'idempotence porte sur l'empreinte du bloc de règles, pas
+        # sur le commit. Rejouer le même déclenchement (base remise en arrière
+        # comme après un repère perdu) ne redépose aucun courrier.
+        self.sync()
+        etat = canon_sync.state(self.db, "atelier")
+        base = etat["process_commit"] or etat["last_good_commit"]
+        self._change("# Processus de lot\n\n- règle idempotente\n")
+        first = self.sync()
+        self.assertEqual((first.processes.sent, first.processes.deduplicated),
+                         (2, 0), first.processes)
+        recus = self._sujets("orchestre")
+        self.assertEqual(len(recus), 1, recus)
+        self.assertTrue(recus[0]["payload"]["fingerprint"])
+        self.db.execute(
+            "UPDATE canon_state SET process_commit = %s WHERE host = %s",
+            (base, "atelier"))
+        second = self.sync()
+        self.assertEqual((second.processes.sent, second.processes.deduplicated),
+                         (0, 2), second.processes)
+        self.assertEqual(len(self._sujets("orchestre")), 1)
+
+    def test_un_retour_au_texte_anterieur_est_rediffuse(self):
+        # #8515 (B relecture) : l'idempotence porte sur le DERNIER contenu
+        # servi, pas sur un contenu déjà vu. A, puis B, puis retour à A : le
+        # retour est un changement pour le destinataire, qui n'a que B ; un
+        # contenu identique plus ancien ne l'absorbe pas.
+        self.sync()
+        corps = "# Processus de lot\n\n- règle %s\n"
+        for regle in ("A", "B", "A"):
+            self._change(corps % regle)
+            rapport = self.sync()
+            self.assertEqual((rapport.processes.sent,
+                              rapport.processes.deduplicated), (2, 0),
+                             rapport.processes)
+        recus = self._sujets("orchestre")
+        self.assertEqual(len(recus), 3, recus)
+        empreintes = [m["payload"]["fingerprint"] for m in recus]
+        self.assertEqual(empreintes[0], empreintes[2])
+        self.assertNotEqual(empreintes[0], empreintes[1])
+        self.assertIn("règle A", recus[2]["body"])
 
     def test_une_regle_urgente_ignore_la_fenetre(self):
         # #8267 : `urgent: true` dans le frontmatter part tout de suite.

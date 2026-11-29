@@ -80,14 +80,20 @@ de la démarrer : le tour en cours draine, et le démarrage n’a lieu qu’apr�
 preuve du point sûr (aucun processus, `MainPID=0`). Aucune fenêtre « idle »
 n’est attendue : une persona en tour ne bloque plus la mise à jour.
 
-L’attente d’un tour est bornée (#6528) : `ARRET_BORNE` (300 s) par unité,
-`ARRET_BUDGET` (900 s) pour toute l’étape, et non plus `TimeoutStopSec`
-(35 min). Passé la borne, l’arrêt est forcé : second SIGTERM au processus
-principal (le runner arrête son tour et remet sa consigne en attente), puis,
+L’attente d’un tour est bornée (#6528) : `ARRET_BORNE` (1800 s) par unité —
+la borne que l’exécuteur annonce pour son propre drainage
+(`AMEESH_DRAIN_SECONDS`, 1800 s par défaut ; #8513) — et `ARRET_BUDGET`
+(0 par défaut : aucun plafond supplémentaire ; une valeur positive plafonne
+toute l’étape), et non plus `TimeoutStopSec` (35 min). Le second SIGTERM au
+processus principal n’arrive qu’après cette borne ; à 300 s, il tuait un tour
+encore en drainage (28/11, deux tours perdus). Passé la borne, l’arrêt est
+forcé : le runner arrête son tour et remet sa consigne en attente, puis,
 `ARRET_FORCE_BORNE` (60 s) plus tard, SIGKILL au groupe de l’unité. L’état est
-relu toutes les `ARRET_SONDE` (2 s). Le temps des phases forcées est décompté
-du budget (#6536) ; budget épuisé, une unité coûte encore au plus
-1 + 2 × `ARRET_FORCE_BORNE` s.
+relu toutes les `ARRET_SONDE` (2 s). Quand un plafond est posé, le temps des
+phases forcées y est décompté (#6536) ; sans plafond, l’étape reste bornée par
+le nombre d’unités × (`ARRET_BORNE` + 2 × `ARRET_FORCE_BORNE`). Un hôte qui
+pose un `AMEESH_DRAIN_SECONDS` différent doit poser `ARRET_BORNE` au moins à
+cette valeur (et garder `TimeoutStopSec` au-dessus).
 
 Si l’unité est déjà en échec avant l’arrêt, `reset-failed` efface cet échec
 antérieur avant `stop`. Après l’arrêt, `inactive` prouve le point sûr ; `failed`

@@ -44,6 +44,23 @@ def _source_errors(source):
     return ["source-worktree-dirty"] if result.stdout.strip() else []
 
 
+#: Host policy fields the public snapshot exports (#8336). The rest of
+#: HostPolicy names local paths (work dirs, housekeeping), executable commands
+#: (lifecycle hooks), account/tenant data or scheduler internals: none of it
+#: crosses the public boundary, so this is an allow-list, never `__dict__`.
+_HOST_POLICY_FIELDS = ("max_agents", "resources", "lease_ttl",
+                       "volatile", "intermittent")
+
+
+def _host_policy(policy):
+    """The declared capacity policy, with stable keys and JSON-safe values.
+
+    A missing declaration stays null; `resources` keeps its own validated
+    mapping (numbers), never arbitrary card data.
+    """
+    return {key: getattr(policy, key) for key in _HOST_POLICY_FIELDS}
+
+
 def _directory(value):
     """Only JSON data, including string object keys, can cross the boundary."""
     if isinstance(value, dict):
@@ -171,6 +188,23 @@ def build(loaded, *, expected_commit, previous_commit=None, expected_scope=None,
                  "ref": a.fiche.ref, "directory": _directory(a.fiche.data.get("directory"))}
                 for a in loaded.agents
             ], key=lambda a: (a["name"], a["ref"])),
+            # #8336 : capacity policy of each Host. Identity (`title`, `tags`)
+            # stays outside `policy`, mirroring the card; the policy allow-list
+            # above keeps work paths, hooks and tenant data private.
+            "hosts": sorted([
+                {"title": h.title, "tags": list(h.tags or []),
+                 "ref": h.fiche.ref, "policy": _host_policy(h.policy)}
+                for h in loaded.hosts
+            ], key=lambda h: (h["title"], h["ref"])),
+            # #8336 : agent → admitted hosts/host tags. `hosts` is the effective
+            # list (`host_names()`: a legacy `host` field included, deduplicated,
+            # declaration order); `host_tags` is `tags()`. Both are arrays, empty
+            # when the card declares none, so a consumer never merges fields.
+            "placements": sorted([
+                {"title": p.title, "agent": p.agent, "hosts": p.host_names(),
+                 "host_tags": p.tags(), "ref": p.fiche.ref}
+                for p in loaded.placements
+            ], key=lambda p: (p["agent"] or "", p["title"], p["ref"])),
         }
         # Detached content; reject non-JSON YAML objects rather than stringifying
         # arbitrary card data, or permitting NaN in a versioned wire contract.

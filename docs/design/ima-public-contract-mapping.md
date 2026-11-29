@@ -195,6 +195,26 @@ IMA.
 - upstream: [#6578](https://github.com/manaty/ameesh/issues/6578);
   implementation lot #8338.
 
+### Host capacity and placements (post-inventory, #6576)
+
+`document-ameesh-runner.py` (row 13, `host_binding_capacity`) imports
+`canon.load(...)` and reads `.hosts[].policy.max_agents`, the host's `tags`
+and `.placements` (`host_names()`, `tags()`) to count the document slots left
+on its host. The additive snapshot revision exposes the same read as data:
+`ameesh canon snapshot --json` gives, in `snapshot.hosts[]`, each host's
+`title`, `tags` and `policy` (`max_agents`, `resources`, `lease_ttl`,
+`volatile`, `intermittent`), and in `snapshot.placements[]` each admission's
+`agent`, effective `hosts` (the legacy `host` field included) and `host_tags`;
+both blocks are sorted. Work paths, lifecycle hooks, tenant/account data,
+`cwd` and `credential_mode` are not exported. IMA drops the `canon` import for
+this calculation and keeps its own document capacity rule.
+
+- [host policy and placements](../api/canon-snapshot-v1.md#host-policy-and-placements-additive-8336)
+- frozen surface: `cli:ameesh canon snapshot` in
+  [module-contract-v1.surface.json](../api/module-contract-v1.surface.json)
+- upstream: [#6576](https://github.com/manaty/ameesh/issues/6576);
+  implementation lot #8336.
+
 ## Indirect runner and connection dependencies
 
 These rows complete the dependency inventory even though they are not additional
