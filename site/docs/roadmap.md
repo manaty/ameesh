@@ -546,6 +546,7 @@ version.
 - **v1.77.0** (2026-11-28): Migrations 0613; Commands prices; +19 internal lots.
 - **v1.78.0** (2026-11-28): Migrations 0614, 0615; +21 internal lots.
 - **v1.79.0** (2026-11-29): Migrations 0616, 0617; +33 internal lots.
+- **v1.79.1** (2026-11-29): +1 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
