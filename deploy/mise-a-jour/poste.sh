@@ -131,13 +131,19 @@ COPIE_LIBRE_MIN_GIO=${COPIE_LIBRE_MIN_GIO:-20}
 COPIE_GARDEES=${COPIE_GARDEES:-4}
 COPIE_PG_MIN=${COPIE_PG_MIN:-17}
 # #6537 (suite de #6528) : l'arrêt prouvé n'attend plus TimeoutStopSec
-# (35 min) en plein tour. Fin de tour attendue au plus ARRET_BORNE s par runner
-# et ARRET_BUDGET s sur toute l'étape ; puis arrêt forcé (second SIGTERM, puis
-# SIGKILL), chacun attendu au plus ARRET_FORCE_BORNE s. État relu toutes les
-# ARRET_SONDE s. #6536/N2 : le temps des phases forcées est décompté du
-# budget ; budget épuisé, un runner coûte encore au plus 1 + 2 × ARRET_FORCE_BORNE s.
-ARRET_BORNE=${ARRET_BORNE:-300}
-ARRET_BUDGET=${ARRET_BUDGET:-900}
+# (35 min) en plein tour. #8513 : la fin de tour attendue (ARRET_BORNE) vaut la
+# borne ANNONCÉE par l'exécuteur — `AMEESH_DRAIN_SECONDS`, 1800 s par défaut,
+# cf. src/ameesh/config.py et deploy/systemd/ameesh-runner-agent@.service. Un
+# second SIGTERM avant cette borne tue le tour que le runner draine encore ;
+# le défaut de 300 s de #6528/#6537 contredisait l'annonce. ARRET_BUDGET
+# (0 par défaut) est un plafond FACULTATIF de toute l'étape ; à 0 chaque
+# runner dispose de sa borne entière, et l'étape reste bornée par unités ×
+# (ARRET_BORNE + 2 × ARRET_FORCE_BORNE). Puis arrêt forcé (second SIGTERM,
+# puis SIGKILL), chacun attendu au plus ARRET_FORCE_BORNE s. État relu toutes
+# les ARRET_SONDE s. #6536/N2 : quand il est posé, le budget décompte aussi le
+# temps des phases forcées.
+ARRET_BORNE=${ARRET_BORNE:-1800}
+ARRET_BUDGET=${ARRET_BUDGET:-0}
 ARRET_FORCE_BORNE=${ARRET_FORCE_BORNE:-60}
 ARRET_SONDE=${ARRET_SONDE:-2}
 for _v in ARRET_BORNE ARRET_BUDGET ARRET_FORCE_BORNE; do
@@ -919,7 +925,9 @@ proprietaire_de() {  # unit → the lease owner its runner takes: --runner-id, e
 # processus vivant. Clear a preexisting failure BEFORE stop (#1907), so a new
 # failure during drainage stays visible.
 # #6537 (même correctif que vm.sh, #6528) : l'attente est bornée (ARRET_BORNE,
-# ARRET_BUDGET). Un tour encore en cours est arrêté par un second SIGTERM au
+# plafond facultatif ARRET_BUDGET). #8513 : ARRET_BORNE vaut la borne de
+# drainage annoncée par l'exécuteur ; le second SIGTERM n'arrive donc qu'après
+# elle. Un tour encore en cours est alors arrêté par ce second SIGTERM au
 # processus principal : le runner arrête le tour et remet sa consigne en
 # attente (`request_stop`) ; s'il ne sort pas, SIGKILL au groupe de l'unité.
 # Le point sûr est l'absence de processus : inactive, ou failed (SIGKILL,
@@ -948,15 +956,16 @@ cgroup_vide() {  # unité — 0 si aucun processus ne reste dans son cgroup
   [ -z "$p" ]
 }
 arreter_hors_tour() {  # unité — 0 quand l'arrêt est prouvé (aucun processus, MainPID=0)
-  local u=$1 etat pid debut borne rc
+  local u=$1 etat pid debut borne rc plafond
   etat=$(systemctl --user show -p ActiveState --value "$u") \
     || { echo "$u : lecture d'ActiveState impossible — aucun démarrage" >&2; return 1; }
   if [ "$etat" = failed ]; then
     systemctl --user reset-failed "$u" \
       || { echo "$u : reset-failed échoue — aucun démarrage" >&2; return 1; }
   fi
+  plafond=$ARRET_BUDGET
   borne=$ARRET_BORNE
-  ((borne <= ARRET_BUDGET)) || borne=$ARRET_BUDGET
+  if ((plafond > 0)); then ((borne <= plafond)) || borne=$plafond; fi
   ((borne > 0)) || borne=1  # `timeout 0` ne borne rien
   debut=$SECONDS
   etape "$u : attente de fin de tour (au plus $borne s) — arrêt prouvé en cours"
@@ -979,9 +988,13 @@ arreter_hors_tour() {  # unité — 0 quand l'arrêt est prouvé (aucun processu
     systemctl --user kill --kill-who=all --signal=SIGKILL "$u" || true
     rc=0; attendre_arret "$u" "$ARRET_FORCE_BORNE" || rc=$?
   fi
-  # #6536/N2 : les phases forcées comptent aussi dans le budget de l'étape.
-  ARRET_BUDGET=$(( ARRET_BUDGET - (SECONDS - debut) ))
-  ((ARRET_BUDGET > 0)) || ARRET_BUDGET=0
+  # #6536/N2 : quand un plafond est posé, les phases forcées comptent aussi
+  # dans le budget de l'étape. #8513 : sans plafond (0), chaque unité garde sa
+  # borne entière et l'étape reste bornée par le nombre d'unités.
+  if ((plafond > 0)); then
+    ARRET_BUDGET=$(( plafond - (SECONDS - debut) ))
+    ((ARRET_BUDGET > 0)) || ARRET_BUDGET=0
+  fi
   if [ "$rc" != 0 ]; then
     echo "$u : arrêt non prouvé (unité encore active après SIGKILL, ou état illisible) — aucun démarrage ; journalctl --user -u $u -n 50 ; puis « $0 retour »" >&2
     return 1
@@ -1007,7 +1020,11 @@ arreter_hors_tour() {  # unité — 0 quand l'arrêt est prouvé (aucun processu
       echo "$u : arrêt non prouvé (ActiveState=$etat, MainPID=$pid) — aucun démarrage ; journalctl --user -u $u -n 50 ; puis « $0 retour »" >&2
       return 1 ;;
   esac
-  etape "$u : arrêt prouvé — attente $(( SECONDS - debut )) s, budget d'arrêt restant $ARRET_BUDGET s"
+  if ((plafond > 0)); then
+    etape "$u : arrêt prouvé — attente $(( SECONDS - debut )) s, budget d'arrêt restant $ARRET_BUDGET s"
+  else
+    etape "$u : arrêt prouvé — attente $(( SECONDS - debut )) s, budget d'arrêt sans plafond"
+  fi
 }
 redemarrer_hors_tour() {  # unité — 0 quand l'arrêt est prouvé puis l'unité démarrée
   local u=$1
@@ -1018,8 +1035,8 @@ redemarrer_hors_tour() {  # unité — 0 quand l'arrêt est prouvé puis l'unit�
 
 # Redémarre les unités $2… (base $1 : mesh | ancienne) une par une. L'admission
 # de chaque persona est fermée par `stop` (SIGTERM) AVANT tout démarrage : le
-# tour en cours draine, borné par ARRET_BORNE (#6537), et aucun nouveau tour ne
-# part. On n'attend plus un créneau « idle » : un statut `running` à chaque
+# tour en cours draine, borné par la borne annoncée ARRET_BORNE (#8513), et
+# aucun nouveau tour ne part. On n'attend plus un créneau « idle » : un statut `running` à chaque
 # lecture faisait expirer la mise à jour sans même arrêter l'unité (starvation
 # de l'incident impl07, #1152/R1). Le statut sert encore à la garde `stopped`
 # (#1131) : une persona arrêtée par le propriétaire n'est pas relancée ; son

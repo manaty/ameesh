@@ -87,6 +87,11 @@ elif args[0] == "stop":
     operation("stop")
     if scenario() == "stop-fails":
         sys.exit(1)
+    if scenario() == "stop-finit-lentement":
+        # #8513 : le tour se termine tout seul, lentement (1,5 s au banc) mais
+        # dans la borne annoncée (1800 s) ; aucun second SIGTERM ne doit le
+        # couper.
+        time.sleep(1.5)
     if scenario() in ("stop-hangs", "sigterm-ignored", "stop-hangs-lent"):
         # #6537 : un tour long ; le client `systemctl stop` attendrait
         # TimeoutStopSec (35 min) ; poste.sh le borne par `timeout`.
@@ -739,6 +744,21 @@ class RestartLeaseTest(unittest.TestCase):
         self.assertIsNotNone(self.op_position("kill-main"), proc.stdout + proc.stderr)
         self.assertIn("budget d'arrêt restant 0 s", proc.stdout)
 
+    def test_tour_qui_finit_dans_la_borne_annoncee_n_est_pas_coupe(self):
+        """#8513 : un stop lent (1,5 s au banc) qui finit dans la borne annoncée
+        (1800 s) n'est pas coupé par un second SIGTERM ; l'arrêt est prouvé et
+        l'unité redémarre."""
+        with open(os.path.join(self.state, "stop_mode"), "w", encoding="utf-8") as fh:
+            fh.write("stop-finit-lentement\n")
+        proc = self.restart("lease")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("au plus 1800 s", proc.stdout)
+        self.assertIsNone(self.op_position("kill-main"))
+        self.assertIsNone(self.op_position("kill-all"))
+        self.assertIsNotNone(self.op_position("start"))
+        self.assertIn("dev9 : redémarré", proc.stdout)
+        self.assertIn("budget d'arrêt sans plafond", proc.stdout)
+
     def test_bornes_invalides_refusees(self):
         """#6537 : une borne non numérique est refusée avant toute opération."""
         env = dict(self.env, ARRET_BORNE="5m")
@@ -765,6 +785,10 @@ class VmRestartLeaseTest(RestartLeaseTest):
 
     @unittest.skip("#6537 : faux ssh sans stop long ni kill ; vm.sh couvert par test_503")
     def test_tour_long_borne_puis_second_sigterm(self):
+        pass
+
+    @unittest.skip("#8513 : vm.sh couvert par le banc des hôtes test_503")
+    def test_tour_qui_finit_dans_la_borne_annoncee_n_est_pas_coupe(self):
         pass
 
     @unittest.skip("#6537 : faux ssh sans stop long ni kill ; vm.sh couvert par test_503")
