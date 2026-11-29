@@ -58,7 +58,10 @@ class PartPlafonneeTest(unittest.TestCase):
     """De bout en bout : un plafond de 1 ramène `--parallel 2` à la série."""
 
     def test_le_plafond_passe_avant_le_plancher(self):
-        modules = ["test_version", "test_site_art"]
+        # #8532 : test_5629_time_scale importe tests.support, qui retire
+        # AMEESH_CI_JOBS_PER_HOST de l'environnement (L142) : le plafond doit
+        # être lu avant le découpage, qui importe les modules.
+        modules = ["test_version", "test_site_art", "test_5629_time_scale"]
         plan = {
             "schema": "ameesh-test-plan/1",
             "parts": {"psql": [{
@@ -71,9 +74,9 @@ class PartPlafonneeTest(unittest.TestCase):
             chemin = pathlib.Path(tmp) / "plan.json"
             chemin.write_text(json.dumps(plan), encoding="utf-8")
             flux = pathlib.Path(tmp) / "flux.jsonl"
-            # Plus de runners que de vCPU : le plafond vaut 1.
+            # Plus de runners que de vCPU sur toute machine : le plafond vaut 1.
             env = dict(os.environ, AMEESH_REQUIRE_DB="0", AMEESH_BALANCE_INTERVAL="0",
-                       **{parts.JOBS_PER_HOST_ENV: str(10 * (os.cpu_count() or 1))})
+                       **{parts.JOBS_PER_HOST_ENV: "1000000"})
             proc = subprocess.run(
                 [sys.executable, str(SCRIPTS / "test-parts.py"), "run",
                  "--plan", str(chemin), "--part", "1", "--driver", "psql",
@@ -89,7 +92,8 @@ class WorkflowTest(unittest.TestCase):
     def test_les_parts_connaissent_les_runners_de_leur_hote(self):
         texte = (REPO / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
         self.assertIn("  AMEESH_CI_JOBS_PER_HOST: ${{", texte)
-        self.assertIn("vars.AMEESH_CI_JOBS_PER_HOST || '8'", texte)
+        # #8532 : 2 garde les 4 processus mesurés sur 8 vCPU (8 // 2).
+        self.assertIn("vars.AMEESH_CI_JOBS_PER_HOST || '2'", texte)
 
 
 if __name__ == "__main__":
