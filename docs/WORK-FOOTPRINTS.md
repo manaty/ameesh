@@ -226,6 +226,14 @@ concurrent attributions or creations of overlapping lots decide one after
 the other. When the occupying lot merges, the waiting lot becomes takeable at
 the next pass.
 
+A holder that **depends** on the waiting lot — directly or through a chain of
+still-open prerequisites — does not hold it (#8524): the holder cannot free
+its footprint before the waiting lot starts, so the pair would be a
+dependency–footprint cycle. The waiting lot is offered and accepted, and the
+SLO pass does not date a footprint wait for it; the overlap stays visible in
+`ameesh work footprint` for information. The in-flight cap still counts the
+holder: it is a repository limit, not a file conflict.
+
 ### Starting on a validated lot (#7760)
 
 A lot may start on a footprint held by another lot when **all** of these hold:
@@ -284,7 +292,9 @@ footprint, the SLO steps "reported → assigned" and "ready → started" are
 suspended, because `ameesh work assign` could not take it. The wait is dated
 on the lot by a journal note, `en attente d'empreinte : #12, #34`; after the
 last blocker merges (or closes), both clocks restart from that merge, never
-from the lot's creation.
+from the lot's creation. An occupying lot that depends on the waiting lot is
+not a blocker (#8524) and is not named by that note; if a wait was already
+open, the next pass closes it with `empreinte libérée : #…`.
 
 `ameesh debit` never lists such a lot as startable. It reports it apart, in
 `footprint_lots`, with the blocking lot and its state. When the blocker has

@@ -175,6 +175,29 @@ def not_blocking(alias: str) -> str:
     return "(%s.state IN %s)" % (alias, _DONE_SQL)
 
 
+def depends_on_sql(item: str, target: str, *,
+                   items: str = "work_items") -> str:
+    """#8524 : prédicat SQL « `item` dépend de `target` », directement ou par
+    une chaîne de prérequis encore bloquants.
+
+    Même règle que `slo.depends_transitively` : une arête dont le bloqueur est
+    fusionné (`not_blocking`) est satisfaite et ne transmet plus la
+    dépendance. `item`, `target` et `items` sont des expressions/relations SQL
+    de confiance (alias de `work_items`, CTE des lots ouverts), jamais des
+    entrées utilisateur. Le parcours est borné par le graphe (UNION déduplique
+    les cycles, que l'édition refuse par ailleurs)."""
+    return ("EXISTS (WITH RECURSIVE reach(id) AS ("
+            "  SELECT d.blocker_id FROM work_item_dependencies d"
+            "   JOIN " + items + " b ON b.id = d.blocker_id"
+            "  WHERE d.work_item_id = " + item + " AND NOT " + not_blocking("b") +
+            "  UNION"
+            "  SELECT d.blocker_id FROM work_item_dependencies d"
+            "   JOIN reach r ON d.work_item_id = r.id"
+            "   JOIN " + items + " b ON b.id = d.blocker_id"
+            "  WHERE NOT " + not_blocking("b") + ")"
+            " SELECT 1 FROM reach WHERE reach.id = " + target + ")")
+
+
 class WorkDependencies(Contract):
 
     def __init__(self, db):
