@@ -217,6 +217,51 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
 
+    def test_git_imbrique_refuse_l_archive_opaque(self):
+        """B impl-11 : un dépôt autonome imbriqué garde ses objets et ses
+        commits non poussés dans son `.git` ; l'archive opaque de ses seuls
+        fichiers ne les restaurerait pas. Le retrait est refusé, le worktree
+        reste."""
+        main = _repo(self.tmp)
+        wt = self._suivi(main, "orphelin-imbrique", branch="brouillon-imbrique")
+        nested = os.path.join(wt, "nested")
+        os.makedirs(nested, exist_ok=True)
+        _git("init", "-q", cwd=nested)
+        _write_text(os.path.join(nested, "objet.txt"), text="commit imbriqué\n")
+        _git("add", "objet.txt", cwd=nested)
+        _git("commit", "-q", "-m", "travail imbriqué", cwd=nested)
+        gitdir = os.path.join(main, ".git", "worktrees", "orphelin-imbrique")
+        shutil.rmtree(gitdir)
+        now = time.time() + LATER
+        _age_tree(wt, LATER - 3600)
+
+        report = self._pass(now)
+        self.assertEqual(self._plan(report)[wt]["action"], "garde")
+        self.assertIn("nested git repository", self._plan(report)[wt]["detail"])
+        self.assertTrue(os.path.isdir(wt))
+        self.assertTrue(os.path.isdir(os.path.join(nested, ".git")))
+        self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
+
+    def test_gitdir_broken_seulement_si_le_repertoire_a_disparu(self):
+        """B impl-11 : `os.path.isdir` rend faux aussi sur un accès refusé ;
+        seule une disparition prouvée (`ENOENT`) ouvre la voie opaque."""
+        main = _repo(self.tmp)
+        wt = self._suivi(main, "gitdir-preuve", branch="brouillon-preuve")
+        gitdir = menage.gitdir_pointer(wt)
+        self.assertTrue(os.path.isdir(gitdir))
+        self.assertFalse(menage.gitdir_broken(wt))
+        real_stat = os.stat
+
+        def refused(path, *args, **kwargs):
+            if os.path.abspath(path) == os.path.abspath(gitdir):
+                raise PermissionError(13, "Permission denied", path)
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(menage.os, "stat", side_effect=refused):
+            self.assertFalse(menage.gitdir_broken(wt))
+        shutil.rmtree(gitdir)
+        self.assertTrue(menage.gitdir_broken(wt))
+
 
 class UnremovableRefreshTest(PgTestCase):
     def setUp(self) -> None:

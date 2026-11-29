@@ -409,11 +409,13 @@ def archive(path: str, root: str, *, rules=(), lot=None, state: str = "",
 def _opaque_files(top: str, rules, *, check=None,
                   max_files: int | None = None) -> tuple[list[str], list[str], int]:
     """Rel paths of every file and link under `top`, outside the build output
-    `rules` and the caches; the excluded directories; the number of `.git`
-    directories left out. An opaque archive has no git to tell tracked from
-    untracked: everything that is not known regenerable goes in, so an
-    unreadable entry, a mount point or too many files refuses (the worktree
-    stays) rather than producing a partial archive."""
+    `rules` and the caches; the excluded directories; the number of top-level
+    `.git` directories left out. An opaque archive has no git to tell tracked
+    from untracked: everything that is not known regenerable goes in, so an
+    unreadable entry, a mount point, a NESTED `.git` directory (a standalone
+    repository's objects and unpushed commits are not in the work tree: its
+    files alone would not restore them) or too many files refuses (the
+    worktree stays) rather than producing a partial archive."""
     try:
         device = os.lstat(top).st_dev
     except OSError as exc:
@@ -445,11 +447,18 @@ def _opaque_files(top: str, rules, *, check=None,
             if stat.S_ISDIR(st.st_mode):
                 if st.st_dev != device:
                     raise ArchiveRefused("mount point inside: %s" % rel)
-                if entry.name == ".git":
-                    git_dirs += 1      # metadata, not work: recorded, never copied
-                    continue
                 if _excluded(top, rel, rules):
                     excluded.append(rel)
+                    continue
+                if entry.name == ".git":
+                    if rel_dir:
+                        # #8516 (B impl-11) : un dépôt autonome imbriqué garde
+                        # ses objets et ses commits non poussés dans `.git` ;
+                        # archiver ses seuls fichiers ne les restaure pas.
+                        raise ArchiveRefused(
+                            "nested git repository (%s): its objects and unpushed "
+                            "commits are not in the tree archive" % rel)
+                    git_dirs += 1  # metadata of the worktree: recorded, never copied
                     continue
                 stack.append(rel)
             elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
@@ -491,7 +500,9 @@ def archive_opaque(path: str, root: str, *, rules=(), lot=None, state: str = "",
     """Archives a worktree whose git state cannot be read (`git status`
     fails: broken `.git` pointer, missing administrative directory): the
     whole tree, minus caches and build output, goes to `tree.tar.gz` with a
-    manifest; no patch nor bundle is claimed. Returns the same shape as
+    manifest; no patch nor bundle is claimed. A nested `.git` directory
+    refuses (its objects and unpushed commits are not in the tree), as does
+    any entry that cannot be archived whole. Returns the same shape as
     `archive()` with `mode = "opaque"`; `ArchiveRefused` when the tree cannot
     be archived whole (nothing is left behind)."""
     now = time.time() if now is None else now

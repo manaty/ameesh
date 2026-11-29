@@ -3482,9 +3482,18 @@ def gitdir_broken(path: str) -> bool:
     directory that no longer exists — the only state where Git can prove
     nothing and the opaque archive applies. Any other unreadable status (a
     timeout under load, a foreign owner refused by `safe.directory`, a lock)
-    is a doubt that keeps the worktree (#3266)."""
+    is a doubt that keeps the worktree (#3266). An unreadable parent is NOT a
+    disappearance (B impl-11): `os.stat` must answer `ENOENT`."""
     pointer = gitdir_pointer(path)
-    return bool(pointer) and not os.path.isdir(pointer)
+    if not pointer:
+        return False
+    try:
+        os.stat(pointer)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def common_dir(cwd: str, budget: PassBudget | None = None) -> str:
