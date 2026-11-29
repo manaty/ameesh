@@ -498,6 +498,35 @@ class Mailbox(interface.Mailbox):
             (sender, recipient, key))
         return int(rows[0]["id"]) if rows else None
 
+    def canon_process_seen(self, recipient, canon, path, fingerprint,
+                           limit=200) -> bool:
+        """#8515 : le même bloc de règles a-t-il déjà été déposé à ce
+        destinataire ? Lecture des `payload` seuls des derniers messages
+        (index destinataire/date), jamais des corps."""
+        if not fingerprint:
+            return False
+        rows = self.db.query(
+            "SELECT payload FROM agent_mailbox"
+            " WHERE recipient = %s ORDER BY created_at DESC LIMIT %s",
+            (recipient, max(1, int(limit))))
+        for row in rows:
+            payload = row.get("payload")
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except (TypeError, ValueError):
+                    continue
+            if not isinstance(payload, dict):
+                continue
+            if (payload.get("event") != "canon-process"
+                    or payload.get("fingerprint") != fingerprint
+                    or (payload.get("path") or "") != path):
+                continue
+            if (payload.get("canon") or "") != (canon or ""):
+                continue
+            return True
+        return False
+
     def get(self, message_id) -> dict | None:
         rows = self.db.query("SELECT %s FROM agent_mailbox WHERE id = %%s" % MAIL_COLUMNS,
                              (int(message_id),))

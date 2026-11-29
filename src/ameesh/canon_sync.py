@@ -2561,7 +2561,11 @@ def sync_mechanics(canon: Canon) -> MechanicsSync:
 class ProcessSync:
     """#538 : fiches Process modifiées depuis le dernier commit appliqué,
     poussées en message `event` aux agents de l'hôte (réveil regroupé C9) :
-    leur prochain tour les lit."""
+    leur prochain tour les lit.
+
+    #8515 : un même bloc de règles n'est déposé qu'une fois par destinataire
+    (empreinte de contenu, pas de commit) ; `deduplicated` compte les envois
+    ainsi évités."""
 
     #: titres des fiches poussées
     changed: list[str] = field(default_factory=list)
@@ -2573,12 +2577,16 @@ class ProcessSync:
     informed: int = 0
     #: #8267 : fiches retenues le temps que leurs révisions se stabilisent
     held: int = 0
+    #: #8515 : envois supprimés parce que le même bloc de règles avait déjà
+    #: été déposé au destinataire (idempotence sur le contenu)
+    deduplicated: int = 0
     #: diff git illisible : aucune poussée, les règles restent lues par le brief
     error: str = ""
 
     def to_dict(self) -> dict:
         out = {"changed": self.changed, "sent": self.sent,
                "informed": self.informed, "held": self.held,
+               "deduplicated": self.deduplicated,
                "skipped_retired": self.skipped_retired}
         if self.error:
             out["error"] = self.error
@@ -2603,6 +2611,11 @@ PROCESS_PUSH_GROUP_S = 50 * 60.0
 #: avance le repère. La fenêtre de 50 min est une attente de stabilité, pas
 #: une famine.
 PROCESS_PUSH_GROUP_MAX_S = 4 * 3600.0
+#: #8515 : messages récents relus dans la boîte d'un destinataire avant de lui
+#: redéposer le même bloc de règles. L'empreinte porte sur le contenu de la
+#: fiche (frontmatter sans `updated:` et sections), pas sur le commit : deux
+#: révisions du canon qui servent le même bloc n'envoient qu'un courrier.
+PROCESS_PUSH_DEDUP_SCAN = 200
 #: #6425 : marque de coupe d'un extrait trop long ; le lien de la fiche suit.
 PROCESS_PUSH_CUT = "… [cut at %d bytes — read the whole card at the link below]"
 #: #6640 : nom de la « section » du frontmatter (hors `updated:`, qui bouge à
@@ -2675,6 +2688,19 @@ def _process_sections(text: str) -> list[tuple[str, str]]:
     return sections
 
 
+def _rules_fingerprint(text: str) -> str:
+    """#8515 : empreinte du bloc de règles servi d'une fiche (frontmatter sans
+    `updated:` et sections, dans l'ordre).
+
+    Elle ne dépend pas du commit : deux révisions qui aboutissent au même
+    contenu ont la même empreinte, et le courrier n'est déposé qu'une fois au
+    même destinataire. C'est l'idempotence demandée sur le contenu servi, pas
+    sur la suite des révisions."""
+    sections = _process_sections(text)
+    blob = "\n\n".join("%s\n%s" % (key, texte) for key, texte in sections)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _changed_words(old: str, new: str) -> str:
     """#8267 : les mots ajoutés, modifiés ou retirés entre deux versions d'une
     section — jamais le texte inchangé qui les entoure.
@@ -2705,20 +2731,28 @@ def _changed_words(old: str, new: str) -> str:
 
 
 def _process_changed_at(source, process) -> float | None:
-    """#8267 : date de la dernière révision de cette fiche jusqu'au commit lu,
-    ou None si git ne sait pas la lire (l'appelant diffuse alors sans attendre)."""
+    """#8267, #8515 : date d'**atterrissage** de la dernière révision de cette
+    fiche sur la branche canonique (fusion comprise), ou None si git ne sait
+    pas la lire (l'appelant diffuse alors sans attendre).
+
+    La date de la révision de branche ne convient pas : écrite des heures
+    avant sa fusion, elle faisait croire à une règle stable et deux fusions à
+    une minute d'écart partaient aussitôt (constat #8515)."""
     try:
         return canon_mod.git_last_change_ts(source.repo, source.commit,
-                                            process.fiche.path)
+                                            process.fiche.path,
+                                            first_parent=True)
     except canon_mod.GitError:
         return None
 
 
 def _process_first_change_at(source, old: str, process) -> float | None:
-    """#8267 : date de la première révision non poussée de cette fiche, ou None."""
+    """#8267, #8515 : date d'atterrissage de la première révision non poussée
+    de cette fiche, ou None (même mesure que `_process_changed_at`)."""
     try:
         return canon_mod.git_first_change_ts(source.repo, old, source.commit,
-                                             process.fiche.path)
+                                             process.fiche.path,
+                                             first_parent=True)
     except canon_mod.GitError:
         return None
 
@@ -2740,13 +2774,15 @@ def _process_urgent(process) -> bool:
 @dataclass
 class ProcessPush:
     """#6640 : ce qu'une fiche modifiée pousse — le texte du message, les
-    sections changées (vide : fiche entière, base absente ou illisible) et le
-    texte où chercher les destinataires touchés."""
+    sections changées (vide : fiche entière, base absente ou illisible), le
+    texte où chercher les destinataires touchés et, #8515, l'empreinte du bloc
+    de règles servi (indépendante du commit)."""
 
     text: str
     sections: list[str]
     full: bool
     touched_text: str
+    fingerprint: str
 
 
 def _process_push(process, old: str, source) -> ProcessPush | None:
@@ -2765,6 +2801,7 @@ def _process_push(process, old: str, source) -> ProcessPush | None:
     raw_tip = canon_mod.git_read(source.repo, source.commit, process.fiche.path)
     tip = (raw_tip.decode("utf-8", "replace") if raw_tip is not None
            else process.body)
+    fingerprint = _rules_fingerprint(tip)
     raw_old = canon_mod.git_read(source.repo, old, process.fiche.path)
     if raw_old is None:
         corps = canon_mod.body_of(tip).strip()
@@ -2772,7 +2809,7 @@ def _process_push(process, old: str, source) -> ProcessPush | None:
             "Règles de travail du canon : %s" % process.title,
             "Fiche : %s — base %s absente ou illisible : fiche entière"
             % (ref, old[:12]), "", corps, "", lien])
-        return ProcessPush(texte.strip(), [], True, corps)
+        return ProcessPush(texte.strip(), [], True, corps, fingerprint)
     before = dict(_process_sections(raw_old.decode("utf-8", "replace")))
     after = _process_sections(tip)
     keys_after = {key for key, _ in after}
@@ -2800,7 +2837,23 @@ def _process_push(process, old: str, source) -> ProcessPush | None:
         "Règles de travail du canon : %s" % process.title,
         "Fiche : %s — %d section(s) changée(s) depuis %s"
         % (ref, len(noms), old[:12]), "", extrait, "", lien])
-    return ProcessPush(texte.strip(), noms, False, "\n".join(touche))
+    return ProcessPush(texte.strip(), noms, False, "\n".join(touche),
+                       fingerprint)
+
+
+def _process_content_seen(db, recipient: str, canon_id: str, path: str,
+                          fingerprint: str) -> bool:
+    """#8515 : ce destinataire a-t-il déjà reçu ce bloc de règles ?
+
+    Le stockage relit les `PROCESS_PUSH_DEDUP_SCAN` derniers messages du
+    destinataire (payload seul) et compare l'empreinte de contenu ; le commit,
+    la base et le diff n'entrent pas dans la comparaison. Une erreur de
+    lecture remonte : le sync échoue et sera rejoué, plutôt que de pousser à
+    l'aveugle ou de continuer dans une transaction annulée."""
+    if not fingerprint:
+        return False
+    return bool(storage.of(db).mailbox.canon_process_seen(
+        recipient, canon_id, path, fingerprint, PROCESS_PUSH_DEDUP_SCAN))
 
 
 def _fold(text: str) -> str:
@@ -2905,6 +2958,14 @@ def sync_processes(db: Db, canon: Canon, host: str, agents: list[str]) -> Proces
     des envois) pousse, les autres ne poussent rien. Le repère est indépendant
     de `record_state`, qu'un sync ancien peut écrire après un sync récent ;
     un commit antérieur au repère ne pousse jamais des règles périmées.
+
+    #8515 : l'envoi est idempotent sur le **contenu servi**. Chaque courrier
+    porte l'empreinte du bloc de règles de la fiche (frontmatter sans
+    `updated:` et sections, pas le commit) ; un destinataire qui a déjà reçu
+    cette empreinte ne reçoit rien, même si une autre révision du canon la
+    lui sert à nouveau (base ré-ancrée, deux fusions rapprochées, retour au
+    même texte). Le rapport compte ces envois `deduplicated`, séparés des
+    `sent`.
 
     #1464 : un repère qui n'appartient à aucune des deux histoires (canon
     réécrit, repère d'un autre canon) ne peut plus produire de diff ; il est
@@ -3016,15 +3077,26 @@ def sync_processes(db: Db, canon: Canon, host: str, agents: list[str]) -> Proces
         if not storage.of(tx).canon.claim_commit(host, old, source.commit,
                                                  state_key(db, canon, host)):
             return done
+        canon_ident = "" if canon.is_default else (canon.id or "")
         for process, push in pushes:
             for name in sorted(set(agents)):
                 if name in done.skipped_retired:
+                    continue
+                # #8515 : même bloc de règles déjà déposé à ce destinataire —
+                # aucune seconde diffusion, même si le commit ou la base ont
+                # changé. Le repère avance tout de même (claim_commit plus
+                # haut) : le contenu a été traité.
+                if _process_content_seen(tx, name, canon_ident,
+                                         process.fiche.path, push.fingerprint):
+                    done.deduplicated += 1
                     continue
                 payload = {"event": "canon-process",
                            "path": process.fiche.path,
                            "ref": _fiche_ref(source, process),
                            "base": old, "sections": push.sections,
-                           "full": push.full}
+                           "full": push.full,
+                           "canon": canon_ident,
+                           "fingerprint": push.fingerprint}
                 # #6640, #8267 : en information, sauf si les mots changés
                 # nomment le destinataire (nom, titre, alias, nom court non
                 # ambigu) : lui seul est réveillé. Un rôle partagé n'est pas
