@@ -1342,12 +1342,29 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
         pending["sha"] = sha
         pending["handoff_preflight"] = preflight
         pending.pop("migration_attestation", None)
+        # #8477: the handoff was built on the old candidate. A declared re-tag
+        # gives the bureau the new head's migrations and command, re-examines
+        # the attestations already refused (one of the new head may have been
+        # refused before the re-tag) and makes the report due again.
+        handoff = pending["handoff"]
+        handoff["migrations"] = preflight["migrations"]
+        handoff["rejected"] = {}
+        handoff["reported"] = False
+        handoff.pop("waiting", None)
+        handoff["instructions"] = _handoff_instructions(project, pending)
         pending.setdefault("retags", []).append(trace)
         rc.save_state(cfg, state)
         report = dict(version=version, **trace)
-        _announce(cfg, db, project,
-                  "Nexlink %s : re-tag déclaré de %s vers %s par %s : %s" %
-                  (version, old, sha, actor, reason), report)
+        body = ("Nexlink %s : re-tag déclaré de %s vers %s par %s : %s.\n"
+                "Remise staging actualisée : les attestations déjà reçues sont "
+                "réexaminées sur la nouvelle tête ; la commande ci-dessous remplace "
+                "la précédente.\n\n%s"
+                % (version, old, sha, actor, reason, _handoff_body(pending)))
+        delivery = _announce(cfg, db, project, body, report,
+                             also=(handoff["to"],))
+        if _handoff_delivered(delivery, handoff["to"]):
+            handoff["reported"] = True
+            rc.save_state(cfg, state)
         return report
 
 def drop_abandoned(project, slot, save):
@@ -1682,20 +1699,20 @@ def _handoff_body(pending):
     return body
 
 
-def _handoff_open(cfg, db, project, pending, now, save):
-    """Tag published: hand staging over, once, and say what to attest.
+def _handoff_instructions(project, pending):
+    """The durable staging command of the frozen candidate (#6020).
 
-    Nothing here may fail before `pending["handoff"]` is saved: the checks
-    that can refuse (`handoff_preflight`) ran before the tag (B1 dev3)."""
+    Built again after a declared re-tag (#8477): the bureau receives the new
+    head, the migrations recomputed on it and the matching attest command."""
     rows = pending["handoff_preflight"]["migrations"]
-    deadline = now + float(project.attestation_timeout_s)
     command = ("ameesh release attest --project %s --version %s --sha %s %s%s"
                % (project.name, pending["version"], pending["sha"],
                   " ".join("--run %s=<id>" % workflow for workflow in STAGING_WORKFLOWS),
                   "".join(" --migration %s:%d:%s"
                           % (row["target"], row["version"], row["checksum"])
                           for row in rows)))
-    when = datetime.datetime.fromtimestamp(deadline, datetime.timezone.utc)
+    when = datetime.datetime.fromtimestamp(float(pending["handoff"]["deadline"]),
+                                           datetime.timezone.utc)
     instructions = (
         "Nexlink %s : CI de l'arbre final verte, tag %s posé sur %s "
         "(branche release/%s, %s).\n"
@@ -1713,13 +1730,23 @@ def _handoff_open(cfg, db, project, pending, now, save):
                 if row.get("warning")]
     if warnings:
         instructions += "\nSQL advisory (Git delta, not pending inventory):\n" + "\n".join(warnings)
+    return instructions
+
+
+def _handoff_open(cfg, db, project, pending, now, save):
+    """Tag published: hand staging over, once, and say what to attest.
+
+    Nothing here may fail before `pending["handoff"]` is saved: the checks
+    that can refuse (`handoff_preflight`) ran before the tag (B1 dev3)."""
+    rows = pending["handoff_preflight"]["migrations"]
+    deadline = now + float(project.attestation_timeout_s)
     # #6039 N5: `reported` is durable after the bureau's delivery, not before:
     # a crash or a caught mail failure between this save and `_announce` is
     # retried by the next tick (`_handoff_reannounce`), without waiting for
     # the deadline notice.
     pending["handoff"] = dict(to=project.staging_handoff, at=now, migrations=rows,
-                              deadline=deadline, rejected={}, reported=False,
-                              instructions=instructions)
+                              deadline=deadline, rejected={}, reported=False)
+    pending["handoff"]["instructions"] = _handoff_instructions(project, pending)
     save()
     if db is not None:
         from ... import work
