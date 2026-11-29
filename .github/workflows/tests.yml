@@ -257,11 +257,15 @@ env:
   AMEESH_REQUIRE_DB: "1"
   AMEESH_BALANCE_INTERVAL: "0"
   PYTHONPATH: src
-  # #3945 : runners par hôte auto-hébergé (8 sur ameesh-ci-1..3) ; une part
-  # prend au plus vCPU // ce nombre de processus (scripts/test-parts.py,
-  # host_cap). Réglable sans PR par la variable du dépôt ; une fourche
-  # (ubuntu-latest, un job par machine) en a un seul.
-  AMEESH_CI_JOBS_PER_HOST: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AMEESH_CI_JOBS_PER_HOST || '8') || '1' }}
+  # #3945 : une part prend au plus vCPU // ce nombre de processus
+  # (scripts/test-parts.py, host_cap). Réglable sans PR par la variable du
+  # dépôt ; une fourche (ubuntu-latest, un job par machine) en a un seul.
+  # #8532 : le plafond était lu après l'import des modules de test, qui retire
+  # AMEESH_* (L142) : il n'a jamais joué, chaque part a tourné en 4 processus
+  # (PARALLEL_MAX) sur 8 vCPU pour 8 runners. Le plafond lu à temps, la
+  # valeur 8 donnerait 1 processus par part, soit des parts série de ~85 min
+  # (charge ~5 000 s) ; 2 garde le comportement mesuré (8 // 2 = 4).
+  AMEESH_CI_JOBS_PER_HOST: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AMEESH_CI_JOBS_PER_HOST || '2') || '1' }}
 
 # Linux jobs run on the self-hosted ameesh-ci runners (one persistent host,
 # four runners): GitHub's free tier caps hosted jobs at 20 for the whole
