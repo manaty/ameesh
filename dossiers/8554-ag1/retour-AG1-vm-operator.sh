@@ -148,7 +148,7 @@ EOS
   case "$out" in
     *PASSFILE-ABSENT*) echo "NOTE : passfile AG1 déjà détruit, refus non prouvable par connexion";;
     *'no pg_hba.conf entry for host "10.78.0.11", user "vm_probe"'*|*'pg_hba.conf rejects connection for host "10.78.0.11", user "vm_probe"'*) echo "OK   vm_probe refusé par pg_hba (règle chargée sans H6)";;
-    *'scram-sha-256:vm_probe'*) echo "NOTE : vm_probe encore accepté, par une AUTRE règle que H6 (H6 absent du fichier rechargé) : lecture humaine";;
+    *'scram-sha-256:vm_probe'*) echo "NOTE : vm_probe encore accepté, par une AUTRE règle que H6 (H6 absent du fichier rechargé) : lecture humaine"; exit 1;;
     *) echo "ALERTE : résultat inattendu : $(echo "$out" | head -3)"; exit 1;;
   esac
   ;;

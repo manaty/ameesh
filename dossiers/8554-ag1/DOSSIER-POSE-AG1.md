@@ -1,4 +1,4 @@
-# #8554 — préparation d'AG1 (ameesh-agents-1, 78.232.56.22) pour l'adaptateur VM — v3.3, AUCUN GESTE
+# #8554 — préparation d'AG1 (ameesh-agents-1, 78.232.56.22) pour l'adaptateur VM — v3.4, AUCUN GESTE
 
 ## Résumé de relecture (pour ameesh-cx2 et mty-amh-impl-03)
 
@@ -17,7 +17,7 @@
   - La réécriture du passfile.
   - Le test `veille` : seul `sortir ameesh-agents-1` hors veille est lancé, puis neuf refus attendus.
 
-Bureau (BG), 29/11, v1 ~15:30Z, v2 ~15:45Z, v3.2 ~17:30Z (H6 selon l'avis cx2 v3), v3.3 ~17:45Z (avis cx2 v3.2 : reload et règle chargée prouvés par connexion réelle, test sans SSL strict, @fichier et /regex). Rédigé sans aucune commande distante, root, sudo, docker ni courrier.
+Bureau (BG), 29/11, v1 ~15:30Z, v2 ~15:45Z, v3.2 ~17:30Z (H6 selon l'avis cx2 v3), v3.3 ~17:45Z (avis cx2 v3.2 : reload et règle chargée prouvés par connexion réelle, test sans SSL strict, @fichier et /regex), v3.4 ~17:30Z réel (avis cx2 v3.3 : codes de retour de la preuve capturés hors errexit ; avant H6, seul un refus pg_hba ou une connexion par une autre méthode est admis, toute autre erreur = STOP ; après pose, tout échec passe par la restauration, et une restauration en échec = ALERTE). `sim-chemins-h6.sh` rejoue 13 chemins (faux ssh/hub, sans réseau, à jouer sur BG) : tous conformes. Rédigé sans aucune commande distante, root, sudo, docker ni courrier.
 Code de référence **M = 92b8c24033da676d851cdf3ba09c146479bf3456**. README `deploy/vm-adapter` et `deploy/serveur/replication` lus à ce SHA.
 
 ## 1. Écarts à lever EN LECTURE avant la pose

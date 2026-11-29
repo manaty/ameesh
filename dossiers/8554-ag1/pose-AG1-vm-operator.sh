@@ -523,8 +523,16 @@ hub-pg-hba)   # H6(b) CONDITIONNEL (#238024) : seulement si la règle EFFECTIVE 
               # (a) pg_conf_load_time avancé après le reload, puis (b) une connexion réelle de vm_probe depuis AG1,
               # SSL, identité scram-sha-256:vm_probe. Sinon restauration + reload. Préalable : passfile AG1 posé (G8).
 R1 <<<'test -s /var/lib/ameesh-vm-remote/vm_probe.pgpass' || stop "passfile AG1 absent : passfile-de-ag3 d'abord (G8)"
-AVANT=$(preuve_ag1); echo "connexion AG1 avant H6 : $AVANT"
+# Codes de retour capturés hors errexit (avis cx2 v3.3). Avant H6, seuls deux résultats sont admis :
+# un refus pg_hba de PostgreSQL (cas attendu), ou une connexion acceptée par une autre méthode/sans SSL.
+# Toute autre erreur (ssh, délai, mot de passe, serveur absent) = STOP, rien posé.
+rc=0; AVANT=$(preuve_ag1) || rc=$?; echo "connexion AG1 avant H6 (rc $rc) : $AVANT"
 [ "$AVANT" != 'scram-sha-256:vm_probe|t' ] || stop "vm_probe passe déjà en SCRAM/SSL : H6 inutile"
+case "$AVANT" in
+  *'no pg_hba.conf entry for host "10.78.0.11", user "vm_probe"'*|*'pg_hba.conf rejects connection for host "10.78.0.11", user "vm_probe"'*) ;;
+  *:vm_probe'|'[tf]) [ $rc = 0 ] || stop "résultat incohérent (rc $rc)";;
+  *) stop "connexion AG1 en échec hors pg_hba : transport/authentification à lever d'abord";;
+esac
 RH "$REGLE_SQL" <<'EOS' || stop "H6 non applicable ou préalable faux"
 set -euo pipefail; REGLE_SQL=$1; HBA=/etc/postgresql/17/main/pg_hba.conf
 P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1"; }
@@ -561,9 +569,10 @@ APRES=$(P "$REGLE_SQL"); echo "règle effective (fichier) après : $APRES"
 case "$APRES" in *"|$HBA|"*'|hostssl|10.78.0.11|scram-sha-256|t') ;; *) restaure "la règle du fichier n'est pas H6";; esac
 echo "rechargé (pg_conf_load_time avancé)"
 EOS
-APRES=$(preuve_ag1); echo "connexion AG1 après H6 : $APRES"
-if [ "$APRES" != 'scram-sha-256:vm_probe|t' ]; then
-  RH "$OPS" <<'EOS'
+# Tout échec après pose (refus, transport, délai) passe par la restauration : jamais de sortie errexit ici.
+rc=0; APRES=$(preuve_ag1) || rc=$?; echo "connexion AG1 après H6 (rc $rc) : $APRES"
+if [ $rc != 0 ] || [ "$APRES" != 'scram-sha-256:vm_probe|t' ]; then
+  if RH "$OPS" <<'EOS'
 set -euo pipefail; OPS=$1; HBA=/etc/postgresql/17/main/pg_hba.conf
 P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1"; }
 recharge() { local t0; t0=$(P 'select pg_conf_load_time()'); pg_ctlcluster 17 main reload   # signal TRAITÉ ?
@@ -571,7 +580,8 @@ recharge() { local t0; t0=$(P 'select pg_conf_load_time()'); pg_ctlcluster 17 ma
   echo "reload NON traité en 20 s"; return 1; }
 cp -p "$OPS/pg_hba.conf.avant" "$HBA"; recharge; echo "pg_hba restauré et rechargé"
 EOS
-  stop "connexion réelle KO après H6 : restauré"
+  then stop "connexion réelle KO après H6 : restauré"
+  else stop "ALERTE : connexion KO après H6 ET restauration en échec ($OPS) : lecture humaine immédiate"; fi
 fi
 echo "H6 posé et prouvé par connexion réelle (reçu $OPS ; retour : retour-AG1-vm-operator.sh hub-pg-hba $TS)"
 ;;
