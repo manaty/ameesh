@@ -64,7 +64,10 @@ class SnapshotScopeTest(unittest.TestCase):
     def test_snapshot_hands_its_complete_canons_to_critical_names(self):
         store = self._store([self.agent()])
         canons = [NS(id='manaty', hosts=[])]
-        cfg = config.Config(resource_interval=60)
+        # #8421: the default is now no baseline; this witness is about the
+        # canons handed to `critical_names`, so keep a baseline that needs the
+        # election read.
+        cfg = config.Config(resource_interval=60, baseline_hosts=2)
         for configured, expected in ((('one',), canons), (('one', 'two'), None)):
             with self.subTest(configured=configured), \
                     mock.patch.object(storage, 'of', return_value=store), \

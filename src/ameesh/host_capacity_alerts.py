@@ -5,13 +5,14 @@ from . import host_idle, resources, storage
 TYPES = ('host_idle_reserved', 'baseline_oversized')
 
 
-def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=2,
+def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
             held_hosts=(), draining_hosts=(), orchestrators=(), provider_running=()):
     """Alert projection over A2 evidence; no host lifecycle effects.
 
     A host whose `capacity` is `none` admits no agent (#7727): it is outside
     both the reserved-idle alert and the oversized-baseline count, even when
-    it is idle and paid for."""
+    it is idle and paid for. `baseline_hosts` 0 (#8421) means no baseline:
+    no idle host can exceed it, so no oversized-baseline alert is emitted."""
     from .exploitation import _alert
     excluded = set(held_hosts) | set(draining_hosts)
     idle = {}
@@ -43,7 +44,11 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=2,
                           now - fp['idle_since'], idle_after_s, detail,
                           host=host, agents=agents, footprint=fp,
                           orchestrators=list(orchestrators)))
-    if len(idle) > baseline_hosts:
+    # #8421: `baseline_hosts` 0 means no baseline at all (hub only at rest);
+    # then no idle host can exceed a baseline, and `host_idle_reserved` names
+    # each idle burst host. A zero threshold must not turn every idle host
+    # into a degenerate `baseline_oversized` alert.
+    if baseline_hosts and len(idle) > baseline_hosts:
         # Keep protected leaders/reserves first; suggest no guarded host for
         # reclassification, even if the critical roles currently span > N hosts.
         keep = sorted(idle, key=lambda h: (not idle[h].get('baseline_guard', False),
