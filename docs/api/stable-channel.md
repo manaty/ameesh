@@ -32,10 +32,19 @@ The rule is code without judgement (canon §7). It reads only durable facts.
    durable fact and the idempotency key of the tick.
 
 The release tick (`ameesh release tick`, every minute on the elected release
-host) applies the rule once `D(W)` is past. It runs only for projects that
-declare `release.projects.<project>.stable_channel: true`. A failure is
-reported in the tick output and never undoes the cutoff. The tick reads the
-remote at most once an hour once the week is published.
+host) applies the rule once `D(W)` is past, for every `semver` project. A
+failure is reported in the tick output and never undoes the cutoff. The tick
+reads the remote at most once an hour once the week is published.
+
+The channel is **open** once the remote carries a `stable/*` tag
+([#9603 / #6826](https://github.com/manaty/ameesh/issues/6826)). That shared
+fact decides, not a per-host setting: any host that holds the release role
+publishes the due week, whether or not it carries a local flag. The local
+`release.projects.<project>.stable_channel: true` only lets a host report
+`awaiting-decision` before the first stable; without it, a project with no
+stable reports `closed`. A due week of an open channel still unpublished one
+hour after `D(W)` is mailed (urgent, `stable.missing`) to the release report
+recipients, once per week and host. A missed stable is never silent.
 
 `ameesh release stable designate --project ameesh` prints the due week's
 designation, including each refused tag and its reason. It publishes nothing.

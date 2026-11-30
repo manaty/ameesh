@@ -762,14 +762,16 @@ def _release_tick(cfg, args, declared) -> int:
                         report["staging_deferred"] = {"result": "unreadable", "error": str(exc)}
                         status = 1
                     # #7666 : la stable de la semaine, désignée et publiée
-                    # une fois ; elle ne défait jamais la coupure.
-                    if project.stable_channel:
+                    # une fois ; elle ne défait jamais la coupure. #9603 : le
+                    # canal ouvert se lit sur le distant (tags stable/*), pas
+                    # dans le drapeau local de l'hôte élu ; une stable due et
+                    # absente est signalée (`watch`), jamais sautée.
+                    if project.model in release_cutoff.CORE_RELEASE_MODELS:
                         from . import stable_channel
-                        try:
-                            report["stable"] = stable_channel.tick(cfg, db, project, now=now)
-                        except Exception as exc:
-                            print("stable %s: %s" % (name, exc), file=sys.stderr)
-                            report["stable"] = {"result": "error", "error": str(exc)}
+                        report["stable"] = stable_channel.watch(cfg, db, project, now=now)
+                        if report["stable"].get("result") == "error":
+                            print("stable %s: %s" % (name, report["stable"].get("error")),
+                                  file=sys.stderr)
                             status = 1
             except release_cutoff.TransientReleaseError as exc:
                 print("%s: %s" % (name, exc), file=sys.stderr)
