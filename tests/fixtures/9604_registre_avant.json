@@ -1,0 +1,461 @@
+{
+ "rows": [
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-ameesh-cx1@ameesh-agents-2",
+   "mode": "execute",
+   "name": "ameesh-cx1",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-ameesh-cx2@ameesh-agents-2",
+   "mode": "execute",
+   "name": "ameesh-cx2",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-ameesh-dev3@ameesh-agents-1",
+   "mode": "execute",
+   "name": "ameesh-dev3",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-ameesh-dev5@ameesh-agents-1",
+   "mode": "execute",
+   "name": "ameesh-dev5",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": null,
+   "mode": "execute",
+   "name": "ameesh-dev6",
+   "placement_ok": "f",
+   "status": "stopped"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-auditeur@ameesh-agents-2",
+   "mode": "execute",
+   "name": "auditeur",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": null,
+   "mode": "execute",
+   "name": "avatar-essai",
+   "placement_ok": "f",
+   "status": "stopped"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "externe",
+   "name": "bureau",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "externe",
+   "name": "chat-smichea",
+   "placement_ok": null,
+   "status": "idle"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "externe",
+   "name": "claude-manaty-6598",
+   "placement_ok": null,
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": "runner-claude1@ameesh-agents-3",
+   "mode": "execute",
+   "name": "claude1",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": "runner-claude2@ameesh-agents-3",
+   "mode": "execute",
+   "name": "claude2",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "execute",
+   "name": "claude3",
+   "placement_ok": "f",
+   "status": "stopped"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "externe",
+   "name": "codex-manaty-6598",
+   "placement_ok": null,
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-codex1@ameesh-agents-1",
+   "mode": "execute",
+   "name": "codex1",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-codex3@ameesh-agents-2",
+   "mode": "execute",
+   "name": "codex3",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-deepseek1@ameesh-agents-2",
+   "mode": "execute",
+   "name": "deepseek1",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-deepseek2@ameesh-agents-1",
+   "mode": "execute",
+   "name": "deepseek2",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-deepseek3@ameesh-agents-1",
+   "mode": "execute",
+   "name": "deepseek3",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-deepseek4@ameesh-agents-1",
+   "mode": "execute",
+   "name": "deepseek4",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-deepseek5@ameesh-agents-1",
+   "mode": "execute",
+   "name": "deepseek5",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-deepseek6@ameesh-agents-2",
+   "mode": "execute",
+   "name": "deepseek6",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-deepseek7@ameesh-agents-1",
+   "mode": "execute",
+   "name": "deepseek7",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": null,
+   "mode": "execute",
+   "name": "dsh-canary-4278",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": null,
+   "mode": "externe",
+   "name": "handoff-canary-3392",
+   "placement_ok": "f",
+   "status": "stopped"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mesh-design@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mesh-design",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-amh-docs-01@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-amh-docs-01",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-mty-amh-impl-01@ameesh-agents-1",
+   "mode": "execute",
+   "name": "mty-amh-impl-01",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-mty-amh-impl-02@ameesh-agents-1",
+   "mode": "execute",
+   "name": "mty-amh-impl-02",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-mty-amh-impl-03@ameesh-agents-1",
+   "mode": "execute",
+   "name": "mty-amh-impl-03",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-mty-amh-impl-04@ameesh-agents-1",
+   "mode": "execute",
+   "name": "mty-amh-impl-04",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-amh-impl-05@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-amh-impl-05",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-amh-impl-06@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-amh-impl-06",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-amh-impl-07@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-amh-impl-07",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-amh-impl-08@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-amh-impl-08",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": "runner-ameesh-cx3@ameesh-agents-3",
+   "mode": "execute",
+   "name": "mty-amh-impl-11",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": "runner-ameesh-dev1@ameesh-agents-3",
+   "mode": "execute",
+   "name": "mty-amh-impl-12",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": "runner-ameesh-dev2@ameesh-agents-3",
+   "mode": "execute",
+   "name": "mty-amh-impl-13",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": "runner-ameesh-dev4@ameesh-agents-3",
+   "mode": "execute",
+   "name": "mty-amh-impl-15",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-3",
+   "lease": "runner-ameesh-dev7@ameesh-agents-3",
+   "mode": "execute",
+   "name": "mty-amh-impl-18",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-mty-amh-qa-01@ameesh-agents-1",
+   "mode": "execute",
+   "name": "mty-amh-qa-01",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-nxl-docs-01@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-nxl-docs-01",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": "runner-mty-nxl-impl-01@ameesh-agents-1",
+   "mode": "execute",
+   "name": "mty-nxl-impl-01",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-nxl-impl-02@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-nxl-impl-02",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-nxl-impl-03@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-nxl-impl-03",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-nxl-impl-04@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-nxl-impl-04",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-nxl-rel-01@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-nxl-rel-01",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-nxl-rev-02@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-nxl-rev-02",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-mty-nxl-site-01@ameesh-agents-2",
+   "mode": "execute",
+   "name": "mty-nxl-site-01",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": "runner-orchestrateur@ameesh-agents-2",
+   "mode": "execute",
+   "name": "orchestrateur",
+   "placement_ok": "t",
+   "status": "idle"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "execute",
+   "name": "orchestrator",
+   "placement_ok": null,
+   "status": "stopped"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": null,
+   "mode": "execute",
+   "name": "pilot-dryrun-3389",
+   "placement_ok": "t",
+   "status": "stopped"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": null,
+   "mode": "execute",
+   "name": "pilot-resident-3389",
+   "placement_ok": "t",
+   "status": "stopped"
+  },
+  {
+   "host": "ameesh-agents-2",
+   "lease": null,
+   "mode": "execute",
+   "name": "pilot-resident-3389-codex",
+   "placement_ok": "t",
+   "status": "stopped"
+  },
+  {
+   "host": "ameesh-agents-1",
+   "lease": null,
+   "mode": "execute",
+   "name": "pilot-resident-4064",
+   "placement_ok": "f",
+   "status": "idle"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "externe",
+   "name": "smichea",
+   "placement_ok": null,
+   "status": "stopped"
+  },
+  {
+   "host": "pc-smichea",
+   "lease": null,
+   "mode": "externe",
+   "name": "veille",
+   "placement_ok": null,
+   "status": "idle"
+  }
+ ],
+ "source": "registre du dump 03:38:05Z (R3, lot #9565)"
+}

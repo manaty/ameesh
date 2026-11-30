@@ -6131,6 +6131,14 @@ class HostLifecycle(Domain):
         the ordinary mail there."""
 
     @abc.abstractmethod
+    def guest_drain(self, host: str) -> dict | None:
+        """#9585: the live pending-drain marker of `host`, None when none.
+
+        `host`, `actor`, `reason`, `requested_ts`, `expires_ts`; only an
+        unexpired marker is returned. `ameesh host status` shows it beside
+        the lifecycle row, so a deferred return names its cause."""
+
+    @abc.abstractmethod
     def drain(self, host: str, *, actor: str, duration: int | None = None,
               critical: Sequence[str] = (), automatic: bool = False,
               close_claims: bool = False, force_short_reason: str | None = None,
@@ -6155,13 +6163,17 @@ class HostLifecycle(Domain):
 
         #8553 (B de cx2): a live guest lease defers the drain. When the host
         may receive offloaded jobs, the lender's own fresh reading must also
-        prove that its installed guest shell is this release's and that no
+        prove that its installed guest shell enforces the lease and that no
         guest job runs (old clients and old shells included): `guest_lending`
         requires that proof even from a reading that predates the measure;
         otherwise it is required only when the latest reading carries the
         measure. `guest_evidence_age_s` bounds the reading's age (default: the
         host staleness window). `force_reason` is the explicit override.
-        """
+
+        #9585: the proof of the shell is its exact digest or, from a
+        neighbouring release, a `SHELL_PROTOCOL` at least `LEASE_PROTOCOL`;
+        a deferred drain stores its reason in the pending marker and journals
+        `host.drain_deferred` when that reason changes."""
 
     @abc.abstractmethod
     def undrain(self, host: str, *, actor: str, claims_open: bool = True,

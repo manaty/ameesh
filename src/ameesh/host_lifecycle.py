@@ -130,9 +130,14 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     new guest job; `force_reason` revokes the leases instead, and each client
     cancels its job at its next renewal. A declared lending host (Host card or
     `runs_interface`) must also prove from its own fresh reading that its
-    installed guest shell is this release's and that no guest job runs (old
+    installed guest shell enforces the lease and that no guest job runs (old
     clients and old shells included); without that proof the drain is deferred
-    the same way. `force_reason` is the explicit override."""
+    the same way. #9585: the shell proof is its exact release digest or a
+    `SHELL_PROTOCOL` at least `LEASE_PROTOCOL`, so a neighbouring release's
+    shell does not hold the return during a staggered deployment; the
+    deferral's reason stays in the pending marker (`ameesh host status`) and
+    is journaled as `host.drain_deferred` when it changes. `force_reason` is
+    the explicit override."""
     if not isinstance(host, str) or not NAME_RE.fullmatch(host):
         raise ValueError("invalid host name")
     if duration is not None and (isinstance(duration, bool) or not isinstance(duration, int)
@@ -613,6 +618,9 @@ def main(argv=None):
                 # return here, the only runner then able to hold a lease.
                 from .storage.postgres.vm_adapter import Queue
                 row["return_probe"] = Queue(db).return_probe(args.host)
+                # #9585: the cause of a deferred drain stays visible after
+                # the command returned; only a live marker is shown.
+                row["guest_drain"] = api.guest_drain(args.host)
             result = [row]
         else:
             result = api.listing()
