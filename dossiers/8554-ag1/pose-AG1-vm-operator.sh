@@ -46,8 +46,10 @@ PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|bg-hub|releve-hub|hub|hub
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
 trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG1-vm-operator.sh --dry-run puis --apply" >&2' ERR
-R1() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG1" bash -s -- "$@"; }
-R3() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG3" bash -s -- "$@"; }
+# v3.12 : ssh recolle ses arguments en une chaîne que le shell distant redécoupe aux espaces (le DSN de l'étape 7
+# arrivait réduit à « host=10.78.0.10 » le 30/11) : arguments transmis comme RH, par « set -- » protégé en %q.
+R1() { { printf 'set -- '; printf '%q ' "$@"; printf '\n'; cat; } | ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG1" bash -s; }
+R3() { { printf 'set -- '; printf '%q ' "$@"; printf '\n'; cat; } | ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG3" bash -s; }
 # Les pièces locales doivent correspondre à SHA256SUMS (relu, figé).
 # Règle pg_hba EFFECTIVE pour vm_probe@ameesh depuis 10.78.0.11 en SSL (avis cx2 v3) : première règle
 # candidate de pg_hba_file_rules (ordre réel, includes compris). sur=f = correspondance non décidable ici
