@@ -1,0 +1,6 @@
+#8554 temps 2 – brancher la mise en veille de la base sur le hub (AG1 reste hors enrollment, aucun arrêt). Gestes root, route hub nommée ici (BG → AG2 → hub 10.77.0.1) :
+H0 (#9601) – hub : installer le nouveau script pare-feu du pair BG (déjà dans la release), poser le drapeau ssh-veille, relancer le service → BG peut joindre le port 22 du hub (en plus de 5432). Coupure BG↔hub de quelques secondes.
+BG : clé vm-veille et empreinte du hub.
+H1-H5 – hub : compte vm-veille ; enveloppeur et sudoers limités à « entrer ameesh-agents-1 » et « sortir ameesh-agents-1 » ; clé forcée from=BG + sshd 55 (reload).
+Retour : tout est réversible par retour-AG1-vm-operator.sh (hub, puis hub-pare-feu).
+a) oui, tout ; b) seulement H0 (ouvrir :22) ; c) non.

@@ -15,6 +15,7 @@
 #   ./pose-AG1-vm-operator.sh [--dry-run|--apply] passfile-de-ag3 <TS>  # root AG3 -> root AG1, flux sans disque BG
 #   sudo ./pose-AG1-vm-operator.sh [--dry-run|--apply] bg         # ROOT sur BG (temps 1 : clé ag1, known_hosts_ag1, cible)
 #   FP_HUB=<empreinte> sudo ./pose-AG1-vm-operator.sh [--dry-run|--apply] bg-hub   # ROOT BG, temps 2 : clé vm-veille, known_hosts_hub (reprise)
+#   HUB_SSH='<route root hub>' SHA_9601=<sha> ./pose-AG1-vm-operator.sh [--dry-run|--apply] hub-pare-feu   # H0 temps 2 : :22 BG→hub (#9601)
 #   HUB_SSH='<route root hub>' ./pose-AG1-vm-operator.sh [--dry-run|--apply] releve-hub   # lecture seule hub
 #   HUB_SSH='<route root hub>' ./pose-AG1-vm-operator.sh [--dry-run|--apply] hub          # gestes root hub H1-H5
 # Puis : tests-AG1-vm-operator.sh. Retour : retour-AG1-vm-operator.sh.
@@ -28,6 +29,11 @@
 # enveloppeur root sur le HUB manaty-mesh-1 — primaire permanent, noeuds.conf — appelé par une clé SSH
 # forcée vers un compte non root vm-veille + sudoers à deux argv) ; DSN AG1 = 10.78.0.10:5432
 # sslmode=require ; passfile AG1 adapté à cet hôte/port ; #7314 (promouvoir.sh) jamais utilisé.
+# v3.13 (#9601, mesh-design #240010) : partie « hub-pare-feu » (H0), PREMIER geste du temps 2 : installe sur le hub
+# l'ameesh-bg-peer.sh de #9601 (copie /opt/ameesh/src, contenant SHA_9601), pose le drapeau root 0644
+# /etc/ameesh-bg-peer/ssh-veille et relance ameesh-bg-peer.service (BG-IN = 5432 + 22 vers 10.77.0.1 + DROP).
+# Le pair BG est retiré puis remis par le script : coupure BG↔hub de quelques secondes. Échec = ancien script et
+# drapeau retirés, service relancé (BG-IN d'origine). Retour : retour-AG1-vm-operator.sh hub-pare-feu <TS>.
 # HUB_SSH : route root vers le hub NOMMÉE par la décision owner citant #8554 (aucune par défaut ; le script
 # n'envoie que « bash -s » + script sur l'entrée standard, donc indifférent au nombre de sauts).
 set -Eeuo pipefail   # v3.9 (impl-03) : -E pour que le trap ERR voie les échecs dans R1/R3/RH
@@ -42,7 +48,7 @@ MV=${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh}   # chemin s
 E=/etc/ameesh-vm-adapter
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|bg-hub|releve-hub|hub|hub-pg-hba}; shift || true
+PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|hub-pare-feu|bg-hub|releve-hub|hub|hub-pg-hba}; shift || true
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
 trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG1-vm-operator.sh --dry-run puis --apply" >&2' ERR
@@ -413,6 +419,37 @@ install -m 600 -o $U -g $U "$CIBLE_SRC" "$E/cibles/$HOTE.json"; cmp -s "$CIBLE_S
 cmp -s <(sha256sum "$E/enrollment.json") "$RB/enrollment.sha256" || stop "enrollment.json modifié pendant la pose"
 stat -c '%a %U:%G %n' "$E"/ssh/* "$E"/cibles/*
 echo "pose BG (temps 1) faite ($RB). TS=$TS — enrollment.json inchangé, $HOTE NON inscrit."
+;;
+hub-pare-feu)   # H0, temps 2 (#9601) : ouvre :22 de BG (10.77.0.6) vers 10.77.0.1, sur le hub. Avant bg-hub et hub.
+[ -n "${SHA_9601:-}" ] || stop "SHA_9601 obligatoire (commit de #9601 actif en staging)"
+RH "$SHA_9601" <<'EOS' || stop "préalables pare-feu hub"
+set -euo pipefail; SHA=$1; N=/opt/ameesh/src/deploy/serveur/ameesh-bg-peer.sh; I=/usr/local/sbin/ameesh-bg-peer.sh; F=/etc/ameesh-bg-peer/ssh-veille
+git -C /opt/ameesh/src merge-base --is-ancestor "$SHA" HEAD || { echo "/opt/ameesh/src ne contient pas #9601"; exit 1; }
+git -C /opt/ameesh/src diff --quiet HEAD -- deploy/serveur/ameesh-bg-peer.sh || { echo "$N modifié localement"; exit 1; }
+grep -q '^SSH_VEILLE=/etc/ameesh-bg-peer/ssh-veille$' "$N" || { echo "$N sans drapeau ssh-veille"; exit 1; }
+bash -n "$N"; [ -e "$F" ] && { echo "drapeau déjà présent : $F"; exit 1; }
+[ "$(systemctl is-active ameesh-bg-peer.service)" = active ] || { echo "ameesh-bg-peer.service inactif"; exit 1; }
+[ "$(iptables -w 5 -S BG-IN | tail -n +2)" = "$(printf '%s\n%s' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 5432 -j ACCEPT' '-A BG-IN -j DROP')" ] || { echo "BG-IN n'est pas l'état d'origine"; exit 1; }
+echo "préalables pare-feu OK : installé $(sha256sum "$I" | cut -c1-12), nouveau $(sha256sum "$N" | cut -c1-12)"
+EOS
+[ $APPLY = 1 ] || { echo "(à blanc : aucun effet sur le hub)"; exit 0; }
+TS=$(date -u +%Y%m%dT%H%M%SZ); OPSF=/root/ameesh-operator-8554-HUBFW-$TS
+RH "$OPSF" <<'EOS'
+set -euo pipefail; OPS=$1; N=/opt/ameesh/src/deploy/serveur/ameesh-bg-peer.sh; I=/usr/local/sbin/ameesh-bg-peer.sh; F=/etc/ameesh-bg-peer/ssh-veille
+umask 077; install -d -m 700 "$OPS"; cp -p "$I" "$OPS/ameesh-bg-peer.sh.avant"; iptables -w 5 -S BG-IN > "$OPS/bg-in-avant.txt"
+defait() { echo "$1 : retour à l'état d'origine" >&2; rm -f "$F"; install -m 0755 -o root -g root "$OPS/ameesh-bg-peer.sh.avant" "$I"
+  systemctl restart ameesh-bg-peer.service || true; iptables -w 5 -S BG-IN >&2 || true; exit 1; }
+install -m 0755 -o root -g root "$N" "$I"; cmp -s "$N" "$I" || defait "copie du script différente"
+install -m 0644 -o root -g root /dev/null "$F"
+systemctl restart ameesh-bg-peer.service || defait "restart ameesh-bg-peer"
+[ "$(iptables -w 5 -S BG-IN | tail -n +2)" = "$(printf '%s\n%s\n%s' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 5432 -j ACCEPT' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 22 -j ACCEPT' '-A BG-IN -j DROP')" ] || defait "BG-IN inattendue"
+"$I" status | head -2
+wg show wg0 allowed-ips | grep -q '10.77.0.6/32' || defait "pair BG absent après relance"
+echo "H0 posé ($OPS)"
+EOS
+for i in 1 2 3 4 5 6; do ssh-keyscan -T 5 -t ed25519 "$HUB_DEST" 2>/dev/null | grep -q ' ssh-ed25519 ' && { echo "keyscan $HUB_DEST:22 depuis BG : OK"; break; }; sleep 5; done
+psql_ok=$(timeout 15 bash -c "echo > /dev/tcp/$HUB_DEST/5432" 2>/dev/null && echo ok || echo KO); echo "5432 depuis BG : $psql_ok"
+echo "TS=$TS (retour : retour-AG1-vm-operator.sh hub-pare-feu $TS)"
 ;;
 bg-hub)   # ROOT sur BG, temps 2 (partie hub de B1-B2), REPRISE après « bg » : exige les artefacts AG1 déjà posés et intacts.
 [ "$(id -u)" = 0 ] || stop "partie bg-hub : root BG requis"

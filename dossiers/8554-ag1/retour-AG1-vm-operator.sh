@@ -7,6 +7,7 @@
 #   sudo ./retour-AG1-vm-operator.sh [--dry-run|--apply] bg <TS BG>    # root BG
 #   ./retour-AG1-vm-operator.sh [--dry-run|--apply] ag1 <TS AG1>       # agent@BG -> root@AG1
 #   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub <TS HUB>  # root hub
+#   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub-pare-feu <TS HUBFW>  # v3.13, EN DERNIER
 #   HUB_SSH='<route root hub>' ./retour-AG1-vm-operator.sh [--dry-run|--apply] hub-pg-hba <TS HBA>  # si H6 posé ; AVANT ag1 (v3.3)
 # v2 : ordre BG, AG1, puis hub. Le hub n'est retiré que si le mode veille est « actif » (aucune dette de
 # veille) ; sinon STOP : la liste synchrone se rétablit d'abord par `mode-veille.sh sortir` (jamais #7314).
@@ -14,7 +15,7 @@ set -euo pipefail
 AG1=78.232.56.22; E=/etc/ameesh-vm-adapter; L=vm-operator
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie bg|ag1}; TS=${2:?TS de la pose (reçus)}
+PARTIE=${1:?partie bg|ag1|hub|hub-pg-hba|hub-pare-feu}; TS=${2:?TS de la pose (reçus)}
 stop() { echo "STOP: $*" >&2; exit 2; }
 python3 -I -c "import json,sys; sys.exit('ameesh-agents-1' in json.load(open('$E/enrollment.json'))['targets'])" 2>/dev/null \
   || stop "AG1 est inscrit dans enrollment.json (ou illisible) : retirer d'abord l'inscription"
@@ -115,6 +116,22 @@ EOS
   RH <<<'systemctl reload ssh; systemctl is-active ssh'
   RH <<<'true' && echo "root@hub OK après retour" || echo "ALERTE : root hub KO après reload (session tenue PID $HOLD)"
   kill "$HOLD" 2>/dev/null || true
+  ;;
+hub-pare-feu)   # inverse de H0 (v3.13) : drapeau retiré, service relancé → BG-IN = 5432 + DROP. Le script #9601 reste
+               # installé (sans drapeau, comportement d'avant). Le pair BG est retiré puis remis (coupure de quelques secondes).
+  [ -n "${HUB_SSH:-}" ] || stop "HUB_SSH requis"
+  RHF() { { printf 'set -- '; printf '%q ' "$@"; printf '\n'; cat; } | $HUB_SSH bash -s; }
+  RHF "/root/ameesh-operator-8554-HUBFW-$TS" "$APPLY" <<'EOS'
+set -euo pipefail; OPS=$1; APPLY=$2; F=/etc/ameesh-bg-peer/ssh-veille
+[ -d "$OPS" ] || { echo "reçus $OPS absents"; exit 1; }
+getent passwd vm-veille >/dev/null && { echo "compte vm-veille présent : retour « hub » d'abord"; exit 1; }
+echo "drapeau : $([ -e "$F" ] && echo présent || echo absent)"; iptables -w 5 -S BG-IN | tail -n +2
+[ "$APPLY" = 1 ] || { echo "(à blanc, aucun effet)"; exit 0; }
+rm -f "$F"; systemctl restart ameesh-bg-peer.service
+[ "$(iptables -w 5 -S BG-IN | tail -n +2)" = "$(printf '%s\n%s' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 5432 -j ACCEPT' '-A BG-IN -j DROP')" ] || { echo "BG-IN inattendue après retour"; exit 1; }
+wg show wg0 allowed-ips | grep -q '10.77.0.6/32' || { echo "pair BG absent après relance"; exit 1; }
+echo "retour H0 ok : BG-IN d'origine, pair BG présent"
+EOS
   ;;
 hub-pg-hba)   # inverse de H6(b) : retire SEULEMENT les 2 lignes de #8554 (commentaire + règle, consécutives,
               # chacune présente une fois) ; tout autre changement ultérieur du fichier est conservé (avis cx2 v3).
