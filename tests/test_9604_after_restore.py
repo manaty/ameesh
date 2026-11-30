@@ -149,6 +149,25 @@ class RegistryCheckTest(unittest.TestCase):
         self.assertEqual(check.state, "fail")
         self.assertIn("no before registry", "\n".join(check.details))
 
+    def test_human_avatar_read_from_canon_is_a_human_identity(self):
+        # #7634 : l'avatar d'un humain se reconnaît à sa fiche, pas à son nom.
+        agents = [{"name": "desk-owner", "host": "pc-smichea",
+                   "status": "stopped", "mode": "execute",
+                   "stop_reason": "manuel",
+                   "status_text": "restauré lot #2 : arrêtée", "retired": False,
+                   "responsible": None, "created_by": None}]
+        check = ar.check_registry(agents, None, "", "", set(), {"desk-owner"})
+        self.assertEqual(check.state, "fail")
+        self.assertIn("system/human identity", "\n".join(check.details))
+
+    def test_external_identity_is_human_without_being_named(self):
+        # La ligne réelle du registre d'avant (fixture R3) est `mode=externe`.
+        row = {"name": "bureau", "host": "pc-smichea", "status": "stopped",
+               "mode": "externe", "stop_reason": "manuel",
+               "status_text": "restauré lot #2 : arrêtée", "retired": False,
+               "responsible": None, "created_by": None}
+        self.assertTrue(ar._system_or_human(row, set()))
+
     def test_unreadable_before_is_non_conclusive(self):
         agents = [{"name": "a", "host": "h", "status": "stopped", "mode": "execute",
                    "stop_reason": "manuel", "status_text": "restauré", "retired": False}]

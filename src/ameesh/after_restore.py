@@ -53,6 +53,7 @@ import os
 import re
 import sys
 
+from . import avatars as avatars_mod
 from . import config as config_mod
 from . import db as db_mod
 
@@ -66,9 +67,12 @@ DEFAULT_WINDOW_S = 7 * 86400.0
 #: confondre un arrêt manuel ordinaire avec un arrêt de restauration.
 RESTORE_WORDS = ("restaur", "restore", "dump")
 
-#: noms du système et des identités qui ne tournent pas sous un runner : leur
-#: arrêt par une restauration se voit même sans registre d'avant.
-SYSTEM_NAMES = frozenset(("veille", "ameesh", "bureau"))
+#: identités système qui ne tournent pas sous un runner : leur arrêt par une
+#: restauration se voit même sans registre d'avant. Un rôle humain n'est pas
+#: nommé ici (#7634) : sa ligne se reconnaît à sa fiche — ``mode=externe``,
+#: ``responsible``/``created_by`` humain, clé d'owner, ou avatar déclaré au
+#: canon (``human_avatars``, lu par ``read``).
+SYSTEM_NAMES = frozenset(("veille", "ameesh"))
 
 #: tables dont les ids post-incident sont déclarés par la borne #9568.
 BOUND_TABLES = {
@@ -536,10 +540,11 @@ def _restore_marked(row: dict) -> bool:
     return any(word in text.lower() for word in RESTORE_WORDS)
 
 
-def _system_or_human(row: dict, owners: set[str]) -> bool:
+def _system_or_human(row: dict, owners: set[str],
+                     human_avatars: set[str] | frozenset[str] = frozenset()) -> bool:
     name = str(row.get("name") or "")
     return (str(row.get("mode") or "") == "externe"
-            or name in SYSTEM_NAMES or name in owners
+            or name in SYSTEM_NAMES or name in owners or name in human_avatars
             or str(row.get("responsible") or "").startswith("human:")
             or str(row.get("created_by") or "").startswith("human:"))
 
@@ -617,7 +622,8 @@ def check_runners(agents: list[dict], before: dict[str, dict] | None,
 
 
 def check_registry(agents: list[dict], before: list[dict] | None,
-                   before_source: str, before_error: str, owners: set[str]) -> Check:
+                   before_source: str, before_error: str, owners: set[str],
+                   human_avatars: set[str] | frozenset[str] = frozenset()) -> Check:
     """(b) une identité vivante avant la restauration n'est pas arrêtée par elle."""
     check = Check("b", "no live identity stopped by the restore")
     current = {str(row.get("name")): row for row in agents}
@@ -631,14 +637,14 @@ def check_registry(agents: list[dict], before: list[dict] | None,
         return [text for _priority, text in pairs]
 
     def priority(row):
-        return 0 if _system_or_human(row, owners) else 1
+        return 0 if _system_or_human(row, owners, human_avatars) else 1
 
     if before is None:
         if before_source and before_error:
             lines = ordered([
                 (priority(row), "%s: %s" % (
                     _identity(row),
-                    "system/human identity" if _system_or_human(row, owners)
+                    "system/human identity" if _system_or_human(row, owners, human_avatars)
                     else "execute agent"))
                 for row in marked])
             return check.unreadable(
@@ -652,7 +658,7 @@ def check_registry(agents: list[dict], before: list[dict] | None,
             lines = ordered([
                 (priority(row), "%s: %s, %s" % (
                     _identity(row),
-                    "system/human identity" if _system_or_human(row, owners)
+                    "system/human identity" if _system_or_human(row, owners, human_avatars)
                     else "execute agent",
                     "no before registry to prove it was already stopped"))
                 for row in marked])
@@ -1077,14 +1083,16 @@ def evaluate(*, agents: list[dict], before: list[dict] | None, before_source: st
              bound_reason: str, now: float, since: float,
              liveness_s: float, live: bool = True,
              floors_state: str = "proven",
-             floors_reason: str = "") -> list[Check]:
+             floors_reason: str = "",
+             human_avatars: set[str] | frozenset[str] = frozenset()) -> list[Check]:
     index = ({str(row.get("name")): row for row in before}
              if before is not None else None)
     families = {str(row.get("name")): str(row.get("harness") or "")
                 for row in agents}
     return [
         check_runners(agents, index, now, liveness_s, live=live),
-        check_registry(agents, before, before_source, before_error, owners),
+        check_registry(agents, before, before_source, before_error, owners,
+                       human_avatars=human_avatars),
         check_milestones(lots, milestones, events, since, families),
         check_watches(watches, agents, now),
         check_sequences(sequences, intervals, bound_state, bound_reason,
@@ -1105,6 +1113,10 @@ def read(cfg, db, *, before_schema: str | None = None, before_file: str | None =
         owners = set()
     before, before_maxima, before_source, before_error = _before(
         db, schema=before_schema, path=before_file)
+    # Les avatars humains se lisent au canon (#7634) : un canon absent ou
+    # illisible ne rend aucun nom, et ne change donc pas le verdict — la ligne
+    # reste reconnue par `mode=externe` ou par ses champs humains.
+    human_avatars = frozenset(avatars_mod.configured(cfg).values())
     lots = _lots(db)
     ids = [int(row["id"]) for row in lots]
     milestones = _milestones(db, ids)
@@ -1122,7 +1134,8 @@ def read(cfg, db, *, before_schema: str | None = None, before_file: str | None =
         milestones=milestones, events=events, watches=watches,
         sequences=sequences, intervals=intervals, bound_state=bound_state,
         bound_reason=bound_reason, now=moment, since=start, liveness_s=liveness,
-        live=live, floors_state=floors_state, floors_reason=floors_reason)
+        live=live, floors_state=floors_state, floors_reason=floors_reason,
+        human_avatars=human_avatars)
     states = [check.state for check in checks]
     verdict = ("fail" if "fail" in states
                else "unreadable" if "unreadable" in states
