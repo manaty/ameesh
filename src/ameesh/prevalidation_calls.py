@@ -254,14 +254,16 @@ def _host_wait_note(text: str) -> None:
 def _ready_prevalidation_hosts(db, hosts):
     """Les hôtes déclarés déjà disponibles, ou None si la lecture est vaine.
 
-    `available` (ou une ligne absente : l'hôte n'a jamais été retiré) est le
-    retour prouvé par `host_lifecycle` (`complete_return`). Un mode
-    `draining`/`returning`/`lost` n'est pas prêt. Une connexion médiée ou une
-    lecture impossible rend None : l'appelant garde le comportement d'avant
-    (aucune attente), jamais une attente sur un doute."""
+    `available` avec prises ouvertes (ou une ligne absente : l'hôte n'a jamais
+    été retiré) est le retour prouvé par `host_lifecycle` (`complete_return`).
+    Un mode `draining`/`returning`/`lost`, un `idle-drained` ou des prises
+    fermées ne sont pas prêts : #8537 n'attend que sur un hôte réellement
+    rouvert, et #8553 refuse d'y déporter un job invité. Une connexion médiée
+    ou une lecture impossible rend None : l'appelant garde le comportement
+    d'avant (aucune attente), jamais une attente sur un doute."""
     if db is None:
         return None
-    from . import storage
+    from . import host_lifecycle, storage
 
     try:
         lifecycle = getattr(storage.of(db), "host_lifecycle", None)
@@ -273,8 +275,7 @@ def _ready_prevalidation_hosts(db, hosts):
         return None
     ready = set()
     for host in hosts:
-        row = rows.get(host)
-        if row is None or str(row.get("mode") or "") in ("", "available"):
+        if not host_lifecycle.guest_refusal(rows.get(host)):
             ready.add(host)
     return ready
 

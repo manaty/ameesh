@@ -22,7 +22,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ameesh import (canon, config, host_idle, host_lifecycle, host_release,
-                    registry, storage, vm_adapter as vm, work)
+                    registry, resources, storage, vm_adapter as vm, work)
+from ameesh.platform import offload_shell
 from ameesh.storage.postgres.vm_adapter import Queue
 from tests.support import PgTestCase, scaled
 from tests.test_5925_vm_adapter import TARGET, policy
@@ -154,6 +155,9 @@ class PermanentCycleTest(PgTestCase):
             "mem_total_bytes": 16 * 1024 ** 3,
             "mem_available_bytes": 12 * 1024 ** 3,
             "app_cpu": 0.1, "load1": 0.1, "guest_jobs": guest_jobs,
+            # #8553 : un prêteur déclaré publie la coquille qu'il a installée ;
+            # le drain automatique la compare à celle de sa release (B de cx2).
+            "guest_shell": resources.guest_shell_digest(offload_shell.__file__),
             "cgroup": {"container": False, "limits_readable": True}}))
         if ts is not None:
             self.db.execute(

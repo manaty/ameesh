@@ -20,6 +20,22 @@ Postgres suites, builds) run on a VM through `ameesh offload run`. Design:
 | `profiles/*.json` | what a job gets before its command: dependency cache, variables, hooks (`/etc/ameesh-guest/profiles/`) |
 | `ci-runners.sh`, `ameesh-guest-ci@.service`, `ci-runner-gate.py` | lot #1256: GitHub Actions runners of the guest, for a temporary loan of CI capacity from another project's VM; `--prepare` installs `ci-runner-gate.py` as the unit's `ExecStart`, so the runner obeys the guard's gate; plan and gates in [`PILOT-ci-nexlink.md`](PILOT-ci-nexlink.md) |
 
+> #8553: the client and the guest shell roll out independently. The client
+> now requires the lender-enforced guest lease (`run --lease-ttl`, renewed on
+> the SSH session); an old shell refuses the run and the client falls back
+> locally, so no unsupervised guest job starts. Re-run `install.sh` on a
+> lending host (it replaces `/usr/local/lib/ameesh-guest/ameesh-offload-shell`)
+> before its next offload to get the guest capacity back.
+>
+> A drain also reads the lender's own reading: the same fresh sample must
+> count no live guest shell or job (`guest_jobs`) and carry the digest of the
+> installed shell (`guest_shell`), compared with this release's. Until the
+> host is updated, a drain of that host is deferred (no new guest job is
+> admitted meanwhile), or needs the operator's explicit `--force REASON`; an
+> old job already running keeps the count non-zero until it ends. The host's
+> runner must be recent enough to report both fields (it publishes the
+> reading; an old runner proves nothing).
+
 ## Owner's steps
 
 1. Attach a dedicated volume and mount it on `/srv/ameesh-guest` (study
