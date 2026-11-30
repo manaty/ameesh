@@ -55,7 +55,7 @@ class SharedChannelTest(unittest.TestCase):
         # a newly elected host: no state of its own, its first publication fails
         refused = sc.StableError("git push: refused")
         with mock.patch.object(sc, "publish", side_effect=refused), \
-                mock.patch.object(rc, "send_report") as send:
+                mock.patch.object(rc, "send_report", return_value={"pilote": True}) as send:
             early = self.watch(W48 + 60)
             self.assertEqual(early["result"], "error")
             send.assert_not_called()  # within the grace, the tick retries
@@ -67,6 +67,37 @@ class SharedChannelTest(unittest.TestCase):
         self.assertIn("git push: refused", send.call_args.args[3])
         self.assertEqual(send.call_args.args[4]["kind"], "stable.missing")
         self.assertTrue(send.call_args.kwargs["urgent"])
+
+    def test_an_unreadable_remote_on_a_new_host_is_alerted_not_presumed_closed(self):
+        down = rc.TransientReleaseError("git ls-remote origin: unreachable")
+        with mock.patch.object(sc, "remote_weeks", side_effect=down), \
+                mock.patch.object(rc, "send_report", return_value={"pilote": True}) as send:
+            report = self.watch(W48 + sc.ALERT_AFTER_S + 60)
+        self.assertEqual(report["result"], "error")
+        send.assert_called_once()
+        self.assertIn("unreachable", send.call_args.args[3])
+        self.assertEqual(send.call_args.args[4]["channel"], "unknown")
+
+    def test_an_undelivered_alert_is_sent_again_until_delivered(self):
+        refused = sc.StableError("git push: refused")
+        late = W48 + sc.ALERT_AFTER_S + 60
+        with mock.patch.object(sc, "publish", side_effect=refused), \
+                mock.patch.object(rc, "send_report",
+                                  side_effect=[{"pilote": False}, {}, {"pilote": True},
+                                               AssertionError("sent twice")]) as send:
+            self.watch(late)          # mail down
+            self.watch(late + 60)     # no recipient
+            self.watch(late + 120)    # delivered
+            self.watch(late + 180)    # recorded: not sent again
+        self.assertEqual(send.call_count, 3)
+
+    def test_a_carried_week_is_published_without_alert(self):
+        self.green.clear()  # nothing eligible in W48: W47 is carried
+        with mock.patch.object(rc, "send_report") as send:
+            report = self.watch(W48 + 2 * sc.ALERT_AFTER_S)
+        self.assertEqual((report["result"], report["manifest"]["carried"]), ("carried", True))
+        self.assertEqual(sc.remote_weeks(self.repo, "origin"), ["2026-W47", "2026-W48"])
+        send.assert_not_called()
 
 
 class ReleaseTickTest(unittest.TestCase):

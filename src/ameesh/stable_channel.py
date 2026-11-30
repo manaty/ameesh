@@ -64,9 +64,11 @@ FIRST_SCOPE = "stable-channel:%s@%s"
 RECHECK_S = 3600.0
 #: #9603: a due week of an open channel still unpublished this long after
 #: `D(W)` is reported to the release recipients, once per week and host
+#: (recorded only once a recipient got it)
 ALERT_AFTER_S = 3600.0
-#: the tick results under which the due week needs nothing more
-SETTLED = ("not-due", "published", "designated", "closed", "awaiting-decision")
+#: the tick results under which the due week needs nothing more (a carried
+#: week is published like a designated one)
+SETTLED = ("not-due", "published", "designated", "carried", "closed", "awaiting-decision")
 #: the fields of a manifest, all required (nullable ones may be null)
 FIELDS = ("schema", "channel", "project", "week", "designated_at", "version", "tag",
           "tag_object", "commit", "repository", "release_url", "carried", "previous",
@@ -518,10 +520,12 @@ def tick(cfg, db, project, *, now: float, rules=None, decision: int | None = Non
 def watch(cfg, db, project, *, now: float, rules=None) -> dict:
     """#9603: the release tick's stable step, run for every semver project.
 
-    Never raises: a failure is the report's `error`. A due week of an open
-    channel (a stable already published, or this host's flag) still not
+    Never raises: a failure is the report's `error`. A due week still not
     published `ALERT_AFTER_S` after `D(W)` is mailed to the release
-    recipients once per week, so a missed stable is never silent."""
+    recipients once per week, so a missed stable is never silent. Only a
+    successful remote reading proves a channel closed: an unknown state
+    (this host never read the remote) is alerted, not presumed closed. The
+    week is marked alerted only once a recipient got the message."""
     try:
         if rules is None:
             rules, _ = rc.compiled_rules(cfg, project.name)
@@ -539,21 +543,25 @@ def watch(cfg, db, project, *, now: float, rules=None) -> dict:
     week, designated = due
     report.setdefault("week", week)
     seen = _seen(cfg, project)
+    flagged = getattr(project, "stable_channel", False)
     if (now - designated < ALERT_AFTER_S or seen.get("alerted") == week
-            or not (getattr(project, "stable_channel", False) or seen.get("open"))):
+            or (not flagged and seen.get("open") is False)):
         return report
+    unknown = not flagged and seen.get("open") is None
     body = ("Canal stable %s : la stable de %s n'est pas publiée %d min après "
-            "D(%s) (%s) : %s. Diagnostic : ameesh release stable designate --project %s ; "
+            "D(%s) (%s) : %s.%s Diagnostic : ameesh release stable designate --project %s ; "
             "une fois la cause corrigée, le tic publie au passage suivant."
             % (project.name, week, int((now - designated) // 60), week,
                iso(designated, rules), report.get("error") or report.get("result"),
-               project.name))
+               " Canal ouvert ou non : inconnu, cet hôte n'a jamais lu le distant."
+               if unknown else "", project.name))
     payload = {"kind": "stable.missing", "project": project.name, "week": week,
                "designated_at": iso(designated, rules), "result": report.get("result"),
-               "error": report.get("error"),
+               "error": report.get("error"), "channel": "unknown" if unknown else "open",
                "host": str(getattr(cfg, "host", "") or "")}
     report["alert"] = rc.send_report(cfg, db, project, body, payload, urgent=True)
-    _write(cfg, project, dict(seen, alerted=week))
+    if any(report["alert"].values()):
+        _write(cfg, project, dict(seen, alerted=week))
     return report
 
 

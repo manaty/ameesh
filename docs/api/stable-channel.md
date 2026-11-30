@@ -44,7 +44,10 @@ publishes the due week, whether or not it carries a local flag. The local
 `awaiting-decision` before the first stable; without it, a project with no
 stable reports `closed`. A due week of an open channel still unpublished one
 hour after `D(W)` is mailed (urgent, `stable.missing`) to the release report
-recipients, once per week and host. A missed stable is never silent.
+recipients, once per week and host, and recorded only once a recipient got
+it. A host that never read the remote treats the channel as unknown, not
+closed, and alerts too. A carried week is a published week. A missed stable
+is never silent.
 
 `ameesh release stable designate --project ameesh` prints the due week's
 designation, including each refused tag and its reason. It publishes nothing.
