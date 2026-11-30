@@ -747,8 +747,13 @@ def _designation(events: list[dict], ident: int, freeze_id: int) -> dict:
                        for row in payload.get("authors") or ()
                        if isinstance(row, dict) and row.get("family")}
             required = payload.get("required")
-            if not isinstance(required, int) or required < 0:
-                required = len(seats)
+            if (type(required) is not int or required < 0
+                    or (required == 0 and seats)):
+                required = len(seats) if seats else None
+            if required is None:
+                need.update(required=None, seats=[], author_families=authors,
+                            why="designation without required or seats", mark=True)
+                continue
             need.update(required=required, seats=seats,
                         author_families=authors, why="designation", mark=True)
             continue
@@ -868,15 +873,15 @@ def check_milestones(lots: list[dict], milestones: list[dict],
         for row in ok_verdicts:
             actor = str(row.get("actor") or "")
             seat = seats.get(actor)
+            family = (seat or {}).get("family") or _family(families, actor)
+            if not family or family in author_families:
+                continue        # famille auteur : exclue de la couverture
+            reviewer_families.add(family)
             if seat is not None:
                 covered += 1
-            family = (seat or {}).get("family") or _family(families, actor)
-            if family:
-                reviewer_families.add(family)
-        independent = any(family not in author_families
-                          for family in reviewer_families)
-        proven = (len(reviewer_families) >= required
-                  and independent
+        proven = (bool(need["mark"])
+                  and bool(author_families)
+                  and len(reviewer_families) >= required
                   and (not seats or covered >= required))
         if proven:
             continue
@@ -886,17 +891,15 @@ def check_milestones(lots: list[dict], milestones: list[dict],
             why = "no ok verdict on the frozen head"
         elif not need["mark"]:
             why = "no designation mark"
-        elif not reviewer_families:
-            why = "reviewer family unknown"
         elif not author_families:
             why = "author family unknown"
-        elif not independent:
-            why = "no reviewer from another family"
+        elif not reviewer_families:
+            why = "no reviewer family other than the author family"
         elif seats and covered < required:
             why = "%d designated seat(s) covered, %d required" % (covered, required)
         else:
-            why = ("%d distinct reviewer famil(ies), %d required"
-                   % (len(reviewer_families), required))
+            why = ("%d distinct reviewer famil(ies) other than the author family, "
+                   "%d required" % (len(reviewer_families), required))
         warnings.append("#%d « %s »: no proven quorum after %s (%s); no validated "
                         "event" % (ident, str(lot.get("title") or "")[:60],
                                    _iso(last_freeze), why))

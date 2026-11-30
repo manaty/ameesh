@@ -565,11 +565,12 @@ class QuorumCheckTest(unittest.TestCase):
                 "at_ts": epoch("2026-11-29T07:00:00Z"), "actor": actor,
                 "verdict": verdict, "note": "avis"}
 
-    def designation(self, required, seats, freeze_id=7):
+    def designation(self, required, seats, freeze_id=7, authors=True):
         payload = {"state": "designated", "required": required,
                    "reviewers": [{"name": name, "family": family}
-                                 for name, family in seats],
-                   "authors": [{"name": "dev", "family": "deepseek"}]}
+                                 for name, family in seats]}
+        if authors:
+            payload["authors"] = [{"name": "dev", "family": "deepseek"}]
         return {"id": 10, "work_item_id": 8600, "state": "qa",
                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
                 "note": "review-designation:8600:%d: %s"
@@ -616,6 +617,48 @@ class QuorumCheckTest(unittest.TestCase):
             [self.designation(1, [("a", "codex")])], self.SINCE)
         self.assertEqual(check.state, "warn")
         self.assertIn("no ok verdict on the frozen head", "\n".join(check.details))
+
+    def test_a_known_reviewer_family_does_not_prove_a_missing_designation(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")], [],
+            self.SINCE, {"a": "codex"})
+        self.assertEqual(check.state, "warn")
+        self.assertIn("no designation mark", "\n".join(check.details))
+
+    def test_an_empty_designation_is_not_no_review(self):
+        event = {"id": 12, "work_item_id": 8600, "state": "qa",
+                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
+                 "note": "review-designation:8600:7: "
+                         + json.dumps({"reviewers": []})}
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged()], [event], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("no proven quorum", "\n".join(check.details))
+
+    def test_two_reviews_need_two_families_other_than_the_author(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a"),
+                           self.verdict("b")],
+            [self.designation(2, [("a", "deepseek"), ("b", "codex")])],
+            self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("1 designated seat(s) covered, 2 required",
+                      "\n".join(check.details))
+
+    def test_a_reviewer_from_the_author_family_alone_is_not_enough(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
+            [self.designation(1, [("a", "deepseek")])], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("no reviewer family other than the author family",
+                      "\n".join(check.details))
+
+    def test_a_missing_author_family_is_not_proven(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
+            [self.designation(1, [("a", "codex")], authors=False)], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("author family unknown", "\n".join(check.details))
 
     def test_a_review_not_required_mark_closes_the_check(self):
         event = {"id": 11, "work_item_id": 8600, "state": "qa",
