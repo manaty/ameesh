@@ -9,6 +9,12 @@ La règle est celle de `host_lifecycle` : un hôte ne reçoit un job d'offload q
 si sa ligne est `available` avec ses prises ouvertes (ligne absente : jamais
 retiré). Elle est lue avant l'instantané, par le client (`ameesh offload`) et
 par les deux choix automatiques (composeur de paquets, prévalidation #8537).
+
+#8553 N (auditeur), suite du lot : le cancel invité est borné et relancé
+(`GuestCancelTest`) — une VM qui ignore une demande ne laisse pas le job
+vivre au-delà de son bail ; et un drain qui rencontre un client ancien tenant
+le verrou partagé pendant tout son job est différé avec une cause lisible
+(`GuestLeaseStorageTest`), jamais un `lock_timeout` brut (rollout mixte).
 """
 from __future__ import annotations
 
@@ -98,6 +104,126 @@ class LeaseWatchdogTest(unittest.TestCase):
         req = offload_shell.parse_run(
             ["repo", "a" * 40, "--lease-ttl", "45", "--", "true"])
         self.assertEqual(req["lease_ttl"], 45)
+
+
+class GuestCancelTest(unittest.TestCase):
+    """#8553 N (auditeur) : un cancel ignoré par la VM ne doit pas laisser le
+    job vivant au-delà du bail ; la relance est bornée et tient dans la
+    fenêtre de preuve."""
+
+    def guard(self, remote):
+        return offload._GuestAdmission(HOST, remote=remote, state={"job": "j1"})
+
+    def test_a_cancel_the_vm_ignores_is_retried(self):
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.side_effect = [False, False, True]
+        with mock.patch.object(offload, "GUEST_CANCEL_RETRY_S", 0):
+            self.guard(remote).cancel_job()
+        self.assertEqual(remote.cancel.call_count, 3)
+        remote.cancel.assert_called_with(
+            "j1", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
+
+    def test_a_cancel_error_is_retried_not_fatal(self):
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.side_effect = [offload.OffloadError("ssh perdu"), True]
+        with mock.patch.object(offload, "GUEST_CANCEL_RETRY_S", 0):
+            self.guard(remote).cancel_job()
+        self.assertEqual(remote.cancel.call_count, 2)
+
+    def test_the_cancel_attempts_are_bounded(self):
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.return_value = False
+        with mock.patch.object(offload, "GUEST_CANCEL_RETRY_S", 0):
+            self.guard(remote).cancel_job()
+        self.assertEqual(remote.cancel.call_count, offload.GUEST_CANCEL_ATTEMPTS)
+
+    def test_the_cancel_is_sent_once_per_loss(self):
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.return_value = True
+        guard = self.guard(remote)
+        guard.cancel_job()
+        guard.cancel_job()
+        remote.cancel.assert_called_once_with(
+            "j1", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
+
+    def test_an_unacknowledged_cancel_keeps_the_lease_until_expiry(self):
+        # #8553 B (cx2) : un cancel refusé (ou dont la fenêtre s'est fermée)
+        # ne prouve pas l'arrêt ; le bail n'est pas rendu, il expire de
+        # lui-même après le watchdog du prêteur, donc un drain ne peut pas
+        # chevaucher le job.
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.return_value = False
+        guard = self.guard(remote)
+        guard.admitted = True
+        guard.state["session_started"] = True
+        with mock.patch.object(offload, "GUEST_CANCEL_RETRY_S", 0), \
+                mock.patch.object(offload, "_guest_call") as call, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(guard.cancel_job())
+            guard.__exit__(None, None, None)
+        call.assert_not_called()
+        self.assertIn("lease kept", err.getvalue())
+
+    def test_an_acknowledged_cancel_does_not_prove_the_stop(self):
+        # #8553 B (cx2) #49546 : la VM acquitte le cancel après le seul
+        # SIGTERM, sans attendre la fin du job ; le bail reste donc gardé.
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.return_value = True
+        guard = self.guard(remote)
+        guard.admitted = True
+        guard.state["session_started"] = True
+        with mock.patch.object(offload, "_guest_call") as call, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(guard.cancel_job())
+            guard.__exit__(None, None, None)
+        call.assert_not_called()
+        self.assertIn("lease kept", err.getvalue())
+
+    def test_an_authenticated_result_hands_the_lease_back(self):
+        # seul un résultat (émis après la fin du job) prouve l'arrêt.
+        guard = self.guard(mock.Mock())
+        guard.admitted = True
+        guard.state.update(session_started=True, result_seen=True)
+        with mock.patch.object(offload, "_guest_call") as call:
+            guard.__exit__(None, None, None)
+        call.assert_called_once()
+
+    def test_no_session_started_hands_the_lease_back(self):
+        guard = self.guard(mock.Mock())
+        guard.admitted = True
+        with mock.patch.object(offload, "_guest_call") as call:
+            guard.__exit__(None, None, None)
+        call.assert_called_once()
+
+    def test_the_vm_answer_is_the_acknowledgement(self):
+        remote = offload.Remote(HOST)
+        refused = subprocess.CompletedProcess([], 2, b"", b"no job")
+        with mock.patch.object(remote, "call", return_value=refused), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(remote.cancel("j1"))
+        self.assertIn("refused", err.getvalue())
+        accepted = subprocess.CompletedProcess([], 0, b"cancelled j1\n", b"")
+        with mock.patch.object(remote, "call", return_value=accepted):
+            self.assertTrue(remote.cancel("j1"))
+
+    def test_the_retry_plan_fits_before_the_lease_expires(self):
+        self.assertLessEqual(
+            offload.GUEST_CANCEL_ATTEMPTS * offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S
+            + (offload.GUEST_CANCEL_ATTEMPTS - 1) * offload.GUEST_CANCEL_RETRY_S,
+            offload.GUEST_CANCEL_TIMEOUT_S)
+        self.assertLess(offload.GUEST_UNPROVEN_S + offload.GUEST_CANCEL_TIMEOUT_S,
+                        offload.GUEST_LEASE_TTL_S)
+        # #8553 B (cx2) #49547 : le watchdog du prêteur compte depuis le
+        # dernier battement, arrêté à la perte (détectée après UNPROVEN) ; il
+        # arrête le job avant l'expiration du bail gardé.
+        self.assertLess(offload.GUEST_UNPROVEN_S + offload.GUEST_WATCHDOG_S,
+                        offload.GUEST_LEASE_TTL_S)
 
 
 class LifecycleReadTest(unittest.TestCase):
@@ -396,7 +522,7 @@ class GuestAdmissionTest(unittest.TestCase):
             self.assertTrue(self.wait_lost(guard))
             self.assertEqual(guard.lost_reason, "lease lost")
         remote.cancel.assert_called_once_with(
-            "j1", timeout=offload.GUEST_CANCEL_TIMEOUT_S)
+            "j1", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
 
     def test_a_short_outage_keeps_the_job(self):
         remote = mock.Mock()
@@ -429,7 +555,7 @@ class GuestAdmissionTest(unittest.TestCase):
             self.assertTrue(guard.lost)
             self.assertIn("base injoignable", guard.lost_reason)
         remote.cancel.assert_called_once_with(
-            "j1", timeout=offload.GUEST_CANCEL_TIMEOUT_S)
+            "j1", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
 
     def test_a_stuck_renewal_is_still_lost_for_the_job_loop(self):
         # le fil de renouvellement bloqué ne garde pas le job : `lost` se lit
@@ -750,6 +876,29 @@ class GuestLeaseStorageTest(_LeaseBench):
         self.assertEqual(self.api.guest_renew(self.HOST, self.token(1), ttl_s=60),
                          "lost")
 
+    def test_an_old_client_holding_the_shared_lock_defers_readably(self):
+        # #8553 N: pendant un rollout mixte, un client ancien tient le verrou
+        # partagé pendant tout son job ; le drain ne doit pas échouer en
+        # lock_timeout mais être différé, avec une cause lisible.
+        holder = db_mod.connect(self.cfg)
+        self.addCleanup(holder.close)
+        with holder.transaction() as lock_tx:
+            lock_tx.query(
+                "SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock_shared("
+                "hashtextextended(%s,0))) AS l",
+                (host_lifecycle.guest_lock_key(self.HOST),))
+            with mock.patch.object(host_lifecycle, "GUEST_LOCK_TIMEOUT", "150ms"):
+                with self.assertRaises(host_lifecycle.GuestDrainDeferred) as caught:
+                    self.api.drain(self.HOST, actor="test")
+        self.assertNotIsInstance(caught.exception, db_mod.DbError)
+        self.assertIn("mixed rollout", str(caught.exception))
+        self.assertIn(self.HOST, str(caught.exception))
+        self.assertTrue(self.pending(), "le marqueur ferme les admissions")
+        # le verrou se libère : le drain suivant passe et efface le marqueur
+        row = self.api.drain(self.HOST, actor="test")
+        self.assertEqual(row["mode"], "draining")
+        self.assertFalse(self.pending())
+
     def test_the_cli_says_deferred_without_a_database_error(self):
         self.assertEqual(self.api.guest_admit(self.HOST, self.token(1), ttl_s=60), "")
         with mock.patch.object(host_lifecycle, "drain",
@@ -844,7 +993,7 @@ class GuestAdmissionWitnessTest(_LeaseBench):
                 guard.__exit__(None, None, None)
         self.assertEqual(guard.lost_reason, "lease lost")
         remote.cancel.assert_called_once_with(
-            "j-witness", timeout=offload.GUEST_CANCEL_TIMEOUT_S)
+            "j-witness", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
 
     def test_a_lost_database_cancels_the_job_before_the_drain_can_pass(self):
         # cx2 (#48159) : la base devient injoignable pour le client pendant le
@@ -853,7 +1002,7 @@ class GuestAdmissionWitnessTest(_LeaseBench):
         # l'expiration du bail, donc après l'annulation.
         order = []
         remote = mock.Mock()
-        remote.cancel.side_effect = lambda *_a, **_k: order.append("cancel")
+        remote.cancel.side_effect = lambda *_a, **_k: (order.append("cancel"), True)[1]
         guard = offload._GuestAdmission(self.HOST, remote=remote,
                                         state={"job": "j-witness"})
         # port 9 : refusé à la connexion, comme une base tombée
@@ -1057,7 +1206,59 @@ class RunRemoteGuardTest(unittest.TestCase):
             self.assertEqual(result["outcome"], "guard-lost")
             self.assertIn("lease lost", result["reason"])
             remote.cancel.assert_called_once_with(
-                "j1", timeout=offload.GUEST_CANCEL_TIMEOUT_S)
+                "j1", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
+
+    def test_the_lender_watchdog_is_armed_before_the_bounded_cancel(self):
+        # #49547 : le watchdog du prêteur compte depuis le dernier battement.
+        # S'il continuait pendant les 30 s de cancel, il expirerait après le
+        # bail gardé ; il est arrêté avant les tentatives.
+        order = []
+        nonce = "0123456789abcdef" * 2
+
+        class Beat:
+            def __init__(self, proc):
+                self.proc = proc
+
+            def start(self):
+                return self
+
+            def stop(self):
+                order.append("beat-stop")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "fake-ssh")
+            with open(script, "w") as fh:
+                fh.write("#!/bin/sh\n"
+                         "printf 'ameesh-offload: %s session\\n' %s >&2\n"
+                         "printf 'ameesh-offload: %s job j1\\n' %s >&2\n"
+                         "exec sleep 30\n" % (nonce, nonce, nonce, nonce))
+            os.chmod(script, 0o755)
+            remote = mock.Mock()
+            remote.host = "vm"
+            remote.argv.return_value = ["/bin/sh", script]
+            remote.cancel = mock.Mock(return_value=True)
+            job_state: dict = {}
+            guard = offload._GuestAdmission("vm", remote=remote, state=job_state)
+            real_cancel = guard.cancel_job
+
+            def cancel(**kwargs):
+                order.append("cancel")
+                return real_cancel(**kwargs)
+
+            guard.cancel_job = cancel
+
+            def flip():
+                time.sleep(0.2)
+                guard.lost_reason = "lease lost"
+                guard._lost = True
+
+            threading.Thread(target=flip, daemon=True).start()
+            with mock.patch.object(offload, "_LeaseBeat", Beat):
+                _rc, result, _job = offload.run_remote(
+                    remote, ["run"], guard=guard, job_state=job_state,
+                    lease_ttl=offload.GUEST_WATCHDOG_S)
+        self.assertEqual(result["outcome"], "guard-lost")
+        self.assertLess(order.index("beat-stop"), order.index("cancel"), order)
 
     def test_a_result_that_arrived_first_stands(self):
         # le job a fini avant la perte : son résultat n'est pas réécrit. Le
@@ -1092,6 +1293,10 @@ class RunRemoteGuardTest(unittest.TestCase):
             _rc, result, _job = offload.run_remote(
                 remote, ["run"], guard=guard, job_state={})
         self.assertEqual(result["outcome"], "done")
+        # #49546 : le résultat authentifié est la preuve de fin que
+        # l'admission lit pour rendre le bail ; la session, elle, a démarré.
+        self.assertTrue(guard.state.get("session_started"))
+        self.assertTrue(guard.state.get("result_seen"))
 
     def test_a_lease_lost_before_the_start_starts_no_job(self):
         # #49311 : le client a été suspendu après l'admission ; au réveil, le
