@@ -58,10 +58,14 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
    pending_spend   put set_model set_resident_usage get clear
                    (Postgres optional: put_get clear_if)
    turn_costs      last_reading insert spent ledger correct last_before first_after
-   mailbox         send unread unread_active unread_priority unread_urgent get
+   mailbox         send unread unread_active unread_priority unread_probe unread_urgent get
                    mark_delivered reserve deliver release unread_counts history
                    pending_recipients pending_recipients_sorted unread_total
                    dead_letters forward
+   host_lifecycle  get listing claims_open return_probe drain undrain
+                   begin_transition finish_transition wait_transition
+                   open_claims close_claims note_return_request reopen_return
+                   transition_journal claim_release_scan
    wakeups         subscribe notify
    keys            info register revoke registered
    approvals       create get recent candidates consume
@@ -2137,7 +2141,12 @@ class Mailbox(Domain):
         Postgres la sert ainsi ; un exécuteur médié la lit par le contrat
         1.19 (`mailbox.unread_probe`). Un serveur d'avant cette version la
         refuse (`NotSupportedRemotely`) : l'appelant (`mail.unread_probe`)
-        retombe sur la page active admise, filtrée sur la même marque."""
+        retombe sur la page active admise, filtrée sur la même marque.
+
+        `since` (requis par le contrat, comme `unread_priority`) ne sert
+        qu'au repli de l'interface sur la page active : la lecture exacte
+        ne s'y borne délibérément pas, pour qu'un nonce plus ancien que le
+        début du jour ne puisse pas être masqué."""
 
     def review_notice_head(self, sender: str, recipient: str, lot: int) -> str:
         """#8118 : tête gelée dont la demande de relecture attend livraison.

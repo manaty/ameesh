@@ -699,8 +699,12 @@ class PorteeTest(ServeurExecTest):
             ids = [m["id"] for m in got.body["value"]]
             self.assertEqual(len(ids), 200, got.body)
             self.assertIn(probe, ids, got.body)
-            self.assertFalse([i for i in ids if i != probe
-                              and i <= 200], got.body)
+            # Les 200 actifs ordinaires ne sont pas la lecture de sonde :
+            # la borne se vérifie sur le contenu, pas sur des ids supposés
+            # repartir de 1 (la séquence de la table ne le garantit pas).
+            self.assertFalse([m for m in got.body["value"]
+                              if str(m.get("body") or "").startswith("stock ")],
+                             got.body)
         bad = self.op("mailbox.unread_probe", ["inge-front", -1],
                       {"since": since})
         self.assertEqual(bad.body["error"], "bad_args", bad.body)

@@ -7402,6 +7402,23 @@ class AgentWorker(threading.Thread):
         # sonde bornée ; reprise d'elle-même quand le compte repasse `ok`.
         if not self.credits_ready():
             return None
+        # #8552 : sonde d'un retour prises fermées — seul son courrier de
+        # sonde ouvre un tour. Les autres messages restent non lus jusqu'à la
+        # réouverture des prises, et aucun tour (courrier ordinaire, humain,
+        # suite ou consigne) ne se tient avant l'accusé `VM-PROBE-ACK`. Sans
+        # cette garde, un courrier actif déposé avant le nonce de santé
+        # ouvrait un long tour et le retour expirait (« health deadline
+        # passed ») alors que l'hôte et le runner étaient sains.
+        # La fenêtre se lit AVANT `continuity` : une bascule de compte due
+        # lancerait sinon le résumé de rotation sous l'ancien compte dans la
+        # fenêtre, avant le nonce — le même défaut qu'un courrier ordinaire.
+        if self.probe_return_window():
+            probes = self._live_mail(mail.unread_probe(self.db, self.name))
+            if not probes:
+                return None
+            self.nudged = False
+            self._reprise_attach = False
+            return self._courrier_spec("mail", probes)
         # L30 : session ouverte sous un autre compte et non reprenable → résumé
         # sous l'ancien compte, avant de consommer quoi que ce soit (jamais en
         # plein tour).
@@ -7410,20 +7427,6 @@ class AgentWorker(threading.Thread):
         # `verified`, et le premier tour cible est celui de la consigne
         if not self._conversation_move_open() and not account_turn.continuity(self):
             return None  # #389 r2 : rotation requise mais annulée, rien consommé
-        # #8552 : sonde d'un retour prises fermées — seul son courrier de
-        # sonde ouvre un tour. Les autres messages restent non lus jusqu'à la
-        # réouverture des prises, et aucun tour (courrier ordinaire, humain,
-        # suite ou consigne) ne se tient avant l'accusé `VM-PROBE-ACK`. Sans
-        # cette garde, un courrier actif déposé avant le nonce de santé
-        # ouvrait un long tour et le retour expirait (« health deadline
-        # passed ») alors que l'hôte et le runner étaient sains.
-        if self.probe_return_window():
-            probes = self._live_mail(mail.unread_probe(self.db, self.name))
-            if not probes:
-                return None
-            self.nudged = False
-            self._reprise_attach = False
-            return self._courrier_spec("mail", probes)
         # #811 (B1/R3) : un urgent d'un lot retenu attend comme les autres, et
         # le préfixe retenu ne le masque plus ; les messages primaires passent.
         from . import lot_workdir

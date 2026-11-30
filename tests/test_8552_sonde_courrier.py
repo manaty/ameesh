@@ -26,7 +26,7 @@ from unittest import mock
 from tests.support import PgTestCase
 from tests.test_5925_vm_adapter import policy
 from . import exec_fake
-from ameesh import mail, registry, storage, vm_adapter as vm
+from ameesh import accounts, mail, registry, storage, vm_adapter as vm
 from ameesh.mediated_executor import contract as C
 from ameesh.runner import AgentWorker, Runner
 from ameesh.storage.postgres.vm_adapter import Queue
@@ -197,6 +197,52 @@ class ProbeTurnSelectionTest(ProbeMailBase):
         self.assertIsNotNone(spec)
         self.assertIn(ordinary, spec['ids'])
 
+    def test_a_pending_account_change_does_not_rotate_before_the_probe(self):
+        # Une bascule de compte est due (session ouverte sous `primaire`,
+        # compte choisi `secondaire`) et du courrier ordinaire attend :
+        # sans la garde, `continuity` lancerait le résumé de rotation sous
+        # l'ancien compte dans la fenêtre, avant le nonce, et le retour
+        # expirerait (« health deadline passed »).
+        ordinary = self.ordinary()
+        self.returning()
+        _runner, worker = self.worker()
+        registry.set_session_account(self.db, PROBE, 'primaire')
+        worker.agent = registry.get(self.db, PROBE)
+        comptes = []
+        for nom in ('primaire', 'secondaire'):
+            chemin = os.path.join(self.tmp, 'compte-' + nom)
+            os.makedirs(chemin, mode=0o700, exist_ok=True)
+            with open(os.path.join(chemin, '.credentials.json'), 'w',
+                      encoding='utf-8'):
+                pass
+            comptes.append(accounts.Profile(harness='claude', name=nom,
+                                            path=chemin,
+                                            check_credentials=False))
+        items = comptes
+        with mock.patch('ameesh.account_turn.accounts.profiles',
+                        return_value=items), \
+                mock.patch('ameesh.account_turn.for_turn',
+                           return_value=items[1]), \
+                mock.patch('ameesh.account_turn.accounts.session_portable',
+                           return_value=False), \
+                mock.patch.object(worker, 'current_session',
+                                  return_value='sess-1'), \
+                mock.patch('ameesh.account_turn.rotate',
+                           return_value=False) as rotate:
+            # Fenêtre ouverte : aucun tour, aucune rotation.
+            self.assertIsNone(worker.pick())
+            rotate.assert_not_called()
+            # Seul le courrier de sonde est servi, toujours sans rotation.
+            probe = self.probe()
+            spec = worker.pick()
+            self.assertEqual(spec['ids'], [probe])
+            rotate.assert_not_called()
+            # Témoin de la bascule en attente : hors fenêtre, elle est due.
+            self.open_claims()
+            self.assertIsNone(worker.pick())
+            rotate.assert_called_once()
+        self.assertIn(ordinary, self.unread_ids())
+
     def test_the_read_is_the_named_probe_not_the_whole_host(self):
         self.returning()
         _runner, worker = self.worker()
@@ -336,7 +382,7 @@ class ReturnProbeContractTest(unittest.TestCase):
 
 
 class MediatedProbeTest(unittest.TestCase):
-    """Témoin médié : courrier prioritaire préexistant, aucun tour non-sonde."""
+    """Témoin médié : fenêtre, lecture exacte et choix du tour par le contrat."""
 
     def worker(self, value):
         transport = exec_fake.GoldenTransport()
@@ -345,6 +391,33 @@ class MediatedProbeTest(unittest.TestCase):
         threading.Thread.__init__(worker, name=PROBE)
         worker.db = exec_fake.make_db(transport)
         worker.runner = SimpleNamespace(host=HOST, mediated=True)
+        return worker, transport
+
+    def picking_worker(self):
+        """Un worker médié réduit au choix du tour (aucune base réelle)."""
+        worker, transport = self.worker(PROBE)
+        worker.runner = SimpleNamespace(
+            host=HOST, mediated=True, gate_holds=lambda: False,
+            host_pressure=lambda: None,
+            pressure_holds_turn=lambda *args: False)
+        worker._session_en_attente = None
+        worker._attach_pending = lambda: False
+        worker.maybe_relocate = lambda spec: False
+        worker.budget_ok = lambda: True
+        worker.host_ready = lambda: True
+        worker.workdir_ready = lambda: True
+        worker.auth_ready = lambda: True
+        worker.credits_ready = lambda: True
+        worker._conversation_move_open = lambda: False
+        worker._courrier_spec = lambda kind, messages: {
+            'kind': kind, 'ids': [int(m['id']) for m in messages]}
+        worker.turn_lot = lambda spec: None
+        worker._lot_workdir_blocked = lambda lot: False
+        worker._reservation_fits = lambda lot: True
+        worker._credits_claim = lambda: True
+        transport.responder.script['agents.get'] = {
+            'name': PROBE, 'harness': 'claude', 'status': 'idle'}
+        transport.responder.script['agents.resolve_name'] = PROBE
         return worker, transport
 
     def test_the_mediated_runner_reads_the_probe_window(self):
@@ -377,6 +450,25 @@ class MediatedProbeTest(unittest.TestCase):
         rows = mail.unread_probe(exec_fake.make_db(transport), PROBE)
         self.assertEqual([int(row['id']) for row in rows], [2])
         self.assertEqual(transport.ops()[-1], 'mailbox.unread_probe')
+
+    def test_pick_serves_only_the_probe_despite_waiting_priority_mail(self):
+        # Courrier prioritaire déjà déposé (le cas du 29/11) : la garde de
+        # fenêtre passe par le contrat et ne lit jamais le courrier ordinaire.
+        worker, transport = self.picking_worker()
+        transport.responder.script['mailbox.unread_probe'] = []
+        transport.responder.script['mailbox.unread_priority'] = [
+            {'id': 1, 'body': 'relance du pilote',
+             'payload': {'priority': True}}]
+        self.assertIsNone(worker.pick())
+        self.assertNotIn('mailbox.unread_priority', transport.ops())
+        # Le nonce est déposé : seul son courrier ouvre le tour.
+        transport.responder.script['mailbox.unread_probe'] = [
+            {'id': 2, 'body': 'VM return health probe',
+             'payload': probe_payload()}]
+        spec = worker.pick()
+        self.assertEqual(spec['ids'], [2])
+        self.assertEqual(spec['kind'], 'mail')
+        self.assertNotIn('mailbox.unread_priority', transport.ops())
 
     def test_an_old_server_falls_back_to_the_active_page(self):
         transport = exec_fake.GoldenTransport()
