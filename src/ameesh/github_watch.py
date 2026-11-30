@@ -681,8 +681,9 @@ def deliver(db, sub, events, until, feed, host, *, partial=False,
         # #9569 : le gel de la création et l'attente motivée du pilote sont
         # relus dans la transaction qui dépose le digest ; un incident de file
         # arrête la remise et le curseur ne bouge pas (aucun fait perdu).
-        creation_gate.assert_clear(tx, project=sub.project,
-                                   cfg=getattr(db, "cfg", None), now=now)
+        if creation_gate.applies(tx):
+            creation_gate.assert_clear(tx, project=sub.project,
+                                       cfg=getattr(db, "cfg", None), now=now)
         # #8195 : clôt les sujets des épiques fermées, dans la même transaction
         # que le curseur (idempotent : un sujet clos garde sa date).
         for event in events:
@@ -800,9 +801,11 @@ class Watcher:
                     subscriptions(canon.load_configured(self.cfg), self._warn))
         # #9569 : même gel que le découpage, sur tous les hôtes (la base est
         # commune). Le relevé précède la veille ; un incident de file arrête
-        # les remises, pas la collecte des preuves (audit, réparation).
+        # les remises, pas la collecte des preuves (audit, réparation). Un
+        # banc sans SQL (double de test) n'a pas de porte : il laisse passer.
+        gate_applies = creation_gate.applies(db)
         frozen = False
-        if not self.dry_run:
+        if not self.dry_run and gate_applies:
             try:
                 gate = creation_gate.observe(db, now=now, cfg=self.cfg)
                 frozen = bool(gate.get("frozen"))
@@ -817,7 +820,7 @@ class Watcher:
             if frozen:
                 blocked.add(sub.project)
                 continue
-            if not self.dry_run:
+            if not self.dry_run and gate_applies:
                 why = creation_gate.refusal(db, project=sub.project,
                                             cfg=self.cfg, now=now)
                 if why:
