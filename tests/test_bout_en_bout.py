@@ -261,7 +261,7 @@ class BoutEnBoutTest(PgTestCase):
                           report["authenticators"]["branch"]),
                          ("synced", "bootstrap", "origin/main"))
         self.assertEqual({a["agent"]: a["action"] for a in report["actions"]},
-                         {"orchestre": "créé", "relecteur": "créé"})
+                         {"orchestre": "créé", "relecteur": "créé", "ouvrier": "réinscrit"})
         for name, harness in (("orchestre", "claude"), ("relecteur", "codex")):
             row = registry.get(self.db, name)
             self.assertEqual((row["host"], row["harness"], row["responsible"], row["team"],
@@ -269,13 +269,14 @@ class BoutEnBoutTest(PgTestCase):
                              (HOST, harness, ALICE, PROJECT, self.travail[name], "idle"))
             self.assertEqual(row["canon_ref"],
                              "canon:agents/%s.md@%s" % (name, self.commit))
-        self.assertIsNone(registry.get(self.db, "ouvrier"))     # placé sur le banc
+        # #9570 : placé sur le banc, son identité y est réinscrite, non réclamable
+        self.assertEqual(registry.get(self.db, "ouvrier")["host"], "banc")
         if self.has_placement_column():
             # L3 fusionné : le verdict de placement est écrit par canon sync (C4)
             rows = {r["name"]: r for r in self.db.query(
                 "SELECT name, placement_ok FROM agent_registry ORDER BY name")}
             self.assertEqual({n: r["placement_ok"] for n, r in rows.items()},
-                             {"orchestre": True, "relecteur": True})
+                             {"orchestre": True, "relecteur": True, "ouvrier": False})
         proc = self.run_mesh("canon", "check")
         self.assertIn("registry  : ok for %s" % HOST, proc.stdout)
 

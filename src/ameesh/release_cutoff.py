@@ -1431,11 +1431,26 @@ def canonical_handoff(cfg, db, name: str) -> str:
         except DbError as exc:
             raise TransientReleaseError("release staging_handoff unreadable: %s" % exc) from exc
         if known is None:
+            # #9570 : une identité du canon momentanément absente du registre
+            # (poste de son hôte éteint après un vidage) n'est pas un nom
+            # inconnu : le lot d'attestation et le rapport l'attendent.
+            from . import canon_sync
+            declared = canon_sync.declared_identity(_configured_canons(cfg), canonical, db)
+            if declared:
+                return declared
             raise ReleaseError(
                 "release.projects.staging_handoff: %r is not a registered agent; the "
                 "attestation author and the report recipient must be one known agent"
                 % name)
     return canonical
+
+
+def _configured_canons(cfg) -> list:
+    """The configured canons, or [] when unreadable (never raises)."""
+    try:
+        return canon_mod.load_configured(cfg) if cfg is not None else []
+    except Exception:  # noqa: BLE001 - an unreadable canon declares nobody
+        return []
 
 
 def child_credentials(project) -> frozenset[str]:

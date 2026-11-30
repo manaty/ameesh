@@ -118,7 +118,7 @@ ACTION_LABELS = {
     "créé": "created", "mis à jour": "updated", "inchangé": "unchanged",
     "conflit": "conflict", "laissé": "left", "déplacé": "moved",
     "réintégré": "revived", "arrêté": "stopped", "arrêt demandé": "stop requested",
-    "hors canon": "off canon",
+    "hors canon": "off canon", "réinscrit": "re-registered",
 }
 
 
