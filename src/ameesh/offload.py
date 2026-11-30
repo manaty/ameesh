@@ -357,12 +357,14 @@ class _GuestAdmission:
     (connection lost, database down) is retried, and past
     [`GUEST_UNPROVEN_S`] without proof the job is cancelled too. `lost` is
     also read by [`run_remote`]'s loop, so a stuck renewal thread does not
-    keep the job alive. `__exit__` hands the lease back only when the stop is
-    proven: the run returned a result (no cancel was needed), or the VM
-    acknowledged the cancel; otherwise the lease is kept and expires by
-    itself, after the lender's watchdog ([`GUEST_WATCHDOG_S`]) has stopped the
-    job and before the lease TTL — so a drain never overlaps a guest job the
-    VM may still be running (#8553 B de cx2).
+    keep the job alive. `__exit__` hands the lease back only on a proof that
+    the job ended — an authenticated result, or no session at all; a cancel,
+    even acknowledged, is not one (the VM sends SIGTERM and returns without
+    waiting). Otherwise the lease is kept and expires by itself, after the
+    lender's watchdog ([`GUEST_WATCHDOG_S`], counted from the beat stopped at
+    the loss) has stopped the job and before the lease TTL — so a drain never
+    overlaps a guest job the VM may still be running (#8553 B de cx2,
+    #49546/#49547).
     """
 
     def __init__(self, host: str, *, remote=None, state: dict | None = None):
@@ -457,17 +459,21 @@ class _GuestAdmission:
             thread.join(timeout=LIFECYCLE_CONNECT_TIMEOUT_S + 2 * GUEST_RENEW_S)
         if not self.admitted:
             return
-        if self.state.get("cancel_sent") and not self.state.get("cancel_acked"):
-            # #8553 B (cx2): the stop is not proven (cancel refused, window
-            # closed, attempts still running). Hand nothing back: the lease
-            # expires by itself after GUEST_LEASE_TTL_S, past the lender's
-            # watchdog (GUEST_WATCHDOG_S) that stops the shell's job, so a
-            # drain cannot overlap a job that may still be alive.
-            _note("%s: cancel of job %s not acknowledged; lease kept until it"
-                  " expires" % (self.host, self.state.get("job") or "?"))
+        if self.state.get("result_seen") or not self.state.get("session_started"):
+            # a result proves the job ended (it is emitted after the run); no
+            # session started means no guest job either. Both are safe to
+            # hand back.
+            _guest_call(lambda api: (api.guest_release(self.host, self.token)
+                                     and ""))
             return
-        _guest_call(lambda api: (api.guest_release(self.host, self.token)
-                                 and ""))
+        # #8553 B de cx2 (#49546/#49547): a cancel, even acknowledged, is not
+        # a proof of stop (the VM writes the marker and sends SIGTERM without
+        # waiting), and the job id may never have arrived. Keep the lease: it
+        # expires after GUEST_LEASE_TTL_S, while the lender's watchdog
+        # (GUEST_WATCHDOG_S, counted from the beat stopped at the loss) stops
+        # the shell's job first — so a drain cannot overlap a live job.
+        _note("%s: no result proving the end of job %s; lease kept until it"
+              " expires" % (self.host, self.state.get("job") or "?"))
 
 
 def _git(repo: str, *args: str, env: dict | None = None, input: str | None = None,
@@ -752,6 +758,11 @@ def run_remote(remote: Remote, words: list[str], *,
     proc = subprocess.Popen(remote.argv(*words),
                             stdin=subprocess.PIPE if lease_ttl else subprocess.DEVNULL,
                             stderr=subprocess.PIPE)
+    if guard is not None:
+        # from here a guest job may exist even if its id never reaches us: the
+        # lease is only handed back on a result proving the end (#8553 B de
+        # cx2, #49546)
+        guard.state["session_started"] = True
     beat = _LeaseBeat(proc).start() if lease_ttl else None
     state: dict = {"job": None, "result": None, "timed_out": False}
 
@@ -786,6 +797,9 @@ def run_remote(remote: Remote, words: list[str], *,
                 if (isinstance(result, dict) and isinstance(result.get("mac"), str)
                         and hmac.compare_digest(result["mac"], result_mac(nonce, result))):
                     state["result"] = result
+                    if guard is not None:
+                        # the only proof that the guest job ended (#49546)
+                        guard.state["result_seen"] = True
                 else:
                     _note("result line without a valid MAC, ignored")
             elif kind == "waiting":
@@ -825,23 +839,31 @@ def run_remote(remote: Remote, words: list[str], *,
                 _note("guest lease lost (%s): cancelling job %s"
                       % (getattr(guard, "lost_reason", "") or "unproven",
                          state["job"] or "?"))
+                # #8553 B de cx2 (#49547): the lender's watchdog counts from
+                # the last beat; stop it before the bounded cancel attempts,
+                # so it fires (GUEST_WATCHDOG_S) well inside the lease TTL
+                # even when the VM refuses every cancel.
+                if beat is not None:
+                    beat.stop()
                 # the guard cancels, bounded and retried; a concurrent
-                # caller waits for the same outcome, so the lease is only
-                # handed back once the stop is proven (or is kept until it
-                # expires, #8553 B de cx2)
+                # caller waits for the same outcome, and the lease is only
+                # handed back on a result proving the end (#8553 B de cx2)
                 guard.cancel_job()
                 proc.send_signal(signal.SIGTERM)
                 return finish(RESULT_GRACE_S)
             if deadline is not None and time.monotonic() >= deadline:
                 state["timed_out"] = True
+                # #8553 B de cx2 (#49547): the watchdog counts from the last
+                # beat, stopped here before the bounded cancel, so it fires
+                # inside the kept lease's TTL.
+                if beat is not None:
+                    beat.stop()
                 if state["job"]:
                     _note("no result within %ds: cancelling job %s"
                           % (int(wait_budget), state["job"]))
                     # le nettoyage garde son propre budget, sous le nôtre
                     cleanup_timeout = min(CALL_TIMEOUT_S, max(1.0, wait_budget))
                     if guard is not None:
-                        # #8553 B (cx2): through the admission, so an
-                        # unacknowledged stop keeps the lease until it expires
                         guard.cancel_job(timeout=cleanup_timeout)
                     else:
                         remote.cancel(state["job"], timeout=cleanup_timeout)
@@ -851,6 +873,9 @@ def run_remote(remote: Remote, words: list[str], *,
     try:
         rc = wait()
     except KeyboardInterrupt:
+        if beat is not None:
+            # #8553 B de cx2 (#49547): same watchdog countdown
+            beat.stop()
         if state["job"]:
             _note("cancelling job %s" % state["job"])
             if guard is not None:

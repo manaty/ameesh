@@ -160,6 +160,7 @@ class GuestCancelTest(unittest.TestCase):
         remote.cancel.return_value = False
         guard = self.guard(remote)
         guard.admitted = True
+        guard.state["session_started"] = True
         with mock.patch.object(offload, "GUEST_CANCEL_RETRY_S", 0), \
                 mock.patch.object(offload, "_guest_call") as call, \
                 contextlib.redirect_stderr(io.StringIO()) as err:
@@ -168,14 +169,35 @@ class GuestCancelTest(unittest.TestCase):
         call.assert_not_called()
         self.assertIn("lease kept", err.getvalue())
 
-    def test_an_acknowledged_cancel_hands_the_lease_back(self):
+    def test_an_acknowledged_cancel_does_not_prove_the_stop(self):
+        # #8553 B (cx2) #49546 : la VM acquitte le cancel après le seul
+        # SIGTERM, sans attendre la fin du job ; le bail reste donc gardé.
         remote = mock.Mock()
         remote.host = HOST
         remote.cancel.return_value = True
         guard = self.guard(remote)
         guard.admitted = True
-        with mock.patch.object(offload, "_guest_call") as call:
+        guard.state["session_started"] = True
+        with mock.patch.object(offload, "_guest_call") as call, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertTrue(guard.cancel_job())
+            guard.__exit__(None, None, None)
+        call.assert_not_called()
+        self.assertIn("lease kept", err.getvalue())
+
+    def test_an_authenticated_result_hands_the_lease_back(self):
+        # seul un résultat (émis après la fin du job) prouve l'arrêt.
+        guard = self.guard(mock.Mock())
+        guard.admitted = True
+        guard.state.update(session_started=True, result_seen=True)
+        with mock.patch.object(offload, "_guest_call") as call:
+            guard.__exit__(None, None, None)
+        call.assert_called_once()
+
+    def test_no_session_started_hands_the_lease_back(self):
+        guard = self.guard(mock.Mock())
+        guard.admitted = True
+        with mock.patch.object(offload, "_guest_call") as call:
             guard.__exit__(None, None, None)
         call.assert_called_once()
 
@@ -197,9 +219,11 @@ class GuestCancelTest(unittest.TestCase):
             offload.GUEST_CANCEL_TIMEOUT_S)
         self.assertLess(offload.GUEST_UNPROVEN_S + offload.GUEST_CANCEL_TIMEOUT_S,
                         offload.GUEST_LEASE_TTL_S)
-        # #8553 B (cx2) : le bail gardé faute de cancel acquitté expire après
-        # l'arrêt certain du job par le watchdog du prêteur.
-        self.assertLess(offload.GUEST_WATCHDOG_S, offload.GUEST_LEASE_TTL_S)
+        # #8553 B (cx2) #49547 : le watchdog du prêteur compte depuis le
+        # dernier battement, arrêté à la perte (détectée après UNPROVEN) ; il
+        # arrête le job avant l'expiration du bail gardé.
+        self.assertLess(offload.GUEST_UNPROVEN_S + offload.GUEST_WATCHDOG_S,
+                        offload.GUEST_LEASE_TTL_S)
 
 
 class LifecycleReadTest(unittest.TestCase):
@@ -1184,6 +1208,58 @@ class RunRemoteGuardTest(unittest.TestCase):
             remote.cancel.assert_called_once_with(
                 "j1", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
 
+    def test_the_lender_watchdog_is_armed_before_the_bounded_cancel(self):
+        # #49547 : le watchdog du prêteur compte depuis le dernier battement.
+        # S'il continuait pendant les 30 s de cancel, il expirerait après le
+        # bail gardé ; il est arrêté avant les tentatives.
+        order = []
+        nonce = "0123456789abcdef" * 2
+
+        class Beat:
+            def __init__(self, proc):
+                self.proc = proc
+
+            def start(self):
+                return self
+
+            def stop(self):
+                order.append("beat-stop")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "fake-ssh")
+            with open(script, "w") as fh:
+                fh.write("#!/bin/sh\n"
+                         "printf 'ameesh-offload: %s session\\n' %s >&2\n"
+                         "printf 'ameesh-offload: %s job j1\\n' %s >&2\n"
+                         "exec sleep 30\n" % (nonce, nonce, nonce, nonce))
+            os.chmod(script, 0o755)
+            remote = mock.Mock()
+            remote.host = "vm"
+            remote.argv.return_value = ["/bin/sh", script]
+            remote.cancel = mock.Mock(return_value=True)
+            job_state: dict = {}
+            guard = offload._GuestAdmission("vm", remote=remote, state=job_state)
+            real_cancel = guard.cancel_job
+
+            def cancel(**kwargs):
+                order.append("cancel")
+                return real_cancel(**kwargs)
+
+            guard.cancel_job = cancel
+
+            def flip():
+                time.sleep(0.2)
+                guard.lost_reason = "lease lost"
+                guard._lost = True
+
+            threading.Thread(target=flip, daemon=True).start()
+            with mock.patch.object(offload, "_LeaseBeat", Beat):
+                _rc, result, _job = offload.run_remote(
+                    remote, ["run"], guard=guard, job_state=job_state,
+                    lease_ttl=offload.GUEST_WATCHDOG_S)
+        self.assertEqual(result["outcome"], "guard-lost")
+        self.assertLess(order.index("beat-stop"), order.index("cancel"), order)
+
     def test_a_result_that_arrived_first_stands(self):
         # le job a fini avant la perte : son résultat n'est pas réécrit. Le
         # bail est perdu pendant que le résultat est déjà lu (une perte
@@ -1217,6 +1293,10 @@ class RunRemoteGuardTest(unittest.TestCase):
             _rc, result, _job = offload.run_remote(
                 remote, ["run"], guard=guard, job_state={})
         self.assertEqual(result["outcome"], "done")
+        # #49546 : le résultat authentifié est la preuve de fin que
+        # l'admission lit pour rendre le bail ; la session, elle, a démarré.
+        self.assertTrue(guard.state.get("session_started"))
+        self.assertTrue(guard.state.get("result_seen"))
 
     def test_a_lease_lost_before_the_start_starts_no_job(self):
         # #49311 : le client a été suspendu après l'admission ; au réveil, le
