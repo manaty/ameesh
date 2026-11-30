@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 
 from . import (land, merge_queue, plan_git, radar, resolutions, train_ci,
                train_migrations, train_transports)
@@ -292,10 +293,30 @@ class Repository:
         if not isinstance(tree, str) or not merge_queue._HEX.fullmatch(tree) \
                 or len(tree) not in (40, 64):
             raise TrainError("exact composed tree required")
+        # #9600 : une date fixe (2000-01-01) rendait le commit de train plus
+        # ancien que ses parents. Git ordonne alors mal la fermeture dans
+        # `rev-list --not` (cas de bord documenté) et un lot validé pouvait
+        # rester « auteur inconnu ». La date reste déterministe (donc le SHA
+        # rejoué est stable) mais strictement postérieure à tous les parents.
+        if not parents:
+            raise TrainError("train commit requires at least one parent")
+        stamps = []
+        for parent in parents:
+            proc = subprocess.run(["git", "-C", self.clone.path, "show", "-s",
+                                   "--format=%ct", parent],
+                                  capture_output=True, text=True,
+                                  timeout=FETCH_TIMEOUT, check=False)
+            if proc.returncode:
+                raise TrainError("cannot read the date of train parent %s" % parent)
+            try:
+                stamps.append(int(proc.stdout.strip().splitlines()[0]))
+            except (IndexError, ValueError) as exc:
+                raise TrainError("cannot read the date of train parent %s" % parent) from exc
+        date = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(stamps) + 1))
         env = dict(os.environ, GIT_AUTHOR_NAME="ameesh train",
                    GIT_AUTHOR_EMAIL="train@ameesh.invalid", GIT_COMMITTER_NAME="ameesh train",
                    GIT_COMMITTER_EMAIL="train@ameesh.invalid",
-                   GIT_AUTHOR_DATE="2000-01-01T00:00:00Z", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
+                   GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
         proc = subprocess.run(["git", "-C", self.clone.path, "commit-tree", tree,
                                *(arg for p in parents for arg in ("-p", p))],
                               input=message, text=True, capture_output=True, env=env,

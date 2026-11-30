@@ -2552,6 +2552,14 @@ def _not_in_target(repo: str, commits, target: str, *, head: str = "",
         # dans la cible ; non résolue, elle reste (le doute ne retire jamais).
         if canonical and canonical not in outside:
             continue
+        # #9600 : `rev-list --not` peut rendre un ancêtre de la cible comme
+        # « hors cible » quand la date d'un commit précède celle de ses
+        # parents (cas de bord documenté par Git ; un commit de train daté
+        # 2000-01-01 en était la source). `merge-base --is-ancestor` reste
+        # exact : une preuve positive d'ascendance retire le commit, le doute
+        # (None) le garde.
+        if canonical and _is_ancestor(repo, canonical, str(target), cache) is True:
+            continue
         kept.append(canonical or commit)
     if not kept:
         return kept
