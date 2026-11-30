@@ -133,14 +133,20 @@ def _guest_gate(tx, host, *, actor, force, lending=False, evidence_age_s=None):
     old shell still launch jobs with no admission and no lease: the database
     sees nothing. The lender's own reading is therefore required as well —
     the *same* fresh reading must count no live guest shell or job
-    (`guest_jobs`) and carry the digest of the installed shell
-    (`guest_shell`), which the drain compares with its release's. An old
-    shell's job keeps the count non-zero; a shell not updated keeps a
-    different digest; a reading too old or too old a runner proves neither
-    and defers. `lending=True` (the host is declared as receiving guest
-    jobs) requires the proof even when the reading predates the measure;
-    otherwise it is required only when the latest reading carries
-    `guest_jobs` (a runner new enough to report it)."""
+    (`guest_jobs`) and prove that the installed shell enforces the lease: its
+    exact digest (`guest_shell`) or, since #9585, a protocol at least
+    [`LEASE_PROTOCOL`] (`guest_shell_protocol`), so a neighbouring release's
+    shell does not block every drain during a staggered deployment. An old
+    shell's job keeps the count non-zero; a shell from before the lease keeps
+    no such protocol; a reading too old or too old a runner proves neither and
+    defers. `lending=True` (the host is declared as receiving guest jobs)
+    requires the proof even when the reading predates the measure; otherwise
+    it is required only when the latest reading carries `guest_jobs` (a
+    runner new enough to report it).
+
+    A deferral stores its reason in the pending marker and journals
+    `host.drain_deferred` when that reason changes (#9585), so a repeated
+    retry with the same cause does not flood the event log."""
     from ...host_lifecycle import GUEST_DRAIN_PENDING_S
 
     old = tx.query("SELECT mode FROM host_lifecycle WHERE host=%s", (host,))
@@ -164,11 +170,26 @@ def _guest_gate(tx, host, *, actor, force, lending=False, evidence_age_s=None):
         reason = _guest_evidence(tx, host, lending=lending,
                                 age_s=evidence_age_s)
     if reason:
-        tx.execute("INSERT INTO guest_drain_requests(host, actor, expires_at) "
-                   "VALUES (%s, %s, clock_timestamp()+make_interval(secs=>%s)) "
+        # #9585: the marker carries the cause for `ameesh host status`; the
+        # event is written only when the cause appears or changes, so a retry
+        # every minute does not flood the journal.
+        previous = tx.query(
+            "SELECT reason, expires_at > clock_timestamp() AS live"
+            " FROM guest_drain_requests WHERE host=%s", (host,))
+        stored = reason[:500]
+        tx.execute("INSERT INTO guest_drain_requests(host, actor, expires_at,"
+                   " reason) VALUES (%s, %s,"
+                   " clock_timestamp()+make_interval(secs=>%s), %s) "
                    "ON CONFLICT (host) DO UPDATE SET actor=excluded.actor, "
-                   "expires_at=excluded.expires_at",
-                   (host, actor, float(GUEST_DRAIN_PENDING_S)))
+                   "expires_at=excluded.expires_at, reason=excluded.reason",
+                   (host, actor, float(GUEST_DRAIN_PENDING_S), stored))
+        if not previous or not previous[0].get("live") \
+                or (previous[0].get("reason") or "") != stored:
+            tx.execute(
+                "INSERT INTO ameesh_events(type,object,project,data) "
+                "VALUES ('host.drain_deferred',%s,NULL,%s::jsonb)",
+                ('host:' + host, json.dumps({'actor': actor,
+                                             'reason': stored})))
         return reason
     tx.execute("DELETE FROM guest_drain_requests WHERE host=%s", (host,))
     return None
@@ -180,7 +201,8 @@ def _release_guest_shell_digest():
     `deploy/guest/install.sh` and `deploy/mise-a-jour/guest-runtime.py` copy
     `platform/offload_shell.py` byte for byte: a lender whose reading carries
     this digest runs the shell of this release. None when the file cannot be
-    read (the drain then refuses to call an old shell updated)."""
+    read; #9585 then only the lender's published protocol can prove that its
+    shell enforces the lease."""
     from ...platform import offload_shell
 
     try:
@@ -191,21 +213,30 @@ def _release_guest_shell_digest():
 
 
 def _guest_evidence(tx, host, *, lending, age_s):
-    """#8553 (B de cx2): why the lender does not prove its guest state, or "".
+    """#8553 (B de cx2), #9585: why the lender does not prove its guest state.
 
-    `guest_jobs` and `guest_shell` come from the same reading, written by the
-    host's own runner (not by the offload client). Only a fresh reading of a
-    runner new enough to report them can prove that no old shell or job is
-    alive; anything else defers. The runner reads the shell digest *before*
-    counting the jobs, so a mixed reading across an install can only pair the
-    old digest with a later zero (a deferral), never a new digest with a zero
-    that missed an old shell started in between (B de cx2 sur 9dec45c6)."""
+    `guest_jobs`, `guest_shell` and `guest_shell_protocol` come from the same
+    reading, written by the host's own runner (not by the offload client).
+    Only a fresh reading of a runner new enough to report them can prove that
+    no old shell or job is alive; anything else defers. The runner reads the
+    shell (digest and protocol together) *before* counting the jobs, so a
+    mixed reading across an install can only pair the old shell with a later
+    zero (a deferral), never a new shell with a zero that missed an old shell
+    started in between (B de cx2 sur 9dec45c6).
+
+    #9585: the exact digest is not required. A shell from a neighbouring
+    release that speaks at least [`LEASE_PROTOCOL`] still stops an
+    unsupervised job, so a layered deployment no longer blocks the return of
+    a lender with no guest job; a shell from before the lease (protocol
+    absent or lower) still defers."""
     from ...host_lifecycle import staleness_s
+    from ...platform.offload_shell import LEASE_PROTOCOL
 
     limit = float(age_s) if age_s is not None else staleness_s(0)
     rows = tx.query(
         "SELECT extract(epoch from clock_timestamp() - sampled_at)::float8 "
-        "AS age_s, guest_jobs, guest_shell FROM host_resources "
+        "AS age_s, guest_jobs, guest_shell, guest_shell_protocol"
+        " FROM host_resources "
         "WHERE host=%s ORDER BY sampled_at DESC, id DESC LIMIT 1", (host,))
     if not rows:
         if not lending:
@@ -244,13 +275,28 @@ def _guest_evidence(tx, host, *, lending, age_s):
     if shell == "":
         return ""                      # no guest shell installed: no guest job
     expected = _release_guest_shell_digest()
+    if shell == expected:
+        return ""                      # exactly this release's shell
+    protocol = row.get("guest_shell_protocol")
+    if protocol is not None and not isinstance(protocol, bool) \
+            and isinstance(protocol, int):
+        if protocol >= LEASE_PROTOCOL:
+            # #9585: a neighbouring release's shell that enforces the lease;
+            # a staggered deployment must not hold the drain until every
+            # lender has been reinstalled with this release's byte.
+            return ""
+        return ("the guest shell installed on %s speaks protocol %d, older"
+                " than the lease protocol %d: run deploy/guest/install.sh"
+                " there, or --force" % (host, protocol, LEASE_PROTOCOL))
+    if protocol is not None:
+        return ("the last reading of %s has an unreadable guest shell"
+                " protocol: update the host's runner, or --force" % host)
     if expected is None:
         return ("cannot read this release's guest shell: the lender's update"
                 " cannot be proven (--force to withdraw anyway)")
-    if shell != expected:
-        return ("the guest shell installed on %s is not this release's: run"
-                " deploy/guest/install.sh there, or --force" % host)
-    return ""
+    return ("the guest shell installed on %s is not this release's and its"
+            " protocol is unknown (reading from a runner too old): update"
+            " the host's runner, or --force" % host)
 
 
 
@@ -448,6 +494,20 @@ class HostLifecycle(interface.HostLifecycle):
             "SELECT return_probe FROM host_lifecycle WHERE host=%s "
             "AND mode='returning' AND NOT claims_open", (host,))
         return rows[0]["return_probe"] if rows else None
+
+    def guest_drain(self, host):
+        """#9585: the live pending-drain marker of `host`, or None.
+
+        The marker is written by a deferred drain and expires on its own; only
+        a live one is returned, so `ameesh host status` never shows a stale
+        cause as the reason a return is still waiting."""
+        rows = self.db.query(
+            "SELECT host, actor, reason,"
+            " extract(epoch from requested_at)::float8 AS requested_ts,"
+            " extract(epoch from expires_at)::float8 AS expires_ts"
+            " FROM guest_drain_requests"
+            " WHERE host=%s AND expires_at > clock_timestamp()", (host,))
+        return rows[0] if rows else None
 
     def drain(self, host, *, actor, duration=None, critical=(), automatic=False,
               close_claims=False, force_short_reason=None, force_reason=None,

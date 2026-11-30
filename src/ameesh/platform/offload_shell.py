@@ -97,9 +97,15 @@ PREFIX = "ameesh-offload: "
 DEFAULT_CONFIG = "/srv/ameesh-guest/offload.json"
 #: #8553 (B de cx2): the protocol this shell speaks. `status` publishes it, so
 #: an operator (and a test) can tell the updated shell from the N-1 one; the
-#: drain relies on the installed file's digest, but the version makes the
-#: deployed side visible.
+#: drain reads the installed file's protocol (#9585), and its digest remains
+#: the exact identity of this release.
 SHELL_PROTOCOL = 2
+#: #9585: the first protocol that enforces the guest lease and its watchdog.
+#: A drain may withdraw a lender whose installed shell speaks it, even from a
+#: neighbouring release (staggered deployment): the exact digest is no longer
+#: required, only the proof that the shell stops an unsupervised job. A lower
+#: or absent protocol is a shell from before the lease and still defers.
+LEASE_PROTOCOL = 2
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")

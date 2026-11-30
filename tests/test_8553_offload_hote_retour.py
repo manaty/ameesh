@@ -1184,16 +1184,18 @@ class NMinusOneBarrierTest(_LeaseBench):
         with open(offload_shell.__file__, "rb") as fh:
             return hashlib.sha256(fh.read()).hexdigest()
 
-    def record(self, *, jobs, shell, age_s=0):
+    def record(self, *, jobs, shell, protocol=None, age_s=0):
         """A reading of the lender, as its runner publishes it."""
         if age_s:
             self.db.execute(
-                "INSERT INTO host_resources(host, sampled_at, guest_jobs, guest_shell) "
-                "VALUES (%s, clock_timestamp()-make_interval(secs=>%s), %s, %s)",
-                (self.HOST, float(age_s), jobs, shell))
+                "INSERT INTO host_resources(host, sampled_at, guest_jobs,"
+                " guest_shell, guest_shell_protocol) "
+                "VALUES (%s, clock_timestamp()-make_interval(secs=>%s), %s, %s, %s)",
+                (self.HOST, float(age_s), jobs, shell, protocol))
         else:
             storage.of(self.db).hosts.record(
-                {"host": self.HOST, "guest_jobs": jobs, "guest_shell": shell})
+                {"host": self.HOST, "guest_jobs": jobs, "guest_shell": shell,
+                 "guest_shell_protocol": protocol})
 
     def start_old_job(self):
         """An old client's request, served by the old shell: a real job."""
@@ -1319,3 +1321,105 @@ class NMinusOneBarrierTest(_LeaseBench):
         self.assertEqual(self.api.drain(self.HOST, actor="test")["mode"],
                          "draining")
         self.assertFalse(self.pending())
+
+    def test_a_staggered_release_shell_that_speaks_the_lease_drains(self):
+        # #9585: another release installed this shell (different bytes), but
+        # it speaks the lease protocol and no guest job runs: the return is
+        # not held until every lender is reinstalled byte for byte.
+        self.record(jobs=0, shell="ef" * 32,
+                    protocol=offload_shell.LEASE_PROTOCOL)
+        self.assertEqual(self.api.drain(self.HOST, actor="test")["mode"],
+                         "draining")
+        self.assertFalse(self.pending())
+        self.assertIsNone(self.api.guest_drain(self.HOST))
+
+    def test_a_shell_from_before_the_lease_still_defers(self):
+        # #49320 is not reopened: a shell whose protocol predates the lease
+        # may start an unsupervised job, so it still defers the drain.
+        self.record(jobs=0, shell="ef" * 32,
+                    protocol=offload_shell.LEASE_PROTOCOL - 1)
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred) as caught:
+            self.api.drain(self.HOST, actor="test")
+        self.assertIn("protocol %d" % (offload_shell.LEASE_PROTOCOL - 1),
+                      str(caught.exception))
+        self.assertTrue(self.pending())
+        marker = self.api.guest_drain(self.HOST)
+        self.assertIsNotNone(marker)
+        self.assertIn("protocol %d" % (offload_shell.LEASE_PROTOCOL - 1),
+                      marker["reason"])
+        self.assertEqual(marker["actor"], "test")
+        self.assertEqual(self.api.get(self.HOST)["mode"], "available")
+
+    def test_an_absent_protocol_with_a_foreign_digest_defers(self):
+        # a runner too old to publish the protocol proves nothing about a
+        # shell that is not this release's; the reading is not guessed.
+        self.record(jobs=0, shell="ef" * 32)
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred) as caught:
+            self.api.drain(self.HOST, actor="test")
+        self.assertIn("protocol is unknown", str(caught.exception))
+        self.assertTrue(self.pending())
+
+    def test_the_deferral_reason_is_journaled_once_per_change(self):
+        # `ameesh_events` has a retention guard: count only the events this
+        # test writes, by id, and leave the earlier ones in place.
+        before = {row["id"] for row in self.db.query(
+            "SELECT id FROM ameesh_events WHERE type='host.drain_deferred'"
+            " AND object=%s", ("host:" + self.HOST,))}
+
+        def fresh():
+            return [row for row in self.db.query(
+                "SELECT id, data FROM ameesh_events"
+                " WHERE type='host.drain_deferred' AND object=%s ORDER BY id",
+                ("host:" + self.HOST,)) if row["id"] not in before]
+
+        self.record(jobs=0, shell="ef" * 32,
+                    protocol=offload_shell.LEASE_PROTOCOL - 1)
+        for _ in range(2):
+            with self.assertRaises(host_lifecycle.GuestDrainDeferred):
+                self.api.drain(self.HOST, actor="test")
+        events = fresh()
+        self.assertEqual(len(events), 1, events)
+        self.assertIn("protocol %d" % (offload_shell.LEASE_PROTOCOL - 1),
+                      events[0]["data"]["reason"])
+        # another cause is a new event; the marker follows the latest one
+        self.record(jobs=2, shell="ef" * 32,
+                    protocol=offload_shell.LEASE_PROTOCOL - 1)
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred):
+            self.api.drain(self.HOST, actor="test")
+        events = fresh()
+        self.assertEqual(len(events), 2, events)
+        self.assertIn("2 live guest job", events[1]["data"]["reason"])
+        self.assertIn("2 live guest job",
+                      self.api.guest_drain(self.HOST)["reason"])
+
+    def test_an_expired_deferral_marker_is_not_shown(self):
+        self.record(jobs=0, shell="ef" * 32,
+                    protocol=offload_shell.LEASE_PROTOCOL - 1)
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred):
+            self.api.drain(self.HOST, actor="test")
+        self.assertIsNotNone(self.api.guest_drain(self.HOST))
+        # an expired marker is not a live cause; move the whole window past
+        # (the table keeps `expires_at > requested_at`).
+        self.db.execute(
+            "UPDATE guest_drain_requests SET"
+            " requested_at=clock_timestamp()-interval '2 hours',"
+            " expires_at=clock_timestamp()-interval '1 hour' WHERE host=%s",
+            (self.HOST,))
+        self.assertIsNone(self.api.guest_drain(self.HOST))
+
+    def test_host_status_shows_the_pending_drain_reason(self):
+        self.record(jobs=0, shell="ef" * 32,
+                    protocol=offload_shell.LEASE_PROTOCOL - 1)
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred):
+            self.api.drain(self.HOST, actor="test")
+        real_connect = db_mod.connect
+        out = io.StringIO()
+        with mock.patch.object(host_lifecycle.config, "load",
+                               return_value=self.cfg), \
+                mock.patch.object(host_lifecycle.db_mod, "connect",
+                                  side_effect=lambda _cfg: real_connect(self.cfg)), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(host_lifecycle.main(["status", self.HOST]), 0)
+        row = json.loads(out.getvalue())[0]
+        self.assertIn("protocol %d" % (offload_shell.LEASE_PROTOCOL - 1),
+                      row["guest_drain"]["reason"])

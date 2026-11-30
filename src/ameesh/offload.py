@@ -70,12 +70,16 @@ During the N-1 deployment (B of cx2 on f9829ad5), an old client and an old
 shell can still start a job with no admission and no lease; the database
 alone cannot see it. The drain therefore also requires the lender's own fresh
 reading: the same sample must count no live guest shell or job
-(`guest_jobs`) and carry the digest of the installed shell (`guest_shell`),
-which the drain compares with its release's. An old job keeps the count
-non-zero, an old shell keeps another digest, and an old runner proves
-neither: the drain is deferred (and keeps refusing new guest jobs) until the
-host is updated and the old jobs are gone, or the operator forces it with a
-reason. See `deploy/guest/README.md`.
+(`guest_jobs`) and prove that the installed shell enforces the lease — its
+exact digest (`guest_shell`) or, since #9585, a protocol at least
+`LEASE_PROTOCOL` (`guest_shell_protocol`), so a shell from a neighbouring
+release does not block every return during a staggered deployment. An old job
+keeps the count non-zero, a shell from before the lease carries no such
+protocol, and an old runner proves neither: the drain is deferred (and keeps
+refusing new guest jobs) until the host is updated and the old jobs are gone,
+or the operator forces it with a reason. The deferral's cause is kept in
+`guest_drain_requests.reason` (`ameesh host status`) and journaled as
+`host.drain_deferred` when it changes. See `deploy/guest/README.md`.
 
 `--timeout` bounds the guest job from its slot; it does not bound the
 client's wait for a slot, the transport or the snapshot. `--wait-timeout`

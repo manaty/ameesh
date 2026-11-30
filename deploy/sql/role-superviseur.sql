@@ -566,6 +566,8 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         'guest_jobs',
         -- #8553 (0619): the installed guest shell's digest, not a secret
         'guest_shell',
+        -- #9585 (0620): the protocol it speaks, a number, not a secret
+        'guest_shell_protocol',
         'lendable_cpu', 'lendable_memory_bytes', 'lendable_disk_bytes',
         -- #246 (0067): btrfs allocation, numbers only
         'btrfs_unallocated_bytes', 'btrfs_metadata_headroom_bytes',

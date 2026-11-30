@@ -199,16 +199,18 @@ class GuestJobsTest(unittest.TestCase):
 
         def shell():
             order.append("shell")
-            return "ab" * 32
+            return "ab" * 32, 2
 
         with mock.patch.object(resources, "guest_jobs", side_effect=count), \
-                mock.patch.object(resources, "guest_shell_digest",
+                mock.patch.object(resources, "guest_shell_measure",
                                   side_effect=shell), \
                 mock.patch.object(resources, "runner_cgroups", return_value=[]):
             out = resources.sample("vm", now=NOW)
         self.assertEqual(out["guest_jobs"], 3)
         # #8553 (B de cx2): the same reading carries the installed shell
         self.assertEqual(out["guest_shell"], "ab" * 32)
+        # #9585: and the protocol it speaks, from the same file read
+        self.assertEqual(out["guest_shell_protocol"], 2)
         # #8553 (B de cx2 sur 9dec45c6): the digest is read before the count,
         # so a job started under the old shell before an install is seen by
         # the count that follows; the other order could pair a fresh count
@@ -228,6 +230,24 @@ class GuestJobsTest(unittest.TestCase):
         with mock.patch.object(resources.platform, "in_container", return_value=True):
             self.assertIsNone(resources.guest_shell_digest())
 
+    def test_the_protocol_comes_from_the_same_read_as_the_digest(self):
+        # #9585: an install between the digest and the protocol must not pair
+        # the old shell with the new protocol; one read answers both.
+        path = write(os.path.join(self.tmp.name, "install", "ameesh-offload-shell"),
+                     "SHELL_PROTOCOL = 2\nrest\n")
+        digest, protocol = resources.guest_shell_measure(path)
+        self.assertEqual(digest, __import__("hashlib").sha256(
+            b"SHELL_PROTOCOL = 2\nrest\n").hexdigest())
+        self.assertEqual(protocol, 2)
+        self.assertEqual(resources.guest_shell_protocol(path), 2)
+        # a shell from before the lease declares no protocol; never guessed
+        old = write(os.path.join(self.tmp.name, "old", "ameesh-offload-shell"),
+                    "the N-1 shell\n")
+        self.assertEqual(resources.guest_shell_protocol(old), None)
+        # absent or unreadable: unknown, never the current protocol
+        self.assertIsNone(resources.guest_shell_protocol(self.root + "-absent"))
+        self.assertIsNone(resources.guest_shell_protocol(self.tmp.name))
+
     def test_the_installed_shell_path_is_the_installs_one(self):
         self.assertEqual(resources.GUEST_SHELL_PATH, SHELL_PATH)
 
@@ -238,6 +258,14 @@ class GuestJobsTest(unittest.TestCase):
             with open(os.path.join(REPO, path), encoding="utf-8") as fh:
                 text = fh.read()
             self.assertIn(resources.GUEST_SHELL, text, path)
+
+    def test_the_release_shell_speaks_the_lease_protocol(self):
+        # #9585: the digest tolerance is only safe while this release's shell
+        # speaks at least the lease protocol; a breaking change raises
+        # `LEASE_PROTOCOL` (a plain bump of `SHELL_PROTOCOL` is not enough).
+        from ameesh.platform import offload_shell
+        self.assertGreaterEqual(offload_shell.SHELL_PROTOCOL,
+                                offload_shell.LEASE_PROTOCOL)
 
     def test_the_slice_names_are_the_shell_ones(self):
         from ameesh.platform import offload_shell
@@ -444,6 +472,17 @@ class StorageTest(PgTestCase):
         store.record({"host": "vm-guest"})
         self.assertIsNone(store.latest("vm-guest")["guest_shell"])
 
+    def test_the_installed_shell_protocol_roundtrips_with_the_reading(self):
+        # #9585: the drain tolerates a neighbouring release's shell from the
+        # protocol of the same reading; a reading without it leaves NULL.
+        store = pg_hosts.Hosts(self.db)
+        store.record({"host": "vm-guest", "guest_shell": "cd" * 32,
+                      "guest_shell_protocol": 2})
+        latest = store.latest("vm-guest")
+        self.assertEqual(latest["guest_shell_protocol"], 2)
+        store.record({"host": "vm-guest", "guest_shell": "cd" * 32})
+        self.assertIsNone(store.latest("vm-guest")["guest_shell_protocol"])
+
     def test_a_job_started_before_the_install_is_in_the_same_reading(self):
         # B #49330 (cx2) : le croisement précis. L'ancienne coquille lance son
         # job entre la lecture de l'empreinte et celle du compte, puis
@@ -456,15 +495,16 @@ class StorageTest(PgTestCase):
 
         def read_shell():
             state["job"] = True             # the old job starts...
-            return digest                   # ...then install.sh replaces the shell
+            return digest, 2                # ...then install.sh replaces the shell
 
-        with mock.patch.object(resources, "guest_shell_digest",
+        with mock.patch.object(resources, "guest_shell_measure",
                                side_effect=read_shell), \
                 mock.patch.object(resources, "guest_jobs",
                                   side_effect=lambda: 1 if state["job"] else 0), \
                 mock.patch.object(resources, "runner_cgroups", return_value=[]):
             reading = resources.sample("vm-guest", now=NOW)
         self.assertEqual(reading["guest_shell"], digest)
+        self.assertEqual(reading["guest_shell_protocol"], 2)
         self.assertEqual(reading["guest_jobs"], 1)
         pg_hosts.Hosts(self.db).record(reading)
         from ameesh import storage
@@ -481,6 +521,8 @@ class StorageTest(PgTestCase):
         self.assertIn("guest_jobs", set(re.findall(r"'(\w+)'", block)))
         # #8553: the digest is readable by the supervisor too, not a secret
         self.assertIn("guest_shell", set(re.findall(r"'(\w+)'", block)))
+        # #9585: so is the protocol, a number, from the same reading
+        self.assertIn("guest_shell_protocol", set(re.findall(r"'(\w+)'", block)))
 
     def test_the_migration_is_additive(self):
         with open(os.path.join(REPO, "src", "ameesh", "migrations",
