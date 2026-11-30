@@ -422,10 +422,18 @@ class DeriverTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="7164-deriver-")
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        parent = Path(tmp.name)
+        # Reproduce the guest parent: mkdir inherits SGID even with mode 0700.
+        parent.chmod(0o2700)
+        self.root = parent / "fixture"
+        self.root.mkdir(mode=0o700)
+        self.assertTrue(self.root.stat().st_mode & 0o2000)
         self.paquet = banc.Paquet(self.root)
+        self.assertEqual(0o700, self.root.stat().st_mode & 0o7777)
+        self.assertEqual(0o700, self.paquet.sortie.stat().st_mode & 0o7777)
         neuves = self.root / "neuves"
         neuves.mkdir(mode=0o700)
+        neuves.chmod(0o700)
         self.nouvelle = banc._roue(
             neuves, "ameesh", "1.1", requires=("tiny-dep>=1.0",),
             scripts=("ameesh", "agent-mail"), module_name="ameesh")

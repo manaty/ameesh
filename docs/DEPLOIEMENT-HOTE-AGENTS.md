@@ -1114,6 +1114,17 @@ compte qui détient les accès de déploiement, avec une configuration privée
 }
 ```
 
+**Une demande par commit (#9567).** Une demande `failed`, `cancelled`, ou
+expirée après un refus, reste l'alarme de son commit : `submit` (donc chaque
+passe de release) la nomme et n'en émet jamais une nouvelle pour le même
+commit, si bien qu'un préflight repassé au vert ne déploie rien en
+coulisse. Une demande expirée qu'aucun candidat n'a prise est rouverte sous
+le même identifiant. La cause corrigée, la reprise est explicite, sous le
+bail d'exécution, avec la même demande (et la quiescence de la tentative
+précédente) :
+`python -m ameesh.staging_executor --config ~/.config/ameesh/staging-executor.json resume <demande> --reason "…"`.
+Un commit suivant reçoit sa propre demande.
+
 Rien dans l'unité ni dans cette procédure ne nomme un compte (#5494) : `~`
 et `%h` sont le dossier personnel du compte qui exécute l'unité, le compte
 des runners ou un compte dédié, selon la décision owner sur les détenteurs

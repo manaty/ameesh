@@ -125,18 +125,22 @@ class TableTest(unittest.TestCase):
         # ajoute served_at facultatif à lot_sessions.consume_wake (date réelle
         # de remise du réveil, pour le suivi des agents de conversation) ;
         # contrat 1.17 : #8296 ajoute service_tier facultatif à
-        # turn_costs.insert (palier de service effectif, pour les vues budget).
-        self.assertEqual(len(self.c.operations), 76)
+        # turn_costs.insert (palier de service effectif, pour les vues budget) ;
+        # contrat 1.18 : #8552 admet host_lifecycle.return_probe (fenêtre de
+        # sonde d'un retour lue par le runner médié) ; contrat 1.19 : #8552
+        # admet mailbox.unread_probe (lecture exacte du nonce, sans page).
+        self.assertEqual(len(self.c.operations), 78)
         self.assertEqual(sum(o.write for o in ops), 44)
-        self.assertEqual(sum(not o.write for o in ops), 32)
+        self.assertEqual(sum(not o.write for o in ops), 34)
         self.assertEqual(sum(o.transport == "session/op" for o in ops), 10)
         # contrat 1.1 : lignes de la route op servies aussi par session/op
         self.assertEqual(sorted(o.name for o in ops if o.session),
                          ["agents.resolve_name", "mailbox.deliver", "mailbox.release", "mailbox.reserve",
                           "mailbox.unread", "mailbox.unread_human",
                           "mailbox.unread_human_page", "mailbox.unread_priority",
+                          "mailbox.unread_probe",
                           "threads.index", "threads.recount"])
-        self.assertEqual(self.c.version, "1.17.0")
+        self.assertEqual(self.c.version, "1.19.0")
         self.assertEqual([o.name for o in ops if o.transport == "events"], ["wakeups.subscribe"])
         self.assertEqual(self.c.prefix, C.PREFIX)
 

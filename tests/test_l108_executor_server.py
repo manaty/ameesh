@@ -672,6 +672,43 @@ class PorteeTest(ServeurExecTest):
             self.assertEqual(ids, sorted(ids), got.body)
             self.assertFalse([i for i in ids if i not in (812, jour)], got.body)
 
+    def test_unread_probe_is_exact_bounded_and_refuses_negative(self):
+        """#8552/cx2 : le nonce passe 200 actifs, la limite est bornée à 200."""
+        nonce = "a8e33c5c" + "0" * 24
+        self.db.execute(
+            "INSERT INTO agent_mailbox (sender, recipient, body, kind, payload,"
+            " created_at)"
+            " SELECT 'coord', 'inge-front', 'stock ' || g, 'request',"
+            "        '{}'::jsonb, now() FROM generate_series(1, 200) AS g")
+        probe = int(self.db.query(
+            "INSERT INTO agent_mailbox (sender, recipient, body, kind, payload,"
+            " created_at) VALUES ('vm-adapter', 'inge-front', 'probe', 'request',"
+            " %s::jsonb, now()) RETURNING id",
+            (json.dumps({"vm_probe": {"nonce": nonce}}),))[0]["id"])
+        self.db.execute(
+            "INSERT INTO agent_mailbox (sender, recipient, body, kind, payload,"
+            " created_at)"
+            " SELECT 'vm-adapter', 'inge-front', 'probe ' || g, 'request',"
+            "        %s::jsonb, now() FROM generate_series(1, 210) AS g",
+            (json.dumps({"vm_probe": {"nonce": "autre"}}),))
+        since = time.time() - 86400
+        for token, route in ((TOKEN, "/op"), (SESSION, "/session/op")):
+            got = self.op("mailbox.unread_probe", ["inge-front", 100000],
+                          {"since": since}, token=token, route=route)
+            self.assertEqual(got.status, 200, got.body)
+            ids = [m["id"] for m in got.body["value"]]
+            self.assertEqual(len(ids), 200, got.body)
+            self.assertIn(probe, ids, got.body)
+            # Les 200 actifs ordinaires ne sont pas la lecture de sonde :
+            # la borne se vérifie sur le contenu, pas sur des ids supposés
+            # repartir de 1 (la séquence de la table ne le garantit pas).
+            self.assertFalse([m for m in got.body["value"]
+                              if str(m.get("body") or "").startswith("stock ")],
+                             got.body)
+        bad = self.op("mailbox.unread_probe", ["inge-front", -1],
+                      {"since": since})
+        self.assertEqual(bad.body["error"], "bad_args", bad.body)
+
     def test_cout_d_un_appareil_range_device(self):
         """Contrat 1.1 : `turn_costs.insert` d'un appareil est rangé
         `source=device`, avec l'exécuteur et le bail de l'enveloppe, quoi

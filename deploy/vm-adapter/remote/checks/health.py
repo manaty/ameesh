@@ -35,6 +35,7 @@ SCHEMA = 'ameesh-vm-health/1'
 # DB_STATUS, WORKDIR_STATUS); other blocks (account, budget) are not health.
 HOST_BLOCKS = frozenset({'hôte non prêt', 'base injoignable', 'dossier absent'})
 RUNNER_UNIT = r'ameesh-runner-agent@[A-Za-z0-9_.-]+\.service'
+RUNNER_ID = r'runner-([A-Za-z0-9_.-]+)@([A-Za-z0-9][A-Za-z0-9._-]{0,63})'
 
 
 def document(path, uid, mode):
@@ -193,10 +194,46 @@ def closed_return_probe(control, host):
     return row['return_probe']
 
 
-def lacking(rows, runner_ids):
+def live(ts, now):
+    return type(ts) in (float, int) and math.isfinite(ts) and ts > now
+
+
+def excused(rows, runner_id, now):
+    """#9577: a runner without a lease is healthy only in a state its agent's
+    one row of the same `list --json` read proves: (a) a relief, the lease
+    held live by the same agent's runner on another host (governance
+    election, #7638); (b) a budget pause, or an operator pause whose end is
+    explicitly null (`--indefinite`) or not yet over (file-decoupage
+    included). An unknown, duplicated or ambiguous row (foreign or empty
+    owner, missing end key) is never excused.
+    Not excused: an idle agent whose claim the canon refuses
+    (`canon_claim_ok` false, e.g. a placement diverged until `canon sync`):
+    its runner can never claim, a configuration fault this receipt reports."""
+    match = re.fullmatch(RUNNER_ID, runner_id)
+    if not match:
+        return False
+    mine = [row for row in rows if isinstance(row, dict) and row.get('name') == match[1]]
+    if len(mine) != 1:
+        return False
+    row = mine[0]
+    owner = row.get('lease_owner')
+    if owner is not None:
+        other = re.fullmatch(RUNNER_ID, owner) if isinstance(owner, str) else None
+        return (other is not None and other[1] == match[1] and other[2] != match[2]
+                and live(row.get('lease_expires_ts'), now))
+    if row.get('paused_on_budget') is True:
+        return True
+    if row.get('operator_paused') is not True or 'operator_pause_until_ts' not in row:
+        return False
+    until = row['operator_pause_until_ts']
+    return until is None or live(until, now)
+
+
+def lacking(rows, runner_ids, now):
     return [runner_id for runner_id in runner_ids
             if not any(isinstance(row, dict) and row.get('lease_owner') == runner_id
-                       for row in rows)]
+                       for row in rows)
+            and not excused(rows, runner_id, now)]
 
 
 def readiness(rows, runner_ids, now, probe=None):
@@ -205,7 +242,8 @@ def readiness(rows, runner_ids, now, probe=None):
     #8069: in a `returning` return whose claims are still closed (`probe`
     named), only the probe agent can be claimed (#7874); the other runners
     hold no lease and stay proven by runner_state (active, execute, venv).
-    The probe's own lease is then required, from one of the launched runners."""
+    The probe's own lease is then required, from one of the launched runners.
+    #9577: elsewhere, a runner without a lease must be `excused`."""
     if not isinstance(rows, list):
         raise ValueError('invalid agent overview')
     required = runner_ids
@@ -218,11 +256,10 @@ def readiness(rows, runner_ids, now, probe=None):
     for runner_id in runner_ids:
         held = [row for row in rows if isinstance(row, dict)
                 and row.get('lease_owner') == runner_id]
-        if not held and runner_id in required:
+        if not held and runner_id in required and not excused(rows, runner_id, now):
             raise ValueError('runner holds no lease')
         for row in held:
-            expires = row.get('lease_expires_ts')
-            if type(expires) not in (float, int) or not math.isfinite(expires) or expires <= now:
+            if not live(row.get('lease_expires_ts'), now):
                 raise ValueError('runner lease expired')
             if row.get('status') == 'blocked' and row.get('status_text') in HOST_BLOCKS:
                 raise ValueError('runner reports host not ready')
@@ -314,11 +351,12 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
             command(transient(30, 'doctor'), end, capture=False)
             stage = 'readiness'
             # Bounded: one registry read, after doctor, for the runners above;
-            # the host control is read only when a runner holds no lease.
+            # the host control is read only when a runner holds no lease
+            # and is not excused (#9577).
             rows = json.loads(command(transient(8, 'list', '--json'), end))
             ids = [state[2] for state in before]
             probe = None
-            if isinstance(rows, list) and lacking(rows, ids):
+            if isinstance(rows, list) and lacking(rows, ids, time.time()):
                 host = runner_host(rows, ids)
                 probe = closed_return_probe(json.loads(command(
                     transient(8, 'host', 'status', host), end)), host)

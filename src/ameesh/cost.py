@@ -3209,12 +3209,19 @@ class CostBook:
             service_tier=usage.service_tier)
         return usage
 
-    def account_at(self, agent: str, start: int, harness: str | None = None) -> str | None:
+    def account_at(self, agent: str, start: int, harness: str | None = None,
+                   *, session_only: bool = False) -> str | None:
         """Le compte du tour qui commence à la ligne `start` du flux (L30), ou None.
 
         C'est le dernier marqueur de compte écrit avant cette ligne : l'exécuteur
         le pose juste avant de compter l'index de début du tour. None quand aucun
         marqueur ne précède (hôte sans comptes déclarés).
+
+        `session_only` (#8552) : les marqueurs d'un tour de sonde sans
+        session (`sessionless`) n'attribuent pas la session au compte qui a
+        payé le tour ; celui qu'ils portent (`session_account`) est le compte
+        d'origine, gardé pour que `continuity` le retrouve après un
+        redémarrage ou une rotation du flux.
         """
         path = os.path.join(self.agent_dir(agent), "events.jsonl")
         found = None
@@ -3232,6 +3239,14 @@ class CostBook:
                     if not isinstance(event, dict) or event.get("type") != ACCOUNT_MARKER:
                         continue
                     if harness and event.get("harness") not in (None, "", harness):
+                        continue
+                    if session_only and event.get("sessionless"):
+                        # #8552 : le compte du tour n'est pas celui de la
+                        # session ; l'origine du marqueur la remplace si une
+                        # rotation a emporté le marqueur de compte précédent.
+                        origine = event.get("session_account")
+                        if origine:
+                            found = str(origine)
                         continue
                     found = str(event.get("account") or "") or None
         except OSError:
