@@ -1295,7 +1295,7 @@ def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None):
                  reason='vm-adapter', sha=sha, urgent=False,
                  detail=('VM adapter REPORTE: ' + status['detail'] +
                          '. Pilote: suivre le rattrapage a chaque staging. '
-                         'Bureau: verifier le venv actif et sa version, puis '
+                         'Verifier le venv actif et sa version, puis '
                          'rattraper runtime et canon par le mecanisme autorise; '
                          'sans tag: en retard, attend tag. Jamais en dessous.'))]
 
