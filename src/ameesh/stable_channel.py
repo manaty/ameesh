@@ -523,8 +523,8 @@ def watch(cfg, db, project, *, now: float, rules=None) -> dict:
     Never raises: a failure is the report's `error`. A due week still not
     published `ALERT_AFTER_S` after `D(W)` is mailed to the release
     recipients once per week, so a missed stable is never silent. Only a
-    successful remote reading proves a channel closed: an unknown state
-    (this host never read the remote) is alerted, not presumed closed. The
+    fresh successful remote reading (this week, under `RECHECK_S`) proves a
+    channel closed: an unknown or stale state is alerted, not presumed closed. The
     week is marked alerted only once a recipient got the message."""
     try:
         if rules is None:
@@ -544,16 +544,20 @@ def watch(cfg, db, project, *, now: float, rules=None) -> dict:
     report.setdefault("week", week)
     seen = _seen(cfg, project)
     flagged = getattr(project, "stable_channel", False)
+    # only a fresh closed reading of this week proves the channel closed: an
+    # older one may predate an opening by another host
+    closed = (seen.get("open") is False and seen.get("week") == week
+              and 0 <= now - float(seen.get("at") or 0) < RECHECK_S)
     if (now - designated < ALERT_AFTER_S or seen.get("alerted") == week
-            or (not flagged and seen.get("open") is False)):
+            or (not flagged and closed)):
         return report
-    unknown = not flagged and seen.get("open") is None
+    unknown = not flagged and not seen.get("open")
     body = ("Canal stable %s : la stable de %s n'est pas publiée %d min après "
             "D(%s) (%s) : %s.%s Diagnostic : ameesh release stable designate --project %s ; "
             "une fois la cause corrigée, le tic publie au passage suivant."
             % (project.name, week, int((now - designated) // 60), week,
                iso(designated, rules), report.get("error") or report.get("result"),
-               " Canal ouvert ou non : inconnu, cet hôte n'a jamais lu le distant."
+               " Canal ouvert ou non : inconnu, aucune lecture récente du distant sur cet hôte."
                if unknown else "", project.name))
     payload = {"kind": "stable.missing", "project": project.name, "week": week,
                "designated_at": iso(designated, rules), "result": report.get("result"),

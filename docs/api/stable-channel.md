@@ -45,8 +45,9 @@ publishes the due week, whether or not it carries a local flag. The local
 stable reports `closed`. A due week of an open channel still unpublished one
 hour after `D(W)` is mailed (urgent, `stable.missing`) to the release report
 recipients, once per week and host, and recorded only once a recipient got
-it. A host that never read the remote treats the channel as unknown, not
-closed, and alerts too. A carried week is a published week. A missed stable
+it. Only a fresh reading of the remote (this week, under an hour) proves a
+channel closed. Without one, the channel is unknown, not closed, and the host
+alerts too. A carried week is a published week. A missed stable
 is never silent.
 
 `ameesh release stable designate --project ameesh` prints the due week's

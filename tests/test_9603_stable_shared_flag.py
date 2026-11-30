@@ -78,6 +78,21 @@ class SharedChannelTest(unittest.TestCase):
         self.assertIn("unreachable", send.call_args.args[3])
         self.assertEqual(send.call_args.args[4]["channel"], "unknown")
 
+    def test_a_stale_closed_reading_does_not_hide_an_opening_elsewhere(self):
+        # this host read a remote without stable during W46 ...
+        self.cfg.state_dir = os.path.join(self.tmp.name, "state-elected")
+        w46 = W47 - 7 * 86400
+        with mock.patch.object(sc, "remote_weeks", return_value=[]):
+            self.assertEqual(self.watch(w46 + 60)["result"], "closed")
+        # ... W47 was then opened by another host (setUp), and the remote
+        # is unreachable from here when W48 is due
+        down = rc.TransientReleaseError("git ls-remote origin: unreachable")
+        with mock.patch.object(sc, "remote_weeks", side_effect=down), \
+                mock.patch.object(rc, "send_report", return_value={"pilote": True}) as send:
+            self.assertEqual(self.watch(W48 + sc.ALERT_AFTER_S + 60)["result"], "error")
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[4]["channel"], "unknown")
+
     def test_an_undelivered_alert_is_sent_again_until_delivered(self):
         refused = sc.StableError("git push: refused")
         late = W48 + sc.ALERT_AFTER_S + 60
