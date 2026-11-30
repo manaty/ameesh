@@ -76,6 +76,25 @@ BASCULE_CURRENT = "venv-courant"
 #: passed, or the pilot or the office cancelled it.
 EXPIRED = "expired"
 CANCELLED = "cancelled"
+#: #9567: a commit's request that ended this way is never re-emitted by a
+#: submit; only `resume` reopens it, same request, under the execution lease.
+SETTLED = ("failed", EXPIRED, CANCELLED)
+
+
+class RequestSettled(RuntimeError):
+    """#9567: the commit's request failed, was blocked or cancelled: one
+    request per commit, the next release pass names it instead of a new one."""
+    def __init__(self, request: dict):
+        self.request = request
+        reason = (request.get("reason") or request.get("last_blocked_reason")
+                  or request.get("blocked_reason") or "")
+        super().__init__(
+            "staging request %s for %s ended %s%s: no new request for this "
+            "commit; resume it once the cause is fixed "
+            "(python -m ameesh.staging_executor --config … resume %s --reason …)"
+            % (request.get("request"), str(request.get("sha") or "")[:12],
+               request.get("state"), " (%s)" % public_reason(reason) if reason else "",
+               request.get("request")))
 
 
 class ExecutionLease(role_run._AlertsLease):
@@ -1483,25 +1502,76 @@ def submit(db, cfg, options, sha, *, included=()):
                 return previous
             if not previous.get("blocked_reason"):
                 raise RuntimeError("an unfinished staging request already exists")
-        data = dict(request=uuid.uuid4().hex, sha=sha, state="pending",
-                    included=[int(lot) for lot in included], notify=options["role"],
-                    deadline=time.time() + options.get("start_timeout_s", 300))
-        if previous and previous["state"] not in ("completed", "partial"):
-            if previous.get("run"):
-                data.update(previous_host=previous["host"], previous_run=previous["run"])
-            elif previous.get("previous_run"):
-                data.update(previous_host=previous["previous_host"],
-                            previous_run=previous["previous_run"])
-            # #5450: an unproved stop's units are settled by the next attempt,
-            # before its quiescence probe; their pid must survive a new submit.
-            for field in ("unit_pid", "return_pid", "return_recovery"):
-                if previous.get(field):
-                    data[field] = previous[field]
-            blocked = previous.get("blocked_reason") or previous.get("last_blocked_reason")
-            if previous.get("return_recovery") and blocked:
-                data["blocked_reason"] = blocked
+        if previous and previous["sha"] == sha and previous["state"] in SETTLED:
+            # #9567: a failed, blocked or cancelled attempt of this commit is
+            # the alarm; the next release pass must not emit another one and
+            # deploy the moment a preflight turns green. Only an expiry no
+            # candidate ever took is reopened here, as the same request.
+            if (previous["state"] != EXPIRED or previous.get("run")
+                    or previous.get("last_blocked_reason")):
+                raise RequestSettled(previous)
+            return _reopen(db, options, previous, lease=lease)
+        data = _queued(previous, options, sha, included, uuid.uuid4().hex)
         _record(db, options["key"], data, lease=lease)
         return data
+    finally:
+        lease.release()
+
+
+def _queued(previous, options, sha, included, request_id) -> dict:
+    """A pending request, with what the previous attempt leaves to settle."""
+    data = dict(request=request_id, sha=sha, state="pending",
+                included=[int(lot) for lot in included], notify=options["role"],
+                deadline=time.time() + options.get("start_timeout_s", 300))
+    if previous and previous["state"] not in ("completed", "partial"):
+        if previous.get("run"):
+            data.update(previous_host=previous["host"], previous_run=previous["run"])
+        elif previous.get("previous_run"):
+            data.update(previous_host=previous["previous_host"],
+                        previous_run=previous["previous_run"])
+        # #5450: an unproved stop's units are settled by the next attempt,
+        # before its quiescence probe; their pid must survive a new submit.
+        for field in ("unit_pid", "return_pid", "return_recovery"):
+            if previous.get(field):
+                data[field] = previous[field]
+        blocked = previous.get("blocked_reason") or previous.get("last_blocked_reason")
+        if previous.get("return_recovery") and blocked:
+            data["blocked_reason"] = blocked
+    return data
+
+
+def _reopen(db, options, previous, *, lease, **fields) -> dict:
+    """#9567: the same request, pending again with a fresh start deadline;
+    the previous attempt's run still requires its quiescence proof."""
+    data = _queued(previous, options, previous["sha"], previous.get("included") or (),
+                   previous["request"])
+    data.update(fields, reopened_at=time.time(),
+                reopened=int(previous.get("reopened") or 0) + 1)
+    _record(db, options["key"], data, lease=lease)
+    return data
+
+
+def resume(db, cfg, options, request_id, *, reason, actor):
+    """#9567: reopen the current settled request, traced, never a new one.
+
+    Same guard as submit and cancel: the execution lease. Only the current
+    request, and only once it ended failed, expired or cancelled."""
+    reason = str(reason or "").strip()
+    if not reason:
+        raise ValueError("resume requires a reason")
+    if not str(actor or "").strip():
+        raise ValueError("resume requires an actor")
+    lease = ExecutionLease(db, options["role"], cfg.host, options["key"])
+    if lease.acquire() is None:
+        raise RuntimeError("staging execution busy; request not resumed")
+    try:
+        current = latest(db, options["key"])
+        if not current or current.get("request") != request_id:
+            raise RuntimeError("not the current staging request: " + request_id)
+        if current.get("state") not in SETTLED:
+            raise RuntimeError("staging request not settled: " + str(current.get("state")))
+        return _reopen(db, options, current, lease=lease, resumed_by=actor,
+                       resume_reason=reason)
     finally:
         lease.release()
 
@@ -1964,6 +2034,9 @@ def main(argv=None):
     cancel_p = commands.add_parser("cancel")
     cancel_p.add_argument("request")
     cancel_p.add_argument("--reason", required=True)
+    resume_p = commands.add_parser("resume")
+    resume_p.add_argument("request")
+    resume_p.add_argument("--reason", required=True)
     args = parser.parse_args(argv)
     # #5500: whatever this process creates (the attempt's worktree) must
     # pass the guard: never group or other writable.
@@ -1988,6 +2061,9 @@ def main(argv=None):
             result = submit(conn, cfg, options, args.sha)
         elif args.command == "cancel":
             result = cancel(conn, cfg, options, args.request,
+                            reason=args.reason, actor=_actor())
+        elif args.command == "resume":
+            result = resume(conn, cfg, options, args.request,
                             reason=args.reason, actor=_actor())
         else:
             result = tick(conn, cfg, options)

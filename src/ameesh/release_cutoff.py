@@ -3117,6 +3117,11 @@ def run_staging(project: ProjectRelease, release_sha: str, included: list[int],
         try:
             request = staging_executor.submit(db, config.load(), options, release_sha,
                                              included=included)
+        except staging_executor.RequestSettled as exc:
+            # #9567: this commit's request failed, was blocked or cancelled:
+            # it stays the alarm. No new request at each pass, so a preflight
+            # turning green never deploys behind the operator's back.
+            raise ReleaseBusy(_staging_busy_text(project, db, str(exc))) from exc
         except RuntimeError as exc:
             # #6520: an execution lease held by the executor that is already
             # running *this* release's request is a normal handoff, not a
