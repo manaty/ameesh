@@ -150,6 +150,35 @@ class GuestCancelTest(unittest.TestCase):
         remote.cancel.assert_called_once_with(
             "j1", timeout=offload.GUEST_CANCEL_ATTEMPT_TIMEOUT_S)
 
+    def test_an_unacknowledged_cancel_keeps_the_lease_until_expiry(self):
+        # #8553 B (cx2) : un cancel refusé (ou dont la fenêtre s'est fermée)
+        # ne prouve pas l'arrêt ; le bail n'est pas rendu, il expire de
+        # lui-même après le watchdog du prêteur, donc un drain ne peut pas
+        # chevaucher le job.
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.return_value = False
+        guard = self.guard(remote)
+        guard.admitted = True
+        with mock.patch.object(offload, "GUEST_CANCEL_RETRY_S", 0), \
+                mock.patch.object(offload, "_guest_call") as call, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(guard.cancel_job())
+            guard.__exit__(None, None, None)
+        call.assert_not_called()
+        self.assertIn("lease kept", err.getvalue())
+
+    def test_an_acknowledged_cancel_hands_the_lease_back(self):
+        remote = mock.Mock()
+        remote.host = HOST
+        remote.cancel.return_value = True
+        guard = self.guard(remote)
+        guard.admitted = True
+        with mock.patch.object(offload, "_guest_call") as call:
+            self.assertTrue(guard.cancel_job())
+            guard.__exit__(None, None, None)
+        call.assert_called_once()
+
     def test_the_vm_answer_is_the_acknowledgement(self):
         remote = offload.Remote(HOST)
         refused = subprocess.CompletedProcess([], 2, b"", b"no job")
@@ -168,6 +197,9 @@ class GuestCancelTest(unittest.TestCase):
             offload.GUEST_CANCEL_TIMEOUT_S)
         self.assertLess(offload.GUEST_UNPROVEN_S + offload.GUEST_CANCEL_TIMEOUT_S,
                         offload.GUEST_LEASE_TTL_S)
+        # #8553 B (cx2) : le bail gardé faute de cancel acquitté expire après
+        # l'arrêt certain du job par le watchdog du prêteur.
+        self.assertLess(offload.GUEST_WATCHDOG_S, offload.GUEST_LEASE_TTL_S)
 
 
 class LifecycleReadTest(unittest.TestCase):
