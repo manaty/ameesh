@@ -434,11 +434,20 @@ echo "préalables pare-feu OK : installé $(sha256sum "$I" | cut -c1-12), nouvea
 EOS
 [ $APPLY = 1 ] || { echo "(à blanc : aucun effet sur le hub)"; exit 0; }
 TS=$(date -u +%Y%m%dT%H%M%SZ); OPSF=/root/ameesh-operator-8554-HUBFW-$TS
+# v3.14 (avis cx2 B) : TS affiché AVANT tout geste, pour qu'un retour soit possible après n'importe quel échec.
+echo "TS=$TS (reçus hub $OPSF ; retour : retour-AG1-vm-operator.sh hub-pare-feu $TS)"
 RH "$OPSF" <<'EOS'
 set -euo pipefail; OPS=$1; N=/opt/ameesh/src/deploy/serveur/ameesh-bg-peer.sh; I=/usr/local/sbin/ameesh-bg-peer.sh; F=/etc/ameesh-bg-peer/ssh-veille
+ORIG="$(printf '%s\n%s' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 5432 -j ACCEPT' '-A BG-IN -j DROP')"
 umask 077; install -d -m 700 "$OPS"; cp -p "$I" "$OPS/ameesh-bg-peer.sh.avant"; iptables -w 5 -S BG-IN > "$OPS/bg-in-avant.txt"
-defait() { echo "$1 : retour à l'état d'origine" >&2; rm -f "$F"; install -m 0755 -o root -g root "$OPS/ameesh-bg-peer.sh.avant" "$I"
-  systemctl restart ameesh-bg-peer.service || true; iptables -w 5 -S BG-IN >&2 || true; exit 1; }
+# v3.14 (avis cx2 B) : la restauration est PROUVÉE (service actif, BG-IN d'origine, pair BG) ; sinon ALERTE distincte.
+defait() { echo "$1 : restauration de l'état d'origine" >&2; rm -f "$F"; install -m 0755 -o root -g root "$OPS/ameesh-bg-peer.sh.avant" "$I"
+  local ok=1; systemctl restart ameesh-bg-peer.service || ok=0
+  [ "$(systemctl is-active ameesh-bg-peer.service)" = active ] || ok=0
+  [ "$(iptables -w 5 -S BG-IN 2>/dev/null | tail -n +2)" = "$ORIG" ] || ok=0
+  wg show wg0 allowed-ips | grep -q '10.77.0.6/32' || ok=0
+  if [ $ok = 1 ]; then echo "restauration PROUVÉE : service actif, BG-IN d'origine, pair BG présent" >&2; exit 1; fi
+  echo "ALERTE : restauration NON prouvée (service/BG-IN/pair) — état hub à lire : $I status ; reçus $OPS" >&2; exit 3; }
 install -m 0755 -o root -g root "$N" "$I"; cmp -s "$N" "$I" || defait "copie du script différente"
 install -m 0644 -o root -g root /dev/null "$F"
 systemctl restart ameesh-bg-peer.service || defait "restart ameesh-bg-peer"
@@ -447,9 +456,11 @@ systemctl restart ameesh-bg-peer.service || defait "restart ameesh-bg-peer"
 wg show wg0 allowed-ips | grep -q '10.77.0.6/32' || defait "pair BG absent après relance"
 echo "H0 posé ($OPS)"
 EOS
-for i in 1 2 3 4 5 6; do ssh-keyscan -T 5 -t ed25519 "$HUB_DEST" 2>/dev/null | grep -q ' ssh-ed25519 ' && { echo "keyscan $HUB_DEST:22 depuis BG : OK"; break; }; sleep 5; done
-psql_ok=$(timeout 15 bash -c "echo > /dev/tcp/$HUB_DEST/5432" 2>/dev/null && echo ok || echo KO); echo "5432 depuis BG : $psql_ok"
-echo "TS=$TS (retour : retour-AG1-vm-operator.sh hub-pare-feu $TS)"
+# v3.14 (avis cx2 B) : les deux accès depuis BG CONDITIONNENT le succès ; sinon STOP et retour à faire.
+ok22=0; for i in 1 2 3 4 5 6; do ssh-keyscan -T 5 -t ed25519 "$HUB_DEST" 2>/dev/null | grep -q ' ssh-ed25519 ' && { ok22=1; break; }; sleep 5; done
+ok5432=0; for i in 1 2 3; do timeout 10 bash -c "echo > /dev/tcp/$HUB_DEST/5432" 2>/dev/null && { ok5432=1; break; }; sleep 5; done
+[ $ok22 = 1 ] && [ $ok5432 = 1 ] || stop "H0 posé côté hub MAIS accès BG non prouvés (:22=$ok22, :5432=$ok5432) : retour-AG1-vm-operator.sh --apply hub-pare-feu $TS"
+echo "H0 OK : depuis BG, $HUB_DEST:22 (keyscan) et :5432 joignables. TS=$TS"
 ;;
 bg-hub)   # ROOT sur BG, temps 2 (partie hub de B1-B2), REPRISE après « bg » : exige les artefacts AG1 déjà posés et intacts.
 [ "$(id -u)" = 0 ] || stop "partie bg-hub : root BG requis"

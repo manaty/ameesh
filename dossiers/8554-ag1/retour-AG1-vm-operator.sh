@@ -130,8 +130,14 @@ echo "drapeau : $([ -e "$F" ] && echo présent || echo absent)"; iptables -w 5 -
 rm -f "$F"; systemctl restart ameesh-bg-peer.service
 [ "$(iptables -w 5 -S BG-IN | tail -n +2)" = "$(printf '%s\n%s' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 5432 -j ACCEPT' '-A BG-IN -j DROP')" ] || { echo "BG-IN inattendue après retour"; exit 1; }
 wg show wg0 allowed-ips | grep -q '10.77.0.6/32' || { echo "pair BG absent après relance"; exit 1; }
-echo "retour H0 ok : BG-IN d'origine, pair BG présent"
+echo "retour H0 ok côté hub : BG-IN d'origine, pair BG présent"
 EOS
+  # v3.14 (avis cx2) : retour vérifié depuis BG : 5432 rejoint, 22 de nouveau fermé.
+  [ $APPLY = 1 ] || exit 0
+  ok5432=0; for i in 1 2 3; do timeout 10 bash -c "echo > /dev/tcp/10.77.0.1/5432" 2>/dev/null && { ok5432=1; break; }; sleep 5; done
+  ssh-keyscan -T 5 -t ed25519 10.77.0.1 2>/dev/null | grep -q ' ssh-ed25519 ' && ferme22=0 || ferme22=1
+  [ $ok5432 = 1 ] && [ $ferme22 = 1 ] || stop "retour H0 NON prouvé depuis BG (:5432=$ok5432, :22 fermé=$ferme22)"
+  echo "retour H0 prouvé depuis BG : :5432 joignable, :22 fermé"
   ;;
 hub-pg-hba)   # inverse de H6(b) : retire SEULEMENT les 2 lignes de #8554 (commentaire + règle, consécutives,
               # chacune présente une fois) ; tout autre changement ultérieur du fichier est conservé (avis cx2 v3).
