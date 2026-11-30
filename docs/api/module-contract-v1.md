@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.14, 29 November 2026**. Scope: an
+Contract revision: **1.15, 30 November 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -65,6 +65,7 @@ model, the per-harness ceiling of an unknown model, and the schedule's source),
 so a consumer stops importing `cost.load_prices`/`cost.max_price_of`; it is
 additive to 1.12 and changes no pricing, reservation or accounting path.
 Revision 1.14 adds the host capacity policy and the placements in `ameesh canon snapshot --json` (#8336, manaty/ameesh#6576): two additive content blocks in `ameesh-canon-snapshot/1`, so a consumer stops importing `canon.load` to count document slots; additive to 1.13.
+Revision 1.15 adds Preuves du worker VM et suivi de rattrapage au staging, compatibles avec 1.14.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -846,6 +847,34 @@ are sorted. Work paths, lifecycle hooks, tenant/account fields, `cwd` and
 `credential_mode` stay private. The full field table and compatibility notes
 are in the
 [canon snapshot contract](/docs/api/canon-snapshot-v1.md#host-policy-and-placements-additive-8336).
+
+### Worker de l'adaptateur VM
+
+Chaque invocation du worker publie `vmadapter.worker`, objet
+`vm-adapter:worker`, avec `host`, `version` (paquet en execution), `venv`
+(lien installe), `running_venv` (interpreteur au demarrage), `canon_ref`,
+`results` (resultat ou motif de refus par cible) et `failure` (etape et cause
+sanitisee, ou null). Sans configuration ou connexion utilisable, la sortie
+standard consigne l'impossibilite de publication ; une preuve absente ou
+vieille de plus d'une heure est reportee.
+
+L'alerte `vm_adapter_drift` signale une preuve absente/perimee, un runtime ou lien installe
+different du dernier staging atteste (sauf ascendance prouvee vers un runtime
+plus recent), un canon different de celui du scanner, ou un echec du worker.
+Elle est remise aux pilotes declares et au bureau declare, sans nom devine.
+Son identite inclut le commit staging : chaque staging renouvelle la demande
+de rattrapage, les ticks seuls ne la renvoient pas. Sans tick ni observation
+provider, un mesh qui n'a jamais utilise cet adaptateur optionnel reste muet.
+Une lecture impossible ne resout pas une alerte existante.
+
+L'attestation `ameesh-staging-actif/1`, sa forme partagee et son courrier
+portent le champ additif `vm_adapter` : `state` (`rattrape` ou `reporte`),
+`sha`, `running`, `installed`, `version`, `canon_ref`, `tick_id`, `tick_ts`,
+`detail`. Une lecture impossible donne `state=reporte` et sa cause.
+Les anciens lecteurs peuvent ignorer ce champ ; les anciens ticks qui
+ignorent le runtime ne prouvent pas le rattrapage.
+Le rapport n'execute aucun geste privilegie : le bureau rattrape par son
+mecanisme autorise ; sans tag, il rapporte « en retard, attend tag ».
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor

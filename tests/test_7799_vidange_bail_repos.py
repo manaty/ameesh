@@ -48,6 +48,16 @@ class BlockerNamesHoldersTest(unittest.TestCase):
 
 
 class AdapterEntryGuardTest(unittest.TestCase):
+    def test_unavailable_projection_names_the_missing_evidence(self):
+        store = mock.Mock()
+        store.operations.listing.return_value = []
+        footprint = {"capacity": "burst", "unknown": ["host sample stale or unreadable"]}
+        with mock.patch.object(vm_adapter.storage, "of", return_value=store), \
+                mock.patch.object(vm_adapter.host_idle, "snapshot", return_value={"vm": footprint}), \
+                mock.patch.object(vm_adapter.host_release, "_canon_read", return_value=([object()], False)):
+            with self.assertRaisesRegex(vm_adapter.Refused, "host sample stale or unreadable"):
+                vm_adapter.stop_evidence(Config(), mock.Mock(), "vm", {}, now=1030)
+
     def test_the_halt_guard_names_the_live_lease_holders(self):
         store = mock.Mock()
         store.hosts.latest.return_value = {
