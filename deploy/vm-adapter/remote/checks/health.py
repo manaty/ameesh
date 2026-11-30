@@ -35,7 +35,7 @@ SCHEMA = 'ameesh-vm-health/1'
 # DB_STATUS, WORKDIR_STATUS); other blocks (account, budget) are not health.
 HOST_BLOCKS = frozenset({'hôte non prêt', 'base injoignable', 'dossier absent'})
 RUNNER_UNIT = r'ameesh-runner-agent@[A-Za-z0-9_.-]+\.service'
-RUNNER_ID = r'runner-([A-Za-z0-9_.-]+)@[A-Za-z0-9][A-Za-z0-9._-]{0,63}'
+RUNNER_ID = r'runner-([A-Za-z0-9_.-]+)@([A-Za-z0-9][A-Za-z0-9._-]{0,63})'
 
 
 def document(path, uid, mode):
@@ -201,9 +201,11 @@ def live(ts, now):
 def excused(rows, runner_id, now):
     """#9577: a runner without a lease is healthy only in a state its agent's
     one row of the same `list --json` read proves: (a) a relief, the lease
-    held live by another runner (governance election, #7638); (b) a budget
-    pause, or an operator pause without end or not yet over (file-decoupage
-    included). An unknown, duplicated or ambiguous row is never excused.
+    held live by the same agent's runner on another host (governance
+    election, #7638); (b) a budget pause, or an operator pause whose end is
+    explicitly null (`--indefinite`) or not yet over (file-decoupage
+    included). An unknown, duplicated or ambiguous row (foreign or empty
+    owner, missing end key) is never excused.
     Not excused: an idle agent whose claim the canon refuses
     (`canon_claim_ok` false, e.g. a placement diverged until `canon sync`):
     its runner can never claim, a configuration fault this receipt reports."""
@@ -216,12 +218,15 @@ def excused(rows, runner_id, now):
     row = mine[0]
     owner = row.get('lease_owner')
     if owner is not None:
-        return (isinstance(owner, str) and owner != runner_id
+        other = re.fullmatch(RUNNER_ID, owner) if isinstance(owner, str) else None
+        return (other is not None and other[1] == match[1] and other[2] != match[2]
                 and live(row.get('lease_expires_ts'), now))
     if row.get('paused_on_budget') is True:
         return True
-    until = row.get('operator_pause_until_ts')
-    return row.get('operator_paused') is True and (until is None or live(until, now))
+    if row.get('operator_paused') is not True or 'operator_pause_until_ts' not in row:
+        return False
+    until = row['operator_pause_until_ts']
+    return until is None or live(until, now)
 
 
 def lacking(rows, runner_ids, now):

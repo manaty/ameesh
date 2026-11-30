@@ -284,6 +284,12 @@ class ExcusedRunnerTest(unittest.TestCase):
             with self.subTest(expires=expires), self.assertRaises(ValueError):
                 self.ready(dict(lease_owner='runner-other@ag2', lease_expires_ts=expires))
 
+    def test_relief_owner_must_be_the_same_agent_on_another_host(self):
+        for owner in ('', ' ', 'x', 'runner-probe@ag2', 'runner-other@',
+                      'runner-other@ag2 ', 7, ['runner-other@ag2']):
+            with self.subTest(owner=owner), self.assertRaises(ValueError):
+                self.ready(dict(lease_owner=owner, lease_expires_ts=self.now + 60))
+
     def test_operator_or_budget_pause_is_green(self):
         for row in (dict(operator_paused=True, operator_pause_until_ts=self.now + 600),
                     dict(operator_paused=True, operator_pause_until_ts=None),
@@ -293,7 +299,10 @@ class ExcusedRunnerTest(unittest.TestCase):
 
     def test_pause_over_or_not_proven_is_red(self):
         for row in (dict(operator_paused=True, operator_pause_until_ts=self.now - 1),
-                    dict(operator_paused='true'), dict(paused_on_budget=1),
+                    dict(operator_paused=True),
+                    dict(operator_paused=True, operator_pause_until_ts='9999999999'),
+                    dict(operator_paused='true', operator_pause_until_ts=None),
+                    dict(paused_on_budget=1),
                     dict(operator_paused=False, paused_on_budget=False, status='idle')):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 self.ready(dict(row, lease_owner=None))
