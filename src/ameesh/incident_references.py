@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -138,7 +139,12 @@ def load(cfg, *, now: float | None = None) -> tuple[Interval, ...]:
     from . import canon, mechanics
     if cfg is not None and not canon.configured(cfg):
         return ()
-    document = mechanics.configured(cfg)
+    try:
+        document = mechanics.configured(cfg)
+    except mechanics.MechanicsError as exc:
+        print('warning: post-incident reference bounds unavailable: %s' % exc,
+              file=sys.stderr)
+        return ()
     bounds = document.post_incident_bounds
     if bounds is None:
         return ()

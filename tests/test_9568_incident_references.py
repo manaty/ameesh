@@ -4,7 +4,7 @@ import io
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -91,6 +91,15 @@ class IncidentReferencesTest(unittest.TestCase):
         data['unknown'] = 1
         with self.assertRaises(mechanics.MechanicsError):
             incident_references.compile_bounds(data, 'test')
+
+    def test_unreadable_configured_mechanics_warns_and_keeps_reads_available(self):
+        from ameesh import mechanics
+        cfg = types.SimpleNamespace(canon='/configured/canon')
+        with mock.patch.object(mechanics, 'configured', side_effect=mechanics.MechanicsError('invalid canon')), \
+             redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(incident_references.load(cfg), ())
+        self.assertIn('post-incident reference bounds unavailable', err.getvalue())
+        self.assertIn('invalid canon', err.getvalue())
 
     def test_mechanics_compiles_and_rejects_invalid_block(self):
         from ameesh import mechanics
