@@ -282,12 +282,19 @@ class RealCompositionTest(unittest.TestCase):
                    HELPER.read_text(encoding="utf-8"))
         self.write("tests/parts/toujours.txt", "test_cluster\n")
         self.write("tests/test_l161f_plan.py", "# vert\n")
+        # #9578 : le témoin ne rougit qu'une fois la migration de l'unité 2
+        # présente ; sur la base et le préfixe de l'unité 1 il est vert, ce qui
+        # laisse le rejeu du préfixe précédent confirmer l'unité désignée.
         self.write("tests/test_cluster.py",
+                   "import pathlib\n"
                    "import unittest\n"
                    "\n"
                    "class T(unittest.TestCase):\n"
                    "    def test_x(self):\n"
-                   "        self.fail('colonne non classée')\n")
+                   "        root = pathlib.Path(__file__).resolve().parents[1]\n"
+                   "        self.assertFalse(\n"
+                   "            (root / 'src/ameesh/migrations/0492_x.sql').exists(),\n"
+                   "            'colonne non classée')\n")
         self.git("add", "-A")
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD")
