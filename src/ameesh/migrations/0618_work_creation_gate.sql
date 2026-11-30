@@ -2,12 +2,12 @@
 -- 0618_work_creation_gate — #9569 : une chute brutale de `work_items` est un
 -- incident, pas une file vide.
 --
--- Le 29/11 à 17:26-17:27Z, un TRUNCATE de banc a vidé `work_items` (8 510
+-- Le 29/11 à 17:26-17:27Z, un vidage de banc a emporté `work_items` (8 510
 -- lignes vivantes) ; la passe de découpage a lu « aucun lot démarrable » et a
 -- recréé des lots, dont les ids entraient en collision avec la restauration.
 --
--- Cette table garde le dernier relevé **hors de `work_items`** : un TRUNCATE
--- de la file ne l'emporte pas, contrairement à une lecture en mémoire ou à une
+-- Cette table garde le dernier relevé **hors de `work_items`** : un vidage de
+-- la file ne l'emporte pas, contrairement à une lecture en mémoire ou à une
 -- colonne de la table vidée. `max_id` et `item_count` sont les valeurs du
 -- dernier relevé sain ; une lecture inférieure (max ou compte) gèle la
 -- création (découpage, repli, veille GitHub, intake) et alerte le pilote.
@@ -17,7 +17,9 @@
 --
 -- Aucune clé étrangère vers `work_items` : le `TRUNCATE ... CASCADE` de
 -- l'incident ne doit pas emporter le dernier relevé avec la file. Migration
--- additive seulement.
+-- additive seulement (§11 bis) : le relevé initial est une écriture dans la
+-- table neuve, et le déclencheur ne fait qu'appliquer un gel déjà posé (voir
+-- plus bas).
 set local lock_timeout = '5s';
 
 create table if not exists work_creation_gate (
@@ -40,7 +42,7 @@ create table if not exists work_creation_gate (
 comment on table work_creation_gate is
     '#9569 : dernier relevé de work_items (max id et compte) et gel de création quand la file chute ; la levée est un geste de pilote.';
 comment on column work_creation_gate.max_id is
-    '#9569 : max(id) du dernier relevé sain, hors de work_items pour survivre à un TRUNCATE de la file.';
+    '#9569 : max(id) du dernier relevé sain, hors de work_items pour survivre au vidage de la file.';
 comment on column work_creation_gate.item_count is
     '#9569 : count(*) du dernier relevé sain, même raison.';
 comment on column work_creation_gate.frozen_at is
@@ -55,45 +57,36 @@ comment on column work_creation_gate.lifted_at is
     '#9569 : instant de la levée explicite par un pilote ou un humain.';
 
 -- Relevé initial : la porte est armée dès la migration, avant la première
--- passe du nouveau code. Pendant un déploiement progressif, un écrivain N-1
--- qui vide ensuite la file est donc déjà vu par le déclencheur ci-dessous.
+-- passe du nouveau code. Une chute survenue pendant le déploiement est donc
+-- vue à la première lecture neuve (max ou compte), au lieu d'être prise pour
+-- l'état de départ. L'écriture ne touche que la table neuve.
 insert into work_creation_gate (scope, max_id, item_count, observed_at)
 select 'work_items', coalesce(max(id), 0), count(*)::bigint, clock_timestamp()
   from work_items
 on conflict (scope) do nothing;
 
--- N-1 (avis B de mty-amh-impl-11, 30/11) : la porte tient à la frontière de
--- la base, pas seulement dans le code neuf. Un écrivain de la version
--- précédente ignorait `frozen_at` ; une création peut aussi se glisser entre
--- le relevé d'une passe et son INSERT. Le déclencheur relit la porte et la
--- file dans la transaction de l'écriture, sous `FOR SHARE` : le gel (`FOR
--- UPDATE`) attend le commit de l'écriture en cours, et toute écriture qui
--- arrive après voit l'état gelé.
---
--- Il refuse aussi une file tombée sous le dernier relevé sain alors qu'aucune
--- passe ne l'a encore gelée : la détection couvre l'écriture elle-même, sans
--- fenêtre entre deux relevés. Le refus est classé par le nom de contrainte
--- (`work_creation_gate_frozen`, `work_creation_gate_fallen`), jamais par le
--- texte (contrat DbError). Une restauration s'insère APRÈS la levée explicite
--- (`ameesh work creation-gate lift`) : le gel refuse toute écriture, y compris
--- les lignes restaurées, jusqu'à ce qu'un pilote constate l'incident.
-create or replace function work_creation_gate_guard() returns trigger
+-- N-1 (avis B de mty-amh-impl-11, 30/11) : après un gel, un écrivain de la
+-- version précédente doit être refusé lui aussi. Il ignore `frozen_at` ; le
+-- déclencheur relit la porte sous `FOR SHARE` dans la transaction de
+-- l'écriture : le gel (`FOR UPDATE`) attend le commit de l'écriture en cours,
+-- et toute écriture qui arrive après voit l'état gelé. Il ne lit pas
+-- `work_items` : la détection de la chute reste au code neuf (`observe` et
+-- `refusal` relisent la file sous le verrou de la porte), et le déclencheur
+-- ne change donc rien à l'écriture normale du code d'avant — seulement un gel
+-- déjà posé. C'est ce que déclare le marqueur ci-dessous, relu avec le lot.
+create function work_creation_gate_guard() returns trigger
 language plpgsql as $$
 declare
-    last_max bigint;
-    last_count bigint;
     gate_frozen_at timestamptz;
-    current_max bigint;
-    current_count bigint;
 begin
-    select max_id, item_count, frozen_at
-      into last_max, last_count, gate_frozen_at
+    select frozen_at
+      into gate_frozen_at
       from work_creation_gate
      where scope = 'work_items'
        for share;
     if not found then
-        -- Première installation (ou banc qui a vidé la porte) : aucun relevé,
-        -- rien à comparer ; la migration arme la porte sur une base existante.
+        -- Première installation (ou banc qui a vidé la porte) : aucun gel,
+        -- l'écriture passe ; la passe suivante arme la porte.
         return new;
     end if;
     if gate_frozen_at is not null then
@@ -101,19 +94,11 @@ begin
             using errcode = 'P0001',
                   constraint = 'work_creation_gate_frozen';
     end if;
-    select coalesce(max(id), 0), count(*)::bigint
-      into current_max, current_count
-      from work_items;
-    if current_max < last_max or current_count < last_count then
-        raise exception 'creation refused: work_items fell from % (max id %) to % (max id %) — this is an incident, not an empty queue; no lot is created until the base is restored and a pilot lifts the freeze', last_count, last_max, current_count, current_max
-            using errcode = 'P0001',
-                  constraint = 'work_creation_gate_fallen';
-    end if;
     return new;
 end;
 $$;
 
-drop trigger if exists work_items_creation_gate on work_items;
+-- ameesh: trigger compatible with previous code
 create trigger work_items_creation_gate
 before insert on work_items
 for each row execute function work_creation_gate_guard();
