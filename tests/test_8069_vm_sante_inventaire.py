@@ -6,6 +6,8 @@ a root card posed once (8/11); an agent added or retired made the receipt
 red (`inventory:ValueError`). The units now come from the user manager.
 Defect 2: readiness required a lease from every runner, while a `returning`
 return with claims closed lets only its probe agent claim (#7874).
+#9577: elsewhere, a runner without a lease is green only when excused
+(relief to a live lease elsewhere, operator or budget pause).
 """
 from __future__ import annotations
 
@@ -252,6 +254,83 @@ class ClosedReturnReadinessTest(unittest.TestCase):
         self.assertEqual(code, 0, receipt)
         status = [argv for argv in producer.calls if 'status' in argv]
         self.assertEqual(status[0][-3:], ['host', 'status', 'vm'])
+
+
+class ExcusedRunnerTest(unittest.TestCase):
+    """#9577: a runner without a lease is green only in a state proven by its
+    agent's one row of the same `list --json` read (bureau #239552)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
+        self.addCleanup(self.temp.cleanup)
+        self.units = {PROBE: ('active', 'enabled'), OTHER: ('active', 'enabled')}
+        self.now = time.time()
+        self.leased = dict(name='probe', lease_owner=IDS[PROBE], lease_expires_ts=self.now + 60)
+
+    def ready(self, other):
+        health.readiness([self.leased, dict(other, name='other')],
+                         [IDS[PROBE], IDS[OTHER]], self.now)
+
+    def test_relief_with_a_live_lease_elsewhere_is_green(self):
+        producer = Producer(self.temp.name, units=self.units, control=None,
+                            leases=[('probe', IDS[PROBE], IDS[PROBE]),
+                                    ('other', 'runner-other@ag2', 'runner-other@ag2')])
+        code, receipt = producer.run()
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse([argv for argv in producer.calls if 'status' in argv])
+
+    def test_relief_with_an_expired_or_unreadable_lease_elsewhere_is_red(self):
+        for expires in (self.now - 1, None, float('nan'), True, '9999999999'):
+            with self.subTest(expires=expires), self.assertRaises(ValueError):
+                self.ready(dict(lease_owner='runner-other@ag2', lease_expires_ts=expires))
+
+    def test_operator_or_budget_pause_is_green(self):
+        for row in (dict(operator_paused=True, operator_pause_until_ts=self.now + 600),
+                    dict(operator_paused=True, operator_pause_until_ts=None),
+                    dict(paused_on_budget=True, status='blocked')):
+            with self.subTest(row=row):
+                self.ready(dict(row, lease_owner=None))
+
+    def test_pause_over_or_not_proven_is_red(self):
+        for row in (dict(operator_paused=True, operator_pause_until_ts=self.now - 1),
+                    dict(operator_paused='true'), dict(paused_on_budget=1),
+                    dict(operator_paused=False, paused_on_budget=False, status='idle')):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.ready(dict(row, lease_owner=None))
+
+    def test_canon_refused_idle_runner_stays_red(self):
+        # claude1/claude2 on AG3 (30/11): idle, no pause, claim refused by a
+        # diverged placement; their runner can never claim: red, documented.
+        with self.assertRaises(ValueError):
+            self.ready(dict(lease_owner=None, status='idle', operator_paused=False,
+                            paused_on_budget=False, canon_claim_ok=False))
+
+    def test_runner_unknown_or_ambiguous_in_list_is_red(self):
+        paused = dict(lease_owner=None, operator_paused=True, operator_pause_until_ts=None)
+        for rows in ([self.leased],
+                     [self.leased, dict(paused, name='other'), dict(paused, name='other')]):
+            with self.subTest(rows=len(rows)), self.assertRaises(ValueError):
+                health.readiness(rows, [IDS[PROBE], IDS[OTHER]], self.now)
+        with self.assertRaises(ValueError):
+            health.readiness([self.leased, dict(paused, name='other')],
+                             [IDS[PROBE], 'not-a-runner-id'], self.now)
+
+    def test_excused_runner_skips_the_host_control(self):
+        producer = Producer(self.temp.name, units=self.units, control=None,
+                            leases=[('probe', IDS[PROBE], IDS[PROBE]), ('other', None, IDS[OTHER])])
+        command = producer.command
+
+        def paused(argv, end, **kw):
+            out = command(argv, end, **kw)
+            if argv[-2:] == ['list', '--json']:
+                rows = json.loads(out)
+                rows[1].update(operator_paused=True, operator_pause_until_ts=time.time() + 600)
+                out = json.dumps(rows)
+            return out
+        producer.command = paused
+        code, receipt = producer.run()
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse([argv for argv in producer.calls if 'status' in argv])
 
 
 class HostStatusReturnProbeTest(PgTestCase):
