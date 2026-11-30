@@ -1498,19 +1498,21 @@ def declared_identity(canons, name: str, db: Db | None = None) -> str | None:
     identités pour ce nom, ou si, `db` donnée, le primaire d'un alias est déjà
     inscrit au registre (le registre, qui n'a pas résolu l'alias, le tient
     pour une autre identité : jamais de dépôt chez un homonyme)."""
-    found: set[str] = set()
+    # B dev3 #49293 : toutes les fiches qui revendiquent le nom (titre ou
+    # alias), admises ou non ; deux titres distincts, c'est une ambiguïté.
+    claimed: set[str] = set()
+    admitted: set[str] = set()
     for canon in canons or ():
         for agent in canon.agents:
             if name != agent.title and name not in (agent.aliases or ()):
                 continue
+            claimed.add(agent.title)
             admission = placement_mod.admission_of(canon, agent.title)
             if admission is not None and placement_mod.admitted_hosts(canon, admission):
-                found.add(agent.title)
-            elif agent.title != name:
-                return None            # alias aussi tenu par une fiche non admise
-    if len(found) != 1:
+                admitted.add(agent.title)
+    if len(claimed) != 1 or claimed != admitted:
         return None
-    primary = found.pop()
+    primary = next(iter(claimed))
     if db is not None and primary != name and registry.get(db, primary) is not None:
         return None
     return primary

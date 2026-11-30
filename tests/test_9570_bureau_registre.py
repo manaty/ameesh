@@ -151,6 +151,26 @@ class CourrierEtHandoffTest(_CanonDbCase):
             mail.send(self.db, "orchestre", "ouvrier-b", body)
         stored = self.db.query("SELECT recipient FROM agent_mailbox WHERE body = %s", (body,))
         self.assertEqual([r["recipient"] for r in stored], ["ouvrier-b"])
+        # garde serveur d'un dépôt médié
+        from ameesh.mediated_executor import scope
+        with self.assertRaises(scope.ScopeError):
+            self.scope_send(canons, "ouvrier-b")
+
+    def test_titre_non_admis_et_alias_admis_jamais_route(self):
+        """B dev3 #49293 : « ouvrier-b » est le TITRE d'une fiche non admise
+        (canon A) et l'ALIAS de la fiche admise ouvrier (canon B)."""
+        self.alias_ouvrier(self.root)
+        other = self.example_copy()
+        path = os.path.join(other, "agents", "ouvrier.md")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace("title: ouvrier\n", "title: ouvrier-b\n", 1))
+        os.remove(os.path.join(other, "placements", "ouvrier-banc.md"))
+        canons = [self.load(), canon_mod.load(other, untrusted=True)]
+        self.assertIsNone(canon_sync.declared_identity(canons, "ouvrier-b", self.db))
+        self.assertIsNone(canon_sync.declared_identity(canons[::-1], "ouvrier-b", self.db))
+        self.refused_everywhere(canons, "Titre ou alias : ambigu.")
 
     def test_alias_ambigu_entre_deux_canons_jamais_route(self):
         """B cx2 #239451 : deux canons, le même alias pour deux identités absentes."""
