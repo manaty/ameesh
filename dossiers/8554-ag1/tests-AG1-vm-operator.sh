@@ -97,7 +97,7 @@ SQL
   # (identité scram-sha-256:vm_probe, ssl=t), puis code de sortie ≠ 0 ET refus HBA de PostgreSQL « no encryption ».
   # Acceptation SCRAM sans SSL = NOTE (règle host, impl-03 B2). Toute autre erreur (ssh, DSN, mot de passe,
   # serveur absent) = ECHEC, jamais un faux OK.
-  q() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 "root@$AG1" "runuser -u vm-operator -- psql \"\$(python3 -I -c 'import json;print(json.load(open(\"/etc/ameesh-vm-adapter/remote-database.json\"))[\"dsn\"])') $1 connect_timeout=10\" -X -At -c \"select system_user||'|'||ssl from pg_stat_ssl where pid = pg_backend_pid()\""; }
+  q() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 "root@$AG1" "runuser -u vm-operator -- psql \"\$(python3 -I -c 'import json;print(json.load(open(\"/etc/ameesh-vm-adapter/remote-database.json\"))[\"dsn\"])') $1 connect_timeout=10\" -X -At -c \"select system_user||'|'||case when ssl then 't' else 'f' end from pg_stat_ssl where pid = pg_backend_pid()\""; }
   ssl=$(q sslmode=require 2>&1); rc_ssl=$?
   if [ $rc_ssl -eq 0 ] && [ "$ssl" = 'scram-sha-256:vm_probe|t' ]; then
     echo "OK   vm_probe en SSL, identité scram-sha-256:vm_probe"

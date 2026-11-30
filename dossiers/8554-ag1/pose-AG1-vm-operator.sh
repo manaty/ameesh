@@ -48,7 +48,7 @@ R3() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyCheckin
 # Les pièces locales doivent correspondre à SHA256SUMS (relu, figé).
 # Règle pg_hba EFFECTIVE pour vm_probe@ameesh depuis 10.78.0.11 en SSL (avis cx2 v3) : première règle
 # candidate de pg_hba_file_rules (ordre réel, includes compris). sur=f = correspondance non décidable ici
-# (nom d'hôte, samenet/samehost, mot-clé de base, liste @fichier, expression /regex ; avis cx2 v3.2).
+# (nom d'hôte, samenet/samehost, mot-clé de base, expression /regex ; avis cx2 v3.2 ; une liste @fichier est déjà développée par pg_hba_file_rules, v3.6).
 # Les règles IPv6 sont écartées : le client 10.78.0.11 est IPv4 (avis impl-03 B1)
 # → STOP et lecture humaine.
 REGLE_SQL="select rule_number||'|'||file_name||'|'||line_number||'|'||type||'|'||coalesce(address,'')||'|'||auth_method||'|'||case when sur then 't' else 'f' end
@@ -66,7 +66,7 @@ from (select r.*, (address = 'all' or address ~ '^[0-9.]+\$') and not (database 
 # « scram-sha-256:vm_probe|t »), ou l'erreur PostgreSQL. Preuve que la règle CHARGÉE est la bonne.
 preuve_ag1() { R1 <<'EOS'
 runuser -u vm-operator -- psql "$(python3 -I -c 'import json;print(json.load(open("/etc/ameesh-vm-adapter/remote-database.json"))["dsn"])') connect_timeout=10" \
-  -X -At -v ON_ERROR_STOP=1 -c "select system_user||'|'||ssl from pg_stat_ssl where pid = pg_backend_pid()" 2>&1
+  -X -At -v ON_ERROR_STOP=1 -c "select system_user||'|'||case when ssl then 't' else 'f' end from pg_stat_ssl where pid = pg_backend_pid()" 2>&1
 EOS
 }
 RH() { [ -n "${HUB_SSH:-}" ] || stop "HUB_SSH (route root hub de la décision #8554) non fourni"

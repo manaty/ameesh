@@ -1,5 +1,5 @@
 #!/bin/bash
-# #8554 v3.4 — simulation des chemins H6 (avis cx2 v3.3) : faux ssh (AG1) et faux hub, AUCUN accès réseau.
+# #8554 v3.6 — simulation des chemins H6 (avis cx2 v3.3) : faux ssh (AG1) et faux hub, AUCUN accès réseau.
 # Usage : bash sim-chemins-h6.sh   (depuis n'importe où ; travaille dans un répertoire temporaire)
 # Les cas « retour » lisent le vrai /etc/ameesh-vm-adapter/enrollment.json (garde AG1 non inscrit) : à jouer sur BG.
 set -u; ICI=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); export T; mkdir -p "$T/bin"
@@ -45,4 +45,10 @@ retour "passfile AG1 absent" 0 "0:PASSFILE-ABSENT" 0
 retour "encore accepté par une autre règle" 0 "0:scram-sha-256:vm_probe" 1
 retour "transport KO" 0 "$TO" 1
 retour "hub KO" 1 "0:x" 1
+# v3.6 (impl-03 B3) : la simulation injecte « |t » ; elle doit donc vérifier que les preuves réelles rendent bien t/f.
+# PostgreSQL rend `bool::text` en true/false (vérifié sur le PG 17 du hub : `|false` contre `|f`).
+for f in pose-AG1-vm-operator.sh tests-AG1-vm-operator.sh; do
+  if grep -q "||ssl from pg_stat_ssl" "$ICI/$f" || ! grep -q "case when ssl then 't' else 'f' end from pg_stat_ssl" "$ICI/$f"; then
+    echo "KO   $f : la preuve SSL ne rend pas t/f"; KO=$((KO+1)); else echo "OK   $f : preuve SSL rendue en t/f"; fi
+done
 rm -rf "$T"; [ $KO = 0 ] && echo "SIMULATION : tous les chemins conformes" || { echo "SIMULATION : ÉCARTS"; exit 1; }
