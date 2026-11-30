@@ -70,6 +70,58 @@ Postgres n'est jamais exposé sur Internet.
    des humains restent sur leurs appareils.
 7. **Lancer une persona** : `systemctl enable --now ameesh-runner@<persona>`.
 
+## Restauration : contrôles après COMMIT (#9604)
+
+Une restauration logique (dump) se contrôle **après son COMMIT, en deux
+temps : avant puis après la relance des exécuteurs** : le dump ne restitue
+que les lignes écrites, alors que les runners, baux, jalons, verdicts et veilles vivent aussi en base. R3
+(#9565) a rendu la base au dump de 03:38Z puis l'a remise en service sans ces
+contrôles : trois agents d'AG3 sans runner, des identités vivantes arrêtées
+par la restauration, des lots livrés sans jalon terminal ni verdict, et une
+veille muette. `ameesh doctor --after-restore` (#9604) fait ces contrôles en
+lecture seule (SELECT) sur la base restaurée ou sur une copie :
+
+```bash
+# sur la base vive, AVANT la restauration : registre + maxima de séquences
+ameesh doctor --after-restore --dsn "$DSN" --export-before etat-avant.json
+
+# après le COMMIT, avant de relancer les exécuteurs : (b) à (e), (a) différé
+ameesh doctor --after-restore --dsn "$DSN" --before etat-avant.json
+
+# après relance des exécuteurs, avant d'ouvrir le trafic : (a) vivant
+ameesh doctor --after-restore --dsn "$DSN" --before etat-avant.json --after-restart
+```
+
+| id | Contrôle | Défaut |
+|---|---|---|
+| (a) | Avant relance : chaque agent placé (`placement_ref`, `mode=execute`, non retiré) a un hôte. Après relance (`--after-restart`) : bail valide sur son hôte et `runner_seen_at` frais (≥ 2 × l'intervalle de bail, 120 s au moins) | agent sans hôte ; runner mort ou bail absent/expiré |
+| (b) | Aucune identité vivante avant la restauration n'est arrêtée ou absente après | ligne arrêtée par la restauration, ou disparue |
+| (c) | Dans la fenêtre `--since` (7 jours par défaut), chaque lot livré/fusionné a un jalon terminal **après** son dernier gel ; les verdicts manquants ou le quorum incomplet sont signalés (WARN) pour tout lot de la fenêtre, et un lot terminal sans gel conservé aussi | jalon terminal antérieur au gel |
+| (d) | Chaque veille a émis dans 3 × sa période (15 min au moins) et son sender existe et n'est pas arrêté | veille muette ou sender arrêté |
+| (e) | Chaque séquence est au-dessus des maxima restaurés **et** des maxima d'avant prouvés, et aucun id post-incident n'est réutilisé | `last_value` sous un maximum, ou ids d'après l'incident sans borne déclarée (#9568) |
+
+**État d'avant, obligatoire.** (b) compare le registre restauré au registre
+d'avant ; (e) compare les séquences aux maxima d'avant. Le seul export qui
+prouve les deux est `--export-before`, joué sur la base vive avant la
+restauration (JSON `ameesh-after-restore-before/1`, fichier 0600). L'export
+doit couvrir **toutes** les séquences restaurées : un binding absent (export
+partiel, table apparue depuis) n'est pas un plancher nul, il rend (e) non
+concluant. Un schéma de copie (`--before-schema <schéma>`) ne prouve (e) que
+s'il porte toutes les tables des séquences ; un fichier réduit au registre
+(ancien format, liste de lignes) ne prouve pas les planchers. Sans aucune
+référence, toute ligne arrêtée par la restauration est un défaut.
+
+**Deux temps.** Avant la relance, (a) ne peut pas exiger un heartbeat : une
+restauration suivie d'un arrêt a forcément des baux échus. Le premier passage
+vérifie donc (b) à (e) et l'hôte des agents ; après relance, le second
+(`--after-restart`) exige les runners vivants **avant** d'ouvrir le trafic.
+
+**Codes de sortie** : `0` vert (les WARN ne bloquent pas), `1` au moins un
+défaut — ne pas relancer les exécuteurs, corriger la cause ou restaurer une
+autre cible ; `2` non concluant (base injoignable, état d'avant illisible,
+maxima d'avant non prouvés, borne post-incident illisible). `--json` rend le
+rapport `ameesh-after-restore/1`.
+
 ## Retour arrière
 
 - **Une persona** : `agent-runner stop <persona>`, puis `systemctl disable --now ameesh-runner@<persona>`.
