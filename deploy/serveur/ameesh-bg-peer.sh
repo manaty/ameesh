@@ -7,6 +7,7 @@
 set -euo pipefail
 IF=wg0; SRC=10.77.0.6/32; DB=10.77.0.1/32
 PUB_FILE=/etc/ameesh-bg-peer/bureau-goal.pub      # clé PUBLIQUE de BG, root 0644
+SSH_VEILLE=/etc/ameesh-bg-peer/ssh-veille
 IPT="iptables -w 5"
 pub() { local p; p=$(tr -d '[:space:]' < "$PUB_FILE"); [[ $p =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$ ]] || { echo "clé publique invalide" >&2; exit 2; }; printf '%s' "$p"; }
 # etat_pair PUB : imprime "present" ou "absent" ; rc != 0 si wg0 est illisible (jamais pris pour une absence)
@@ -24,7 +25,13 @@ start)
   $IPT -N BG-IN 2>/dev/null || true
   $IPT -F BG-IN
   $IPT -A BG-IN -d $DB -p tcp --dport 5432 -j ACCEPT
+  attendu="-A BG-IN -d $DB -p tcp -m tcp --dport 5432 -j ACCEPT"
+  if [ -e "$SSH_VEILLE" ]; then
+    $IPT -A BG-IN -d $DB -p tcp --dport 22 -j ACCEPT
+    attendu+=$'\n'"-A BG-IN -d $DB -p tcp -m tcp --dport 22 -j ACCEPT"
+  fi
   $IPT -A BG-IN -j DROP
+  attendu+=$'\n'"-A BG-IN -j DROP"
   regle INPUT -i $IF -s $SRC -j BG-IN
   $IPT -N DOCKER-USER 2>/dev/null || true
   regle DOCKER-USER -i $IF -s $SRC -j DROP           # DNAT Docker 55432 -> FORWARD
@@ -32,7 +39,7 @@ start)
   $IPT -C INPUT -i $IF -s $SRC -j BG-IN
   $IPT -C DOCKER-USER -i $IF -s $SRC -j DROP
   $IPT -C FORWARD -i $IF -s $SRC -j DROP
-  [ "$($IPT -S BG-IN | tail -n +2)" = "$(printf '%s\n%s' "-A BG-IN -d $DB -p tcp -m tcp --dport 5432 -j ACCEPT" "-A BG-IN -j DROP")" ] || { echo "STOP : BG-IN inattendue" >&2; exit 1; }
+  [ "$($IPT -S BG-IN | tail -n +2)" = "$attendu" ] || { echo "STOP : BG-IN inattendue" >&2; exit 1; }
   wg set $IF peer "$PUB" allowed-ips 10.77.0.6/32
   wg show $IF allowed-ips | awk -v p="$PUB" '$1==p && $2=="10.77.0.6/32" && NF==2 {ok=1} END{exit !ok}' || { echo "STOP : pair non vérifié" >&2; exit 1; }
   ;;
@@ -55,6 +62,7 @@ stop)
   fi
   ;;
 status)
+  if [ -e "$SSH_VEILLE" ]; then echo "ssh-veille : activé"; else echo "ssh-veille : désactivé"; fi
   etat_pair "$(pub)" || echo "wg0 illisible"
   $IPT -L BG-IN -v -n 2>/dev/null || echo "BG-IN absente"
   $IPT -S INPUT | grep -- "-s $SRC" || true; $IPT -S DOCKER-USER | grep -- "-s $SRC" || true; $IPT -S FORWARD | grep -- "-s $SRC" || true

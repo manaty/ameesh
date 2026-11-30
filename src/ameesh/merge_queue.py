@@ -3023,6 +3023,52 @@ def target_tip(repo: str, target: str, clone=None) -> tuple[str | None, str]:
 AUTHORS_SWEEP_BUDGET_S = 300.0
 
 
+def train_enrollment(cfg, db, project, lot, *, clone, actor="") -> dict | None:
+    """#9600 : inscrire `lot` au train quand ce projet en a un actif.
+
+    `queue add` ne fabrique pas une ligne de fusion directe sur une cible
+    d'intégration (§11 bis). Si le projet déclare un train actif avec
+    candidats, l'inscription passe par la qualification de paquet
+    (:func:`train_assembly.enroll_lot`) : reçu `packet enrollment`, hold de
+    pilote respecté, aucune fusion. Rend la ligne de file, ou None quand ce
+    projet n'est pas servi par un train actif (la file radar ordinaire
+    s'applique).
+    """
+    from . import train_assembly
+    if project is None:
+        # #1761: a host without a declared radar project passes project=None
+        # and opens the ordinary queue from a disposable clone.
+        return None
+    try:
+        spec = train_assembly.project_of(cfg, project.name, host_check=False)
+    except train_assembly.ConfigurationError:
+        return None
+    if not spec.candidate or (getattr(cfg, "train", None) or {}).get("mode") != "active" \
+            or _remote_branch(spec.target) != _remote_branch(project.target):
+        return None
+    # A lot aimed at another branch (a work branch, another integration
+    # target) keeps the ordinary radar path; only the train's own target is
+    # an enrollment.
+    try:
+        item = work.get(db, lot)
+    except Exception:  # noqa: BLE001 - the normal path names an unreadable lot
+        item = None
+    target = (item or {}).get("branch_target") or project.target
+    if _remote_branch(spec.target) != _remote_branch(target):
+        return None
+    from . import pilot_gesture
+    try:
+        pilot_gesture.guard(cfg, db, "queue", "queue add #%d" % lot,
+                            project=project.name)
+    except pilot_gesture.GestureRefused as exc:
+        raise QueueError(str(exc)) from exc
+    try:
+        result = train_assembly.enroll_lot(cfg, db, project, lot, clone=clone, actor=actor)
+    except Exception as exc:  # noqa: BLE001 - the CLI names the refusal
+        raise QueueError("train enrollment refused: %s" % exc) from exc
+    return result["entry"]
+
+
 def readiness(db, lot: int, repo: str, **kwargs) -> dict:
     """`_readiness`, la lecture d'auctorialité bornée (#3974)."""
     from . import review_authors
@@ -4351,17 +4397,26 @@ def run(cfg, db, args) -> int:
             # l'union garde le comportement fusionné de main.
             clone, scratch = working_clone(cfg, repo, project)
             try:
-                row = enter(db, args.id, repo=repo, actor=args.actor, project=project,
-                            clone=clone, cfg=cfg)
+                enrolled = train_enrollment(cfg, db, project, args.id, clone=clone,
+                                            actor=args.actor)
+                row = enrolled if enrolled is not None else enter(
+                    db, args.id, repo=repo, actor=args.actor, project=project,
+                    clone=clone, cfg=cfg)
             finally:
                 if scratch:
                     shutil.rmtree(scratch, ignore_errors=True)
-            print(json.dumps(row, ensure_ascii=False, indent=2, default=str) if args.json else
-                  "lot #%d queued for %s at %s, class %s%s; the radar orders the queue at "
-                  "its next pass" % (args.id, row["target"], row["frozen_sha"][:12],
-                                     row.get("class") or "?",
-                                     " (%s)" % row["vehicle"] if row.get("vehicle")
-                                     else ""))
+            if enrolled is not None:
+                print(json.dumps(row, ensure_ascii=False, indent=2, default=str) if args.json
+                      else "lot #%d enrolled in the train of %s at %s (packet enrollment; "
+                      "complete packet CI remains due, no direct merge, canon §11 bis)"
+                      % (args.id, row["target"], row["frozen_sha"][:12]))
+            else:
+                print(json.dumps(row, ensure_ascii=False, indent=2, default=str) if args.json
+                      else "lot #%d queued for %s at %s, class %s%s; the radar orders the "
+                      "queue at its next pass" % (
+                          args.id, row["target"], row["frozen_sha"][:12],
+                          row.get("class") or "?",
+                          " (%s)" % row["vehicle"] if row.get("vehicle") else ""))
             return 0
         if args.queue_command == "remove":
             train = live_train(cfg, db, args.id)
