@@ -980,6 +980,15 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             external_executor=None, external_session=None,
             footprint=None, impact=None) -> dict:
     """`add`, et `_decision_lot` (`team_queue=False`)."""
+    # #9569 : une chute brutale de `work_items` est un incident, pas une file
+    # vide. Le refus est dit ici, avant les gardes et le clone ; la même porte
+    # est relue sous verrou dans la transaction d'écriture
+    # (`PostgresWork.add`), qui couvre aussi les exécuteurs médiés.
+    from . import creation_gate
+    if not storage.is_remote(db):
+        why = creation_gate.refusal(db, cfg=cfg)
+        if why:
+            raise WorkError(why)
     if type == "follow-up":
         if not assignee:
             raise WorkError("follow-up requires an assignee; it never enters the team queue")
@@ -1113,6 +1122,10 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             with db.transaction() as tx:
                 fence.hold(tx)
                 item = create(tx)
+    except creation_gate.CreationRefused as exc:
+        # #9569 : le gel est tombé entre l'aperçu et l'écriture ; le refus
+        # reste un WorkError, rien n'a été écrit.
+        raise WorkError(str(exc)) from None
     except interface.ExternalExecutorUnavailable as exc:
         # #6091 : le `SELECT … FOR SHARE` de la création a vu la déclaration
         # retirée (ou disparue) depuis la lecture de `check_external_executor` :

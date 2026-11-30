@@ -86,7 +86,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from . import planned_waits, storage
+from . import creation_gate, planned_waits, storage
 from . import sous_utilisation as su
 from . import work
 from . import work_lifecycle as lifecycle
@@ -181,6 +181,9 @@ _ARTIFACT_NOTE_RE = re.compile(
     r"^\S+\s+([A-Za-z0-9_.:@-]+)\s+sha256:([0-9a-fA-F]{8,64})\b")
 #: état du notifieur : `{projet: début de la condition}`
 STATE_KEY = "queue_fill"
+#: #9569 : refus déjà journalisé par projet (une ligne par épisode, pas par
+#: passe tant qu'un hold ou le gel tient)
+REFUSED_KEY = "queue_fill_refused"
 
 
 def is_sleep_reason(reason) -> bool:
@@ -586,6 +589,10 @@ def _create(cfg, db, project: str, item: Measure, since_ts: float, now: float, *
         existing = _open_split(tx, project)
         if existing is not None:
             return {"lot": int(existing["id"]), "created": False}
+        # #9569 : le gel de la file et l'attente motivée du pilote sont relus
+        # sous le verrou de la porte, dans la transaction qui écrit le lot :
+        # aucune création ne se glisse entre l'aperçu de la passe et l'INSERT.
+        creation_gate.assert_clear(tx, project=project, cfg=cfg, now=now)
         created = storage.of(tx).work.add(
             type="evolution", source=source, app=project,
             title=title_of(project, len(item.idle)),
@@ -780,6 +787,13 @@ def _fallback(db, project: str, split: dict, created: list, now: float, *,
     since_ts = float(since_ts)
     if created or startable or now - since_ts < FALLBACK_S:
         return None
+    # #9569 : une attente motivée du pilote sur le lot de découpage suspend
+    # le repli vers l'auditeur. Une autorité illisible refuse (sens sûr).
+    try:
+        if creation_gate.project_hold(db, project, cfg=cfg, now=now) is not None:
+            return None
+    except creation_gate.CreationRefused:
+        return None
     if _observation_until(db, lot, now, cfg=cfg) is not None:
         return None
     marks = work.events_noted(db, lot, FALLBACK_MARK)
@@ -797,18 +811,35 @@ def _fallback(db, project: str, split: dict, created: list, now: float, *,
             "les lots démarrables (au plus une journée chacun, classe du §1), sans toucher "
             "au code ni à la priorité des lots du pilote ; puis notez-les sur #%d."
             % (lot, project, lot))
-    mail.send(db, actor, auditor, body, work_item_id=str(lot),
-              idempotency_key="file-decoupage-repli-%d-%d"
-                              % (lot, int(reopened_id)))
-    work.note(db, lot, "%s : aucun lot démarrable créé en %s, %s prévenu"
-              % (FALLBACK_MARK, su._duration(now - since_ts), auditor),
-              actor=actor)
+    mark = ("%s : aucun lot démarrable créé en %s, %s prévenu"
+            % (FALLBACK_MARK, su._duration(now - since_ts), auditor))
+    # #9569 : la retenue du pilote, la marque de repli, le courrier et la note
+    # sont vus et écrits sous le verrou du lot — le même que `work.note` prend
+    # pour une pose de hold. Un hold qui arrive pendant la passe attend le
+    # commit, et aucun repli ne part sous une attente posée.
+    with db.transaction() as tx:
+        if storage.of(tx).work.lock(lot) is None:
+            return None
+        try:
+            if creation_gate.project_hold(tx, project, cfg=cfg, now=now) is not None:
+                return None
+        except creation_gate.CreationRefused:
+            return None
+        if creation_gate.refusal(tx, lock="share"):
+            return None
+        if any(int((row or {}).get("id") or 0) > int(reopened_id)
+               for row in work.events_noted(tx, lot, FALLBACK_MARK)):
+            return None
+        mail.send(tx, actor, auditor, body, work_item_id=str(lot),
+                  idempotency_key="file-decoupage-repli-%d-%d"
+                                  % (lot, int(reopened_id)))
+        work.note(tx, lot, mark, actor=actor)
     return {"lot": lot, "auditor": auditor}
 
 
 def fallbacks_from_capacity(db, report, now: float, *, auditor: str | None = None,
                             actor: str = DECOUPAGE_ACTOR,
-                            dry_run: bool = False) -> list:
+                            cfg=None, dry_run: bool = False) -> list:
     """#8388 : le repli déclenché par une alerte de capacité persistante.
 
     `debit.read_capacity` marque `fallback` sur une alerte dont le lot de
@@ -826,6 +857,15 @@ def fallbacks_from_capacity(db, report, now: float, *, auditor: str | None = Non
     report = report or {}
     if report.get("unreadable"):
         # Une lecture partielle n'est pas une mesure : le tick suivant réessaie.
+        return []
+    # #9569 : une chute de la file ou une attente du pilote suspend le repli,
+    # y compris sur ce déclencheur de capacité. Le relevé est fait ici quand
+    # la passe de découpage n'a pas tourné sur cet hôte : c'est un créateur
+    # automatique, il ne doit pas travailler sur une file vidée par incident.
+    if not dry_run:
+        if creation_gate.observe(db, now=now, cfg=cfg).get("frozen"):
+            return []
+    if creation_gate.refusal(db, cfg=cfg, now=now):
         return []
     alerts = (report.get("capacity") or {}).get("alerts") or ()
     eligible = [alert for alert in alerts
@@ -849,6 +889,12 @@ def fallbacks_from_capacity(db, report, now: float, *, auditor: str | None = Non
             continue
         project = str(alert.get("project") or "").strip()
         if not project:
+            continue
+        # #9569 : l'attente motivée du pilote vaut pour les deux déclencheurs.
+        try:
+            if creation_gate.project_hold(db, project, cfg=cfg, now=now) is not None:
+                continue
+        except creation_gate.CreationRefused:
             continue
         split = work.get(db, lot)
         if split is None or str(split.get("state") or "") not in work.OPEN_STATES:
@@ -875,7 +921,7 @@ def fallbacks_from_capacity(db, report, now: float, *, auditor: str | None = Non
             continue
         done = _fallback(db, project, split, created, now,
                          since_ts=since, reopened_id=reopened_id, actor=actor,
-                         listing=[], canons=None,
+                         listing=[], canons=None, cfg=cfg,
                          startable=alert.get("startable_lots") or (),
                          auditor=auditor)
         if done:
@@ -1823,6 +1869,13 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
     configured = bool(canons) or cfg is not None
     st = storage.of(db)
     listing = st.operations.listing() if listing is None else listing
+    # #9569 : le relevé de la file précède toute création de la passe. Une
+    # chute brutale (incident, pas file vide) gèle la création et alerte le
+    # pilote ; la passe s'arrête là, sans découpage ni repli, jusqu'à la levée.
+    if not dry_run:
+        gate = creation_gate.observe(db, now=now, cfg=cfg, listing=listing)
+        if gate.get("frozen"):
+            return []
     # #5867 : les agents d'un hôte qui ne peut pas ouvrir de tour (drainage,
     # hôte perdu, porte fermée, pause de l'owner) ne sont pas une capacité :
     # les compter ferait créer des lots de découpage pour personne.
@@ -1900,16 +1953,35 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                                 "lot": int(split["id"]), "agents": slept})
             continue
         if split is None:
-            if project in due:
-                if dry_run:
-                    out.append({"kind": "split", "project": project, "lot": None,
-                                "measure": item.to_dict()})
+            if project not in due:
+                state.setdefault(REFUSED_KEY, {}).pop(project, None)
+                continue
+            if dry_run:
+                if creation_gate.refusal(db, project=project, cfg=cfg, now=now):
                     continue
+                out.append({"kind": "split", "project": project, "lot": None,
+                            "measure": item.to_dict()})
+                continue
+            try:
                 made = _create(cfg, db, project, item, since[project], now,
                                listing=listing, canons=canons, actor=actor)
-                out.append(dict(made, kind="split", project=project,
-                                measure=item.to_dict()))
+            except creation_gate.CreationRefused as exc:
+                # #9569 : le pilote tient le projet, ou la file est gelée ;
+                # la passe le dit sans créer ni replier. Une ligne par épisode
+                # seulement : le refus se répète à chaque passe tant que la
+                # condition tient.
+                why = str(exc)
+                refused = state.setdefault(REFUSED_KEY, {})
+                if refused.get(project) != why:
+                    refused[project] = why
+                    out.append({"kind": "split_refused", "project": project,
+                                "reason": why})
+                continue
+            state.setdefault(REFUSED_KEY, {}).pop(project, None)
+            out.append(dict(made, kind="split", project=project,
+                            measure=item.to_dict()))
             continue
+        state.setdefault(REFUSED_KEY, {}).pop(project, None)
         if split.get("created_ts") is None or dry_run:
             continue
         since_ts, reopened_id = split_since(split, notes, lots, project)

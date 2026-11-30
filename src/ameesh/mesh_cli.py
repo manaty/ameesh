@@ -3130,6 +3130,29 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                         row["label"], row.get("file")
                         or "<migrations>/%s_<name>.sql" % row["label"]))
             return 0
+        if args.work_command == "creation-gate":
+            from . import creation_gate
+            if args.action == "lift":
+                out = creation_gate.lift(db, actor=args.actor, reason=args.reason,
+                                         cfg=cfg)
+                if args.json:
+                    print(json.dumps(dict(out, schema="ameesh.work.creation-gate/1"),
+                                     ensure_ascii=False, indent=2))
+                elif out.get("changed"):
+                    print("creation gate lifted by %s: %d item(s), max id %d"
+                          % (out["lifted_by"], out["item_count"], out["max_id"]))
+                else:
+                    print("creation gate was already open; reading refreshed:"
+                          " %d item(s), max id %d"
+                          % (out["item_count"], out["max_id"]))
+                return 0
+            state = creation_gate.status(db)
+            if args.json:
+                print(json.dumps(dict(state, schema="ameesh.work.creation-gate/1"),
+                                 ensure_ascii=False, indent=2))
+            else:
+                print(creation_gate.describe(state))
+            return 0
         if args.work_command == "promote":
             item = work.promote(db, args.id, note=_note_arg(args.note), actor=args.actor)
             print("lot #%d → %s (%s)" % (item["id"], item["state"],
@@ -4868,6 +4891,20 @@ def build_parser(vocabulary=None) -> argparse.ArgumentParser:
     from . import migration_reservations
     migration_reservations.add_options(pw_mig)
     pw_mig.set_defaults(func=cmd_work)
+    pw_gate = work_sub.add_parser(
+        "creation-gate", help=("#9569: read the lot-creation gate (last sound "
+                              "reading of work_items, freeze on a brutal drop); "
+                              "`lift` is the pilot's explicit gesture that "
+                              "restores creation"))
+    pw_gate.add_argument("action", nargs="?", choices=("status", "lift"),
+                         default="status", help="default: status")
+    pw_gate.add_argument("--reason", default="",
+                         help=("lift: what proves the drop was intended or the "
+                               "queue restored (required)"))
+    pw_gate.add_argument("--actor", default="",
+                         help="lift: who lifts (default: the session's bound identity)")
+    pw_gate.add_argument("--json", action="store_true")
+    pw_gate.set_defaults(func=cmd_work)
     pw_promote = work_sub.add_parser("promote", help="record a development delivery promotion")
     pw_promote.add_argument("id", type=int)
     pw_promote.add_argument("--note", default="")

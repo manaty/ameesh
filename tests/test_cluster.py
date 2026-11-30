@@ -518,6 +518,14 @@ HORS_CONTRAT = {
     "integration_train_requalifications": {
         "id", "project", "pin", "gate", "reviews", "lot", "requester",
         "requested_at", "state", "resolved_at", "resolved_by", "error"},
+    # #9569 : dernier relevé sain de la file et gel de la création. État
+    # interne de la porte de création, lu par les passes de découpage, la
+    # veille GitHub et `ameesh work creation-gate` ; fermé aux deux rôles
+    # superviseur, aucun GRANT ajouté.
+    "work_creation_gate": {
+        "scope", "max_id", "item_count", "observed_at", "frozen_at",
+        "frozen_max_id", "frozen_count", "reason", "alerted_at", "lifted_at",
+        "lifted_by"},
     # #7694 (0597) : identité d'un hôte enfant porté par un pod (nom logique,
     # pod Kubernetes, template, parent, tenant, UID, TTL). État de
     # provisionnement écrit par le pourvoyeur (P4), jamais un contenu de
