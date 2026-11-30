@@ -768,7 +768,7 @@ def request_findings(rows: list[dict], *, now: float, attested=(),
             last = " ".join(str(data.get("last_blocked_reason") or "").split())[:300]
             detail = ("Staging request %s (%s) expirée : échéance de prise "
                       "dépassée sans prise%s ; aucun candidat ne la reprendra. "
-                      "Soumettre de nouveau ou replier."
+                      "La reprendre (staging_executor resume, #9567) ou replier."
                       % (request, sha, " (dernier refus : %s)" % last if last else ""))
         elif data.get("blocked_reason"):
             detail = "Staging request %s (%s) blocked: %s" % (

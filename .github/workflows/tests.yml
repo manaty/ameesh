@@ -290,7 +290,10 @@ env:
 # `if:`, no part, no required check depends on it, and no hosted runner is
 # ever added (a fork PR keeps ubuntu-latest, as before). The job-level
 # expression is the same everywhere (tests/test_1468_ci_prio.py), sauf
-# `bilan` qui porte en plus le repli prêté de #1256 ci-dessous ;
+# `bilan` qui porte en plus le repli prêté de #1256 ci-dessous, et les parts
+# `psql`/`psycopg` qui, dans le pool seulement, ajoutent l'étiquette d'hôte
+# que le plan leur donne (#8549, `vars.AMEESH_CI_HOSTS` : parts pesées par la
+# vitesse de l'hôte ; `{}` sans la variable, le pool entier comme avant) ;
 # docs/EXPLOITATION.md, « Runners prioritaires », gives the activation and
 # rollback steps; scripts/ci-queue-wait.py measures the queue wait per class.
 #
@@ -406,6 +409,10 @@ jobs:
       psycopg_parts: ${{ steps.plan.outputs.psycopg_parts }}
       psql: ${{ steps.plan.outputs.psql }}
       psql_parts: ${{ steps.plan.outputs.psql_parts }}
+      # #8549 : l'étiquette d'hôte de chaque part d'un paquet ou d'une release
+      # (`{}` sinon), lue par le `runs-on` des parts dans le pool prioritaire.
+      psycopg_hosts: ${{ steps.plan.outputs.psycopg_hosts }}
+      psql_hosts: ${{ steps.plan.outputs.psql_hosts }}
       release: ${{ steps.release.outputs.release }}
       # the digest of the uploaded plan.json, read by every required consumer
       # before it runs a part: the run's runtime token also serves the
@@ -658,6 +665,10 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           # #3749 : vide hors appel du nocturne (push, PR, dispatch, portier)
           PSQL_FULL: ${{ inputs.psql-full }}
+          # #8549 : les hôtes CI et leur vitesse relative (variable de dépôt,
+          # JSON `{"ameesh-ci-1": {"runners": 8, "speed": 1.0}, …}`). Vide :
+          # parts égales sans étiquette d'hôte, comme avant.
+          AMEESH_CI_HOSTS: ${{ vars.AMEESH_CI_HOSTS }}
         run: |
           python3 scripts/test-plan.py plan --out plan.json --map carte/carte.json.gz \
             --event "${{ github.event_name }}" \
@@ -694,7 +705,7 @@ jobs:
     name: psycopg ${{ matrix.part }}/${{ needs.plan.outputs.psycopg_parts }}
     needs: plan
     if: needs.plan.outputs.psycopg != '[]' && github.event.label.name != 'ci-macos'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number))) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number))) && (fromJSON(needs.plan.outputs.psycopg_hosts || '{}')[format('{0}', matrix.part)] && format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', fromJSON(needs.plan.outputs.psycopg_hosts || '{}')[format('{0}', matrix.part)]) || '["self-hosted", "linux", "ameesh-ci-pool"]') || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest' }}
     # #2292 : à 4 parts, 14,3-30,5 min sous saturation sur les cinq derniers
     # paquets, et les parts 4/4 de h-1800 puis 1/4 de h-1900 ont été coupées à
     # 30 min sans test en échec. La suite complète passe à 6 parts ; le plafond
@@ -993,7 +1004,7 @@ jobs:
     name: psql ${{ matrix.part }}/${{ needs.plan.outputs.psql_parts }}
     needs: plan
     if: needs.plan.outputs.psql != '[]' && github.event.label.name != 'ci-macos'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number))) && '["self-hosted", "linux", "ameesh-ci-pool"]' || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AMEESH_CI_PRIO == 'on' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'integration/') || startsWith(github.base_ref, 'release/') || startsWith(github.head_ref, 'integration/') || startsWith(github.head_ref, 'release/') || (github.event_name == 'pull_request' && contains(fromJSON(vars.AMEESH_CI_PRIO_PRS || '[]'), github.event.pull_request.number))) && (fromJSON(needs.plan.outputs.psql_hosts || '{}')[format('{0}', matrix.part)] && format('["self-hosted", "linux", "ameesh-ci-pool", "{0}"]', fromJSON(needs.plan.outputs.psql_hosts || '{}')[format('{0}', matrix.part)]) || '["self-hosted", "linux", "ameesh-ci-pool"]') || '["self-hosted", "linux", "ameesh-ci"]') || 'ubuntu-latest' }}
     # #880 : sur une PR, la part psql est une seule part « pilote » ; mesurée
     # 21,7-26,1 min au repos et 30,4-31,0 min sous saturation (8/8 runners),
     # elle était annulée par le plafond de 30 min sans échec de test (PR #640,

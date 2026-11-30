@@ -30,7 +30,9 @@
 #                installé manquent ; un agent dont la pause budget (ou une
 #                pause opérateur déclarée) est lisible au registre ne peut
 #                reprendre aucun bail : son unité est rechargée et il est
-#                nommé « non vérifiée : pause … », sans échec (#7717)
+#                nommé « non vérifiée : pause … », sans échec (#7717) ; le
+#                sommeil automatique du découpage (#3256 §2.3, #9573) est un
+#                état sain et ne rend pas l'hôte non vérifié
 #   timers       pose les minuteries mécaniques EP5 (veille GitHub, CI,
 #                projection) sur cet hôte s'il est candidat du rôle élu ;
 #                refuse explicitement les passes dont la clé `github` locale
@@ -59,7 +61,9 @@
 #                l'hôte (candidat d'un rôle élu, agent retiré/déplacé, #4248) :
 #                rechargée et venv prouvé, sans bail exigé ; le contrôle d'un
 #                agent en pause budget ou opérateur porte sur ce venv, jamais
-#                sur un bail qu'aucun tour ne peut reprendre (#7717)
+#                sur un bail qu'aucun tour ne peut reprendre (#7717) ; le
+#                sommeil automatique du découpage est admis comme état sain
+#                (#9573)
 #   retour       bascule en arrière vers le venv précédent conservé, puis
 #                redémarre
 #
@@ -528,15 +532,12 @@ statut() {  # #4358 : « illisible » plutôt qu'une trace JSONDecodeError
 # #7717 : la pause lisible au registre (`show --json`), budget d'abord puis
 # opérateur. Un agent dans cet état ne peut commencer aucun tour : son bail
 # n'est pas à reprendre, et le contrôle porte sur le venv chargé.
-pause_de_json() {  # stdin : show JSON → « budget », « opérateur » ou vide
-  python3 -c 'import json,sys
-r = json.loads(sys.stdin.read() or "{}")
-budget = (r.get("paused_on_budget")
-          or (r.get("status") == "blocked"
-              and (r.get("status_text") or "").startswith("budget : ")))
-if budget: print("budget")
-elif r.get("operator_paused"): print("opérateur")
-else: print("")'
+# #9573 : le sommeil automatique du découpage (#3256 §2.3) est distingué
+# d'une vraie pause opérateur : c'est un état sain pour la vérification de
+# l'hôte, seule la pause opérateur reste signalée. La classification vit dans
+# `pause-type.py`, commune à vm.sh et poste.sh.
+pause_de_json() {  # stdin : show JSON → « budget », « sommeil », « opérateur » ou vide
+  python3 "$ICI/pause-type.py"
 }
 heure_base() {
   if [ "$MODE" = agents ]; then
@@ -1019,15 +1020,23 @@ print("%d|%s" % (1 if r.get("operator_paused") else 0, r.get("operator_pause_rea
 # « illisible|0|… » (rc 0) : l'appelant reporte la persona (reporter_illisible).
 # #7717 : le 4e champ dit la pause budget (`paused_on_budget`, la même lecture
 # que `handoff.paused`) — un agent sans tour ne peut reprendre aucun bail.
-etat_agent() {  # $1 persona → « statut|pause|raison du skip|pause budget »
-  local ligne rc=0
+# #9573 : le 5e champ distingue le sommeil automatique (`sommeil`) d'une vraie
+# pause opérateur (`opérateur`), pour ne pas déclarer l'hôte non vérifié dans
+# le premier cas.
+etat_agent() {  # $1 persona → « statut|pause|raison du skip|pause budget|pause auto »
+  local ligne rc=0 pause
   if [ "$MODE" = agents ]; then
     ligne=$(lire_show "$1" ameesh_agents_lecture) || rc=$?
   else
     ligne=$(lire_show "$1" ameesh_local_drain) || rc=$?
   fi
-  if [ "$rc" = 3 ]; then echo "illisible|0|lecture vide ou illisible|0"; return 0; fi
+  if [ "$rc" = 3 ]; then echo "illisible|0|lecture vide ou illisible|0|"; return 0; fi
   [ "$rc" = 0 ] || return "$rc"
+  pause=$(pause_de_json <<<"$ligne") || pause=
+  case "$pause" in
+    sommeil|opérateur) ;;
+    *) pause= ;;
+  esac
   if [ "$MODE" = agents ]; then
     python3 -c 'import json,sys
 r = json.loads(sys.stdin.read())
@@ -1037,13 +1046,14 @@ budget = (r.get("paused_on_budget")
           or (r.get("status") == "blocked"
               and (r.get("status_text") or "").startswith("budget : ")))
 if r.get("host") != sys.argv[1]:
-    print("skip|0|hôte=%s|0" % (r.get("host") or "absent"))
+    print("skip|0|hôte=%s|0|" % (r.get("host") or "absent"))
 elif (r.get("mode") or "execute") != "execute":
-    print("skip|0|mode=%s|0" % (r.get("mode") or "execute"))
+    print("skip|0|mode=%s|0|" % (r.get("mode") or "execute"))
 else:
-    print("%s|%d||%d" % (r.get("status") or "",
-                         1 if r.get("operator_paused") else 0,
-                         1 if budget else 0))' "$HOTE_AGENTS" <<<"$ligne"
+    print("%s|%d||%d|%s" % (r.get("status") or "",
+                            1 if r.get("operator_paused") else 0,
+                            1 if budget else 0,
+                            sys.argv[2]))' "$HOTE_AGENTS" "$pause" <<<"$ligne"
   else
     # #2198/N5 : le mode compte aussi en mode serveur ; sans cette garde,
     # une persona passée `externe`/`observe` était redémarrée avec les autres.
@@ -1053,11 +1063,12 @@ budget = (r.get("paused_on_budget")
           or (r.get("status") == "blocked"
               and (r.get("status_text") or "").startswith("budget : ")))
 if (r.get("mode") or "execute") != "execute":
-    print("skip|0|mode=%s|0" % (r.get("mode") or "execute"))
+    print("skip|0|mode=%s|0|" % (r.get("mode") or "execute"))
 else:
-    print("%s|%d||%d" % (r.get("status") or "",
-                         1 if r.get("operator_paused") else 0,
-                         1 if budget else 0))' <<<"$ligne"
+    print("%s|%d||%d|%s" % (r.get("status") or "",
+                            1 if r.get("operator_paused") else 0,
+                            1 if budget else 0,
+                            sys.argv[1]))' "$pause" <<<"$ligne"
   fi
 }
 # #4358 : persona au registre illisible pendant le balayage (relève d'un rôle
@@ -1441,10 +1452,10 @@ drains_non_leves_relus() {  # #2498 : passe du trap avant le verdict
 # les suivantes. Les intentions de pause restent dans le shell du trap EXIT.
 preparer_drain() {  # une seule persona, juste avant son arrêt
   [ "$DRAIN_ATTENTE" -gt 0 ] || return 0
-  local p=$1 etat st deja_pause detail pause_budget
+  local p=$1 etat st deja_pause detail pause_budget pause_auto
   etat=$(etat_agent "$p") \
     || { echo "$p : registre illisible avant le drain — aucun arrêt" >&2; return 1; }
-  IFS='|' read -r st deja_pause detail pause_budget <<<"$etat"
+  IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
   case "$st" in
     running|idle|queued)
       if [ "$deja_pause" != 1 ]; then
@@ -1467,7 +1478,7 @@ preparer_drain() {  # une seule persona, juste avant son arrêt
 
 redemarrer_agents() {
   local noms p st avant ligne heure attendu tenu restantes i rc
-  local etat deja_pause detail pause_budget pause_etrangere hors etat_unite
+  local etat deja_pause detail pause_budget pause_auto pause_etrangere hors etat_unite
   local non_verifiees=() echecs=() echecs_hors=()
   # #7717 : personas dont une pause lisible au registre interdit tout tour —
   # le bail n'est pas à reprendre, la preuve porte sur le venv (controler).
@@ -1499,7 +1510,7 @@ redemarrer_agents() {
       # #4437 : une seule classification pour redemarrer et controler.
       # Le statut et l'état de l'unité sont relus avant toute pause.
       etat=$(etat_agent "$p") || return 1
-      IFS='|' read -r st deja_pause detail pause_budget <<<"$etat"
+      IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
       if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
       if [ "$st" = skip ]; then
         echo "$p : déplacé ou mode non execute ($detail), ignoré"; continue
@@ -1552,7 +1563,7 @@ redemarrer_agents() {
       # Le placement peut changer : relire avant de toucher une unité que cet
       # hôte ne doit plus mener.
       etat=$(etat_agent "$p") || return 1
-      IFS='|' read -r st deja_pause detail pause_budget <<<"$etat"
+      IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
       if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
       if [ "$st" = skip ]; then
         lever_drain_sans_arreter "$p" "placement modifié" || true
@@ -1594,7 +1605,7 @@ redemarrer_agents() {
         # et tenir compte d'un déplacement ou d'un arrêt survenu entre-temps,
         # mais ne pas attendre : l'arrêt prouvé prend la suite.
         etat=$(etat_agent "$p") || return 1
-        IFS='|' read -r st deja_pause detail pause_budget <<<"$etat"
+        IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
         if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
         if [ "$st" = skip ]; then
           lever_drain_sans_arreter "$p" "placement modifié" || true
@@ -1634,9 +1645,14 @@ redemarrer_agents() {
       # drain, interdit tout nouveau tour. Le bail ne peut donc pas être repris
       # et ne doit pas faire échouer le redémarrage : l'unité est vivante sur
       # le code installé, et `controler` prouve son venv (jamais le bail).
+      # #9573 : le sommeil automatique du découpage est un état sain, pas une
+      # pause opérateur : il ne rend pas l'hôte « non vérifié ».
       if [ "$pause_budget" = 1 ]; then
         pauses_budget+=("$p")
         echo "$p : redémarré (était $st) — non vérifiée : pause budget (aucun tour, aucun bail à reprendre)"
+        continue
+      elif [ "$pause_auto" = sommeil ]; then
+        echo "$p : redémarré (était $st) — sommeil automatique (feuille de route épuisée), aucun tour à reprendre"
         continue
       elif [ "$pause_etrangere" = 1 ]; then
         pauses_operateur+=("$p")
@@ -2211,8 +2227,14 @@ controler_agents() {
     # #7717 : même règle que `redemarrer` (#4437 : un seul périmètre). Une
     # pause budget ou opérateur interdit tout tour : le bail n'est pas à
     # reprendre, le venv vivant vient d'être prouvé ci-dessus.
+    # #9573 : le sommeil automatique du découpage (#3256 §2.3) est un état
+    # sain — l'hôte reste vérifié ; seule une vraie pause opérateur est
+    # signalée comme non vérifiée.
     pause=$(pause_de_json <<<"$ligne")
-    if [ -n "$pause" ]; then
+    if [ "$pause" = sommeil ]; then
+      echo "$p : sommeil automatique (feuille de route épuisée) — aucun tour à reprendre, venv prouvé ; hôte vérifié"
+      continue
+    elif [ -n "$pause" ]; then
       echo "WARNING $p: non vérifiée : pause $pause — preuve de bail non applicable (aucun tour, venv prouvé, sans retour)"
       continue
     fi
@@ -2590,7 +2612,7 @@ redemarrer() {
   # shellcheck source=bail.sh
   . "$ICI/bail.sh"
   local p st avant ligne heure tenu attendu restantes i rc
-  local etat deja_pause detail pause_budget pause_etrangere
+  local etat deja_pause detail pause_budget pause_auto pause_etrangere
   local non_verifiees=()
   # #7717 : mêmes catégories qu'en mode agents — pause budgétaire ou
   # opérateur lisible au registre : aucun tour, donc aucun bail à reprendre.
@@ -2625,7 +2647,7 @@ redemarrer() {
       drain_est_indisponible "$p" && continue
       etat=$(etat_agent "$p") \
         || { echo "$p: registry unreadable — nothing restarted" >&2; exit 1; }
-      IFS='|' read -r st deja_pause detail pause_budget <<<"$etat"
+      IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
       if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
       if [ "$st" = skip ]; then
         lever_drain_sans_arreter "$p" "placement modifié" || true
@@ -2663,7 +2685,7 @@ redemarrer() {
         fi
         etat=$(etat_agent "$p") \
           || { echo "$p: registry unreadable — nothing restarted" >&2; exit 1; }
-        IFS='|' read -r st deja_pause detail pause_budget <<<"$etat"
+        IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
         if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
         if [ "$st" = skip ]; then
           lever_drain_sans_arreter "$p" "placement modifié" || true
@@ -2700,9 +2722,14 @@ redemarrer() {
       lever_drain_sans_arreter "$p" "redémarrage hors tour" || true
       # #7717 : une pause budget ou opérateur interdit tout tour : le bail
       # n'est pas à reprendre, le redémarrage n'échoue pas pour autant.
+      # #9573 : le sommeil automatique du découpage est un état sain, pas une
+      # pause opérateur : il ne rend pas l'hôte « non vérifié ».
       if [ "$pause_budget" = 1 ]; then
         pauses_budget+=("$p")
         echo "$p : redémarré (était $st) — non vérifiée : pause budget (aucun tour, aucun bail à reprendre)"
+        continue
+      elif [ "$pause_auto" = sommeil ]; then
+        echo "$p : redémarré (était $st) — sommeil automatique (feuille de route épuisée), aucun tour à reprendre"
         continue
       elif [ "$pause_etrangere" = 1 ]; then
         pauses_operateur+=("$p")

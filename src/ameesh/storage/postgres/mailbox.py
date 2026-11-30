@@ -394,6 +394,25 @@ class Mailbox(interface.Mailbox):
             (recipient, float(since), int(limit)),
         )
 
+    def unread_probe(self, recipient, limit, *, since) -> list[dict]:
+        """#8552 : le courrier de sonde du retour prises fermées.
+
+        Lecture exacte sur la marque de l'adaptateur VM (`payload.vm_probe`,
+        `vm_probe_send` #6298) : aucune borne de page ne peut cacher le nonce
+        de santé derrière un stock de non-lus. `since` ne sert qu'au repli de
+        l'interface (page active) ; la requête exacte ne le borne pas."""
+        return self.db.query(
+            """
+            SELECT %s
+            FROM agent_mailbox
+            WHERE recipient = %%s AND delivered_at IS NULL
+              AND payload ? 'vm_probe'
+            ORDER BY id
+            LIMIT %%s
+            """ % MAIL_COLUMNS,
+            (recipient, int(limit)),
+        )
+
     def unread_urgent(self, recipient, limit) -> list[dict]:
         return self.db.query(
             """
@@ -607,7 +626,11 @@ class Mailbox(interface.Mailbox):
             filtre = "AND m.id IN (%s)" % ", ".join(str(i) for i in clean)
         sql = """
             WITH v AS (
-                SELECT name, lease_owner, lease_epoch, lease_expires_at
+                SELECT name, lease_owner, lease_epoch, lease_expires_at,
+                       EXISTS (SELECT 1 FROM host_lifecycle h
+                                WHERE h.return_probe = agent_registry.name
+                                  AND h.mode = 'returning'
+                                  AND NOT h.claims_open) AS probe_window
                   FROM agent_registry WHERE name = %%s FOR UPDATE
             ), cibles AS (
                 SELECT m.id, (m.meta->'consigne' IS NOT NULL
@@ -615,6 +638,7 @@ class Mailbox(interface.Mailbox):
                              AS deja
                   FROM agent_mailbox m, v
                  WHERE m.recipient = %%s AND m.delivered_at IS NULL %s
+                   AND (NOT v.probe_window OR m.payload ? 'vm_probe')
                    AND %s
                    AND NOT (%s)
                  ORDER BY m.id

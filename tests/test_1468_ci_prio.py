@@ -58,7 +58,7 @@ def runs_on_by_job(text: str) -> dict[str, str]:
 
 # --- interpréteur du sous-ensemble d'expressions GitHub ---------------------
 
-_TOKEN = re.compile(r"""\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>\d+)|(?P<op>&&|\|\||==|!=|!|\(|\)|,)"""
+_TOKEN = re.compile(r"""\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>\d+)|(?P<op>&&|\|\||==|!=|!|\(|\)|\[|\]|,)"""
                     r"""|(?P<name>[A-Za-z_][A-Za-z0-9_.*-]*))""")
 
 
@@ -158,10 +158,24 @@ class _Eval:
                 self.take()
                 args.append(self.expr())
             self.take(")")
-            return self.call(val, args)
+            return self.index(self.call(val, args))
         if kind == "name":
-            return self.lookup(val)
+            return self.index(self.lookup(val))
         raise ValueError("unexpected token %r" % ((kind, val),))
+
+    def index(self, v):
+        """#8549 : `x[clé]` (objet ou liste) ; une clé absente rend null."""
+        while self.peek() == ("op", "["):
+            self.take()
+            key = self.expr()
+            self.take("]")
+            if isinstance(v, dict):
+                v = v.get(_str(key))
+            elif isinstance(v, list) and isinstance(key, int) and 0 <= key < len(v):
+                v = v[key]
+            else:
+                v = None
+        return v
 
     def call(self, fn, args):
         if fn == "startsWith":
@@ -173,6 +187,9 @@ class _Eval:
             return _str(needle).lower() in _str(hay).lower()
         if fn == "fromJSON":
             return json.loads(_str(args[0]))
+        if fn == "format":
+            return re.sub(r"\{(\d+)\}", lambda m: _str(args[1 + int(m.group(1))]),
+                          _str(args[0]))
         raise ValueError("unsupported function %s" % fn)
 
     def lookup(self, path):
@@ -222,6 +239,24 @@ def pr(head, base="main", number=1500, fork=False, vars_=None):
 
 ON = {"AMEESH_CI_PRIO": "on"}
 
+POOL_LITERAL = """'["self-hosted", "linux", "ameesh-ci-pool"]'"""
+
+
+def routed_pool(driver: str) -> str:
+    """#8549 : la destination du pool d'une part, avec l'étiquette d'hôte du plan."""
+    host = (f"fromJSON(needs.plan.outputs.{driver}_hosts || '{{}}')"
+            "[format('{0}', matrix.part)]")
+    return (f"""({host} && format('["self-hosted", "linux", "ameesh-ci-pool", "{{0}}"]', """
+            f"""{host}) || {POOL_LITERAL})""")
+
+
+def part(ctx: dict, driver: str, part_: int, hosts: dict | None) -> dict:
+    """Le contexte d'une part : `matrix.part` et la sortie `<pilote>_hosts` du plan."""
+    ctx = dict(ctx, matrix={"part": part_})
+    outputs = {} if hosts is None else {f"{driver}_hosts": json.dumps(hosts)}
+    ctx["needs"] = {"plan": {"outputs": outputs}}
+    return ctx
+
 
 class RunsOnTest(unittest.TestCase):
     @classmethod
@@ -243,8 +278,15 @@ class RunsOnTest(unittest.TestCase):
         # continue-on-error) porte, après le pool prioritaire, le repli vers
         # l'hôte prêté quand un prêt est armé ; tous les autres jobs Linux
         # gardent l'expression unique du pool.
-        others = {j: e for j, e in self.linux.items() if j != "bilan"}
+        others = {j: e for j, e in self.linux.items()
+                  if j not in ("bilan", "psql", "psycopg")}
         self.assertEqual(len(set(others.values())), 1, others)
+        # #8549 : dans le pool prioritaire seulement, une part routée par le
+        # plan ajoute l'étiquette de son hôte ; le reste de l'expression est
+        # l'expression unique.
+        for driver in ("psql", "psycopg"):
+            self.assertEqual(self.linux[driver], others["plan"].replace(
+                POOL_LITERAL, routed_pool(driver)), driver)
         self.assertEqual(self.linux["bilan"], others["plan"].replace(
             """'["self-hosted", "linux", "ameesh-ci"]'""",
             """vars.AMEESH_LENT_RUNS_ON || '["self-hosted", "linux", "ameesh-ci"]'"""),
@@ -300,6 +342,36 @@ class RunsOnTest(unittest.TestCase):
         """Only the three known destinations: no paid hosted fallback."""
         self.assertEqual(self.expr.count("ubuntu-latest"), 1)
         self.assertNotRegex(self.expr, r"macos|windows|ubuntu-\d|large|xl")
+
+    def test_package_part_takes_its_host_label(self):
+        """#8549 : une part routée par le plan prend un runner de son hôte,
+        dans le pool ; sans étiquette (`{}`, sortie absente), le pool entier."""
+        hosts = {"1": "ameesh-ci-1", "12": "ameesh-ci-3"}
+        for driver in ("psql", "psycopg"):
+            expr = self.linux[driver]
+            for ctx in (push("integration/paquet-2", ON), pr("release/1.12", vars_=ON)):
+                with self.subTest(driver=driver, ref=ctx["github"]["ref"]):
+                    self.assertEqual(evaluate(expr, part(ctx, driver, 1, hosts)),
+                                     POOL + ["ameesh-ci-1"])
+                    self.assertEqual(evaluate(expr, part(ctx, driver, 12, hosts)),
+                                     POOL + ["ameesh-ci-3"])
+                    self.assertEqual(evaluate(expr, part(ctx, driver, 5, hosts)), POOL)
+                    self.assertEqual(evaluate(expr, part(ctx, driver, 1, {})), POOL)
+                    self.assertEqual(evaluate(expr, part(ctx, driver, 1, None)), POOL)
+
+    def test_host_labels_never_leave_the_pool(self):
+        """#8549 : interrupteur éteint, run ordinaire ou fourche : l'étiquette
+        d'hôte est ignorée, la destination est celle d'avant."""
+        hosts = {"1": "ameesh-ci-1"}
+        for driver in ("psql", "psycopg"):
+            expr = self.linux[driver]
+            self.assertEqual(evaluate(expr, part(push("integration/p", {}), driver, 1, hosts)),
+                             ORDINARY)
+            self.assertEqual(evaluate(expr, part(push("main", ON), driver, 1, hosts)), ORDINARY)
+            self.assertEqual(evaluate(expr, part(pr("lot/x", vars_=ON), driver, 1, hosts)),
+                             ORDINARY)
+            self.assertEqual(evaluate(expr, part(pr("release/1", fork=True, vars_=ON),
+                                                 driver, 1, hosts)), HOSTED)
 
     def test_routing_never_gates_a_job(self):
         text = WORKFLOW.read_text(encoding="utf-8")

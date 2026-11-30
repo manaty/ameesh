@@ -29,6 +29,17 @@ sur les points sensibles du lot (SQL, droits) :
   consignée, annulation d'une entrée échouée (liste rétablie), rejeu sans
   défaire une veille active, réveil après rattrapage, refus si un autre
   gestionnaire tient la liste ;
+- l'arrêt d'une seule réplique (#8557) : `entrer --pour` ne touche à rien
+  quand l'autre candidate est en flux, rattrapée et non marquée (aucun
+  rechargement, sauvegarde ni attente des tours), vide la liste sinon sans
+  attendre les tours du mesh, refuse un nom hors inventaire, et sérialise deux
+  entrées concurrentes par un verrou ; les marques de partantes ne sont
+  effacées que par le `sortir --pour` de leur propre réplique, après retour
+  confirmé (en flux et rattrapée) — un sortir, même hors veille, ne lève
+  jamais la marque des autres hôtes, et le réveil global exige une ancre non
+  marquée ; un `sortir --pour` sans rattrapage échoue (liste et dette
+  conservées), même hors veille, et un échec d'effacement de la marque échoue
+  aussi (marque et dette conservées, en veille comme hors veille) ;
 - aucun mot de passe en argument de processus.
 """
 from __future__ import annotations
@@ -272,6 +283,7 @@ FAKE_PG_CTLCLUSTER = r'''
 import os
 import pathlib
 import sys
+import time
 
 state = pathlib.Path(os.environ["FAKE_STATE"])
 journal = pathlib.Path(os.environ["FAKE_JOURNAL"])
@@ -299,17 +311,31 @@ elif action == "restart":
                 (params / cle).write_text(valeur, encoding="utf-8")
 elif action == "reload":
     # Rechargement réel : SHOW lit le fragment conf.d, comme PostgreSQL.
-    pgconf = os.environ.get("AMEESH_REPLICATION_PGCONF")
-    if pgconf:
-        fragment = pathlib.Path(pgconf) / "conf.d" / "60-ameesh-replication.conf"
-        if fragment.exists():
-            for ligne in fragment.read_text(encoding="utf-8").splitlines():
-                if ligne.strip().startswith("synchronous_standby_names"):
-                    valeur = ligne.split("=", 1)[1].strip().strip("'")
-                    params = state / "params"
-                    params.mkdir(exist_ok=True)
-                    (params / "synchronous_standby_names").write_text(
-                        valeur, encoding="utf-8")
+    # #8557 : deux rechargements ne doivent jamais se chevaucher quand le
+    # verrou de la veille sérialise les entrées (témoin déterministe, sans
+    # mesure de durée).
+    actif = state / "reload_active"
+    if actif.exists():
+        (state / "reload_overlap").write_text("deux reload simultanés\n",
+                                             encoding="utf-8")
+    actif.touch()
+    try:
+        delai = float(os.environ.get("FAKE_RELOAD_SLEEP", "0") or 0)
+        if delai > 0:
+            time.sleep(delai)
+        pgconf = os.environ.get("AMEESH_REPLICATION_PGCONF")
+        if pgconf:
+            fragment = pathlib.Path(pgconf) / "conf.d" / "60-ameesh-replication.conf"
+            if fragment.exists():
+                for ligne in fragment.read_text(encoding="utf-8").splitlines():
+                    if ligne.strip().startswith("synchronous_standby_names"):
+                        valeur = ligne.split("=", 1)[1].strip().strip("'")
+                        params = state / "params"
+                        params.mkdir(exist_ok=True)
+                        (params / "synchronous_standby_names").write_text(
+                            valeur, encoding="utf-8")
+    finally:
+        actif.unlink(missing_ok=True)
 elif action != "reload":
     sys.stderr.write("fake pg_ctlcluster: action inconnue: " + action + "\n")
     sys.exit(2)
@@ -391,6 +417,17 @@ os.execvp(args[0], args)
 FAKE_HOSTNAME = r'''
 import os
 print(os.environ.get("AMEESH_REPLICATION_NOM", "ameesh-agents-2"))
+'''
+
+# B de revue cx2 (#49205) : force l'échec de l'écriture de la marque de
+# partante, sans toucher aux autres temporaires (marqueur, état, fragment).
+FAKE_MKTEMP_FAIL_PARTANTS = r'''
+import os
+import sys
+
+if any(".mode-veille-partants." in arg for arg in sys.argv[1:]):
+    sys.exit(1)
+os.execv("/usr/bin/mktemp", ["/usr/bin/mktemp", *sys.argv[1:]])
 '''
 
 
@@ -513,6 +550,16 @@ class ReplicationTest(unittest.TestCase):
                              f"stdout:\n{resultat.stdout}\nstderr:\n{resultat.stderr}")
         return resultat
 
+    def lancer_script(self, script, *args, env=None):
+        """Lance un script sans attendre : témoin de concurrence (#8557)."""
+        environnement = dict(self.env)
+        if env:
+            environnement.update(env)
+        return subprocess.Popen(
+            [str(REPLICATION / script), *map(str, args)],
+            cwd=str(ROOT), env=environnement, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
     def journal_texte(self):
         return self.journal.read_text(encoding="utf-8") if self.journal.exists() else ""
 
@@ -579,6 +626,14 @@ class ReplicationTest(unittest.TestCase):
             cle, _, valeur = ligne.partition("=")
             champs[cle] = valeur
         return champs
+
+    def partants(self):
+        # #8557 : marques des répliques dont l'arrêt est décidé.
+        return self.veille.with_name(self.veille.name + ".partants")
+
+    def partants_texte(self):
+        return self.partants().read_text(encoding="utf-8") \
+            if self.partants().exists() else ""
 
     def hub_primaire(self, sauvegarde=True, tours=0):
         """Primaire effectif sur le hub, comme au repos du mesh (#8027)."""
@@ -966,7 +1021,7 @@ class ReplicationTest(unittest.TestCase):
         self.flux([["ameesh-agents-1", "streaming", "quorum",
                     "0/4000000", "0/4000000"]], flush="0/5000000")
         resultat = self.run_script("mode-veille.sh", "sortir", env=env, attendu=1)
-        self.assertIn("aucune réplique rattrapée", resultat.stderr)
+        self.assertIn("aucune réplique non marquée rattrapée", resultat.stderr)
         self.assertIn("ameesh-agents-1", resultat.stderr)
         champs = self.etat_veille_champs()
         self.assertEqual(champs["mode"], "veille")
@@ -985,6 +1040,500 @@ class ReplicationTest(unittest.TestCase):
         champs = self.etat_veille_champs()
         self.assertEqual(champs["mode"], "actif")
         self.assertEqual(champs["resultat"], "ok")
+
+    def test_mode_veille_pour_autre_candidate_rattrapee_ne_touche_rien(self):
+        # #8557 : AG1 s'arrête, AG2 est en flux et rattrapée : ANY 1 reste
+        # satisfait. Aucun rechargement, aucune sauvegarde ni attente des
+        # tours ne sont requis pour ce non-geste.
+        env = self.hub_primaire(sauvegarde=False, tours=3)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("non requis (autre candidate : ameesh-agents-2)",
+                      entre.stdout)
+        self.assertNotIn("pg_ctlcluster", self.journal_texte())
+        self.assertFalse(self.fragment().exists())
+        self.assertEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"),
+            'ANY 1 ("ameesh-agents-1", "ameesh-agents-2")')
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "actif")
+        self.assertEqual(champs["resultat"], "non-requis")
+        self.assertEqual(champs["autre"], "ameesh-agents-2")
+        self.assertEqual(champs["pour"], "ameesh-agents-1")
+
+    def test_mode_veille_sans_pour_garde_le_repos_complet(self):
+        # #8557 : le raccourci est réservé à --pour ; sans lui, même avec une
+        # autre candidate rattrapée, le repos complet vide la liste et
+        # attend les tours.
+        env = self.hub_primaire(tours=0)
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer", env=env)
+        self.assertNotIn("non requis", entre.stdout)
+        self.assertIn("veille : tours en cours : 0", entre.stdout)
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["tours"], "0")
+        self.assertEqual(champs["pour"], "")
+
+    def test_mode_veille_pour_autre_candidate_absente_ou_en_retard_vide_la_liste(self):
+        # #8557 : sans autre candidate rattrapée, la liste est vidée comme
+        # pour un repos complet, sans attendre les tours du mesh (ici 3).
+        env = self.hub_primaire(tours=3)
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/4000000", "0/4000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("tours du mesh non attendus", entre.stdout)
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"), "")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["tours"], "non-attendu")
+        self.assertEqual(champs["pour"], "ameesh-agents-1")
+        self.assertEqual(champs["resultat"], "ok")
+
+        # Le réveil accepte --pour et rétablit la liste dès qu'une réplique
+        # est en flux et rattrapée.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        reveil = self.run_script("mode-veille.sh", "sortir",
+                                 "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("réplique(s) rattrapée(s) : ameesh-agents-1",
+                      reveil.stdout)
+        self.assertIn("synchronous_standby_names = 'ANY 1",
+                      self.fragment().read_text(encoding="utf-8"))
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "actif")
+        self.assertEqual(champs["resultat"], "ok")
+
+        # Hors veille, sortir --pour ne touche pas la liste ; la réplique est
+        # rattrapée ici, donc le geste confirme son retour (déjà levé) et
+        # rend 0. Sans rattrapage, il échouerait (témoin ci-dessous).
+        inactif = self.run_script("mode-veille.sh", "sortir",
+                                  "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("mode veille inactif", inactif.stdout)
+
+    def test_mode_veille_pour_refuse_nom_inconnu_ou_non_synchrone(self):
+        env = self.hub_primaire()
+        resultat = self.run_script(
+            "mode-veille.sh", "entrer", "--pour", "inconnu",
+            env=env, attendu=1)
+        self.assertIn("candidate synchrone", resultat.stderr)
+        self.assertIn("inconnu", resultat.stderr)
+        self.assertFalse(self.veille.exists())
+        self.assertFalse(self.fragment().exists())
+        self.assertNotIn("pg_ctlcluster", self.journal_texte())
+        # Le hub lui-même n'est jamais la réplique à arrêter.
+        resultat = self.run_script(
+            "mode-veille.sh", "entrer", "--pour", "manaty-mesh-1",
+            env=env, attendu=1)
+        self.assertIn("nœud local", resultat.stderr)
+        self.assertFalse(self.veille.exists())
+        self.assertFalse(self.fragment().exists())
+        resultat = self.run_script(
+            "mode-veille.sh", "sortir", "--pour", "inconnu",
+            env=env, attendu=1)
+        self.assertIn("candidate synchrone", resultat.stderr)
+        # Le nom est contrôlé avant tout accès à l'inventaire.
+        resultat = self.run_script(
+            "mode-veille.sh", "entrer", "--pour", "a/b",
+            env=env, attendu=1)
+        self.assertIn("nom de réplique invalide", resultat.stderr)
+
+    def test_mode_veille_deux_entrees_concurrentes_se_serialisent(self):
+        # #8557 : deux répliques s'arrêtent ensemble. Le verrou sérialise les
+        # deux entrées ; la doublure de rechargement refuse tout chevauchement.
+        env = self.hub_primaire(tours=0)
+        env.update({"FAKE_RELOAD_SLEEP": "0.4",
+                    "AMEESH_REPLICATION_VERROU_ATTENTE": "10"})
+        processus = [
+            self.lancer_script("mode-veille.sh", "entrer",
+                               "--pour", nom, env=env)
+            for nom in ("ameesh-agents-1", "ameesh-agents-2")
+        ]
+        for proc, nom in zip(processus, ("ameesh-agents-1", "ameesh-agents-2")):
+            sortie, erreur = proc.communicate(timeout=60)
+            for flux in (proc.stdout, proc.stderr):
+                if flux is not None:
+                    flux.close()
+            self.assertEqual(proc.returncode, 0, f"{nom} : {erreur}")
+            self.assertIn("synchronous_standby_names vidé", sortie)
+        self.assertFalse((self.state / "reload_overlap").exists(),
+                         "deux rechargements se sont chevauchés")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "ok")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(sorted(self.partants_texte().split()),
+                         ["ameesh-agents-1", "ameesh-agents-2"])
+
+    def test_mode_veille_deux_arrets_sans_extinction_vident_la_liste(self):
+        # B1 de revue #8557 : AG1 et AG2 sont toutes deux en flux et
+        # rattrapées. L'arrêt d'AG1 no-op (AG2 porte ANY 1) et le marque
+        # partante ; l'arrêt d'AG2 suit SANS qu'AG1 ait disparu du flux et
+        # doit vider la liste. Sans la marque, les deux entrées ne faisaient
+        # rien, puis les deux arrêts laissaient ANY 1 sans standby (COMMIT
+        # bloqués).
+        env = self.hub_primaire(tours=3)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        premier = self.run_script("mode-veille.sh", "entrer",
+                                  "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("non requis (autre candidate : ameesh-agents-2)",
+                      premier.stdout)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.assertEqual(self.etat_veille_champs()["mode"], "actif")
+        self.assertNotIn("pg_ctlcluster", self.journal_texte())
+
+        # Aucune extinction entre les deux entrées : AG1 est toujours en flux.
+        second = self.run_script("mode-veille.sh", "entrer",
+                                 "--pour", "ameesh-agents-2", env=env)
+        self.assertNotIn("non requis", second.stdout)
+        self.assertIn("synchronous_standby_names vidé", second.stdout)
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"), "")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["pour"], "ameesh-agents-2")
+        self.assertEqual(champs["tours"], "non-attendu")
+        self.assertEqual(self.partants_texte(),
+                         "ameesh-agents-1\nameesh-agents-2\n")
+
+        # Le réveil se confirme hôte par hôte (B de revue #8557) : le sortir
+        # --pour AG1 rétablit la liste et n'efface que sa marque ; celle d'AG2
+        # reste tant qu'AG2 n'a pas confirmé son retour. Un sortir global
+        # n'efface jamais une marque qu'il n'a pas confirmée.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-2\n")
+        self.assertEqual(self.etat_veille_champs()["mode"], "actif")
+        # AG2 revient : son propre sortir --pour, hors veille, confirme son
+        # retour et efface sa marque.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.assertFalse(self.partants().exists())
+        encore = self.run_script("mode-veille.sh", "entrer",
+                                 "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("non requis (autre candidate : ameesh-agents-2)",
+                      encore.stdout)
+
+    def test_mode_veille_sortir_pour_ne_leve_pas_la_marque_des_autres(self):
+        # B de revue #8557 : A revient (ou abandonne son arrêt) alors que B
+        # s'arrête encore. Le sortir --pour A ne doit pas effacer la marque de
+        # B : sinon une nouvelle entrée de A verrait B en flux et rattrapée,
+        # la croirait disponible et laisserait ANY 1 en place, puis B
+        # s'arrêterait aussi (COMMIT bloqués).
+        env = self.hub_primaire(tours=3)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.assertEqual(self.partants_texte(),
+                         "ameesh-agents-1\nameesh-agents-2\n")
+
+        # AG1 revient (toujours en flux et rattrapée) : son sortir --pour
+        # rétablit la liste et n'efface que sa marque.
+        retour = self.run_script("mode-veille.sh", "sortir",
+                                 "--pour", "ameesh-agents-1", env=env)
+        self.assertIn("retour de ameesh-agents-1 confirmé", retour.stdout)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-2\n")
+        self.assertEqual(self.etat_veille_champs()["mode"], "actif")
+        self.assertIn("synchronous_standby_names = 'ANY 1",
+                      self.fragment().read_text(encoding="utf-8"))
+
+        # B est encore en cours d'arrêt : la nouvelle entrée de A ne doit pas
+        # la compter comme disponible. La liste est vidée avant l'arrêt de A.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        encore = self.run_script("mode-veille.sh", "entrer",
+                                 "--pour", "ameesh-agents-1", env=env)
+        self.assertNotIn("non requis", encore.stdout)
+        self.assertIn("synchronous_standby_names vidé", encore.stdout)
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(sorted(self.partants_texte().split()),
+                         ["ameesh-agents-1", "ameesh-agents-2"])
+
+    def test_mode_veille_sortir_pour_hors_veille_ne_touche_que_sa_marque(self):
+        # B de revue #8557 : sortir --pour ne doit pas effacer toutes les
+        # marques, même hors veille. Les marques des autres hôtes disent que
+        # leur arrêt peut encore être en cours.
+        env = self.hub_primaire()
+        self.partants().write_text(
+            "ameesh-agents-1\nameesh-agents-2\n", encoding="utf-8")
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-2\n")
+        # Un sortir global hors veille ne confirme le retour de personne.
+        self.run_script("mode-veille.sh", "sortir", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-2\n")
+        # L'état expose la marque restante (lecture seule, pour l'opérateur).
+        etat = self.run_script("mode-veille.sh", "etat", env=env)
+        self.assertIn("partants=ameesh-agents-2\n", etat.stdout)
+
+    def test_mode_veille_sortir_pour_hors_veille_exige_le_rattrapage(self):
+        # B de revue #8557 : hors veille, un sortir --pour ne rend 0 que si sa
+        # réplique est en flux et rattrapée (retour confirmé). Sinon sa marque
+        # reste — et côté vm_adapter sa dette aussi, pour rejeu : un succès
+        # sans rattrapage lèverait la dette avant confirmation.
+        env = self.hub_primaire()
+        self.partants().write_text("ameesh-agents-1\n", encoding="utf-8")
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/4000000", "0/4000000"]], flush="0/5000000")
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-1", env=env,
+                                   attendu=1)
+        self.assertIn("retour de ameesh-agents-1 non confirmé",
+                      resultat.stderr)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.assertFalse(self.veille.exists())
+        # Dès le rattrapage, le même geste confirme le retour et lève la marque.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertFalse(self.partants().exists())
+
+    def test_mode_veille_sortir_pour_hors_veille_marque_non_retiree_echoue(self):
+        # B de revue cx2 (#49205) : un échec d'effacement de la marque n'est
+        # pas un succès. Sinon le worker lèverait sa dette alors que la marque
+        # subsiste, sans plus de rejeu après le retour de l'écriture.
+        env = self.hub_primaire()
+        self.partants().write_text(
+            "ameesh-agents-1\nameesh-agents-2\n", encoding="utf-8")
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.stub("mktemp", FAKE_MKTEMP_FAIL_PARTANTS)
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-1", env=env,
+                                   attendu=1)
+        self.assertIn("retour de ameesh-agents-1 confirmé",
+                      resultat.stderr)
+        self.assertIn("marque et sa dette de sortie sont conservées pour rejeu",
+                      resultat.stderr)
+        self.assertEqual(self.partants_texte(),
+                         "ameesh-agents-1\nameesh-agents-2\n")
+        self.assertFalse(self.veille.exists())
+        # Capacité d'écriture revenue : le rejeu confirme et lève la marque.
+        (self.bin / "mktemp").unlink()
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-2\n")
+
+    def test_mode_veille_sortir_pour_marque_non_retiree_echoue_et_rejoue(self):
+        # B de revue cx2 (#49205), chemin en veille : l'échec d'effacement
+        # échoue avant de rétablir la liste ; la veille reste active (liste
+        # vide), la marque et la dette restent, puis le rejeu aboutit.
+        env = self.hub_primaire(tours=0)
+        self.run_script("mode-veille.sh", "entrer", env=env)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.partants().write_text(
+            "ameesh-agents-1\nameesh-agents-2\n", encoding="utf-8")
+        self.stub("mktemp", FAKE_MKTEMP_FAIL_PARTANTS)
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-2", env=env,
+                                   attendu=1)
+        self.assertIn("retour de ameesh-agents-2 confirmé",
+                      resultat.stderr)
+        self.assertIn("marque et sa dette de sortie sont conservées pour rejeu",
+                      resultat.stderr)
+        self.assertEqual(self.partants_texte(),
+                         "ameesh-agents-1\nameesh-agents-2\n")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "reveil-marque-non-retiree")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        # Capacité d'écriture revenue : le rejeu rétablit la liste et lève la
+        # marque.
+        (self.bin / "mktemp").unlink()
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.assertEqual(self.etat_veille_champs()["mode"], "actif")
+
+    def test_mode_veille_reveil_global_exige_une_ancre_non_marquee(self):
+        # B de revue #8557 : une réplique marquée partante ne peut pas servir
+        # d'ancre au réveil global, même en flux et rattrapée : son arrêt peut
+        # encore aboutir. Le sortir global échoue et ne retire aucune marque.
+        env = self.hub_primaire(tours=0)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        resultat = self.run_script("mode-veille.sh", "sortir", env=env,
+                                   attendu=1)
+        self.assertIn("aucune réplique non marquée rattrapée", resultat.stderr)
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "reveil-incomplet")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(sorted(self.partants_texte().split()),
+                         ["ameesh-agents-1", "ameesh-agents-2"])
+        # Le sortir --pour d'AG2 confirme son retour et n'efface que sa
+        # marque ; la liste est rétablie.
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.assertIn("synchronous_standby_names = 'ANY 1",
+                      self.fragment().read_text(encoding="utf-8"))
+
+    def test_mode_veille_sortir_pour_attend_sa_propre_replique(self):
+        # B de revue #8557 : le sortir --pour NOM confirme le retour de NOM
+        # lui-même. Une autre réplique rattrapée ne suffit pas à confirmer ce
+        # retour : la liste reste vide et la veille est rejouée.
+        env = self.hub_primaire(tours=0)
+        self.run_script("mode-veille.sh", "entrer", env=env)
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-1", env=env,
+                                   attendu=1)
+        self.assertIn("retour de ameesh-agents-1 non confirmé",
+                      resultat.stderr)
+        self.assertEqual(self.etat_veille_champs()["mode"], "veille")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.assertIn("synchronous_standby_names = 'ANY 1",
+                      self.fragment().read_text(encoding="utf-8"))
+
+    def test_mode_veille_verrou_tenu_refuse_sans_attente(self):
+        # B1 de revue #8557 : le verrou tenu est refusé vite par défaut, pour
+        # ne pas consommer le standby_timeout_s du worker ; il rejoue au tick.
+        env = self.hub_primaire()
+        verrou = self.veille.with_name(self.veille.name + ".lock")
+        marqueur = self.tmp / "verrou-pris"
+        detenteur = subprocess.Popen(
+            [sys.executable, "-c", (
+                "import fcntl,sys,time\n"
+                "f = open(sys.argv[1], 'w')\n"
+                "fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "open(sys.argv[2], 'w').close()\n"
+                "time.sleep(30)\n"),
+             str(verrou), str(marqueur)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(detenteur.communicate)
+        self.addCleanup(detenteur.kill)
+        limite = time.monotonic() + 10
+        while not marqueur.exists() and time.monotonic() < limite:
+            time.sleep(0.02)
+        self.assertTrue(marqueur.exists(), "le détenteur n'a pas pris le verrou")
+
+        debut = time.monotonic()
+        resultat = self.run_script("mode-veille.sh", "entrer",
+                                   "--pour", "ameesh-agents-1",
+                                   env=env, attendu=1)
+        duree = time.monotonic() - debut
+        self.assertIn("verrou de la veille déjà tenu", resultat.stderr)
+        self.assertLess(duree, 10, "le verrou tenu a été attendu")
+        self.assertFalse(self.veille.exists())
+        self.assertFalse(self.partants().exists())
+        self.assertFalse(self.fragment().exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "permissions ignorées par root")
+    def test_mode_veille_marque_partante_non_ecrite_refuse_l_entree(self):
+        # B1 de revue #8557 : si la marque de partante ne peut pas être
+        # écrite, l'entrée échoue — le worker n'arrête pas la réplique.
+        env = self.hub_primaire()
+        self.flux([["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        verrou = self.veille.with_name(self.veille.name + ".lock")
+        verrou.touch()
+        self.etc.chmod(0o555)
+        self.addCleanup(self.etc.chmod, 0o755)
+        resultat = self.run_script("mode-veille.sh", "entrer",
+                                   "--pour", "ameesh-agents-1",
+                                   env=env, attendu=1)
+        self.assertIn("marques de partantes", resultat.stderr)
+        self.assertFalse(self.veille.exists())
+        self.assertFalse(self.partants().exists())
+        self.assertFalse(self.fragment().exists())
+
+    def test_mode_veille_pour_non_requis_ne_defait_pas_une_veille_active(self):
+        # #8557 : la seconde entrée est un non-geste ; elle ne doit ni
+        # retirer le marqueur ni reposer la liste de la veille en cours.
+        env = self.hub_primaire(tours=0)
+        self.run_script("mode-veille.sh", "entrer", env=env)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-2", env=env)
+        self.assertIn("non requis (autre candidate : ameesh-agents-1)",
+                      entre.stdout)
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "ok")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        self.assertEqual(
+            (self.state / "params" / "synchronous_standby_names")
+            .read_text(encoding="utf-8"), "")
+        # Le non-requis marque la réplique visée partante, pour l'arrêt de
+        # l'autre (B1 de revue).
+        self.assertEqual(self.partants_texte(), "ameesh-agents-2\n")
+
+    def test_mode_veille_pour_seconde_entree_voit_la_premiere_absente(self):
+        # #8557 : quand la première réplique est déjà arrêtée, la seconde
+        # entrée ne trouve plus d'autre candidate et vide la liste.
+        env = self.hub_primaire(tours=0)
+        self.run_script("mode-veille.sh", "entrer",
+                        "--pour", "ameesh-agents-1", env=env)
+        entre = self.run_script("mode-veille.sh", "entrer",
+                                "--pour", "ameesh-agents-2", env=env)
+        self.assertNotIn("non requis", entre.stdout)
+        self.assertIn("tours du mesh non attendus", entre.stdout)
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["pour"], "ameesh-agents-2")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
 
     def test_mode_veille_refuse_un_gestionnaire_externe(self):
         env = self.hub_primaire()
@@ -1388,10 +1937,19 @@ os.execv({vrai_stat!r}, ["stat"] + args)
                     ["ameesh_agents_2", "t", "reserved"]])
         (self.state / "role_replicator").touch()
         (self.state / "role_rewind").touch()
+        # #8557 (N de revue) : le retour arrière retire aussi les marques de
+        # partantes et le verrou de la veille, pas seulement l'état.
+        self.veille.write_text("mode=veille\n", encoding="utf-8")
+        self.partants().write_text("ameesh-agents-1\n", encoding="utf-8")
+        verrou = self.veille.with_name(self.veille.name + ".lock")
+        verrou.touch()
 
         resultat = self.run_script("retour-arriere.sh", "--tout", "--force",
                                    "manaty-mesh-1")
         self.assertIn("configuration de réplication retirée", resultat.stdout)
+        self.assertFalse(self.veille.exists())
+        self.assertFalse(self.partants().exists())
+        self.assertFalse(verrou.exists())
         self.assertFalse(self.fragment().exists())
         hba = self.hba()
         self.assertNotIn("ameesh-replication", hba)

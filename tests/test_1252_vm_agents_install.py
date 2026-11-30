@@ -135,7 +135,9 @@ def live_pid():
     lien = cible / 'bin/python3'
     if not lien.exists():
         lien.symlink_to(sys.executable)
-    enfant = subprocess.Popen([str(lien), '-c', 'import time; time.sleep(120)'],
+    # Le banc termine ce processus au cleanup : aucune limite de temps ne doit
+    # le faire disparaître entre la lecture de MainPID et la preuve /proc.
+    enfant = subprocess.Popen([str(lien), '-c', 'import signal; signal.pause()'],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True)
     cache.write_text(str(enfant.pid) + '\n')
@@ -486,6 +488,9 @@ class VmAgentsHarness(unittest.TestCase):
         # #3311 : vm.sh lit ce helper sur stdin pour prouver le venv du MainPID.
         shutil.copy2(ROOT / 'deploy/mise-a-jour/venv-processus.py',
                      self.origin / 'deploy/mise-a-jour/venv-processus.py')
+        # #9573 : vm.sh classe les pauses avec ce helper local.
+        shutil.copy2(ROOT / 'deploy/mise-a-jour/pause-type.py',
+                     self.origin / 'deploy/mise-a-jour/pause-type.py')
         # #6806 : pieces envoyees depuis le poste par `vm.sh agents installer`.
         for nom in ('garde-staging.py', 'staging-startup-guard.py',
                     'systemd/ameesh-staging-10-native-actor.conf'):

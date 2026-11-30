@@ -200,6 +200,9 @@ case $scenario in
   paused-budget) statut=blocked
     pauses='"status_text": "budget : per-hour cap", "paused_on_budget": true, "operator_paused": false' ;;
   paused-operator) pauses='"operator_paused": true, "paused_on_budget": false' ;;
+  # #9573 : le sommeil automatique du découpage (#3256 §2.3) n'est pas une
+  # pause opérateur : l'hôte reste vérifié.
+  paused-sleep) pauses='"operator_paused": true, "operator_pause_reason": "roadmap: épuisée nexlink (#3256 §2.3)", "paused_on_budget": false' ;;
   # #7717 : le champ `paused_on_budget` manque (CLI d'un retour arrière) ; le
   # préfixe du `status_text` porte la même lecture.
   paused-budget-sans-champ) statut=blocked
@@ -634,6 +637,20 @@ class RestartLeaseTest(unittest.TestCase):
                       " pause opérateur", proc.stdout)
         self.assertIn("WARNING: 1 persona(s) non vérifiée(s) : pause opérateur",
                       proc.stdout)
+        self.assertNotIn("did not take its lease", proc.stderr)
+
+    def test_persona_en_sommeil_automatique_ne_rend_pas_l_hote_non_verifie(self):
+        """#9573 : le sommeil automatique du découpage (#3256 §2.3) est un
+        état sain — l'unité est redémarrée et l'hôte n'est pas dit non vérifié.
+        Seule une vraie pause opérateur le reste (#7717)."""
+        proc = self.restart("paused-sleep")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIsNotNone(self.op_position("start"))
+        self.assertIn("dev9 : redémarré (était idle) — sommeil automatique"
+                      " (feuille de route épuisée), aucun tour à reprendre",
+                      proc.stdout)
+        self.assertNotIn("non vérifiée", proc.stdout)
+        self.assertNotIn("pause opérateur", proc.stdout)
         self.assertNotIn("did not take its lease", proc.stderr)
 
     def test_persona_stopped_with_an_active_unit_is_reloaded_not_reactivated(self):

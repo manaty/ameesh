@@ -1413,6 +1413,131 @@ def _owner_label(value: str | None) -> str:
     return "canon %s" % value if value else "the default canon"
 
 
+def _declared_values(canon: Canon, ident: str, agent, admission, host: str, *,
+                     row: dict | None, responsible: str | None, cwd: str | None,
+                     verdict: placement_mod.Verdict, visibility: tuple,
+                     lease: list[str] | None, reasons) -> dict:
+    """Colonnes déclaratives d'une fiche pour sa ligne sur `host` (`_write_declared`).
+
+    `ident` : identité effective du canon (L42) ; `row` : la ligne lue avant l'écriture (None : absente), dont l'epoch de
+    bail garde l'écriture ; `reasons` : constats bloquants de la fiche."""
+    return {
+        "harness": agent.harness or "other",
+        "host": host,
+        "cwd": cwd,
+        "model": agent.model,
+        "budget_usd": agent.budget_usd_per_day,
+        "responsible": responsible,
+        # L243 (#435): every project of the card, the primary first; `team`
+        # stays the primary one for the readers of a single project
+        "team": agent.team,
+        "projects": agent.effective_projects,
+        "aliases": (list((row or {}).get("aliases") or [])
+                    if any(r.startswith("agent-alias") for r in reasons)
+                    else list(agent.aliases or [])),
+        # L244 (#420): les rôles déclarés, vocable des fiches (L242c, #414),
+        # pour que le garde SQL du verdict QA les lise au registre.
+        "roles": agent.roles,
+        "provider": agent.provider,
+        "credential_mode": admission.credential_mode or agent.credential_mode,
+        # `approve` n'entre jamais au registre (R8) ; la fiche est de toute
+        # façon bloquée par l'erreur agent-approve-capability
+        "capabilities": None if agent.capabilities is None else [
+            c for c in agent.capabilities
+            if c.strip().lower() not in canon_mod.FORBIDDEN_CAPABILITIES],
+        "canon_ref": agent.fiche.ref,
+        "ephemeral": False,
+        # L31 (0028) : priorité de pause sous pression critique de l'hôte
+        "priority": int(agent.priority or 0),
+        # L31 (0029) : admission déclarative (hôtes résolus, étiquettes) et
+        # dépôt de mémoire de la persona (règle de visibilité)
+        "admitted_hosts": placement_mod.admitted_hosts(canon, admission),
+        "admitted_tags": sorted(set(admission.tags())),
+        "memory_repository": agent.memory_repository,
+        "visibility_ok": visibility[0],
+        "visibility_diagnostic": visibility[1],
+        # C4 : admissibilité du placement sur CET hôte (politique de la fiche Host),
+        # pour le profil de ces valeurs (`_write_declared` écrit le profil évalué ;
+        # un harnais non déclaré, refusé par toute politique qui restreint les
+        # harnais, est inscrit « other »)
+        "placement_ok": verdict.ok,
+        "placement_diagnostic": verdict.diagnostic,
+        "placement_ref": verdict.ref,
+        # L165 (EP1) : relève et hôtes candidats, déclaratifs comme le
+        # placement ; un agent `hote` n'a pas de liste (NULL).
+        "releve": agent.releve,
+        "candidats": (list(lease) if lease is not None else None),
+        # #3185 : les projets dont l'agent relit les lots, hors son équipe
+        "relit": list(agent.relit) if agent.relit is not None else None,
+        # #7004 : l'ensemble fermé des harnais admis (NULL : `harness` seul)
+        "harnesses": (list(agent.harnesses) if agent.harnesses is not None
+                      else None),
+        # #7632 : cadence de réveil (NULL : réveil par courrier, inchangé)
+        "reveil": agent.reveil,
+        # L42 (0031) : canon déclarant (NULL pour le canon par défaut)
+        "canon": None if canon.is_default else ident,
+        # #7674 (E3a) : politique de session déclarée, ou NULL — une
+        # suppression dans la fiche rend la main à `ameesh set` et aux
+        # défauts de l'exécuteur.
+        "declared_policy": agent.declared_policy(),
+        # Reject writes based on a pre-handoff read, including after the
+        # handoff is terminal. A missing-row read cannot overwrite a row
+        # inserted concurrently by another synchronizer.
+        "_expected_lease_epoch": row["lease_epoch"] if row is not None else -1,
+    }
+
+
+def declared_identity(canons, name: str, db: Db | None = None) -> str | None:
+    """#9570 : nom primaire de la fiche Agent ADMISE (Placement nommant au
+    moins un hôte) qui déclare `name` (titre ou alias), sinon None.
+
+    C'est l'identité que la synchro de n'importe quel hôte du mesh (ré)inscrit
+    au registre (`sync`) : absente à l'instant, elle n'est pas un nom inconnu
+    (courrier mis en file, staging_handoff en attente). Jamais de routage
+    douteux (B cx2/dev3) : None si les canons configurés désignent plusieurs
+    identités pour ce nom, ou si, `db` donnée, le primaire d'un alias est déjà
+    inscrit au registre (le registre, qui n'a pas résolu l'alias, le tient
+    pour une autre identité : jamais de dépôt chez un homonyme)."""
+    # B dev3 #49293 : toutes les fiches qui revendiquent le nom (titre ou
+    # alias), admises ou non ; deux titres distincts, c'est une ambiguïté.
+    claimed: set[str] = set()
+    admitted: set[str] = set()
+    for canon in canons or ():
+        for agent in canon.agents:
+            if name != agent.title and name not in (agent.aliases or ()):
+                continue
+            claimed.add(agent.title)
+            admission = placement_mod.admission_of(canon, agent.title)
+            if admission is not None and placement_mod.admitted_hosts(canon, admission):
+                admitted.add(agent.title)
+    if len(claimed) != 1 or claimed != admitted:
+        return None
+    primary = next(iter(claimed))
+    if db is not None and primary != name and registry.get(db, primary) is not None:
+        return None
+    return primary
+
+
+def absent_from_registry(db: Db, canons) -> list[tuple[str, list[str]]]:
+    """#9570 : (nom, hôtes admis) des fiches admises sans ligne au registre,
+    pour `ameesh doctor`. La prochaine synchro d'un hôte du mesh les réinscrit."""
+    seen: set[str] = set()
+    out = []
+    for canon in canons or ():
+        for agent in canon.agents:
+            if agent.title in seen:
+                continue
+            admission = placement_mod.admission_of(canon, agent.title)
+            hosts = (placement_mod.admitted_hosts(canon, admission)
+                     if admission is not None else [])
+            if not hosts:
+                continue               # un canon suivant peut l'admettre
+            seen.add(agent.title)
+            if registry.get(db, agent.title) is None:
+                out.append((agent.title, hosts))
+    return out
+
+
 def _write_declared(db: Db, name: str, values: dict) -> bool:
     """Écrit les colonnes déclaratives ; `placement_profile` est le profil des
     valeurs écrites (celles que `placement.evaluate` a jugées), calculé par
@@ -2148,70 +2273,10 @@ def sync(db: Db, canon: Canon, host: str, findings: list[Finding] | None = None,
         elif cwd is None:
             notes.append("no working directory: declare policy.workspaces.dirs / "
                          "roots / root in the host card")
-        values = {
-            "harness": agent.harness or "other",
-            "host": host,
-            "cwd": _expand_work_dir(canon, host, agent, cwd),
-            "model": agent.model,
-            "budget_usd": agent.budget_usd_per_day,
-            "responsible": responsible,
-            # L243 (#435): every project of the card, the primary first; `team`
-            # stays the primary one for the readers of a single project
-            "team": agent.team,
-            "projects": agent.effective_projects,
-            "aliases": (list((row or {}).get("aliases") or [])
-                        if any(r.startswith("agent-alias") for r in reasons)
-                        else list(agent.aliases or [])),
-            # L244 (#420): les rôles déclarés, vocable des fiches (L242c, #414),
-            # pour que le garde SQL du verdict QA les lise au registre.
-            "roles": agent.roles,
-            "provider": agent.provider,
-            "credential_mode": admission.credential_mode or agent.credential_mode,
-            # `approve` n'entre jamais au registre (R8) ; la fiche est de toute
-            # façon bloquée par l'erreur agent-approve-capability
-            "capabilities": None if agent.capabilities is None else [
-                c for c in agent.capabilities
-                if c.strip().lower() not in canon_mod.FORBIDDEN_CAPABILITIES],
-            "canon_ref": agent.fiche.ref,
-            "ephemeral": False,
-            # L31 (0028) : priorité de pause sous pression critique de l'hôte
-            "priority": int(agent.priority or 0),
-            # L31 (0029) : admission déclarative (hôtes résolus, étiquettes) et
-            # dépôt de mémoire de la persona (règle de visibilité)
-            "admitted_hosts": placement_mod.admitted_hosts(canon, admission),
-            "admitted_tags": sorted(set(admission.tags())),
-            "memory_repository": agent.memory_repository,
-            "visibility_ok": visibility_ok,
-            "visibility_diagnostic": visibility_diag,
-            # C4 : admissibilité du placement sur CET hôte (politique de la fiche Host),
-            # pour le profil de ces valeurs (`_write_declared` écrit le profil évalué ;
-            # un harnais non déclaré, refusé par toute politique qui restreint les
-            # harnais, est inscrit « other »)
-            "placement_ok": verdict.ok,
-            "placement_diagnostic": verdict.diagnostic,
-            "placement_ref": verdict.ref,
-            # L165 (EP1) : relève et hôtes candidats, déclaratifs comme le
-            # placement ; un agent `hote` n'a pas de liste (NULL).
-            "releve": agent.releve,
-            "candidats": (list(lease) if lease is not None else None),
-            # #3185 : les projets dont l'agent relit les lots, hors son équipe
-            "relit": list(agent.relit) if agent.relit is not None else None,
-            # #7004 : l'ensemble fermé des harnais admis (NULL : `harness` seul)
-            "harnesses": (list(agent.harnesses) if agent.harnesses is not None
-                          else None),
-            # #7632 : cadence de réveil (NULL : réveil par courrier, inchangé)
-            "reveil": agent.reveil,
-            # L42 (0031) : canon déclarant (NULL pour le canon par défaut)
-            "canon": None if canon.is_default else ident,
-            # #7674 (E3a) : politique de session déclarée, ou NULL — une
-            # suppression dans la fiche rend la main à `ameesh set` et aux
-            # défauts de l'exécuteur.
-            "declared_policy": agent.declared_policy(),
-            # Reject writes based on a pre-handoff read, including after the
-            # handoff is terminal. A missing-row read cannot overwrite a row
-            # inserted concurrently by another synchronizer.
-            "_expected_lease_epoch": row["lease_epoch"] if row is not None else -1,
-        }
+        values = _declared_values(
+            canon, ident, agent, admission, host, row=row, responsible=responsible,
+            cwd=_expand_work_dir(canon, host, agent, cwd), verdict=verdict,
+            visibility=(visibility_ok, visibility_diag), lease=lease, reasons=reasons)
         if row is not None and _same(row, values):
             action = SyncAction(name, "inchangé")
         else:
@@ -2248,6 +2313,42 @@ def sync(db: Db, canon: Canon, host: str, findings: list[Finding] | None = None,
                 actions.append(SyncAction(name, "réintégré", "stopped by sync, back in the canon"))
         elif row is not None and (row.get("status_text") or "").startswith(PENDING_MARK):
             storage.of(db).canon.clear_pending_stop(name, PENDING_MARK)
+
+    # #9570 : une fiche admise ailleurs SEULEMENT (le bureau, admis sur un
+    # poste souvent éteint) n'avait de ligne que par la synchro de son hôte :
+    # registre vidé, poste éteint, l'identité disparaissait (courrier refusé,
+    # staging_handoff en échec). N'importe quel hôte du mesh réinscrit une
+    # ligne ABSENTE sur son premier hôte admis, jamais réclamable d'ici
+    # (placement refusé, à évaluer par la synchro de cet hôte). Une ligne
+    # existante, même chez un autre hôte, n'est jamais touchée ; une écriture
+    # concurrente du détenteur gagne (insertion gardée par l'epoch -1).
+    if not host_wide:
+        for name in sorted(other_admitted):
+            if name in admitted_here or name in rows or not other_admitted[name]:
+                continue
+            agent = canon.agent(name)
+            if agent is None or agent.title != name or not NAME_RE.match(name) \
+                    or block.by_agent.get(name) or agent.fiche.member not in loaded:
+                continue
+            if registry.get(db, name) is not None:
+                continue                  # alias d'une identité inscrite
+            target = other_admitted[name][0]
+            admission = placement_mod.admission_of(canon, name)
+            pending = ("declared by the canon sync of %s while absent from the registry: "
+                       "not claimable until \"ameesh canon sync\" runs on %s"
+                       % (host, target))
+            verdict = placement_mod.Verdict(name, target, False, pending,
+                                            admission.fiche.ref)
+            # dossier de travail : développé par la synchro de son hôte (`~`
+            # est le home d'un compte de là-bas, pas de celui-ci)
+            values = _declared_values(
+                canon, ident, agent, admission, target, row=None,
+                responsible=canon.resolve_human(agent.responsible),
+                cwd=None, verdict=verdict,
+                visibility=(False, pending), lease=canon_mod.lease_candidates(canon, agent),
+                reasons=[])
+            if _write_declared(db, name, values):
+                actions.append(SyncAction(name, "réinscrit", pending, placement=verdict))
 
     for name, row in sorted(rows.items()):
         if name in admitted_here:

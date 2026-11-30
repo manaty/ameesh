@@ -58,10 +58,14 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
    pending_spend   put set_model set_resident_usage get clear
                    (Postgres optional: put_get clear_if)
    turn_costs      last_reading insert spent ledger correct last_before first_after
-   mailbox         send unread unread_active unread_priority unread_urgent get
+   mailbox         send unread unread_active unread_priority unread_probe unread_urgent get
                    mark_delivered reserve deliver release unread_counts history
                    pending_recipients pending_recipients_sorted unread_total
                    dead_letters forward
+   host_lifecycle  get listing claims_open return_probe drain undrain
+                   begin_transition finish_transition wait_transition
+                   open_claims close_claims note_return_request reopen_return
+                   transition_journal claim_release_scan
    wakeups         subscribe notify
    keys            info register revoke registered
    approvals       create get recent candidates consume
@@ -2122,6 +2126,28 @@ class Mailbox(Domain):
     def unread_urgent(self, recipient: str, limit: int) -> list[dict]:
         """Messages non remis marqués `payload.urgent`."""
 
+    @abc.abstractmethod
+    def unread_probe(self, recipient: str, limit: int, *,
+                     since: float) -> list[dict]:
+        """#8552 : les non-lus du courrier de sonde d'un retour prises fermées.
+
+        Le courrier de santé du retour porte `payload.vm_probe` (#6298) ;
+        pendant un retour `returning` prises fermées, c'est la seule nature
+        que la sonde nommée peut encore remettre, les autres messages
+        restant en attente jusqu'à la réouverture des prises.
+
+        Lecture EXACTE (`payload.vm_probe`), sans borne de page : un stock de
+        courriers actifs antérieurs ne peut pas masquer le nonce. Le pilote
+        Postgres la sert ainsi ; un exécuteur médié la lit par le contrat
+        1.19 (`mailbox.unread_probe`). Un serveur d'avant cette version la
+        refuse (`NotSupportedRemotely`) : l'appelant (`mail.unread_probe`)
+        retombe sur la page active admise, filtrée sur la même marque.
+
+        `since` (requis par le contrat, comme `unread_priority`) ne sert
+        qu'au repli de l'interface sur la page active : la lecture exacte
+        ne s'y borne délibérément pas, pour qu'un nonce plus ancien que le
+        début du jour ne puisse pas être masqué."""
+
     def review_notice_head(self, sender: str, recipient: str, lot: int) -> str:
         """#8118 : tête gelée dont la demande de relecture attend livraison.
 
@@ -2207,6 +2233,15 @@ class Mailbox(Domain):
         `turn_id` (#2894) : le tour de l'exécuteur qui réserve sa consigne,
         écrit dans `meta.consigne.turn` (additif) pour relier la remise au
         document `ameesh-turn-context/1` ; absent pour une réservation de hook.
+
+        #8552 : tant que le destinataire est la sonde nommée d'un retour
+        `returning` prises fermées (`host_lifecycle.return_probe`, mode
+        `returning`, `claims_open` faux), seuls les messages porteurs de
+        `payload.vm_probe` sont réservables. Le courrier ordinaire reste non
+        lu jusqu'à la réouverture des prises : la sonde ne tient aucun autre
+        tour avant l'accusé `VM-PROBE-ACK` de son retour. Le prédicat se
+        relit dans l'instruction même ; il disparaît dès que les prises
+        rouvrent.
         """
 
     @abc.abstractmethod
@@ -6079,6 +6114,21 @@ class HostLifecycle(Domain):
     @abc.abstractmethod
     def guest_release(self, host: str, token: str) -> bool:
         """#8553: hand a lease back at the end of the job."""
+
+    @abc.abstractmethod
+    def return_probe(self, host: str) -> str | None:
+        """#8552: the identity a closed return admits alone on `host`.
+
+        The VM adapter names its wake probe (`return_probe`, 0552) once the
+        host is `returning` with claims closed. The value is returned only
+        while that window is live (`mode='returning' AND NOT claims_open`);
+        an open or draining host returns None, so a stale name can never
+        restrict a runner. The probe's runner reads it to serve the health
+        mail alone until `VM-PROBE-ACK` (#8552). Served to a mediated runner
+        by contract 1.18 (`host_lifecycle.return_probe`, scope H, forced
+        host); an older executor server refuses it (`NotSupportedRemotely`),
+        and the server side reservation guard (`mailbox.reserve`) still holds
+        the ordinary mail there."""
 
     @abc.abstractmethod
     def drain(self, host: str, *, actor: str, duration: int | None = None,

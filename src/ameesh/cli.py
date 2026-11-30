@@ -744,14 +744,21 @@ def cmd_send(bk, cfg: Config, args: list[str]) -> int:
     # qu'un lot soit créé ou rattaché). Le repli fichier n'a pas de registre.
     if bk.kind == "pg":
         from . import undeliverable
+        declared: list[str] = []
         try:
             notes = undeliverable.check_send(cfg, bk.db, sender=sender, dest=dest, queue=queue,
-                                             explicit=explicit, binding=binding)
+                                             explicit=explicit, binding=binding,
+                                             primary=declared)
         except undeliverable.Refused as exc:
             print("message not delivered — %s" % exc, file=sys.stderr)
             return 2
         for note in notes:
             print("warning: %s" % note, file=sys.stderr)
+        if declared and not signed:
+            # #9570 : un alias d'identité du canon absente s'écrit sous le
+            # primaire partout (dépôt, lien de lot, fil) ; un message signé
+            # garde le destinataire couvert par sa signature.
+            dest = declared[0]
 
     # L125 : ce qui réveille le destinataire. Un humain réveille tout de suite
     # (jamais d'accusé reconnu pour lui) ; un accusé de réception — `--ack`, ou
@@ -3316,6 +3323,18 @@ def cmd_doctor(cfg: Config, notify_test: bool, probe: bool = False,
     agents = storage.of(db).agents.count()
     unread = storage.of(db).mailbox.unread_total()
     print("agents     : %d" % agents)
+    # #9570 : une fiche admise du canon sans ligne au registre (vidage, poste
+    # de son hôte éteint) : courrier en attente, staging_handoff en attente.
+    # Avertissement : la synchro de n'importe quel hôte du mesh la réinscrit.
+    try:
+        from . import canon_sync
+        for name, hosts in canon_sync.absent_from_registry(db, canons):
+            print("agents     : warning: %s declared in the canon (admitted on %s) but "
+                  "absent from the registry — mail waits; run ameesh canon sync on any "
+                  "mesh host" % (name, ", ".join(hosts)))
+    except Exception as exc:  # une lecture ne casse pas le doctor
+        print("agents     : canon identities not checked (%s)"
+              % (" ".join(str(exc).split())[:120],))
     print("unread     : %d" % unread)
     # #5783 : le garde-fou de fenêtre courte (#3779) plafonne un compte de
     # forfait ; un compte qui sert plus d'agents que son `max_concurrent` est

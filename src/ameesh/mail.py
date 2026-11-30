@@ -28,7 +28,7 @@ from typing import Any, Sequence
 
 from . import fastmail, fil, resident_queue, storage
 from .config import NAME_RE
-from .db import Db
+from .db import Db, DbError
 from .storage.postgres import mailbox as _pg
 
 #: projet du fil d'un agent (`fil.agent_project`), en SQL : son équipe s'il est
@@ -260,6 +260,36 @@ def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
         return ""
 
 
+def _recipient_primary(db: Db, recipient: str) -> str:
+    """Nom primaire du destinataire, celui sous lequel sa boîte est lue.
+
+    #9570 (B cx2 #239436) : une identité du canon momentanément absente du
+    registre (vidage, poste de son hôte éteint) n'y a pas d'alias ; la fiche
+    admise du canon configuré résout alors l'alias, sinon le courrier, rangé
+    sous l'alias, resterait invisible après la réinscription (`unread` lit le
+    primaire). Un canon illisible ou ambigu, ou une session médiée, laisse le
+    nom tel quel."""
+    from .agent_names import resolve as resolve_agent_name
+    primary = resolve_agent_name(recipient, db=db, operation="mail.send")
+    cfg = getattr(db, "cfg", None)
+    if primary != recipient or not NAME_RE.match(recipient or "") or cfg is None \
+            or storage.is_remote(db):
+        # Exécuteur médié : `agents.get` n'est pas admis depuis une session ;
+        # le registre seul résout, comme avant #9570.
+        return primary
+    try:
+        from . import canon as canon_mod
+        from . import canon_sync
+        if not canon_mod.configured(cfg) or storage.of(db).agents.get(recipient) is not None:
+            return primary
+        return canon_sync.declared_identity(canon_mod.from_config_all(cfg), recipient, db) \
+            or primary
+    except DbError:
+        raise
+    except Exception:  # noqa: BLE001 - canon unreadable or ambiguous: registry only
+        return primary
+
+
 def send(
     db: Db,
     sender: str,
@@ -329,7 +359,7 @@ def send(
     """
     from .agent_names import resolve as resolve_agent_name
     sender = resolve_agent_name(sender, db=db, operation="mail.send")
-    recipient = resolve_agent_name(recipient, db=db, operation="mail.send")
+    recipient = _recipient_primary(db, recipient)
     if report is None and isinstance(payload, dict):
         # Seul un producteur qui nomme son compte rendu est dédoublonné :
         # `info` marque un courrier passif, pas forcément un état inchangé.
@@ -534,6 +564,39 @@ def unread_priority(db: Db, recipient: str, limit: int = UNREAD_LIMIT, *,
             rows = st.mailbox.unread(recipient, max(int(limit), UNREAD_LIMIT))
             return [row for row in rows if _priority_row(row, since)][:int(limit)]
     return st.mailbox.unread_priority(recipient, limit, since=since)
+
+
+def unread_probe(db: Db, recipient: str, limit: int = UNREAD_LIMIT) -> list[dict]:
+    """#8552 : les non-lus du courrier de sonde d'un retour prises fermées.
+
+    L'adaptateur VM dépose le courrier de santé du retour sous
+    `payload.vm_probe` (`vm_probe_send`, #6298). Pendant un retour `returning`
+    prises fermées, la sonde nommée ne doit ouvrir un tour que pour lui : les
+    autres messages restent non lus jusqu'à la réouverture des prises.
+
+    Lecture EXACTE (`mailbox.unread_probe`, `payload ? 'vm_probe'`, sans borne
+    de page ; contrat médié 1.19) : un stock de courriers actifs ne peut pas
+    masquer le nonce. Un serveur d'avant cette version retombe sur la page
+    active admise, filtrée ici. Cette lecture ne réserve rien et ne marque
+    rien."""
+    from .agent_names import resolve as resolve_agent_name
+    from .mediated_executor.contract import NotSupportedRemotely
+    recipient = resolve_agent_name(recipient, db=db, operation="mail.unread_probe")
+    st = storage.of(db)
+    since = day_start()
+    lecteur = getattr(st.mailbox, "unread_probe", None)
+    if lecteur is not None:
+        try:
+            return list(lecteur(recipient, int(limit), since=since))[:int(limit)]
+        except (NotSupportedRemotely, NotImplementedError):
+            pass
+    try:
+        rows = st.mailbox.unread_priority(recipient, max(int(limit), UNREAD_LIMIT),
+                                          since=since)
+    except NotSupportedRemotely:
+        # Serveur d'avant le contrat 1.14 : la page admise, filtrée ici.
+        rows = st.mailbox.unread(recipient, max(int(limit), UNREAD_LIMIT))
+    return [row for row in rows if is_probe(row)][:int(limit)]
 
 
 def priority_first(priority: Sequence[dict], rows: Sequence[dict]) -> list[dict]:
@@ -1099,6 +1162,15 @@ def message_payload(row: Any) -> dict:
 
 def is_event(row: Any) -> bool:
     return (row.get("kind") or "") == "event"
+
+
+def is_probe(row: Any) -> bool:
+    """#8552 : le courrier de sonde d'un retour prises fermées.
+
+    Il est déposé par l'adaptateur VM sous `payload.vm_probe` (#6298) : c'est
+    la seule nature que la sonde d'une fenêtre d'hôte ouverte remet, les
+    autres messages restant en attente jusqu'à la réouverture des prises."""
+    return bool(_payload(row).get("vm_probe"))
 
 
 def is_urgent(row: Any) -> bool:

@@ -117,7 +117,7 @@ Règles encodées :
 | `suivre-primaire.sh` | fait suivre un autre standby au nouveau primaire (`primary_conninfo`/slot), recharge et contrôle |
 | `retour-arriere.sh` | retire la configuration du lot (dont le marqueur de veille), et sur demande les slots et les rôles ; aucune donnée supprimée |
 | `etat.sh` | lecture seule : rôle, mode veille, synchrones, slots, flux, retards, avertissements |
-| `mode-veille.sh` | #8027 : `entrer` (liste synchrone vidée, fin des tours, sauvegarde, consignation), `sortir` (rattrapage puis liste rétablie), `etat` |
+| `mode-veille.sh` | #8027 : `entrer` (liste synchrone vidée, fin des tours, sauvegarde, consignation), `sortir` (rattrapage puis liste rétablie), `etat` ; #8557 : `entrer --pour <nom>` (non-geste si une autre candidate non marquée est rattrapée, sinon liste vidée sans attendre les tours et marque de partante), `sortir --pour <nom>` (attend le retour de `<nom>` et n'efface que sa marque) |
 
 Tous les scripts tournent en **root** (comme `installer-serveur.sh`) et
 passent les commandes PostgreSQL par `runuser -u postgres`. Les chemins sont
@@ -243,6 +243,83 @@ deploy/serveur/replication/mode-veille.sh sortir
 sortie non nulle = ne pas arrêter les agents, l'état est consigné. Le script
 est idempotent : le rejouer ne change rien d'utile.
 
+### Arrêt d'une seule réplique (`entrer --pour`, #8557)
+
+Le `vm_adapter` arrête les VM une par une (#8420, #8554). Pour l'arrêt d'une
+seule réplique, il appelle `entrer --pour <nom>` ; `<nom>` est le nom de la
+réplique dans `noeuds.conf` (par exemple `ameesh-agents-1`). Un nom absent de
+l'inventaire, le primaire ou un nœud qui n'est pas candidat synchrone est
+refusé avant tout geste.
+
+- Si une **autre** candidate que `<nom>` est en flux, rattrapée et **non
+  marquée partante** (`sync_candidats_rattrapes`), `ANY 1` reste satisfait
+  sans `<nom>` : sortie 0 **sans toucher la liste ni recharger**. L'état
+  consigne `resultat=non-requis`, `pour=<nom>` et
+  `autre=<nom de l'autre candidate>`. La sauvegarde logique n'est pas exigée
+  pour ce non-geste : la durabilité reste portée par l'autre candidate.
+- Sinon la liste est vidée comme pour un repos complet, **sans attendre les
+  tours du mesh** : le quiesce et le contrôle des runners de l'hôte par le
+  `vm_adapter` en tiennent lieu. La sauvegarde logique reste exigée et l'état
+  consigne `tours=non-attendu`.
+- Chaque non-requis **marque `<nom>` partante** dans
+  `/etc/ameesh/mode-veille.partants` (0644, un nom par ligne, écriture
+  atomique). L'entrée suivante ne compte plus une partante comme « l'autre
+  candidate » et vide donc la liste **même si l'arrêt déjà décidé n'a pas
+  encore fait disparaître la réplique du flux**. Sans cette marque, deux
+  arrêts décidés avant la première extinction pouvaient tous deux ne rien
+  faire, puis laisser `ANY 1` sans aucun standby : les `COMMIT` bloquent
+  (B1 de revue #8557). Une entrée `--pour` marque aussi la réplique qu'elle
+  laisse arrêter ; un échec d'écriture de la marque fait échouer l'entrée,
+  pour que le worker n'arrête pas la réplique.
+
+**Cycle de vie des marques** (B de revue #8557) : une marque signifie
+« l'arrêt de cet hôte est décidé, son retour n'est pas confirmé ». Elle n'est
+effacée que par **son propre `sortir --pour <nom>`**, après avoir observé
+`<nom>` en flux **et** rattrapée : c'est la confirmation de son retour. Un
+`sortir` pour un autre hôte, un `sortir` global, un échec ou une entrée qui
+n'a pas rendu 0 ne la retirent jamais. C'est indispensable : si A revient (ou
+abandonne son arrêt) pendant que B s'arrête encore, effacer la marque de B
+ferait croire à une nouvelle entrée de A que B est disponible ; la liste
+serait laissée en place, puis B s'arrêterait aussi, laissant `ANY 1` sans
+standby. Tant qu'une marque existe, la réplique correspondante est traitée
+comme partante même si elle apparaît en flux : les entrées vident la liste et
+le réveil global exige une autre candidate non marquée. Un échec d'effacement
+fait échouer le `sortir` : la marque et la dette de sortie restent, le worker
+rejoue ; une marque conservée n'est que plus prudente (elle ne bloque jamais
+un `COMMIT`). Seul `retour-arriere.sh` efface tout le fichier, geste
+d'exploitant.
+
+Un `flock` sur le hub (`/etc/ameesh/mode-veille.lock`) sérialise `entrer` et
+`sortir`. Il est **non bloquant par défaut** : si une autre entrée ou sortie
+le tient, le script rend non nul immédiatement et le worker rejoue au tick
+suivant, sans consommer `standby_timeout_s` en attente ;
+`AMEESH_REPLICATION_VERROU_ATTENTE` (secondes) donne une attente bornée pour
+un opérateur. Deux arrêts rapprochés ne lisent donc pas un état
+intermédiaire ; quand la seconde entrée ne voit plus la première réplique en
+flux, ou la voit marquée partante, elle vide la liste. Un arrêt des deux
+répliques dans la même vague reste le repos complet : `entrer` **sans**
+`--pour` vide la liste avant les arrêts (#8029).
+
+`sortir --pour <nom>` accepte le nom (même validation) et **attend `<nom>`
+elle-même**, en flux et rattrapée : c'est la confirmation de son retour, qui
+efface sa seule marque. Une autre réplique rattrapée ne suffit pas à confirmer
+ce retour ; l'échec laisse la liste vide et la marque en place (le worker
+rejoue). L'effacement de la marque fait partie du succès : s'il échoue (écriture
+des marques), le `sortir` échoue, la marque et la dette de sortie restent pour
+rejeu. **Hors veille** (liste déjà rétablie par un autre retour), il ne
+touche pas à la liste, mais il exige lui aussi `<nom>` en flux et rattrapée :
+il rend 0 et efface sa marque seulement alors ; sinon il échoue et la marque
+reste — et côté `vm_adapter` la dette de sortie de `<nom>` reste aussi, pour
+rejeu (un succès sans rattrapage ou sans effacement lèverait la dette avant
+confirmation, B de revue #8557). Il ne touche jamais la marque des autres
+hôtes. Un `sortir`
+global exige une candidate rattrapée **non marquée** et ne retire aucune
+marque : son succès ne confirme le retour d'aucun hôte en particulier. Si la
+réplique visée par un `sortir --pour` tarde à rattraper son retard alors
+qu'une autre candidate non marquée est déjà rattrapée, un `sortir` global (ou
+le `sortir --pour` de cette autre réplique) rétablit la liste sans confirmer le
+retour de la première ; sa marque reste jusqu'à son propre retour confirmé.
+
 `entrer` :
 
 1. refuse si le primaire effectif n'est pas le hub (**jamais** arrêter les
@@ -250,7 +327,8 @@ est idempotent : le rejouer ne change rien d'utile.
    primaire sur le hub) ;
 2. exige une sauvegarde logique de moins de 26 h dans
    `/home/ameesh/sauvegardes` (`ameesh-sauvegarde.timer`) ; la dérogation
-   `--sans-sauvegarde "<raison>"` est consignée ;
+   `--sans-sauvegarde "<raison>"` est consignée. Le non-geste `--pour` quand
+   une autre candidate rattrapée porte la durabilité n'exige pas de dump ;
 3. écrit le marqueur `/etc/ameesh/mode-veille` (0644, clé=valeur) **avant** la
    configuration, puis réécrit le fragment avec
    `synchronous_standby_names = ''` et recharge. Le marqueur est relu par
@@ -263,39 +341,57 @@ est idempotent : le rejouer ne change rien d'utile.
    gardent leur bail et ne comptent pas, sinon la veille ne pourrait jamais
    être prise avant l'arrêt des agents. L'attente est bornée par
    `AMEESH_REPLICATION_ATTENTE_TOURS` (600 s par défaut) ; un tour restant est
-   un refus, pas un arrêt forcé ;
+   un refus, pas un arrêt forcé. Avec `--pour`, cette attente est remplacée
+   par le quiesce de l'hôte : aucun tour n'est attendu sur les autres hôtes ;
 6. consigne `mode=veille`, l'heure, le nœud, la liste avant, la sauvegarde, le
-   compte de tours et le résultat dans `/etc/ameesh/mode-veille`.
+   compte de tours (`non-attendu` avec `--pour`), le nom visé (`pour`), une
+   éventuelle autre candidate (`autre`) et le résultat dans
+   `/etc/ameesh/mode-veille` ; avec `--pour`, marque la réplique visée
+   partante dans `mode-veille.partants` (cf. ci-dessus).
 
 Si l'entrée échoue après la pose du marqueur (tours restants, autre
 gestionnaire, rechargement), elle est **annulée** : le marqueur est retiré, la
-liste synchrone rétablie si un candidat est en flux, et l'échec consigné en
-`mode=actif` — les agents ne sont pas arrêtés et la durabilité n'est pas
-laissée dégradée sans échéance. Un rejeu sur une veille **déjà active** ne
-défait jamais l'état existant : en cas d'échec, le marqueur et la liste vide
-restent en place.
+liste synchrone rétablie si un candidat est en flux, la marque posée par cette
+entrée (si elle est nouvelle) est retirée, et l'échec consigné en `mode=actif`
+— les agents ne sont pas arrêtés et la durabilité n'est pas laissée dégradée
+sans échéance. Un rejeu sur une veille **déjà active** ne défait jamais l'état
+existant : en cas d'échec, le marqueur et la liste vide restent en place.
 
 `sortir` :
 
 1. refuse si le primaire n'est pas le hub ;
-2. attend qu'au moins un candidat synchrone soit **en flux et rattrapé**
+2. attend une réplique **en flux et rattrapée**
    (`replay_lsn >= pg_current_wal_flush_lsn()`), borné par
    `AMEESH_REPLICATION_ATTENTE_REVEIL` (900 s : démarrage des VM et
-   rattrapage) ; sans réplique rattrapée, la liste reste vide et le script
+   rattrapage) : avec `--pour <nom>`, c'est `<nom>` elle-même (retour
+   confirmé, seule sa marque sera effacée) ; sans `--pour`, c'est une
+   candidate **non marquée** (les partantes peuvent encore s'arrêter). Sans
+   ancre, la liste reste vide, les marques sont conservées et le script
    échoue (les agents ne sont pas « rendus ») ;
-3. retire le marqueur, réécrit le fragment (`ANY 1` avec les agents en flux),
+3. avec `--pour <nom>`, efface la seule marque de `<nom>` : c'est la
+   confirmation de son retour. Si l'effacement échoue, le script échoue **avant
+   tout rétablissement** : la liste reste vide, la marque et la dette de sortie
+   restent pour rejeu ;
+4. retire le marqueur, réécrit le fragment (`ANY 1` avec les agents en flux),
    recharge, vérifie que la liste n'est plus vide ; en cas d'échec, le
    marqueur de veille est reposé (état sûr : liste vide) ;
-4. consigne `mode=actif`, la liste rétablie, les répliques rattrapées.
+5. consigne `mode=actif`, la liste rétablie et les répliques rattrapées. Un
+   échec de `sortir` ne lève jamais la marque d'un autre hôte ; tant que
+   l'effacement de la marque visée n'a pas eu lieu, il la conserve.
 
 Branché sur le `vm_adapter` (#8420), `sortir` est rejoué : une entrée réussie
 laisse une dette durable sur la ligne de contrôle de la réplique
 (`standby_entered_at`), et un échec de `sortir` y ajoute
-`standby_exit_failed_at` (0615). Le worker rejoue `sortir` à chaque tick tant
-que la dette existe, et `host_release.alerts` lève
-`host_release_standby_exit_failed` jusqu'au succès (#8459) : une liste
-synchrone laissée vide n'est plus silencieuse. Le script reste idempotent,
-donc ce rejeu ne change rien hors veille.
+`standby_exit_failed_at` (0615). La dette et sa levée sont **par hôte**, comme
+les marques : un `sortir --pour` réussi ne lève que la dette de sa réplique ;
+l'autre garde la sienne et sa marque, et son propre tick rejoue `sortir` (B de
+revue #8557). Le worker rejoue `sortir` à chaque tick tant que la dette
+existe, et `host_release.alerts` lève `host_release_standby_exit_failed`
+jusqu'au succès (#8459) : une liste synchrone laissée vide n'est plus
+silencieuse. Le script reste idempotent : hors veille, le rejeu d'un `sortir
+--pour <nom>` ne fait que confirmer la marque de sa réplique si elle est déjà
+en flux et rattrapée, et ne touche à rien d'autre ; celui d'un `sortir` global
+ne fait rien.
 
 Le mode veille ne touche **aucune donnée** : il ne fait que lire (baux,
 `pg_stat_replication`) et réécrire le fragment de configuration. La sauvegarde
@@ -470,7 +566,16 @@ du mode veille (#8027) couvrent le refus hors du hub, la sauvegarde logique,
 la liste vidée et rechargée, l'attente des tours réellement en cours (les
 baux des runners idle ne comptent pas), l'annulation d'une entrée échouée
 avec liste rétablie, le rejeu sur une veille active, le rattrapage au réveil
-et la consignation dans le marqueur.
+et la consignation dans le marqueur. #8557 ajoute le non-geste quand l'autre
+candidate est rattrapée et non marquée (aucun rechargement, aucune sauvegarde,
+aucun tour attendu), la liste vidée sans attendre les tours quand elle est
+absente, en retard ou marquée, le refus d'un nom hors inventaire, `sortir
+--pour`, la sérialisation de deux entrées concurrentes par le verrou (la
+doublure de rechargement refuse un chevauchement), et le cycle de vie des
+marques : le `sortir --pour` d'un hôte ne lève jamais la marque d'un autre
+(l'entrelacement « A revient pendant que B s'arrête » est témoigné), un
+`sortir` global exige une ancre non marquée et ne retire aucune marque, et le
+`sortir --pour` attend sa propre réplique.
 
 ```bash
 PYTHONPATH=src python -m unittest tests.test_6868_replication -v
