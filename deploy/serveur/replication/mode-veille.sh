@@ -567,21 +567,22 @@ sortir() {
 
   if (( !veille )); then
     # Hors veille, aucun geste sur la liste. Un sortir --pour NOM reste une
-    # confirmation de retour : si NOM est en flux et rattrapée, sa seule
-    # marque est effacée. Celles des autres hôtes restent : leur arrêt peut
-    # encore être en cours. Sans --pour, aucune marque n'est retirée (le
-    # sortir d'un hôte ne confirme jamais le retour d'un autre).
+    # confirmation de retour : NOM doit être observée en flux et rattrapée,
+    # comme en veille, sinon le geste échoue et sa marque (donc sa dette côté
+    # vm_adapter) est conservée pour un rejeu. Celles des autres hôtes
+    # restent : leur arrêt peut encore être en cours. Sans --pour, aucune
+    # marque n'est retirée (le sortir d'un hôte ne confirme jamais le retour
+    # d'un autre).
     if [[ -n $pour ]]; then
       charger_partants
-      rattrapes=$(sync_candidats_rattrapes || true)
-      if grep -qxF -- "$pour" <<< "$rattrapes"; then
-        if demarquer_partant "$pour"; then
-          log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), sa marque est retirée ; les marques des autres hôtes sont conservées"
-        else
-          log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), mais sa marque n'a pas pu être retirée (conservée, entrée suivante plus prudente)"
-        fi
+      if ! rattrapes=$(attendre_rattrapage_de "$pour"); then
+        flux=$(sync_candidats_en_flux || true)
+        die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; mode veille inactif, sa marque et sa dette de sortie sont conservées"
+      fi
+      if demarquer_partant "$pour"; then
+        log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), sa marque est retirée ; les marques des autres hôtes sont conservées"
       else
-        log "mode veille inactif : rien à rétablir ; $pour n'est pas encore rattrapée, sa marque est conservée"
+        log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), mais sa marque n'a pas pu être retirée (conservée, entrée suivante plus prudente)"
       fi
     else
       log "mode veille inactif : rien à rétablir (aucune marque retirée)"
@@ -598,7 +599,7 @@ sortir() {
       flux=$(sync_candidats_en_flux || true)
       sync_apres=""
       consigner veille "0" "reveil-incomplet"
-      die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; liste synchrone laissée vide, sa marque est conservée"
+      die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; liste synchrone laissée vide, sa marque et sa dette de sortie sont conservées"
     fi
   elif ! rattrapes=$(attendre_rattrapage_non_marque); then
     flux=$(sync_candidats_en_flux || true)

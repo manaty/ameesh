@@ -303,15 +303,18 @@ répliques dans la même vague reste le repos complet : `entrer` **sans**
 elle-même**, en flux et rattrapée : c'est la confirmation de son retour, qui
 efface sa seule marque. Une autre réplique rattrapée ne suffit pas à confirmer
 ce retour ; l'échec laisse la liste vide et la marque en place (le worker
-rejoue). Hors veille, c'est un non-geste qui rend 0, mais il efface la marque
-de `<nom>` s'il l'observe en flux et rattrapée ; il ne touche jamais celle des
-autres. Un `sortir` global exige une candidate rattrapée **non marquée** et ne
-retire aucune marque : son succès ne confirme le retour d'aucun hôte en
-particulier. Si la réplique visée par un `sortir --pour` tarde à rattraper son
-retard alors qu'une autre candidate non marquée est déjà rattrapée, un
-`sortir` global (ou le `sortir --pour` de cette autre réplique) rétablit la
-liste sans confirmer le retour de la première ; sa marque reste jusqu'à son
-propre retour confirmé.
+rejoue). **Hors veille** (liste déjà rétablie par un autre retour), il ne
+touche pas à la liste, mais il exige lui aussi `<nom>` en flux et rattrapée :
+il rend 0 et efface sa marque seulement alors ; sinon il échoue et la marque
+reste — et côté `vm_adapter` la dette de sortie de `<nom>` reste aussi, pour
+rejeu (un succès sans rattrapage lèverait la dette avant confirmation, B de
+revue #8557). Il ne touche jamais la marque des autres hôtes. Un `sortir`
+global exige une candidate rattrapée **non marquée** et ne retire aucune
+marque : son succès ne confirme le retour d'aucun hôte en particulier. Si la
+réplique visée par un `sortir --pour` tarde à rattraper son retard alors
+qu'une autre candidate non marquée est déjà rattrapée, un `sortir` global (ou
+le `sortir --pour` de cette autre réplique) rétablit la liste sans confirmer le
+retour de la première ; sa marque reste jusqu'à son propre retour confirmé.
 
 `entrer` :
 
@@ -372,13 +375,16 @@ existant : en cas d'échec, le marqueur et la liste vide restent en place.
 Branché sur le `vm_adapter` (#8420), `sortir` est rejoué : une entrée réussie
 laisse une dette durable sur la ligne de contrôle de la réplique
 (`standby_entered_at`), et un échec de `sortir` y ajoute
-`standby_exit_failed_at` (0615). Le worker rejoue `sortir` à chaque tick tant
-que la dette existe, et `host_release.alerts` lève
-`host_release_standby_exit_failed` jusqu'au succès (#8459) : une liste
-synchrone laissée vide n'est plus silencieuse. Le script reste idempotent :
-hors veille, le rejeu d'un `sortir --pour <nom>` ne fait que confirmer la
-marque de sa réplique si elle est déjà en flux et rattrapée, et ne touche à
-rien d'autre ; celui d'un `sortir` global ne fait rien.
+`standby_exit_failed_at` (0615). La dette et sa levée sont **par hôte**, comme
+les marques : un `sortir --pour` réussi ne lève que la dette de sa réplique ;
+l'autre garde la sienne et sa marque, et son propre tick rejoue `sortir` (B de
+revue #8557). Le worker rejoue `sortir` à chaque tick tant que la dette
+existe, et `host_release.alerts` lève `host_release_standby_exit_failed`
+jusqu'au succès (#8459) : une liste synchrone laissée vide n'est plus
+silencieuse. Le script reste idempotent : hors veille, le rejeu d'un `sortir
+--pour <nom>` ne fait que confirmer la marque de sa réplique si elle est déjà
+en flux et rattrapée, et ne touche à rien d'autre ; celui d'un `sortir` global
+ne fait rien.
 
 Le mode veille ne touche **aucune donnée** : il ne fait que lire (baux,
 `pg_stat_replication`) et réécrire le fragment de configuration. La sauvegarde

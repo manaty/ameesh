@@ -948,27 +948,32 @@ Comportement du worker :
    les cibles `replica` sont revenues (portes ouvertes, ou retour de la
    génération courante terminé). Sinon il attend le retour de l'autre
    (`ready; standby exit waits for the other replica`). Sinon il lance
-   `standby_exit_argv` (`mode-veille.sh sortir --pour <nom>`, sans effet sur
-   la liste hors veille). Ce `sortir --pour <nom>` attend **cette** réplique
-   (en flux et rattrapée) : c'est la confirmation de son retour, et il
-   n'efface que sa marque de partante. Les marques des autres répliques
-   restent tant que leur propre `sortir --pour` ne les a pas confirmées — B
-   peut encore s'arrêter quand A revient, et effacer sa marque ferait croire
-   à une nouvelle entrée de A que B est disponible (B de revue #8557). Si la
-   réplique n'est pas encore rattrapée, le `sortir` échoue sans rien changer
-   d'autre : la liste reste vide et le worker rejoue.
+   `standby_exit_argv` (`mode-veille.sh sortir --pour <nom>` ; hors veille, ce
+   geste ne touche pas la liste mais exige quand même sa réplique). Ce
+   `sortir --pour <nom>` attend **cette** réplique (en flux et rattrapée) :
+   c'est la confirmation de son retour, et il n'efface que sa marque de
+   partante. Les marques des autres répliques restent tant que leur propre
+   `sortir --pour` ne les a pas confirmées — B peut encore s'arrêter quand A
+   revient, et effacer sa marque ferait croire à une nouvelle entrée de A que
+   B est disponible (B de revue #8557). Si la réplique n'est pas encore
+   rattrapée, le `sortir` échoue sans rien changer d'autre : la liste reste
+   vide si la veille est active (sinon elle est déjà rétablie), et la marque
+   comme la dette de sortie restent pour le rejeu.
 3. **Échec de la sortie : alerte et reprise.** Le retour n'est jamais défait.
    Le journal du worker porte
    `ready; standby exit failed (synchronous list left empty)` (ou
    `inactive; …` au rejeu), un événement `vm.standby_exit_failed` (hôte,
-   génération, époque) est écrit **une fois par épisode**, et
+   génération, époque) est écrit **une fois par hôte et par épisode**, et
    `host_release.alerts` lève `host_release_standby_exit_failed` : visible
    dans `ameesh alerts` et adressée aux agents comme les autres alertes de
    sortie d'hôte. La liste reste vide : état sûr, durabilité dégradée. Le
    worker rejoue `sortir` à chaque tick tant que la dette
-   (`standby_exit_failed_at`) est enregistrée ; un succès efface la dette de
-   toutes les répliques et l'alerte. L'opérateur peut aussi rejouer
-   `mode-veille.sh sortir --pour <nom>` après `etat.sh`.
+   (`standby_exit_failed_at`) est enregistrée ; un succès n'efface que la
+   dette de **son** hôte et son alerte. La dette de l'autre réplique n'est
+   jamais effacée par ce succès : sa marque resterait sinon sans rejeu (B de
+   revue #8557), chaque réplique reste due jusqu'à son propre `sortir
+   --pour` réussi. L'opérateur peut aussi rejouer `mode-veille.sh sortir
+   --pour <nom>` après `etat.sh`.
 
 Commande opérateur. `mode-veille.sh` tourne en root sur le hub, et ses
 attentes (`ATTENTE_TOURS` 600 s, `ATTENTE_REVEIL` 900 s) dépassent la borne

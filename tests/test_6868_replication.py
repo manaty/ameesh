@@ -37,7 +37,8 @@ sur les points sensibles du lot (SQL, droits) :
   effacées que par le `sortir --pour` de leur propre réplique, après retour
   confirmé (en flux et rattrapée) — un sortir, même hors veille, ne lève
   jamais la marque des autres hôtes, et le réveil global exige une ancre non
-  marquée ;
+  marquée ; un `sortir --pour` sans rattrapage échoue (liste et dette
+  conservées), même hors veille ;
 - aucun mot de passe en argument de processus.
 """
 from __future__ import annotations
@@ -1104,7 +1105,9 @@ class ReplicationTest(unittest.TestCase):
         self.assertEqual(champs["mode"], "actif")
         self.assertEqual(champs["resultat"], "ok")
 
-        # Hors veille, sortir --pour reste le non-geste d'aujourd'hui (rc 0).
+        # Hors veille, sortir --pour ne touche pas la liste ; la réplique est
+        # rattrapée ici, donc le geste confirme son retour (déjà levé) et
+        # rend 0. Sans rattrapage, il échouerait (témoin ci-dessous).
         inactif = self.run_script("mode-veille.sh", "sortir",
                                   "--pour", "ameesh-agents-1", env=env)
         self.assertIn("mode veille inactif", inactif.stdout)
@@ -1288,6 +1291,29 @@ class ReplicationTest(unittest.TestCase):
         # L'état expose la marque restante (lecture seule, pour l'opérateur).
         etat = self.run_script("mode-veille.sh", "etat", env=env)
         self.assertIn("partants=ameesh-agents-2\n", etat.stdout)
+
+    def test_mode_veille_sortir_pour_hors_veille_exige_le_rattrapage(self):
+        # B de revue #8557 : hors veille, un sortir --pour ne rend 0 que si sa
+        # réplique est en flux et rattrapée (retour confirmé). Sinon sa marque
+        # reste — et côté vm_adapter sa dette aussi, pour rejeu : un succès
+        # sans rattrapage lèverait la dette avant confirmation.
+        env = self.hub_primaire()
+        self.partants().write_text("ameesh-agents-1\n", encoding="utf-8")
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/4000000", "0/4000000"]], flush="0/5000000")
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-1", env=env,
+                                   attendu=1)
+        self.assertIn("retour de ameesh-agents-1 non confirmé",
+                      resultat.stderr)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.assertFalse(self.veille.exists())
+        # Dès le rattrapage, le même geste confirme le retour et lève la marque.
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertFalse(self.partants().exists())
 
     def test_mode_veille_reveil_global_exige_une_ancre_non_marquee(self):
         # B de revue #8557 : une réplique marquée partante ne peut pas servir

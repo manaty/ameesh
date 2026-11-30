@@ -39,8 +39,10 @@ columns, 0615). The enter intent is written before the external call, the
 first failed exit is journalled once and raises
 `host_release_standby_exit_failed` through `host_release.alerts`, and every
 idle tick replays `sortir` while the debt is recorded: a transient failure no
-longer waits for the next replica return or an operator. A successful exit
-clears the debt of every replica; `standby_timeout_s` stays strictly under
+longer waits for the next replica return or an operator. The exit debt is per
+host (B de revue #8557): `sortir --pour <nom>` confirms only that replica, and
+a successful exit clears only its debt — the other replica's mark and debt
+stay until its own confirmed exit. `standby_timeout_s` stays strictly under
 the tick transaction's 120 s idle timeout.
 """
 from __future__ import annotations
@@ -906,37 +908,38 @@ def replicas_back(db, policy):
 
 
 def standby_exit(db, policy, host, probe, *, prefix='ready'):
-    """#8420/#8459: `mode-veille.sh sortir` once every replica is back, else wait.
+    """#8420/#8459: `mode-veille.sh sortir --pour <host>` once every replica is back.
 
     Idempotent on the hub (no standby mode: nothing to restore), so each
     completed replica return calls it, and #8459 replays it at every idle tick
     while the debt is recorded. A failure never undoes the return: it is
-    journalled once per episode and alerted
+    journalled once per host and episode and alerted
     (`host_release_standby_exit_failed`), and the list stays empty (safe,
-    degraded durability) until a later tick or an operator restores it. On
-    success every replica's debt is cleared: the standby list belongs to the
-    hub, not to one VM."""
+    degraded durability) until a later tick or an operator restores it.
+
+    The debt and the mark (mode-veille.partants) are **per host** (B de revue
+    #8557): the script confirms only `host` (in flux and caught up) and clears
+    only its mark; success clears only `host`'s debt. Another replica may still
+    owe its own return confirmation, and clearing its debt here would leave its
+    mark with no replay."""
     if not replicas_back(db, policy):
         return prefix + '; standby exit waits for the other replica'
-    replicas = [name for name, target in policy['targets'].items()
-                if target.get('replica')]
     if probe(policy['targets'][host]['standby_exit_argv'], policy['standby_timeout_s']):
         with db.transaction() as tx:
-            Queue(tx).note_standby_exit_ok(replicas)
+            Queue(tx).note_standby_exit_ok(host)
         return prefix + '; standby exited'
     with db.transaction() as tx:
         q = Queue(tx)
-        controls = {name: q.control(name) for name in replicas}
-        # One event per episode: a replay every 30 s must not fill the journal.
-        first = not any(control and control.get('standby_exit_failed_ts') is not None
-                        for control in controls.values())
-        control = controls.get(host) or {}
+        control = q.control(host) or {}
+        # One event per host and episode: a replay every 30 s must not fill the
+        # journal, and another replica's failure is its own episode.
+        first = control.get('standby_exit_failed_ts') is None
         if first:
             tx.execute("INSERT INTO ameesh_events(type,object,project,data) "
                        "VALUES ('vm.standby_exit_failed',%s,NULL,%s::jsonb)",
                        (host, json.dumps(dict(generation=control.get('generation'),
                                               release_epoch=control.get('release_epoch')))))
-        q.note_standby_exit_failed(host, replicas)
+        q.note_standby_exit_failed(host)
     return prefix + '; standby exit failed (synchronous list left empty)'
 
 

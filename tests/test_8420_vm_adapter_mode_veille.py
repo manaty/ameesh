@@ -3,6 +3,8 @@
 
 #8459: a failed sortir stays durable (alert, replay at each idle tick) and the
 enrollment bound keeps a margin under the tick's idle-in-transaction timeout.
+#8557 (B de revue) : the exit debt and its success are per host, like the
+partants marks; one replica's success never clears the other's debt.
 """
 from __future__ import annotations
 
@@ -349,7 +351,10 @@ class ExitTest(Base):
         self.probe.return_value = True
         self.assertEqual(self.tick(), 'inactive; standby exited')
 
-    def test_success_clears_the_debt_of_every_replica(self):
+    def test_success_clears_only_its_own_debt(self):
+        # B de revue #8557 : le succès d'un sortir --pour ne confirme que son
+        # hôte. La dette de l'autre réplique reste, sinon sa marque de partante
+        # n'aurait plus aucun rejeu pour être levée.
         self.db.execute("INSERT INTO host_lifecycle(host,mode,actor,claims_open,"
                         "release_state,hook_state) VALUES "
                         "('other','available','tester',true,'busy','busy')")
@@ -357,11 +362,30 @@ class ExitTest(Base):
                         "standby_exit_failed_at=clock_timestamp() "
                         "WHERE host IN ('burst','other')")
         self.assertEqual(self.returned(), 'ready; standby exited')
-        for host in ('burst', 'other'):
-            with self.subTest(host=host):
-                control = self.control_of(host)
-                self.assertIsNone(control['standby_entered_ts'])
-                self.assertIsNone(control['standby_exit_failed_ts'])
+        burst = self.control_of('burst')
+        self.assertIsNone(burst['standby_entered_ts'])
+        self.assertIsNone(burst['standby_exit_failed_ts'])
+        other = self.control_of('other')
+        self.assertIsNotNone(other['standby_entered_ts'])
+        self.assertIsNotNone(other['standby_exit_failed_ts'])
+
+    def test_failure_leaves_the_other_replica_debt_alone(self):
+        # B de revue #8557 : l'échec d'un sortir --pour ne déplace que la dette
+        # de son hôte (entered → failed) ; celle de l'autre réplique reste.
+        self.db.execute("INSERT INTO host_lifecycle(host,mode,actor,claims_open,"
+                        "release_state,hook_state) VALUES "
+                        "('other','available','tester',true,'busy','busy')")
+        self.db.execute("UPDATE host_lifecycle SET standby_entered_at=clock_timestamp() "
+                        "WHERE host IN ('burst','other')")
+        self.failing_exit()
+        self.assertEqual(self.returned(),
+                         'ready; standby exit failed (synchronous list left empty)')
+        burst = self.control_of('burst')
+        self.assertIsNone(burst['standby_entered_ts'])
+        self.assertIsNotNone(burst['standby_exit_failed_ts'])
+        other = self.control_of('other')
+        self.assertIsNotNone(other['standby_entered_ts'])
+        self.assertIsNone(other['standby_exit_failed_ts'])
 
     def test_an_n1_writer_row_carries_no_debt(self):
         """#8459: the columns are additive; an older writer leaves them NULL."""
