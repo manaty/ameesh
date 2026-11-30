@@ -103,12 +103,13 @@ ameesh doctor --after-restore --dsn "$DSN" --before etat-avant.json --after-rest
 **État d'avant, obligatoire.** (b) compare le registre restauré au registre
 d'avant ; (e) compare les séquences aux maxima d'avant. Le seul export qui
 prouve les deux est `--export-before`, joué sur la base vive avant la
-restauration (JSON `ameesh-after-restore-before/1`, fichier 0600). Un schéma
-de copie (`--before-schema <schéma>`) ne prouve (e) que s'il porte **toutes**
-les tables des séquences ; sinon le contrôle (e) sort non concluant. Un
-fichier réduit au registre (ancien format, liste de lignes) ne prouve pas les
-planchers : (e) est non concluant. Sans aucune référence, toute ligne arrêtée
-par la restauration est un défaut.
+restauration (JSON `ameesh-after-restore-before/1`, fichier 0600). L'export
+doit couvrir **toutes** les séquences restaurées : un binding absent (export
+partiel, table apparue depuis) n'est pas un plancher nul, il rend (e) non
+concluant. Un schéma de copie (`--before-schema <schéma>`) ne prouve (e) que
+s'il porte toutes les tables des séquences ; un fichier réduit au registre
+(ancien format, liste de lignes) ne prouve pas les planchers. Sans aucune
+référence, toute ligne arrêtée par la restauration est un défaut.
 
 **Deux temps.** Avant la relance, (a) ne peut pas exiger un heartbeat : une
 restauration suivie d'un arrêt a forcément des baux échus. Le premier passage

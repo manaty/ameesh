@@ -186,7 +186,7 @@ class MilestoneCheckTest(unittest.TestCase):
         ]
         check = ar.check_milestones([self.lot()], milestones, [], self.SINCE)
         self.assertEqual(check.state, "warn")
-        self.assertIn("no verdict milestone", "\n".join(check.details))
+        self.assertIn("no proven quorum", "\n".join(check.details))
 
     def test_validated_event_is_quorum_proof(self):
         milestones = [
@@ -395,16 +395,24 @@ class WitnessTest(unittest.TestCase):
                     "enabled_ts": epoch("2026-10-24T11:22:09Z"),
                     "fired_ts": epoch("2026-11-30T15:55:00Z"),
                     "sent_ts": epoch("2026-11-30T15:55:00Z")}]
+        sha = "c" * 40
         milestones = [
-            {"work_item_id": 8524, "kind": "frozen",
+            {"id": 1, "work_item_id": 8524, "kind": "frozen", "sha": sha,
              "at_ts": epoch("2026-11-29T04:30:54Z"), "actor": "x", "note": "gel"},
-            {"work_item_id": 8524, "kind": "merged",
+            {"id": 2, "work_item_id": 8524, "kind": "merged", "sha": sha,
              "at_ts": epoch("2026-11-29T08:03:09Z"), "actor": "restauration",
              "note": "reposé"},
-            {"work_item_id": 8524, "kind": "verdict",
+            {"id": 3, "work_item_id": 8524, "kind": "verdict", "sha": sha,
              "at_ts": epoch("2026-11-29T07:00:00Z"), "actor": "reviewer",
-             "note": "ok"},
+             "verdict": "ok", "note": "ok"},
         ]
+        payload = {"required": 1,
+                   "reviewers": [{"name": "reviewer", "family": "codex"}],
+                   "authors": [{"name": "x", "family": "deepseek"}]}
+        events = [{"work_item_id": 8524, "state": "qa",
+                   "created_ts": epoch("2026-11-29T04:31:00Z"),
+                   "actor": "ameesh",
+                   "note": "review-designation:8524:1: " + json.dumps(payload)}]
         checks = ar.evaluate(
             agents=agents, before=[{"name": "mty-amh-impl-13", "status": "idle",
                                     "mode": "execute"}], before_source="fixture",
@@ -414,7 +422,7 @@ class WitnessTest(unittest.TestCase):
                 "source": "restauration-lot2",
                 "updated_ts": epoch("2026-11-29T08:03:20Z"),
                 "event_ts": epoch("2026-11-29T08:03:20Z")}],
-            milestones=milestones, events=[], watches=watches,
+            milestones=milestones, events=events, watches=watches,
             sequences=[{"sequence_name": "work_items_id_seq",
                         "table_name": "work_items", "column_name": "id",
                         "last_value": 10000, "public_max": 9000, "before_max": 4}],
@@ -508,6 +516,16 @@ class SequenceFloorTest(unittest.TestCase):
         self.assertEqual(rows[0]["name"], "veille")
         self.assertEqual(maxima, {"agent_mailbox#id": 239158})
 
+    def test_an_incomplete_export_is_not_a_proof(self):
+        rows = [{"table_name": "agent_mailbox", "column_name": "id"},
+                {"table_name": "work_items", "column_name": "id"}]
+        self.assertEqual(ar._missing_bindings(rows, {}),
+                         ["agent_mailbox#id", "work_items#id"])
+        self.assertEqual(ar._missing_bindings(
+            rows, {"agent_mailbox#id": 12}), ["work_items#id"])
+        self.assertEqual(ar._missing_bindings(
+            rows, {"agent_mailbox#id": 12, "work_items#id": 9}), [])
+
     def test_a_registry_only_export_has_no_maxima(self):
         payload = [{"name": "veille", "status": "idle"}]
         with tempfile.TemporaryDirectory() as folder:
@@ -522,6 +540,7 @@ class QuorumCheckTest(unittest.TestCase):
 
     NOW = epoch("2026-11-30T16:00:00Z")
     SINCE = epoch("2026-11-29T03:38:00Z")
+    FREEZE_SHA = "a" * 40
 
     def lot(self, *, source="equipe", branch=""):
         return {"id": 8600, "title": "lot livré", "state": "delivered",
@@ -531,21 +550,26 @@ class QuorumCheckTest(unittest.TestCase):
 
     def freeze(self):
         return {"id": 7, "work_item_id": 8600, "kind": "frozen",
+                "sha": self.FREEZE_SHA,
                 "at_ts": epoch("2026-11-29T04:30:54Z"), "actor": "x", "note": "gel"}
 
     def merged(self):
         return {"id": 8, "work_item_id": 8600, "kind": "merged",
+                "sha": self.FREEZE_SHA,
                 "at_ts": epoch("2026-11-29T08:03:09Z"), "actor": "pilote",
                 "note": "fusion"}
 
-    def verdict(self, actor="relecteur"):
+    def verdict(self, actor="relecteur", verdict="ok", sha=None):
         return {"id": 9, "work_item_id": 8600, "kind": "verdict",
+                "sha": self.FREEZE_SHA if sha is None else sha,
                 "at_ts": epoch("2026-11-29T07:00:00Z"), "actor": actor,
-                "note": "ok"}
+                "verdict": verdict, "note": "avis"}
 
-    def designation(self, required, names, freeze_id=7):
+    def designation(self, required, seats, freeze_id=7):
         payload = {"state": "designated", "required": required,
-                   "reviewers": [{"name": name} for name in names]}
+                   "reviewers": [{"name": name, "family": family}
+                                 for name, family in seats],
+                   "authors": [{"name": "dev", "family": "deepseek"}]}
         return {"id": 10, "work_item_id": 8600, "state": "qa",
                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
                 "note": "review-designation:8600:%d: %s"
@@ -555,7 +579,7 @@ class QuorumCheckTest(unittest.TestCase):
         check = ar.check_milestones([self.lot()], [self.freeze(), self.merged()],
                                     [], self.SINCE)
         self.assertEqual(check.state, "warn")
-        self.assertIn("no verdict milestone", "\n".join(check.details))
+        self.assertIn("no proven quorum", "\n".join(check.details))
 
     def test_no_freeze_milestone_is_warned(self):
         check = ar.check_milestones([self.lot()], [self.merged()], [], self.SINCE)
@@ -565,16 +589,33 @@ class QuorumCheckTest(unittest.TestCase):
     def test_the_designation_required_count_is_the_quorum(self):
         check = ar.check_milestones(
             [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
-            [self.designation(2, ["a", "b"])], self.SINCE)
+            [self.designation(2, [("a", "codex"), ("b", "claude")])], self.SINCE)
         self.assertEqual(check.state, "warn")
-        self.assertIn("1 of 2 required", "\n".join(check.details))
+        self.assertIn("1 designated seat(s) covered, 2 required",
+                      "\n".join(check.details))
 
     def test_two_distinct_verdicts_reach_the_quorum(self):
         check = ar.check_milestones(
             [self.lot()], [self.freeze(), self.merged(), self.verdict("a"),
                            self.verdict("b")],
-            [self.designation(2, ["a", "b"])], self.SINCE)
+            [self.designation(2, [("a", "codex"), ("b", "claude")])], self.SINCE)
         self.assertEqual(check.state, "ok")
+
+    def test_a_blocked_verdict_does_not_prove_the_quorum(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(),
+                           self.verdict("a", verdict="blocked")],
+            [self.designation(1, [("a", "codex")])], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("no ok verdict on the frozen head", "\n".join(check.details))
+
+    def test_a_verdict_on_another_head_does_not_prove_the_quorum(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(),
+                           self.verdict("a", sha="b" * 40)],
+            [self.designation(1, [("a", "codex")])], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("no ok verdict on the frozen head", "\n".join(check.details))
 
     def test_a_review_not_required_mark_closes_the_check(self):
         event = {"id": 11, "work_item_id": 8600, "state": "qa",

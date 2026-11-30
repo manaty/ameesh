@@ -178,7 +178,7 @@ class Check:
 # --------------------------------------------------------------------------
 
 _AGENTS_SQL = """
-    SELECT name, host, status, coalesce(mode, 'execute') AS mode,
+    SELECT name, host, status, coalesce(mode, 'execute') AS mode, harness,
            placement_ref, placement_ok, retired_at IS NOT NULL AS retired,
            lease_owner,
            extract(epoch FROM lease_expires_at)::float8 AS lease_ts,
@@ -217,7 +217,7 @@ _LOTS_SQL = """
 """
 
 _MILESTONES_SQL = """
-    SELECT id, work_item_id, kind,
+    SELECT id, work_item_id, kind, sha,
            extract(epoch FROM at)::float8 AS at_ts, actor, verdict, note
       FROM work_item_milestones
      WHERE work_item_id = ANY(string_to_array(%s, ',')::bigint[])
@@ -423,6 +423,16 @@ def _table_names(db, schema: str) -> set[str]:
     return {str(row["table_name"]) for row in rows}
 
 
+def _missing_bindings(rows, maxima) -> list[str]:
+    """Bindings des séquences restaurées absents de l'export d'avant.
+
+    Un binding absent n'est pas un plancher nul : la table peut avoir existé
+    avant l'export et perdu ses lignes. L'appelant rend alors (e) non
+    concluant au lieu de supposer l'absence d'ids antérieurs."""
+    return sorted({"%s#%s" % (row["table_name"], row["column_name"])
+                   for row in rows} - set(maxima or {}))
+
+
 def _sequences(db, schema: str, *, before_schema: str | None = None,
                before_maxima: dict[str, int] | None = None
                ) -> tuple[list[dict], str, str]:
@@ -440,7 +450,14 @@ def _sequences(db, schema: str, *, before_schema: str | None = None,
     floors_state, floors_reason = "absent", (
         "no before maxima: export them before the restore with --export-before")
     if before_maxima is not None:
-        floors_state, floors_reason = "proven", ""
+        missing = _missing_bindings(rows, before_maxima)
+        if missing:
+            floors_state = "partial"
+            floors_reason = (
+                "before export lacks %d sequence binding(s) (%s); cannot prove "
+                "their floor" % (len(missing), ", ".join(missing[:5])))
+        else:
+            floors_state, floors_reason = "proven", ""
     elif before_schema and _IDENT.match(before_schema):
         try:
             before_tables = _table_names(db, before_schema)
@@ -679,13 +696,33 @@ _DESIGNATION_NONE = re.compile(r"^review-designation-none:(\d+):(\d+):")
 _DESIGNATION_MANUAL = re.compile(r"^review-designation-manual:(\d+):(\d+):")
 
 
-def _review_need(events: list[dict], ident: int, freeze_id: int) -> tuple[int | None, str]:
-    """Avis dus pour ce gel, lus dans la marque de désignation du journal.
+def _review_floor_value(events: list[dict]) -> int:
+    """Plancher d'avis déclaré dans le journal, borné à 2 ; illisible = 1.
 
-    ``0`` : aucune revue due ; ``None`` : besoin non lisible (marque absente,
-    manuelle ou illisible), l'appelant retombe sur un avis ; sinon le compte
-    déclaré. La dernière marque du gel fait foi."""
-    found = None
+    Un plancher ne fait que relever le besoin : une ligne illisible ne peut
+    pas l'abaisser, donc elle vaut au moins un avis."""
+    floor = 0
+    for event in events:
+        note = str(event.get("note") or "").strip()
+        if not note.startswith("reviews-floor:"):
+            continue
+        try:
+            value = int(note.split(":", 1)[1].split()[0])
+        except (IndexError, ValueError):
+            value = 1
+        floor = max(floor, min(2, max(0, value)))
+    return floor
+
+
+def _designation(events: list[dict], ident: int, freeze_id: int) -> dict:
+    """Désignation d'un gel : besoin, sièges, familles des auteurs.
+
+    ``required`` vaut 0 quand aucune revue n'est due. Une marque manuelle ou
+    illisible ne donne pas de sièges : l'appelant signalera la preuve non
+    établie plutôt que de conclure. Le plancher du journal relève le compte.
+    """
+    need = {"required": None, "seats": [], "author_families": set(),
+            "why": "no designation mark", "mark": False}
     for event in events:
         if int(event.get("work_item_id") or 0) != ident:
             continue
@@ -695,39 +732,73 @@ def _review_need(events: list[dict], ident: int, freeze_id: int) -> tuple[int | 
             try:
                 payload = json.loads(match.group(3))
             except ValueError:
-                found = (None, "unreadable designation mark")
-                continue
+                payload = None
             if not isinstance(payload, dict):
-                found = (None, "unreadable designation mark")
+                need.update(why="unreadable designation mark", mark=True,
+                            required=None, seats=[])
                 continue
+            seats = []
+            for row in payload.get("reviewers") or ():
+                if not isinstance(row, dict) or not row.get("name"):
+                    continue
+                seats.append({"name": str(row["name"]),
+                              "family": str(row.get("family") or "").strip().lower()})
+            authors = {str(row.get("family") or "").strip().lower()
+                       for row in payload.get("authors") or ()
+                       if isinstance(row, dict) and row.get("family")}
             required = payload.get("required")
-            if isinstance(required, int) and required >= 0:
-                found = (required, "designation")
-            else:
-                names = payload.get("reviewers") or []
-                found = (max(1, len(names)), "designation")
+            if not isinstance(required, int) or required < 0:
+                required = len(seats)
+            need.update(required=required, seats=seats,
+                        author_families=authors, why="designation", mark=True)
             continue
         match = _DESIGNATION_NONE.match(note)
         if match and int(match.group(1)) == ident and int(match.group(2)) == freeze_id:
-            found = (0, "review not required")
+            need.update(required=0, seats=[], why="review not required", mark=True)
             continue
         match = _DESIGNATION_MANUAL.match(note)
         if match and int(match.group(1)) == ident and int(match.group(2)) == freeze_id:
-            if found is None:
-                found = (None, "manual designation")
-    return found if found is not None else (1, "no designation mark")
+            if not need["mark"]:
+                need.update(required=None, seats=[], why="manual designation", mark=True)
+    floor = _review_floor_value(events)
+    if need["required"] is None:
+        need["required"] = max(1, floor)
+    else:
+        need["required"] = max(int(need["required"]), floor)
+    return need
+
+
+def _same_head(left: str, right: str) -> bool:
+    left, right = str(left or "").strip().lower(), str(right or "").strip().lower()
+    if not left or not right:
+        return False
+    return (left == right
+            or (len(left) >= 12 and right.startswith(left))
+            or (len(right) >= 12 and left.startswith(right)))
+
+
+def _family(families: dict | None, name) -> str:
+    if not families:
+        return ""
+    return str(families.get(str(name or "")) or "").strip().lower()
 
 
 def check_milestones(lots: list[dict], milestones: list[dict],
-                     events: list[dict], since: float) -> Check:
+                     events: list[dict], since: float,
+                     families: dict | None = None) -> Check:
     """(c) jalon terminal après le dernier gel ; verdicts et quorum réel.
 
     Les verdicts manquants sont signalés pour **tout** lot terminal de la
     fenêtre, sans dépendre d'une marque de restauration : un rollback peut
     avoir perdu la marque en même temps que les verdicts. Le besoin d'avis
     est celui de la marque de désignation du gel (``required``), à défaut un
-    avis ; un événement ``validated`` reste la preuve de quorum. Un lot
-    terminal sans gel conservé ne peut pas prouver sa revue : il est signalé.
+    avis ; un événement ``validated`` reste la preuve de quorum. Sans cet
+    événement, la preuve se reconstruit avec les verdicts ``ok`` **sur la
+    tête gelée**, des familles distinctes (registre ou marque) et au moins
+    une famille autre que celle de l'auteur ; si elle ne peut pas être
+    établie, le lot est signalé, jamais vert par un verdict ``blocked``. Un
+    lot terminal sans gel conservé ne peut pas prouver sa revue : il est
+    signalé.
     """
     check = Check("c", "terminal milestones and review quorum")
     by_lot: dict[int, list[dict]] = {}
@@ -775,28 +846,60 @@ def check_milestones(lots: list[dict], milestones: list[dict],
                   and float(row["created_ts"]) > last_freeze]
         if proofs:
             continue
-        required, why = _review_need(lot_events, ident, int(freeze.get("id") or 0))
+        need = _designation(lot_events, ident, int(freeze.get("id") or 0))
+        required = 1 if need["required"] is None else int(need["required"])
         if required == 0:
             continue
-        verdicts = [row for row in rows if row.get("kind") == "verdict"
-                    and row.get("at_ts") is not None
-                    and float(row["at_ts"]) > last_freeze]
-        actors = {str(row.get("actor") or "") for row in verdicts}
-        actors.discard("")
-        if required is None:
-            required, why = 1, "unreadable " + why
-        if len(actors) >= required:
+        freeze_sha = str(freeze.get("sha") or "").strip().lower()
+        ok_verdicts = [row for row in rows
+                       if row.get("kind") == "verdict"
+                       and str(row.get("verdict") or "") == "ok"
+                       and row.get("at_ts") is not None
+                       and float(row["at_ts"]) > last_freeze
+                       and _same_head(str(row.get("sha") or ""), freeze_sha)]
+        author_families = set(need["author_families"])
+        if not author_families:
+            family = _family(families, freeze.get("actor"))
+            if family:
+                author_families.add(family)
+        seats = {seat["name"]: seat for seat in need["seats"] if seat["name"]}
+        covered = 0
+        reviewer_families = set()
+        for row in ok_verdicts:
+            actor = str(row.get("actor") or "")
+            seat = seats.get(actor)
+            if seat is not None:
+                covered += 1
+            family = (seat or {}).get("family") or _family(families, actor)
+            if family:
+                reviewer_families.add(family)
+        independent = any(family not in author_families
+                          for family in reviewer_families)
+        proven = (len(reviewer_families) >= required
+                  and independent
+                  and (not seats or covered >= required))
+        if proven:
             continue
-        if not actors:
-            warnings.append("#%d « %s »: no verdict milestone after %s and no "
-                            "validated event (%s, %d required)"
-                            % (ident, str(lot.get("title") or "")[:60],
-                               _iso(last_freeze), why, required))
+        if not freeze_sha:
+            why = "the freeze head is not recorded"
+        elif not ok_verdicts:
+            why = "no ok verdict on the frozen head"
+        elif not need["mark"]:
+            why = "no designation mark"
+        elif not reviewer_families:
+            why = "reviewer family unknown"
+        elif not author_families:
+            why = "author family unknown"
+        elif not independent:
+            why = "no reviewer from another family"
+        elif seats and covered < required:
+            why = "%d designated seat(s) covered, %d required" % (covered, required)
         else:
-            warnings.append("#%d « %s »: %d of %d required verdict(s) after %s and "
-                            "no validated event (%s)"
-                            % (ident, str(lot.get("title") or "")[:60], len(actors),
-                               required, _iso(last_freeze), why))
+            why = ("%d distinct reviewer famil(ies), %d required"
+                   % (len(reviewer_families), required))
+        warnings.append("#%d « %s »: no proven quorum after %s (%s); no validated "
+                        "event" % (ident, str(lot.get("title") or "")[:60],
+                                   _iso(last_freeze), why))
     if missing:
         check.fail("%d delivered/merged lot(s) without a terminal milestone after "
                    "their last freeze" % len(missing), *missing[:30],
@@ -958,10 +1061,12 @@ def evaluate(*, agents: list[dict], before: list[dict] | None, before_source: st
              floors_reason: str = "") -> list[Check]:
     index = ({str(row.get("name")): row for row in before}
              if before is not None else None)
+    families = {str(row.get("name")): str(row.get("harness") or "")
+                for row in agents}
     return [
         check_runners(agents, index, now, liveness_s, live=live),
         check_registry(agents, before, before_source, before_error, owners),
-        check_milestones(lots, milestones, events, since),
+        check_milestones(lots, milestones, events, since, families),
         check_watches(watches, agents, now),
         check_sequences(sequences, intervals, bound_state, bound_reason,
                         floors_state, floors_reason),
