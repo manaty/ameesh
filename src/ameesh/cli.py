@@ -3316,6 +3316,18 @@ def cmd_doctor(cfg: Config, notify_test: bool, probe: bool = False,
     agents = storage.of(db).agents.count()
     unread = storage.of(db).mailbox.unread_total()
     print("agents     : %d" % agents)
+    # #9570 : une fiche admise du canon sans ligne au registre (vidage, poste
+    # de son hôte éteint) : courrier en attente, staging_handoff en attente.
+    # Avertissement : la synchro de n'importe quel hôte du mesh la réinscrit.
+    try:
+        from . import canon_sync
+        for name, hosts in canon_sync.absent_from_registry(db, canons):
+            print("agents     : warning: %s declared in the canon (admitted on %s) but "
+                  "absent from the registry — mail waits; run ameesh canon sync on any "
+                  "mesh host" % (name, ", ".join(hosts)))
+    except Exception as exc:  # une lecture ne casse pas le doctor
+        print("agents     : canon identities not checked (%s)"
+              % (" ".join(str(exc).split())[:120],))
     print("unread     : %d" % unread)
     # #5783 : le garde-fou de fenêtre courte (#3779) plafonne un compte de
     # forfait ; un compte qui sert plus d'agents que son `max_concurrent` est

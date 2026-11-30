@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#9570 — une identité du canon n'est plus réinscrite par la seule synchro de
+son hôte (suite (b) de l'incident #9565).
+
+Cas réel : `agent_registry` vidée le 29/11 à 17:27Z ; les runners des VM se
+sont réinscrits, mais la ligne de `bureau` (admis sur pc-smichea seulement,
+poste éteint) n'est revenue que le lendemain. Entre-temps `agent-mail send
+bureau` était refusé et la passe release (staging_handoff) sortait en rc 1.
+
+Témoins, sur le canon d'exemple (`ouvrier` admis sur `banc` seulement) :
+la synchro d'`atelier` réinscrit `ouvrier` chez `banc`, jamais réclamable
+d'ici ; celle de `banc` l'évalue ensuite ; une ligne existante n'est jamais
+touchée ; un courrier vers l'identité absente est mis en file ; le
+staging_handoff l'accepte ; doctor la signale.
+"""
+from __future__ import annotations
+
+import types
+import unittest
+from unittest import mock
+
+from ameesh import canon_sync, registry, undeliverable
+from ameesh import release_cutoff as rc
+
+from .test_canon import _CanonDbCase
+
+
+class ReinscriptionTest(_CanonDbCase):
+    def row(self, name: str) -> dict | None:
+        rows = self.db.query(
+            "SELECT host, cwd, responsible, canon_ref, lease_epoch, placement_ok, "
+            "placement_diagnostic FROM agent_registry WHERE name = %s", (name,))
+        return rows[0] if rows else None
+
+    def test_une_vm_reinscrit_l_identite_absente_chez_son_hote(self):
+        self.assertIsNone(self.row("ouvrier"))
+        report = self.sync("atelier")
+        self.assertEqual(self.actions(report)["ouvrier"], "réinscrit")
+        row = self.row("ouvrier")
+        self.assertEqual(row["host"], "banc")
+        self.assertIs(row["placement_ok"], False)
+        self.assertIn('not claimable until "ameesh canon sync" runs on banc',
+                      row["placement_diagnostic"])
+        self.assertEqual(row["responsible"], "human:bruno")
+        self.assertIsNone(row["cwd"])
+        self.assertTrue(row["canon_ref"].startswith("canon:agents/ouvrier.md@"))
+        # jamais réclamable, ni depuis atelier, ni depuis banc avant sa synchro
+        for host in ("atelier", "banc"):
+            self.assertNotIn("ouvrier", [r["name"] for r in registry.claimable(
+                self.db, host, require_responsible=False)])
+        # une seconde synchro d'atelier ne la réécrit pas
+        self.assertNotIn("ouvrier", self.actions(self.sync("atelier")))
+        # la synchro de banc l'évalue et la rend réclamable chez lui
+        self.assertEqual(self.actions(self.sync("banc"))["ouvrier"], "mis à jour")
+        row = self.row("ouvrier")
+        self.assertEqual((row["host"], row["placement_ok"]), ("banc", True))
+        self.assertIn("ouvrier", [r["name"] for r in registry.claimable(
+            self.db, "banc", require_responsible=False)])
+
+    def test_une_ligne_existante_n_est_jamais_touchee(self):
+        self.sync("banc")
+        self.db.execute("UPDATE agent_registry SET cwd = '/banc/travail' "
+                        "WHERE name = 'ouvrier'")
+        before = self.row("ouvrier")
+        self.assertNotIn("ouvrier", self.actions(self.sync("atelier")))
+        after = self.row("ouvrier")
+        for key in ("host", "cwd", "placement_ok", "placement_diagnostic", "lease_epoch"):
+            self.assertEqual(after[key], before[key], key)
+
+    def test_doctor_signale_l_identite_absente(self):
+        canons = [self.load()]
+        absent = dict(canon_sync.absent_from_registry(self.db, canons))
+        self.assertEqual(absent, {"orchestre": ["atelier"], "relecteur": ["atelier"],
+                                  "ouvrier": ["banc"]})
+        self.sync("atelier")
+        self.assertEqual(canon_sync.absent_from_registry(self.db, canons), [])
+
+
+class CourrierEtHandoffTest(_CanonDbCase):
+    def plain_cfg(self):
+        return types.SimpleNamespace(host="atelier", humans="", radar={})
+
+    def test_courrier_vers_une_identite_du_canon_absente_mis_en_file(self):
+        canons = [self.load()]
+        with mock.patch("ameesh.work.configured_canons", return_value=canons):
+            notes = undeliverable.check_send(self.plain_cfg(), self.db, sender="orchestre",
+                                             dest="ouvrier")
+            self.assertTrue(any("ouvrier is declared in the canon but absent from the "
+                                "registry: message queued" in n for n in notes), notes)
+            with self.assertRaises(undeliverable.Refused) as ctx:
+                undeliverable.check_send(self.plain_cfg(), self.db, sender="orchestre",
+                                         dest="ouvrir")
+            self.assertIn("not in the registry (unknown agent)", str(ctx.exception))
+
+    def test_alerte_du_courrier_en_attente_dit_la_reinscription(self):
+        alert = {"type": "mail_undeliverable", "agent": "ouvrier", "value": 2,
+                 "senders": ["orchestre"], "threshold": 3600, "reason": "canon"}
+        text = undeliverable.brief_text(alert)
+        self.assertIn("declared in the canon but absent from the registry", text)
+        self.assertIn("ameesh canon sync", text)
+        self.assertNotIn("misspelled", text)
+
+    def test_staging_handoff_accepte_l_identite_du_canon_absente(self):
+        canons = [self.load()]
+        with mock.patch.object(rc.canon_mod, "load_configured", return_value=canons):
+            self.assertEqual(rc.canonical_handoff(self.plain_cfg(), self.db, "ouvrier"),
+                             "ouvrier")
+            with self.assertRaisesRegex(rc.ReleaseError, "not a registered agent"):
+                rc.canonical_handoff(self.plain_cfg(), self.db, "ouvrir")
+
+
+if __name__ == "__main__":
+    unittest.main()

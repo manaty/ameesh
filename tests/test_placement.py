@@ -123,8 +123,10 @@ class PlacementTest(_PlacementDbCase):
     def test_placement_admis_reclamable(self):
         report = self.sync()
         placements = {a.agent: a.to_dict() for a in report.actions}
+        # #9570 : ouvrier (admis sur banc seulement) est réinscrit chez banc,
+        # jamais réclamable depuis atelier
         self.assertEqual({n: p["placement_ok"] for n, p in placements.items()},
-                         {"orchestre": True, "relecteur": True})
+                         {"orchestre": True, "relecteur": True, "ouvrier": False})
         for name in ("orchestre", "relecteur"):
             row = self.db.query("SELECT placement_ok, placement_diagnostic, placement_ref "
                                 "FROM agent_registry WHERE name = %s", (name,))[0]

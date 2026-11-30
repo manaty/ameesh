@@ -360,6 +360,30 @@ def watch_sender_note(name: str) -> str:
             "orchestrator), never to %s" % (name, name))
 
 
+def declared_absent(cfg, name: str, *, canons=None) -> str | None:
+    """#9570 : le nom primaire de la fiche admise du canon qui déclare `name`,
+    absent du registre, sinon None. Jamais d'exception : un canon illisible
+    ne déclare rien (le nom reste inconnu). `canons` : les canons chargés, ou
+    un chargeur (cache de l'appelant), sinon lus ici."""
+    from . import canon_sync
+    try:
+        if canons is None:
+            canons = _canons_once(cfg)
+        loaded = canons() if callable(canons) else canons
+        return canon_sync.declared_identity(loaded, name)
+    except db_mod.SchemaMissing:
+        raise
+    except Exception:
+        return None
+
+
+def declared_text(dest: str, declared: str) -> str:
+    """#9570 : l'avertissement d'un envoi à une identité du canon non inscrite."""
+    return ("%s is declared in the canon%s but absent from the registry: message "
+            "queued, delivered once a canon sync of any mesh host registers it again "
+            "(ameesh canon sync)" % (dest, "" if declared == dest else " (%s)" % declared))
+
+
 def unknown_text(cfg, db, dest: str, rows: list | None = None, *, sender: str | None = None,
                  canons=None) -> str:
     """Le refus d'un destinataire absent du registre, avec les noms proches."""
@@ -585,6 +609,12 @@ def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
         raise Refused(watch_sender_text(dest))
     row = rows.get(dest)
     if row is None:
+        declared = declared_absent(cfg, dest)
+        if declared:
+            # #9570 : identité du canon absente du registre à l'instant (poste
+            # de son hôte éteint après un vidage) : la synchro d'un hôte du
+            # mesh la réinscrit, le courrier attend sa boîte.
+            return notes + [declared_text(dest, declared)]
         raise Refused(unknown_text(cfg, db, dest, sender=sender))
     if row.get("retired_ts"):
         raise Refused(retired_text(row, sender=False))
@@ -651,6 +681,7 @@ def alerts(cfg, db, listing: list, now: float, *, threshold_s: float = DEFAULT_T
     known = known_orchestrators(cfg, db, listing, declared=tuple(orchestrators_declared or ()),
                                 canons=canons)
     bindings: list | None = None
+    declared_canons = canons if canons is not None else _canons_once(cfg)
     out = []
     for group in due:
         name = group["recipient"]
@@ -698,6 +729,16 @@ def alerts(cfg, db, listing: list, now: float, *, threshold_s: float = DEFAULT_T
                 detail += _retention_note(cfg)
                 extra.update(stop_reason=row.get("stop_reason") or None,
                              successor=heir_text or None, host=row.get("host") or None)
+        elif declared_absent(cfg, name, canons=declared_canons):
+            # #9570 : déclaré au canon, en attente de sa réinscription
+            teams = {team_of(r) for r in senders if r}
+            reason = "canon"
+            responsible = su._common_responsible([r for r in senders if r])
+            detail = ("%d message(s) pending for %s for \"%s\", declared in the canon but "
+                      "absent from the registry — from %s. Kept: delivered once a canon "
+                      "sync registers it again (ameesh canon sync on any mesh host)"
+                      % (group["count"], age, name, _senders(group)))
+            detail += _retention_note(cfg)
         else:
             teams = {team_of(r) for r in senders if r}
             reason = "inconnu"
@@ -745,6 +786,11 @@ def brief_text(alert: dict) -> str:
                 "were meant for you), then tell the senders the right name."
                 % (count, name, _span(alert.get("threshold") or 0), senders,
                    "Close names: %s. " % ", ".join(near) if near else "", shlex.quote(name)))
+    elif alert.get("reason") == "canon":
+        text = ("Undeliverable mail: %d message(s) addressed to %s, declared in the canon "
+                "but absent from the registry, waiting for more than %s, from %s. They are "
+                "kept and delivered once it is registered again: run ameesh canon sync on "
+                "any mesh host." % (count, name, _span(alert.get("threshold") or 0), senders))
     elif alert.get("reason") == "retire":
         # #8113 : jamais `ameesh resume` pour un retiré ; le geste inverse
         # rend la boîte (restore), ou le courrier part à un vivant (forward).
