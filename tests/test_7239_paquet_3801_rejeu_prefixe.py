@@ -128,6 +128,18 @@ class FakePrefix:
         unresolved = list(failures)
         found: dict[int, list[dict]] = {}
         for index in range(start, len(composition.units) + 1):
+            if index == 0:
+                # #9578 : le préfixe qui précède l'unité 1 est la base ; un
+                # rouge y est rendu sous la clé 0.
+                red = [failure for failure in unresolved
+                       if self.red_at.get(failure["test"]) == 0]
+                if red:
+                    found.setdefault(0, []).extend(red)
+                    unresolved = [failure for failure in unresolved
+                                  if failure not in red]
+                if not unresolved:
+                    break
+                continue
             unit = composition.units[index - 1]
             red = [failure for failure in unresolved
                    if self.red_at.get(failure["test"]) == index]
@@ -163,7 +175,7 @@ class DesignatedPrefixTest(StackCase):
         self.assertEqual([removal.lot for removal in removals], [2])
         self.assertEqual(removals[0].proof, "prefixes")
         self.assertEqual(removals[0].tests, [TARGET])
-        self.assertEqual(prefix.calls, [(1, [TARGET])])
+        self.assertEqual(prefix.calls, [(0, [TARGET])])
 
     def test_vert_partout_est_instable_sans_retrait(self) -> None:
         # Témoin #7229 : rouge sous charge sur la tête, vert sur tous les
@@ -173,7 +185,7 @@ class DesignatedPrefixTest(StackCase):
         self.assertEqual(removals, [])
         self.assertEqual(why, "")
         self.assertEqual([failure["test"] for failure in flaky], [TARGET])
-        self.assertEqual(prefix.calls, [(1, [TARGET])])
+        self.assertEqual(prefix.calls, [(0, [TARGET])])
 
     def test_temoin_h04_innocente_avec_rejeu_concluant(self) -> None:
         # Témoin h-04 réduit : #7629 (u1) est désignée, mais le test ne rougit
@@ -183,7 +195,7 @@ class DesignatedPrefixTest(StackCase):
         self.assertEqual((flaky, why), ([], ""))
         self.assertEqual([removal.lot for removal in removals], [3])
         self.assertEqual(removals[0].proof, "prefixes")
-        self.assertEqual(prefix.calls, [(1, [TARGET])])
+        self.assertEqual(prefix.calls, [(0, [TARGET])])
 
     def test_temoin_h04_rejeu_non_concluant_ne_retire_personne(self) -> None:
         # Même empilement, mais le rejeu ne conclut pas (délai, worktree) :
@@ -199,7 +211,7 @@ class DesignatedPrefixTest(StackCase):
         self.assertEqual(removals, [])
         self.assertEqual(flaky, [])
         self.assertEqual(why, "préfixe 1 (#1) non concluant : délai")
-        self.assertEqual(prefix.calls, [(1, [TARGET])])
+        self.assertEqual(prefix.calls, [(0, [TARGET])])
         # S'il avait conclu, le rejeu aurait disculpé l'unité 1 et désigné
         # l'unité 3 : le témoin est bien le cas h-04, pas un test rouge à u1.
         self.assertEqual(list(prefix.would_be), [3])
@@ -219,13 +231,15 @@ class DesignatedPrefixTest(StackCase):
         self.assertEqual(flaky, [])
         self.assertEqual(why, "worktree de préfixe impossible")
 
-    def test_le_rejeu_commence_au_prefixe_de_l_unite_designee(self) -> None:
-        # Une unité en position 3 ne rejoue pas les préfixes 1 et 2.
+    def test_le_rejeu_part_du_prefixe_precedent_l_unite(self) -> None:
+        # #9578 : une unité en position 3 rejoue le préfixe 2 (le précédent),
+        # vert, puis son propre préfixe 3, rouge ; les préfixes 1 et 2 ne sont
+        # pas tous rejoués, seul le précédent l'est.
         prefix = FakePrefix({TARGET: 3})
         removals, flaky, why = self.run_designated([self.removal(3)], prefix)
         self.assertEqual((flaky, why), ([], ""))
         self.assertEqual([removal.lot for removal in removals], [3])
-        self.assertEqual(prefix.calls, [(3, [TARGET])])
+        self.assertEqual(prefix.calls, [(2, [TARGET])])
 
     def test_un_retrait_d_une_autre_preuve_n_est_pas_rejoue(self) -> None:
         def jamais(*_args, **_kwargs):
@@ -243,7 +257,7 @@ class DesignatedPrefixTest(StackCase):
             [self.removal(1), self.removal(3, tests=[other])], prefix)
         self.assertEqual((flaky, why), ([], ""))
         self.assertEqual([removal.lot for removal in removals], [1, 3])
-        self.assertEqual([start for start, _tests in prefix.calls], [1, 3])
+        self.assertEqual([start for start, _tests in prefix.calls], [0, 2])
 
     def test_un_test_confirme_et_un_instable_dans_le_meme_retrait(self) -> None:
         other = "tests.test_own_a.T.test_other"
@@ -304,7 +318,7 @@ class RealIdsTest(StackCase):
         self.assertEqual((flaky, why), ([], ""))
         self.assertEqual([removal.lot for removal in removals], [7066])
         self.assertEqual(removals[0].proof, "3801")
-        self.assertEqual(prefix.calls, [(1, [TARGET])])
+        self.assertEqual(prefix.calls, [(0, [TARGET])])
 
     def test_rouge_au_prefixe_confirme_avec_vrais_numeros(self) -> None:
         # 7108 est en position 2 : sans la comparaison par position, 7108 > 2
@@ -314,7 +328,7 @@ class RealIdsTest(StackCase):
         self.assertEqual((flaky, why), ([], ""))
         self.assertEqual([removal.lot for removal in removals], [7108])
         self.assertEqual(removals[0].proof, "3801")
-        self.assertEqual(prefix.calls, [(2, [TARGET])])
+        self.assertEqual(prefix.calls, [(1, [TARGET])])
 
     def test_unite_innocente_avec_vrais_numeros(self) -> None:
         lines: list[str] = []
