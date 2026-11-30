@@ -694,8 +694,13 @@ class SyncTest(_CanonDbCase):
 
     def test_cree_les_agents_places_sur_l_hote(self):
         report = self.sync()
-        self.assertEqual(self.actions(report), {"orchestre": "créé", "relecteur": "créé"})
-        self.assertIsNone(self.row("ouvrier"))           # placé sur le banc
+        self.assertEqual(self.actions(report), {"orchestre": "créé", "relecteur": "créé",
+                                                "ouvrier": "réinscrit"})
+        # #9570 : placé sur le banc, son identité est inscrite chez lui, sans
+        # placement admis tant que le banc ne s'est pas synchronisé
+        ouvrier = self.db.query("SELECT host, placement_ok FROM agent_registry "
+                                "WHERE name = 'ouvrier'")[0]
+        self.assertEqual((ouvrier["host"], ouvrier["placement_ok"]), ("banc", False))
         row = self.row("orchestre")
         self.assertEqual(row["host"], "atelier")
         self.assertEqual(row["harness"], "claude")
@@ -1038,10 +1043,14 @@ class CanonStateTest(_CanonDbCase):
         self.assertIsNone(registry.claim(self.db, "petit", "runner-y", 600))
         overview = {r["name"]: r for r in registry.overview(self.db)}
         self.assertEqual({n for n, r in overview.items() if r["canon_governed"]},
-                         {"aide", "petit", "orchestre", "relecteur"})
+                         {"aide", "petit", "orchestre", "relecteur", "ouvrier"})
         self.assertEqual({n for n, r in overview.items() if r["canon_claim_ok"]},
                          {"aidem", "manuel"})
-        self.assertEqual({r["canon_status"] for r in overview.values()}, {"unreadable"})
+        # #9570 : ouvrier, réinscrit chez banc (jamais synchronisé), n'a pas
+        # d'état de canon : non réclamable, comme les autres
+        self.assertEqual({r["canon_status"] for n, r in overview.items() if n != "ouvrier"},
+                         {"unreadable"})
+        self.assertIsNone(overview["ouvrier"]["canon_status"])
         # lignée rompue (créateur disparu) : tenu pour gouverné
         self.db.execute("UPDATE agent_registry SET created_by = 'disparu' WHERE name = 'aidem'")
         self.assertEqual(self.claimable(require_responsible=True), ["manuel"])

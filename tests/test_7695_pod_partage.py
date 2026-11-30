@@ -507,6 +507,10 @@ class _PodTenantsCase(_CanonDbCase):
         # Les agents du banc ne viennent pas du canon : inscrits à la main sur
         # l'hôte pod, ils ne sont pas gouvernés (le prédicat de réclamation ne
         # dépend donc pas d'un `canon_state` que ce banc ne synchronise pas).
+        # #9570 : la synchro du pod réinscrit les fiches admises ailleurs ;
+        # leurs lignes sont retirées pour que le banc les inscrive hors canon.
+        self.db.execute("DELETE FROM agent_registry WHERE name IN "
+                        "('relecteur', 'ouvrier')")
         for name, responsible in (("relecteur", ALICE), ("ouvrier", BRUNO)):
             registry.upsert(self.db, name, harness="deepseek", host=self.host,
                             status="idle", mode="execute")
