@@ -466,7 +466,8 @@ class CorrectionTest(_Base):
         with identite(), mock.patch.object(
                 assignments, "is_orchestrator", side_effect=lambda cfg, db, name, roles=None, history=True:
                 name == "dev1" and roles == work.CORRECTOR_ROLES and history):
-            self.assertEqual(work.corrector(self.cfg, self.db, "dev1"), "dev1")
+            with self.assertRaisesRegex(work.WorkError, "unbound session"):
+                work.corrector(self.cfg, self.db, "dev1")
         with identite("dev1"), mock.patch.object(
                 assignments, "is_orchestrator", side_effect=lambda cfg, db, name, roles=None, history=True:
                 name == "dev1" and roles == work.CORRECTOR_ROLES and history):

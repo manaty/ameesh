@@ -300,10 +300,12 @@ def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
             "never a lot reserved to %s" % (what, text, text, text, target))
     if text.startswith(HUMAN_PREFIX):
         return text
+    if text.startswith(SYSTEM_PREFIX):
+        raise WorkError(refus % text)
     raise WorkError(
-        "%s refused: an unbound session cannot act on behalf of agent %s; "
-        "bind the session (ameesh mail bind) or name the human with "
-        "--actor human:<id>" % (what, text))
+        (refus % text) + "; an unbound session cannot act on behalf of agent "
+        "%s; bind the session (ameesh mail bind) or name the human with "
+        "--actor human:<id>" % text)
 
 
 def claims_pilot(cfg, db, who: str) -> bool:
