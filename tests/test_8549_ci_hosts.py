@@ -105,6 +105,9 @@ class MakePlanTest(unittest.TestCase):
             "classes": {m: ["P3", ""] for m in mods}}
 
     def _plan(self, event, **kw):
+        # explicit refs: a CI pull request sets GITHUB_BASE_REF/GITHUB_HEAD_REF
+        kw.setdefault("base_ref", "")
+        kw.setdefault("head_ref", "")
         nature = {"version_only": False, "docs_only": False, "why": "", "files": []}
         with mock.patch.object(plan, "classify", return_value=dict(self.state)), \
                 mock.patch.object(plan, "nature", return_value=nature):
