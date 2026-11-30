@@ -15,11 +15,13 @@ staging_handoff l'accepte ; doctor la signale.
 """
 from __future__ import annotations
 
+import os
 import types
 import unittest
 from unittest import mock
 
-from ameesh import canon_sync, registry, undeliverable
+from ameesh import canon as canon_mod
+from ameesh import canon_sync, mail, registry, undeliverable
 from ameesh import release_cutoff as rc
 
 from .test_canon import _CanonDbCase
@@ -91,6 +93,29 @@ class CourrierEtHandoffTest(_CanonDbCase):
                 undeliverable.check_send(self.plain_cfg(), self.db, sender="orchestre",
                                          dest="ouvrir")
             self.assertIn("not in the registry (unknown agent)", str(ctx.exception))
+
+    def test_courrier_a_un_alias_lu_apres_la_reinscription(self):
+        """B cx2 #239436 : un envoi à l'alias d'une identité absente est rangé
+        sous son nom primaire, et lu une fois la synchro de son hôte passée."""
+        path = os.path.join(self.root, "agents", "ouvrier.md")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace("team: acme-web\n", "team: acme-web\naliases: [ouvrier-b]\n", 1))
+        canons = [self.load()]
+        with mock.patch.object(canon_mod, "configured",
+                               return_value=("acme",)), \
+                mock.patch.object(canon_mod, "from_config_all", return_value=canons):
+            mail.send(self.db, "orchestre", "ouvrier-b", "Lot 12 : à reprendre demain.")
+            stored = self.db.query("SELECT recipient FROM agent_mailbox "
+                                   "WHERE body = 'Lot 12 : à reprendre demain.'")
+            self.assertEqual([r["recipient"] for r in stored], ["ouvrier"])
+        self.sync("atelier")                       # réinscription par une VM
+        self.assertEqual([m["body"] for m in mail.unread(self.db, "ouvrier-b")],
+                         ["Lot 12 : à reprendre demain."])
+        self.sync("banc")                          # puis la synchro de son hôte
+        self.assertEqual([m["body"] for m in mail.unread(self.db, "ouvrier")],
+                         ["Lot 12 : à reprendre demain."])
 
     def test_alerte_du_courrier_en_attente_dit_la_reinscription(self):
         alert = {"type": "mail_undeliverable", "agent": "ouvrier", "value": 2,

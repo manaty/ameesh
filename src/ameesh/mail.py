@@ -28,7 +28,7 @@ from typing import Any, Sequence
 
 from . import fastmail, fil, resident_queue, storage
 from .config import NAME_RE
-from .db import Db
+from .db import Db, DbError
 from .storage.postgres import mailbox as _pg
 
 #: projet du fil d'un agent (`fil.agent_project`), en SQL : son équipe s'il est
@@ -260,6 +260,32 @@ def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
         return ""
 
 
+def _recipient_primary(db: Db, recipient: str) -> str:
+    """Nom primaire du destinataire, celui sous lequel sa boîte est lue.
+
+    #9570 (B cx2 #239436) : une identité du canon momentanément absente du
+    registre (vidage, poste de son hôte éteint) n'y a pas d'alias ; la fiche
+    admise du canon configuré résout alors l'alias, sinon le courrier, rangé
+    sous l'alias, resterait invisible après la réinscription (`unread` lit le
+    primaire). Un canon illisible ou ambigu laisse le nom tel quel."""
+    from .agent_names import resolve as resolve_agent_name
+    primary = resolve_agent_name(recipient, db=db, operation="mail.send")
+    cfg = getattr(db, "cfg", None)
+    if primary != recipient or not NAME_RE.match(recipient or "") or cfg is None:
+        return primary
+    try:
+        from . import canon as canon_mod
+        from . import canon_sync
+        if not canon_mod.configured(cfg) or storage.of(db).agents.get(recipient) is not None:
+            return primary
+        return canon_sync.declared_identity(canon_mod.from_config_all(cfg), recipient) \
+            or primary
+    except DbError:
+        raise
+    except Exception:  # noqa: BLE001 - canon unreadable or ambiguous: registry only
+        return primary
+
+
 def send(
     db: Db,
     sender: str,
@@ -329,7 +355,7 @@ def send(
     """
     from .agent_names import resolve as resolve_agent_name
     sender = resolve_agent_name(sender, db=db, operation="mail.send")
-    recipient = resolve_agent_name(recipient, db=db, operation="mail.send")
+    recipient = _recipient_primary(db, recipient)
     if report is None and isinstance(payload, dict):
         # Seul un producteur qui nomme son compte rendu est dédoublonné :
         # `info` marque un courrier passif, pas forcément un état inchangé.
