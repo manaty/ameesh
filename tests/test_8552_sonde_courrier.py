@@ -26,7 +26,8 @@ from unittest import mock
 from tests.support import FAKEBIN, PgTestCase
 from tests.test_5925_vm_adapter import policy
 from . import exec_fake
-from ameesh import accounts, mail, registry, reprise, storage, vm_adapter as vm
+from ameesh import (account_turn, accounts, cost, events_rotation, mail,
+                    registry, reprise, storage, vm_adapter as vm)
 from ameesh.mediated_executor import contract as C
 from ameesh.runner import AgentWorker, Runner
 from ameesh.storage.postgres.vm_adapter import Queue
@@ -265,11 +266,19 @@ class ProbeTurnSelectionTest(ProbeMailBase):
                                             check_credentials=False))
         primaire, secondaire = comptes
         # La session de la persona vit sous `primaire` ; son stockage connaît
-        # l'id, celui du compte du tour ne le connaît pas.
+        # l'id, celui du compte du tour ne le connaît pas. Session ancienne
+        # sans `session_account` au registre (B cx2) : seul le dernier
+        # marqueur du flux la rattache à `primaire`.
         registry.set_session(self.db, PROBE, 'sess-1', 'primaire',
                              harness='claude', cwd=worker.agent['cwd'])
+        registry.set_session_account(self.db, PROBE, None)
         worker.write_session_file('sess-1')
         worker.agent = registry.get(self.db, PROBE)
+        with open(os.path.join(worker.state_dir, 'events.jsonl'), 'a',
+                  encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'type': cost.ACCOUNT_MARKER, 'harness': 'claude',
+                'account': 'primaire', 'ts': 1.0, 'agent': PROBE}) + '\n')
         dossier = os.path.join(reprise.session_root('claude', primaire.home()),
                                'probe')
         os.makedirs(dossier, exist_ok=True)
@@ -298,10 +307,33 @@ class ProbeTurnSelectionTest(ProbeMailBase):
             self.assertTrue(worker.run_turn(spec))
             self.assertNotIn('--resume', self.turns()[-1]['argv'])
             # La session de la persona et son fichier n'ont pas bougé.
-            self.assertEqual(registry.get(self.db, PROBE)['session_id'], 'sess-1')
-            self.assertEqual(registry.get(self.db, PROBE)['session_account'],
-                             'primaire')
+            ligne = registry.get(self.db, PROBE)
+            self.assertEqual(ligne['session_id'], 'sess-1')
+            self.assertFalse(ligne['session_account'])
             self.assertEqual(worker.read_session_file(), 'sess-1')
+            # Le marqueur du tour de sonde est durablement exclu du compte de
+            # la session : un worker redémarré (cache perdu) relit `primaire`,
+            # pas le compte du tour, et la bascule reste due.
+            with open(os.path.join(worker.state_dir, 'events.jsonl'),
+                      encoding='utf-8') as fh:
+                marqueurs = [json.loads(ligne) for ligne in fh
+                             if cost.ACCOUNT_MARKER in ligne]
+            self.assertEqual(marqueurs[-1]['account'], 'secondaire')
+            self.assertTrue(marqueurs[-1].get('sessionless'))
+            self.assertEqual(marqueurs[-1].get('session_account'), 'primaire')
+            # Témoin du redémarrage : worker neuf, sans le cache
+            # `_compte_session`, le compte d'origine se relit du flux.
+            rene = SimpleNamespace(cfg=self.cfg, name=PROBE,
+                                   agent=registry.get(self.db, PROBE))
+            self.assertEqual(account_turn._session_account(rene), 'primaire')
+            # Il y survit même quand une rotation du flux ne reprend que le
+            # dernier marqueur de compte (celui de la sonde) : l'origine est
+            # portée par ce marqueur, pas seulement par le précédent.
+            self.assertIsNotNone(events_rotation.rotate(
+                os.path.join(worker.state_dir, 'events.jsonl'), 1))
+            redemarre = SimpleNamespace(cfg=self.cfg, name=PROBE,
+                                        agent=registry.get(self.db, PROBE))
+            self.assertEqual(account_turn._session_account(redemarre), 'primaire')
             # Après l'accusé, la bascule reste due et tourne avec son résumé.
             self.open_claims()
             with mock.patch('ameesh.account_turn.rotate',

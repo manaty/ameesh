@@ -481,6 +481,18 @@ def mark(worker, events_path: str, compte) -> None:
     """Écrit le marqueur de compte dans le flux, juste avant le tour."""
     ligne = {"type": cost_mod.ACCOUNT_MARKER, "harness": compte.harness,
              "account": compte.name, "ts": time.time(), "agent": worker.name}
+    if getattr(worker, "_probe_sessionless", False):
+        # #8552 : ce tour de sonde n'a pas tourné dans la session de la
+        # persona. Le marqueur attribue bien sa dépense au compte du tour,
+        # mais `sessionless` le retire de la lecture du compte de session
+        # (`marker_account`) : après un redémarrage, `continuity` doit encore
+        # voir l'ancien compte et faire sa rotation avec résumé. Le compte
+        # d'origine part avec le marqueur : une rotation du flux ne reprend
+        # que le dernier marqueur de compte, et l'origine doit lui survivre.
+        ligne["sessionless"] = True
+        origine = _session_account(worker)
+        if origine:
+            ligne["session_account"] = origine
     try:
         with open(events_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(ligne, ensure_ascii=False) + "\n")
@@ -495,9 +507,15 @@ def mark(worker, events_path: str, compte) -> None:
 
 
 def marker_account(cfg, name: str, harness: str) -> str | None:
-    """Le compte du dernier marqueur du flux `events.jsonl` de l'agent (L30)."""
+    """Le compte du dernier marqueur du flux `events.jsonl` de l'agent (L30).
+
+    #8552 : les marqueurs d'un tour de sonde sans session (`sessionless`)
+    sont ignorés comme compte du tour ; celui qu'ils portent
+    (`session_account`) est le compte d'origine de la session, durable même
+    si une rotation du flux a emporté le marqueur précédent.
+    """
     book = cost_mod.CostBook(state_dir=cfg.state_dir, db=None, tools={name: harness})
-    return book.account_at(name, sys.maxsize, harness)
+    return book.account_at(name, sys.maxsize, harness, session_only=True)
 
 
 def recorded_session_account(cfg, row: dict | None) -> str | None:
@@ -515,9 +533,12 @@ def _session_account(worker) -> str | None:
 
     L39 (0030) : d'abord le registre (`session_account`, écrit avec l'id de
     session par l'exécuteur, ou par `ameesh adopt` pour une session qu'il n'a
-    pas ouverte) ; sinon le dernier marqueur du flux (compatibilité), lu une
-    fois puis tenu à jour par `mark` : `pick` passe ici à chaque sondage,
-    sans relire le flux.
+    pas ouverte) ; sinon le dernier marqueur de session du flux
+    (compatibilité), lu une fois puis tenu à jour par `mark` : `pick` passe
+    ici à chaque sondage, sans relire le flux. #8552 : un marqueur de tour
+    de sonde sans session (`sessionless`) ne donne pas le compte du tour
+    comme compte de session ; il porte le compte d'origine
+    (`session_account`), que `marker_account` relit.
     """
     enregistre = (worker.agent or {}).get("session_account")
     if enregistre:
