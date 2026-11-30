@@ -128,6 +128,9 @@ class MigrationPinningTest(unittest.TestCase):
         # #2357: a failed probe runs installer + redemarrer, which source
         # bail.sh and call bascule.py; both are stubbed for sequencing.
         shutil.copy(ROOT / "deploy/mise-a-jour/bail.sh", self.script.with_name("bail.sh"))
+        # #9573 : poste.sh classe les pauses avec ce helper local.
+        shutil.copy(ROOT / "deploy/mise-a-jour/pause-type.py",
+                    self.script.with_name("pause-type.py"))
         self.script.with_name("bascule.py").write_text(FAKE_BASCULE)
         # #8062 : l'instantané simulé porte les unités que `installer` pose,
         # comme le vrai `git archive` ; sans elles, « install: cannot stat ».
