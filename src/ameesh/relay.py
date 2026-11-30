@@ -668,7 +668,8 @@ class Relay:
     def __init__(self, *, verifier: TokenVerifier, policy: ModelPolicy, db, cfg,
                  secrets: ServerSecrets | None = None, config: RelayConfig | None = None,
                  prices: dict | None = None, budget_cache=None,
-                 paid_harnesses: Callable[[], tuple] | None = None):
+                 paid_harnesses: Callable[[], tuple] | None = None,
+                 responses=None):
         from . import budget as budget_mod
         self.verifier = verifier
         self.policy = policy
@@ -682,6 +683,7 @@ class Relay:
             os.environ.get("AMEESH_PRICES"))
         self.budget_cache = budget_cache or budget_mod.Cache()
         self.paid_harnesses = paid_harnesses or cost_mod.paid_harnesses_of
+        self.responses = responses
         self.limiter = Limiter(self.config.rate_per_minute, self.config.concurrency)
         self._db_lock = threading.Lock()
         #: dépenses mesurées dont l'écriture a échoué : comptées au plafond et
@@ -692,6 +694,11 @@ class Relay:
     # -- entrée -------------------------------------------------------------
     def handle(self, handler: BaseHTTPRequestHandler) -> None:
         """Traite une requête dont le chemin commence par `PREFIX`."""
+        if self.responses is not None:
+            from .responses_relay import PATH
+            if urllib.parse.urlsplit(handler.path).path == PATH:
+                self.responses.handle(self, handler)
+                return
         identity = None
         slot = False
         try:
