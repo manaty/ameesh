@@ -163,7 +163,7 @@ def _current_receipts(receipts, since):
     return [tuple(kept[0][:2])] if kept else []
 
 
-def stages(item, milestones, events, *, receipts=(), closing=None):
+def stages(item, milestones, events, *, receipts=(), closing=None, incident_intervals=()):
     """Yield stable event keys and public text; historical notes stay private."""
     priority = {1: "P1", 2: "P2", 3: "P3"}.get(item.get("priority"), "not specified")
     target = item.get("planned_delivery") or item.get("planned_end") or "not scheduled"
@@ -186,6 +186,9 @@ def stages(item, milestones, events, *, receipts=(), closing=None):
         }[kind]))
     previous = None
     for event in reversed(events):
+        if any(interval.contains_lot_event(item['id'], float(event.get('created_ts') or 0))
+               for interval in incident_intervals):
+            continue
         state = event.get("state")
         if state in ("blocked", "waiting_human") and state != previous:
             match = PUBLIC_STATUS.search(event.get("note") or "")
@@ -211,11 +214,13 @@ def stages(item, milestones, events, *, receipts=(), closing=None):
 
 def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings):
     from . import plan_github
+    from . import incident_references
 
     raw_receipts = release_receipts(getattr(db, "cfg", None), project)
     # Single writer, as for the issue projection. Local receipts avoid re-reading
     # completed threads; remote markers still reconcile a POST with a lost ack.
     folder = getattr(getattr(db, "cfg", None), "state_dir", None)
+    intervals = incident_references.load(db.cfg) if getattr(db, "cfg", None) else ()
     path = Path(folder) / "github-stage-comments.json" if folder else None
     try:
         checkpoint = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else {}
@@ -295,7 +300,7 @@ def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings)
             checkpoint[ticket] = saved
             candidates = list(stages(item, st.work.milestones(lot, None),
                                      st.work.events(lot, None), receipts=receipts.get(lot, ()),
-                                     closing=closings.get(lot)))
+                                     closing=closings.get(lot), incident_intervals=intervals))
             if not saved["enrolled"]:
                 candidates = [(key, text) for key, text in candidates if key.startswith("delivered-")]
             if saved.get("baseline") and not gh_repo.dry_run:

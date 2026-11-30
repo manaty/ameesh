@@ -1523,6 +1523,8 @@ def _write(text: str) -> None:
 
 def cmd_list(cfg: Config, _args: argparse.Namespace) -> int:
     from . import db as db_mod
+    from . import incident_references
+    intervals = incident_references.load(cfg)
     rows: list[dict] = []
     try:
         db = db_mod.connect(cfg)
@@ -1558,13 +1560,16 @@ def cmd_list(cfg: Config, _args: argparse.Namespace) -> int:
         "PROJECT", "LOT", "ENTRIES", "LAST", "AUTHOR", "LOCATION"))
     for row in rows:
         location = row.get("location") or ""
+        last_ts = row.get('last_ts')
+        detached = last_ts is not None and incident_references.contains_time(intervals, last_ts)
         if row.get("transport") != transport.name:
             location = "%s:%s" % (row["transport"], location)
         elif row.get("host") and row["host"] != cfg.host:
             location = "%s:%s" % (row["host"], location)
-        print("%-20s %-12s %7d  %-16s %-20s %s" % (
-            row["project"][:20], (row.get("lot") or "—")[:12], int(row.get("entries") or 0),
-            _moment(row.get("last_ts")), (row.get("last_author") or "—")[:20], location))
+        print("%-20s %-12s %7d  %-16s %-20s %s%s" % (
+            row["project"][:20], ("non rattaché" if detached else (row.get("lot") or "—"))[:12], int(row.get("entries") or 0),
+            _moment(row.get("last_ts")), (row.get("last_author") or "—")[:20], location,
+            " [post-incident, non rattaché]" if detached else ""))
     return 0
 
 
@@ -1582,24 +1587,36 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
     entries = transport.read(thread)
     if args.last is not None:
         entries = entries[-args.last:] if args.last > 0 else []
+    from . import incident_references
+    intervals = incident_references.load(cfg)
     for entry in entries:
-        _write(format_entry(entry, meta=args.meta))
+        detached = incident_references.contains_time(intervals, entry.ts)
+        if detached:
+            _write("**post-incident, non rattaché : références historiques ambiguës**\n\n")
+        _write(format_entry(entry, meta=args.meta and not detached))
     return 0
 
 
 def cmd_tail(cfg: Config, args: argparse.Namespace) -> int:
     thread = _thread_from(args)
     transport = transport_for(cfg)
+    from . import incident_references
+    intervals = incident_references.load(cfg)
+    def render(entry):
+        detached = incident_references.contains_time(intervals, entry.ts)
+        if detached:
+            _write("**post-incident, non rattaché : références historiques ambiguës**\n\n")
+        _write(format_entry(entry, meta=args.meta and not detached))
     try:
         entries = transport.read(thread)
         for entry in (entries[-args.last:] if args.last > 0 else []):
-            _write(format_entry(entry, meta=args.meta))
+            render(entry)
         cursor = entries[-1].id if entries else None
         print("(following %s — Ctrl-C to quit)" % thread.describe(), file=sys.stderr)
         while True:
             time.sleep(args.interval)
             for entry in transport.read(thread, since=cursor):
-                _write(format_entry(entry, meta=args.meta))
+                render(entry)
                 cursor = entry.id
     except KeyboardInterrupt:
         return 0
