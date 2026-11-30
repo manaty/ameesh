@@ -1766,19 +1766,100 @@ def psql_full_target_s() -> float:
     return PSQL_FULL_PLAFOND_MIN * 60 * parts.MARGE_PLAFOND * PSQL_FULL_DEBIT
 
 
+#: #8549 : la flotte CI n'est pas homogène. Sur les paquets h-10 et h-11
+#: (runs 46263017075, 46269383939), toutes les parts partent à t0 et les
+#: hôtes sont saturés (PSI cpu 50-97 %, vol nul) : à estimation égale, une
+#: part dure 20-25 min sur ameesh-ci-1 (EPYC 7402P) et 30-37 min sur ci-2 et
+#: ci-3 (EPYC 7401P), soit une vitesse relative ~0,66 ; le mur du paquet
+#: (38-40 min) est celui des hôtes lents. La variable de dépôt
+#: `AMEESH_CI_HOSTS` (JSON `{"<étiquette>": {"runners": N, "speed": v}}`)
+#: décrit les hôtes ; pour un paquet ou une release, chaque pilote reçoit
+#: alors la même proportion des places de chaque hôte, ses parts sont pesées
+#: par la vitesse de leur place (les lourdes vers l'hôte rapide) et chaque
+#: part porte l'étiquette de son hôte (`<pilote>_hosts`, lue par `runs-on`
+#: dans le pool prioritaire). Variable absente ou illisible : parts égales,
+#: sans étiquette, comme avant.
+HOSTS_VAR = "AMEESH_CI_HOSTS"
+_HOST_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def host_slots(raw: str | None) -> tuple[list[tuple[str, float]], str]:
+    """#8549 — les places de runner `(étiquette, vitesse)`, les plus rapides
+    d'abord, lues de `AMEESH_CI_HOSTS` ; `[]` et la raison si la valeur est
+    illisible (vide : `[]` sans raison)."""
+    raw = (raw or "").strip()
+    if not raw:
+        return [], ""
+    try:
+        hosts = json.loads(raw)
+        if not isinstance(hosts, dict) or not hosts:
+            raise ValueError("an object of hosts is expected")
+        slots: list[tuple[str, float]] = []
+        for label, spec in sorted(hosts.items()):
+            if not isinstance(spec, dict):
+                raise ValueError(f"host {label!r}: an object is expected")
+            runners, speed = spec.get("runners"), spec.get("speed")
+            if (not _HOST_LABEL.fullmatch(label) or type(runners) is not int
+                    or not 1 <= runners <= 64
+                    or isinstance(speed, bool) or not isinstance(speed, (int, float))
+                    or not math.isfinite(speed) or not 0 < speed <= 10):
+                raise ValueError(f"host {label!r}: {spec!r}")
+            slots += [(label, float(speed))] * runners
+    except ValueError as exc:
+        return [], f"{HOSTS_VAR} unreadable ({exc}): equal parts, no host label"
+    return sorted(slots, key=lambda s: (-s[1], s[0])), ""
+
+
+def deal_slots(slots: list[tuple[str, float]],
+               counts: dict[str, int]) -> dict[str, list[tuple[str, float]]]:
+    """#8549 — les places, des plus rapides aux plus lentes, données tour à
+    tour au pilote le moins servi par rapport à son nombre de parts : chaque
+    pilote reçoit la même proportion de places de chaque hôte. Les durées
+    estimées de psql et de psycopg ne sont pas à la même échelle (h-11 :
+    ~0,29 s de mur par seconde estimée pour psql, ~0,44 pour psycopg sur
+    ci-1) ; le découpage 12 + 12 les équilibre déjà entre pilotes, et ce
+    partage garde cet équilibre."""
+    dealt: dict[str, list[tuple[str, float]]] = {d: [] for d in counts}
+    for slot in slots[:sum(counts.values())]:
+        driver = min((d for d in counts if len(dealt[d]) < counts[d]),
+                     key=lambda d: (len(dealt[d]) / counts[d], d))
+        dealt[driver].append(slot)
+    return dealt
+
+
+def split_by_speed(weighed: dict[str, float], speeds: list[float]) -> list[list[str]]:
+    """#8549 — plus lourd d'abord, dans la part qui finirait le plus tôt à la
+    vitesse de sa place (à égalité : la première) ; vitesses égales : le
+    découpage de `parts.split`."""
+    loads = [0.0] * len(speeds)
+    content: list[list[str]] = [[] for _ in speeds]
+    for m in sorted(weighed, key=lambda m: (-weighed[m], m)):
+        i = min(range(len(speeds)), key=lambda i: ((loads[i] + weighed[m]) / speeds[i], i))
+        loads[i] += weighed[m]
+        content[i].append(m)
+    return [sorted(c) for c in content]
+
+
 def split(modules: list[str], driver: str, n: int, card: dict | None,
           classes: dict[str, tuple[str, str]],
-          weighed: dict[str, float] | None = None) -> list[dict]:
+          weighed: dict[str, float] | None = None,
+          slots: list[tuple[str, float]] | None = None) -> list[dict]:
     if not modules:
         return []
     if weighed is None:
         weighed = weights(modules, driver, card)
+    routed = bool(slots) and len(slots) == n
+    split_ = (split_by_speed(weighed, [speed for _, speed in slots]) if routed
+              else parts.split(weighed, n))
     result = []
-    for i, part in enumerate(parts.split(weighed, n), 1):
+    for i, part in enumerate(split_, 1):
         if part:
-            result.append({"part": i, "of": n, "label": f"{driver} {i}/{n}",
-                           "modules": parts.order(part, weighed, classes),
-                           "estimate_s": round(sum(weighed[m] for m in part), 1)})
+            entry = {"part": i, "of": n, "label": f"{driver} {i}/{n}",
+                     "modules": parts.order(part, weighed, classes),
+                     "estimate_s": round(sum(weighed[m] for m in part), 1)}
+            if routed:
+                entry["host"], entry["speed"] = slots[i - 1]
+            result.append(entry)
     return result
 
 
@@ -2057,7 +2138,8 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
               base_ref: str | None = None, head_ref: str | None = None,
               mode: str = "auto", psql_full: bool = False,
               reuse: bool = False, reuse_detail: str = "",
-              contract_policy="configured", project: str = "ameesh") -> dict:
+              contract_policy="configured", project: str = "ameesh",
+              hosts: str = "") -> dict:
     """The plan of one run; `mode` says which CI this is (canon §3).
 
     `auto` (default): inferred from the event, as before — a pull request
@@ -2234,6 +2316,7 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     # #6437 : le nocturne pèse la suite entière avec les durées mesurées du
     # run nocturne (`psql_full`), pas la carte sous couverture.
     pleine = psql_full_weights(modules, card) if psql_full else None
+    pending: dict[str, tuple[list[str], int, dict[str, float] | None]] = {}
     for driver, (n_pr, n_other) in PARTS.items():
         selected = modules
         if driver == "psql" and lot:
@@ -2269,8 +2352,29 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         weighed = (pleine if driver == "psql" and psql_full
                    else split_weights(selected, driver, card)
                    if not lot else None)
-        plan["parts"][driver] = [] if skip else split(
-            selected, driver, n, card, classes, weighed=weighed)
+        plan["parts"][driver] = []
+        if not skip:
+            pending[driver] = (selected, n, weighed)
+    #: #8549 : un paquet ou une release (les runs du pool prioritaire) pèse
+    #: ses parts par la vitesse de l'hôte de chaque place ; ailleurs (lot,
+    #: main, nocturne), parts égales sans étiquette.
+    dealt: dict[str, list[tuple[str, float]]] = {}
+    slots, routing_why = host_slots(hosts)
+    branches = (_branch(ref), base_ref or "", head_ref or "")
+    if slots and not lot and chosen_set is None and not psql_full and pending:
+        counts = {d: n for d, (_, n, _) in pending.items()}
+        if not any(b.startswith(RELEASE_PREFIXES) for b in branches):
+            routing_why = "not a package or release run: equal parts, no host label"
+        elif len(slots) < sum(counts.values()):
+            routing_why = (f"{HOSTS_VAR}: {len(slots)} runner(s) for "
+                           f"{sum(counts.values())} parts: equal parts, no host label")
+        else:
+            dealt = deal_slots(slots, counts)
+    if slots or routing_why:
+        plan["routing"] = {"routed": bool(dealt), "why": routing_why}
+    for driver, (selected, n, weighed) in pending.items():
+        plan["parts"][driver] = split(selected, driver, n, card, classes,
+                                      weighed=weighed, slots=dealt.get(driver))
     every = [m for m in modules]
     weighed = weights(every, "psycopg", card)
     chosen = [m for m in every if classes[m][0] in ("P0", "P1")]
@@ -2386,6 +2490,10 @@ def outputs(plan: dict) -> dict[str, str]:
     for driver, ps in plan["parts"].items():
         out[driver] = json.dumps([p["part"] for p in ps])
         out[f"{driver}_parts"] = str(ps[0]["of"] if ps else 0)
+        #: #8549 : l'étiquette d'hôte de chaque part routée (`{}` sinon),
+        #: indexée par `format('{0}', matrix.part)` dans `runs-on`.
+        out[f"{driver}_hosts"] = json.dumps(
+            {str(p["part"]): p["host"] for p in ps if p.get("host")}, sort_keys=True)
     return out
 
 
@@ -2503,6 +2611,17 @@ def summary(plan: dict) -> str:
         elif sel.get("mode") == "full":
             lines.append(f"* psql (#3749): pilot list + contract, {psql_n} module(s); "
                          "the whole suite under psql runs at night (psql-nocturne.yml)")
+    routing = plan.get("routing")
+    if routing and routing.get("routed"):
+        for driver, ps in sorted(plan["parts"].items()):
+            per_host = collections.Counter(p["host"] for p in ps if p.get("host"))
+            if per_host:
+                lines.append(f"* host routing (#8549), {driver}: " + ", ".join(
+                    f"`{h}` ×{k}" for h, k in sorted(per_host.items()))
+                    + f"; heaviest ~{max(p['estimate_s'] / p['speed'] for p in ps):.0f}"
+                    " s of tests at host speed")
+    elif routing and routing.get("why"):
+        lines.append(f"* host routing (#8549): {routing['why']}")
     lines.append(f"* selection sure: {'yes' if plan['sure'] else 'no'}; impacted-only safe: "
                  f"{'yes' if plan['phase2_safe'] else 'no'}"
                  + (f" ({plan['phase2_why']})" if plan.get("phase2_why") else ""))
@@ -2680,6 +2799,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project", default=os.environ.get("AMEESH_PROJECT") or "ameesh",
                    help="project whose canon declares the contract registry "
                         "(default: $AMEESH_PROJECT, else ameesh)")
+    p.add_argument("--hosts", default=os.environ.get(HOSTS_VAR, ""),
+                   help="#8549: runner hosts, JSON {label: {runners, speed}} "
+                        "(default: $AMEESH_CI_HOSTS); a package or release run "
+                        "weighs its parts by host speed and labels them")
     p.add_argument("--github-output", help="appends the job outputs to this file")
     p.add_argument("--summary", help="appends the Markdown summary to this file")
     p.add_argument("--annotations", action="store_true",
@@ -2731,7 +2854,7 @@ def main(argv: list[str] | None = None) -> int:
                              base_ref=args.base_ref, head_ref=args.head_ref,
                              mode=args.mode, psql_full=psql_full,
                              reuse=reuse, reuse_detail=args.reuse_detail,
-                             project=args.project)
+                             project=args.project, hosts=args.hosts)
         except Exception as exc:  # planning must never block the suite
             print(f"plan: {type(exc).__name__}: {exc}; fallback plan", file=sys.stderr)
             plan = fallback_plan(args.event, f"{type(exc).__name__}: {exc}",
