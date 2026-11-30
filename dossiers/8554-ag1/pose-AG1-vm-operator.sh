@@ -167,13 +167,15 @@ for f in /opt/ameesh-vm-adapter /var/lib/ameesh-vm-remote /var/lib/ameesh-vm-hea
 getent group systemd-journal >/dev/null; sshd -t; command -v visudo >/dev/null; command -v python3.12 >/dev/null
 # #6002 leçon 11/11 : lire la configuration effective AVANT de poser. Aucune règle existante ne doit déjà
 # capter le login (Match User */all avec AuthorizedKeysFile/ForceCommand placés avant 55-).
-[ "$(sshd -T -C "user=$L,host=localhost,addr=127.0.0.1" | awk '$1=="forcecommand"')" = "" ] || { echo "une ForceCommand capte déjà $L"; exit 1; }
+[ "$(sshd -T -C "user=$L,host=localhost,addr=127.0.0.1" | awk '$1=="forcecommand" && $2!="none"')" = "" ] || { echo "une ForceCommand capte déjà $L"; exit 1; }
 akf=$(sshd -T -C "user=$L,host=localhost,addr=127.0.0.1" | awk '$1=="authorizedkeysfile"{$1="";print substr($0,2)}')
 akr=$(sshd -T -C "user=root,host=localhost,addr=127.0.0.1" | awk '$1=="authorizedkeysfile"{$1="";print substr($0,2)}')
 [ "$akf" = "$akr" ] || { echo "authorizedkeysfile de $L déjà spécialisé : « $akf »"; exit 1; }
 # Le Match User de 55- doit précéder tout autre Match qui fixerait les mêmes mots-clés (premier gagnant).
 for f in /etc/ssh/sshd_config.d/[0-4]*.conf /etc/ssh/sshd_config.d/5[0-4]*.conf; do [ -e "$f" ] || continue
-  grep -qiE '^[[:space:]]*match[[:space:]]+(all|user[[:space:]]+\*)' "$f" && { echo "Match générique avant 55- : $f"; exit 1; }; done
+  # v3.7 : un « Match all » terminal (rien après, ex. 50-ameesh-guest.conf) ne fixe aucun mot-clé ; seul un Match
+  # générique suivi d'au moins une directive avant le Match suivant ou la fin du fichier est un écart.
+  awk '/^[[:space:]]*(#|$)/{next} /^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]/{g=($0 ~ /^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]+([Aa][Ll][Ll]|[Uu][Ss][Ee][Rr][[:space:]]+\*)[[:space:]]*$/); next} g{bad=1} END{exit !bad}' "$f" && { echo "Match générique avant 55- : $f"; exit 1; }; done
 [ "$(sshd -T | awk '$1=="permituserenvironment"{print $2}')" = no ] || { echo "PermitUserEnvironment global ≠ no"; exit 1; }
 py=$(readlink -f /usr/bin/python3); [ "$(stat -c '%F %U' "$py")" = "regular file root" ] && [ $(( 0$(stat -c '%a' "$py") & 022 )) -eq 0 ] || { echo "/usr/bin/python3 -> $py non root/inscriptible"; exit 1; }
 [ "$(stat -c '%U:%a' /home/ameesh/.config/ameesh/env)" = ameesh:600 ] && [ "$(loginctl show-user ameesh -p Linger --value)" = yes ] || { echo "env d'ameesh non ameesh:0600, ou linger"; exit 1; }
@@ -437,7 +439,7 @@ for f in /usr/local/sbin/ameesh-mode-veille /usr/local/sbin/ameesh-mode-veille-s
   { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "présent : $f"; exit 1; }; done
 sshd -t; command -v visudo >/dev/null
 [ "$(sshd -T | awk '$1=="permituserenvironment"{print $2}')" = no ] || { echo "PermitUserEnvironment global ≠ no"; exit 1; }
-[ -z "$(sshd -T -C "user=$L,host=localhost,addr=127.0.0.1" | awk '$1=="forcecommand"')" ] || { echo "une ForceCommand capte déjà $L"; exit 1; }
+[ -z "$(sshd -T -C "user=$L,host=localhost,addr=127.0.0.1" | awk '$1=="forcecommand" && $2!="none"')" ] || { echo "une ForceCommand capte déjà $L"; exit 1; }
 echo "préalables hub OK"
 EOS
 [ $APPLY = 1 ] || { echo "(à blanc : aucun effet sur le hub)"; exit 0; }
