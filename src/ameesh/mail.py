@@ -267,11 +267,15 @@ def _recipient_primary(db: Db, recipient: str) -> str:
     registre (vidage, poste de son hôte éteint) n'y a pas d'alias ; la fiche
     admise du canon configuré résout alors l'alias, sinon le courrier, rangé
     sous l'alias, resterait invisible après la réinscription (`unread` lit le
-    primaire). Un canon illisible ou ambigu laisse le nom tel quel."""
+    primaire). Un canon illisible ou ambigu, ou une session médiée, laisse le
+    nom tel quel."""
     from .agent_names import resolve as resolve_agent_name
     primary = resolve_agent_name(recipient, db=db, operation="mail.send")
     cfg = getattr(db, "cfg", None)
-    if primary != recipient or not NAME_RE.match(recipient or "") or cfg is None:
+    if primary != recipient or not NAME_RE.match(recipient or "") or cfg is None \
+            or storage.is_remote(db):
+        # Exécuteur médié : `agents.get` n'est pas admis depuis une session ;
+        # le registre seul résout, comme avant #9570.
         return primary
     try:
         from . import canon as canon_mod
