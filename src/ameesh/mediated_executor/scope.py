@@ -369,10 +369,32 @@ class HostScopeRules(ScopeRules):
             " WHERE name = %s FOR SHARE",
             (kw.get("recipient"),))
         if not rows:
-            raise ScopeError("bad_args", "destinataire inconnu (pas de création implicite)")
+            # #9570 : une identité du canon absente du registre (vidage, poste
+            # de son hôte éteint) reçoit son courrier en file, sous son nom
+            # primaire ; jamais un nom ambigu ni l'homonyme d'un inscrit.
+            declared = self._declared_recipient(kw.get("recipient"))
+            if declared is None:
+                raise ScopeError("bad_args", "destinataire inconnu (pas de création implicite)")
+            kw["recipient"] = declared
+            return
         # #3460 : un agent retiré n'est destinataire de rien, même en file
         if rows[0]["retired"]:
             raise ScopeError("bad_args", "destinataire retiré (ameesh agent retire, #3460)")
+
+    def _declared_recipient(self, name: Any) -> Optional[str]:
+        """#9570 : nom primaire de la fiche admise du canon du serveur qui
+        déclare `name`, absent du registre, sinon None (canon illisible)."""
+        if not isinstance(name, str) or not name:
+            return None
+        cfg = getattr(self.db, "cfg", None)
+        try:
+            from .. import canon as canon_mod
+            from .. import canon_sync
+            if cfg is None or not canon_mod.configured(cfg):
+                return None
+            return canon_sync.declared_identity(canon_mod.load_configured(cfg), name, self.db)
+        except Exception:  # noqa: BLE001 - an unreadable canon declares nobody
+            return None
 
     def _apply_mailbox_mark_delivered(self, principal, kw, fence):
         ids = self._int_ids(kw.get("ids"))

@@ -21,7 +21,7 @@ import unittest
 from unittest import mock
 
 from ameesh import canon as canon_mod
-from ameesh import canon_sync, mail, registry, undeliverable
+from ameesh import canon_sync, mail, registry, storage, undeliverable
 from ameesh import release_cutoff as rc
 
 from .test_canon import _CanonDbCase
@@ -168,6 +168,47 @@ class CourrierEtHandoffTest(_CanonDbCase):
         canons = [self.load()]
         self.assertIsNone(canon_sync.declared_identity(canons, "ouvrier-b", self.db))
         self.refused_everywhere(canons, "Pas pour l'homonyme.")
+
+    def scope_send(self, canons, recipient: str) -> dict:
+        """La garde serveur d'un `mailbox.send` médié (scope.py), canon du serveur."""
+        from ameesh.mediated_executor import scope
+        rules = scope.HostScopeRules(self.db)
+        kw = {"recipient": recipient}
+        with mock.patch.object(canon_mod, "configured", return_value=("acme",)), \
+                mock.patch.object(canon_mod, "load_configured", return_value=canons):
+            rules._apply_mailbox_send(None, kw, None)
+        return kw
+
+    def test_envoi_mediee_a_une_identite_absente_livre_apres_synchro(self):
+        """B cx2 #239622 : la garde serveur met en file sous le primaire, alias
+        compris ; un nom inconnu, ambigu ou homonyme reste refusé."""
+        from ameesh.mediated_executor import scope
+        self.alias_ouvrier(self.root)
+        canons = [self.load()]
+        for name in ("ouvrier", "ouvrier-b"):
+            kw = self.scope_send(canons, name)
+            self.assertEqual(kw["recipient"], "ouvrier")
+            storage.of(self.db).mailbox.send(
+                "orchestre", kw["recipient"], "Via %s." % name, host=None, kind="notify",
+                payload=None, work_item_id=None, signature=None, signature_key=None,
+                signed_payload=None, nonce=None, created_us=None, expires_us=None)
+        with self.assertRaises(scope.ScopeError):
+            self.scope_send(canons, "ouvrir")
+        other = self.example_copy()
+        self.alias_ouvrier(other, title="ouvrier-deux")
+        with self.assertRaises(scope.ScopeError):
+            self.scope_send(canons + [canon_mod.load(other, untrusted=True)], "ouvrier-b")
+        self.sync("atelier")
+        self.sync("banc")
+        self.assertEqual(sorted(m["body"] for m in mail.unread(self.db, "ouvrier")),
+                         ["Via ouvrier-b.", "Via ouvrier."])
+
+    def test_garde_serveur_refuse_l_homonyme_inscrit(self):
+        from ameesh.mediated_executor import scope
+        self.alias_ouvrier(self.root)
+        registry.upsert(self.db, "ouvrier", harness="codex", host="atelier", cwd="/autre")
+        with self.assertRaises(scope.ScopeError):
+            self.scope_send([self.load()], "ouvrier-b")
 
     def test_alerte_du_courrier_en_attente_dit_la_reinscription(self):
         alert = {"type": "mail_undeliverable", "agent": "ouvrier", "value": 2,

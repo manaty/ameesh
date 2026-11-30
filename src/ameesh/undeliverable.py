@@ -620,6 +620,11 @@ def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
             # de son hôte éteint après un vidage) : la synchro d'un hôte du
             # mesh la réinscrit, le courrier attend sa boîte.
             return notes + [declared_text(dest, declared)]
+        if storage.is_remote(db):
+            # #9570 : la session médiée n'a pas le canon du serveur ; c'est le
+            # serveur qui accepte une identité déclarée ou refuse le nom.
+            return notes + ["%s is not in the session directory: the server queues it "
+                            "only if the canon declares it, otherwise refuses it" % dest]
         raise Refused(unknown_text(cfg, db, dest, sender=sender))
     if row.get("retired_ts"):
         raise Refused(retired_text(row, sender=False))
