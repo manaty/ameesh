@@ -33,6 +33,10 @@
       {
         "pattern": "create\\ view\\ ameesh_decision_proofs\\ with\\ \\(security_barrier\\ =\\ true\\)\\ as\\ select\\ id,\\ approver,\\ action,\\ artifact_kind,\\ artifact_hash,\\ decision,\\ nonce,\\ signed_payload,\\ signature,\\ signature_key,\\ created_at,\\ expires_at,\\ consumed_at,\\ consumed_by,\\ unconsumed,\\ unexpired,\\ key_known,\\ key_live,\\ key_matches,\\ key_is_owner\\ from\\ mesh_approvals_status\\ where\\ action\\ =\\ \\ \\ and\\ artifact_kind\\ =\\ \\ \\ and\\ decision\\ =\\ \\ \\ and\\ consumed_at\\ is\\ not\\ null\\ and\\ consumed_by\\ \\~",
         "reason": "#7565: public signature proofs of consumed decisions only, frozen query audited by bureau contract"
+      },
+      {
+        "pattern": "insert into work_creation_gate \\(scope, max_id, item_count, observed_at\\) select .* from work_items on conflict \\(scope\\) do nothing",
+        "reason": "#9569: seed the last sound reading from work_items once, into the new gate table; the statement reads the queue and writes only the new table"
       }
     ]
   }

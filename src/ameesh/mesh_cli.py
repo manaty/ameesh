@@ -2092,7 +2092,8 @@ def work_rows(db, *, state: str | None = None, assignee: str | None = None,
 def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
                 target: str | None = None) -> dict | None:
     """The object of `ameesh work show --json` (also `GET /api/v1/lots/{id}`)."""
-    from . import canon as canon_mod, merge_queue, plan, stagnation
+    from . import canon as canon_mod, incident_references, merge_queue, plan, stagnation
+    intervals = incident_references.load(cfg)
 
     def lire(db):
         item = work.get(db, lot_id)
@@ -2100,7 +2101,8 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             return None
         # #4349 : le nom générique du cycle de vie, à côté de l'état v1.
         item["lifecycle"] = work_lifecycle.lifecycle_name(item["state"])
-        item["events"] = work.events(db, lot_id)
+        item["events"] = incident_references.attached_lot_events(
+            lot_id, work.events(db, lot_id), intervals)
         item["milestones"] = work.milestones(db, lot_id)
         # #2988 : la tête relue écrite à la création (`reviewed head:`), ou
         # `absent` pour un lot né d'une revue sans tête.
@@ -2115,7 +2117,8 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             # journal plus long que la fenêtre de `work show` : la création
             # seule porte la marque, on la relit sans tronquer
             try:
-                full = work.events(db, lot_id, limit=None)
+                full = incident_references.attached_lot_events(
+                    lot_id, work.events(db, lot_id, limit=None), intervals)
             except Exception:  # noqa: BLE001 - l'affichage ne casse pas le lot
                 full = []
             item["reviewed"] = intake_neighbors.reviewed_head_of(full)
@@ -3129,6 +3132,29 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     print("  %s — file %s" % (
                         row["label"], row.get("file")
                         or "<migrations>/%s_<name>.sql" % row["label"]))
+            return 0
+        if args.work_command == "creation-gate":
+            from . import creation_gate
+            if args.action == "lift":
+                out = creation_gate.lift(db, actor=args.actor, reason=args.reason,
+                                         cfg=cfg)
+                if args.json:
+                    print(json.dumps(dict(out, schema="ameesh.work.creation-gate/1"),
+                                     ensure_ascii=False, indent=2))
+                elif out.get("changed"):
+                    print("creation gate lifted by %s: %d item(s), max id %d"
+                          % (out["lifted_by"], out["item_count"], out["max_id"]))
+                else:
+                    print("creation gate was already open; reading refreshed:"
+                          " %d item(s), max id %d"
+                          % (out["item_count"], out["max_id"]))
+                return 0
+            state = creation_gate.status(db)
+            if args.json:
+                print(json.dumps(dict(state, schema="ameesh.work.creation-gate/1"),
+                                 ensure_ascii=False, indent=2))
+            else:
+                print(creation_gate.describe(state))
             return 0
         if args.work_command == "promote":
             item = work.promote(db, args.id, note=_note_arg(args.note), actor=args.actor)
@@ -4868,6 +4894,20 @@ def build_parser(vocabulary=None) -> argparse.ArgumentParser:
     from . import migration_reservations
     migration_reservations.add_options(pw_mig)
     pw_mig.set_defaults(func=cmd_work)
+    pw_gate = work_sub.add_parser(
+        "creation-gate", help=("#9569: read the lot-creation gate (last sound "
+                              "reading of work_items, freeze on a brutal drop); "
+                              "`lift` is the pilot's explicit gesture that "
+                              "restores creation"))
+    pw_gate.add_argument("action", nargs="?", choices=("status", "lift"),
+                         default="status", help="default: status")
+    pw_gate.add_argument("--reason", default="",
+                         help=("lift: what proves the drop was intended or the "
+                               "queue restored (required)"))
+    pw_gate.add_argument("--actor", default="",
+                         help="lift: who lifts (default: the session's bound identity)")
+    pw_gate.add_argument("--json", action="store_true")
+    pw_gate.set_defaults(func=cmd_work)
     pw_promote = work_sub.add_parser("promote", help="record a development delivery promotion")
     pw_promote.add_argument("id", type=int)
     pw_promote.add_argument("--note", default="")

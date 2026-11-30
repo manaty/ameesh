@@ -131,7 +131,7 @@ import time
 from . import storage
 
 CHANNEL = "ameesh_events"
-TYPES = ("lot.updated", "turn.started", "turn.ended", "turn.stages",
+TYPES = ("incident.detached", "lot.updated", "turn.started", "turn.ended", "turn.stages",
          "turn.context", "vmadapter.worker", "agent.updated",
          "agent.moved", "agent.attach", "agent.tools", "agent.read",
          "host.memory_unavailable",
@@ -241,11 +241,14 @@ def expired(db, *, days: int | None = None) -> int:
 
 
 def _main_list(cfg, db, args) -> int:
+    from . import incident_references
     store = storage.of(db).events
     after = args.after
     if after is None:
         after = max(0, store.bounds()["last"] - args.limit)
-    rows = store.after(after, args.limit)
+    intervals = incident_references.load(cfg)
+    rows = [incident_references.detach_event(row, intervals)
+            for row in store.after(after, args.limit)]
     if args.json:
         print(json.dumps({"schema": "ameesh-events/1", "events": rows}, ensure_ascii=False,
                          sort_keys=True, default=str))

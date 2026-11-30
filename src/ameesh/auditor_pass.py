@@ -431,7 +431,8 @@ def main(argv: list | None = None) -> int:
                 try:
                     from . import file_decoupage
                     fallback = file_decoupage.fallbacks_from_capacity(
-                        db, report, now=now, auditor=agent, dry_run=args.dry_run)
+                        db, report, now=now, auditor=agent, cfg=cfg,
+                        dry_run=args.dry_run)
                 except Exception as exc:  # noqa: BLE001 - la passe reste due
                     print("ameesh auditor tick: fallback not sent: %s" % exc,
                           file=sys.stderr)

@@ -679,7 +679,9 @@ class PgTest(PgTestCase):
                     "AMEESH_ALERT_ORCHESTRATORS")
 
     def setUp(self):
-        self.db.execute("TRUNCATE work_items, commitments, work_packages CASCADE")
+        self.db.execute(
+            "TRUNCATE work_items, work_creation_gate, commitments,"
+            " work_packages CASCADE")
         self.now = time.time()
 
     def unbound(self, **extra):

@@ -1353,9 +1353,17 @@ def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
             api.note_release_blocked(host, owner=owner)
         return None
     api.note_release_blocked(host, owner=owner)
+    # #8553 (B de cx2): a declared lending host proves its guest shell and
+    # jobs from its own reading; the storage gate also applies that proof when
+    # a reading carries the measure, even if this host is not declared.
+    interface, _origin = host_idle.runs_interface(cfg, canons, host)
+    guest_lending = interface in (host_idle.RUNS_GUEST, host_idle.RUNS_LENDING)
     try:
         row = api.drain(host, actor=actor, automatic=True, close_claims=True,
-                        critical=host_lifecycle.critical_names(cfg, db))
+                        critical=host_lifecycle.critical_names(cfg, db),
+                        guest_lending=guest_lending,
+                        guest_evidence_age_s=host_lifecycle.staleness_s(
+                            getattr(cfg, 'resource_interval', None)))
     except Exception:
         return None
     controls[host] = row

@@ -899,8 +899,19 @@ def ci_start(cfg, db, policy, host, provider):
             or (fresh or {}).get('release_epoch')
             != (control or {}).get('release_epoch')):
         return 'CI control changed'
-    row = storage.of(db).host_lifecycle.drain(
-        host, actor='vm-adapter', automatic=True, close_claims=True)
+    try:
+        # #8553 (B de cx2): a CI target publishes no host reading and is not
+        # returned through an agent reconciliation: its rest proof is the CI
+        # queue, and a guest job killed by the stop is a lost job, not a
+        # return raced by its work. The gate still applies its lender proof
+        # when a reading of this host carries `guest_jobs`; the declared
+        # lending flag is left to the paths that do have that reading.
+        row = storage.of(db).host_lifecycle.drain(
+            host, actor='vm-adapter', automatic=True, close_claims=True)
+    except host_lifecycle.GuestDrainDeferred:
+        # #8553: a guest job holds the host; no new one is admitted until the
+        # next tick retries the drain.
+        return 'guest job running'
     if row is None:
         return 'drain refused'
     if row['mode'] != 'draining' or row['claims_open']:

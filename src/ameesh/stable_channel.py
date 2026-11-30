@@ -25,6 +25,13 @@ idempotency key of the weekly tick.
 The repository is public: the first stable tag of a project is a public
 publication and needs a signed owner decision (`--decision`, option
 `publish`); afterwards the release tick publishes each week without a gesture.
+
+#9603: the channel is open once the remote carries a `stable/*` tag. That
+shared fact, not a per-host flag, makes the elected release host publish the
+week: `release.projects.<project>.stable_channel` only lets a host open the
+series (report `awaiting-decision`). A due week still missing `ALERT_AFTER_S`
+after `D(W)` on an open channel is reported once (`watch`), never skipped
+silently.
 """
 from __future__ import annotations
 
@@ -55,6 +62,13 @@ FIRST_SCOPE = "stable-channel:%s@%s"
 #: the release tick runs every minute: a week already published, or still
 #: awaiting the first decision, is re-read from the remote at most this often
 RECHECK_S = 3600.0
+#: #9603: a due week of an open channel still unpublished this long after
+#: `D(W)` is reported to the release recipients, once per week and host
+#: (recorded only once a recipient got it)
+ALERT_AFTER_S = 3600.0
+#: the tick results under which the due week needs nothing more (a carried
+#: week is published like a designated one)
+SETTLED = ("not-due", "published", "designated", "carried", "closed", "awaiting-decision")
 #: the fields of a manifest, all required (nullable ones may be null)
 FIELDS = ("schema", "channel", "project", "week", "designated_at", "version", "tag",
           "tag_object", "commit", "repository", "release_url", "carried", "previous",
@@ -436,14 +450,21 @@ def _seen(cfg, project) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _remember(cfg, project, week: str, result: str, now: float) -> None:
+def _remember(cfg, project, week: str, result: str, now: float, **extra) -> None:
+    state = {key: value for key, value in _seen(cfg, project).items()
+             if key in ("open", "alerted")}
+    state.update({"week": week, "result": result, "at": now}, **extra)
+    _write(cfg, project, state)
+
+
+def _write(cfg, project, state: dict) -> None:
     path = _state_path(cfg, project)
     if not path:
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     temporary = path + ".tmp"
     with open(temporary, "w", encoding="utf-8") as stream:
-        json.dump({"week": week, "result": result, "at": now}, stream)
+        json.dump(state, stream)
     os.replace(temporary, path)
 
 
@@ -458,16 +479,25 @@ def tick(cfg, db, project, *, now: float, rules=None, decision: int | None = Non
     week, _ = due
     seen = _seen(cfg, project)
     if (not dry_run and decision is None and seen.get("week") == week
-            and seen.get("result") in ("published", "awaiting-decision")
+            and seen.get("result") in ("published", "awaiting-decision", "closed")
             and 0 <= now - float(seen.get("at") or 0) < RECHECK_S):
         return {"result": seen["result"], "week": week, "cached": True}
     weeks = remote_weeks(project.repo, project.remote)
+    if weeks and not seen.get("open") and not dry_run:
+        # #9603: known open before any publication here, so a failing first
+        # publication on a newly elected host is still alerted by `watch`
+        _write(cfg, project, dict(seen, open=True))
     if week in weeks:
-        _remember(cfg, project, week, "published", now)
+        _remember(cfg, project, week, "published", now, open=True)
         return {"result": "published", "week": week}
     known = {w: fetch_week(project.repo, project.remote, w) for w in weeks[-1:]}
     previous = previous_of(known, week)
     if previous is None and not dry_run:
+        if decision is None and not getattr(project, "stable_channel", False):
+            # #9603: no stable published and this host may not open the
+            # series; another host's local flag never changes this reading
+            _remember(cfg, project, week, "closed", now, open=False)
+            return {"result": "closed", "week": week}
         if decision is None:
             # the weekly tick never opens the series: a human-gated gesture does
             _remember(cfg, project, week, "awaiting-decision", now)
@@ -483,7 +513,59 @@ def tick(cfg, db, project, *, now: float, rules=None, decision: int | None = Non
     if report["result"] == "none" or dry_run:
         return report
     report["tag"] = publish(project, report["manifest"])
-    _remember(cfg, project, week, "published", now)
+    _remember(cfg, project, week, "published", now, open=True)
+    return report
+
+
+def watch(cfg, db, project, *, now: float, rules=None) -> dict:
+    """#9603: the release tick's stable step, run for every semver project.
+
+    Never raises: a failure is the report's `error`. A due week still not
+    published `ALERT_AFTER_S` after `D(W)` is mailed to the release
+    recipients once per week, so a missed stable is never silent. Only a
+    fresh successful remote reading (this week, under `RECHECK_S`) proves a
+    channel closed: an unknown or stale state is alerted, not presumed closed. The
+    week is marked alerted only once a recipient got the message."""
+    try:
+        if rules is None:
+            rules, _ = rc.compiled_rules(cfg, project.name)
+        report = tick(cfg, db, project, now=now, rules=rules)
+    except Exception as exc:  # the stable step never undoes the cutoff
+        report = {"result": "error", "error": str(exc)}
+    if report.get("result") in SETTLED or rules is None:
+        return report
+    try:
+        due = current_week(rules, now)
+    except Exception:
+        return report
+    if due is None:
+        return report
+    week, designated = due
+    report.setdefault("week", week)
+    seen = _seen(cfg, project)
+    flagged = getattr(project, "stable_channel", False)
+    # only a fresh closed reading of this week proves the channel closed: an
+    # older one may predate an opening by another host
+    closed = (seen.get("open") is False and seen.get("week") == week
+              and 0 <= now - float(seen.get("at") or 0) < RECHECK_S)
+    if (now - designated < ALERT_AFTER_S or seen.get("alerted") == week
+            or (not flagged and closed)):
+        return report
+    unknown = not flagged and not seen.get("open")
+    body = ("Canal stable %s : la stable de %s n'est pas publiée %d min après "
+            "D(%s) (%s) : %s.%s Diagnostic : ameesh release stable designate --project %s ; "
+            "une fois la cause corrigée, le tic publie au passage suivant."
+            % (project.name, week, int((now - designated) // 60), week,
+               iso(designated, rules), report.get("error") or report.get("result"),
+               " Canal ouvert ou non : inconnu, aucune lecture récente du distant sur cet hôte."
+               if unknown else "", project.name))
+    payload = {"kind": "stable.missing", "project": project.name, "week": week,
+               "designated_at": iso(designated, rules), "result": report.get("result"),
+               "error": report.get("error"), "channel": "unknown" if unknown else "open",
+               "host": str(getattr(cfg, "host", "") or "")}
+    report["alert"] = rc.send_report(cfg, db, project, body, payload, urgent=True)
+    if any(report["alert"].values()):
+        _write(cfg, project, dict(seen, alerted=week))
     return report
 
 

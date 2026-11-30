@@ -492,6 +492,11 @@ FERMEES = {
 #: L232b (0417) : l'état interne du contrôleur de release reste hors contrat,
 #: sauf `host_release_fences.host`, lu par `ameesh_host_gate_state` (l.314).
 HORS_CONTRAT = {
+    # #8553 (0619) : baux des jobs invités et marqueur « drain en attente »,
+    # état interne du client offload et du drain ; aucun GRANT ajouté.
+    "guest_admissions": {"host", "token", "admitted_at", "renewed_at",
+                         "expires_at", "released_at"},
+    "guest_drain_requests": {"host", "actor", "requested_at", "expires_at"},
     # #8507 : état interne de couverture des releases, non exposé au superviseur.
     "release_progress": {"project", "role", "target", "target_head", "cutoff_head",
                          "published_head", "landing_sha", "unpublished", "observed_at",
@@ -518,6 +523,14 @@ HORS_CONTRAT = {
     "integration_train_requalifications": {
         "id", "project", "pin", "gate", "reviews", "lot", "requester",
         "requested_at", "state", "resolved_at", "resolved_by", "error"},
+    # #9569 : dernier relevé sain de la file et gel de la création. État
+    # interne de la porte de création, lu par les passes de découpage, la
+    # veille GitHub et `ameesh work creation-gate` ; fermé aux deux rôles
+    # superviseur, aucun GRANT ajouté.
+    "work_creation_gate": {
+        "scope", "max_id", "item_count", "observed_at", "frozen_at",
+        "frozen_max_id", "frozen_count", "reason", "alerted_at", "lifted_at",
+        "lifted_by"},
     # #7694 (0597) : identité d'un hôte enfant porté par un pod (nom logique,
     # pod Kubernetes, template, parent, tenant, UID, TTL). État de
     # provisionnement écrit par le pourvoyeur (P4), jamais un contenu de

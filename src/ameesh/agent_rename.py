@@ -116,6 +116,11 @@ KEPT = (
     # who raised or resolved it. Nothing looks a row up by these spellings
     # (the identity is app, type, key), so a rename leaves them as written.
     "app_alerts.recipient", "app_alerts.raised_by", "app_alerts.resolved_by",
+    # #8553 (0619): the pending drain's `actor` is the dated attribution of
+    # the deferred drain (the row lives 10 min, refreshed by each retry and
+    # deleted when the drain proceeds). Nothing looks it up by this spelling
+    # (the key is the host), so a rename leaves it as written.
+    "guest_drain_requests.actor",
     # #7066: the spelling is bound by the owner's signature. A renamed agent
     # needs a fresh decision; rewriting this index must not widen authority.
     "account_turn_exceptions.agent",
@@ -180,6 +185,12 @@ KEPT = (
     "standing_approvals.approver", "standing_approvals.registered_by",
     "standing_approvals.revoked_by", "turn_cost_corrections.actor",
     "work_module_milestones.actor",
+    # #9569 (0618): who lifted the creation freeze, validated by
+    # `work.corrector` at the time of the gesture — dated audit evidence like
+    # `work_module_milestones.actor`, never an identity link. Nothing looks a
+    # gate up by this spelling, and a rename must not rewrite the history of
+    # who lift an incident.
+    "work_creation_gate.lifted_by",
 ) + dev_tables.KEPT
 
 #: Noms de colonnes qui peuvent désigner une identité d'agent quelque part

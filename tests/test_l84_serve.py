@@ -86,6 +86,7 @@ class DefencesTest(ServerMixin, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="l84-")
         cfg = type("Cfg", (), {"approve_url": "https://approve.example",
+                               "state_dir": self.tmp,
                                "threads_dir": os.path.join(self.tmp, "fils"),
                                "threads_root": os.path.join(self.tmp, "fils")})()
         self.reads = []

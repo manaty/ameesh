@@ -114,7 +114,7 @@ class PlanTest(unittest.TestCase):
 
 class ProjectSnapshotTest(PgTestCase):
     def setUp(self):
-        self.db.execute("TRUNCATE work_items CASCADE")
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
         self.a = work.add(self.db, title="evolution", app="acme")["id"]
         self.b = work.add(self.db, title="bug", type="bug", app="acme")["id"]
 

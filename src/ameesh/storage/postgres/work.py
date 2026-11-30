@@ -805,6 +805,13 @@ class WorkItems(interface.WorkItems):
                 if duplicate:
                     raise DbError("reference %s is already carried by lot #%d"
                                   % (issue_ref, int(duplicate[0]["id"])))
+            # #9569 : une chute brutale de `work_items` est un incident, pas
+            # une file vide. La porte commune est relue dans la transaction
+            # d'écriture, sous `FOR SHARE` : une passe qui gèle (`FOR UPDATE`)
+            # attend ce commit, et cette création voit l'état gelé. Après les
+            # relectures d'idempotence : rendre un lot existant ne crée rien.
+            from ... import creation_gate
+            creation_gate.assert_clear(tx)
             behind = (WorkItems(tx)._pending(assignee, None)
                       if queued_note is not None and assignee and type != "follow-up" else None)
             if behind is not None:
