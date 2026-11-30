@@ -1153,7 +1153,11 @@ def _guest_shells(proc_root: str) -> int | None:
     without PID 1 (`hidepid`, a container's own namespace), or an entry that
     cannot be read, may hide a shell: with no shell found it is None, never a
     zero; a positive count is kept because it already proves the runs
-    non-zero."""
+    non-zero. An entry gone between the listing and its read (ENOENT, ESRCH)
+    is a process that exited, not one hidden (#8563: the processes a finished
+    job leaves made the reading unknown on ameesh-agents-3, so the automatic
+    drain never saw its zero); a shell that exited is no longer a live job,
+    and its orphan slice stays counted by [`_populated_job_slices`]."""
     try:
         entries = os.listdir(proc_root)
     except OSError:
@@ -1167,6 +1171,8 @@ def _guest_shells(proc_root: str) -> int | None:
         try:
             with open(os.path.join(proc_root, pid, "cmdline"), "rb") as fh:
                 line = fh.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # #8563: exited since the listing
         except OSError:
             unreadable = True
             continue
