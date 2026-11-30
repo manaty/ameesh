@@ -232,6 +232,17 @@ class HostLifecycle(interface.HostLifecycle):
             (host, agent))
         return bool(rows and rows[0]["claims_open"])
 
+    def return_probe(self, host):
+        """#8552 : la sonde admise seule par un retour prises fermées.
+
+        La colonne n'est servie que tant que la fenêtre est vivante : le
+        trigger 0552 la vide dès que le mode quitte `returning` ou que les
+        prises rouvrent, et la condition ici ne rend jamais un nom périmé."""
+        rows = self.db.query(
+            "SELECT return_probe FROM host_lifecycle WHERE host=%s "
+            "AND mode='returning' AND NOT claims_open", (host,))
+        return rows[0]["return_probe"] if rows else None
+
     def drain(self, host, *, actor, duration=None, critical=(), automatic=False,
               close_claims=False, force_short_reason=None, force_reason=None):
         if not isinstance(automatic, bool):

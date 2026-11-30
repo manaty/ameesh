@@ -904,17 +904,22 @@ secret ne va dans le canon. `nexlink-ci-1` garde son `ci-autoscale`, hors de
 ce lot. L'auteur n'a exécuté aucun arrêt réel : le premier cycle se valide
 avec le bureau (§10).
 
-## Mode veille de la base (#8420, #8459, #8029)
+## Mode veille de la base (#8420, #8459, #8029, #8554/#8557)
 
 Les VM `ameesh-agents-1` et `-2` portent les deux standbys synchrones du hub
 (deploy/serveur/replication/README.md, « Mode veille »). Avant d'arrêter la
 première, la liste synchrone du hub doit être vidée, sinon chaque `COMMIT`
 attendrait un standby éteint. Une cible qui porte une réplique se déclare
-ainsi dans l'enrôlement :
+ainsi dans l'enrôlement. Dans `enrollment.example.json`, `replica-host` est un
+nom de documentation ; en réel, le nom porté par les argv est celui de la
+cible dans `noeuds.conf` (`ameesh-agents-1`) et l'enveloppeur est installé
+pour ce nom :
 
 - `"replica": true`, avec `standby_enter_argv` et `standby_exit_argv`
-  (commandes fixes et absolues, comme les autres) ; sans `replica: true`,
-  ces deux clés sont refusées ;
+  (commandes fixes et absolues, comme les autres) ; les deux argv portent le
+  nom de la réplique dans `noeuds.conf` (`… ameesh-mode-veille entrer
+  ameesh-agents-1`, `… sortir ameesh-agents-1`) ; sans `replica: true`, ces
+  deux clés sont refusées ;
 - `standby_timeout_s` au niveau de l'enrôlement, obligatoire dès qu'une
   cible est une réplique (entre `io_timeout_s` et 90 s : la transaction du
   tick est sous `idle_in_transaction_session_timeout = 120 s`, la borne garde
@@ -926,7 +931,13 @@ Comportement du worker :
    `standby_enter_argv` s'exécute : avant de poser l'intention d'arrêt, puis
    à nouveau juste avant `halt_argv`. Une sortie non nulle (ou le délai)
    donne `standby enter refused` : ni intention d'arrêt, ni arrêt. Le tick
-   suivant rejoue (le script est idempotent). Si l'intention était déjà posée,
+   suivant rejoue (le script est idempotent). Avec `entrer --pour <nom>`
+   (#8557), le script ne touche à rien si l'autre candidate synchrone est en
+   flux, rattrapée et non marquée partante (`ANY 1` reste satisfait) ; sinon
+   il vide la liste sans attendre les tours du mesh. Le nom est validé contre
+   `noeuds.conf` (candidate synchrone) : un nom inconnu est refusé, l'arrêt
+   n'a pas lieu.
+   Si l'intention était déjà posée,
    la borne `halt_deadline_s` court et son alerte `halt_deadline` nomme
    l'hôte, sans arrêt. L'intention d'entrée est écrite **avant** l'appel
    externe dans la ligne de contrôle de la réplique
@@ -937,40 +948,79 @@ Comportement du worker :
    les cibles `replica` sont revenues (portes ouvertes, ou retour de la
    génération courante terminé). Sinon il attend le retour de l'autre
    (`ready; standby exit waits for the other replica`). Sinon il lance
-   `standby_exit_argv` (`mode-veille.sh sortir`, sans effet hors veille).
+   `standby_exit_argv` (`mode-veille.sh sortir --pour <nom>` ; hors veille, ce
+   geste ne touche pas la liste mais exige quand même sa réplique). Ce
+   `sortir --pour <nom>` attend **cette** réplique (en flux et rattrapée) :
+   c'est la confirmation de son retour, et il n'efface que sa marque de
+   partante. Les marques des autres répliques restent tant que leur propre
+   `sortir --pour` ne les a pas confirmées — B peut encore s'arrêter quand A
+   revient, et effacer sa marque ferait croire à une nouvelle entrée de A que
+   B est disponible (B de revue #8557). Si la réplique n'est pas encore
+   rattrapée, le `sortir` échoue sans rien changer d'autre : la liste reste
+   vide si la veille est active (sinon elle est déjà rétablie), et la marque
+   comme la dette de sortie restent pour le rejeu. De même, si l'effacement de
+   sa marque échoue (écriture des marques), le `sortir` échoue : la liste reste
+   vide en veille, la marque et la dette de sortie sont conservées, et le
+   worker rejoue (B de revue #8557).
 3. **Échec de la sortie : alerte et reprise.** Le retour n'est jamais défait.
    Le journal du worker porte
    `ready; standby exit failed (synchronous list left empty)` (ou
    `inactive; …` au rejeu), un événement `vm.standby_exit_failed` (hôte,
-   génération, époque) est écrit **une fois par épisode**, et
+   génération, époque) est écrit **une fois par hôte et par épisode**, et
    `host_release.alerts` lève `host_release_standby_exit_failed` : visible
    dans `ameesh alerts` et adressée aux agents comme les autres alertes de
    sortie d'hôte. La liste reste vide : état sûr, durabilité dégradée. Le
    worker rejoue `sortir` à chaque tick tant que la dette
-   (`standby_exit_failed_at`) est enregistrée ; un succès efface la dette de
-   toutes les répliques et l'alerte. L'opérateur peut aussi rejouer
-   `mode-veille.sh sortir` après `etat.sh`.
+   (`standby_exit_failed_at`) est enregistrée ; un succès n'efface que la
+   dette de **son** hôte et son alerte. La dette de l'autre réplique n'est
+   jamais effacée par ce succès : sa marque resterait sinon sans rejeu (B de
+   revue #8557), chaque réplique reste due jusqu'à son propre `sortir
+   --pour` réussi. L'opérateur peut aussi rejouer `mode-veille.sh sortir
+   --pour <nom>` après `etat.sh`.
 
 Commande opérateur. `mode-veille.sh` tourne en root sur le hub, et ses
 attentes (`ATTENTE_TOURS` 600 s, `ATTENTE_REVEIL` 900 s) dépassent la borne
 du worker. Les argv pointent donc sur un enveloppeur fixe, root:root 0755,
-qui raccourcit ces attentes sous `standby_timeout_s`. Le worker rejoue à
-chaque tick, et un processus tué au délai ne passe pas par le retour arrière
-du script. Exemple, sur le hub :
+qui raccourcit ces attentes sous `standby_timeout_s` et ne sert que **sa**
+réplique. Le verrou du hub n'est pas attendu par défaut : deux entrées
+concurrentes (les deux répliques) se sérialisent, et celle qui trouve le
+verrou tenu rend non nul tout de suite — le worker rejoue au tick suivant,
+sans consommer `standby_timeout_s` en attente. Le worker rejoue à chaque
+tick, et un processus tué au délai ne passe pas par le retour arrière du
+script. Exemple, sur le hub, pour `ameesh-agents-1` (#8554) :
 
 ```bash
 #!/bin/bash
-# /usr/local/sbin/ameesh-mode-veille (entrer|sortir)
+# /usr/local/sbin/ameesh-mode-veille (entrer <nom> | sortir <nom>)
 set -euo pipefail
-case ${1:-} in entrer | sortir) ;; *) exit 2 ;; esac
-export AMEESH_REPLICATION_ATTENTE_TOURS=40 AMEESH_REPLICATION_ATTENTE_REVEIL=40
-exec /opt/ameesh/src/deploy/serveur/replication/mode-veille.sh "$1" \
-  --raison "vm-adapter #8029"
+[[ $# -eq 2 ]] || exit 2
+verbe=$1 hote=$2
+case $verbe in entrer | sortir) ;; *) exit 2 ;; esac
+[[ $hote =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || exit 2
+# Un enveloppeur par réplique : il ne sert que SON nom, et le sudoers
+# n'autorise que ces deux argv exacts.
+[[ $hote == ameesh-agents-1 ]] || exit 2
+export AMEESH_REPLICATION_ATTENTE_TOURS=40 \
+  AMEESH_REPLICATION_ATTENTE_REVEIL=40
+exec /opt/ameesh/src/deploy/serveur/replication/mode-veille.sh "$verbe" \
+  --pour "$hote" --raison "vm-adapter #8029 #8554"
 ```
 
-Une règle sudoers n'autorise que ces deux argv au compte du worker. Si le
-contrôleur n'est pas le hub, l'enveloppeur est une commande SSH forcée vers le
-hub, du même modèle que `vm-commande.py`. Aucun secret ne passe en argument.
+Une règle sudoers n'autorise que ces deux argv exacts au compte du worker,
+sans joker :
+
+```bash
+vm-veille ALL=(root) NOPASSWD:NOSETENV: \
+  /usr/local/sbin/ameesh-mode-veille entrer ameesh-agents-1, \
+  /usr/local/sbin/ameesh-mode-veille sortir ameesh-agents-1
+```
+
+Un second enveloppeur (ou une ligne par réplique) est nécessaire pour
+`ameesh-agents-2` ; l'enveloppeur ne doit jamais accepter un nom arbitraire.
+Si le contrôleur n'est pas le hub, la commande forcée SSH n'accepte elle
+aussi que `entrer <nom>`/`sortir <nom>` : `SSH_ORIGINAL_COMMAND` est comparé
+aux deux chaînes exactes de la cible, puis le verbe et le nom sont transmis à
+l'enveloppeur sans shell. Aucun secret ne passe en argument.
 
 **Préalable avant tout essai réel (bureau).** Vérifier l'état réel de la
 réplication (EP8, #6860 livré, adoption #6959 en attente) avec
@@ -982,7 +1032,7 @@ lot livre le code et ses témoins, sans essai réel.
 Limite : un retour qui rouvre les portes sans le worker
 (`ameesh host undrain`) ne termine pas la requête `busy` de la génération ;
 `replicas_back` attend donc encore cette réplique et le rejeu de `sortir`
-reste à la main (`mode-veille.sh sortir` après `etat.sh`).
+reste à la main (`mode-veille.sh sortir --pour <nom>` après `etat.sh`).
 
 ## Contrôle et retour arrière
 

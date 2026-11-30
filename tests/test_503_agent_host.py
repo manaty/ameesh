@@ -836,6 +836,37 @@ class AgentHostTest(unittest.TestCase):
         self.assertIn('contrôles verts', p.stdout)
 
     @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_controler_accepts_the_automatic_roadmap_sleep(self):
+        """#9573 : une pause auto file-decoupage (#3256 §2.3) est un état sain.
+
+        Le préflight staging ne doit pas dire l'hôte non vérifié pour un agent
+        endormi par une feuille de route épuisée ; le venv reste prouvé et le
+        contrôle conclut vert."""
+        (self.state / 'pause-dev9').write_text('')
+        (self.state / 'motif-dev9').write_text(
+            'roadmap: épuisée nexlink (#3256 §2.3)')
+        p = self.run_vm('controler', 'expired', agents=[self.agents[0]])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('MainPID vivant sur le venv courant', p.stdout)
+        self.assertIn('sommeil automatique (feuille de route épuisée)', p.stdout)
+        self.assertIn('hôte vérifié', p.stdout)
+        self.assertNotIn('non vérifiée', p.stdout)
+        self.assertIn('contrôles verts', p.stdout)
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_controler_still_names_a_real_operator_pause(self):
+        """#9573 témoin : une vraie pause opérateur reste non vérifiée, même
+        quand son texte ressemble au sommeil sans la sentinelle complète."""
+        (self.state / 'pause-dev9').write_text('')
+        (self.state / 'motif-dev9').write_text(
+            'roadmap: épuisée nexlink sans la sentinelle')
+        p = self.run_vm('controler', 'expired', agents=[self.agents[0]])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('WARNING dev9: non vérifiée : pause opérateur', p.stdout)
+        self.assertNotIn('sommeil automatique', p.stdout)
+        self.assertIn('contrôles verts', p.stdout)
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
     def test_controler_refuse_un_runner_reste_sur_l_ancien_venv(self):
         """#3311, panne d'agents-2 : venv-courant à jour, exécuteur vivant sur
         l'ancien venv — l'hôte n'est pas sain et le dit."""
@@ -1693,6 +1724,23 @@ class AgentHostTest(unittest.TestCase):
                       p.stdout)
         self.assertIn('WARNING: 1 persona(s) non vérifiée(s) : pause opérateur',
                       p.stdout)
+
+    def test_restart_accepts_the_automatic_roadmap_sleep(self):
+        """#9573 : un agent endormi par la feuille de route épuisée est
+        redémarré sans être déclaré non vérifié ; le sommeil n'est pas une
+        pause opérateur."""
+        (self.state / 'pause-dev9').write_text('')
+        (self.state / 'motif-dev9').write_text(
+            'roadmap: épuisée nexlink (#3256 §2.3)')
+        p = self.run_vm('redemarrer', 'stale-lease',
+                        agents=[self.agents[0]])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('--user start ameesh-runner-agent@dev9.service', self.starts())
+        self.assertIn('dev9 : redémarré (était idle) — sommeil automatique '
+                      '(feuille de route épuisée), aucun tour à reprendre',
+                      p.stdout)
+        self.assertNotIn('non vérifiée', p.stdout)
+        self.assertNotIn('pause opérateur', p.stdout)
 
     def test_restart_still_fails_a_lost_lease_without_a_pause(self):
         """#7717 témoin (2) : sans pause lisible, un bail non repris reste un

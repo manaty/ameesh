@@ -63,12 +63,19 @@ charger_noeud_local "$nom"
 
 log "retour arrière de la réplication sur $NOM_LOCAL ($HOTE_LOCAL)"
 
-# 1. Configuration : le fragment du lot, son marqueur de veille (#8027) et
-#    son bloc pg_hba. Le reste de pg_hba.conf et de conf.d est intact (bloc
-#    marqué, fichier dédié).
-if [[ -e $VEILLE_ETAT ]]; then
-  retirer_mode_veille
-  log "marqueur de veille retiré : $VEILLE_ETAT"
+# 1. Configuration : le fragment du lot, son marqueur de veille (#8027), ses
+#    marques de partantes et son verrou (#8557), puis son bloc pg_hba. Le
+#    reste de pg_hba.conf et de conf.d est intact (bloc marqué, fichier
+#    dédié).
+for fichier in "$VEILLE_ETAT" "$MARQUES_PARTANTS"; do
+  if [[ -e $fichier ]]; then
+    rm -f -- "$fichier"
+    log "marqueur de veille retiré : $fichier"
+  fi
+done
+if [[ -e $VEILLE_ETAT.lock ]]; then
+  rm -f -- "$VEILLE_ETAT.lock"
+  log "verrou de veille retiré : $VEILLE_ETAT.lock"
 fi
 if [[ -f $CONF_FRAGMENT ]]; then
   rm -f -- "$CONF_FRAGMENT"
