@@ -20,6 +20,13 @@ Postgres suites, builds) run on a VM through `ameesh offload run`. Design:
 | `profiles/*.json` | what a job gets before its command: dependency cache, variables, hooks (`/etc/ameesh-guest/profiles/`) |
 | `ci-runners.sh`, `ameesh-guest-ci@.service`, `ci-runner-gate.py` | lot #1256: GitHub Actions runners of the guest, for a temporary loan of CI capacity from another project's VM; `--prepare` installs `ci-runner-gate.py` as the unit's `ExecStart`, so the runner obeys the guard's gate; plan and gates in [`PILOT-ci-nexlink.md`](PILOT-ci-nexlink.md) |
 
+> #8553: the client and the guest shell roll out independently. The client
+> now requires the lender-enforced guest lease (`run --lease-ttl`, renewed on
+> the SSH session); an old shell refuses the run and the client falls back
+> locally, so no unsupervised guest job starts. Re-run `install.sh` on a
+> lending host (it replaces `/usr/local/lib/ameesh-guest/ameesh-offload-shell`)
+> before its next offload to get the guest capacity back.
+
 ## Owner's steps
 
 1. Attach a dedicated volume and mount it on `/srv/ameesh-guest` (study

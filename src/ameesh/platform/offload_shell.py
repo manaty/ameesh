@@ -41,8 +41,11 @@ Each job runs:
   setup, hooks (scopes `ameesh-job-<id>-<phase>`), the command (scope
   `ameesh-job-<id>`) and the job's containers (`--cgroup-parent
   $OFFLOAD_SLICE`) share that cap, and the slice is killed at the end;
-* supervised in every phase: cancel, SSH session loss, gate and one deadline
-  for the whole job (from its slot) end setup, hooks and command alike;
+* supervised in every phase: cancel, SSH session loss, gate, one deadline
+  for the whole job (from its slot) and the guest lease (#8553 B of cx2: the
+  client renews `--lease-ttl` on the session's stdin; without a renewal the
+  shell stops the job itself, so a suspended client never leaves one behind)
+  end setup, hooks and command alike;
 * with a private TMPDIR inside the job directory, removed at the end;
 * without XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS for the command and the
   setup (the client's code), and under a seccomp filter that refuses
@@ -104,6 +107,14 @@ RESERVED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP",
 #: setup), which could start a unit outside the job's slice through it
 BUS_ENV = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 POLL_S = 1.0
+#: #8553 B (cx2): the client renews its guest lease on the run's session;
+#: without a renewal for this long the shell stops the job itself. This is
+#: the lender-side enforcement a suspended (SIGSTOP) client cannot provide:
+#: it neither renews nor cancels, but the job must never outlive the mesh
+#: lease. Bounded so a client cannot ask for a watchdog longer than the
+#: lease TTL the mesh grants (90 s): the shell kills the job first.
+LEASE_TTL_MIN_S = 2
+LEASE_TTL_MAX_S = 60
 #: after a phase, or the job, ends: how long its pipes are still relayed
 #: (their last output) before being closed
 DRAIN_S = 2.0
@@ -1137,6 +1148,8 @@ class Job:
         # set from the slot on (`set_limit`): waiting in the queue is no timeout
         self.deadline = float("inf")
         self.limit = int(cfg["max_job_seconds"])
+        # #8553 B (cx2): the guest lease the lender enforces (see _Lease).
+        self.lease: _Lease | None = None
         self.stop: dict = {}
         self.proc: subprocess.Popen | None = None
         self.executor = executor or make_executor(cfg, job_id)
@@ -1165,13 +1178,19 @@ class Job:
             self.stop.setdefault("outcome", "cancelled")
             self.stop.setdefault("reason", "SSH session closed")
         if not self.stop:
-            st, drain_at, why = gate_state(self.cfg, now)
-            if st == "stopped" or (st == "draining" and drain_at is not None
-                                   and now >= drain_at):
-                self.stop.update(outcome="stopped",
-                                 reason="host %s%s" % (st, ": " + why if why else ""))
-            elif now >= self.deadline:
-                self.stop.update(outcome="timeout", reason="over %d s" % self.limit)
+            if self.lease is not None and self.lease.expired():
+                # #8553 B (cx2): the client is suspended or gone; the mesh
+                # lease is about to expire, so the lender stops the job now.
+                self.stop.update(outcome="cancelled",
+                                 reason="guest lease not renewed")
+            else:
+                st, drain_at, why = gate_state(self.cfg, now)
+                if st == "stopped" or (st == "draining" and drain_at is not None
+                                       and now >= drain_at):
+                    self.stop.update(outcome="stopped",
+                                     reason="host %s%s" % (st, ": " + why if why else ""))
+                elif now >= self.deadline:
+                    self.stop.update(outcome="timeout", reason="over %d s" % self.limit)
         return self.stop
 
     def should_stop(self) -> str:
@@ -1365,7 +1384,7 @@ def parse_run(args: list[str]) -> dict:
     if len(head) < 2 or not argv:
         raise Refused("usage: run <repo> <commit> [options] -- <command...>")
     req = {"repo": head[0], "commit": head[1], "profile": "default", "cwd": "",
-           "timeout": None, "env": {}, "argv": argv}
+           "timeout": None, "env": {}, "argv": argv, "lease_ttl": None}
     i = 2
     while i < len(head):
         opt = head[i]
@@ -1381,6 +1400,17 @@ def parse_run(args: list[str]) -> dict:
             req["cwd"] = "" if norm == "." else norm
         elif opt == "--timeout":
             req["timeout"] = int(val)
+        elif opt == "--lease-ttl":
+            # #8553 B (cx2): the lender enforces the lease itself. Bounded:
+            # the mesh grants 90 s, so the shell must stop the job before it.
+            try:
+                ttl = int(val)
+            except ValueError:
+                raise Refused("run: --lease-ttl must be a whole number of seconds") from None
+            if not LEASE_TTL_MIN_S <= ttl <= LEASE_TTL_MAX_S:
+                raise Refused("run: --lease-ttl must be %d..%d seconds"
+                              % (LEASE_TTL_MIN_S, LEASE_TTL_MAX_S))
+            req["lease_ttl"] = ttl
         elif opt == "--env":
             if not ENV_RE.match(val):
                 raise Refused("run: invalid --env %r" % val)
@@ -1393,6 +1423,11 @@ def parse_run(args: list[str]) -> dict:
         i += 2
     if not SHA_RE.match(req["commit"]):
         raise Refused("invalid commit id %r" % req["commit"])
+    if req["lease_ttl"] is None:
+        # A run without a lease cannot be stopped when its client is
+        # suspended: an old client must fall back, never run unprotected.
+        raise Refused("run: --lease-ttl is required (client too old: the "
+                      "lender cannot stop an unsupervised guest job)")
     return req
 
 
@@ -1410,8 +1445,49 @@ def _journal_abandoned(cfg: dict, job_id: str, req: dict, started: float,
                    "reason": reason, "exit": None})
 
 
+class _Lease:
+    """#8553 B (cx2): the guest lease the lender enforces.
+
+    It starts when the request is received, not when the job finally exists:
+    the shell may spend a while pruning orphans or building the checkout, and
+    a client suspended in that window must not get a job. A live client keeps
+    it alive with `renew` lines on the session's stdin; the watcher starts
+    before those slow steps so a buffered renewal counts too."""
+
+    def __init__(self, ttl: float, *, since: float):
+        self.ttl = float(ttl)
+        self.deadline = since + self.ttl
+
+    def extend(self) -> None:
+        self.deadline = time.monotonic() + self.ttl
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+
+def _watch_lease(lease: _Lease) -> None:
+    """#8553 B (cx2): the client's renewals on the run's stdin.
+
+    One `renew` line pushes the shell's lease deadline back. EOF only ends the
+    watch: a session that really died reparents the shell or closes its
+    streams (`Job.session_gone`), and the deadline still fires if the client
+    closed its stdin but stayed alive — the job is never left unsupervised."""
+    stream = sys.stdin
+    if stream is None:
+        return
+    try:
+        for line in stream:
+            if line.strip() == "renew":
+                lease.extend()
+    except (OSError, ValueError):
+        return
+
+
 def cmd_run(cfg: dict, args: list[str]) -> int:
     started = time.time()
+    # #8553: the watchdog's clock; the guest lease starts at the request's
+    # receipt, not when the job finally exists (setup included).
+    started_mono = time.monotonic()
     job_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime(started)) + "-" + secrets.token_hex(3)
     result = {"job": job_id, "outcome": "error", "exit": None}
     try:
@@ -1420,6 +1496,12 @@ def cmd_run(cfg: dict, args: list[str]) -> int:
         result.update(outcome="refused", reason=str(exc))
         emit_result(result)
         return 2
+    # #8553 B (cx2): the lender's lease starts now and the watcher too, so a
+    # client suspended during the slow steps below is caught, while a live
+    # client's buffered renewals still extend it.
+    lease = _Lease(req["lease_ttl"], since=started_mono)
+    threading.Thread(target=_watch_lease, args=(lease,), daemon=True,
+                     name="guest-lease").start()
     if SESSION_PARENT is not None and os.getppid() != SESSION_PARENT:
         # the session died while the request was on its way (idle client,
         # slow startup): no client is left to receive a result or to cancel,
@@ -1480,6 +1562,9 @@ def cmd_run(cfg: dict, args: list[str]) -> int:
     _write_meta(meta_path, meta)
     emit("job", job_id)
     job = Job(cfg, job_id, job_dir, executor=executor, ssh_parent=SESSION_PARENT)
+    # #8553 B (cx2): the lender enforces the guest lease itself (watcher
+    # started at the request's receipt); the job only reads its deadline.
+    job.lease = lease
 
     def on_signal(signum, _frame):
         # the SSH session went away (SIGHUP), or `cancel` (SIGTERM)

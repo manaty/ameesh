@@ -462,7 +462,7 @@ class RunTest(OffloadBase):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 rc = offload_shell.cmd_run(
-                    cfg, ["acme-widget", "a" * 40, "--", "true"])
+                    cfg, ["acme-widget", "a" * 40, "--lease-ttl", "60", "--", "true"])
         finally:
             offload_shell.SESSION_PARENT = previous
         self.assertEqual(rc, 130)
@@ -689,9 +689,9 @@ class FallbackTest(OffloadBase):
                 with open(fake, "w") as fh:
                     fh.write(textwrap.dedent('''\
                         #!/bin/sh
-                        cat >/dev/null
                         case "$*" in *"run "*)
                           printf '%%s\\n' '%s%s session' '%s%s result %s' >&2;;
+                          *) cat >/dev/null;;
                         esac
                         ''' % (offload_shell.PREFIX, nonce, offload_shell.PREFIX, nonce,
                                json.dumps(result))))
@@ -824,10 +824,10 @@ class FallbackTest(OffloadBase):
         with open(fake, "w") as fh:
             fh.write(textwrap.dedent('''\
                 #!/bin/sh
-                cat >/dev/null
                 case "$*" in *"run "*)
                   printf '%%s\\n' '%s%s session' '%s%s result %s' >&2
                   exec sleep 300;;
+                  *) cat >/dev/null;;
                 esac
                 ''' % (offload_shell.PREFIX, nonce, offload_shell.PREFIX, nonce,
                        json.dumps(result))))
@@ -975,7 +975,7 @@ class ShellTest(OffloadBase):
         self.assertEqual(result["outcome"], "error")  # never refused: no local rerun
         self.assertIn("mac", result)
         # the same command, alone on its streams, reaches the job checks
-        self.assertEqual(self.shell("run acme-widget %s -- true" % ("0" * 40)).returncode, 2)
+        self.assertEqual(self.shell("run acme-widget %s --lease-ttl 60 -- true" % ("0" * 40)).returncode, 2)
         # a shared file on a stream (here /dev/null, open in many processes)
         # is no session stream
         res = subprocess.run([sys.executable, "-m", "ameesh.platform.offload_shell",
@@ -988,7 +988,7 @@ class ShellTest(OffloadBase):
         # r6 on #213: a job (same UID) makes the mirror a partial clone whose
         # promisor's uploadpack is a command; a cat-file of a missing object
         # by the shell would lazily fetch, so run it
-        missing = "run acme-widget %s -- true" % ("1" * 40)
+        missing = "run acme-widget %s --lease-ttl 60 -- true" % ("1" * 40)
         self.assertEqual(self.shell(missing).returncode, 2)  # creates the mirror
         mirror = os.path.join(self.vm, "mirrors", "acme-widget.git")
         source = os.path.join(self.tmp, "source.git")
@@ -1018,7 +1018,7 @@ class ShellTest(OffloadBase):
         sha = "a" * 40
         res = self.shell("run repo %s --cwd ../.. -- true" % sha)
         self.assertIn(b"inside the repository", res.stderr)
-        res = self.shell("run repo %s --profile ../x -- true" % sha)
+        res = self.shell("run repo %s --lease-ttl 60 --profile ../x -- true" % sha)
         self.assertIn(b"unknown commit", res.stderr)  # unknown commit first: nothing runs
         self.assertIn(b"invalid job id", self.shell("status ../x").stderr)
 

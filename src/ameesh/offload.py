@@ -57,6 +57,15 @@ marker that refuses every new admission (the running jobs finish); a forced
 drain revokes the leases and each client cancels its job at its next renewal.
 Several guest jobs share the host's slots.
 
+A suspended client can neither renew its lease nor cancel its job (#8553 B of
+cx2), so the lender enforces the lease itself: the client passes
+[`GUEST_WATCHDOG_S`] to the guest shell and sends it a `renew` line on the
+run's session every [`GUEST_RENEW_S`]. Without one the shell stops the job on
+its own, before the mesh lease can expire — a drain that sees no live lease
+therefore never starts under a job that still runs. A guest shell that does
+not know the option refuses the run (the client falls back locally): an
+unprotected guest job is never started.
+
 `--timeout` bounds the guest job from its slot; it does not bound the
 client's wait for a slot, the transport or the snapshot. `--wait-timeout`
 bounds that whole local wait (snapshot construction and push included): at
@@ -98,6 +107,12 @@ LIFECYCLE_CONNECT_TIMEOUT_S = 3.0
 #: #8553: a guest lease expires this long after its last renewal; a drain
 #: waits for it, never for a database session.
 GUEST_LEASE_TTL_S = 90.0
+#: #8553 B (cx2): the lender enforces the lease itself. The client renews
+#: this watchdog on the run's SSH session (`renew` lines, see
+#: [`_LeaseBeat`]); without one the guest shell stops the job. It must expire
+#: well before the mesh lease ([`GUEST_LEASE_TTL_S`]) so a suspended client
+#: (which can neither renew nor cancel) leaves no job under a drain.
+GUEST_WATCHDOG_S = 45.0
 #: #8553: the client renews its lease at this interval (one short connection
 #: each time, no session held through the job).
 GUEST_RENEW_S = 5.0
@@ -568,11 +583,54 @@ def push(remote: Remote, top: str, repo: str, snap: str, *,
                            % (sent.returncode, sent.stderr.decode(errors="replace").strip()))
 
 
+class _LeaseBeat:
+    """#8553 B (cx2): the client's side of the lender-enforced guest lease.
+
+    One `renew` line on the run's stdin every [`GUEST_RENEW_S`] pushes back
+    the guest shell's watchdog. The line carries nothing: the SSH session
+    authenticates the client and the shell only counts renewals. A client
+    that stops beating (suspended, frozen, killed) is caught by the shell,
+    which stops the job before the mesh lease expires — a frozen client
+    cannot cancel its own job, so this is the only side that can.
+    """
+
+    def __init__(self, proc: subprocess.Popen, interval: float = GUEST_RENEW_S):
+        self.proc = proc
+        self.interval = max(0.1, float(interval))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="guest-lease-beat")
+
+    def start(self) -> "_LeaseBeat":
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.proc.stdin.write(b"renew\n")
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                return
+            if self._stop.wait(self.interval):
+                return
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+
 def run_remote(remote: Remote, words: list[str], *,
                deadline: float | None = None,
                wait_budget: float = 0.0,
                guard=None,
-               job_state: dict | None = None) -> tuple[int, dict | None, str | None]:
+               job_state: dict | None = None,
+               lease_ttl: float = 0.0) -> tuple[int, dict | None, str | None]:
     """Runs `run …` on the VM: stdout passes through, stderr too except the
     protocol lines. Returns (ssh exit code, result object or None, job id
     or None).
@@ -586,7 +644,16 @@ def run_remote(remote: Remote, words: list[str], *,
     shares the parsed job id with it. When `guard.lost` turns true, the job is
     cancelled and reported as `guard-lost` — the caller never reruns it
     locally.
+
+    `lease_ttl` (#8553 B of cx2) is the lender-side watchdog: the VM shell
+    receives it in `words` and renews it from this session's stdin
+    ([`_LeaseBeat`]). A lost guard before the session starts means no job at
+    all: a lease that could not be kept must never start a run.
     """
+    if guard is not None and getattr(guard, "lost", False):
+        return 0, {"outcome": "guard-lost", "job": None,
+                   "reason": "guest lease lost before the job started (%s)"
+                             % (getattr(guard, "lost_reason", "") or "unproven")}, None
     # the command's stderr shares the stream: only lines tagged with the
     # session's nonce are protocol, a look-alike printed by the command is
     # relayed as output and never taken for a result. The VM shell draws the
@@ -595,7 +662,9 @@ def run_remote(remote: Remote, words: list[str], *,
     # result carries an HMAC keyed by the nonce: a result line that fails it
     # is no result either
     proc = subprocess.Popen(remote.argv(*words),
-                            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                            stdin=subprocess.PIPE if lease_ttl else subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    beat = _LeaseBeat(proc).start() if lease_ttl else None
     state: dict = {"job": None, "result": None, "timed_out": False}
 
     def relay() -> None:
@@ -690,6 +759,11 @@ def run_remote(remote: Remote, words: list[str], *,
         rc = finish(RESULT_GRACE_S)
         reader.join(timeout=5)
         return rc, state["result"] or {"outcome": "cancelled", "job": state["job"]}, state["job"]
+    finally:
+        # #8553: the watchdog lines stop with the session; closing stdin here
+        # is only cleanup (the shell ignores EOF and keeps its own deadline).
+        if beat is not None:
+            beat.stop()
     reader.join(timeout=5)
     result = state["result"]
     if state["timed_out"]:
@@ -771,6 +845,10 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
         words += ["--timeout", str(opts["timeout"])]
     for item in opts["env"]:
         words += ["--env", item]
+    # #8553 B (cx2): the lender stops the job itself when the client stops
+    # renewing this watchdog (a suspended client cannot cancel). It is shorter
+    # than the mesh lease below, so the drain only finds a dead job.
+    words += ["--lease-ttl", str(int(GUEST_WATCHDOG_S))]
     # #8553: the first read above is only an early refusal. The deciding one
     # is the guest admission: a pending drain or a closed row refuses, else a
     # lease is recorded and renewed through the job; a drain proceeds only
@@ -787,7 +865,8 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
             rc, result, job = run_remote(remote, words + ["--"] + argv,
                                          deadline=deadline,
                                          wait_budget=opts["wait_timeout"],
-                                         guard=admission, job_state=job_state)
+                                         guard=admission, job_state=job_state,
+                                         lease_ttl=GUEST_WATCHDOG_S)
     if refused:
         if refused.startswith(LIFECYCLE_UNREADABLE):
             return fall_back("refused on %s: host %s (%s)"

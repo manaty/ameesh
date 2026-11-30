@@ -18,7 +18,9 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,6 +32,7 @@ from ameesh import db as db_mod
 from ameesh import host_lifecycle, offload, platform, prevalidation
 from ameesh import prevalidation_calls as calls
 from ameesh import storage
+from ameesh.platform import offload_shell
 
 from tests.test_4304_paquet_poussee_precoce import paquet_auto as auto
 from tests.test_l159b_offload import AMEESH, OffloadBase
@@ -66,6 +69,33 @@ class GuestRefusalTest(unittest.TestCase):
                 host_lifecycle.guest_refusal(
                     {"mode": "available", "claims_open": True, key: "idle-drained"}),
                 "idle-drained")
+
+
+class LeaseWatchdogTest(unittest.TestCase):
+    """#8553 B (cx2) : l'échéance du bail est appliquée par le prêteur ; elle
+    doit tomber avant l'expiration du bail de la base."""
+
+    def test_the_watchdog_expires_before_the_mesh_lease(self):
+        self.assertLess(offload_shell.LEASE_TTL_MAX_S, offload.GUEST_LEASE_TTL_S)
+        self.assertLessEqual(offload.GUEST_WATCHDOG_S,
+                             offload_shell.LEASE_TTL_MAX_S)
+        self.assertLess(offload.GUEST_WATCHDOG_S + offload.GUEST_RENEW_S,
+                        offload.GUEST_LEASE_TTL_S)
+
+    def test_a_run_without_a_lease_is_refused(self):
+        with self.assertRaises(offload_shell.Refused) as caught:
+            offload_shell.parse_run(["repo", "a" * 40, "--", "true"])
+        self.assertIn("--lease-ttl", str(caught.exception))
+
+    def test_the_lease_is_bounded(self):
+        for ttl in (offload_shell.LEASE_TTL_MIN_S - 1,
+                    offload_shell.LEASE_TTL_MAX_S + 1):
+            with self.assertRaises(offload_shell.Refused):
+                offload_shell.parse_run(
+                    ["repo", "a" * 40, "--lease-ttl", str(ttl), "--", "true"])
+        req = offload_shell.parse_run(
+            ["repo", "a" * 40, "--lease-ttl", "45", "--", "true"])
+        self.assertEqual(req["lease_ttl"], 45)
 
 
 class LifecycleReadTest(unittest.TestCase):
@@ -925,6 +955,72 @@ class OffloadCliWitnessTest(_LeaseBench):
         self.assertIn("cancelled", outcomes, outcomes)
 
 
+@unittest.skipUnless(platform.is_linux(),
+                     "offload : le côté VM est Linux seulement (L68)")
+class GuestWatchdogWitnessTest(_LeaseBench):
+    """#8553 B (cx2) : un client suspendu (SIGSTOP) ne peut ni renouveler son
+    bail ni annuler son job. Le prêteur arrête le job lui-même, avant
+    l'expiration du bail ; le drain ne passe donc qu'après un arrêt effectif.
+    """
+
+    HOST = "l8553-watchdog"
+
+    def setUp(self):
+        super().setUp()
+        self.box = OffloadBase("run")
+        self.box.setUp()
+        self.addCleanup(self.box.doCleanups)
+
+    def client(self):
+        # le vrai client, avec des fenêtres courtes pour que le témoin tienne
+        # en secondes : même chemin de code que le CLI.
+        script = (
+            "import sys\n"
+            "from ameesh import offload\n"
+            "offload.GUEST_LEASE_TTL_S = 4.0\n"
+            "offload.GUEST_WATCHDOG_S = 2.0\n"
+            "offload.GUEST_RENEW_S = 0.2\n"
+            "sys.exit(offload.main(['run', '--host', %r, '--fallback', 'none',"
+            " '--', 'sh', '-c', 'sleep 60']))\n" % self.HOST)
+        env = self.box.env(self.HOST)
+        env["AMEESH_SCHEMA"] = self.schema
+        return subprocess.Popen([sys.executable, "-c", script],
+                                cwd=self.box.repo, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+
+    def stop_client(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+    def test_a_suspended_client_job_is_stopped_before_the_drain(self):
+        proc = self.client()
+        self.addCleanup(self.stop_client, proc)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not self.box.running_jobs():
+            time.sleep(0.1)
+        self.assertTrue(self.box.running_jobs(), "le job invité n'a pas démarré")
+        self.assertEqual(self.live_leases(), 1)
+        # suspension du client : plus de renouvellement du bail ni du
+        # watchdog de session ; sa session SSH et le job vivent encore.
+        os.kill(proc.pid, signal.SIGSTOP)
+        entry = self.box.wait_for_journal_entry(timeout=15.0)
+        self.assertIsNotNone(entry, "le prêteur n'a pas arrêté le job suspendu")
+        self.assertEqual(entry["outcome"], "cancelled", entry)
+        self.assertIn("lease not renewed", entry["reason"])
+        self.assertEqual(self.box.running_jobs(), [])
+        # le bail de la base expire après l'arrêt effectif : le drain passe.
+        deadline = time.monotonic() + 15.0
+        while self.live_leases() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.live_leases(), 0)
+        self.assertEqual(self.api.drain(self.HOST, actor="test")["mode"], "draining")
+
+
 class RunRemoteGuardTest(unittest.TestCase):
     """#8553 cx2 : le job est annulé quand son admission est perdue."""
 
@@ -962,11 +1058,13 @@ class RunRemoteGuardTest(unittest.TestCase):
                 "j1", timeout=offload.GUEST_CANCEL_TIMEOUT_S)
 
     def test_a_result_that_arrived_first_stands(self):
-        # le job a fini avant la perte : son résultat n'est pas réécrit
+        # le job a fini avant la perte : son résultat n'est pas réécrit. Le
+        # bail est perdu pendant que le résultat est déjà lu (une perte
+        # *avant* le départ ne lance aucun job depuis #49311).
         guard = offload._GuestAdmission("vm")
         guard.admitted = True
-        guard._last_ok = time.monotonic() - offload.GUEST_UNPROVEN_S - 1
-        self.assertTrue(guard.lost)
+        guard._last_ok = time.monotonic()
+        self.assertFalse(guard.lost)
         nonce = "0123456789abcdef" * 2
         result_doc = {"outcome": "done", "exit": 0, "job": "j1"}
         result_doc["mac"] = offload.result_mac(nonce, result_doc)
@@ -978,11 +1076,35 @@ class RunRemoteGuardTest(unittest.TestCase):
             with open(script, "w") as fh:
                 fh.write("#!/bin/sh\n" + "".join(
                     "printf '%%s\\n' %s >&2\n" % shlex.quote(line)
-                    for line in lines))
+                    for line in lines) + "sleep 0.3\n")
             os.chmod(script, 0o755)
             remote = mock.Mock()
             remote.host = "vm"
             remote.argv.return_value = ["/bin/sh", script]
+
+            def lose():
+                time.sleep(0.05)
+                guard._lost = True
+
+            threading.Thread(target=lose, daemon=True).start()
             _rc, result, _job = offload.run_remote(
                 remote, ["run"], guard=guard, job_state={})
         self.assertEqual(result["outcome"], "done")
+
+    def test_a_lease_lost_before_the_start_starts_no_job(self):
+        # #49311 : le client a été suspendu après l'admission ; au réveil, le
+        # bail est perdu et le job ne doit pas démarrer du tout.
+        guard = offload._GuestAdmission("vm")
+        guard.admitted = True
+        guard._last_ok = time.monotonic() - offload.GUEST_UNPROVEN_S - 1
+        self.assertTrue(guard.lost)
+        remote = mock.Mock()
+        remote.host = "vm"
+        remote.cancel = mock.Mock()
+        _rc, result, job = offload.run_remote(
+            remote, ["run"], guard=guard, job_state={})
+        self.assertIsNone(job)
+        self.assertEqual(result["outcome"], "guard-lost")
+        self.assertIn("before the job started", result["reason"])
+        remote.argv.assert_not_called()
+        remote.cancel.assert_not_called()

@@ -118,7 +118,14 @@ def _guest_gate(tx, host, *, actor, force):
     overlapping guest jobs cannot starve the drain. A forced drain
     (`force_reason`) does not wait: it revokes the live leases, and each
     client cancels its job on the VM at its next renewal. A host already
-    draining or lost stays idempotent (no admission since)."""
+    draining or lost stays idempotent (no admission since).
+
+    An expired lease no longer holds the host because the lender stops the
+    job itself before the expiry (#8553 B of cx2): the guest shell enforces a
+    shorter watchdog renewed on the run's session (the client's
+    `GUEST_WATCHDOG_S`), so a suspended client — which cannot renew nor
+    cancel — leaves no running job. An old shell refuses the run instead of
+    starting an unsupervised one."""
     from ...host_lifecycle import GUEST_DRAIN_PENDING_S
 
     old = tx.query("SELECT mode FROM host_lifecycle WHERE host=%s", (host,))
