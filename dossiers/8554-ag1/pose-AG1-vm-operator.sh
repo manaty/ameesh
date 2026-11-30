@@ -441,18 +441,21 @@ set -euo pipefail; OPS=$1; N=/opt/ameesh/src/deploy/serveur/ameesh-bg-peer.sh; I
 ORIG="$(printf '%s\n%s' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 5432 -j ACCEPT' '-A BG-IN -j DROP')"
 umask 077; install -d -m 700 "$OPS"; cp -p "$I" "$OPS/ameesh-bg-peer.sh.avant"; iptables -w 5 -S BG-IN > "$OPS/bg-in-avant.txt"
 # v3.14 (avis cx2 B) : la restauration est PROUVÉE (service actif, BG-IN d'origine, pair BG) ; sinon ALERTE distincte.
-defait() { echo "$1 : restauration de l'état d'origine" >&2; rm -f "$F"; install -m 0755 -o root -g root "$OPS/ameesh-bg-peer.sh.avant" "$I"
-  local ok=1; systemctl restart ameesh-bg-peer.service || ok=0
+# v3.15 (avis cx2) : chaque geste de restauration est capturé (jamais de sortie errexit sans verdict).
+defait() { set +e; echo "$1 : restauration de l'état d'origine" >&2; local ok=1
+  rm -f "$F" || ok=0; [ ! -e "$F" ] || ok=0
+  install -m 0755 -o root -g root "$OPS/ameesh-bg-peer.sh.avant" "$I" && cmp -s "$OPS/ameesh-bg-peer.sh.avant" "$I" || ok=0
+  systemctl restart ameesh-bg-peer.service || ok=0
   [ "$(systemctl is-active ameesh-bg-peer.service)" = active ] || ok=0
   [ "$(iptables -w 5 -S BG-IN 2>/dev/null | tail -n +2)" = "$ORIG" ] || ok=0
   wg show wg0 allowed-ips | grep -q '10.77.0.6/32' || ok=0
   if [ $ok = 1 ]; then echo "restauration PROUVÉE : service actif, BG-IN d'origine, pair BG présent" >&2; exit 1; fi
   echo "ALERTE : restauration NON prouvée (service/BG-IN/pair) — état hub à lire : $I status ; reçus $OPS" >&2; exit 3; }
-install -m 0755 -o root -g root "$N" "$I"; cmp -s "$N" "$I" || defait "copie du script différente"
-install -m 0644 -o root -g root /dev/null "$F"
+{ install -m 0755 -o root -g root "$N" "$I" && cmp -s "$N" "$I"; } || defait "installation du script"
+install -m 0644 -o root -g root /dev/null "$F" || defait "pose du drapeau"
 systemctl restart ameesh-bg-peer.service || defait "restart ameesh-bg-peer"
 [ "$(iptables -w 5 -S BG-IN | tail -n +2)" = "$(printf '%s\n%s\n%s' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 5432 -j ACCEPT' '-A BG-IN -d 10.77.0.1/32 -p tcp -m tcp --dport 22 -j ACCEPT' '-A BG-IN -j DROP')" ] || defait "BG-IN inattendue"
-"$I" status | head -2
+"$I" status 2>&1 | head -2 || true
 wg show wg0 allowed-ips | grep -q '10.77.0.6/32' || defait "pair BG absent après relance"
 echo "H0 posé ($OPS)"
 EOS
