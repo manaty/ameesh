@@ -28,13 +28,18 @@ Postgres suites, builds) run on a VM through `ameesh offload run`. Design:
 > before its next offload to get the guest capacity back.
 >
 > A drain also reads the lender's own reading: the same fresh sample must
-> count no live guest shell or job (`guest_jobs`) and carry the digest of the
-> installed shell (`guest_shell`), compared with this release's. Until the
-> host is updated, a drain of that host is deferred (no new guest job is
-> admitted meanwhile), or needs the operator's explicit `--force REASON`; an
-> old job already running keeps the count non-zero until it ends. The host's
-> runner must be recent enough to report both fields (it publishes the
-> reading; an old runner proves nothing).
+> count no live guest shell or job (`guest_jobs`) and prove that the installed
+> shell enforces the lease — its exact digest (`guest_shell`) or a
+> `SHELL_PROTOCOL` at least `LEASE_PROTOCOL` (`guest_shell_protocol`). A shell
+> from a neighbouring release that still speaks the lease protocol is
+> therefore tolerated: a staggered deployment no longer holds the return of a
+> lender with no guest job until every host is reinstalled byte for byte. A
+> shell from before the lease (protocol absent or lower), a live job or an
+> unprovable reading still defers the drain (no new guest job is admitted
+> meanwhile), or needs the operator's explicit `--force REASON`. The deferral
+> reason is stored in the pending marker (`ameesh host status`) and journaled
+> as `host.drain_deferred` when it changes. The host's runner must be recent
+> enough to report the reading; an old runner proves nothing.
 
 ## Owner's steps
 

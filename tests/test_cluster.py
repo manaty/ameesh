@@ -494,9 +494,11 @@ FERMEES = {
 HORS_CONTRAT = {
     # #8553 (0619) : baux des jobs invités et marqueur « drain en attente »,
     # état interne du client offload et du drain ; aucun GRANT ajouté.
+    # #9585 (0620) : `reason` porte le motif du différé, lu par `host status`.
     "guest_admissions": {"host", "token", "admitted_at", "renewed_at",
                          "expires_at", "released_at"},
-    "guest_drain_requests": {"host", "actor", "requested_at", "expires_at"},
+    "guest_drain_requests": {"host", "actor", "requested_at", "expires_at",
+                             "reason"},
     # #8507 : état interne de couverture des releases, non exposé au superviseur.
     "release_progress": {"project", "role", "target", "target_head", "cutoff_head",
                          "published_head", "landing_sha", "unpublished", "observed_at",

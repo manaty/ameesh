@@ -5510,6 +5510,7 @@
     "finish_transition",
     "get",
     "guest_admit",
+    "guest_drain",
     "guest_release",
     "guest_renew",
     "listing",
