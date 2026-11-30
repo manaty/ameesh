@@ -2380,17 +2380,59 @@ class AgentWorker(threading.Thread):
         et la bascule reste due : `continuity` la fait après `VM-PROBE-ACK`.
 
         Seul le tour marqué par `_pick` pendant la fenêtre est concerné : un
-        tour déjà choisi avant l'ouverture de la fenêtre garde son cours.
+        tour déjà choisi avant l'ouverture de la fenêtre garde son cours. Le
+        marqueur fait foi (#9572) : la fenêtre n'est pas relue ici, car un
+        accusé ou une réouverture des prises entre `_pick` et le tour ferait
+        reprendre la session sous le nouveau compte, que L224 écarterait
+        avec le résumé de la rotation.
         """
         if not spec.get("probe_window") or self.runner.dry_run:
             return False
-        if not self.current_session() or not self.probe_return_window():
+        if not self.current_session():
             return False
         if account_turn.session_harness(self) != harness:
             return True
         if compte is None or compte is account_turn.INVALID:
             return False
         return not account_turn.session_on(self, compte)
+
+    #: #9572 : la mesure de la session de la persona, que le tour de sonde
+    #: sans session ne doit ni compter ni remplacer (rotation, plafond de
+    #: contexte, base ``R_session``).
+    _PROBE_SESSION_MEASURES = (
+        "session_turns", "session_tokens",
+        "last_turn_context", "last_turn_context_session",
+        "last_turn_reread", "last_turn_reread_session",
+        "last_turn_main_reread", "last_turn_subagent_reread",
+        "_context_session_id", "_context_session_reread",
+        "_context_session_quality", "_context_session_reasons",
+        "_context_session_lost")
+
+    def _probe_session_set_aside(self) -> None:
+        """#9572 : met de côté la mesure de la session avant le tour de sonde
+        sans session ; le tour éphémère n'est pas un tour de cette session."""
+        self._probe_sessionless = True
+        # La mesure gardée par un exécuteur relancé, lue avant d'être mise de
+        # côté : sinon sa restauration effacerait `LAST_CONTEXT_STATE`.
+        self._restore_last_context()
+        self._probe_session_measures = {
+            nom: getattr(self, nom, None) for nom in self._PROBE_SESSION_MEASURES}
+
+    def _probe_session_restore(self) -> None:
+        """#9572 : rend la mesure mise de côté par `_probe_session_set_aside`,
+        et la garde de rotation de l'exécuteur (`LAST_CONTEXT_STATE`)."""
+        self._probe_sessionless = False
+        mesures = getattr(self, "_probe_session_measures", None)
+        self._probe_session_measures = None
+        if not mesures:
+            return
+        for nom, valeur in mesures.items():
+            setattr(self, nom, valeur)
+        try:
+            self._keep_last_context()
+        except Exception as exc:  # noqa: BLE001 — mesure seulement
+            log_async("[%s] context measure not kept after the probe turn (%s)"
+                      % (self.name, " ".join(str(exc).split())[:160]))
 
     def peek(self) -> bool:
         agent = registry.get(self.db, self.name)
@@ -10395,7 +10437,7 @@ class AgentWorker(threading.Thread):
                     ok = self._run_turn_sous_battement(spec)
                     return ok
             finally:
-                self._probe_sessionless = False
+                self._probe_session_restore()
                 self._finish_move_turn(ok)
                 # Le document ne survit à aucun retour du tour (#2894).
                 self._purge_turn_context()
@@ -10493,7 +10535,7 @@ class AgentWorker(threading.Thread):
         #: #8552 : faux par défaut ; posé par le tour de sonde qui doit
         #: laisser intacte la session d'une bascule en attente. Remis ici
         #: pour un appel direct au banc, sans le `finally` de `_run_turn`.
-        self._probe_sessionless = False
+        self._probe_session_restore()
         if spec.get("lot_switch_failed"):
             registry.restore_prompt(self.db, self.name, self.runner.runner_id, self.epoch)
             return False
@@ -10571,7 +10613,7 @@ class AgentWorker(threading.Thread):
             # est inconnue, L224 l'écarterait), ni l'oublier. Tour sans
             # session : le fichier et le registre restent ceux de la persona,
             # et `continuity` fera la rotation avec son résumé après l'accusé.
-            self._probe_sessionless = True
+            self._probe_session_set_aside()
             # Le marqueur du tour de sonde nommera le nouveau compte : figer
             # d'abord le compte de la session, sinon `_session_account` le
             # relirait du flux et la rotation suivante partirait du mauvais

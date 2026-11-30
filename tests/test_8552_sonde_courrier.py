@@ -15,6 +15,7 @@ courrier actif déposé avant le nonce, retour réussi.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -244,6 +245,60 @@ class ProbeTurnSelectionTest(ProbeMailBase):
             rotate.assert_called_once()
         self.assertIn(ordinary, self.unread_ids())
 
+    def accounts(self):
+        comptes = []
+        for nom in ('primaire', 'secondaire'):
+            chemin = os.path.join(self.tmp, 'compte-' + nom)
+            os.makedirs(chemin, mode=0o700, exist_ok=True)
+            with open(os.path.join(chemin, '.credentials.json'), 'w',
+                      encoding='utf-8'):
+                pass
+            comptes.append(accounts.Profile(harness='claude', name=nom,
+                                            path=chemin,
+                                            check_credentials=False))
+        return comptes
+
+    @contextlib.contextmanager
+    def pending_switch(self, worker, *, turn_account='secondaire'):
+        """La session `sess-1` de la persona vit sous `primaire` ; son
+        stockage connaît l'id, celui de `secondaire` ne le connaît pas. Le
+        tour part sous `turn_account` (#8552, bascule non portable)."""
+        comptes = self.accounts()
+        primaire = comptes[0]
+        registry.set_session(self.db, PROBE, 'sess-1', 'primaire',
+                             harness='claude', cwd=worker.agent['cwd'])
+        worker.write_session_file('sess-1')
+        worker.agent = registry.get(self.db, PROBE)
+        dossier = os.path.join(reprise.session_root('claude', primaire.home()),
+                               'probe')
+        os.makedirs(dossier, exist_ok=True)
+        with open(os.path.join(dossier, 'sess-1.jsonl'), 'w',
+                  encoding='utf-8') as fh:
+            fh.write('{}\n')
+        env = {
+            'AMEESH_BIN_DIR': FAKEBIN,
+            'AMEESH_TEST_LOG': self.turns_log,
+            # le stockage est ici réel : c'est lui qui ferait écarter la
+            # session si le tour de sonde reprenait l'id sous `secondaire`
+            'AMEESH_SESSION_STORE_CHECK': '1',
+            'AMEESH_TEST_NEW_SESSION': 'sess-sonde',
+        }
+        tour = {c.name: c for c in comptes}[turn_account]
+        with mock.patch('ameesh.account_turn.accounts.profiles',
+                        return_value=comptes), \
+                mock.patch('ameesh.account_turn.for_turn', return_value=tour), \
+                mock.patch('ameesh.account_turn.accounts.session_portable',
+                           return_value=False), \
+                mock.patch.dict(os.environ, env, clear=False):
+            yield comptes
+
+    def assert_session_kept(self, worker):
+        self.assertNotIn('--resume', self.turns()[-1]['argv'])
+        self.assertEqual(registry.get(self.db, PROBE)['session_id'], 'sess-1')
+        self.assertEqual(registry.get(self.db, PROBE)['session_account'],
+                         'primaire')
+        self.assertEqual(worker.read_session_file(), 'sess-1')
+
     def test_the_probe_turn_keeps_the_session_a_pending_switch_must_rotate(self):
         # B auditeur (#8552) : le tour de sonde ne doit pas partir sous le
         # nouveau compte en reprenant un id inconnu de son stockage — L224
@@ -341,6 +396,58 @@ class ProbeTurnSelectionTest(ProbeMailBase):
                 self.assertIsNone(worker.pick())
                 rotate.assert_called_once()
         self.assertIn(ordinary, self.unread_ids())
+
+    def test_the_probe_turn_trusts_its_mark_when_the_window_closes(self):
+        # #9572 : l'accusé ou la réouverture des prises tombe entre `_pick`
+        # et le tour. Relire la fenêtre ferait reprendre `sess-1` sous
+        # `secondaire`, que L224 écarterait avec le résumé de rotation.
+        self.returning()
+        _runner, worker = self.worker()
+        probe = self.probe()
+        with self.pending_switch(worker):
+            spec = worker.pick()
+            self.assertEqual(spec['ids'], [probe])
+            self.open_claims()
+            self.assertTrue(worker.run_turn(spec))
+            self.assert_session_kept(worker)
+
+    def test_the_ephemeral_probe_turn_does_not_count_in_the_session(self):
+        # #9572 : le tour sans session n'est pas un tour de `sess-1` : ni
+        # compteurs de rotation, ni mesure de contexte remplacée.
+        self.returning()
+        _runner, worker = self.worker()
+        self.probe()
+        with self.pending_switch(worker):
+            spec = worker.pick()
+            worker.session_turns, worker.session_tokens = 4, 12345.0
+            worker.last_turn_context = 90000
+            worker.last_turn_context_session = 'sess-1'
+            self.assertTrue(worker.run_turn(spec))
+            self.assert_session_kept(worker)
+        self.assertEqual((worker.session_turns, worker.session_tokens),
+                         (4, 12345.0))
+        self.assertEqual((worker.last_turn_context,
+                          worker.last_turn_context_session),
+                         (90000, 'sess-1'))
+        self.assertFalse(worker._probe_sessionless)
+        # La garde de l'exécuteur relancé porte la même mesure.
+        from ameesh.runner import LAST_CONTEXT_STATE
+        self.assertEqual(worker._state_read(LAST_CONTEXT_STATE), '90000 sess-1')
+
+    def test_a_pending_harness_switch_keeps_the_session_too(self):
+        # #9572 (témoin harnais) : même compte, mais la session a tourné sous
+        # un autre harnais — le tour de sonde part sans elle, et le harnais
+        # noté de la session reste celui à résumer après l'accusé.
+        self.returning()
+        _runner, worker = self.worker()
+        self.probe()
+        with self.pending_switch(worker, turn_account='primaire'):
+            worker._state_note('session_harness', 'codex')
+            spec = worker.pick()
+            self.assertTrue(spec.get('probe_window'))
+            self.assertTrue(worker.run_turn(spec))
+            self.assert_session_kept(worker)
+        self.assertEqual(worker._state_read('session_harness'), 'codex')
 
     def test_the_read_is_the_named_probe_not_the_whole_host(self):
         self.returning()
