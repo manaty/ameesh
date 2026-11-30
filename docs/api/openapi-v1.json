@@ -2040,6 +2040,7 @@
               "turn.ended",
               "turn.stages",
               "turn.context",
+              "vmadapter.worker",
               "agent.updated",
               "agent.moved",
               "agent.attach",

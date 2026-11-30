@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+import contextlib
+import io
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from ameesh import alert_briefs, events, exploitation, notify, staging_watch, vm_adapter
+from tests.test_1323_actif import charger_actif
+
+
+NOW = 10000
+SHA = 'a' * 40
+
+
+def tick(**data):
+    return {'id': 10, 'ts': NOW, 'data': {
+        'host': 'controller', 'venv': 'venv-' + SHA[:12],
+        'running_venv': 'venv-' + SHA[:12], 'canon_ref': 'same', **data}}
+
+
+class WorkerDriftTest(unittest.TestCase):
+    def findings(self, evidence, **kwargs):
+        return staging_watch.vm_adapter_findings(
+            evidence, [{'id': 1, 'data': {'sha': SHA}}], 'same', now=NOW, **kwargs)
+
+    def test_event_type_passes_record_validation(self):
+        store = mock.Mock()
+        with mock.patch.object(events.storage, 'of', return_value=store):
+            events.record(mock.Mock(), vm_adapter.WORKER_TICK_EVENT, 'vm-adapter:worker')
+        self.assertIn(vm_adapter.WORKER_TICK_EVENT, events.TYPES)
+        store.events.record.assert_called_once()
+
+    def test_ahead_venv_prefix_with_real_git_history(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(['git', '-C', repo, *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            git('commit', '--allow-empty', '-m', 'staging')
+            old = git('rev-parse', 'HEAD')
+            git('commit', '--allow-empty', '-m', 'worker')
+            new = git('rev-parse', 'HEAD')
+            descends = staging_watch.vm_adapter_descends([repo])
+            evidence = tick(venv='venv-' + new[:12], running_venv='venv-' + new[:12])
+            self.assertEqual('rattrape', staging_watch.vm_adapter_status(
+                evidence, old, 'same', now=NOW, descends=descends)['state'])
+            self.assertFalse(descends(new, old[:12]))
+            self.assertFalse(descends(old, 'f' * 12))
+
+    def test_runtime_and_canon_drift_are_visible(self):
+        alert, = self.findings(tick(running_venv='venv-123456789abc', canon_ref='old'))
+        self.assertIn('123456789abc', alert['detail'])
+        self.assertIn('canon worker old, scanner same', alert['detail'])
+
+    def test_matching_versions_are_quiet(self):
+        self.assertEqual([], self.findings(tick()))
+
+    def test_symlink_update_does_not_hide_old_running_worker(self):
+        self.assertTrue(self.findings(tick(running_venv='venv-' + 'b' * 12)))
+
+    def test_old_installation_link_remains_a_debt(self):
+        self.assertTrue(self.findings(tick(venv='venv-' + 'b' * 12)))
+
+    def test_ahead_worker_needs_ancestry_proof(self):
+        evidence = tick(running_venv='venv-' + 'b' * 12)
+        self.assertTrue(self.findings(evidence, descends=lambda a, b: False))
+        check = mock.Mock(return_value=True)
+        self.assertEqual([], self.findings(evidence, descends=check))
+        check.assert_called_once_with(SHA, 'b' * 12)
+
+    def test_missing_stale_and_failed_ticks_alert(self):
+        stale = tick()
+        stale['ts'] = NOW - staging_watch.EXECUTOR_TICK_MAX_S - 1
+        for evidence in (None, stale, tick(failure='credentials: FileNotFoundError')):
+            with self.subTest(evidence=evidence):
+                self.assertTrue(self.findings(evidence))
+
+    def test_tick_records_results_and_runtime(self):
+        store = mock.Mock()
+        with mock.patch.object(vm_adapter.storage, 'of', return_value=store), \
+                mock.patch('ameesh.staging_executor.canon_commit', return_value='abc'), \
+                mock.patch.object(vm_adapter, 'RUNNING_VENV', 'venv-123'), \
+                mock.patch.object(vm_adapter.os.path, 'realpath', side_effect=lambda path: path):
+            vm_adapter.publish_worker_tick(mock.Mock(host='controller'), mock.Mock(),
+                                           {'vm': 'refused: busy'})
+        payload = store.events.record.call_args.args[3]
+        self.assertEqual({'vm': 'refused: busy'}, payload['results'])
+        self.assertEqual('abc', payload['canon_ref'])
+        self.assertEqual('venv-123', payload['running_venv'])
+        self.assertTrue(payload['version'])
+
+    def test_publication_failure_is_visible(self):
+        with mock.patch.object(vm_adapter.storage, 'of', side_effect=RuntimeError), \
+                mock.patch('ameesh.staging_executor.canon_commit', return_value='abc'), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            vm_adapter.publish_worker_tick(mock.Mock(), mock.Mock(), {})
+        self.assertIn('publication unavailable: RuntimeError', output.getvalue())
+
+    def test_failure_before_target_loop_is_published(self):
+        db = mock.Mock()
+        with mock.patch.object(vm_adapter.config, 'load', return_value=mock.Mock()), \
+                mock.patch.object(vm_adapter.db_mod, 'connect', return_value=db), \
+                mock.patch.object(vm_adapter, 'private_json', side_effect=FileNotFoundError), \
+                mock.patch.object(vm_adapter, 'publish_worker_tick') as publish, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, vm_adapter.main(['worker', '--enrollment', 'unused']))
+        self.assertEqual('enrollment: FileNotFoundError', publish.call_args.kwargs['failure'])
+        db.close.assert_called_once()
+
+    def test_each_staging_requests_catchup_once(self):
+        alert, = self.findings(None)
+        self.assertEqual(exploitation.alert_key(alert),
+                         exploitation.alert_key(dict(alert, since=NOW + 100)))
+        self.assertNotEqual(exploitation.alert_key(alert),
+                            exploitation.alert_key(dict(alert, sha='b' * 40)))
+
+    def test_optional_adapter_without_history_is_quiet(self):
+        store = mock.Mock()
+        store.events.recent_type.return_value = []
+        with mock.patch.object(staging_watch.storage, 'of', return_value=store), \
+                mock.patch.object(vm_adapter.Queue, 'observations', return_value=[]):
+            self.assertEqual([], staging_watch.vm_adapter_alerts(
+                mock.Mock(), cfg=mock.Mock(), now=NOW))
+
+    def test_alert_reaches_pilot_and_desk(self):
+        alert, = self.findings(tick(canon_ref='old'))
+        listing = [dict(name='pilot', chantier='tool', host='vm', lease_live=True),
+                   dict(name='desk', chantier=None, host='controller', lease_live=True)]
+        destinations = alert_briefs.briefs(alert, listing,
+            orchestrator_names=['pilot'], avatar_names=['desk'])
+        self.assertEqual({'pilot', 'desk'}, set(destinations))
+        self.assertIn('rattrapage', destinations['desk'])
+
+    def test_alert_is_registered_and_unreadable_evidence_keeps_it_open(self):
+        self.assertIn('vm_adapter_drift', exploitation.ALERT_TYPES)
+        self.assertIn('vm_adapter_drift', alert_briefs.BRIEFED_TYPES)
+        self.assertIn('vm_adapter_drift', notify.TYPE_LABELS)
+        alert, = self.findings(None)
+        self.assertTrue(exploitation._resolution_unobservable(
+            alert, ['vmadapter.worker'], mock.Mock()))
+
+    def test_unavailable_report_is_deferred(self):
+        actif = charger_actif()
+        with mock.patch.object(actif.db_mod, 'connect', side_effect=RuntimeError):
+            report = actif.rapport_worker(SHA)
+        self.assertEqual('reporte', report['state'])
+        self.assertIn('RuntimeError', report['detail'])
+
+    def test_report_connection_cleanup_cannot_block_staging(self):
+        actif = charger_actif()
+        db = mock.Mock()
+        db.close.side_effect = RuntimeError
+        with mock.patch.object(actif.db_mod, 'connect', return_value=db), \
+                mock.patch.object(staging_watch, 'vm_adapter_report',
+                                  return_value={'state': 'rattrape'}):
+            self.assertEqual('rattrape', actif.rapport_worker(SHA)['state'])
+
+    def test_report_is_shared_and_appears_in_staging_mail(self):
+        actif = charger_actif()
+        report = staging_watch.vm_adapter_status(tick(), SHA, 'same', now=NOW)
+        attestation = dict(sha=SHA, hotes={}, reportes={}, lots=[], journal='journal',
+                           vm_adapter=report)
+        self.assertEqual(report, actif.attestation_partagee(attestation)['vm_adapter'])
+        self.assertIn('RATTRAPE', actif.corps_courrier(attestation, 'proof'))
+        report['state'] = 'reporte'
+        self.assertIn('en retard, attend tag', actif.corps_courrier(attestation, 'proof'))
