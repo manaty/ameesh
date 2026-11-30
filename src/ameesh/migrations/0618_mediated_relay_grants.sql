@@ -1,0 +1,16 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- #9579: narrow bearer, never the executor session credential.
+set local lock_timeout = '5s';
+create table mediated_relay_grants (
+    token_sha256 text primary key check (token_sha256 ~ '^[0-9a-f]{64}$'),
+    executor_id text not null references executors(id) on delete cascade,
+    agent text not null,
+    lease_epoch bigint not null,
+    run_ref text not null,
+    tier text not null check (tier in ('plan', 'deepseek', 'api_key')),
+    policy_ref text not null,
+    expires_at timestamptz not null,
+    revoked_at timestamptz,
+    created_at timestamptz not null default clock_timestamp()
+);
+create index mediated_relay_grants_executor on mediated_relay_grants(executor_id);

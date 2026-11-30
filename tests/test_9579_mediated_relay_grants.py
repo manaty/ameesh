@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+from unittest import mock
+
+from ameesh import mediated_relay_grants as grants, relay
+from ameesh.mediated_executor import identity
+from ameesh.mediated_executor.interfaces import AuthError
+from ameesh.mediated_relay_policy import Policy
+from .support import PgTestCase
+
+
+class GrantsTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE executors CASCADE")
+        self.db.execute("INSERT INTO executors (id,mesh,host,public_key,thumbprint,enrolled_by) "
+                        "VALUES ('0123456789abcdef','ima','host','{}','thumb','human:test')")
+        self.db.execute("INSERT INTO agent_registry (name,host,status,lease_owner,lease_epoch,lease_expires_at) "
+                        "VALUES ('builder','host','running','exec:0123456789abcdef:host:1',7, "
+                        "clock_timestamp() + interval '10 minutes')")
+        self.session = identity.new_token('ams1.')
+        self.db.execute("INSERT INTO executor_tokens (token_sha256,kind,executor_id,agent,epoch,expires_at) "
+                        "VALUES (%s,'session','0123456789abcdef','builder',7, "
+                        "clock_timestamp() + interval '5 minutes')", (identity.sha256_hex(self.session),))
+
+    def grant(self, **kw):
+        args = dict(session_token=self.session, role='builder', run_ref='run-1',
+                    policies={'ima': Policy('sha256:example', ('plan', 'deepseek', 'api_key'), True)},
+                    base_urls={'api_key': 'https://relay.example'},
+                    has_deepseek_harness=False, available=lambda tier: True)
+        args.update(kw)
+        return grants.issue(self.db, **args)
+
+    def test_scoped_bearer_and_immediate_lease_and_executor_revocation(self):
+        # Scope has its own integration tests; keep the real L110 token and SQL here.
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            grant = self.grant()
+        self.assertNotIn(grant.turn_token, repr(grant))
+        self.assertEqual(grants.verify(self.db, grant.turn_token, tier='api_key').identity.turn, 'run-1')
+        with self.assertRaises(relay.TokenError):
+            grants.verify(self.db, grant.turn_token, tier='deepseek')
+        stored = self.db.query('SELECT token_sha256 FROM mediated_relay_grants')[0]['token_sha256']
+        self.assertEqual(stored, identity.sha256_hex(grant.turn_token))
+        self.db.execute("UPDATE agent_registry SET lease_epoch = 8 WHERE name = 'builder'")
+        with self.assertRaises(relay.TokenError):
+            grants.verify(self.db, grant.turn_token, tier='api_key')
+        self.db.execute("UPDATE agent_registry SET lease_epoch = 7 WHERE name = 'builder'")
+        self.db.execute("UPDATE executors SET revoked_at = clock_timestamp()")
+        with self.assertRaises(relay.TokenError):
+            grants.verify(self.db, grant.turn_token, tier='api_key')
+
+    def test_admission_role_and_revocation(self):
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value=set()):
+            with self.assertRaises(AuthError):
+                self.grant()
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            with self.assertRaises(AuthError):
+                self.grant(role='other')
+            grant = self.grant()
+        grants.revoke(self.db, grant.turn_token)
+        with self.assertRaises(relay.TokenError):
+            grants.verify(self.db, grant.turn_token, tier='api_key')
+        self.assertEqual(self.db.query('SELECT count(*) AS n FROM mediated_relay_grants')[0]['n'], 1)
+
+    def test_plan_is_disabled(self):
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            with self.assertRaises(AuthError):
+                self.grant(policies={'ima': Policy('plan-only', ('plan',))})
+            with self.assertRaises(AuthError):
+                self.grant(policies={'other': Policy('other')})

@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Narrow model-relay bearers for authenticated mediated executor sessions.
+
+This storage boundary is not an HTTP endpoint. Callers must supply a
+server-selected tier and policy, never values supplied by the job.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import re
+import secrets
+
+from . import relay
+from .mediated_executor import identity, scope
+from .mediated_executor.interfaces import AuthError
+from .mediated_relay_policy import TIERS, Policy, select
+
+PREFIX = 'amrg1.'
+_TOKEN = re.compile(r'amrg1\.[A-Za-z0-9_-]{43}\Z')
+MAX_LIFETIME_SECONDS = 3600
+
+
+@dataclasses.dataclass(frozen=True)
+class Grant:
+    tier: str
+    base_url: str
+    turn_token: str = dataclasses.field(repr=False)
+    expires_at: float
+    policy_ref: str
+
+
+def issue(db, *, session_token, role, run_ref, policies, base_urls,
+          has_deepseek_harness, available):
+    """Select server-configured policy by authenticated mesh and issue a grant.
+
+    Policies, URLs, harness capability and availability are trusted server
+    inputs, not fields accepted from the executor or the sandbox.
+    """
+    if (not isinstance(role, str) or not role
+            or not isinstance(run_ref, str) or not 1 <= len(run_ref) <= 256
+            or not isinstance(policies, dict) or not isinstance(base_urls, dict)):
+        raise ValueError('invalid grant request')
+    token = PREFIX + secrets.token_urlsafe(32)
+    with db.transaction() as tx:
+        # A fresh provider avoids a cached session admission; the insert below
+        # independently rechecks the credential, executor and current lease.
+        principal = identity.DbIdentityProvider(tx, cache_s=0).verify_kind(session_token, 'session')
+        if (role != principal.agent or role not in scope.HostScopeRules(tx).admitted_agents(principal)):
+            raise AuthError('token_invalid', 'role outside executor scope')
+        policy = policies.get(principal.mesh)
+        if not isinstance(policy, Policy):
+            raise AuthError('token_invalid', 'mesh has no relay policy')
+        # Until the owner decision there is no plan issuer, regardless of
+        # configuration or a buggy availability callback.
+        tier = select(policy, has_deepseek_harness=has_deepseek_harness,
+                      available=lambda candidate: candidate != 'plan' and available(candidate))
+        if tier is None:
+            raise AuthError('token_invalid', 'no relay tier available')
+        base_url = base_urls.get(tier)
+        if not isinstance(base_url, str):
+            raise ValueError('missing server relay URL')
+        relay.check_upstream(base_url)
+        policy_ref = policy.ref
+        rows = tx.query('''
+            INSERT INTO mediated_relay_grants
+                (token_sha256, executor_id, agent, lease_epoch, run_ref, tier, policy_ref, expires_at)
+            SELECT %s, e.id, a.name, a.lease_epoch, %s, %s, %s,
+                   least(t.expires_at, a.lease_expires_at,
+                         clock_timestamp() + make_interval(secs => %s))
+              FROM executor_tokens t
+              JOIN executors e ON e.id = t.executor_id
+              JOIN agent_registry a ON a.name = t.agent AND a.lease_epoch = t.epoch
+             WHERE t.token_sha256 = %s AND t.kind = 'session'
+               AND t.expires_at > clock_timestamp() AND e.revoked_at IS NULL
+               AND a.host = e.host AND a.lease_expires_at > clock_timestamp()
+               AND starts_with(a.lease_owner, 'exec:' || e.id || ':')
+               AND e.id = %s AND a.name = %s AND a.lease_epoch = %s
+            RETURNING extract(epoch from expires_at)::float8 AS expires_ts
+        ''', (identity.sha256_hex(token), run_ref, tier, policy_ref,
+              MAX_LIFETIME_SECONDS, identity.sha256_hex(session_token),
+              principal.executor_id, role, principal.epoch))
+        if not rows:
+            raise AuthError('token_expired', 'session or lease expired')
+    return Grant(tier, base_url, token, float(rows[0]['expires_ts']), policy_ref)
+
+
+@dataclasses.dataclass(frozen=True)
+class VerifiedGrant:
+    identity: relay.Identity
+    tier: str
+    policy_ref: str
+
+
+def verify(db, token, *, tier):
+    """Recheck revocation and the exact lease on every request, without cache."""
+    if not isinstance(token, str) or not _TOKEN.fullmatch(token) or tier not in TIERS:
+        raise relay.TokenError('invalid mediated relay token')
+    rows = db.query('''
+        SELECT g.executor_id, g.agent, g.lease_epoch, g.run_ref, g.tier, g.policy_ref,
+               e.host, a.lease_owner, extract(epoch from g.expires_at)::float8 AS expires_ts
+          FROM mediated_relay_grants g
+          JOIN executors e ON e.id = g.executor_id
+          JOIN agent_registry a ON a.name = g.agent AND a.lease_epoch = g.lease_epoch
+         WHERE g.token_sha256 = %s AND g.tier = %s AND g.revoked_at IS NULL
+           AND g.expires_at > clock_timestamp() AND e.revoked_at IS NULL
+           AND a.host = e.host AND a.lease_expires_at > clock_timestamp()
+           AND starts_with(a.lease_owner, 'exec:' || e.id || ':')
+    ''', (hashlib.sha256(token.encode()).hexdigest(), tier))
+    if not rows:
+        raise relay.TokenError('mediated relay grant invalid or expired')
+    row = rows[0]
+    return VerifiedGrant(relay.Identity(row['executor_id'], row['host'], row['agent'],
+                                        row['lease_owner'], row['lease_epoch'],
+                                        turn=row['run_ref'], expires_ts=row['expires_ts']),
+                         row['tier'], row['policy_ref'])
+
+
+def revoke(db, token):
+    """Revoke a bearer without retaining it in the database."""
+    if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+        raise relay.TokenError('invalid mediated relay token')
+    db.execute('UPDATE mediated_relay_grants SET revoked_at = clock_timestamp() '
+               'WHERE token_sha256 = %s AND revoked_at IS NULL',
+               (hashlib.sha256(token.encode()).hexdigest(),))
