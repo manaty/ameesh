@@ -23,10 +23,10 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tests.support import PgTestCase
+from tests.support import FAKEBIN, PgTestCase
 from tests.test_5925_vm_adapter import policy
 from . import exec_fake
-from ameesh import accounts, mail, registry, storage, vm_adapter as vm
+from ameesh import accounts, mail, registry, reprise, storage, vm_adapter as vm
 from ameesh.mediated_executor import contract as C
 from ameesh.runner import AgentWorker, Runner
 from ameesh.storage.postgres.vm_adapter import Queue
@@ -241,6 +241,73 @@ class ProbeTurnSelectionTest(ProbeMailBase):
             self.open_claims()
             self.assertIsNone(worker.pick())
             rotate.assert_called_once()
+        self.assertIn(ordinary, self.unread_ids())
+
+    def test_the_probe_turn_keeps_the_session_a_pending_switch_must_rotate(self):
+        # B auditeur (#8552) : le tour de sonde ne doit pas partir sous le
+        # nouveau compte en reprenant un id inconnu de son stockage — L224
+        # l'écarterait, puis `continuity` n'aurait plus de session à tourner.
+        # Témoin qui exécute réellement le tour : aucun `--resume`, session
+        # et fichier intacts, et la bascule appelée une fois les prises
+        # rouvertes.
+        ordinary = self.ordinary()
+        self.returning()
+        _runner, worker = self.worker()
+        comptes = []
+        for nom in ('primaire', 'secondaire'):
+            chemin = os.path.join(self.tmp, 'compte-' + nom)
+            os.makedirs(chemin, mode=0o700, exist_ok=True)
+            with open(os.path.join(chemin, '.credentials.json'), 'w',
+                      encoding='utf-8'):
+                pass
+            comptes.append(accounts.Profile(harness='claude', name=nom,
+                                            path=chemin,
+                                            check_credentials=False))
+        primaire, secondaire = comptes
+        # La session de la persona vit sous `primaire` ; son stockage connaît
+        # l'id, celui du compte du tour ne le connaît pas.
+        registry.set_session(self.db, PROBE, 'sess-1', 'primaire',
+                             harness='claude', cwd=worker.agent['cwd'])
+        worker.write_session_file('sess-1')
+        worker.agent = registry.get(self.db, PROBE)
+        dossier = os.path.join(reprise.session_root('claude', primaire.home()),
+                               'probe')
+        os.makedirs(dossier, exist_ok=True)
+        with open(os.path.join(dossier, 'sess-1.jsonl'), 'w',
+                  encoding='utf-8') as fh:
+            fh.write('{}\n')
+        probe = self.probe()
+        env = {
+            'AMEESH_BIN_DIR': FAKEBIN,
+            'AMEESH_TEST_LOG': self.turns_log,
+            # le stockage est ici réel : c'est lui qui ferait écarter la
+            # session si le tour de sonde reprenait l'id sous `secondaire`
+            'AMEESH_SESSION_STORE_CHECK': '1',
+            'AMEESH_TEST_NEW_SESSION': 'sess-sonde',
+        }
+        with mock.patch('ameesh.account_turn.accounts.profiles',
+                        return_value=comptes), \
+                mock.patch('ameesh.account_turn.for_turn',
+                           return_value=secondaire), \
+                mock.patch('ameesh.account_turn.accounts.session_portable',
+                           return_value=False), \
+                mock.patch.dict(os.environ, env, clear=False):
+            spec = worker.pick()
+            self.assertEqual(spec['ids'], [probe])
+            self.assertTrue(spec.get('probe_window'))
+            self.assertTrue(worker.run_turn(spec))
+            self.assertNotIn('--resume', self.turns()[-1]['argv'])
+            # La session de la persona et son fichier n'ont pas bougé.
+            self.assertEqual(registry.get(self.db, PROBE)['session_id'], 'sess-1')
+            self.assertEqual(registry.get(self.db, PROBE)['session_account'],
+                             'primaire')
+            self.assertEqual(worker.read_session_file(), 'sess-1')
+            # Après l'accusé, la bascule reste due et tourne avec son résumé.
+            self.open_claims()
+            with mock.patch('ameesh.account_turn.rotate',
+                            return_value=False) as rotate:
+                self.assertIsNone(worker.pick())
+                rotate.assert_called_once()
         self.assertIn(ordinary, self.unread_ids())
 
     def test_the_read_is_the_named_probe_not_the_whole_host(self):

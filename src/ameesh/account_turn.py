@@ -486,7 +486,12 @@ def mark(worker, events_path: str, compte) -> None:
             fh.write(json.dumps(ligne, ensure_ascii=False) + "\n")
     except OSError as exc:
         _log("[%s] account marker not written (%s)" % (worker.name, exc))
-    worker._compte_session = compte.name
+    if not getattr(worker, "_probe_sessionless", False):
+        # #8552 : le tour de sonde a tourné sous le compte du tour, mais sans
+        # la session de la persona : le compte de la session reste l'ancien,
+        # sinon `continuity` croirait la bascule déjà faite et n'aurait plus
+        # de résumé à produire après `VM-PROBE-ACK`.
+        worker._compte_session = compte.name
 
 
 def marker_account(cfg, name: str, harness: str) -> str | None:
