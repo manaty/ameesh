@@ -444,6 +444,35 @@ class StorageTest(PgTestCase):
         store.record({"host": "vm-guest"})
         self.assertIsNone(store.latest("vm-guest")["guest_shell"])
 
+    def test_a_job_started_before_the_install_is_in_the_same_reading(self):
+        # B #49330 (cx2) : le croisement précis. L'ancienne coquille lance son
+        # job entre la lecture de l'empreinte et celle du compte, puis
+        # `install.sh` pose la coquille de cette release. L'empreinte est lue
+        # la première : le compte qui suit voit le job, le relevé le porte, et
+        # le drain le refuse. Dans l'ordre inverse, le relevé aurait dit
+        # « zéro job + nouvelle empreinte ».
+        digest = "ab" * 32
+        state = {"job": False}
+
+        def read_shell():
+            state["job"] = True             # the old job starts...
+            return digest                   # ...then install.sh replaces the shell
+
+        with mock.patch.object(resources, "guest_shell_digest",
+                               side_effect=read_shell), \
+                mock.patch.object(resources, "guest_jobs",
+                                  side_effect=lambda: 1 if state["job"] else 0), \
+                mock.patch.object(resources, "runner_cgroups", return_value=[]):
+            reading = resources.sample("vm-guest", now=NOW)
+        self.assertEqual(reading["guest_shell"], digest)
+        self.assertEqual(reading["guest_jobs"], 1)
+        pg_hosts.Hosts(self.db).record(reading)
+        from ameesh import storage
+        from ameesh.storage import interface as storage_interface
+        with self.assertRaises(storage_interface.GuestDrainDeferred) as caught:
+            storage.of(self.db).host_lifecycle.drain("vm-guest", actor="test")
+        self.assertIn("live guest job", str(caught.exception))
+
     def test_the_supervisor_contract_includes_guest_jobs(self):
         with open(os.path.join(REPO, "deploy", "sql", "role-superviseur.sql"),
                   encoding="utf-8") as fh:
