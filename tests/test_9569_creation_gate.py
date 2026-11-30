@@ -6,9 +6,9 @@ découpage et le repli de l'auditeur jusqu'à sa levée ; une chute brutale de
 `work_items` (max/count sous le dernier relevé sain) gèle toute création de
 lot, alerte le pilote une fois, et la veille GitHub ne remet rien tant que le
 gel tient ; la levée explicite rétablit la création. La chute est vue à
-l'écriture elle-même par la création (relecture sous verrou) ; le déclencheur
-SQL de 0618 applique un gel déjà posé aux écrivains de la version précédente
-(N-1, avis B de mty-amh-impl-11).
+l'écriture elle-même — par la création (relecture sous verrou) et par le
+déclencheur SQL, y compris pour un écrivain de la version précédente (N-1,
+avis B de mty-amh-impl-11).
 """
 from __future__ import annotations
 
@@ -117,27 +117,28 @@ class CreationGateTest(PgTestCase):
         self.assertEqual(self.db.query(
             "SELECT count(*) AS n FROM work_items")[0]["n"], 0)
 
-    def test_an_n_minus_one_writer_is_refused_after_the_freeze(self):
-        """Avis B : le déclencheur applique un gel déjà posé à l'ancien code."""
+    def test_an_n_minus_one_writer_is_refused_at_the_database_boundary(self):
+        """Avis B : le déclencheur tient la porte pour l'ancien code aussi."""
         self.seed()
         self.db.execute("TRUNCATE work_items CASCADE")
-        # Avant le gel, l'écriture de la version précédente passe : le
-        # déclencheur ne change pas le chemin normal (marqueur de 0618).
-        self.previous_write(
-            "INSERT INTO work_items (title) VALUES ('n-1')",
-            added=("frozen_at", "lifted_by"))
+        with self.assertRaises(DbError) as caught:
+            # L'écriture de la version précédente : elle ne connaît ni
+            # `frozen_at` ni `lifted_by` (0618), seul le déclencheur la tient.
+            # Elle est refusée dès la chute, avant même le gel écrit.
+            self.previous_write(
+                "INSERT INTO work_items (title) VALUES ('n-1')",
+                added=("frozen_at", "lifted_by"))
+        self.assertEqual(caught.exception.constraint, "work_creation_gate_fallen")
         with mock.patch.object(su, "alert_orchestrators", return_value=["pilote"]):
             state = creation_gate.observe(self.db, now=self.now + 60, cfg=self.cfg)
         self.assertTrue(state["frozen"])
         with self.assertRaises(DbError) as caught:
-            # L'écriture de la version précédente ne lit ni `frozen_at` ni
-            # `lifted_by` (0618) : seul le déclencheur la tient.
             self.previous_write(
                 "INSERT INTO work_items (title) VALUES ('n-1')",
                 added=("frozen_at", "lifted_by"))
         self.assertEqual(caught.exception.constraint, "work_creation_gate_frozen")
         self.assertEqual(self.db.query(
-            "SELECT count(*) AS n FROM work_items")[0]["n"], 1)
+            "SELECT count(*) AS n FROM work_items")[0]["n"], 0)
         creation_gate.lift(self.db, actor="human:alice",
                            reason="base restaurée, 8 510 lignes relues",
                            cfg=self.cfg)

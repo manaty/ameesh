@@ -984,8 +984,8 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
     # vide. Le relevé est fait ici quand la connexion est libre : une chute
     # déjà survenue gèle et alerte au lieu d'attendre la passe suivante (avis
     # B de mty-amh-impl-11). La même porte est relue sous verrou dans la
-    # transaction d'écriture (`PostgresWork.add`) ; le déclencheur SQL de 0618
-    # applique un gel déjà posé aux écrivains N-1, qui ne lisent pas la porte.
+    # transaction d'écriture (`PostgresWork.add`), et le déclencheur SQL de
+    # 0618 la tient à la frontière de la base pour tout écrivain, N-1 compris.
     from . import creation_gate
     gate_applies = creation_gate.applies(db)
     if gate_applies and not in_transaction(db):
@@ -1142,8 +1142,8 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
         # reste un WorkError, rien n'a été écrit. Sur une connexion libre, le
         # relevé est refait dans une transaction neuve pour écrire le gel et
         # alerter (la transaction de création a été annulée). Dans une
-        # transaction appelante, on ne la rejoue pas (#879) : la porte relue
-        # dans la transaction refuse l'écriture et la passe suivante alertera.
+        # transaction appelante, on ne la rejoue pas (#879) : la garde SQL
+        # refuse toujours l'écriture et la passe suivante alertera.
         if gate_applies and not in_transaction(db):
             try:
                 creation_gate.observe(db, cfg=cfg)
@@ -1151,9 +1151,9 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
                 pass
         raise WorkError(str(exc)) from None
     except DbError as exc:
-        # #9569 : refus du déclencheur SQL de 0618, pour un écrivain N-1 ou
-        # pour une création qui a vu le gel à l'écriture. Le refus se classe
-        # par le nom de contrainte, jamais par le texte.
+        # #9569 : refus du déclencheur SQL (déclencheur de 0618), y compris
+        # pour un écrivain N-1 ou une chute vue à l'écriture elle-même. Le
+        # refus se classe par le nom de contrainte, jamais par le texte.
         if not creation_gate.is_db_refusal(exc):
             raise
         if gate_applies and not in_transaction(db):

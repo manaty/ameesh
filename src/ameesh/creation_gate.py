@@ -18,11 +18,12 @@ Deux gardes, une seule porte :
 
 La course est fermée sous le verrou de ligne de la porte : `observe` prend
 `FOR UPDATE`, toute création qui écrit dans `work_items` prend `FOR SHARE`
-et relit l'état dans la même transaction que son INSERT. `refusal` voit la
-même chute avant l'écriture ; `observe` la gèle et alerte le pilote. Le
-déclencheur SQL de 0618 ne lit pas la file : il applique un gel déjà posé aux
-écrivains de la version précédente, qui ne connaissent pas `frozen_at` (N-1,
-avis B de mty-amh-impl-11). Le relevé initial armé par la migration fait voir
+et relit l'état dans la même transaction que son INSERT. Le déclencheur SQL
+de 0618 refait ce contrôle **à la frontière de la base** : il couvre la
+fenêtre entre deux passes (la file est relue à l'écriture) et les écrivains
+de la version précédente, qui ne connaissent pas `frozen_at` (N-1, avis B de
+mty-amh-impl-11). `refusal` voit la même chute avant l'écriture ; `observe`
+la gèle et alerte le pilote. Le relevé initial armé par la migration fait voir
 une chute survenue pendant le déploiement à la première passe neuve.
 """
 from __future__ import annotations
@@ -51,10 +52,10 @@ class CreationRefused(ValueError):
     """Une création de lot est refusée par la porte (#9569)."""
 
 
-#: Nom de contrainte du refus levé par le déclencheur de 0618, à la frontière
-#: de la base (avis B de mty-amh-impl-11). Un `DbError` se classe par
-#: `constraint`, jamais par son texte (contrat de `ameesh.db`).
-DB_REFUSALS = ("work_creation_gate_frozen",)
+#: Noms de contrainte des refus levés par le déclencheur de 0618, à la
+#: frontière de la base (avis B de mty-amh-impl-11). Un `DbError` se classe
+#: par `constraint`, jamais par son texte (contrat de `ameesh.db`).
+DB_REFUSALS = ("work_creation_gate_frozen", "work_creation_gate_fallen")
 
 
 def is_db_refusal(exc) -> bool:
@@ -266,8 +267,8 @@ def refusal(db, *, project: str | None = None, cfg=None, now: float | None = Non
         # Avis B de mty-amh-impl-11 : lire seulement `frozen_at` laissait
         # passer une création entre deux passes d'observation. La file est donc
         # relue ici, dans la transaction de la création (sous le verrou `share`
-        # quand `assert_clear` l'appelle) ; le déclencheur SQL de 0618 applique
-        # le gel aux écrivains N-1, qui ne passent pas par cette lecture.
+        # quand `assert_clear` l'appelle) ; le déclencheur SQL refait le même
+        # contrôle à l'INSERT pour tout écrivain, y compris N-1.
         state = _state(row)
         try:
             current_max, current_count = _reading(db)
