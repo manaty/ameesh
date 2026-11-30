@@ -69,6 +69,7 @@ EXCLUDED_PREFIXES = ("tests/", "reviews/")
 #: compare cette liste aux constantes du lecteur `src/ameesh/mechanics.py` ;
 #: une clé ajoutée ou retirée là-bas sans la garde fait rougir le témoin.
 SCHEMA_KEYS = (
+    "post_incident_bounds",
     "repair_policy",
     "repair_policy.schema",
     "repair_policy.paused",
@@ -187,6 +188,7 @@ BINDINGS = {
     "production_branch": "production.branch",
     "production_workflows": "production.workflows",
     "production_mode_marked_workflows": "production.mode_marked_workflows",
+    "post_incident_bounds": "post_incident_bounds",
     "repair_policy": "repair_policy",
     "repair_policy_schema": "repair_policy.schema",
     "repair_policy_paused": "repair_policy.paused",
@@ -603,7 +605,7 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "session.by_role":
         # #6046 : la table des réglages par classe de rôle, recopiée en mapping
         return value == "<dict>"
-    if key == "repair_policy":
+    if key in ("repair_policy", "post_incident_bounds"):
         return value == "<dict>"
     if key == "repair_policy.schema":
         return isinstance(value, str) and value.startswith("repair-policy/")
