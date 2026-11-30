@@ -227,7 +227,8 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     interface, _origin = host_idle.runs_interface(cfg, canons, host)
     guest_lending = interface in (host_idle.RUNS_GUEST, host_idle.RUNS_LENDING)
     kwargs = {'guest_lending': guest_lending,
-              'guest_evidence_age_s': staleness_s(cfg.resource_interval)}
+              'guest_evidence_age_s': staleness_s(
+                  getattr(cfg, 'resource_interval', None))}
     if force_short_reason is not None:
         kwargs['force_short_reason'] = force_short_reason
     if force_reason is not None:

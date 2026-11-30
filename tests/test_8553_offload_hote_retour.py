@@ -1238,10 +1238,14 @@ class NMinusOneBarrierTest(_LeaseBench):
     def run_shell(self, command):
         env = dict(os.environ, SSH_ORIGINAL_COMMAND=command,
                    PYTHONPATH=os.path.join(REPO, "src"))
+        # A shell spawned inside a guest job would otherwise inherit that
+        # job's session stdin: its own guard refuses a stream held by another
+        # process (exit 70) before it can answer. Give it its own stdin.
         return subprocess.run(
             [sys.executable, "-m", "ameesh.platform.offload_shell",
              "--config", self.config_path],
-            env=env, capture_output=True, text=True, timeout=60)
+            env=env, capture_output=True, text=True, timeout=60,
+            stdin=subprocess.DEVNULL)
 
     def test_the_new_shell_refuses_an_old_client_and_publishes_its_protocol(self):
         # the old client's wire request (no --lease-ttl) against the new shell

@@ -1363,7 +1363,7 @@ def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
                         critical=host_lifecycle.critical_names(cfg, db),
                         guest_lending=guest_lending,
                         guest_evidence_age_s=host_lifecycle.staleness_s(
-                            cfg.resource_interval))
+                            getattr(cfg, 'resource_interval', None)))
     except Exception:
         return None
     controls[host] = row
