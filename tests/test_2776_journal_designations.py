@@ -11,7 +11,9 @@ one.
 """
 from __future__ import annotations
 
-from ameesh import registry, work
+from unittest import mock
+
+from ameesh import identity, registry, work
 from ameesh import review_designation_activation as act
 
 from .support import PgTestCase
@@ -50,7 +52,9 @@ class JournalDesignationsTest(PgTestCase):
         self._assigner_history()
         lot = self._lot()
         work.move(self.db, lot, "build")
-        out = work.move(self.db, lot, "qa", reviewer="relecteur", actor="auteur")
+        binding = identity.Binding(name="auteur", source="session", ok=True)
+        with mock.patch.object(identity, "resolve_binding", return_value=binding):
+            out = work.move(self.db, lot, "qa", reviewer="relecteur", actor="auteur")
         self.assertEqual(out["reviewer"], "relecteur")
         # the pilot retires the seat after the first-round correction (#2076)
         self.db.execute("UPDATE work_items SET reviewers = '{}'::text[],"
