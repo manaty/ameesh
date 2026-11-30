@@ -13,7 +13,7 @@ from tests.support import PgTestCase
 
 class LinkStoreTest(PgTestCase):
     def setUp(self):
-        self.db.execute("TRUNCATE work_items CASCADE")
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
         self.a, self.b, self.c = [work.add(self.db, title=title)["id"] for title in ("a", "b", "c")]
         self.store = storage.of(self.db).work_dependencies
 

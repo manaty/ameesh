@@ -44,6 +44,7 @@ class PriseTest(_Libres):
             with self.subTest(state=state):
                 self.db.execute("DELETE FROM agent_mailbox")
                 self.db.execute("DELETE FROM work_items")
+                self.db.execute("DELETE FROM work_creation_gate")
                 self.agent("dev7", team="nexlink")
                 self.tenu("dev7", state)
                 lot = self.lot("à prendre")

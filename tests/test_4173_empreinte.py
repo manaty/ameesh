@@ -312,6 +312,7 @@ class ProprieteTest(_Empreintes):
         for seed in range(int(os.environ.get("AMEESH_FOOTPRINT_SEEDS", "6"))):
             with self.subTest(seed=seed):
                 self.db.execute("DELETE FROM work_items")
+                self.db.execute("DELETE FROM work_creation_gate")
                 self.run_seed(random.Random(seed), seed)
 
     def run_seed(self, rng, seed):

@@ -416,6 +416,7 @@ class TickTest(PgTestCase):
         self.db.execute("DELETE FROM fingerprint_watch_state")
         self.db.execute("DELETE FROM work_item_events")
         self.db.execute("DELETE FROM work_items")
+        self.db.execute("DELETE FROM work_creation_gate")
 
     def cursor_state(self, project="nexlink", environment="production"):
         return storage.of(self.db).fingerprints.state(project, environment)

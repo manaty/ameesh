@@ -18,9 +18,12 @@ Deux gardes, une seule porte :
 
 La course est fermée sous le verrou de ligne de la porte : `observe` prend
 `FOR UPDATE`, toute création qui écrit dans `work_items` prend `FOR SHARE`
-et relit l'état dans la même transaction que son INSERT. Une chute détectée
-entre deux passes n'est pas une hypothèse : la passe suivante la voit, et
-aucune création ne peut se glisser entre la lecture du gel et son INSERT.
+et relit l'état dans la même transaction que son INSERT. Le déclencheur SQL
+de 0618 refait ce contrôle **à la frontière de la base** : il couvre la
+fenêtre entre deux passes (la file est relue à l'écriture) et les écrivains
+de la version précédente, qui ne connaissent pas `frozen_at` (N-1, avis B de
+mty-amh-impl-11). `refusal` voit la même chute avant l'écriture ; `observe`
+la gèle et alerte le pilote.
 """
 from __future__ import annotations
 
@@ -46,6 +49,28 @@ _COLUMNS = (
 
 class CreationRefused(ValueError):
     """Une création de lot est refusée par la porte (#9569)."""
+
+
+#: Noms de contrainte des refus levés par le déclencheur de 0618, à la
+#: frontière de la base (avis B de mty-amh-impl-11). Un `DbError` se classe
+#: par `constraint`, jamais par son texte (contrat de `ameesh.db`).
+DB_REFUSALS = ("work_creation_gate_frozen", "work_creation_gate_fallen")
+
+
+def is_db_refusal(exc) -> bool:
+    """L'erreur vient-elle de la porte de création (déclencheur SQL) ?"""
+    return getattr(exc, "constraint", None) in DB_REFUSALS
+
+
+def applies(db) -> bool:
+    """La porte s'applique-t-elle à cette connexion ?
+
+    Une vraie base (connexion ou transaction) : un double de test sans SQL
+    n'a ni file ni porte, et ne doit pas être refusé faute de pouvoir lire.
+    """
+    return (not storage.is_remote(db)
+            and callable(getattr(db, "query", None))
+            and callable(getattr(db, "transaction", None)))
 
 
 def _when(ts) -> str:
@@ -115,6 +140,21 @@ def message(state: dict) -> str:
         " was taken at %s."
         % (state["item_count"], state["max_id"], state.get("frozen_count") or 0,
            state.get("frozen_max_id") or 0, _when(state.get("observed_ts"))))
+
+
+def fallen_message(state: dict, current_max: int, current_count: int) -> str:
+    """Le refus d'une file tombée sous le dernier relevé, avant le gel écrit.
+
+    `refusal` la voit dans la transaction de la création ; `observe` écrit le
+    gel et alerte le pilote à la passe suivante (ou à la création suivante,
+    qui relève avant d'écrire)."""
+    return (
+        "creation refused: work_items fell from %d (max id %d) to %d (max id %d)"
+        " — this is an incident, not an empty queue. No lot is created (decoupage,"
+        " GitHub watch, intake); the gate freezes and alerts the pilot, who lifts"
+        " it only after the base is restored:"
+        " `ameesh work creation-gate lift --reason \"…\"`."
+        % (state["item_count"], state["max_id"], current_count, current_max))
 
 
 def status(db) -> dict:
@@ -220,8 +260,22 @@ def refusal(db, *, project: str | None = None, cfg=None, now: float | None = Non
     except Exception as exc:  # noqa: BLE001 - porte illisible : on refuse
         return ("creation refused: the creation gate cannot be read (%s);"
                 " fail closed until it is readable" % _one_line(exc))
-    if row is not None and row.get("frozen_ts") is not None:
-        return message(_state(row))
+    if row is not None:
+        if row.get("frozen_ts") is not None:
+            return message(_state(row))
+        # Avis B de mty-amh-impl-11 : lire seulement `frozen_at` laissait
+        # passer une création entre deux passes d'observation. La file est donc
+        # relue ici, dans la transaction de la création (sous le verrou `share`
+        # quand `assert_clear` l'appelle) ; le déclencheur SQL refait le même
+        # contrôle à l'INSERT pour tout écrivain, y compris N-1.
+        state = _state(row)
+        try:
+            current_max, current_count = _reading(db)
+        except Exception as exc:  # noqa: BLE001 - porte illisible : on refuse
+            return ("creation refused: work_items cannot be read (%s);"
+                    " fail closed until it is readable" % _one_line(exc))
+        if current_max < state["max_id"] or current_count < state["item_count"]:
+            return fallen_message(state, current_max, current_count)
     if project:
         try:
             hold = project_hold(db, project, cfg=cfg, now=now)

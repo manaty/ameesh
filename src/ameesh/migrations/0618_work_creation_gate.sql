@@ -53,3 +53,67 @@ comment on column work_creation_gate.alerted_at is
     '#9569 : instant de l''alerte au pilote, pour ne pas la répéter à chaque passe.';
 comment on column work_creation_gate.lifted_at is
     '#9569 : instant de la levée explicite par un pilote ou un humain.';
+
+-- Relevé initial : la porte est armée dès la migration, avant la première
+-- passe du nouveau code. Pendant un déploiement progressif, un écrivain N-1
+-- qui vide ensuite la file est donc déjà vu par le déclencheur ci-dessous.
+insert into work_creation_gate (scope, max_id, item_count, observed_at)
+select 'work_items', coalesce(max(id), 0), count(*)::bigint, clock_timestamp()
+  from work_items
+on conflict (scope) do nothing;
+
+-- N-1 (avis B de mty-amh-impl-11, 30/11) : la porte tient à la frontière de
+-- la base, pas seulement dans le code neuf. Un écrivain de la version
+-- précédente ignorait `frozen_at` ; une création peut aussi se glisser entre
+-- le relevé d'une passe et son INSERT. Le déclencheur relit la porte et la
+-- file dans la transaction de l'écriture, sous `FOR SHARE` : le gel (`FOR
+-- UPDATE`) attend le commit de l'écriture en cours, et toute écriture qui
+-- arrive après voit l'état gelé.
+--
+-- Il refuse aussi une file tombée sous le dernier relevé sain alors qu'aucune
+-- passe ne l'a encore gelée : la détection couvre l'écriture elle-même, sans
+-- fenêtre entre deux relevés. Le refus est classé par le nom de contrainte
+-- (`work_creation_gate_frozen`, `work_creation_gate_fallen`), jamais par le
+-- texte (contrat DbError). Une restauration s'insère APRÈS la levée explicite
+-- (`ameesh work creation-gate lift`) : le gel refuse toute écriture, y compris
+-- les lignes restaurées, jusqu'à ce qu'un pilote constate l'incident.
+create or replace function work_creation_gate_guard() returns trigger
+language plpgsql as $$
+declare
+    last_max bigint;
+    last_count bigint;
+    gate_frozen_at timestamptz;
+    current_max bigint;
+    current_count bigint;
+begin
+    select max_id, item_count, frozen_at
+      into last_max, last_count, gate_frozen_at
+      from work_creation_gate
+     where scope = 'work_items'
+       for share;
+    if not found then
+        -- Première installation (ou banc qui a vidé la porte) : aucun relevé,
+        -- rien à comparer ; la migration arme la porte sur une base existante.
+        return new;
+    end if;
+    if gate_frozen_at is not null then
+        raise exception 'creation refused: work_items creation is frozen since % (incident); no lot is created until a pilot lifts it with ameesh work creation-gate lift --reason ...', gate_frozen_at
+            using errcode = 'P0001',
+                  constraint = 'work_creation_gate_frozen';
+    end if;
+    select coalesce(max(id), 0), count(*)::bigint
+      into current_max, current_count
+      from work_items;
+    if current_max < last_max or current_count < last_count then
+        raise exception 'creation refused: work_items fell from % (max id %) to % (max id %) — this is an incident, not an empty queue; no lot is created until the base is restored and a pilot lifts the freeze', last_count, last_max, current_count, current_max
+            using errcode = 'P0001',
+                  constraint = 'work_creation_gate_fallen';
+    end if;
+    return new;
+end;
+$$;
+
+drop trigger if exists work_items_creation_gate on work_items;
+create trigger work_items_creation_gate
+before insert on work_items
+for each row execute function work_creation_gate_guard();
