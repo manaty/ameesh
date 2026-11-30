@@ -29,7 +29,7 @@
 # sslmode=require ; passfile AG1 adapté à cet hôte/port ; #7314 (promouvoir.sh) jamais utilisé.
 # HUB_SSH : route root vers le hub NOMMÉE par la décision owner citant #8554 (aucune par défaut ; le script
 # n'envoie que « bash -s » + script sur l'entrée standard, donc indifférent au nombre de sauts).
-set -euo pipefail
+set -Eeuo pipefail   # v3.9 (impl-03) : -E pour que le trap ERR voie les échecs dans R1/R3/RH
 ICI=$(cd "$(dirname "$0")" && pwd)
 AG1=78.232.56.22; AG3=51.15.137.245; HOTE=ameesh-agents-1; LOGIN=vm-operator; PROBE=mty-amh-impl-02
 M=92b8c24033da676d851cdf3ba09c146479bf3456
