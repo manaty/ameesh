@@ -199,6 +199,10 @@ class ActifTest(unittest.TestCase):
         self.etat = self.root / 'etat'
         self.journal = self.root / 'staging.jsonl'
         self.actif = charger_actif()
+        # #8547: a separate read-only worker probe has its own transport.
+        patcheur = mock.patch.object(self.actif, 'rapport_worker', return_value={
+            'state': 'reporte', 'detail': 'preuve worker fixture'})
+        self.worker = patcheur.start(); self.addCleanup(patcheur.stop)
         #: la reconciliation reelle, pour les temoins qui exercent la recherche
         self.deja_emis_reel = self.actif.deja_emis
         self.envois = []
@@ -337,6 +341,14 @@ class ActifTest(unittest.TestCase):
         self.assertEqual(code, 0, erreur)
         self.assertEqual(len(self.envois), 1)
         self.assertEqual(len(self.attestations()), 1)
+
+    def test_worker_probe_is_in_the_report_without_gating_activation(self):
+        self.ecrire(journal_complet())
+        code, _, _ = self.lancer(*self.hotes(), '--rapporteur', 'docs01')
+        self.assertEqual(0, code)
+        self.worker.assert_called_once_with(SHA)
+        self.assertEqual('reporte', self.enregistre.call_args.args[0]['vm_adapter']['state'])
+        self.assertIn('en retard, attend tag', self.envois[0]['corps'])
 
     def test_attestation_est_aussi_partagee_dans_le_journal(self):
         """#3981 : la preuve locale part dans `ameesh_events` sous une forme

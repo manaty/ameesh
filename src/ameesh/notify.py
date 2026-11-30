@@ -384,6 +384,7 @@ TYPE_LABELS = {
     "mesh_backup_unseen": "mesh database backup not seen",
     "migration_pending_non_additive": "non-additive migration waiting",
     "staging_canon_stale": "staging executor canon behind the agents' canon",
+    "vm_adapter_drift": "VM adapter runtime or canon behind staging",
     "staging_executor_stale": "staging executor venv behind the staging it deploys",
     # #6649: routine GitHub polls deferred to keep the gate/merge reserve
     "github_quota_low": "GitHub API quota reserve reached",
@@ -2893,6 +2894,9 @@ class Notifier:
                 # preuve de résolution.
                 continue
             observer = entry["alert"].get("observation_host")
+            if (entry["alert"].get("type") == "vm_adapter_drift"
+                    and "vmadapter.worker" in unreadable):
+                continue
             if (entry["alert"].get("type") == "staging_interrupted"
                     and "staging.sequence" in unreadable):
                 continue
@@ -3978,6 +3982,8 @@ class Notifier:
         for key in list(sent):
             if key not in alive:
                 entry = sent[key]
+                if entry.get("type") == "vm_adapter_drift" and "vmadapter.worker" in unreadable:
+                    continue
                 if entry.get("type") == "staging_interrupted" and "staging.sequence" in unreadable:
                     continue
                 if entry.get("type") in ("review_family_paused",

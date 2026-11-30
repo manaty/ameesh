@@ -564,6 +564,8 @@ def attestation_partagee(attestation: dict) -> dict:
         "lots": attestation.get("lots") or [],
         "rapporteurs": attestation.get("rapporteurs") or [],
     }
+    if "vm_adapter" in attestation:
+        partage["vm_adapter"] = attestation["vm_adapter"]
     if attestation.get("retour_automatique"):
         partage["retour_automatique"] = attestation["retour_automatique"]
     return partage
@@ -599,6 +601,25 @@ def envoyer(dest: str, corps: str, charge: dict) -> int:
         conn.close()
 
 
+def rapport_worker(sha):
+    """#8547: read-only evidence; deployment never runs the privileged worker."""
+    conn = None
+    try:
+        from ameesh import staging_watch
+        cfg = config.load()
+        conn = db_mod.connect(cfg)
+        return staging_watch.vm_adapter_report(conn, cfg=cfg, sha=sha, now=time.time())
+    except Exception as exc:
+        return {"state": "reporte", "sha": sha,
+                "detail": "preuve worker illisible: " + type(exc).__name__}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def corps_courrier(attestation: dict, chemin: Path) -> str:
     reportes = attestation.get("reportes") or {}
     entete = "Staging actif : commit %s, installe ET actif sur %d hotes." % (
@@ -630,6 +651,15 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
     for hote, detail in sorted(reportes.items()):
         lignes.append("- %s : REPORTE — %s ; mise a jour a son retour, jamais "
                       "en dessous" % (hote, (detail or {}).get("raison") or "absent"))
+    worker = attestation.get("vm_adapter")
+    if worker:
+        lignes.append("- VM adapter : %s — runtime %s ; installe %s ; version %s ; %s" % (
+            worker["state"].upper(), worker.get("running") or "inconnu",
+            worker.get("installed") or "inconnu", worker.get("version") or "inconnue",
+            worker.get("detail") or "preuve runtime et canon conforme"))
+        if worker["state"] != "rattrape":
+            lignes.append("  Rattrapage au bureau par mecanisme autorise ; sans tag : "
+                          "en retard, attend tag ; jamais en dessous.")
     if attestation["lots"]:
         lignes += ["", "Lots concernes : %s"
                    % ", ".join("#%s" % lot for lot in attestation["lots"])]
@@ -735,6 +765,7 @@ def main(argv: list[str] | None = None) -> int:
         "sha_court": sha[:9],
         "journal": str(journal),
         "hotes": preuve,
+        "vm_adapter": rapport_worker(sha),
         "reportes": reportes,
         #: #4126 : hotes attestes sans preuve de remise, sonde a reprendre
         "non_concluants": {h: p["non_concluant"] for h, p in sorted(preuve.items())
