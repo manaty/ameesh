@@ -15,8 +15,9 @@ reviennent, mais l'état *vivant* autour d'elles ne revient pas tout seul. R3
 ``ameesh doctor --after-restore`` joue ces contrôles en **lecture seule** sur
 la base restaurée (ou sur une copie), avant de rendre le trafic :
 
-(a) chaque agent placé au canon (``placement_ref``) a un runner vivant, un
-    bail non échu et le bail sur son hôte ;
+(a) chaque agent placé au canon (``placement_ref``) a un hôte ; après
+    relance (``--after-restart``), un runner vivant, un bail non échu et le
+    bail sur son hôte — avant relance, la vivacité ne peut pas être exigée ;
 (b) aucune identité vivante avant la restauration n'est ``stopped`` à cause
     d'elle — la comparaison se fait avec le registre d'avant, fourni par
     ``--before-schema`` (un schéma de la base restaurée) ou ``--before``
@@ -30,7 +31,14 @@ la base restaurée (ou sur une copie), avant de rendre le trafic :
     n'est pas arrêtée ;
 (e) chaque séquence possédée est au-dessus du maximum restauré **et** du
     maximum de l'état d'avant (aucun id post-incident réutilisé) ; la borne
-    déclarée (#9568) est lue quand elle est installée.
+    déclarée (#9568) est lue quand elle est installée. Les maxima d'avant
+    doivent être prouvés : `--export-before` les capture sur la base vive
+    avant la restauration ; sans eux, (e) est non concluant.
+
+Le déroulé est en deux temps : après le COMMIT, avant de relancer les
+exécuteurs, on vérifie (b) à (e) et l'hôte des agents ; après relance, on
+rejoue avec ``--after-restart`` pour exiger les runners vivants avant
+d'ouvrir le trafic.
 
 Une vérification non concluante (source d'avant illisible) n'est ni verte ni
 rouge : elle sort en code 2 et se dit. Les défauts sortent en code 1.
@@ -181,7 +189,7 @@ _AGENTS_SQL = """
 
 _BEFORE_AGENTS_SQL = """
     SELECT name, status, coalesce(mode, 'execute') AS mode, host,
-           stop_reason, status_text
+           stop_reason, status_text, responsible, created_by
       FROM {schema}.agent_registry
 """
 
@@ -209,7 +217,7 @@ _LOTS_SQL = """
 """
 
 _MILESTONES_SQL = """
-    SELECT work_item_id, kind,
+    SELECT id, work_item_id, kind,
            extract(epoch FROM at)::float8 AS at_ts, actor, verdict, note
       FROM work_item_milestones
      WHERE work_item_id = ANY(string_to_array(%s, ',')::bigint[])
@@ -217,7 +225,7 @@ _MILESTONES_SQL = """
 """
 
 _EVENTS_SQL = """
-    SELECT work_item_id, state,
+    SELECT id, work_item_id, state,
            extract(epoch FROM created_at)::float8 AS created_ts, actor, note
       FROM work_item_events
      WHERE work_item_id = ANY(string_to_array(%s, ',')::bigint[])
@@ -291,14 +299,47 @@ def _read_before_schema(db, schema: str) -> list[dict]:
     return rows
 
 
-def _read_before_file(path: str) -> list[dict]:
+def _sequence_maxima(raw) -> dict[str, int]:
+    """Maxima d'avant : liste `{table_name, column_name, max}` ou objet
+    `"table#column": max`. Toute entrée illisible est refusée : un plancher
+    qu'on ne lit pas ne se suppose pas nul."""
+    out: dict[str, int] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            text = str(key or "")
+            if "#" in text:
+                table, _sep, column = text.partition("#")
+            else:
+                table, _sep, column = text.partition(".")
+            if not table or not column or value is None:
+                raise CheckError("before export sequence entry without table, column or max")
+            out[table + "#" + column] = int(value)
+        return out
+    if not isinstance(raw, list):
+        raise CheckError("before export sequences must be a list or an object")
+    for item in raw:
+        if not isinstance(item, dict):
+            raise CheckError("before export sequence entry is not an object")
+        table = str(item.get("table_name") or item.get("table") or "")
+        column = str(item.get("column_name") or item.get("column") or "")
+        value = item.get("max", item.get("before_max"))
+        if not table or not column or value is None:
+            raise CheckError("before export sequence entry without table, column or max")
+        out[table + "#" + column] = int(value)
+    return out
+
+
+def _read_before_file(path: str) -> tuple[list[dict], dict[str, int] | None]:
     with open(path, "r", encoding="utf-8") as stream:
         text = stream.read()
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
         data = [json.loads(line) for line in text.splitlines() if line.strip()]
+    maxima = None
     if isinstance(data, dict):
+        if data.get("sequences") is not None:
+            maxima = _sequence_maxima(data.get("sequences"))
         data = data.get("rows") or data.get("agent_registry") or []
     if not isinstance(data, list):
         raise CheckError("before export must be a JSON list of registry rows")
@@ -309,24 +350,31 @@ def _read_before_file(path: str) -> list[dict]:
         row = {"name": str(raw["name"]), "status": str(raw.get("status") or ""),
                "mode": str(raw.get("mode") or "execute"),
                "host": raw.get("host"), "stop_reason": raw.get("stop_reason"),
-               "status_text": raw.get("status_text")}
+               "status_text": raw.get("status_text"),
+               "responsible": raw.get("responsible"),
+               "created_by": raw.get("created_by")}
         rows.append(row)
-    return rows
+    return rows, maxima
 
 
-def _before(db, *, schema: str | None, path: str | None) -> tuple[list[dict] | None, str, str]:
-    """Registre d'avant : (lignes, source, erreur). L'erreur n'est jamais levée."""
+def _before(db, *, schema: str | None, path: str | None
+            ) -> tuple[list[dict] | None, dict[str, int] | None, str, str]:
+    """État d'avant : (registre, maxima, source, erreur).
+
+    Les maxima ne sont ``None`` que si la source ne les porte pas ; une
+    erreur n'est jamais levée, elle rend les deux lectures ``None``."""
     if path:
         try:
-            return _read_before_file(path), path, ""
+            rows, maxima = _read_before_file(path)
+            return rows, maxima, path, ""
         except (OSError, ValueError, CheckError) as exc:
-            return None, path, _short(exc)
+            return None, None, path, _short(exc)
     if schema:
         try:
-            return _read_before_schema(db, schema), "schema " + schema, ""
+            return _read_before_schema(db, schema), None, "schema " + schema, ""
         except (db_mod.DbError, ValueError, CheckError) as exc:
-            return None, "schema " + schema, _short(exc)
-    return None, "", ""
+            return None, None, "schema " + schema, _short(exc)
+    return None, None, "", ""
 
 
 def _lots(db) -> list[dict]:
@@ -375,23 +423,46 @@ def _table_names(db, schema: str) -> set[str]:
     return {str(row["table_name"]) for row in rows}
 
 
-def _sequences(db, schema: str, before_schema: str | None) -> list[dict]:
+def _sequences(db, schema: str, *, before_schema: str | None = None,
+               before_maxima: dict[str, int] | None = None
+               ) -> tuple[list[dict], str, str]:
+    """Séquences et planchers d'avant : (lignes, état, raison).
+
+    L'état vaut ``proven`` (tous les maxima d'avant sont lus), ``partial``
+    (le schéma d'avant ne porte pas toutes les tables), ``absent`` (aucune
+    source) ou ``unreadable``. Un plancher non prouvé ne se suppose jamais
+    nul : le contrôle (e) sort alors non concluant.
+    """
     rows = _rows(db, _SEQUENCES_SQL, (schema,))
     if not rows:
-        return []
-    before_tables = set()
-    if before_schema and _IDENT.match(before_schema):
+        return [], "proven", ""
+    before_tables: set[str] = set()
+    floors_state, floors_reason = "absent", (
+        "no before maxima: export them before the restore with --export-before")
+    if before_maxima is not None:
+        floors_state, floors_reason = "proven", ""
+    elif before_schema and _IDENT.match(before_schema):
         try:
             before_tables = _table_names(db, before_schema)
-        except db_mod.DbError:
-            before_tables = set()
+        except db_mod.DbError as exc:
+            floors_state, floors_reason = "unreadable", _short(exc)
+        else:
+            missing = sorted({str(row["table_name"]) for row in rows} - before_tables)
+            if missing:
+                floors_state = "partial"
+                floors_reason = (
+                    "before schema %s lacks %d sequence table(s) (%s); export the "
+                    "before maxima with --export-before"
+                    % (before_schema, len(missing), ", ".join(missing[:5])))
+            else:
+                floors_state, floors_reason = "proven", ""
     # Un seul aller-retour : les maxima publics, et les maxima d'avant pour
     # les seules tables présentes dans le schéma d'avant. Les identifiants
     # viennent du catalogue et sont revalidés ; aucune valeur d'appel.
     parts = []
     for row in rows:
         table, column = str(row["table_name"]), str(row["column_name"])
-        key = _sql_literal(table + "#" + column)
+        key = _sql_literal("%s#%s" % (table, column))
         before = "NULL::bigint"
         if before_schema and table in before_tables:
             before = "(SELECT max(%s) FROM %s.%s)::bigint" % (
@@ -407,9 +478,12 @@ def _sequences(db, schema: str, before_schema: str | None) -> list[dict]:
         key = "%s#%s" % (row["table_name"], row["column_name"])
         values = maxima.get(key) or {}
         row["public_max"] = int(values.get("public_max") or 0)
-        row["before_max"] = int(values.get("before_max") or 0)
+        if before_maxima is not None:
+            row["before_max"] = int(before_maxima.get(key) or 0)
+        else:
+            row["before_max"] = int(values.get("before_max") or 0)
         row["last_value"] = int(row["last_value"]) if row.get("last_value") is not None else None
-    return rows
+    return rows, floors_state, floors_reason
 
 
 def _sql_literal(text: str) -> str:
@@ -460,9 +534,15 @@ def _identity(row: dict) -> str:
 
 
 def check_runners(agents: list[dict], before: dict[str, dict] | None,
-                  now: float, liveness_s: float) -> Check:
-    """(a) un runner vivant et un bail sur l'hôte pour chaque agent placé."""
-    check = Check("a", "placed agents have a live runner and lease")
+                  now: float, liveness_s: float, *, live: bool = True) -> Check:
+    """(a) un runner vivant et un bail sur l'hôte pour chaque agent placé.
+
+    Avant la relance (``live=False``), la vivacité ne peut pas être exigée :
+    une restauration suivie d'un arrêt a forcément des baux échus et des
+    heartbeats anciens. Le contrôle préalable vérifie donc seulement que
+    l'agent placé a un hôte ; la vérification vivante se fait après relance,
+    avec ``--after-restart``, avant d'ouvrir le trafic."""
+    check = Check("a", "placed agents have a host, then a live runner")
     examined = []
     for row in agents:
         if row.get("retired") or not row.get("placement_ref"):
@@ -479,6 +559,15 @@ def check_runners(agents: list[dict], before: dict[str, dict] | None,
         elif str(row.get("status")) == "stopped" and not _restore_marked(row):
             continue
         examined.append(row)
+    if not live:
+        missing_host = [row for row in examined if not row.get("host")]
+        if missing_host:
+            return check.fail(
+                "%d placed agent(s) without a host for their runner" % len(missing_host),
+                *["%s: no host" % _identity(row) for row in missing_host[:30]])
+        return check.ok(
+            "%d placed agent(s) have a host; runner liveness is checked after "
+            "restart (--after-restart)" % len(examined))
     lines = []
     for row in examined:
         reasons = []
@@ -583,31 +672,91 @@ def check_registry(agents: list[dict], before: list[dict] | None,
                     % (before_source or "the before registry"))
 
 
+_DESIGNATION = re.compile(
+    r"^review-designation(?:-carried|-continued)?:(\d+):(\d+):\s*(\{.*\})\s*$",
+    re.S)
+_DESIGNATION_NONE = re.compile(r"^review-designation-none:(\d+):(\d+):")
+_DESIGNATION_MANUAL = re.compile(r"^review-designation-manual:(\d+):(\d+):")
+
+
+def _review_need(events: list[dict], ident: int, freeze_id: int) -> tuple[int | None, str]:
+    """Avis dus pour ce gel, lus dans la marque de désignation du journal.
+
+    ``0`` : aucune revue due ; ``None`` : besoin non lisible (marque absente,
+    manuelle ou illisible), l'appelant retombe sur un avis ; sinon le compte
+    déclaré. La dernière marque du gel fait foi."""
+    found = None
+    for event in events:
+        if int(event.get("work_item_id") or 0) != ident:
+            continue
+        note = str(event.get("note") or "")
+        match = _DESIGNATION.match(note)
+        if match and int(match.group(1)) == ident and int(match.group(2)) == freeze_id:
+            try:
+                payload = json.loads(match.group(3))
+            except ValueError:
+                found = (None, "unreadable designation mark")
+                continue
+            if not isinstance(payload, dict):
+                found = (None, "unreadable designation mark")
+                continue
+            required = payload.get("required")
+            if isinstance(required, int) and required >= 0:
+                found = (required, "designation")
+            else:
+                names = payload.get("reviewers") or []
+                found = (max(1, len(names)), "designation")
+            continue
+        match = _DESIGNATION_NONE.match(note)
+        if match and int(match.group(1)) == ident and int(match.group(2)) == freeze_id:
+            found = (0, "review not required")
+            continue
+        match = _DESIGNATION_MANUAL.match(note)
+        if match and int(match.group(1)) == ident and int(match.group(2)) == freeze_id:
+            if found is None:
+                found = (None, "manual designation")
+    return found if found is not None else (1, "no designation mark")
+
+
 def check_milestones(lots: list[dict], milestones: list[dict],
                      events: list[dict], since: float) -> Check:
-    """(c) jalon terminal après le dernier gel ; verdicts et preuve de quorum."""
+    """(c) jalon terminal après le dernier gel ; verdicts et quorum réel.
+
+    Les verdicts manquants sont signalés pour **tout** lot terminal de la
+    fenêtre, sans dépendre d'une marque de restauration : un rollback peut
+    avoir perdu la marque en même temps que les verdicts. Le besoin d'avis
+    est celui de la marque de désignation du gel (``required``), à défaut un
+    avis ; un événement ``validated`` reste la preuve de quorum. Un lot
+    terminal sans gel conservé ne peut pas prouver sa revue : il est signalé.
+    """
     check = Check("c", "terminal milestones and review quorum")
     by_lot: dict[int, list[dict]] = {}
     for row in milestones:
         by_lot.setdefault(int(row["work_item_id"]), []).append(row)
-    validated: dict[int, list[dict]] = {}
+    by_id: dict[int, list[dict]] = {}
     for row in events:
-        if str(row.get("state")) == "validated":
-            validated.setdefault(int(row["work_item_id"]), []).append(row)
+        by_id.setdefault(int(row["work_item_id"]), []).append(row)
     missing = []
-    lost = []
+    warnings = []
     for lot in lots:
         ident = int(lot["id"])
         moments = [value for value in (lot.get("updated_ts"), lot.get("event_ts"))
                    if value is not None]
         if not moments or max(moments) < since:
             continue
+        source = str(lot.get("source") or "")
+        branch = str(lot.get("branch") or "")
+        if source.startswith("review-after-merge:") or branch.startswith("integration/"):
+            continue            # pas de revue due : véhicule de paquet ou relecture
         rows = by_lot.get(ident) or []
         freezes = [row for row in rows if row.get("kind") == "frozen"
                    and row.get("at_ts") is not None]
         if not freezes:
+            warnings.append("#%d « %s »: no freeze milestone; review quorum is "
+                            "unprovable" % (ident, str(lot.get("title") or "")[:60]))
             continue
-        last_freeze = max(float(row["at_ts"]) for row in freezes)
+        freeze = max(freezes, key=lambda row: float(row["at_ts"]))
+        last_freeze = float(freeze["at_ts"])
         terminals = [float(row["at_ts"]) for row in rows
                      if row.get("kind") in ("merged", "closed", "delivered")
                      and row.get("at_ts") is not None]
@@ -619,36 +768,43 @@ def check_milestones(lots: list[dict], milestones: list[dict],
                               else "terminal milestone precedes the freeze",
                               _iso(last_freeze)))
             continue
+        lot_events = by_id.get(ident) or []
+        proofs = [row for row in lot_events
+                  if str(row.get("state")) == "validated"
+                  and row.get("created_ts") is not None
+                  and float(row["created_ts"]) > last_freeze]
+        if proofs:
+            continue
+        required, why = _review_need(lot_events, ident, int(freeze.get("id") or 0))
+        if required == 0:
+            continue
         verdicts = [row for row in rows if row.get("kind") == "verdict"
                     and row.get("at_ts") is not None
                     and float(row["at_ts"]) > last_freeze]
-        proofs = [row for row in validated.get(ident) or ()
-                  if row.get("created_ts") is not None
-                  and float(row["created_ts"]) > last_freeze]
-        if not verdicts and not proofs and last_freeze >= since:
-            source = str(lot.get("source") or "")
-            branch = str(lot.get("branch") or "")
-            if source.startswith("review-after-merge:") or branch.startswith("integration/"):
-                continue            # pas de revue due : véhicule de paquet ou relecture
-            # On ne parle des verdicts perdus que pour les lots que la
-            # restauration a touchés : sa marque est l'acteur `restauration`,
-            # une source `restauration-*` ou une note qui cite la restauration.
-            def restored(row):
-                note = str(row.get("note") or "").lower()
-                return (str(row.get("actor") or "") == "restauration"
-                        or any(word in note for word in RESTORE_WORDS))
-            if not (source.startswith("restauration") or any(restored(row) for row in rows)):
-                continue
-            lost.append("#%d « %s »: no verdict milestone and no validated event after %s"
-                        % (ident, str(lot.get("title") or "")[:60], _iso(last_freeze)))
+        actors = {str(row.get("actor") or "") for row in verdicts}
+        actors.discard("")
+        if required is None:
+            required, why = 1, "unreadable " + why
+        if len(actors) >= required:
+            continue
+        if not actors:
+            warnings.append("#%d « %s »: no verdict milestone after %s and no "
+                            "validated event (%s, %d required)"
+                            % (ident, str(lot.get("title") or "")[:60],
+                               _iso(last_freeze), why, required))
+        else:
+            warnings.append("#%d « %s »: %d of %d required verdict(s) after %s and "
+                            "no validated event (%s)"
+                            % (ident, str(lot.get("title") or "")[:60], len(actors),
+                               required, _iso(last_freeze), why))
     if missing:
         check.fail("%d delivered/merged lot(s) without a terminal milestone after "
                    "their last freeze" % len(missing), *missing[:30],
                    *(["... and %d more" % (len(missing) - 30)] if len(missing) > 30 else []))
-    if lost:
-        check.warn("%d lot(s) with lost review history (no quorum proof)" % len(lost),
-                   *lost[:20],
-                   *(["... and %d more" % (len(lost) - 20)] if len(lost) > 20 else []))
+    if warnings:
+        check.warn("%d lot(s) with lost review history (no quorum proof)"
+                   % len(warnings), *warnings[:30],
+                   *(["... and %d more" % (len(warnings) - 30)] if len(warnings) > 30 else []))
     if check.state == "ok":
         return check.ok("no delivered/merged lot without a terminal milestone after its last freeze")
     return check
@@ -732,8 +888,14 @@ def _in_bounds(row: dict, intervals: tuple, next_id: int) -> str:
 
 
 def check_sequences(sequences: list[dict], intervals: tuple, bound_state: str,
-                    bound_reason: str) -> Check:
-    """(e) séquences au-dessus des maxima restaurés et d'avant, sans ids réutilisés."""
+                    bound_reason: str, floors_state: str = "proven",
+                    floors_reason: str = "") -> Check:
+    """(e) séquences au-dessus des maxima restaurés et d'avant, sans ids réutilisés.
+
+    Les maxima d'avant doivent être **prouvés** (export ``--export-before``
+    ou schéma d'avant complet) : sans eux, on ne peut pas distinguer une
+    séquence rétablie au maximum du dump d'une séquence qui a perdu des ids
+    postérieurs. Le contrôle sort alors non concluant, jamais vert."""
     check = Check("e", "sequences above restored and post-incident ids")
     floor_lines = []
     for row in sequences:
@@ -762,6 +924,10 @@ def check_sequences(sequences: list[dict], intervals: tuple, bound_state: str,
                    % len(details), *details[:30],
                    *(["... and %d more" % (len(details) - 30)] if len(details) > 30 else []))
         return check
+    if floors_state != "proven":
+        return check.unreadable(
+            "before maxima unproven (%s): cannot prove that no post-incident id was "
+            "reused; %s" % (floors_state, floors_reason or "no before export"))
     if post_incident and bound_state != "installed":
         example = post_incident[0]
         return check.fail(
@@ -771,13 +937,10 @@ def check_sequences(sequences: list[dict], intervals: tuple, bound_state: str,
                int(example.get("before_max") or 0), int(example.get("public_max") or 0),
                bound_reason or "post-incident reference bound absent"))
     if bound_state == "unreadable":
-        return check.warn("post-incident reference bound unreadable: %s" % bound_reason)
+        return check.unreadable("post-incident reference bound unreadable: %s" % bound_reason)
     if bound_state == "absent":
-        if not post_incident:
-            return check.ok("%d sequence(s) above restored maxima; no post-incident row "
-                            "to isolate" % len(sequences))
-        return check.warn("no post-incident reference bound declared (#9568): no "
-                          "post-incident id range to isolate")
+        return check.ok("%d sequence(s) above restored and before maxima; no "
+                        "post-incident row to isolate" % len(sequences))
     return check.ok("%d sequence(s) above restored and post-incident maxima" % len(sequences))
 
 
@@ -790,20 +953,24 @@ def evaluate(*, agents: list[dict], before: list[dict] | None, before_source: st
              milestones: list[dict], events: list[dict], watches: list[dict],
              sequences: list[dict], intervals: tuple, bound_state: str,
              bound_reason: str, now: float, since: float,
-             liveness_s: float) -> list[Check]:
+             liveness_s: float, live: bool = True,
+             floors_state: str = "proven",
+             floors_reason: str = "") -> list[Check]:
     index = ({str(row.get("name")): row for row in before}
              if before is not None else None)
     return [
-        check_runners(agents, index, now, liveness_s),
+        check_runners(agents, index, now, liveness_s, live=live),
         check_registry(agents, before, before_source, before_error, owners),
         check_milestones(lots, milestones, events, since),
         check_watches(watches, agents, now),
-        check_sequences(sequences, intervals, bound_state, bound_reason),
+        check_sequences(sequences, intervals, bound_state, bound_reason,
+                        floors_state, floors_reason),
     ]
 
 
 def read(cfg, db, *, before_schema: str | None = None, before_file: str | None = None,
-         since: float | None = None, now: float | None = None) -> dict:
+         since: float | None = None, now: float | None = None,
+         live: bool = True) -> dict:
     """Lit la base restaurée et rend le rapport `ameesh-after-restore/1`."""
     moment = _now(db) if now is None else float(now)
     start = (moment - DEFAULT_WINDOW_S) if since is None else float(since)
@@ -812,14 +979,17 @@ def read(cfg, db, *, before_schema: str | None = None, before_file: str | None =
         owners = {str(row["name"]) for row in _rows(db, _OWNERS_SQL)}
     except db_mod.DbError:
         owners = set()
-    before, before_source, before_error = _before(
+    before, before_maxima, before_source, before_error = _before(
         db, schema=before_schema, path=before_file)
     lots = _lots(db)
     ids = [int(row["id"]) for row in lots]
     milestones = _milestones(db, ids)
     events = _events(db, ids)
     watches = _watches(db)
-    sequences = _sequences(db, cfg.schema or "public", before_schema)
+    sequences, floors_state, floors_reason = _sequences(
+        db, cfg.schema or "public",
+        before_schema=(before_schema if before_maxima is None else None),
+        before_maxima=before_maxima)
     intervals, bound_state, bound_reason = _bounds(cfg, moment)
     liveness = max(120.0, 2.0 * float(getattr(cfg, "runner_liveness_interval", 60.0) or 60.0))
     checks = evaluate(
@@ -827,7 +997,8 @@ def read(cfg, db, *, before_schema: str | None = None, before_file: str | None =
         before_error=before_error, owners=owners, lots=lots,
         milestones=milestones, events=events, watches=watches,
         sequences=sequences, intervals=intervals, bound_state=bound_state,
-        bound_reason=bound_reason, now=moment, since=start, liveness_s=liveness)
+        bound_reason=bound_reason, now=moment, since=start, liveness_s=liveness,
+        live=live, floors_state=floors_state, floors_reason=floors_reason)
     states = [check.state for check in checks]
     verdict = ("fail" if "fail" in states
                else "unreadable" if "unreadable" in states
@@ -840,7 +1011,10 @@ def read(cfg, db, *, before_schema: str | None = None, before_file: str | None =
         "since": _iso(start),
         "before": {"source": before_source or None,
                    "rows": len(before) if before is not None else None,
+                   "sequences": (len(before_maxima)
+                                 if before_maxima is not None else None),
                    "error": before_error or None},
+        "before_floors": {"state": floors_state, "reason": floors_reason or None},
         "post_incident_bound": {"state": bound_state, "reason": bound_reason or None},
         "checks": [check.to_dict() for check in checks],
         "defects": sum(1 for check in checks if check.state == "fail"),
@@ -864,12 +1038,18 @@ def format_report(report: dict) -> list[str]:
             lines.append("       - " + detail)
     before = report.get("before") or {}
     if before.get("source"):
-        lines.append("  before registry: %s (%s row(s))"
-                     % (before["source"], before.get("rows")))
+        lines.append("  before registry: %s (%s row(s), %s sequence maxima)"
+                     % (before["source"], before.get("rows"),
+                        "no" if before.get("sequences") is None
+                        else before.get("sequences")))
     elif before.get("error"):
         lines.append("  before registry: unreadable (%s)" % before["error"])
     else:
         lines.append("  before registry: none — restore-stopped rows are defects until proven")
+    floors = report.get("before_floors") or {}
+    if floors.get("state") and floors["state"] != "proven":
+        lines.append("  before maxima: %s (%s)"
+                     % (floors["state"], floors.get("reason") or "unproven"))
     return lines
 
 
@@ -877,9 +1057,49 @@ def format_report(report: dict) -> list[str]:
 # commande
 # --------------------------------------------------------------------------
 
+def _export_before(cfg, db) -> dict:
+    """État d'avant complet : registre + maxima de séquences.
+
+    Écrit par le même lecteur que le contrôle, il est la seule source qui
+    prouve les planchers (e) ; à jouer sur la base vive **avant** de la
+    restaurer."""
+    moment = _now(db)
+    agents = _agents(db)
+    rows = [{key: row.get(key) for key in (
+        "name", "status", "mode", "host", "stop_reason", "status_text",
+        "responsible", "created_by")} for row in agents]
+    sequences, _state, _reason = _sequences(db, cfg.schema or "public")
+    return {
+        "schema": "ameesh-after-restore-before/1",
+        "exported_at": _iso(moment),
+        "database": _masked(cfg.dsn),
+        "rows": rows,
+        "sequences": [{"table_name": row["table_name"],
+                       "column_name": row["column_name"],
+                       "sequence_name": row["sequence_name"],
+                       "max": row["public_max"]} for row in sequences],
+    }
+
+
+def _write_json(path: str, payload: dict) -> int:
+    target = os.path.expanduser(path)
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, sort_keys=True, indent=1)
+            stream.write("\n")
+        os.chmod(target, 0o600)
+    except OSError as exc:
+        print("after-restore: UNREADABLE — cannot write %s (%s)"
+              % (path, _short(exc)), file=sys.stderr)
+        return 2
+    return 0
+
+
 def command(cfg, *, dsn: str | None = None, before_schema: str | None = None,
             before_file: str | None = None, since: float | None = None,
-            now: float | None = None, as_json: bool = False) -> int:
+            now: float | None = None, live: bool = True,
+            export_before: str | None = None, as_json: bool = False) -> int:
     if dsn:
         cfg = dataclasses.replace(cfg, dsn=dsn)
     try:
@@ -888,9 +1108,22 @@ def command(cfg, *, dsn: str | None = None, before_schema: str | None = None,
         print("after-restore: UNREADABLE — database unreachable (%s)"
               % _short(exc), file=sys.stderr)
         return 2
+    if export_before:
+        try:
+            payload = _export_before(cfg, db)
+        except (db_mod.DbError, CheckError, ValueError) as exc:
+            print("after-restore: UNREADABLE — %s" % _short(exc), file=sys.stderr)
+            return 2
+        finally:
+            db.close()
+        code = _write_json(export_before, payload)
+        if code == 0:
+            print("after-restore: before state exported to %s (%d row(s), %d sequence(s))"
+                  % (export_before, len(payload["rows"]), len(payload["sequences"])))
+        return code
     try:
         report = read(cfg, db, before_schema=before_schema, before_file=before_file,
-                      since=since, now=now)
+                      since=since, now=now, live=live)
     except (db_mod.DbError, CheckError, ValueError) as exc:
         print("after-restore: UNREADABLE — %s" % _short(exc), file=sys.stderr)
         return 2
@@ -920,8 +1153,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                              "the registry before the restore (e.g. the snapshot the "
                              "restore transaction wrote)")
     parser.add_argument("--before", default=None, metavar="FILE",
-                        help="with --after-restore: JSON export of the registry before "
-                             "the restore (list of {name, status, ...})")
+                        help="with --after-restore: JSON export of the state before the "
+                             "restore (registry + sequence maxima), written by "
+                             "--export-before or a list of {name, status, ...}")
+    parser.add_argument("--export-before", default=None, metavar="FILE",
+                        help="with --after-restore: write the current state (registry + "
+                             "sequence maxima) to FILE and exit; run it before the restore")
+    parser.add_argument("--after-restart", action="store_true",
+                        help="with --after-restore: require live runners and leases "
+                             "(run after restarting the executors, before opening traffic); "
+                             "without it, runner liveness is deferred")
     parser.add_argument("--since", default=None, metavar="ISO",
                         help="with --after-restore: start of the window whose delivered/"
                              "merged lots are checked (default: 7 days)")
@@ -944,4 +1185,6 @@ def from_args(cfg, args: argparse.Namespace) -> int:
                    before_schema=getattr(args, "before_schema", None),
                    before_file=getattr(args, "before", None),
                    since=since, now=now,
+                   live=bool(getattr(args, "after_restart", False)),
+                   export_before=getattr(args, "export_before", None),
                    as_json=getattr(args, "json", False))

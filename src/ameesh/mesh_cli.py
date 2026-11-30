@@ -3896,7 +3896,7 @@ def cmd_migrate(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
-    if getattr(args, "after_restore", False):
+    if getattr(args, "after_restore", False) or getattr(args, "export_before", None):
         # #9604 : contrôles d'après restauration, en lecture seule. Ils ne
         # passent pas par le doctor ordinaire (autre base, autre verdict).
         from . import after_restore

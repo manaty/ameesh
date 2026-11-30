@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import pathlib
+import tempfile
 import types
 import unittest
 
@@ -436,3 +437,155 @@ class ArgumentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunnerPhaseTest(unittest.TestCase):
+    """Le contrôle (a) est différé avant relance, vivant après (#9604, B1)."""
+
+    NOW = epoch("2026-11-30T16:00:00Z")
+
+    def test_pre_restart_defers_liveness(self):
+        row = fast("a", "h1", lease=False)
+        row["seen_ts"] = None
+        check = ar.check_runners([row], None, self.NOW, 120, live=False)
+        self.assertEqual(check.state, "ok")
+        self.assertIn("after restart", check.summary)
+
+    def test_pre_restart_requires_a_host(self):
+        check = ar.check_runners([fast("a", "")], None, self.NOW, 120, live=False)
+        self.assertEqual(check.state, "fail")
+        self.assertIn("no host", "\n".join(check.details))
+
+    def test_post_restart_still_requires_a_live_runner(self):
+        row = fast("a", "h1", lease=False)
+        row["seen_ts"] = None
+        check = ar.check_runners([row], None, self.NOW, 120, live=True)
+        self.assertEqual(check.state, "fail")
+        self.assertIn("no lease", "\n".join(check.details))
+
+
+class SequenceFloorTest(unittest.TestCase):
+    """Sans maxima d'avant prouvés, (e) ne conclut pas (#9604, B1)."""
+
+    def sequence(self, **overrides):
+        row = {"sequence_name": "agent_mailbox_id_seq", "table_name": "agent_mailbox",
+               "column_name": "id", "last_value": 240114,
+               "public_max": 239121, "before_max": 239121}
+        row.update(overrides)
+        return row
+
+    def test_absent_floors_are_non_conclusive(self):
+        check = ar.check_sequences([self.sequence()], (), "installed", "",
+                                   "absent", "no before export")
+        self.assertEqual(check.state, "unreadable")
+        self.assertIn("before maxima unproven", check.summary)
+
+    def test_partial_floors_are_non_conclusive(self):
+        check = ar.check_sequences([self.sequence()], (), "installed", "",
+                                   "partial", "before schema lacks work_items")
+        self.assertEqual(check.state, "unreadable")
+        self.assertIn("partial", check.summary)
+
+    def test_unreadable_bound_is_non_conclusive(self):
+        check = ar.check_sequences([self.sequence()], (), "unreadable",
+                                   "permission denied", "proven", "")
+        self.assertEqual(check.state, "unreadable")
+        self.assertIn("bound unreadable", check.summary)
+
+    def test_a_floor_violation_still_fails_without_floors(self):
+        check = ar.check_sequences([self.sequence(last_value=10)], (), "installed", "",
+                                   "absent", "no before export")
+        self.assertEqual(check.state, "fail")
+
+    def test_before_file_carries_sequence_maxima(self):
+        payload = {"rows": [{"name": "veille", "status": "idle"}],
+                   "sequences": [{"table_name": "agent_mailbox",
+                                  "column_name": "id", "max": 239158}]}
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "avant.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            rows, maxima = ar._read_before_file(str(path))
+        self.assertEqual(rows[0]["name"], "veille")
+        self.assertEqual(maxima, {"agent_mailbox#id": 239158})
+
+    def test_a_registry_only_export_has_no_maxima(self):
+        payload = [{"name": "veille", "status": "idle"}]
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "avant.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            _rows, maxima = ar._read_before_file(str(path))
+        self.assertIsNone(maxima)
+
+
+class QuorumCheckTest(unittest.TestCase):
+    """Les verdicts perdus se voient sans marque de restauration (#9604, B2)."""
+
+    NOW = epoch("2026-11-30T16:00:00Z")
+    SINCE = epoch("2026-11-29T03:38:00Z")
+
+    def lot(self, *, source="equipe", branch=""):
+        return {"id": 8600, "title": "lot livré", "state": "delivered",
+                "journal_state": "delivered", "branch": branch, "source": source,
+                "updated_ts": epoch("2026-11-29T10:49:47Z"),
+                "event_ts": epoch("2026-11-30T02:12:49Z")}
+
+    def freeze(self):
+        return {"id": 7, "work_item_id": 8600, "kind": "frozen",
+                "at_ts": epoch("2026-11-29T04:30:54Z"), "actor": "x", "note": "gel"}
+
+    def merged(self):
+        return {"id": 8, "work_item_id": 8600, "kind": "merged",
+                "at_ts": epoch("2026-11-29T08:03:09Z"), "actor": "pilote",
+                "note": "fusion"}
+
+    def verdict(self, actor="relecteur"):
+        return {"id": 9, "work_item_id": 8600, "kind": "verdict",
+                "at_ts": epoch("2026-11-29T07:00:00Z"), "actor": actor,
+                "note": "ok"}
+
+    def designation(self, required, names, freeze_id=7):
+        payload = {"state": "designated", "required": required,
+                   "reviewers": [{"name": name} for name in names]}
+        return {"id": 10, "work_item_id": 8600, "state": "qa",
+                "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
+                "note": "review-designation:8600:%d: %s"
+                        % (freeze_id, json.dumps(payload))}
+
+    def test_lost_verdict_without_a_restore_mark_is_warned(self):
+        check = ar.check_milestones([self.lot()], [self.freeze(), self.merged()],
+                                    [], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("no verdict milestone", "\n".join(check.details))
+
+    def test_no_freeze_milestone_is_warned(self):
+        check = ar.check_milestones([self.lot()], [self.merged()], [], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("no freeze milestone", "\n".join(check.details))
+
+    def test_the_designation_required_count_is_the_quorum(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
+            [self.designation(2, ["a", "b"])], self.SINCE)
+        self.assertEqual(check.state, "warn")
+        self.assertIn("1 of 2 required", "\n".join(check.details))
+
+    def test_two_distinct_verdicts_reach_the_quorum(self):
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a"),
+                           self.verdict("b")],
+            [self.designation(2, ["a", "b"])], self.SINCE)
+        self.assertEqual(check.state, "ok")
+
+    def test_a_review_not_required_mark_closes_the_check(self):
+        event = {"id": 11, "work_item_id": 8600, "state": "qa",
+                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
+                 "note": "review-designation-none:8600:7:"}
+        check = ar.check_milestones([self.lot()], [self.freeze(), self.merged()],
+                                    [event], self.SINCE)
+        self.assertEqual(check.state, "ok")
+
+    def test_a_packet_vehicle_without_freeze_is_exempt(self):
+        check = ar.check_milestones(
+            [self.lot(branch="integration/paquet-1")], [self.merged()], [],
+            self.SINCE)
+        self.assertEqual(check.state, "ok")
