@@ -22,11 +22,23 @@
 # pour un repos complet, sans attendre les tours du mesh (le quiesce et le
 # contrôle des runners de l'hôte par le vm_adapter en tiennent lieu). Un
 # verrou flock sérialise entrer et sortir ; il est refusé sans attente par
-# défaut (le worker rejoue au tick suivant). Chaque non-requis pour NOM, comme
-# chaque entrée normale --pour NOM, mémorise NOM comme partante : une entrée
-# suivante ne la compte plus comme l'autre candidate et vide la liste, ce qui
-# couvre deux arrêts décidés avant que la première réplique ait disparu du
-# flux ; un sortir réussi retire les marques.
+# défaut (le worker rejoue au tick suivant).
+#
+# Cycle de vie des marques de partantes (B de revue #8557) : une marque NOM
+# signifie « l'arrêt de NOM est décidé, son retour n'est pas confirmé ». Elle
+# est posée quand entrer --pour NOM rend 0 (non-requis ou liste vidée) et
+# protège les entrées suivantes : NOM, même en flux et rattrapée, n'est plus
+# comptée comme l'autre candidate durable, donc une nouvelle entrée vide la
+# liste au lieu de laisser ANY 1 reposer sur une réplique qui va s'arrêter.
+# Seul sortir --pour NOM, après avoir observé NOM en flux ET rattrapée, efface
+# la marque de NOM : c'est la confirmation de son retour. Un sortir pour un
+# autre hôte, un sortir global ou un échec ne touchent jamais la marque d'un
+# autre hôte — sans quoi A qui revient (ou abandonne son arrêt) pendant que B
+# s'arrête encore effacerait la marque de B, et une entrée de A pourrait
+# croire B disponible puis laisser les deux s'arrêter avec une liste non vide
+# (COMMIT bloqués). Un sortir global exige donc une candidate rattrapée non
+# marquée ; il ne retire aucune marque. Seul retour-arriere.sh (geste
+# d'exploitant) efface le fichier des marques.
 #
 # Le script est idempotent et ne fait aucun geste si le primaire n'est pas le
 # hub : dans ce cas le déclencheur doit d'abord ramener le primaire sur le hub
@@ -53,13 +65,15 @@ usage: mode-veille.sh entrer [--pour NOM] [--raison TEXTE] [--sans-sauvegarde RA
            fin des tours (aucun bail vivant) et consigne l'état. Exige une
            sauvegarde logique de moins de 26 h ; --sans-sauvegarde RAISON
            déroge, la raison est consignée. Avec --pour NOM (une candidate
-           synchrone de noeuds.conf), ne fait rien si une autre candidate est
-           en flux et rattrapée ; sinon vide la liste sans attendre les tours.
-           Un non-requis, comme une entrée normale, mémorise NOM comme
-           partante pour l'entrée suivante.
-  sortir   attend qu'au moins une réplique synchrone soit en flux et ait
-           rejoué le flush courant, rétablit ANY 1, recharge et consigne.
-           --pour NOM est accepté et ne change pas ce comportement.
+           synchrone de noeuds.conf), ne fait rien si une autre candidate non
+           marquée est en flux et rattrapée ; sinon vide la liste sans
+           attendre les tours. Un non-requis, comme une entrée avec --pour,
+           marque NOM partante.
+  sortir   attend qu'une réplique synchrone soit en flux et ait rejoué le
+           flush courant, rétablit ANY 1, recharge et consigne. Avec
+           --pour NOM, attend NOM elle-même (retour confirmé) et n'efface que
+           sa marque de partante ; sans --pour, exige une candidate non
+           marquée et ne retire aucune marque. Un échec conserve les marques.
   etat     lit le marqueur local (aucun geste, aucun secret).
 
 Sortie 0 si le geste peut suivre (arrêt ou réveil des agents), non nulle
@@ -109,6 +123,11 @@ case $action in
       sed -e '/^mode=/d' -- "$VEILLE_ETAT"
     else
       printf 'mode=actif\n'
+    fi
+    # Les marques expliquent pourquoi une entrée vide la liste ou pourquoi le
+    # réveil global attend une ancre non marquée (#8557). Lecture seule.
+    if [[ -r $MARQUES_PARTANTS && -s $MARQUES_PARTANTS ]]; then
+      printf 'partants=%s\n' "$(sed -e '/^[[:space:]]*$/d' -- "$MARQUES_PARTANTS" | paste -sd, -)"
     fi
     exit 0
     ;;
@@ -161,6 +180,7 @@ nouvelle_entree=0
 resultat_echec=""
 tours_echec="?"
 partants=""
+marque_ajoutee=0
 
 maintenant() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
@@ -218,21 +238,21 @@ consigner_non_requis() {
   log "veille : non requis (autre candidate : $autre) — liste synchrone inchangée, aucun rechargement"
 }
 
-# Marques des partantes (#8557, B1 de revue) : un non-requis pour NOM, comme
-# une entrée normale pour NOM, note NOM. L'entrée suivante ne compte plus NOM
-# comme « l'autre candidate » et vide la liste même si NOM n'a pas encore
-# disparu du flux ; sans cela, deux arrêts décidés avant que la première
-# réplique ne tombe pouvaient tous deux ne rien faire, puis laisser la liste
-# ANY 1 sans aucun standby (COMMIT bloqués). Les marques sont lues et écrites
-# sous le verrou ; une marque illisible ou non écrite fait échouer l'entrée,
-# pour que le worker du vm_adapter n'arrête pas la réplique.
+# Marques des partantes (#8557) : un non-requis pour NOM, comme une entrée avec
+# --pour NOM, note NOM. L'entrée suivante ne compte plus NOM comme « l'autre
+# candidate » et vide la liste même si NOM n'a pas encore disparu du flux ;
+# sans cela, deux arrêts décidés avant que la première réplique ne tombe
+# pouvaient tous deux ne rien faire, puis laisser la liste ANY 1 sans aucun
+# standby (COMMIT bloqués). Les marques sont lues et écrites sous le verrou ;
+# une marque illisible ou non écrite fait échouer l'entrée, pour que le worker
+# du vm_adapter n'arrête pas la réplique.
 charger_partants() {
   partants=""
   [[ -e $MARQUES_PARTANTS ]] || return 0
   [[ -r $MARQUES_PARTANTS ]] \
-    || die "marques de partantes illisibles : $MARQUES_PARTANTS (entrée refusée)"
+    || die "marques de partantes illisibles : $MARQUES_PARTANTS (geste refusé)"
   partants=$(sed -e '/^[[:space:]]*$/d' -- "$MARQUES_PARTANTS") \
-    || die "marques de partantes illisibles : $MARQUES_PARTANTS (entrée refusée)"
+    || die "marques de partantes illisibles : $MARQUES_PARTANTS (geste refusé)"
   return 0
 }
 
@@ -242,8 +262,13 @@ est_partant() {
   grep -qxF -- "$nom" <<< "$partants"
 }
 
+# Pose la marque de NOM et retient si elle est nouvelle (marque_ajoutee) : le
+# trap d'échec doit pouvoir retirer une marque posée par une entrée qui n'a
+# finalement pas rendu 0, sans jamais retirer celle d'une entrée antérieure.
 marquer_partant() {
   local nom=$1 dossier tmp nouveau
+  marque_ajoutee=0
+  est_partant "$nom" || marque_ajoutee=1
   dossier=$(dirname -- "$MARQUES_PARTANTS")
   [[ -d $dossier ]] || install -d -m 0755 -- "$dossier"
   tmp=$(mktemp "$dossier/.mode-veille-partants.XXXXXX") \
@@ -267,12 +292,41 @@ marquer_partant() {
   partants=$nouveau
 }
 
-# Best-effort : une marque qui reste ne fait que vider la liste un peu plus
-# tôt à l'entrée suivante (sûr, jamais bloquant) ; un réveil réussi la retire.
-demarquer_tous_partants() {
-  partants=""
-  [[ ! -e $MARQUES_PARTANTS ]] || rm -f -- "$MARQUES_PARTANTS" 2>/dev/null || true
-  return 0
+# Efface la seule marque de NOM : c'est la confirmation de son retour, donnée
+# par sortir --pour NOM quand NOM est observée en flux et rattrapée. Les
+# marques des autres hôtes sont conservées : leur arrêt peut encore être en
+# cours, et les compter comme disponibles laisserait ANY 1 reposer sur une
+# réplique qui va s'arrêter (B de revue #8557). Best-effort : une marque qui
+# reste ne fait qu'être plus conservatrice à l'entrée suivante (sûr, jamais
+# bloquant) ; elle n'est jamais retirée par le sortir d'un autre hôte.
+demarquer_partant() {
+  local nom=$1 dossier tmp nouveau
+  [[ -n $partants ]] || return 0
+  est_partant "$nom" || return 0
+  nouveau=$(grep -vxF -- "$nom" <<< "$partants" || true)
+  dossier=$(dirname -- "$MARQUES_PARTANTS")
+  if [[ -z $nouveau ]]; then
+    if rm -f -- "$MARQUES_PARTANTS" 2>/dev/null; then
+      partants=""
+      return 0
+    fi
+    log "ATTENTION : marque de $nom non retirée de $MARQUES_PARTANTS (conservée, entrée suivante plus prudente)"
+    return 1
+  fi
+  tmp=$(mktemp "$dossier/.mode-veille-partants.XXXXXX" 2>/dev/null) || {
+    log "ATTENTION : temporaire impossible dans $dossier ; marque de $nom conservée"
+    return 1
+  }
+  if printf '%s\n' "$nouveau" > "$tmp" 2>/dev/null \
+    && chmod 0644 -- "$tmp" 2>/dev/null \
+    && { (( EUID != 0 )) || chown root:root -- "$tmp" 2>/dev/null; } \
+    && mv -f -- "$tmp" "$MARQUES_PARTANTS" 2>/dev/null; then
+    partants=$nouveau
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  log "ATTENTION : marque de $nom non retirée de $MARQUES_PARTANTS (conservée, entrée suivante plus prudente)"
+  return 1
 }
 
 # Annule une entrée fraîche qui a échoué avant que le déclencheur n'arrête
@@ -284,6 +338,16 @@ demarquer_tous_partants() {
 annuler_entree() {
   set +e
   local resultat=${resultat_echec:-echec-entree}
+  # Une marque posée par cette entrée qui n'a pas rendu 0 ne correspond à
+  # aucun arrêt décidé : on la retire (jamais celle d'une entrée antérieure).
+  # Pour un non-requis, cette entrée ne pose pas de marqueur d'état.
+  if (( marque_ajoutee )) && [[ -n $pour ]]; then
+    if demarquer_partant "$pour"; then
+      log "entrée échouée : marque de $pour retirée (aucun arrêt décidé)"
+    else
+      log "entrée échouée : marque de $pour conservée (entrée suivante plus prudente)"
+    fi
+  fi
   (( marqueur_pose && nouvelle_entree )) || return 0
   retirer_mode_veille
   ecrire_fichier "$CONF_FRAGMENT" 0644 "$(fragment_conf)"
@@ -346,14 +410,41 @@ attendre_tours() {
   return 1
 }
 
-# Attend qu'au moins un candidat synchrone soit en flux et rattrapé ;
-# imprime les noms rattrapés, ou rien en cas de dépassement.
-attendre_rattrapage() {
-  local essais=$(( ATTENTE_REVEIL / 2 )) i rattrapes=""
+# Attend qu'un candidat synchrone non marqué partante soit en flux et rattrapé
+# ; imprime les noms non marqués rattrapés, ou rien en cas de dépassement. Une
+# candidate marquée ne peut pas servir d'ancre : son arrêt est décidé et elle
+# peut disparaître juste après, laissant ANY 1 sans standby (B de revue
+# #8557).
+attendre_rattrapage_non_marque() {
+  local essais=$(( ATTENTE_REVEIL / 2 )) i rattrapes="" nom
+  local -a retenus
   (( essais > 0 )) || essais=1
   for ((i = 0; i < essais; i++)); do
     rattrapes=$(sync_candidats_rattrapes || true)
-    if [[ -n $rattrapes ]]; then
+    retenus=()
+    while IFS= read -r nom; do
+      [[ -n $nom ]] || continue
+      est_partant "$nom" && continue
+      retenus+=("$nom")
+    done <<< "$rattrapes"
+    if (( ${#retenus[@]} )); then
+      printf '%s\n' "${retenus[@]}"
+      return 0
+    fi
+    (( i + 1 < essais )) && sleep 2
+  done
+  return 1
+}
+
+# Attend que NOM précisément soit en flux et rattrapée : c'est la confirmation
+# de son retour, qui autorise à effacer sa seule marque. Imprime tous les noms
+# rattrapés, ou rien en cas de dépassement.
+attendre_rattrapage_de() {
+  local cible=$1 essais=$(( ATTENTE_REVEIL / 2 )) i rattrapes=""
+  (( essais > 0 )) || essais=1
+  for ((i = 0; i < essais; i++)); do
+    rattrapes=$(sync_candidats_rattrapes || true)
+    if grep -qxF -- "$cible" <<< "$rattrapes"; then
       printf '%s' "$rattrapes"
       return 0
     fi
@@ -366,12 +457,14 @@ entrer() {
   exiger_primaire
 
   # #8557 : arrêt d'une seule réplique. Si une autre candidate que NOM est en
-  # flux et rattrapée, ANY 1 reste satisfait sans elle : aucun geste, aucun
-  # rechargement. La sauvegarde n'est pas requise pour ce non-geste (la
-  # durabilité reste portée par l'autre candidate). NOM est marquée partante
-  # pour que l'entrée de l'autre réplique vide la liste même si NOM est encore
-  # visible en flux (B1 de revue) ; une marque non écrite fait échouer
-  # l'entrée, donc le worker n'arrête rien.
+  # flux et rattrapée et n'est pas marquée partante, ANY 1 reste satisfait
+  # sans elle : aucun geste, aucun rechargement. La sauvegarde n'est pas
+  # requise pour ce non-geste (la durabilité reste portée par l'autre
+  # candidate). NOM est marquée partante pour que l'entrée de l'autre réplique
+  # vide la liste même si NOM est encore visible en flux (B1 de revue), et sa
+  # marque reste jusqu'à ce que son propre sortir --pour NOM confirme son
+  # retour ; une marque non écrite fait échouer l'entrée, donc le worker
+  # n'arrête rien.
   if [[ -n $pour ]]; then
     charger_partants
     autres=$(sync_candidats_rattrapes_sauf "$pour")
@@ -473,19 +566,45 @@ sortir() {
   exiger_primaire
 
   if (( !veille )); then
-    demarquer_tous_partants
-    log "mode veille inactif : rien à rétablir"
+    # Hors veille, aucun geste sur la liste. Un sortir --pour NOM reste une
+    # confirmation de retour : si NOM est en flux et rattrapée, sa seule
+    # marque est effacée. Celles des autres hôtes restent : leur arrêt peut
+    # encore être en cours. Sans --pour, aucune marque n'est retirée (le
+    # sortir d'un hôte ne confirme jamais le retour d'un autre).
+    if [[ -n $pour ]]; then
+      charger_partants
+      rattrapes=$(sync_candidats_rattrapes || true)
+      if grep -qxF -- "$pour" <<< "$rattrapes"; then
+        if demarquer_partant "$pour"; then
+          log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), sa marque est retirée ; les marques des autres hôtes sont conservées"
+        else
+          log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), mais sa marque n'a pas pu être retirée (conservée, entrée suivante plus prudente)"
+        fi
+      else
+        log "mode veille inactif : rien à rétablir ; $pour n'est pas encore rattrapée, sa marque est conservée"
+      fi
+    else
+      log "mode veille inactif : rien à rétablir (aucune marque retirée)"
+    fi
     return 0
   fi
+  charger_partants
   sync_avant=$(valeur_veille sync_avant || true)
   sauvegarde=$(valeur_veille sauvegarde || true)
   raison_etat=$(valeur_veille raison || true)
 
-  if ! rattrapes=$(attendre_rattrapage); then
+  if [[ -n $pour ]]; then
+    if ! rattrapes=$(attendre_rattrapage_de "$pour"); then
+      flux=$(sync_candidats_en_flux || true)
+      sync_apres=""
+      consigner veille "0" "reveil-incomplet"
+      die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; liste synchrone laissée vide, sa marque est conservée"
+    fi
+  elif ! rattrapes=$(attendre_rattrapage_non_marque); then
     flux=$(sync_candidats_en_flux || true)
     sync_apres=""
     consigner veille "0" "reveil-incomplet"
-    die "aucune réplique rattrapée après ${ATTENTE_REVEIL}s (en flux : ${flux:-aucune}) : liste synchrone laissée vide, agents à vérifier avant de rétablir"
+    die "aucune réplique non marquée rattrapée après ${ATTENTE_REVEIL}s (en flux : ${flux:-aucune}) : liste synchrone laissée vide, marques conservées, agents à vérifier avant de rétablir"
   fi
 
   retirer_mode_veille
@@ -511,10 +630,18 @@ sortir() {
   fi
   sync_apres=$apres
   consigner actif "0" "ok"
-  demarquer_tous_partants
 
   log "réveil : réplique(s) rattrapée(s) : $(printf '%s' "$rattrapes" | paste -sd, -)"
   log "réveil : synchronous_standby_names rétabli : $apres"
+  if [[ -n $pour ]]; then
+    if demarquer_partant "$pour"; then
+      log "réveil : retour de $pour confirmé, sa marque retirée ; les marques des autres hôtes sont conservées"
+    else
+      log "réveil : retour de $pour confirmé, sa marque conservée faute d'effacement ; les marques des autres hôtes sont conservées"
+    fi
+  else
+    log "réveil : aucune marque retirée (une marque n'est effacée que par le sortir --pour de son hôte)"
+  fi
   log "réveil : consigné dans $VEILLE_ETAT ; le déclencheur peut rendre les agents"
 }
 

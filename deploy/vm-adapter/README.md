@@ -933,9 +933,10 @@ Comportement du worker :
    donne `standby enter refused` : ni intention d'arrêt, ni arrêt. Le tick
    suivant rejoue (le script est idempotent). Avec `entrer --pour <nom>`
    (#8557), le script ne touche à rien si l'autre candidate synchrone est en
-   flux et rattrapée (`ANY 1` reste satisfait) ; sinon il vide la liste sans
-   attendre les tours du mesh. Le nom est validé contre `noeuds.conf`
-   (candidate synchrone) : un nom inconnu est refusé, l'arrêt n'a pas lieu.
+   flux, rattrapée et non marquée partante (`ANY 1` reste satisfait) ; sinon
+   il vide la liste sans attendre les tours du mesh. Le nom est validé contre
+   `noeuds.conf` (candidate synchrone) : un nom inconnu est refusé, l'arrêt
+   n'a pas lieu.
    Si l'intention était déjà posée,
    la borne `halt_deadline_s` court et son alerte `halt_deadline` nomme
    l'hôte, sans arrêt. L'intention d'entrée est écrite **avant** l'appel
@@ -947,8 +948,15 @@ Comportement du worker :
    les cibles `replica` sont revenues (portes ouvertes, ou retour de la
    génération courante terminé). Sinon il attend le retour de l'autre
    (`ready; standby exit waits for the other replica`). Sinon il lance
-   `standby_exit_argv` (`mode-veille.sh sortir --pour <nom>`, sans effet hors
-   veille).
+   `standby_exit_argv` (`mode-veille.sh sortir --pour <nom>`, sans effet sur
+   la liste hors veille). Ce `sortir --pour <nom>` attend **cette** réplique
+   (en flux et rattrapée) : c'est la confirmation de son retour, et il
+   n'efface que sa marque de partante. Les marques des autres répliques
+   restent tant que leur propre `sortir --pour` ne les a pas confirmées — B
+   peut encore s'arrêter quand A revient, et effacer sa marque ferait croire
+   à une nouvelle entrée de A que B est disponible (B de revue #8557). Si la
+   réplique n'est pas encore rattrapée, le `sortir` échoue sans rien changer
+   d'autre : la liste reste vide et le worker rejoue.
 3. **Échec de la sortie : alerte et reprise.** Le retour n'est jamais défait.
    Le journal du worker porte
    `ready; standby exit failed (synchronous list left empty)` (ou

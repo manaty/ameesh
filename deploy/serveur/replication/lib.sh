@@ -45,8 +45,10 @@ ATTENTE=${AMEESH_REPLICATION_ATTENTE:-60}
 ATTENTE_TOURS=${AMEESH_REPLICATION_ATTENTE_TOURS:-600}
 ATTENTE_REVEIL=${AMEESH_REPLICATION_ATTENTE_REVEIL:-900}
 VEILLE_ETAT=${AMEESH_REPLICATION_VEILLE:-$AMEESH_REPLICATION_ETC/mode-veille}
-# Marques des répliques dont l'arrêt est décidé (#8557, B1 de revue) : un
-# fichier à côté de l'état, écrit atomiquement par mode-veille.sh.
+# Marques des répliques dont l'arrêt est décidé (#8557) : un fichier à côté de
+# l'état, écrit atomiquement par mode-veille.sh. Une marque ne disparaît que
+# par le sortir --pour de sa propre réplique, après retour confirmé (en flux et
+# rattrapée) ; le sortir d'un autre hôte ne la touche pas.
 MARQUES_PARTANTS=$VEILLE_ETAT.partants
 SAUVEGARDES_DIR=${AMEESH_SAUVEGARDES_DIR:-/home/ameesh/sauvegardes}
 SAUVEGARDE_MAX_AGE_S=${AMEESH_SAUVEGARDE_MAX_AGE_S:-93600}  # 26 h
