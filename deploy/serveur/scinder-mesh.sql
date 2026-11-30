@@ -80,6 +80,18 @@ UPDATE thread_index         SET last_author = NULL, last_excerpt = ''
 
 DELETE FROM agent_registry WHERE name IN (SELECT name FROM retire);
 
+-- #9569 : la scission retire des lots par choix (pas un incident de file).
+-- Le relevé de la porte de création repart de la file gardée ; sinon la
+-- prochaine création serait refusée comme une chute de work_items jusqu'à
+-- une levée de pilote. La porte est réarmée par la passe suivante ; la
+-- table peut manquer sur une copie antérieure à 0618.
+DO $$
+BEGIN
+    IF to_regclass('work_creation_gate') IS NOT NULL THEN
+        DELETE FROM work_creation_gate;
+    END IF;
+END $$;
+
 SELECT 'personas gardées' AS quoi, count(*) FROM agent_registry
 UNION ALL SELECT 'messages', count(*) FROM agent_mailbox
 UNION ALL SELECT 'lots', count(*) FROM work_items

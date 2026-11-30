@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
-from . import canon, mail, plan_github, role_run, storage
+from . import canon, creation_gate, mail, plan_github, role_run, storage
 from .config import NAME_RE
 from .fil import UnreadableBody, unreadable_reason
 
@@ -678,6 +678,12 @@ def deliver(db, sub, events, until, feed, host, *, partial=False,
         agent = st.agents.get(sub.agent)
         if agent is None or agent.get("status") == "stopped":
             raise ValueError("GitHub watcher absent or stopped: %s" % sub.agent)
+        # #9569 : le gel de la création et l'attente motivée du pilote sont
+        # relus dans la transaction qui dépose le digest ; un incident de file
+        # arrête la remise et le curseur ne bouge pas (aucun fait perdu).
+        if creation_gate.applies(tx):
+            creation_gate.assert_clear(tx, project=sub.project,
+                                       cfg=getattr(db, "cfg", None), now=now)
         # #8195 : clôt les sujets des épiques fermées, dans la même transaction
         # que le curseur (idempotent : un sujet clos garde sa date).
         for event in events:
@@ -760,6 +766,9 @@ class Watcher:
         self.next = {}
         self._warned = set()
         self._stalled = set()
+        #: #9569 : les veilles déjà dites suspendues, pour ne pas répéter le
+        #: journal à chaque passe tant que le gel dure.
+        self._gated = set()
         self._standby = None
 
     def _warn(self, text):
@@ -790,9 +799,39 @@ class Watcher:
             return []
         declared = (self.declarations if self.declarations is not None else
                     subscriptions(canon.load_configured(self.cfg), self._warn))
+        # #9569 : même gel que le découpage, sur tous les hôtes (la base est
+        # commune). Le relevé précède la veille ; un incident de file arrête
+        # les remises, pas la collecte des preuves (audit, réparation). Un
+        # banc sans SQL (double de test) n'a pas de porte : il laisse passer.
+        gate_applies = creation_gate.applies(db)
+        frozen = False
+        if not self.dry_run and gate_applies:
+            try:
+                gate = creation_gate.observe(db, now=now, cfg=self.cfg)
+                frozen = bool(gate.get("frozen"))
+            except Exception as exc:  # noqa: BLE001 - porte illisible : on tient
+                frozen = True
+                self.log("GitHub watch: creation gate unreadable; no delivery (%s)"
+                         % plan_github._one_line(exc))
         reports = []
+        blocked = set()
         for sub in declared:
             key = (sub.project, sub.repo)
+            if frozen:
+                blocked.add(sub.project)
+                continue
+            if not self.dry_run and gate_applies:
+                why = creation_gate.refusal(db, project=sub.project,
+                                            cfg=self.cfg, now=now)
+                if why:
+                    blocked.add(sub.project)
+                    if key not in self._gated:
+                        self._gated.add(key)
+                        self.log("GitHub watch %s (%s): creation suspended — %s"
+                                 % (sub.repo, sub.project,
+                                    plan_github._one_line(why)))
+                    continue
+                self._gated.discard(key)
             if now < self.next.get(key, 0):
                 continue
             self.next[key] = now + sub.interval
@@ -856,7 +895,8 @@ class Watcher:
             try:
                 if self.api is None:
                     self.api = plan_github.client(cache_dir=self.cfg.state_dir, caller="github-watch")
-                follow_up(db, self.cfg, declared, now, api=self.api, log=self.log)
+                follow_up(db, self.cfg, declared, now, api=self.api, log=self.log,
+                          blocked=blocked)
             except Exception as exc:
                 self.log("GitHub watch follow-up: failed (%s)" % plan_github._one_line(exc))
         return reports
@@ -941,14 +981,17 @@ def _mesh_reply(api, entry, cache):
     return ""
 
 
-def follow_up(db, cfg, declared, now, *, api=None, log=None):
+def follow_up(db, cfg, declared, now, *, api=None, log=None, blocked=()):
     """Close proven inputs, recall the watcher at 60 min, escalate at 2 h.
 
     Deterministic: every proof is read from the base or the ticket, never
     asserted by an agent. Mail and stamps commit together: a failed send keeps
-    the input due for the next pass.
+    the input due for the next pass. #9569: a project whose lot creation is
+    suspended (gate or pilot hold) gets no recall or escalation: the watcher
+    could not turn the input into a lot anyway.
     """
     log = log or (lambda text: None)
+    blocked = set(blocked or ())
     st = storage.of(db)
     watchers = {(sub.project, sub.repo): sub.agent for sub in declared}
     cache, reads = {}, 0
@@ -960,6 +1003,8 @@ def follow_up(db, cfg, declared, now, *, api=None, log=None):
     # budget every time (#5520).
     for entry in st.github_watch.open_entries(
             FOLLOW_UP_LIMIT, checked_before=now - FOLLOW_UP_EVERY):
+        if entry["project"] in blocked:
+            continue
         age = now - float(entry["delivered_at"])
         proof = st.github_watch.local_proof(entry)
         read_skipped = False

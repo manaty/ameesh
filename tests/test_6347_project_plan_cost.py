@@ -9,7 +9,7 @@ from ameesh.storage.postgres.work_footprints import (
 
 class SnapshotGuardsTest(PgTestCase):
     def setUp(self):
-        self.db.execute("TRUNCATE work_items CASCADE")
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
         self.ids = []
         for state, app, assignee, source, branch, kind in (
             ('intake', ' acme ', None, '', '', 'bug'),

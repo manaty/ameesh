@@ -168,7 +168,7 @@ class CanonFieldTest(_TmpMixin, unittest.TestCase):
 
 class LiftTest(PgTestCase):
     def setUp(self):
-        self.db.execute("TRUNCATE work_items CASCADE")
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
 
     def blocked(self, devices=("nx-carina",), cases="cas iOS", before="qa"):
         ident = work.add(self.db, title="écran GCash", app="nexlink")["id"]
