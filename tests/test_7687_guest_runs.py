@@ -154,6 +154,41 @@ class GuestJobsTest(unittest.TestCase):
         os.makedirs(os.path.join(self.proc, "600", "cmdline"))
         self.assertIsNone(self.scan())
 
+    def test_a_process_gone_since_the_listing_is_not_a_hidden_shell(self):
+        # #8563: an entry listed then gone (ENOENT) exited; the reading on
+        # ameesh-agents-3 turned unknown after each job because of it
+        os.makedirs(os.path.join(self.proc, "601"))
+        self.assertEqual(self.scan(), 0)
+
+    def test_a_process_exiting_during_the_read_is_not_a_hidden_shell(self):
+        # #8563: a /proc entry whose task is being reaped reads ESRCH
+        self._failing_cmdline(ProcessLookupError(3, "No such process"))
+        self.assertEqual(self.scan(), 0)
+
+    def test_a_refused_cmdline_stays_unknown(self):
+        # #8563: only a vanished process is skipped; a refusal may hide one
+        self._failing_cmdline(PermissionError(13, "Permission denied"))
+        self.assertIsNone(self.scan())
+
+    def test_a_gone_process_keeps_a_live_shell_counted(self):
+        shell(self.proc)
+        os.makedirs(os.path.join(self.proc, "601"))
+        self.assertEqual(self.scan(), 1)
+
+    def _failing_cmdline(self, error: OSError) -> None:
+        proc_entry(self.proc, "602", "sleep")
+        target = os.path.join(self.proc, "602", "cmdline")
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if path == target:
+                raise error
+            return real_open(path, *args, **kwargs)
+
+        patcher = mock.patch("builtins.open", fake_open)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_an_unreadable_user_slice_is_unknown(self):
         # cx2's probe: a `user.slice` that cannot be listed used to vanish and
         # let the scan return a false zero
