@@ -420,7 +420,7 @@ def _thread(ctx: Context, db, params, query) -> dict:
         entries = transport.read(thread, since=since)
     except fil.ThreadError as exc:
         raise ApiError(400, "bad_query", str(exc)) from exc
-    intervals = incident_references.load(ctx.cfg.state_dir)
+    intervals = incident_references.load(ctx.cfg)
     result = []
     for e in entries:
         row = {"id": e.id, "author": e.author, "recipient": e.recipient,
@@ -1791,7 +1791,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         whether the retention's watermark passed the position — events after
         it may be gone, the client must reset)."""
         from . import incident_references
-        intervals = incident_references.load(self.ctx.cfg.state_dir)
+        intervals = incident_references.load(self.ctx.cfg)
         wrote, lost = False, False
         while True:
             rows, waiting, pruned = self.read(

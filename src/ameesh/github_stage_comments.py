@@ -220,7 +220,7 @@ def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings)
     # Single writer, as for the issue projection. Local receipts avoid re-reading
     # completed threads; remote markers still reconcile a POST with a lost ack.
     folder = getattr(getattr(db, "cfg", None), "state_dir", None)
-    intervals = incident_references.load(folder) if folder else ()
+    intervals = incident_references.load(db.cfg) if getattr(db, "cfg", None) else ()
     path = Path(folder) / "github-stage-comments.json" if folder else None
     try:
         checkpoint = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else {}

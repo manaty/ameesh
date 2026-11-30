@@ -245,7 +245,7 @@ def _main_list(cfg, db, args) -> int:
     after = args.after
     if after is None:
         after = max(0, store.bounds()["last"] - args.limit)
-    intervals = incident_references.load(cfg.state_dir)
+    intervals = incident_references.load(cfg)
     rows = [incident_references.detach_event(row, intervals)
             for row in store.after(after, args.limit)]
     if args.json:

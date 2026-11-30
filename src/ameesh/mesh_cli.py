@@ -2092,7 +2092,8 @@ def work_rows(db, *, state: str | None = None, assignee: str | None = None,
 def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
                 target: str | None = None) -> dict | None:
     """The object of `ameesh work show --json` (also `GET /api/v1/lots/{id}`)."""
-    from . import canon as canon_mod, merge_queue, plan, stagnation
+    from . import canon as canon_mod, incident_references, merge_queue, plan, stagnation
+    intervals = incident_references.load(cfg)
 
     def lire(db):
         item = work.get(db, lot_id)
@@ -2100,7 +2101,8 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             return None
         # #4349 : le nom générique du cycle de vie, à côté de l'état v1.
         item["lifecycle"] = work_lifecycle.lifecycle_name(item["state"])
-        item["events"] = work.events(db, lot_id)
+        item["events"] = incident_references.attached_lot_events(
+            lot_id, work.events(db, lot_id), intervals)
         item["milestones"] = work.milestones(db, lot_id)
         # #2988 : la tête relue écrite à la création (`reviewed head:`), ou
         # `absent` pour un lot né d'une revue sans tête.
@@ -2115,7 +2117,8 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             # journal plus long que la fenêtre de `work show` : la création
             # seule porte la marque, on la relit sans tronquer
             try:
-                full = work.events(db, lot_id, limit=None)
+                full = incident_references.attached_lot_events(
+                    lot_id, work.events(db, lot_id, limit=None), intervals)
             except Exception:  # noqa: BLE001 - l'affichage ne casse pas le lot
                 full = []
             item["reviewed"] = intake_neighbors.reviewed_head_of(full)

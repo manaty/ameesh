@@ -2035,6 +2035,7 @@
           },
           "type": {
             "enum": [
+              "incident.detached",
               "lot.updated",
               "turn.started",
               "turn.ended",
@@ -3043,6 +3044,9 @@
                 "author": {
                   "type": "string"
                 },
+                "historical_meta": {
+                  "type": "string"
+                },
                 "id": {
                   "type": [
                     "string",
@@ -3053,6 +3057,9 @@
                   "type": "object"
                 },
                 "recipient": {
+                  "type": "string"
+                },
+                "reference_status": {
                   "type": "string"
                 },
                 "text": {

@@ -753,7 +753,7 @@ def _fil(cfg: Config, project: str) -> tuple[list[str], int]:
     except Exception:
         return ["(project thread unreadable)"], 0
     from . import incident_references
-    intervals = incident_references.load(cfg.state_dir)
+    intervals = incident_references.load(cfg)
     total = len(entries)
     lines: list[str] = []
     budget = FIL_MAX_BYTES
@@ -1214,7 +1214,7 @@ def _clip_lines(lines: list[str], limit: int) -> list[str]:
     return out
 
 
-def _lot_sheet(db, item: dict) -> list[str]:
+def _lot_sheet(db, item: dict, *, intervals=()) -> list[str]:
     """La fiche du lot : identité, état, attente, estimate, branche, notes."""
     lot = item.get("id")
     out = ["## Lot #%s — %s" % (lot, fil.excerpt(item.get("title") or "", 160))]
@@ -1270,7 +1270,9 @@ def _lot_sheet(db, item: dict) -> list[str]:
         events = work_mod.events(db, int(lot), LOT_NOTES_MAX * 3)
     except Exception:
         events = []
-    notes = [e for e in events if (e.get("note") or "").strip()][:LOT_NOTES_MAX]
+    notes = [e for e in events if (e.get("note") or "").strip()
+             and not any(b.contains_lot_event(int(lot), float(e.get("created_ts") or 0))
+                         for b in intervals)][:LOT_NOTES_MAX]
     if notes:
         out.append("- last notes (oldest first):")
         out += ["  - %s %s: %s" % (_stamp(e.get("created_ts")), e.get("actor") or "?",
@@ -1279,7 +1281,7 @@ def _lot_sheet(db, item: dict) -> list[str]:
     return out
 
 
-def _lot_thread(db, name: str, lot: str) -> list[str]:
+def _lot_thread(db, name: str, lot: str, *, intervals=()) -> list[str]:
     """Le fil du lot : décisions en attente, non-lus et courriers déjà livrés
     pour ce lot (#2539). Ces derniers ne sont plus ``unread`` : sans eux, une
     session neuve ouverte après une bascule perdrait le verdict reçu dans la
@@ -1290,6 +1292,9 @@ def _lot_thread(db, name: str, lot: str) -> list[str]:
         decisions = storage.of(db).decisions.pending_for_lot(str(lot))
     except Exception:
         decisions = []
+    decisions = [d for d in decisions if not any(
+        d.get("id") in b.decisions and b.contains_time(float(d.get("created_ts") or 0))
+        for b in intervals)]
     for d in decisions[:LOT_DECISIONS_MAX]:
         question = ((d.get("payload") or {}).get("decision") or {}).get("question") \
             or d.get("body") or ""
@@ -1301,6 +1306,11 @@ def _lot_thread(db, name: str, lot: str) -> list[str]:
                    if str(m.get("work_item_id") or "").strip() == str(lot)]
     except Exception:
         non_lus = []
+    def ambiguous_mail(m):
+        return any(b.contains_time(float(m.get("created_ts") or 0)) and
+                   any(lo <= (m.get("id") or 0) <= hi for lo, hi in b.mail_ranges)
+                   for b in intervals)
+    non_lus = [m for m in non_lus if not ambiguous_mail(m)]
     for m in non_lus[:LOT_MAIL_MAX]:
         lignes.append("- unread #%s (from %s, %s): %s" % (
             m.get("id"), m.get("sender") or "?", _stamp(m.get("created_ts")),
@@ -1320,6 +1330,7 @@ def _lot_thread(db, name: str, lot: str) -> list[str]:
         # Mode médié : la lecture n'est pas admise au contrat (mailbox.
         # delivered_for_lot refusé) ; on garde les non-lus, sans échouer.
         livres = []
+    livres = [m for m in livres if not ambiguous_mail(m)]
     for m in livres[:LOT_MAIL_MAX]:
         lignes.append("- delivered #%s (from %s, %s): %s" % (
             m.get("id"), m.get("sender") or "?", _stamp(m.get("delivered_ts")),
@@ -1365,6 +1376,8 @@ def lot_brief(cfg: Config, db, row: dict | None, lot, *, consigne: str = "",
     courriers déjà livrés pour ce lot (#2539).
     Aucun transcript, aucun autre lot, aucune synthèse : une session par lot,
     jamais partagée."""
+    from . import incident_references
+    intervals = incident_references.load(cfg)
     row = dict(row or {})
     name = row.get("name") or "?"
     project = fil.project_for(cfg, row.get("team") or row.get("workstream"))
@@ -1392,12 +1405,12 @@ def lot_brief(cfg: Config, db, row: dict | None, lot, *, consigne: str = "",
     if item is None:
         fiche = ["## Lot #%s" % lot, "- lot unreadable or unknown to ameesh"]
     else:
-        fiche = _lot_sheet(db, item) + _not_yours(item, name, cfg=cfg, db=db)
+        fiche = _lot_sheet(db, item, intervals=intervals) + _not_yours(item, name, cfg=cfg, db=db)
     diff = _lot_diff(item or {}, row.get("cwd") or "", db=db, cfg=cfg)
     fin = ["## Instructions", (consigne or "").strip() or DEFAULT_RESUME,
            "", adapters.TMP_NOTE]
     text = "\n".join(head + ident + [""] + fiche + [""] + diff + [""]
-                     + _lot_thread(db, name, str(lot)) + fin)
+                     + _lot_thread(db, name, str(lot), intervals=intervals) + fin)
     return with_process_rules(cfg, _clip(text.replace("\x00", ""), LOT_BRIEF_MAX_BYTES),
                               agent=name, canon_id=row.get("canon"),
                               host=row.get("host") or "")

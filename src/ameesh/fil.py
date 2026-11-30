@@ -1524,7 +1524,7 @@ def _write(text: str) -> None:
 def cmd_list(cfg: Config, _args: argparse.Namespace) -> int:
     from . import db as db_mod
     from . import incident_references
-    intervals = incident_references.load(cfg.state_dir)
+    intervals = incident_references.load(cfg)
     rows: list[dict] = []
     try:
         db = db_mod.connect(cfg)
@@ -1588,7 +1588,7 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
     if args.last is not None:
         entries = entries[-args.last:] if args.last > 0 else []
     from . import incident_references
-    intervals = incident_references.load(cfg.state_dir)
+    intervals = incident_references.load(cfg)
     for entry in entries:
         detached = incident_references.contains_time(intervals, entry.ts)
         if detached:
@@ -1600,16 +1600,23 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_tail(cfg: Config, args: argparse.Namespace) -> int:
     thread = _thread_from(args)
     transport = transport_for(cfg)
+    from . import incident_references
+    intervals = incident_references.load(cfg)
+    def render(entry):
+        detached = incident_references.contains_time(intervals, entry.ts)
+        if detached:
+            _write("**post-incident, non rattaché : références historiques ambiguës**\n\n")
+        _write(format_entry(entry, meta=args.meta and not detached))
     try:
         entries = transport.read(thread)
         for entry in (entries[-args.last:] if args.last > 0 else []):
-            _write(format_entry(entry, meta=args.meta))
+            render(entry)
         cursor = entries[-1].id if entries else None
         print("(following %s — Ctrl-C to quit)" % thread.describe(), file=sys.stderr)
         while True:
             time.sleep(args.interval)
             for entry in transport.read(thread, since=cursor):
-                _write(format_entry(entry, meta=args.meta))
+                render(entry)
                 cursor = entry.id
     except KeyboardInterrupt:
         return 0
