@@ -195,7 +195,13 @@ class ActionsPgTest(PostMixin, PgTestCase):
         self.db.execute("TRUNCATE api_idempotency, budget_limits, budget_events, "
                         "host_lifecycle CASCADE")
         registry.upsert(self.db, "a1", chantier="demo", harness="codex", host="h1")
-        storage.of(self.db).hosts.record(res.sample("h1"))
+        # #8553 : le drain applique la preuve de coquille du prêteur ; ce
+        # témoin d'API ne dépend ni de la coquille installée sur la machine de
+        # test ni de la lisibilité de sa table de processus. Hôte neutre :
+        # aucun job invité, aucune coquille installée.
+        reading = res.sample("h1")
+        reading.update(guest_jobs=0, guest_shell="")
+        storage.of(self.db).hosts.record(reading)
         self.lot = work.add(self.db, title="lot servi", app="demo", assignee="a1")
         fil.transport_for(self.cfg).post(fil.ThreadRef("demo"), fil.Entry(
             author="agent:a1", recipient="tous", text="fil du projet"))
