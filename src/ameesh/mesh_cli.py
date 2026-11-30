@@ -3896,6 +3896,11 @@ def cmd_migrate(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
+    if getattr(args, "after_restore", False):
+        # #9604 : contrôles d'après restauration, en lecture seule. Ils ne
+        # passent pas par le doctor ordinaire (autre base, autre verdict).
+        from . import after_restore
+        return after_restore.from_args(cfg, args)
     from . import cli
     return cli.cmd_doctor(cfg, notify_test=args.notify_test, probe=args.probe,
                           harness=getattr(args, "harness", False),
@@ -5534,6 +5539,8 @@ def build_parser(vocabulary=None) -> argparse.ArgumentParser:
                        help="#3345: runner profiles against the host config.json; "
                             "non-zero on a divergence of train, github or release "
                             "(database-free, for deployment checks)")
+    from . import after_restore
+    after_restore.add_arguments(p_doc)
     p_doc.set_defaults(func=cmd_doctor)
 
     from . import canon_cli

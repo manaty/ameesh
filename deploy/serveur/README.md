@@ -70,6 +70,48 @@ Postgres n'est jamais exposé sur Internet.
    des humains restent sur leurs appareils.
 7. **Lancer une persona** : `systemctl enable --now ameesh-runner@<persona>`.
 
+## Restauration : contrôles après COMMIT (#9604)
+
+Une restauration logique (dump) se contrôle **après son COMMIT et avant de
+relancer les exécuteurs** : le dump ne restitue que les lignes écrites, alors
+que les runners, baux, jalons, verdicts et veilles vivent aussi en base. R3
+(#9565) a rendu la base au dump de 03:38Z puis l'a remise en service sans ces
+contrôles : trois agents d'AG3 sans runner, des identités vivantes arrêtées
+par la restauration, des lots livrés sans jalon terminal ni verdict, et une
+veille muette. `ameesh doctor --after-restore` (#9604) fait ces contrôles en
+lecture seule (SELECT) sur la base restaurée ou sur une copie :
+
+```bash
+ameesh doctor --after-restore --dsn "$DSN" --before registre-avant.json
+```
+
+| id | Contrôle | Défaut |
+|---|---|---|
+| (a) | Chaque agent placé (`placement_ref`, `mode=execute`, non retiré) a un bail valide sur son hôte et un `runner_seen_at` frais (≥ 2 × l'intervalle de bail, 120 s au moins) | runner mort ou bail absent/expiré |
+| (b) | Aucune identité vivante avant la restauration n'est arrêtée ou absente après | ligne arrêtée par la restauration, ou disparue |
+| (c) | Dans la fenêtre `--since` (7 jours par défaut), chaque lot livré/fusionné a un jalon terminal **après** son dernier gel ; les verdicts manquants sont signalés (WARN) pour les lots touchés par la restauration | jalon terminal antérieur au gel |
+| (d) | Chaque veille a émis dans 3 × sa période (15 min au moins) et son sender existe et n'est pas arrêté | veille muette ou sender arrêté |
+| (e) | Chaque séquence est au-dessus des maxima restaurés et d'avant, et aucun id post-incident n'est réutilisé | `last_value` sous un maximum, ou ids d'après l'incident sans borne déclarée (#9568) |
+
+**Registre d'avant, obligatoire.** (b) compare le registre restauré à un
+registre d'avant : export JSON avant la restauration, ou schéma de copie
+laissé par la transaction de restauration (`--before-schema <schéma>`).
+Sans référence, toute ligne arrêtée par la restauration est un défaut : la
+procédure doit fournir l'un ou l'autre. Export avant restauration :
+
+```bash
+psql "$DSN" -Atc "SELECT json_agg(row_to_json(t)) FROM (
+  SELECT name, status, coalesce(mode, 'execute') AS mode, host,
+         stop_reason, status_text
+    FROM agent_registry) t" > registre-avant.json
+```
+
+**Codes de sortie** : `0` vert (les WARN ne bloquent pas), `1` au moins un
+défaut — ne pas relancer les exécuteurs, corriger la cause ou restaurer une
+autre cible ; `2` non concluant (base injoignable, registre d'avant illisible,
+borne post-incident illisible). `--json` rend le rapport
+`ameesh-after-restore/1`.
+
 ## Retour arrière
 
 - **Une persona** : `agent-runner stop <persona>`, puis `systemctl disable --now ameesh-runner@<persona>`.
