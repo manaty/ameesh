@@ -6084,7 +6084,8 @@ class HostLifecycle(Domain):
     def drain(self, host: str, *, actor: str, duration: int | None = None,
               critical: Sequence[str] = (), automatic: bool = False,
               close_claims: bool = False, force_short_reason: str | None = None,
-              force_reason: str | None = None) -> dict:
+              force_reason: str | None = None, guest_lending: bool = False,
+              guest_evidence_age_s: float | None = None) -> dict:
         """Close claims/enable atomically and retain agents' original host.
 
         #8384: `force_reason` is the operator's explicit override of the
@@ -6101,6 +6102,15 @@ class HostLifecycle(Domain):
         only when an external adapter must answer `busy` before a return; with
         no adapter the durable gate stays open, and the `draining` mode alone
         closes claims (an old binary needs that to bring agents back).
+
+        #8553 (B de cx2): a live guest lease defers the drain. When the host
+        may receive offloaded jobs, the lender's own fresh reading must also
+        prove that its installed guest shell is this release's and that no
+        guest job runs (old clients and old shells included): `guest_lending`
+        requires that proof even from a reading that predates the measure;
+        otherwise it is required only when the latest reading carries the
+        measure. `guest_evidence_age_s` bounds the reading's age (default: the
+        host staleness window). `force_reason` is the explicit override.
         """
 
     @abc.abstractmethod

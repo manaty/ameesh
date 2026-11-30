@@ -95,6 +95,11 @@ import time
 
 PREFIX = "ameesh-offload: "
 DEFAULT_CONFIG = "/srv/ameesh-guest/offload.json"
+#: #8553 (B de cx2): the protocol this shell speaks. `status` publishes it, so
+#: an operator (and a test) can tell the updated shell from the N-1 one; the
+#: drain relies on the installed file's digest, but the version makes the
+#: deployed side visible.
+SHELL_PROTOCOL = 2
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -1765,7 +1770,8 @@ def cmd_status(cfg: dict, args: list[str]) -> int:
         names = [n for n in names if n == args[0]]
     gate, _, reason = gate_state(cfg)
     sys.stdout.write(json.dumps({"host": {"gate": gate, "reason": reason,
-                                          "slots": int(cfg["slots"])}}) + "\n")
+                                          "slots": int(cfg["slots"]),
+                                          "shell": {"protocol": SHELL_PROTOCOL}}}) + "\n")
     for name in names:
         meta = _read_meta(os.path.join(jobs, name))
         if meta is None:

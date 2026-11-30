@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """L232e: withdrawal writes serialize with claims and enable publication."""
+import hashlib
 import json
 
 from .. import interface
@@ -108,9 +109,10 @@ def _guest_lock(tx, host, *, shared):
     tx.query("SELECT set_config('lock_timeout', %s, true)", (previous,))
 
 
-def _guest_gate(tx, host, *, actor, force):
+def _guest_gate(tx, host, *, actor, force, lending=False, evidence_age_s=None):
     """#8553: may this drain withdraw `host` now? None when it may, else the
-    number of live guest leases (the drain is deferred).
+    reason it is deferred (the drain is then retried; the pending marker
+    already closes new admissions).
 
     A drain never runs under a guest job: while a lease is live, the drain
     records (or refreshes) its pending marker in this transaction and is
@@ -125,7 +127,20 @@ def _guest_gate(tx, host, *, actor, force):
     shorter watchdog renewed on the run's session (the client's
     `GUEST_WATCHDOG_S`), so a suspended client — which cannot renew nor
     cancel — leaves no running job. An old shell refuses the run instead of
-    starting an unsupervised one."""
+    starting an unsupervised one.
+
+    During the N-1 deployment (B of cx2 on f9829ad5), an old client and an
+    old shell still launch jobs with no admission and no lease: the database
+    sees nothing. The lender's own reading is therefore required as well —
+    the *same* fresh reading must count no live guest shell or job
+    (`guest_jobs`) and carry the digest of the installed shell
+    (`guest_shell`), which the drain compares with its release's. An old
+    shell's job keeps the count non-zero; a shell not updated keeps a
+    different digest; a reading too old or too old a runner proves neither
+    and defers. `lending=True` (the host is declared as receiving guest
+    jobs) requires the proof even when the reading predates the measure;
+    otherwise it is required only when the latest reading carries
+    `guest_jobs` (a runner new enough to report it)."""
     from ...host_lifecycle import GUEST_DRAIN_PENDING_S
 
     old = tx.query("SELECT mode FROM host_lifecycle WHERE host=%s", (host,))
@@ -140,15 +155,100 @@ def _guest_gate(tx, host, *, actor, force):
         return None
     live = int(tx.query("SELECT count(*) AS n FROM guest_admissions WHERE "
                         + _LIVE_LEASE, (host,))[0]["n"])
-    if not live:
-        tx.execute("DELETE FROM guest_drain_requests WHERE host=%s", (host,))
+    reason = ""
+    if live:
+        reason = ("%d guest job(s) hold %s; no new guest job is admitted"
+                  " until the drain proceeds (--force revokes them)"
+                  % (live, host))
+    else:
+        reason = _guest_evidence(tx, host, lending=lending,
+                                age_s=evidence_age_s)
+    if reason:
+        tx.execute("INSERT INTO guest_drain_requests(host, actor, expires_at) "
+                   "VALUES (%s, %s, clock_timestamp()+make_interval(secs=>%s)) "
+                   "ON CONFLICT (host) DO UPDATE SET actor=excluded.actor, "
+                   "expires_at=excluded.expires_at",
+                   (host, actor, float(GUEST_DRAIN_PENDING_S)))
+        return reason
+    tx.execute("DELETE FROM guest_drain_requests WHERE host=%s", (host,))
+    return None
+
+
+def _release_guest_shell_digest():
+    """#8553 (B de cx2): the guest shell this code ships, by content.
+
+    `deploy/guest/install.sh` and `deploy/mise-a-jour/guest-runtime.py` copy
+    `platform/offload_shell.py` byte for byte: a lender whose reading carries
+    this digest runs the shell of this release. None when the file cannot be
+    read (the drain then refuses to call an old shell updated)."""
+    from ...platform import offload_shell
+
+    try:
+        with open(offload_shell.__file__, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except (OSError, TypeError):
         return None
-    tx.execute("INSERT INTO guest_drain_requests(host, actor, expires_at) "
-               "VALUES (%s, %s, clock_timestamp()+make_interval(secs=>%s)) "
-               "ON CONFLICT (host) DO UPDATE SET actor=excluded.actor, "
-               "expires_at=excluded.expires_at",
-               (host, actor, float(GUEST_DRAIN_PENDING_S)))
-    return live
+
+
+def _guest_evidence(tx, host, *, lending, age_s):
+    """#8553 (B de cx2): why the lender does not prove its guest state, or "".
+
+    `guest_jobs` and `guest_shell` come from the same reading, written by the
+    host's own runner (not by the offload client). Only a fresh reading of a
+    runner new enough to report them can prove that no old shell or job is
+    alive; anything else defers."""
+    from ...host_lifecycle import staleness_s
+
+    limit = float(age_s) if age_s is not None else staleness_s(0)
+    rows = tx.query(
+        "SELECT extract(epoch from clock_timestamp() - sampled_at)::float8 "
+        "AS age_s, guest_jobs, guest_shell FROM host_resources "
+        "WHERE host=%s ORDER BY sampled_at DESC, id DESC LIMIT 1", (host,))
+    if not rows:
+        if not lending:
+            return ""
+        return ("no host reading on %s: the lender cannot prove its guest"
+                " shell and jobs (wait for a reading, or --force)" % host)
+    row = rows[0]
+    jobs = row.get("guest_jobs")
+    age = row.get("age_s")
+    stale = not isinstance(age, (int, float)) or age < -5 or age > limit
+    if jobs is None and not lending:
+        # A reading from a runner that cannot count guest jobs proves nothing
+        # when this host is not declared as lending: leave the historical
+        # path alone rather than refuse every drain during the rollout.
+        return ""
+    if jobs is None:
+        if stale:
+            return ("the last reading of %s is too old to prove its guest shell"
+                    " and jobs (limit %.0f s, or --force)" % (host, limit))
+        return ("the last reading of %s does not count guest jobs (runner too"
+                " old): update it, or --force" % host)
+    if stale:
+        return ("the host reading of %s is too old to prove its guest shell and"
+                " jobs (limit %.0f s, or --force)" % (host, limit))
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 0:
+        return ("the last reading of %s has an unreadable guest job count:"
+                " update the host's runner, or --force" % host)
+    if jobs:
+        return ("the lender counts %d live guest job(s) on %s: an old client or"
+                " shell may still run there (wait for it to end, or --force)"
+                % (jobs, host))
+    shell = row.get("guest_shell")
+    if shell is None:
+        return ("the last reading of %s does not say which guest shell is"
+                " installed (runner too old): update it, or --force" % host)
+    if shell == "":
+        return ""                      # no guest shell installed: no guest job
+    expected = _release_guest_shell_digest()
+    if expected is None:
+        return ("cannot read this release's guest shell: the lender's update"
+                " cannot be proven (--force to withdraw anyway)")
+    if shell != expected:
+        return ("the guest shell installed on %s is not this release's: run"
+                " deploy/guest/install.sh there, or --force" % host)
+    return ""
+
 
 
 class HostLifecycle(interface.HostLifecycle):
@@ -336,11 +436,20 @@ class HostLifecycle(interface.HostLifecycle):
         return bool(rows)
 
     def drain(self, host, *, actor, duration=None, critical=(), automatic=False,
-              close_claims=False, force_short_reason=None, force_reason=None):
+              close_claims=False, force_short_reason=None, force_reason=None,
+              guest_lending=False, guest_evidence_age_s=None):
         if not isinstance(automatic, bool):
             raise ValueError("automatic: a boolean expected")
         if not isinstance(close_claims, bool):
             raise ValueError("close_claims: a boolean expected")
+        if not isinstance(guest_lending, bool):
+            raise ValueError("guest_lending: a boolean expected")
+        if guest_evidence_age_s is not None and (
+                isinstance(guest_evidence_age_s, bool)
+                or not isinstance(guest_evidence_age_s, (int, float))
+                or not guest_evidence_age_s >= 1):
+            raise ValueError("guest_evidence_age_s: a number of seconds >= 1"
+                             " expected")
         if force_reason is not None and (
                 not isinstance(force_reason, str) or not force_reason.strip()
                 or len(force_reason.strip()) > 500):
@@ -349,7 +458,9 @@ class HostLifecycle(interface.HostLifecycle):
         deferred = None
         with self.db.transaction() as tx:
             deferred = _guest_gate(tx, host, actor=actor,
-                                   force=force_reason is not None)
+                                   force=force_reason is not None,
+                                   lending=guest_lending,
+                                   evidence_age_s=guest_evidence_age_s)
             if deferred is None:
                 row = self._drain_locked(
                     tx, host, actor=actor, duration=duration, critical=critical,
@@ -360,9 +471,7 @@ class HostLifecycle(interface.HostLifecycle):
             # The marker is committed with this transaction: from now on no
             # new guest job is admitted, and the running ones finish.
             raise interface.GuestDrainDeferred(
-                "drain deferred: %d guest job(s) hold %s; no new guest job is"
-                " admitted until the drain proceeds (--force revokes them)"
-                " (#8553)" % (deferred, host))
+                "drain deferred: %s (#8553)" % deferred)
         return row
 
     def _drain_locked(self, tx, host, *, actor, duration, critical, automatic,

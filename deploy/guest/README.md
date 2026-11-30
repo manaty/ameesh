@@ -26,6 +26,15 @@ Postgres suites, builds) run on a VM through `ameesh offload run`. Design:
 > locally, so no unsupervised guest job starts. Re-run `install.sh` on a
 > lending host (it replaces `/usr/local/lib/ameesh-guest/ameesh-offload-shell`)
 > before its next offload to get the guest capacity back.
+>
+> A drain also reads the lender's own reading: the same fresh sample must
+> count no live guest shell or job (`guest_jobs`) and carry the digest of the
+> installed shell (`guest_shell`), compared with this release's. Until the
+> host is updated, a drain of that host is deferred (no new guest job is
+> admitted meanwhile), or needs the operator's explicit `--force REASON`; an
+> old job already running keeps the count non-zero until it ends. The host's
+> runner must be recent enough to report both fields (it publishes the
+> reading; an old runner proves nothing).
 
 ## Owner's steps
 

@@ -564,6 +564,8 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         'psi_io_some', 'app_cpu', 'guest_cpu', 'cpu_window_s', 'guest_mem_bytes',
         -- #7687 (0589): live offloaded jobs of a lending host, a number
         'guest_jobs',
+        -- #8553 (0619): the installed guest shell's digest, not a secret
+        'guest_shell',
         'lendable_cpu', 'lendable_memory_bytes', 'lendable_disk_bytes',
         -- #246 (0067): btrfs allocation, numbers only
         'btrfs_unallocated_bytes', 'btrfs_metadata_headroom_bytes',

@@ -128,7 +128,11 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     #8553: a live guest (offload) lease defers the drain
     ([`GuestDrainDeferred`]) and leaves a pending marker that refuses every
     new guest job; `force_reason` revokes the leases instead, and each client
-    cancels its job at its next renewal."""
+    cancels its job at its next renewal. A declared lending host (Host card or
+    `runs_interface`) must also prove from its own fresh reading that its
+    installed guest shell is this release's and that no guest job runs (old
+    clients and old shells included); without that proof the drain is deferred
+    the same way. `force_reason` is the explicit override."""
     if not isinstance(host, str) or not NAME_RE.fullmatch(host):
         raise ValueError("invalid host name")
     if duration is not None and (isinstance(duration, bool) or not isinstance(duration, int)
@@ -217,7 +221,13 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     # A configured canon that did not load may hold the only Host card with
     # the hook: fail closed rather than reopen the gate.
     close_claims = bool(hook) or (configured and not canons)
-    kwargs = {}
+    # #8553 (B de cx2): a declared lending host must prove its guest shell is
+    # updated and that no old guest job runs, even from a reading that
+    # predates the measure; the storage gate reads the lender's own reading.
+    interface, _origin = host_idle.runs_interface(cfg, canons, host)
+    guest_lending = interface in (host_idle.RUNS_GUEST, host_idle.RUNS_LENDING)
+    kwargs = {'guest_lending': guest_lending,
+              'guest_evidence_age_s': staleness_s(cfg.resource_interval)}
     if force_short_reason is not None:
         kwargs['force_short_reason'] = force_short_reason
     if force_reason is not None:

@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,14 +31,14 @@ from unittest import mock
 
 from ameesh import config as config_mod
 from ameesh import db as db_mod
-from ameesh import host_lifecycle, offload, platform, prevalidation
+from ameesh import host_lifecycle, offload, platform, prevalidation, resources
 from ameesh import prevalidation_calls as calls
 from ameesh import storage
 from ameesh.platform import offload_shell
 
 from tests.test_4304_paquet_poussee_precoce import paquet_auto as auto
 from tests.test_l159b_offload import AMEESH, OffloadBase
-from tests.support import PgTestCase
+from tests.support import PgTestCase, REPO
 
 HOST = "ameesh-agents-3"
 
@@ -1108,3 +1110,208 @@ class RunRemoteGuardTest(unittest.TestCase):
         self.assertIn("before the job started", result["reason"])
         remote.argv.assert_not_called()
         remote.cancel.assert_not_called()
+
+
+#: The N-1 lender shell (before #8553): it accepts a `run` with no admission
+#: and no lease, starts the command and keeps no watchdog. The witness below
+#: runs it for real, with the wire request an old client sends (no
+#: `--lease-ttl`), so the new drain faces an old job the database cannot see.
+OLD_SHELL = r'''#!/usr/bin/env python3
+# N-1 guest shell: exactly what the new drain must not overlook.
+import json, os, secrets, shlex, subprocess, sys
+root = os.environ["AMEESH_OLD_GUEST_ROOT"]
+words = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+if not words or words[0] != "run" or "--" not in words:
+    sys.exit(2)
+argv = words[words.index("--") + 1:]
+job = "old-" + secrets.token_hex(3)
+job_dir = os.path.join(root, "jobs", job)
+os.makedirs(job_dir, exist_ok=True)
+with open(os.path.join(job_dir, "meta.json"), "w") as fh:
+    json.dump({"job": job, "state": "running", "shell_pid": os.getpid()}, fh)
+nonce = secrets.token_hex(16)
+sys.stderr.write("ameesh-offload: %s session\n" % nonce)
+sys.stderr.write("ameesh-offload: %s job %s\n" % (nonce, job))
+sys.stderr.flush()
+rc = subprocess.call(argv)
+sys.stderr.write("ameesh-offload: %s result %s\n" % (
+    nonce, json.dumps({"job": job, "outcome": "done", "exit": rc})))
+sys.exit(rc)
+'''
+
+
+@unittest.skipUnless(platform.is_linux(),
+                     "offload : le côté VM est Linux seulement (L68)")
+class NMinusOneBarrierTest(_LeaseBench):
+    """#8553 B de cx2 sur f9829ad5 : un ancien client et une ancienne
+    coquille lancent un job sans admission ni bail ; le nouveau drain ne doit
+    pas retirer l'hôte sous ce job.
+
+    Le prêteur est ici son propre témoin : `guest_jobs` compte les coquilles
+    vivantes (dont celle d'avant) et `guest_shell` porte l'empreinte de la
+    coquille installée. Le drain exige du *même* relevé frais zéro job et
+    l'empreinte de sa release ; une coquille d'avant ou un job en cours le
+    diffère, et le marqueur « drain en attente » ferme les admissions.
+    """
+
+    HOST = "l8553-n1"
+
+    def setUp(self):
+        super().setUp()
+        self.root = tempfile.mkdtemp(prefix="l8553-n1-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(self._clean_readings)
+        self.old_shell = os.path.join(self.root, "ameesh-offload-shell")
+        with open(self.old_shell, "w", encoding="utf-8") as fh:
+            fh.write(OLD_SHELL)
+        os.chmod(self.old_shell, 0o755)
+        with open(self.old_shell, "rb") as fh:
+            self.old_digest = hashlib.sha256(fh.read()).hexdigest()
+        os.makedirs(os.path.join(self.root, "jobs"))
+        self.vm = os.path.join(self.root, "vm")
+        os.makedirs(os.path.join(self.vm, "profiles"))
+        self.config_path = os.path.join(self.vm, "offload.json")
+        with open(self.config_path, "w", encoding="utf-8") as fh:
+            json.dump({"root": self.vm, "profiles": os.path.join(self.vm, "profiles"),
+                       "slots": 1, "scope": False, "max_job_seconds": 60,
+                       "gate": {"mode": "none"}}, fh)
+
+    def _clean_readings(self):
+        self.db.execute("DELETE FROM host_resources WHERE host=%s", (self.HOST,))
+
+    @staticmethod
+    def _new_digest():
+        with open(offload_shell.__file__, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+
+    def record(self, *, jobs, shell, age_s=0):
+        """A reading of the lender, as its runner publishes it."""
+        if age_s:
+            self.db.execute(
+                "INSERT INTO host_resources(host, sampled_at, guest_jobs, guest_shell) "
+                "VALUES (%s, clock_timestamp()-make_interval(secs=>%s), %s, %s)",
+                (self.HOST, float(age_s), jobs, shell))
+        else:
+            storage.of(self.db).hosts.record(
+                {"host": self.HOST, "guest_jobs": jobs, "guest_shell": shell})
+
+    def start_old_job(self):
+        """An old client's request, served by the old shell: a real job."""
+        env = dict(os.environ, AMEESH_OLD_GUEST_ROOT=self.root,
+                   SSH_ORIGINAL_COMMAND="run acme/widget %s -- sleep 60"
+                   % ("a" * 40))
+        proc = subprocess.Popen([sys.executable, self.old_shell], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        self.addCleanup(self.stop, proc)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self._old_jobs():
+                return proc
+            time.sleep(0.05)
+        self.fail("l'ancienne coquille n'a pas démarré son job")
+
+    def _old_jobs(self):
+        jobs = os.path.join(self.root, "jobs")
+        found = []
+        for name in os.listdir(jobs) if os.path.isdir(jobs) else ():
+            try:
+                with open(os.path.join(jobs, name, "meta.json")) as fh:
+                    if json.load(fh).get("state") == "running":
+                        found.append(name)
+            except (OSError, ValueError):
+                pass
+        return found
+
+    @staticmethod
+    def stop(proc):
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+        proc.wait(timeout=10)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+    def run_shell(self, command):
+        env = dict(os.environ, SSH_ORIGINAL_COMMAND=command,
+                   PYTHONPATH=os.path.join(REPO, "src"))
+        return subprocess.run(
+            [sys.executable, "-m", "ameesh.platform.offload_shell",
+             "--config", self.config_path],
+            env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_new_shell_refuses_an_old_client_and_publishes_its_protocol(self):
+        # the old client's wire request (no --lease-ttl) against the new shell
+        proc = self.run_shell("run acme/widget %s -- echo hi" % ("a" * 40))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("--lease-ttl is required", proc.stderr)
+        self.assertFalse(self._old_jobs())
+        self.assertFalse(os.path.isdir(os.path.join(self.vm, "jobs"))
+                         and os.listdir(os.path.join(self.vm, "jobs")))
+        # the updated shell says so, an N-1 one has no such field
+        status = self.run_shell("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        host = json.loads(status.stdout.splitlines()[0])["host"]
+        self.assertEqual(host["shell"]["protocol"], offload_shell.SHELL_PROTOCOL)
+
+    def test_an_old_job_blocks_the_drain_with_the_new_shell_installed(self):
+        # the shell is updated, but the job started by the old one still runs:
+        # the same reading counts it and carries the new digest.
+        proc = self.start_old_job()
+        self.assertTrue(self._old_jobs())
+        self.record(jobs=1, shell=self._new_digest())
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred) as caught:
+            self.api.drain(self.HOST, actor="test", guest_lending=True,
+                           guest_evidence_age_s=180)
+        self.assertIn("live guest job", str(caught.exception))
+        self.assertTrue(self.pending())
+        self.assertEqual(self.api.get(self.HOST)["mode"], "available")
+        self.assertIsNone(proc.poll())
+        # the old job is gone; a fresh reading proves it: the drain proceeds
+        self.stop(proc)
+        self.record(jobs=0, shell=self._new_digest())
+        self.assertEqual(self.api.drain(self.HOST, actor="test",
+                                        guest_lending=True,
+                                        guest_evidence_age_s=180)["mode"],
+                         "draining")
+        self.assertFalse(self.pending())
+
+    def test_an_old_installed_shell_blocks_the_drain_until_updated(self):
+        self.record(jobs=0, shell=self.old_digest)
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred) as caught:
+            self.api.drain(self.HOST, actor="test")
+        self.assertIn("not this release's", str(caught.exception))
+        self.assertEqual(self.api.get(self.HOST)["mode"], "available")
+        self.assertTrue(self.pending())
+        self.record(jobs=0, shell=self._new_digest())
+        self.assertEqual(self.api.drain(self.HOST, actor="test")["mode"],
+                         "draining")
+
+    def test_a_missing_reading_defers_a_declared_lending_host(self):
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred) as caught:
+            self.api.drain(self.HOST, actor="test", guest_lending=True)
+        self.assertIn("no host reading", str(caught.exception))
+        self.assertTrue(self.pending())
+        # the operator's explicit override still withdraws the host
+        self.assertEqual(self.api.drain(self.HOST, actor="test",
+                                        guest_lending=True,
+                                        force_reason="retour urgent")["mode"],
+                         "draining")
+        self.assertFalse(self.pending())
+
+    def test_a_stale_reading_is_not_a_proof(self):
+        self.record(jobs=0, shell=self._new_digest(), age_s=3600)
+        with self.assertRaises(host_lifecycle.GuestDrainDeferred) as caught:
+            self.api.drain(self.HOST, actor="test", guest_lending=True,
+                           guest_evidence_age_s=180)
+        self.assertIn("too old", str(caught.exception))
+
+    def test_a_host_without_a_guest_shell_keeps_the_historical_drain(self):
+        # a regular host runs the new runner (guest_jobs), has no guest shell
+        self.record(jobs=0, shell="")
+        self.assertEqual(self.api.drain(self.HOST, actor="test")["mode"],
+                         "draining")
+        self.assertFalse(self.pending())

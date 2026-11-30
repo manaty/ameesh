@@ -22,10 +22,18 @@
 -- (partagé à l'admission, exclusif au drain), tenu le temps d'une
 -- transaction courte seulement.
 --
+-- `host_resources.guest_shell` porte l'empreinte SHA-256 de la coquille
+-- invitée installée sur le prêteur ("" : aucune ; NULL : illisible ou
+-- exécuteur d'avant la mesure). Le relevé est écrit par l'hôte lui-même, pas
+-- par le client : le drain y lit la preuve que la coquille déployée est bien
+-- celle de la release et que le compte `guest_jobs` du même relevé voit tous
+-- les jobs, y compris ceux d'un client ou d'une coquille antérieurs (B de
+-- cx2 sur f9829ad5). Une empreinte ne dit rien du contenu des jobs.
+--
 -- État de supervision seulement : nom d'hôte, jeton aléatoire, acteur du
 -- drain et dates. Aucun contenu de compte, aucun secret. Aucun GRANT : seul
 -- le rôle du mesh (propriétaire) lit et écrit. Code d'avant : il ignore les
--- deux tables, rien de ce qu'il écrit ne change.
+-- deux tables et la colonne, rien de ce qu'il écrit ne change.
 
 create table if not exists guest_admissions (
     host        text not null,
@@ -57,3 +65,11 @@ create table if not exists guest_drain_requests (
 
 comment on table guest_drain_requests is
     '#8553: drain pending on a lending host; while unexpired, no new guest job is admitted. Removed when the drain proceeds.';
+
+-- B de cx2 sur f9829ad5 : la coquille invitée déployée sur le prêteur, vue
+-- par le relevé de l'hôte lui-même. Le drain ne retire l'hôte que si le même
+-- relevé compte zéro job invité et porte l'empreinte de cette release.
+alter table host_resources add column if not exists guest_shell text;
+
+comment on column host_resources.guest_shell is
+    '#8553: sha256 of the installed guest shell ("" none, NULL unknown); with guest_jobs, the lender proof a drain needs before withdrawing the host.';

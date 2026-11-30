@@ -66,6 +66,17 @@ therefore never starts under a job that still runs. A guest shell that does
 not know the option refuses the run (the client falls back locally): an
 unprotected guest job is never started.
 
+During the N-1 deployment (B of cx2 on f9829ad5), an old client and an old
+shell can still start a job with no admission and no lease; the database
+alone cannot see it. The drain therefore also requires the lender's own fresh
+reading: the same sample must count no live guest shell or job
+(`guest_jobs`) and carry the digest of the installed shell (`guest_shell`),
+which the drain compares with its release's. An old job keeps the count
+non-zero, an old shell keeps another digest, and an old runner proves
+neither: the drain is deferred (and keeps refusing new guest jobs) until the
+host is updated and the old jobs are gone, or the operator forces it with a
+reason. See `deploy/guest/README.md`.
+
 `--timeout` bounds the guest job from its slot; it does not bound the
 client's wait for a slot, the transport or the snapshot. `--wait-timeout`
 bounds that whole local wait (snapshot construction and push included): at

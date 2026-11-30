@@ -21,6 +21,7 @@ minute. `min_mem_available`, `min_disk_free`, `min_btrfs_unallocated` et
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -1113,6 +1114,13 @@ def guest_memory(cgroups: list[str] | None = None) -> int | None:
 GUEST_SHELL = "ameesh-offload-shell"
 GUEST_SHELL_BYTES = GUEST_SHELL.encode("ascii")
 
+#: #8553 (B de cx2) : la coquille installée sur le prêteur par
+#: `deploy/guest/install.sh` (ou `deploy/mise-a-jour/guest-runtime.py`).
+#: Le relevé en publie l'empreinte ; le drain la compare à la sienne pour
+#: exiger une preuve de mise à jour du prêteur. Un chemin de production fixe ;
+#: les bancs le remplacent par une copie.
+GUEST_SHELL_PATH = "/usr/local/lib/ameesh-guest/ameesh-offload-shell"
+
 #: #7687: an offloaded job owns a transient slice
 #: `ameesh.slice/ameesh-job.slice/ameesh-job-<id>.slice` in the job's user
 #: manager (`platform.offload_shell.unit_names`) once its first phase starts;
@@ -1247,6 +1255,32 @@ def _host_guest_shells() -> int | None:
     if platform.in_container():
         return None
     return _guest_shells(platform.PROC)
+
+
+def guest_shell_digest(path: str | None = None) -> str | None:
+    """#8553 (B de cx2) : l'empreinte de la coquille invitée installée.
+
+    `""` quand aucune coquille n'est installée (l'hôte ne reçoit pas de job
+    invité), l'empreinte SHA-256 quand elle est lisible, `None` quand elle ne
+    peut pas être prouvée (conteneur qui ne voit pas le disque de l'hôte,
+    lecture refusée). `None` n'est jamais un zéro : le drain refuse alors de
+    retirer l'hôte sans preuve.
+
+    Le fichier est comparé par le drain à la coquille de sa propre release :
+    même installateur (`install.sh`, `guest-runtime.py`) copie le fichier du
+    dépôt, donc l'empreinte est la preuve que le prêteur a bien la coquille
+    qui refuse un client d'avant (`--lease-ttl` exigé)."""
+    if path is None:
+        if platform.in_container():
+            return None
+        path = GUEST_SHELL_PATH
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
 
 
 #: #2022 (0455): the process counts of a reading
@@ -1499,6 +1533,9 @@ def sample(host: str, *, path: str | None = None, now: float | None = None,
     out["guest_mem_bytes"] = guest_memory(cgroups)
     # #7687: the live offloaded jobs of a lending host, for `runs_interface`
     out["guest_jobs"] = guest_jobs()
+    # #8553 (B de cx2): the installed guest shell, so a drain can prove the
+    # lender was updated, not only that no lease is held.
+    out["guest_shell"] = guest_shell_digest()
     out.update(_CPU_METER.read(cgroups=cgroups))
     # #2814 : la mesure du cgroup de CE processus, publiée avec le relevé ;
     # elle sert l'admission (`own_cgroup`) et `ameesh hosts` sur un conteneur
@@ -1555,6 +1592,7 @@ def sample_pod(host: str, *, now: float | None = None,
         "disk_path": None,
         "guest_mem_bytes": None,
         "guest_jobs": None,
+        "guest_shell": None,
         "cgroup": cgroup,
         "pod_runtime": True,
     }

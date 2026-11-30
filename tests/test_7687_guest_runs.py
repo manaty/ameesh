@@ -192,10 +192,31 @@ class GuestJobsTest(unittest.TestCase):
 
     def test_the_reading_publishes_the_count(self):
         with mock.patch.object(resources, "guest_jobs", return_value=3) as scan, \
+                mock.patch.object(resources, "guest_shell_digest",
+                                  return_value="ab" * 32) as digest, \
                 mock.patch.object(resources, "runner_cgroups", return_value=[]):
             out = resources.sample("vm", now=NOW)
         self.assertEqual(out["guest_jobs"], 3)
+        # #8553 (B de cx2): the same reading carries the installed shell
+        self.assertEqual(out["guest_shell"], "ab" * 32)
         scan.assert_called_once_with()
+        digest.assert_called_once_with()
+
+    def test_the_installed_shell_digest_is_the_file_content(self):
+        # #8553 (B de cx2): the proof is the file itself, not a version word
+        path = write(os.path.join(self.tmp.name, "install", "ameesh-offload-shell"),
+                     "the shell\n")
+        self.assertEqual(resources.guest_shell_digest(path),
+                         __import__("hashlib").sha256(b"the shell\n").hexdigest())
+        # no installed shell: an empty string, never None (not "unknown")
+        self.assertEqual(resources.guest_shell_digest(self.root + "-absent"), "")
+        # unreadable: unknown, so a drain never turns it into a zero
+        self.assertIsNone(resources.guest_shell_digest(self.tmp.name))
+        with mock.patch.object(resources.platform, "in_container", return_value=True):
+            self.assertIsNone(resources.guest_shell_digest())
+
+    def test_the_installed_shell_path_is_the_installs_one(self):
+        self.assertEqual(resources.GUEST_SHELL_PATH, SHELL_PATH)
 
     def test_the_shell_marker_is_the_installed_one(self):
         # a rename in the install would make every real host prove a false zero
@@ -402,12 +423,22 @@ class StorageTest(PgTestCase):
         store.record({"host": "vm-guest"})
         self.assertIsNone(store.latest("vm-guest")["guest_jobs"])
 
+    def test_the_installed_shell_digest_roundtrips_with_the_reading(self):
+        # #8553 (B de cx2): the drain reads the digest from the same sample
+        store = pg_hosts.Hosts(self.db)
+        store.record({"host": "vm-guest", "guest_shell": "cd" * 32})
+        self.assertEqual(store.latest("vm-guest")["guest_shell"], "cd" * 32)
+        store.record({"host": "vm-guest"})
+        self.assertIsNone(store.latest("vm-guest")["guest_shell"])
+
     def test_the_supervisor_contract_includes_guest_jobs(self):
         with open(os.path.join(REPO, "deploy", "sql", "role-superviseur.sql"),
                   encoding="utf-8") as fh:
             sql = re.sub(r"--[^\n]*", "", fh.read())
         block = re.search(r"\('host_resources', ARRAY\[(.*?)\]\)", sql, re.S).group(1)
         self.assertIn("guest_jobs", set(re.findall(r"'(\w+)'", block)))
+        # #8553: the digest is readable by the supervisor too, not a secret
+        self.assertIn("guest_shell", set(re.findall(r"'(\w+)'", block)))
 
     def test_the_migration_is_additive(self):
         with open(os.path.join(REPO, "src", "ameesh", "migrations",
