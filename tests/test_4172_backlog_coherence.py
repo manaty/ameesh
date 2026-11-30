@@ -131,7 +131,9 @@ class CoherenceTest(PgTestCase):
         # B1 cx2 (#4172): a path already gone when the lot is filed may be a
         # restoration request; its absence is a probable obsolescence, never a
         # deterministic closure.
-        self.db.execute("TRUNCATE work_items CASCADE")
+        # A deliberate bench reset, not an incident: clear the creation gate
+        # (#9569) with the queue so the next lot is not refused.
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
         self.repo = tempfile.mkdtemp(prefix="coh-4172-restore-", dir=self.tmp)
         _git(self.repo, "init", "-q", "-b", "main")
         _git(self.repo, "config", "user.email", "test@example.invalid")
