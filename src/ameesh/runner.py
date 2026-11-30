@@ -1353,6 +1353,12 @@ class AgentWorker(threading.Thread):
         et mémoire du worker. Le tour résident (L80a) comme le tour par
         événement passent par ici : le premier ne voit sa session que dans son
         `TurnResult`, jamais dans un événement du flux brut (Codex)."""
+        if getattr(self, "_probe_sessionless", False):
+            # #8552 : le tour de sonde a été servi SANS la session de la
+            # persona pour ne pas consommer la bascule en attente ; sa session
+            # éphémère ne remplace ni le fichier local, ni le registre, ni le
+            # harnais noté de la session (la rotation reste due).
+            return
         self.write_session_file(session_new)
         if resume:
             # #389 r2 : le résumé a ouvert une session connue
@@ -2324,6 +2330,67 @@ class AgentWorker(threading.Thread):
                 log_async("[%s] host claims read unavailable (%s): old executor "
                           "server, lease kept between turns" % (self.name, exc))
             return False
+
+    def probe_return_window(self) -> bool:
+        """#8552 : cette identité est-elle la sonde d'un retour prises fermées ?
+
+        Même état que l'admission de la sonde (#6017/#7874) : `returning`,
+        `claims_open` faux, `return_probe` = cet agent. Pendant cette fenêtre,
+        le tour de santé est le SEUL que l'agent peut tenir : le courrier
+        ordinaire, un message humain, une suite et une consigne restent en
+        attente jusqu'à la réouverture des prises, et aucun autre tour ne se
+        tient avant l'accusé `VM-PROBE-ACK` (relevé du 29/11 : une relance
+        arrivée avant le nonce ouvrait un long tour, le nonce n'était plus
+        remis avant `health_deadline`).
+
+        Un exécuteur médié lit la même fenêtre par le contrat 1.18
+        (`host_lifecycle.return_probe`, portée H, hôte forcé). Un serveur
+        d'avant cette version refuse la lecture (`NotSupportedRemotely`) :
+        le runner ne conclut pas ici, la garde de réservation du serveur
+        (#8552, `mailbox.reserve`) retient le courrier ordinaire, et le cas
+        est journalisé une fois. Une lecture impossible lève
+        (`db_mod.Unavailable`) : la boucle de l'exécuteur la traite en panne
+        de base, comme `host_claims_closed`.
+
+        Un runner sans hôte (doublure de test, exécuteur d'un autre âge) ne
+        conclut pas non plus : sans ligne d'hôte, aucune fenêtre ne peut le
+        restreindre."""
+        from .mediated_executor.contract import NotSupportedRemotely
+        host = getattr(self.runner, "host", None)
+        if not host:
+            return False
+        try:
+            probe = storage.of(self.db).host_lifecycle.return_probe(host)
+        except (NotSupportedRemotely, NotImplementedError) as exc:
+            if not getattr(self, "_probe_read_unavailable", False):
+                self._probe_read_unavailable = True
+                log_async("[%s] return probe read unavailable (%s): old executor "
+                          "server, probe-only gate not applied" % (self.name, exc))
+            return False
+        return probe == self.name
+
+    def _probe_turn_keeps_session(self, spec: dict, harness: str, compte) -> bool:
+        """#8552 : ce tour de sonde doit-il laisser la session de la persona ?
+
+        Une bascule de compte non portable ou de harnais en attente ferait
+        partir le tour de sonde sous le nouveau dossier : la session n'y est
+        pas connue (L224), `_ecarte_session_inconnue` l'effacerait, et la
+        rotation avec son résumé n'aurait plus rien à résumer. Le tour de
+        sonde part alors SANS session (aucun `--resume`, aucun enregistrement)
+        et la bascule reste due : `continuity` la fait après `VM-PROBE-ACK`.
+
+        Seul le tour marqué par `_pick` pendant la fenêtre est concerné : un
+        tour déjà choisi avant l'ouverture de la fenêtre garde son cours.
+        """
+        if not spec.get("probe_window") or self.runner.dry_run:
+            return False
+        if not self.current_session() or not self.probe_return_window():
+            return False
+        if account_turn.session_harness(self) != harness:
+            return True
+        if compte is None or compte is account_turn.INVALID:
+            return False
+        return not account_turn.session_on(self, compte)
 
     def peek(self) -> bool:
         agent = registry.get(self.db, self.name)
@@ -7364,6 +7431,28 @@ class AgentWorker(threading.Thread):
         # sonde bornée ; reprise d'elle-même quand le compte repasse `ok`.
         if not self.credits_ready():
             return None
+        # #8552 : sonde d'un retour prises fermées — seul son courrier de
+        # sonde ouvre un tour. Les autres messages restent non lus jusqu'à la
+        # réouverture des prises, et aucun tour (courrier ordinaire, humain,
+        # suite ou consigne) ne se tient avant l'accusé `VM-PROBE-ACK`. Sans
+        # cette garde, un courrier actif déposé avant le nonce de santé
+        # ouvrait un long tour et le retour expirait (« health deadline
+        # passed ») alors que l'hôte et le runner étaient sains.
+        # La fenêtre se lit AVANT `continuity` : une bascule de compte due
+        # lancerait sinon le résumé de rotation sous l'ancien compte dans la
+        # fenêtre, avant le nonce — le même défaut qu'un courrier ordinaire.
+        if self.probe_return_window():
+            probes = self._live_mail(mail.unread_probe(self.db, self.name))
+            if not probes:
+                return None
+            self.nudged = False
+            self._reprise_attach = False
+            spec = self._courrier_spec("mail", probes)
+            # #8552 : un tour de sonde ne consomme pas une bascule de compte
+            # ou de harnais en attente ; `_run_turn_sous_battement` le sert
+            # alors sans session, et la rotation se fait après l'accusé.
+            spec["probe_window"] = True
+            return spec
         # L30 : session ouverte sous un autre compte et non reprenable → résumé
         # sous l'ancien compte, avant de consommer quoi que ce soit (jamais en
         # plein tour).
@@ -10306,6 +10395,7 @@ class AgentWorker(threading.Thread):
                     ok = self._run_turn_sous_battement(spec)
                     return ok
             finally:
+                self._probe_sessionless = False
                 self._finish_move_turn(ok)
                 # Le document ne survit à aucun retour du tour (#2894).
                 self._purge_turn_context()
@@ -10400,6 +10490,10 @@ class AgentWorker(threading.Thread):
                   % (self.name, first.move_id, first.move["source_host"]))
 
     def _run_turn_sous_battement(self, spec: dict) -> bool:
+        #: #8552 : faux par défaut ; posé par le tour de sonde qui doit
+        #: laisser intacte la session d'une bascule en attente. Remis ici
+        #: pour un appel direct au banc, sans le `finally` de `_run_turn`.
+        self._probe_sessionless = False
         if spec.get("lot_switch_failed"):
             registry.restore_prompt(self.db, self.name, self.runner.runner_id, self.epoch)
             return False
@@ -10471,6 +10565,19 @@ class AgentWorker(threading.Thread):
             # #7050 : la consigne désigne le segment, jamais son texte (argv)
             spec = dict(spec, prompt=self._move_turn.prompt_note() + spec["prompt"])
         session = self.current_session()
+        if self._probe_turn_keeps_session(spec, harness, compte):
+            # #8552 : la fenêtre de sonde ouvre un tour court ; elle ne doit
+            # ni reprendre la session sous le nouveau compte/harnais (elle y
+            # est inconnue, L224 l'écarterait), ni l'oublier. Tour sans
+            # session : le fichier et le registre restent ceux de la persona,
+            # et `continuity` fera la rotation avec son résumé après l'accusé.
+            self._probe_sessionless = True
+            # Le marqueur du tour de sonde nommera le nouveau compte : figer
+            # d'abord le compte de la session, sinon `_session_account` le
+            # relirait du flux et la rotation suivante partirait du mauvais
+            # profil (surtout au changement de harnais).
+            account_turn._session_account(self)
+            session = None
         connue = (self._session_connue(harness, compte, adapter)
                   if session and not self.runner.dry_run else None)
         if connue is not None and not connue(session):
