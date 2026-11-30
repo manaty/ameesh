@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Server-side tier selection for a mediated turn.
+
+This module does not admit callers or issue credentials. The caller must first
+authenticate a registered role and bind the result to a live run; selection
+alone is never an authorization to use a provider.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+TIERS = ("plan", "deepseek", "api_key")
+
+
+@dataclass(frozen=True)
+class Policy:
+    ref: str
+    order: tuple[str, ...] = ("plan", "deepseek")
+    allow_paid_fallback: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.ref, str) or not self.ref.strip():
+            raise ValueError("policy reference required")
+        if not isinstance(self.order, tuple) or not self.order or any(
+                tier not in TIERS for tier in self.order) or len(set(self.order)) != len(self.order):
+            raise ValueError("invalid tier order")
+        if not isinstance(self.allow_paid_fallback, bool):
+            raise ValueError("paid fallback must be explicitly configured")
+        if "api_key" in self.order and not self.allow_paid_fallback:
+            raise ValueError("paid fallback is not authorized")
+
+
+def select(policy: Policy, *, has_deepseek_harness: bool,
+           available: Callable[[str], bool]) -> str | None:
+    """Select once for a run; unavailable tiers cannot silently become paid.
+
+    The availability callback must fail closed on provider or registry errors.
+    Until an owner decision enables a plan issuer, its callback returns false.
+    """
+    if not isinstance(has_deepseek_harness, bool):
+        raise ValueError("harness capability must be explicit")
+    for tier in policy.order:
+        if tier == "deepseek" and not has_deepseek_harness:
+            continue
+        if available(tier) is True:
+            return tier
+    return None
