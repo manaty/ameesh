@@ -157,7 +157,7 @@ class ReviewerDesignationTest(PgTestCase):
         return work.add(self.db, title=title, assignee=assignee, **extra)
 
     def _env(self):
-        return self.env(AMEESH_ALERT_ORCHESTRATORS="chef")
+        return self.env(AMEESH_ALERT_ORCHESTRATORS="chef", AGENT_MAIL_NAME="chef")
 
     def _qa(self, lot, *args):
         proc = self.mesh("work", "move", str(lot["id"]), "build",
@@ -837,7 +837,8 @@ class ReviewerDesignationTest(PgTestCase):
         proc = self._qa(lot)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = self.mesh("work", "delegate", str(lot["id"]), "delegue",
-                         "--within", "30m", "--actor", "auteur", env=self._env())
+                         "--within", "30m", "--actor", "auteur",
+                         env=self.env(AMEESH_ALERT_ORCHESTRATORS="chef", AGENT_MAIL_NAME="auteur"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = self.mesh("work", "reviewer", str(lot["id"]), "auteur",
                          "--actor", "chef", env=self._env())
