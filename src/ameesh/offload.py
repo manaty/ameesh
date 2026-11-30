@@ -131,6 +131,13 @@ GUEST_RENEW_S = 5.0
 #: VM: with [`GUEST_CANCEL_TIMEOUT_S`] it ends before the lease can expire.
 GUEST_UNPROVEN_S = 20.0
 GUEST_CANCEL_TIMEOUT_S = 30.0
+#: #8553 N (auditeur): one cancel is not a proof. A VM that ignores the first
+#: ask (timeout, refused exit) would let the job survive past its lease, so
+#: the cancel is retried in short bounded attempts until the window of
+#: [`GUEST_CANCEL_TIMEOUT_S`] closes — itself under [`GUEST_LEASE_TTL_S`].
+GUEST_CANCEL_ATTEMPT_TIMEOUT_S = 5.0
+GUEST_CANCEL_RETRY_S = 1.0
+GUEST_CANCEL_ATTEMPTS = 5
 #: answer of a database without the lease table (older schema): admitted
 #: without a lease, like a database without the lifecycle table.
 GUEST_SCHEMA_OLD = "schema without guest leases"
@@ -302,6 +309,42 @@ def _guest_call(operation) -> str:
         return LIFECYCLE_UNREADABLE + _one_line(str(exc) or type(exc).__name__)
 
 
+def _cancel_bounded(remote, job: str, *,
+                    timeout: float = GUEST_CANCEL_TIMEOUT_S) -> bool:
+    """#8553 N: ask the VM to cancel `job`, bounded and retried.
+
+    A single cancel is not a proof: a VM that ignores it (timeout, refused
+    exit) would let the guest job outlive its lease. Short attempts are
+    retried while the `timeout` window lasts; the whole window is bounded by
+    [`GUEST_CANCEL_TIMEOUT_S`], which the lease budget already leaves below
+    [`GUEST_LEASE_TTL_S`] ([`GUEST_UNPROVEN_S`] + cancel < TTL). True when an
+    attempt was acknowledged, False when the window closed without one. Never
+    raises: the caller is a watchdog thread or a run loop that must go on.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    attempts = 0
+    while attempts < GUEST_CANCEL_ATTEMPTS:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        attempts += 1
+        attempt = max(0.1, min(GUEST_CANCEL_ATTEMPT_TIMEOUT_S, left))
+        try:
+            acknowledged = remote.cancel(job, timeout=attempt)
+        except Exception:  # noqa: BLE001 - run_remote also closes the session
+            acknowledged = False
+        if acknowledged:
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(GUEST_CANCEL_RETRY_S, left))
+    if attempts:
+        _note("%s: cancel of job %s not acknowledged after %d attempt(s)"
+              % (getattr(remote, "host", "the VM"), job, attempts))
+    return False
+
+
 class _GuestAdmission:
     """#8553: the guest lease of one job on the lending host.
 
@@ -309,8 +352,9 @@ class _GuestAdmission:
     drain or a closed host row refuses, and the refusal word is returned. An
     admitted job is supervised: the lease is renewed every [`GUEST_RENEW_S`];
     a revoked or expired lease, or a host row that no longer admits guests
-    (forced drain, loss), cancels the job on the VM at once; a renewal that
-    cannot be proven (connection lost, database down) is retried, and past
+    (forced drain, loss), cancels the job on the VM — bounded and retried
+    ([`_cancel_bounded`], #8553 N); a renewal that cannot be proven
+    (connection lost, database down) is retried, and past
     [`GUEST_UNPROVEN_S`] without proof the job is cancelled too. `lost` is
     also read by [`run_remote`]'s loop, so a stuck renewal thread does not
     keep the job alive. `__exit__` hands the lease back; a lease that cannot
@@ -380,7 +424,12 @@ class _GuestAdmission:
         self.cancel_job()
 
     def cancel_job(self) -> None:
-        """Cancel the announced job once, whoever notices the loss first."""
+        """Cancel the announced job, bounded and retried, once (#8553 N).
+
+        Whoever notices the loss first sends the attempts; the others return
+        at once. A VM that ignores one cancel cannot leave the job alive past
+        its lease: the retries close the window and the lender's watchdog
+        stops the shell's job before [`GUEST_LEASE_TTL_S`] anyway."""
         job = (self.state or {}).get("job")
         if not job or self.remote is None:
             return
@@ -388,10 +437,7 @@ class _GuestAdmission:
             if self.state.get("cancel_sent") == job:
                 return
             self.state["cancel_sent"] = job
-        try:
-            self.remote.cancel(job, timeout=GUEST_CANCEL_TIMEOUT_S)
-        except Exception:  # noqa: BLE001 - run_remote also closes the session
-            pass
+        _cancel_bounded(self.remote, job)
 
     def __exit__(self, *_exc) -> None:
         self._stop.set()
@@ -536,12 +582,24 @@ class Remote:
             raise OffloadError("%s: `%s` got no answer within %ds"
                                % (self.host, words[0], int(timeout))) from None
 
-    def cancel(self, job: str, *, timeout: float = CALL_TIMEOUT_S) -> None:
-        """Asks the VM to cancel `job`, once; never raises."""
+    def cancel(self, job: str, *, timeout: float = CALL_TIMEOUT_S) -> bool:
+        """Asks the VM to cancel `job` once, bounded; never raises.
+
+        True when the VM acknowledged the cancel (exit 0). The caller decides
+        whether to retry: [`_cancel_bounded`] does, [`run_remote`]'s own
+        deadline path keeps its single bounded ask."""
         try:
-            self.call("cancel", job, timeout=timeout)
+            res = self.call("cancel", job, timeout=timeout)
         except OffloadError as exc:
             _note(str(exc))
+            return False
+        if res.returncode != 0:
+            detail = (res.stderr or b"").decode(errors="replace").strip()
+            _note("%s: cancel of %s refused (exit %d)%s"
+                  % (self.host, job, res.returncode,
+                     (": " + _one_line(detail)) if detail else ""))
+            return False
+        return True
 
 
 def push(remote: Remote, top: str, repo: str, snap: str, *,
@@ -744,8 +802,9 @@ def run_remote(remote: Remote, words: list[str], *,
                 _note("guest lease lost (%s): cancelling job %s"
                       % (getattr(guard, "lost_reason", "") or "unproven",
                          state["job"] or "?"))
-                # the guard cancels once, whoever noticed first; this loop
-                # does not wait for a stuck renewal thread to do it
+                # the guard cancels, bounded and retried, whoever noticed
+                # first; this loop does not wait for a stuck renewal thread
+                # to do it
                 guard.cancel_job()
                 proc.send_signal(signal.SIGTERM)
                 return finish(RESULT_GRACE_S)
@@ -888,11 +947,12 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
         # no result line: the connection broke (ssh 255) or the shell is not
         # ours. The suite may still run there: never rerun it here as well
         # (two heavy suites at once); the VM side cancels a job whose session
-        # is gone, and we ask it too, once.
-        if job:
-            remote.cancel(job)
+        # is gone, and we ask it too, bounded and retried (#8553 N).
+        cancelled = _cancel_bounded(remote, job) if job else False
         _note("lost the connection to %s (ssh exit %d)%s; not rerun on this machine"
-              % (host, rc, ", job %s cancelled" % job if job else ""))
+              % (host, rc,
+                 ", job %s cancelled" % job if cancelled
+                 else (", job %s not acknowledged" % job if job else "")))
         return EX_TEMPFAIL
     outcome = result.get("outcome")
     if outcome == "guard-lost":

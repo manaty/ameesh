@@ -93,19 +93,36 @@ _LIVE_LEASE = ("host=%s AND released_at IS NULL "
                "AND expires_at > clock_timestamp()")
 
 
+class _GuestLockBusy(Exception):
+    """#8553 N: the exclusive guest lock was not obtained in time.
+
+    Only a drain raises it: a shared admission keeps the historical DbError
+    (the client reads it as unproven and falls back locally). It names the
+    mixed-rollout case — an older client holds the shared lock for its whole
+    job — so the drain can be deferred with a readable cause instead of
+    surfacing a raw `lock_timeout` SQL error."""
+
+
 def _guest_lock(tx, host, *, shared):
     """#8553: the `host-guest:<host>` advisory lock, for this transaction.
 
     Admissions take it shared, a drain exclusive; both hold it for one short
     transaction only, so the wait is bounded by `GUEST_LOCK_TIMEOUT` and a
-    lock timeout surfaces as an error (never a pass)."""
+    lock timeout surfaces as an error (never a pass). A drain that cannot
+    take it because an older client holds it for its whole job (mixed
+    rollout) raises [`_GuestLockBusy`] instead (#8553 N)."""
     from ...host_lifecycle import GUEST_LOCK_TIMEOUT, guest_lock_key
 
     previous = tx.query("SELECT current_setting('lock_timeout') AS value")[0]["value"]
     tx.query("SELECT set_config('lock_timeout', %s, true)", (GUEST_LOCK_TIMEOUT,))
-    tx.query("SELECT 1 AS ok FROM (SELECT %s(hashtextextended(%%s,0))) AS l"
-             % ("pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"),
-             (guest_lock_key(host),))
+    try:
+        tx.query("SELECT 1 AS ok FROM (SELECT %s(hashtextextended(%%s,0))) AS l"
+                 % ("pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"),
+                 (guest_lock_key(host),))
+    except Exception as exc:
+        if not shared and getattr(exc, "sqlstate", None) == "55P03":
+            raise _GuestLockBusy(host) from exc
+        raise
     tx.query("SELECT set_config('lock_timeout', %s, true)", (previous,))
 
 
@@ -470,23 +487,55 @@ class HostLifecycle(interface.HostLifecycle):
             raise ValueError("force_reason: a non-empty reason of at most 500"
                              " characters expected")
         deferred = None
-        with self.db.transaction() as tx:
-            deferred = _guest_gate(tx, host, actor=actor,
-                                   force=force_reason is not None,
-                                   lending=guest_lending,
-                                   evidence_age_s=guest_evidence_age_s)
-            if deferred is None:
-                row = self._drain_locked(
-                    tx, host, actor=actor, duration=duration, critical=critical,
-                    automatic=automatic, close_claims=close_claims,
-                    force_short_reason=force_short_reason,
-                    force_reason=force_reason)
+        try:
+            with self.db.transaction() as tx:
+                deferred = _guest_gate(tx, host, actor=actor,
+                                       force=force_reason is not None,
+                                       lending=guest_lending,
+                                       evidence_age_s=guest_evidence_age_s)
+                if deferred is None:
+                    row = self._drain_locked(
+                        tx, host, actor=actor, duration=duration, critical=critical,
+                        automatic=automatic, close_claims=close_claims,
+                        force_short_reason=force_short_reason,
+                        force_reason=force_reason)
+        except _GuestLockBusy:
+            # #8553 N: mixed rollout — an older client holds the shared guest
+            # lock for its whole job, so the exclusive request times out. The
+            # drain is deferred with a readable cause, never a raw lock error;
+            # the next pass retries as soon as that job ends.
+            reason = ("guest lock busy on %s: an old client holds it for its"
+                      " whole job (mixed rollout); the drain is retried when"
+                      " that job ends" % host)
+            self._mark_guest_drain_pending(host, actor=actor)
+            raise interface.GuestDrainDeferred(
+                "drain deferred: %s (#8553)" % reason) from None
         if deferred is not None:
             # The marker is committed with this transaction: from now on no
             # new guest job is admitted, and the running ones finish.
             raise interface.GuestDrainDeferred(
                 "drain deferred: %s (#8553)" % deferred)
         return row
+
+    def _mark_guest_drain_pending(self, host, *, actor):
+        """#8553 N: keep new guest jobs out while a busy lock defers the drain.
+
+        A separate short transaction, because the gate's own transaction was
+        rolled back by the lock timeout; best effort, the readable refusal is
+        raised even if the marker cannot be written and the next pass retries
+        both."""
+        from ...host_lifecycle import GUEST_DRAIN_PENDING_S
+
+        try:
+            with self.db.transaction() as tx:
+                tx.execute(
+                    "INSERT INTO guest_drain_requests(host, actor, expires_at) "
+                    "VALUES (%s, %s, clock_timestamp()+make_interval(secs=>%s)) "
+                    "ON CONFLICT (host) DO UPDATE SET actor=excluded.actor, "
+                    "expires_at=excluded.expires_at",
+                    (host, actor, float(GUEST_DRAIN_PENDING_S)))
+        except Exception:  # noqa: BLE001 - the refusal is the contract
+            pass
 
     def _drain_locked(self, tx, host, *, actor, duration, critical, automatic,
                       close_claims, force_short_reason, force_reason):
