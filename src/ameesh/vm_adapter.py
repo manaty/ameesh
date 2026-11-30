@@ -921,7 +921,9 @@ def standby_exit(db, policy, host, probe, *, prefix='ready'):
     #8557): the script confirms only `host` (in flux and caught up) and clears
     only its mark; success clears only `host`'s debt. Another replica may still
     owe its own return confirmation, and clearing its debt here would leave its
-    mark with no replay."""
+    mark with no replay. The script also fails when it cannot remove `host`'s
+    mark: the debt is then kept and replayed, so a mark never outlives the debt
+    that carries its retry."""
     if not replicas_back(db, policy):
         return prefix + '; standby exit waits for the other replica'
     if probe(policy['targets'][host]['standby_exit_argv'], policy['standby_timeout_s']):

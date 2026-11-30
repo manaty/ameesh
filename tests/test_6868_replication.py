@@ -38,7 +38,8 @@ sur les points sensibles du lot (SQL, droits) :
   confirmé (en flux et rattrapée) — un sortir, même hors veille, ne lève
   jamais la marque des autres hôtes, et le réveil global exige une ancre non
   marquée ; un `sortir --pour` sans rattrapage échoue (liste et dette
-  conservées), même hors veille ;
+  conservées), même hors veille, et un échec d'effacement de la marque échoue
+  aussi (marque et dette conservées, en veille comme hors veille) ;
 - aucun mot de passe en argument de processus.
 """
 from __future__ import annotations
@@ -416,6 +417,17 @@ os.execvp(args[0], args)
 FAKE_HOSTNAME = r'''
 import os
 print(os.environ.get("AMEESH_REPLICATION_NOM", "ameesh-agents-2"))
+'''
+
+# B de revue cx2 (#49205) : force l'échec de l'écriture de la marque de
+# partante, sans toucher aux autres temporaires (marqueur, état, fragment).
+FAKE_MKTEMP_FAIL_PARTANTS = r'''
+import os
+import sys
+
+if any(".mode-veille-partants." in arg for arg in sys.argv[1:]):
+    sys.exit(1)
+os.execv("/usr/bin/mktemp", ["/usr/bin/mktemp", *sys.argv[1:]])
 '''
 
 
@@ -1314,6 +1326,67 @@ class ReplicationTest(unittest.TestCase):
         self.run_script("mode-veille.sh", "sortir",
                         "--pour", "ameesh-agents-1", env=env)
         self.assertFalse(self.partants().exists())
+
+    def test_mode_veille_sortir_pour_hors_veille_marque_non_retiree_echoue(self):
+        # B de revue cx2 (#49205) : un échec d'effacement de la marque n'est
+        # pas un succès. Sinon le worker lèverait sa dette alors que la marque
+        # subsiste, sans plus de rejeu après le retour de l'écriture.
+        env = self.hub_primaire()
+        self.partants().write_text(
+            "ameesh-agents-1\nameesh-agents-2\n", encoding="utf-8")
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.stub("mktemp", FAKE_MKTEMP_FAIL_PARTANTS)
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-1", env=env,
+                                   attendu=1)
+        self.assertIn("retour de ameesh-agents-1 confirmé",
+                      resultat.stderr)
+        self.assertIn("marque et sa dette de sortie sont conservées pour rejeu",
+                      resultat.stderr)
+        self.assertEqual(self.partants_texte(),
+                         "ameesh-agents-1\nameesh-agents-2\n")
+        self.assertFalse(self.veille.exists())
+        # Capacité d'écriture revenue : le rejeu confirme et lève la marque.
+        (self.bin / "mktemp").unlink()
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-1", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-2\n")
+
+    def test_mode_veille_sortir_pour_marque_non_retiree_echoue_et_rejoue(self):
+        # B de revue cx2 (#49205), chemin en veille : l'échec d'effacement
+        # échoue avant de rétablir la liste ; la veille reste active (liste
+        # vide), la marque et la dette restent, puis le rejeu aboutit.
+        env = self.hub_primaire(tours=0)
+        self.run_script("mode-veille.sh", "entrer", env=env)
+        self.flux([["ameesh-agents-1", "streaming", "quorum",
+                    "0/5000000", "0/5000000"],
+                   ["ameesh-agents-2", "streaming", "quorum",
+                    "0/5000000", "0/5000000"]], flush="0/5000000")
+        self.partants().write_text(
+            "ameesh-agents-1\nameesh-agents-2\n", encoding="utf-8")
+        self.stub("mktemp", FAKE_MKTEMP_FAIL_PARTANTS)
+        resultat = self.run_script("mode-veille.sh", "sortir",
+                                   "--pour", "ameesh-agents-2", env=env,
+                                   attendu=1)
+        self.assertIn("retour de ameesh-agents-2 confirmé",
+                      resultat.stderr)
+        self.assertIn("marque et sa dette de sortie sont conservées pour rejeu",
+                      resultat.stderr)
+        self.assertEqual(self.partants_texte(),
+                         "ameesh-agents-1\nameesh-agents-2\n")
+        champs = self.etat_veille_champs()
+        self.assertEqual(champs["mode"], "veille")
+        self.assertEqual(champs["resultat"], "reveil-marque-non-retiree")
+        self.assertIn("synchronous_standby_names = ''",
+                      self.fragment().read_text(encoding="utf-8"))
+        # Capacité d'écriture revenue : le rejeu rétablit la liste et lève la
+        # marque.
+        (self.bin / "mktemp").unlink()
+        self.run_script("mode-veille.sh", "sortir",
+                        "--pour", "ameesh-agents-2", env=env)
+        self.assertEqual(self.partants_texte(), "ameesh-agents-1\n")
+        self.assertEqual(self.etat_veille_champs()["mode"], "actif")
 
     def test_mode_veille_reveil_global_exige_une_ancre_non_marquee(self):
         # B de revue #8557 : une réplique marquée partante ne peut pas servir

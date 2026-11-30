@@ -958,7 +958,10 @@ Comportement du worker :
    B est disponible (B de revue #8557). Si la réplique n'est pas encore
    rattrapée, le `sortir` échoue sans rien changer d'autre : la liste reste
    vide si la veille est active (sinon elle est déjà rétablie), et la marque
-   comme la dette de sortie restent pour le rejeu.
+   comme la dette de sortie restent pour le rejeu. De même, si l'effacement de
+   sa marque échoue (écriture des marques), le `sortir` échoue : la liste reste
+   vide en veille, la marque et la dette de sortie sont conservées, et le
+   worker rejoue (B de revue #8557).
 3. **Échec de la sortie : alerte et reprise.** Le retour n'est jamais défait.
    Le journal du worker porte
    `ready; standby exit failed (synchronous list left empty)` (ou

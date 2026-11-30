@@ -283,9 +283,10 @@ ferait croire à une nouvelle entrée de A que B est disponible ; la liste
 serait laissée en place, puis B s'arrêterait aussi, laissant `ANY 1` sans
 standby. Tant qu'une marque existe, la réplique correspondante est traitée
 comme partante même si elle apparaît en flux : les entrées vident la liste et
-le réveil global exige une autre candidate non marquée. Une marque conservée
-après un échec d'effacement n'est que plus prudente (elle ne bloque jamais un
-`COMMIT`) ; seul `retour-arriere.sh` efface tout le fichier, geste
+le réveil global exige une autre candidate non marquée. Un échec d'effacement
+fait échouer le `sortir` : la marque et la dette de sortie restent, le worker
+rejoue ; une marque conservée n'est que plus prudente (elle ne bloque jamais
+un `COMMIT`). Seul `retour-arriere.sh` efface tout le fichier, geste
 d'exploitant.
 
 Un `flock` sur le hub (`/etc/ameesh/mode-veille.lock`) sérialise `entrer` et
@@ -303,12 +304,15 @@ répliques dans la même vague reste le repos complet : `entrer` **sans**
 elle-même**, en flux et rattrapée : c'est la confirmation de son retour, qui
 efface sa seule marque. Une autre réplique rattrapée ne suffit pas à confirmer
 ce retour ; l'échec laisse la liste vide et la marque en place (le worker
-rejoue). **Hors veille** (liste déjà rétablie par un autre retour), il ne
+rejoue). L'effacement de la marque fait partie du succès : s'il échoue (écriture
+des marques), le `sortir` échoue, la marque et la dette de sortie restent pour
+rejeu. **Hors veille** (liste déjà rétablie par un autre retour), il ne
 touche pas à la liste, mais il exige lui aussi `<nom>` en flux et rattrapée :
 il rend 0 et efface sa marque seulement alors ; sinon il échoue et la marque
 reste — et côté `vm_adapter` la dette de sortie de `<nom>` reste aussi, pour
-rejeu (un succès sans rattrapage lèverait la dette avant confirmation, B de
-revue #8557). Il ne touche jamais la marque des autres hôtes. Un `sortir`
+rejeu (un succès sans rattrapage ou sans effacement lèverait la dette avant
+confirmation, B de revue #8557). Il ne touche jamais la marque des autres
+hôtes. Un `sortir`
 global exige une candidate rattrapée **non marquée** et ne retire aucune
 marque : son succès ne confirme le retour d'aucun hôte en particulier. Si la
 réplique visée par un `sortir --pour` tarde à rattraper son retard alors
@@ -364,13 +368,16 @@ existant : en cas d'échec, le marqueur et la liste vide restent en place.
    candidate **non marquée** (les partantes peuvent encore s'arrêter). Sans
    ancre, la liste reste vide, les marques sont conservées et le script
    échoue (les agents ne sont pas « rendus ») ;
-3. retire le marqueur, réécrit le fragment (`ANY 1` avec les agents en flux),
+3. avec `--pour <nom>`, efface la seule marque de `<nom>` : c'est la
+   confirmation de son retour. Si l'effacement échoue, le script échoue **avant
+   tout rétablissement** : la liste reste vide, la marque et la dette de sortie
+   restent pour rejeu ;
+4. retire le marqueur, réécrit le fragment (`ANY 1` avec les agents en flux),
    recharge, vérifie que la liste n'est plus vide ; en cas d'échec, le
    marqueur de veille est reposé (état sûr : liste vide) ;
-4. consigne `mode=actif`, la liste rétablie et les répliques rattrapées ;
-   seul `--pour <nom>` efface ensuite la marque de `<nom>` (si l'effacement
-   échoue, la marque reste : plus prudent, jamais bloquant). Un échec de
-   `sortir` conserve toutes les marques.
+5. consigne `mode=actif`, la liste rétablie et les répliques rattrapées. Un
+   échec de `sortir` ne lève jamais la marque d'un autre hôte ; tant que
+   l'effacement de la marque visée n'a pas eu lieu, il la conserve.
 
 Branché sur le `vm_adapter` (#8420), `sortir` est rejoué : une entrée réussie
 laisse une dette durable sur la ligne de contrôle de la réplique

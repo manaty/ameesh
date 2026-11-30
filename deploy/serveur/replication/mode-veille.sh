@@ -31,7 +31,9 @@
 # comptée comme l'autre candidate durable, donc une nouvelle entrée vide la
 # liste au lieu de laisser ANY 1 reposer sur une réplique qui va s'arrêter.
 # Seul sortir --pour NOM, après avoir observé NOM en flux ET rattrapée, efface
-# la marque de NOM : c'est la confirmation de son retour. Un sortir pour un
+# la marque de NOM : c'est la confirmation de son retour. Si l'effacement
+# échoue, le sortir échoue et la marque et la dette de sortie restent, pour
+# rejeu (le worker ne lève sa dette qu'au succès complet). Un sortir pour un
 # autre hôte, un sortir global ou un échec ne touchent jamais la marque d'un
 # autre hôte — sans quoi A qui revient (ou abandonne son arrêt) pendant que B
 # s'arrête encore effacerait la marque de B, et une entrée de A pourrait
@@ -73,7 +75,8 @@ usage: mode-veille.sh entrer [--pour NOM] [--raison TEXTE] [--sans-sauvegarde RA
            flush courant, rétablit ANY 1, recharge et consigne. Avec
            --pour NOM, attend NOM elle-même (retour confirmé) et n'efface que
            sa marque de partante ; sans --pour, exige une candidate non
-           marquée et ne retire aucune marque. Un échec conserve les marques.
+           marquée et ne retire aucune marque. Un échec conserve les marques,
+           sauf celle dont l'effacement a déjà été confirmé.
   etat     lit le marqueur local (aucun geste, aucun secret).
 
 Sortie 0 si le geste peut suivre (arrêt ou réveil des agents), non nulle
@@ -579,11 +582,10 @@ sortir() {
         flux=$(sync_candidats_en_flux || true)
         die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; mode veille inactif, sa marque et sa dette de sortie sont conservées"
       fi
-      if demarquer_partant "$pour"; then
-        log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), sa marque est retirée ; les marques des autres hôtes sont conservées"
-      else
-        log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), mais sa marque n'a pas pu être retirée (conservée, entrée suivante plus prudente)"
+      if ! demarquer_partant "$pour"; then
+        die "retour de $pour confirmé (en flux et rattrapée), mais sa marque n'a pas pu être retirée : sa marque et sa dette de sortie sont conservées pour rejeu"
       fi
+      log "mode veille inactif : retour de $pour confirmé (en flux et rattrapée), sa marque est retirée ; les marques des autres hôtes sont conservées"
     else
       log "mode veille inactif : rien à rétablir (aucune marque retirée)"
     fi
@@ -600,6 +602,15 @@ sortir() {
       sync_apres=""
       consigner veille "0" "reveil-incomplet"
       die "retour de $pour non confirmé après ${ATTENTE_REVEIL}s : $pour n'est pas en flux et rattrapée (en flux : ${flux:-aucune}) ; liste synchrone laissée vide, sa marque et sa dette de sortie sont conservées"
+    fi
+    # B de revue cx2 (#49205) : l'effacement de la marque fait partie de la
+    # confirmation. S'il échoue, on échoue avant de rétablir la liste : la
+    # veille reste active (liste vide), la marque et la dette de sortie
+    # restent, et le worker rejoue.
+    if ! demarquer_partant "$pour"; then
+      sync_apres=""
+      consigner veille "0" "reveil-marque-non-retiree"
+      die "retour de $pour confirmé (en flux et rattrapée), mais sa marque n'a pas pu être retirée : liste synchrone laissée vide, sa marque et sa dette de sortie sont conservées pour rejeu"
     fi
   elif ! rattrapes=$(attendre_rattrapage_non_marque); then
     flux=$(sync_candidats_en_flux || true)
@@ -635,11 +646,7 @@ sortir() {
   log "réveil : réplique(s) rattrapée(s) : $(printf '%s' "$rattrapes" | paste -sd, -)"
   log "réveil : synchronous_standby_names rétabli : $apres"
   if [[ -n $pour ]]; then
-    if demarquer_partant "$pour"; then
-      log "réveil : retour de $pour confirmé, sa marque retirée ; les marques des autres hôtes sont conservées"
-    else
-      log "réveil : retour de $pour confirmé, sa marque conservée faute d'effacement ; les marques des autres hôtes sont conservées"
-    fi
+    log "réveil : retour de $pour confirmé, sa marque de partante levée ; les marques des autres hôtes sont conservées"
   else
     log "réveil : aucune marque retirée (une marque n'est effacée que par le sortir --pour de son hôte)"
   fi
