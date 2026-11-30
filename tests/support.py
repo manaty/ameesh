@@ -12,7 +12,9 @@ import dataclasses
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +24,7 @@ import traceback
 import types
 import unittest
 from unittest import mock
+import urllib.parse
 import uuid
 from unittest import mock
 
@@ -212,6 +215,200 @@ TEST_DSN = os.environ.get(
         "postgresql://agent_mesh@127.0.0.1:55432/agent_mesh",
     ),
 )
+
+#: #9566 : le banc ne vise jamais le mesh vivant. Le 29/11, un
+#: `AMEESH_TEST_DSN` hérité d'une session a fait tourner `PgTestCase.setUp`
+#: contre la base centrale (10.78.0.10/ameesh) et vidé 41 tables de public.
+#: Un schéma `t_*` ne suffit pas à rendre un serveur partagé inoffensif : la
+#: purge du banc et les rôles agissent à l'échelle de la base ou du cluster.
+#: Une cible partagée n'est donc admise que si le DSN nomme LUI-MÊME un unique
+#: schéma `t_*` dédié (`options=-c search_path=t_…`, jamais public) : c'est un
+#: geste explicite, pas un héritage d'environnement.
+HOTES_DU_MESH = ("ameesh-agents-1", "ameesh-agents-2", "ameesh-agents-3",
+                 "manaty-mesh-1", "pc-smichea")
+SOUS_RESEAUX_DU_MESH = ("10.77.", "10.78.")
+ADRESSES_DU_MESH = ("78.232.56.22", "78.232.60.1", "51.15.137.245")
+ADRESSES_LOCALES = ("127.0.0.1", "localhost", "::1")
+_SCHEMA_DEDIE = re.compile(r"^t_[a-z0-9_]+$")
+_DSN_KV = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*('(?:[^'\\]|\\.)*'|\S+)")
+
+
+class BancDsnRefuse(RuntimeError):
+    """Le DSN du banc vise un serveur du mesh vivant : le banc ne démarre pas."""
+
+
+def _hote_local_du_mesh() -> bool:
+    """Le poste qui exécute la suite est-il un hôte du mesh ?
+
+    Sur un de ces hôtes, `127.0.0.1:5432` est le PostgreSQL du cluster (le
+    banc local, lui, écoute sur 55432) : un DSN loopback y est aussi vivant
+    qu'un DSN vers 10.78.0.10.
+    """
+    nom = socket.gethostname().split(".", 1)[0].strip().lower()
+    return (nom in HOTES_DU_MESH
+            or bool(re.fullmatch(r"(?:ameesh-agents|manaty-mesh)-\d+", nom)))
+
+
+def _parametres_dsn(dsn: str) -> tuple[list[str], list[str], str, str]:
+    """`(hôtes, ports, base, options)` d'un DSN libpq, pour la garde seule.
+
+    Lecteur volontairement borné aux paramètres qui décident de la cible : un
+    DSN qu'il ne comprend pas (`service=`, nom nu, guillemets invalides) est
+    refusé par `refus_dsn_de_banc`, jamais interprété par défaut.
+    """
+    if dsn.startswith(("postgresql://", "postgres://")):
+        parts = urllib.parse.urlsplit(dsn)
+        query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+        authority = parts.netloc.rsplit("@", 1)[-1]
+        hosts: list[str] = []
+        ports: list[str] = []
+        for item in filter(None, authority.split(",")):
+            if item.startswith("["):           # adresse IPv6 : [::1]:5432
+                host, _, tail = item[1:].partition("]")
+                port = tail[1:] if tail.startswith(":") else ""
+            elif item.count(":") == 1:
+                host, port = item.split(":", 1)
+            else:
+                host, port = item, ""
+            hosts.append(urllib.parse.unquote(host))
+            ports.append(urllib.parse.unquote(port) or "5432")
+        if query.get("host"):
+            hosts = [value for list_ in query["host"] for value in list_.split(",") if value]
+        if query.get("hostaddr"):
+            hosts += [value for list_ in query["hostaddr"]
+                      for value in list_.split(",") if value]
+        if query.get("port"):
+            ports = [value for list_ in query["port"] for value in list_.split(",") if value]
+        while len(ports) < len(hosts):
+            ports.append(ports[-1] if ports else "5432")
+        dbname = urllib.parse.unquote(parts.path.lstrip("/"))
+        if query.get("dbname"):
+            dbname = query["dbname"][0]
+        options = query.get("options", [""])[0]
+        if query.get("search_path"):
+            options = ("%s -c search_path=%s" % (options, query["search_path"][0])).strip()
+        return hosts, ports, dbname, options
+    if "=" in dsn:
+        params: dict[str, str] = {}
+        pos = 0
+        for match in _DSN_KV.finditer(dsn):
+            if dsn[pos:match.start()].strip():
+                raise ValueError("DSN illisible")
+            value = match.group(2)
+            if len(value) >= 2 and value[0] == value[-1] == "'":
+                value = re.sub(r"\\(.)", r"\1", value[1:-1])
+            params[match.group(1).lower()] = value
+            pos = match.end()
+        if dsn[pos:].strip() or params.get("service"):
+            raise ValueError("DSN illisible")
+        host_value = params.get("host") or params.get("hostaddr") or ""
+        hosts = [value.strip() for value in host_value.split(",") if value.strip()]
+        ports = [value.strip() for value in params.get("port", "").split(",")
+                 if value.strip()]
+        while len(ports) < len(hosts):
+            ports.append(ports[-1] if ports else "5432")
+        options = params.get("options", "")
+        if params.get("search_path"):
+            options = ("%s -c search_path=%s" % (options, params["search_path"])).strip()
+        return hosts, ports, params.get("dbname", ""), options
+    return [], [], "", ""
+
+
+def _schema_dedie(options: str) -> bool:
+    """Le DSN nomme-t-il un unique schéma `t_*` comme `search_path` ?
+
+    La dernière occurrence gagne (libpq applique les `-c` dans l'ordre) ; un
+    chemin qui garde `public` en repli n'est pas dédié.
+    """
+    try:
+        tokens = shlex.split(options)
+    except ValueError:
+        return False
+    trouve, dedie = False, False
+    for index, token in enumerate(tokens):
+        value = None
+        if token == "-c" and index + 1 < len(tokens):
+            value = tokens[index + 1]
+        elif token.startswith("-c") and len(token) > 2:
+            value = token[2:]
+        elif token.startswith("--") and len(token) > 2:
+            value = token[2:]
+        if not value or not value.startswith("search_path="):
+            continue
+        schemas = [part.strip().strip('"')
+                   for part in value.split("=", 1)[1].split(",")]
+        trouve = True
+        dedie = len(schemas) == 1 and bool(_SCHEMA_DEDIE.fullmatch(schemas[0]))
+    return trouve and dedie
+
+
+def _motif_mesh(hosts: list[str], ports: list[str]) -> str | None:
+    """Pourquoi ce DSN vise le mesh vivant, ou None s'il reste local."""
+    if not hosts:
+        return "hôte non qualifié (PGHOST ou PGSERVICE déciderait à sa place)"
+    for index, host in enumerate(hosts):
+        port = ports[index] if index < len(ports) else "5432"
+        h = host.strip().lower().rstrip(".")
+        if not h:
+            return "hôte vide"
+        if h.startswith("/"):
+            if "pgbouncer" in h:
+                return "socket PgBouncer du mesh (%s)" % h
+            if _hote_local_du_mesh():
+                return "socket PostgreSQL local d'un hôte du mesh (%s)" % h
+            continue
+        nom = h.split(".", 1)[0]
+        if h in HOTES_DU_MESH or nom in HOTES_DU_MESH:
+            return "hôte du mesh (%s)" % h
+        if h.startswith(SOUS_RESEAUX_DU_MESH) or h in ADRESSES_DU_MESH:
+            return "adresse du réseau du mesh (%s)" % h
+        if port == "6432":
+            return "PgBouncer (port 6432) sur %s" % h
+        if h in ADRESSES_LOCALES:
+            if _hote_local_du_mesh() and port == "5432":
+                return "PostgreSQL local d'un hôte du mesh (%s:%s)" % (h, port)
+            continue
+        return "hôte non local (%s)" % h
+    return None
+
+
+def refus_dsn_de_banc(dsn: str) -> str | None:
+    """None si ce DSN peut servir de banc ; sinon le refus, sans secret.
+
+    Refus AVANT toute connexion : c'est la garde qui manquait le 29/11, quand
+    un DSN hérité a atteint la base centrale. Le message ne cite que l'hôte,
+    le port et la base — jamais un mot de passe.
+    """
+    try:
+        hosts, ports, dbname, options = _parametres_dsn(dsn)
+    except (ValueError, IndexError):
+        return ("DSN de banc refusé : illisible ou incomplet (URL ou paires "
+                "clé=valeur attendues). Le banc choisit lui-même son schéma et "
+                "refuse un DSN ambigu plutôt que de le laisser décider. "
+                "Aucune requête n'a été envoyée.")
+    motif = _motif_mesh(hosts, ports)
+    if motif is None or _schema_dedie(options):
+        return None
+    if dbname:
+        motif += ", base %s" % dbname
+    return (
+        "DSN de banc refusé : %s. Le banc de tests n'écrit que contre un "
+        "serveur jetable local (127.0.0.1:55432) ; un serveur partagé n'est "
+        "admis que si le DSN nomme lui-même un unique schéma t_* dédié "
+        "(options=-c search_path=t_…, jamais public). Un "
+        "AMEESH_TEST_DSN/AGENT_MESH_TEST_DSN hérité d'une session précédente ? "
+        "Ne le pose pas : le banc choisit son propre schéma. Aucune requête "
+        "n'a été envoyée." % motif
+    )
+
+
+#: #9566 : refus au chargement du socle, donc avant la première connexion et
+#: la première écriture. Un DSN hérité vers la base centrale arrête la suite
+#: avec un message clair, au lieu de la laisser vider public.
+_REFUS_BANC = refus_dsn_de_banc(TEST_DSN)
+if _REFUS_BANC:
+    raise BancDsnRefuse(_REFUS_BANC)
+
 #: #6246 : posé AU NIVEAU DU PROCESSUS, pas seulement dans `child_env`. Un test
 #: qui lance un sous-processus sans `env=` explicite — le défaut de
 #: `subprocess.run`, et la forme qu'avait prise test_4217 à travers
@@ -1100,6 +1297,44 @@ def fill_fixture(db, sql: str, params=(), *, triggers=()) -> None:
             db._client_timeout = saved
 
 
+#: #9566 : tables vidées avant chaque test. Elles sont TOUJOURS qualifiées
+#: par le schéma de la classe : un `TRUNCATE` nu suivrait le `search_path`, et
+#: c'est ainsi qu'un DSN hérité a vidé public sur la base centrale le 29/11.
+TRUNCATE_TABLES = (
+    "agent_registry", "key_holders", "key_events", "agent_mailbox", "mesh_approvals",
+    "work_items", "work_item_events", "work_item_milestones", "work_packages",
+    "thread_index", "notify_liveness", "notify_briefs", "estimate_references",
+    "harness_adoptions", "harness_versions", "repository_footprint_policies",
+    "external_executors", "pod_requests", "pod_templates", "pod_hosts",
+)
+
+
+def _troncature_sql(schema: str) -> str:
+    """Le TRUNCATE du banc, chaque table qualifiée par `schema` (#9566)."""
+    tables = ", ".join(
+        "%s.%s" % (db_mod.quote_ident(schema), db_mod.quote_ident(table))
+        for table in TRUNCATE_TABLES)
+    return "TRUNCATE %s RESTART IDENTITY CASCADE" % tables
+
+
+def _tronquer_tables(db, schema: str) -> None:
+    """Vide les tables du banc DANS son schéma, ou échoue sans écrire (#9566).
+
+    La garde `current_schema()` est volontairement redondante avec les noms
+    qualifiés : elle attrape un DSN ou un `search_path` qui ne désigne plus le
+    schéma de la classe, avant que la moindre écriture ne parte.
+    """
+    actuel = db.query("SELECT current_schema() AS schema")[0]["schema"]
+    if actuel != schema:
+        raise AssertionError(
+            "banc : current_schema() = %r, schéma de test attendu %r ; "
+            "TRUNCATE refusé (aucune écriture). Un DSN hérité "
+            "(AMEESH_TEST_DSN/AGENT_MESH_TEST_DSN) ou un search_path modifié "
+            "ne doit jamais faire écrire le banc hors de son schéma."
+            % (actuel, schema))
+    db.execute(_troncature_sql(schema))
+
+
 class PgTestCase(SensitiveGlobalsMixin, unittest.TestCase):
     """Base : un schéma migré, un bac à sable disque, des utilitaires CLI."""
 
@@ -1376,13 +1611,7 @@ class PgTestCase(SensitiveGlobalsMixin, unittest.TestCase):
         cap = mock.patch.object(work_mod, "build_limit", return_value=FIXTURE_BUILD_CAP)
         cap.start()
         self.addCleanup(cap.stop)
-        self.db.execute(
-            "TRUNCATE agent_registry, key_holders, key_events, agent_mailbox, mesh_approvals, "
-            "work_items, work_item_events, work_item_milestones, work_packages, "
-            "thread_index, notify_liveness, notify_briefs, estimate_references, "
-            "harness_adoptions, harness_versions, repository_footprint_policies, "
-            "external_executors, pod_requests, pod_templates, pod_hosts "
-            "RESTART IDENTITY CASCADE")
+        _tronquer_tables(self.db, self.schema)
         shutil.rmtree(self.tmp, ignore_errors=True)
         os.makedirs(self.tmp, exist_ok=True)
         for path in (self.state, self.v0state, self.conf):
