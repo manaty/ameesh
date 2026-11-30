@@ -338,9 +338,10 @@ def _drain(ctx, db, params, body) -> dict:
                                     actor=actor(ctx))
     except ValueError as exc:
         raise ActionError(400, "bad_body", str(exc)) from exc
-    except RuntimeError as exc:
-        # #8553 : un job invité tient l'hôte, le retrait est différé et sera
-        # retenté par la passe de libération ; ce n'est pas une erreur serveur.
+    except host_lifecycle.GuestDrainDeferred as exc:
+        # #8553 : un job invité tient l'hôte, le retrait est différé (aucune
+        # nouvelle admission d'ici là) ; ce n'est pas une erreur serveur. Une
+        # panne de base reste une 503, jamais ce refus.
         raise ActionError(409, "refused", str(exc)) from exc
 
 

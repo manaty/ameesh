@@ -869,8 +869,13 @@ def ci_start(cfg, db, policy, host, provider):
             or (fresh or {}).get('release_epoch')
             != (control or {}).get('release_epoch')):
         return 'CI control changed'
-    row = storage.of(db).host_lifecycle.drain(
-        host, actor='vm-adapter', automatic=True, close_claims=True)
+    try:
+        row = storage.of(db).host_lifecycle.drain(
+            host, actor='vm-adapter', automatic=True, close_claims=True)
+    except host_lifecycle.GuestDrainDeferred:
+        # #8553: a guest job holds the host; no new one is admitted until the
+        # next tick retries the drain.
+        return 'guest job running'
     if row is None:
         return 'drain refused'
     if row['mode'] != 'draining' or row['claims_open']:

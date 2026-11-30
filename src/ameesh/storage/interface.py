@@ -2665,6 +2665,13 @@ class ReservationContention(RuntimeError):
     la DbError de l'index."""
 
 
+class GuestDrainDeferred(Exception):
+    """#8553 : un job invité (offload) tient encore un bail vivant sur l'hôte ;
+    le drain est différé et le marqueur « drain en attente » refuse toute
+    nouvelle admission. Ni une `DbError` ni une `RuntimeError` : une panne de
+    base reste une panne, un retrait différé est un refus temporaire."""
+
+
 class WorkItems(Domain):
     """Lots et journal de leurs transitions (ledger de reprise)."""
 
@@ -6054,6 +6061,24 @@ class HostLifecycle(Domain):
         a `returning` whose claims stay closed, and under a live release
         fence, except for the fence's own probe agent. The runner worker reads
         it between turns to release its lease on a withdrawn host."""
+
+    @abc.abstractmethod
+    def guest_admit(self, host: str, token: str, *, ttl_s: float) -> str:
+        """#8553: lease one guest (offload) job on `host`, "" when admitted.
+
+        Under the shared `host-guest:<host>` lock, refuses with the word that
+        refuses: `drain pending` while a drain waits, else
+        `host_lifecycle.guest_refusal` of the host row; otherwise records a
+        lease expiring after `ttl_s`."""
+
+    @abc.abstractmethod
+    def guest_renew(self, host: str, token: str, *, ttl_s: float) -> str:
+        """#8553: extend a live lease, "" when renewed; `lease lost` when it
+        expired or was revoked (forced drain), else the host row's refusal."""
+
+    @abc.abstractmethod
+    def guest_release(self, host: str, token: str) -> bool:
+        """#8553: hand a lease back at the end of the job."""
 
     @abc.abstractmethod
     def drain(self, host: str, *, actor: str, duration: int | None = None,

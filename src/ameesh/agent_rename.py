@@ -116,6 +116,11 @@ KEPT = (
     # who raised or resolved it. Nothing looks a row up by these spellings
     # (the identity is app, type, key), so a rename leaves them as written.
     "app_alerts.recipient", "app_alerts.raised_by", "app_alerts.resolved_by",
+    # #8553 (0619): the pending drain's `actor` is the dated attribution of
+    # the deferred drain (the row lives 10 min, refreshed by each retry and
+    # deleted when the drain proceeds). Nothing looks it up by this spelling
+    # (the key is the host), so a rename leaves it as written.
+    "guest_drain_requests.actor",
     # #7066: the spelling is bound by the owner's signature. A renamed agent
     # needs a fresh decision; rewriting this index must not widen authority.
     "account_turn_exceptions.agent",

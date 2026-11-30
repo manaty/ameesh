@@ -492,6 +492,11 @@ FERMEES = {
 #: L232b (0417) : l'état interne du contrôleur de release reste hors contrat,
 #: sauf `host_release_fences.host`, lu par `ameesh_host_gate_state` (l.314).
 HORS_CONTRAT = {
+    # #8553 (0619) : baux des jobs invités et marqueur « drain en attente »,
+    # état interne du client offload et du drain ; aucun GRANT ajouté.
+    "guest_admissions": {"host", "token", "admitted_at", "renewed_at",
+                         "expires_at", "released_at"},
+    "guest_drain_requests": {"host", "actor", "requested_at", "expires_at"},
     # #8507 : état interne de couverture des releases, non exposé au superviseur.
     "release_progress": {"project", "role", "target", "target_head", "cutoff_head",
                          "published_head", "landing_sha", "unpublished", "observed_at",

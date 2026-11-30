@@ -6,6 +6,7 @@ import time
 
 from . import config, db as db_mod, estimates, handoffs, host_preflight, registry, storage, work
 from .config import NAME_RE
+from .storage.interface import GuestDrainDeferred  # noqa: F401 - #8553, raised by drain
 
 
 #: L232e/L165 : a host is stale after three readings, and never under 180 s
@@ -65,15 +66,23 @@ def closed_hosts(db, *, readings=None, holds=None) -> dict:
     return out
 
 
-#: #8553 : clé d'admission invitée, par hôte. Chaque job d'offload la tient
-#: en **partagé** (verrou de transaction) pour toute sa durée, plusieurs jobs
-#: cohabitent donc dans les places de l'hôte ; `drain` prend la même clé en
-#: **exclusif** avant de retirer l'hôte. Le gagnant impose l'ordre : un retour
-#: ne tombe jamais sur un job invité, et un job invité ne démarre jamais sous
-#: un drainage. Clé distincte de `host-gate:<hôte>` pour que les relevés de
-#: ressources (`Hosts.record`) continuent pendant le job.
+#: #8553 : clé d'admission invitée, par hôte. L'admission d'un job d'offload
+#: la prend en **partagé**, `drain` en **exclusif**, chacun le temps d'une
+#: transaction courte (`GUEST_LOCK_TIMEOUT`) : elle ordonne l'écriture d'un
+#: bail invité (`guest_admissions`) et la lecture des baux vivants par le
+#: drain. C'est le bail, renouvelé par le client et borné par son expiration,
+#: qui protège le job ; jamais une session tenue tout le job. Clé distincte de
+#: `host-gate:<hôte>` pour que les relevés de ressources continuent.
 GUEST_LOCK_PREFIX = "host-guest:"
 
+
+#: #8553 : attente maximale du verrou invité (admission ou drain) ; les deux
+#: côtés ne le tiennent que quelques millisecondes.
+GUEST_LOCK_TIMEOUT = "5s"
+#: #8553 : durée d'un marqueur « drain en attente », renouvelé à chaque essai
+#: du drain (passe de libération, adaptateur, opérateur) : un drain abandonné
+#: ne ferme pas l'hôte aux invités plus longtemps.
+GUEST_DRAIN_PENDING_S = 600
 
 def guest_lock_key(host: str) -> str:
     return GUEST_LOCK_PREFIX + host
@@ -114,7 +123,12 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     #8384: before opening a window, the R1 entry guard is replayed here: an
     open lot of an agent placed on the host refuses the drain, naming the lots
     exactly as `ameesh host release-check` does. `force_reason` (the CLI's
-    `--force REASON`) records an explicit override in the journal."""
+    `--force REASON`) records an explicit override in the journal.
+
+    #8553: a live guest (offload) lease defers the drain
+    ([`GuestDrainDeferred`]) and leaves a pending marker that refuses every
+    new guest job; `force_reason` revokes the leases instead, and each client
+    cancels its job at its next renewal."""
     if not isinstance(host, str) or not NAME_RE.fullmatch(host):
         raise ValueError("invalid host name")
     if duration is not None and (isinstance(duration, bool) or not isinstance(duration, int)
@@ -608,5 +622,10 @@ def main(argv=None):
     except (ValueError, work.WorkError, db_mod.DbError) as exc:
         print("host request refused: " + str(exc))
         return 1
+    except GuestDrainDeferred as exc:
+        # #8553: retried by the operator (or `--force REASON`, which revokes
+        # the guest leases); the pending marker already closes admissions.
+        print("host request deferred: " + str(exc))
+        return 75
     finally:
         db.close()
