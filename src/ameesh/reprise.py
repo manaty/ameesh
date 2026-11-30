@@ -752,12 +752,16 @@ def _fil(cfg: Config, project: str) -> tuple[list[str], int]:
         entries = transport.read(thread) if transport.exists(thread) else []
     except Exception:
         return ["(project thread unreadable)"], 0
+    from . import incident_references
+    intervals = incident_references.load(cfg.state_dir)
     total = len(entries)
     lines: list[str] = []
     budget = FIL_MAX_BYTES
     for entry in reversed(entries[-FIL_ENTRIES:]):
         line = "- %s %s → %s: %s" % (entry.when, entry.author, entry.recipient or "—",
                                       fil.excerpt(entry.text, FIL_ENTRY_CHARS))
+        if incident_references.contains_time(intervals, entry.ts):
+            line = "[post-incident, non rattaché] " + line
         if _octets(line) + 1 > budget:
             break
         budget -= _octets(line) + 1

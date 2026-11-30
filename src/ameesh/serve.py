@@ -410,6 +410,7 @@ def _reservations(ctx: Context, db, params, query) -> dict:
 
 def _thread(ctx: Context, db, params, query) -> dict:
     from . import fil
+    from . import incident_references
     transport = fil.transport_for(ctx.cfg)
     thread = fil.ThreadRef(params["project"], params.get("lot"))
     if not transport.exists(thread):
@@ -419,9 +420,19 @@ def _thread(ctx: Context, db, params, query) -> dict:
         entries = transport.read(thread, since=since)
     except fil.ThreadError as exc:
         raise ApiError(400, "bad_query", str(exc)) from exc
+    intervals = incident_references.load(ctx.cfg.state_dir)
+    result = []
+    for e in entries:
+        row = {"id": e.id, "author": e.author, "recipient": e.recipient,
+               "text": e.text, "ts": e.ts, "meta": e.meta}
+        if incident_references.contains_time(intervals, e.ts):
+            row['meta'] = {}
+            row['reference_status'] = 'post-incident, non rattaché'
+            row['historical_meta'] = json.dumps(e.meta, ensure_ascii=False,
+                                                sort_keys=True, default=str)
+        result.append(row)
     return {"schema": "ameesh-thread/1", "project": thread.project, "lot": thread.lot,
-            "entries": [{"id": e.id, "author": e.author, "recipient": e.recipient,
-                         "text": e.text, "ts": e.ts, "meta": e.meta} for e in entries]}
+            "entries": result}
 
 
 def _turn(ctx: Context, db, params, query) -> dict:
@@ -1026,7 +1037,8 @@ SCHEMAS = {
                             lot=_STR_NULL, entries={"type": "array", "items": _obj(
                                 None, ["id", "author", "recipient", "text", "ts"],
                                 id=_STR_NULL, author=_STR, recipient=_STR, text=_STR,
-                                ts=_NUM, meta=_OBJ)}),
+                                ts=_NUM, meta=_OBJ, reference_status=_STR,
+                                historical_meta=_STR)}),
     "ameesh-discovery/1": _obj("ameesh-discovery/1", ["organisation", "api", "versions",
                                                       "version", "mode", "oidc_issuer",
                                                       "approve_url", "languages", "openapi"],
@@ -1778,6 +1790,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         anything was written, whether events wait for an open transaction,
         whether the retention's watermark passed the position — events after
         it may be gone, the client must reset)."""
+        from . import incident_references
+        intervals = incident_references.load(self.ctx.cfg.state_dir)
         wrote, lost = False, False
         while True:
             rows, waiting, pruned = self.read(
@@ -1790,7 +1804,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 lost = True
             for row in rows:
                 row["tx"] = int(row["tx"])
-            out = "".join(event_message(row, self._cluster) for row in rows
+            out = "".join(event_message(incident_references.detach_event(row, intervals), self._cluster) for row in rows
                           if self.ctx.sees(row))
             if out:
                 self._write(out)
