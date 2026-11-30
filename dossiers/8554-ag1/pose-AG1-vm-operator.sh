@@ -43,6 +43,8 @@ APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
 PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg}; shift || true
 stop() { echo "STOP: $*" >&2; exit 2; }
+# v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
+trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG1-vm-operator.sh --dry-run puis --apply" >&2' ERR
 R1() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG1" bash -s -- "$@"; }
 R3() { ssh -F none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "root@$AG3" bash -s -- "$@"; }
 # Les pièces locales doivent correspondre à SHA256SUMS (relu, figé).
@@ -236,14 +238,17 @@ EOS
 # 4. Journal persistant (README étape 5) : SEULEMENT si Storage effectif ≠ persistent (sinon rien n'est touché).
 R1 "$OPS" <<'EOS'
 set -euo pipefail; OPS=$1
-st=$(systemd-analyze cat-config systemd/journald.conf | grep -E '^Storage=' | tail -1 | cut -d= -f2)
-if [ "$st" = persistent ]; then echo "journald déjà persistent : inchangé"; exit 0; fi
+# v3.8 : sans ligne Storage= active, grep sortait en 1 et errexit arrêtait la pose sans message (AG1, 30/11 05:00Z).
+st=$(systemd-analyze cat-config systemd/journald.conf | sed -n 's/^Storage=//p' | tail -1)
+# Storage=auto (défaut) avec /var/log/journal présent = journal déjà persistant (previous_boot disponible).
+if [ "$st" = persistent ] || { [ "${st:-auto}" = auto ] && [ -d /var/log/journal ]; }; then
+  echo "journald déjà persistant (Storage=${st:-auto} effectif, /var/log/journal présent) : inchangé"; exit 0; fi
 F=/etc/systemd/journald.conf.d/persistent.conf; [ ! -e "$F" ] || { echo "$F existe sans Storage=persistent effectif"; exit 1; }
 [ -d /etc/systemd/journald.conf.d ] || { install -d -m 755 -o root -g root /etc/systemd/journald.conf.d; touch "$OPS/journald-dir-cree"; }
 printf '%s\n' '# #8554 : journal persistant pour previous_boot (README deploy/vm-adapter étape 5)' '[Journal]' 'Storage=persistent' 'SystemMaxUse=500M' > "$OPS/persistent.conf"
 install -m 644 -o root -g root "$OPS/persistent.conf" "$F"; touch "$OPS/journald-pose"
 systemctl restart systemd-journald; journalctl --flush
-[ "$(systemd-analyze cat-config systemd/journald.conf | grep -E '^Storage=' | tail -1)" = Storage=persistent ] && [ -d /var/log/journal ] || { echo "journald non persistent après pose"; exit 1; }
+[ "$(systemd-analyze cat-config systemd/journald.conf | sed -n 's/^Storage=//p' | tail -1)" = persistent ] && [ -d /var/log/journal ] || { echo "journald non persistent après pose"; exit 1; }
 echo "journald persistent posé (SystemMaxUse=500M)"
 EOS
 # 5. Clé DÉDIÉE forcée (root 0644) + Match sshd ; contrôles avant/après ; reload sous session tenue.
