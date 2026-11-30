@@ -472,6 +472,51 @@ class UsageMeter:
                 and usage["output_tokens"] >= 0)
 
 
+class ResponsesUsageMeter(UsageMeter):
+    """Measure Responses usage, whose input total includes cached tokens."""
+
+    def _absorb(self, usage: dict) -> None:
+        if not isinstance(usage, dict):
+            return
+        details = usage.get("input_tokens_details")
+        cached = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+        total = _int(usage.get("input_tokens"))
+        cached = min(cached, total)
+        self.usage.input_tokens = max(self.usage.input_tokens, total - cached)
+        self.usage.cache_read_tokens = max(self.usage.cache_read_tokens, cached)
+        self.usage.output_tokens = max(self.usage.output_tokens, _int(usage.get("output_tokens")))
+
+    def event(self, data: dict) -> None:
+        if not isinstance(data, dict):
+            return
+        kind = data.get("type")
+        if kind in ("response.completed", "response.incomplete", "response.failed"):
+            response = data.get("response")
+            if isinstance(response, dict):
+                self._response(response)
+        elif kind in ("response.output_text.delta", "response.refusal.delta"):
+            delta = data.get("delta")
+            if isinstance(delta, str):
+                self.usage.produced_chars += len(delta)
+
+    def _response(self, data: dict) -> None:
+        if data.get("model"):
+            self.usage.model = str(data["model"])[:200]
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            self._absorb(usage)
+            self.usage.started = type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0
+            self.usage.complete = self._has_output(usage)
+
+    def body(self, raw: bytes) -> None:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(data, dict):
+            self._response(data)
+
+
 def price_usage(usage: Usage, harness: str, prices: dict, started: float | None = None,
                 ended: float | None = None) -> float:
     """Coût en dollars : barème × jetons ; un modèle inconnu du barème est
