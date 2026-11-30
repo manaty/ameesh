@@ -660,6 +660,51 @@ class QuorumCheckTest(unittest.TestCase):
         self.assertEqual(check.state, "warn")
         self.assertIn("author family unknown", "\n".join(check.details))
 
+    def test_a_manual_designation_does_not_prove_the_seats(self):
+        event = {"id": 13, "work_item_id": 8600, "state": "qa",
+                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "pilote",
+                 "note": "review-designation-manual:8600:7: sieges a la main"}
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
+            [event], self.SINCE, {"x": "deepseek", "a": "codex"})
+        self.assertEqual(check.state, "warn")
+        self.assertIn("incomplete designation", "\n".join(check.details))
+
+    def test_an_unreadable_designation_is_not_a_proof(self):
+        event = {"id": 14, "work_item_id": 8600, "state": "qa",
+                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
+                 "note": "review-designation:8600:7: {pas du json}"}
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
+            [event], self.SINCE, {"x": "deepseek", "a": "codex"})
+        self.assertEqual(check.state, "warn")
+        self.assertIn("incomplete designation", "\n".join(check.details))
+
+    def test_a_positive_required_without_seats_is_incomplete(self):
+        event = {"id": 15, "work_item_id": 8600, "state": "qa",
+                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
+                 "note": "review-designation:8600:7: "
+                         + json.dumps({"required": 1, "reviewers": [],
+                                       "authors": [{"family": "deepseek"}]})}
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
+            [event], self.SINCE, {"x": "deepseek", "a": "codex"})
+        self.assertEqual(check.state, "warn")
+        self.assertIn("designation without seats", "\n".join(check.details))
+
+    def test_a_missing_required_with_seats_is_incomplete(self):
+        event = {"id": 16, "work_item_id": 8600, "state": "qa",
+                 "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",
+                 "note": "review-designation:8600:7: "
+                         + json.dumps({"reviewers": [{"name": "a",
+                                                      "family": "codex"}],
+                                       "authors": [{"family": "deepseek"}]})}
+        check = ar.check_milestones(
+            [self.lot()], [self.freeze(), self.merged(), self.verdict("a")],
+            [event], self.SINCE, {"x": "deepseek", "a": "codex"})
+        self.assertEqual(check.state, "warn")
+        self.assertIn("designation without required", "\n".join(check.details))
+
     def test_a_review_not_required_mark_closes_the_check(self):
         event = {"id": 11, "work_item_id": 8600, "state": "qa",
                  "created_ts": epoch("2026-11-29T04:31:00Z"), "actor": "ameesh",

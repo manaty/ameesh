@@ -722,7 +722,7 @@ def _designation(events: list[dict], ident: int, freeze_id: int) -> dict:
     établie plutôt que de conclure. Le plancher du journal relève le compte.
     """
     need = {"required": None, "seats": [], "author_families": set(),
-            "why": "no designation mark", "mark": False}
+            "why": "no designation mark", "mark": False, "complete": False}
     for event in events:
         if int(event.get("work_item_id") or 0) != ident:
             continue
@@ -747,19 +747,25 @@ def _designation(events: list[dict], ident: int, freeze_id: int) -> dict:
                        for row in payload.get("authors") or ()
                        if isinstance(row, dict) and row.get("family")}
             required = payload.get("required")
-            if (type(required) is not int or required < 0
-                    or (required == 0 and seats)):
-                required = len(seats) if seats else None
-            if required is None:
-                need.update(required=None, seats=[], author_families=authors,
-                            why="designation without required or seats", mark=True)
-                continue
-            need.update(required=required, seats=seats,
-                        author_families=authors, why="designation", mark=True)
+            declared = (type(required) is int and required >= 0
+                        and not (required == 0 and seats))
+            if not declared:
+                # Sans compte déclaré, le nombre de sièges n'est qu'un
+                # minimum : la désignation ne prouve pas le besoin réel.
+                required = max(1, len(seats))
+                complete = False
+            else:
+                complete = (not seats) if required == 0 else len(seats) >= required
+            why = "designation" if declared else "designation without required"
+            if declared and required > 0 and not seats:
+                why = "designation without seats"
+            need.update(required=required, seats=seats, author_families=authors,
+                        why=why, mark=True, complete=complete)
             continue
         match = _DESIGNATION_NONE.match(note)
         if match and int(match.group(1)) == ident and int(match.group(2)) == freeze_id:
-            need.update(required=0, seats=[], why="review not required", mark=True)
+            need.update(required=0, seats=[], why="review not required",
+                        mark=True, complete=True)
             continue
         match = _DESIGNATION_MANUAL.match(note)
         if match and int(match.group(1)) == ident and int(match.group(2)) == freeze_id:
@@ -770,6 +776,14 @@ def _designation(events: list[dict], ident: int, freeze_id: int) -> dict:
         need["required"] = max(1, floor)
     else:
         need["required"] = max(int(need["required"]), floor)
+    # Une désignation n'est prouvée que si elle nomme au moins autant de
+    # sièges que d'avis dus ; une marque présente mais incomplète (manuelle,
+    # illisible, sans sièges) ne prouve pas le quorum.
+    if need["required"] == 0:
+        need["complete"] = bool(need["mark"])
+    else:
+        need["complete"] = bool(need["mark"] and need["complete"]
+                                and len(need["seats"]) >= need["required"])
     return need
 
 
@@ -879,7 +893,7 @@ def check_milestones(lots: list[dict], milestones: list[dict],
             reviewer_families.add(family)
             if seat is not None:
                 covered += 1
-        proven = (bool(need["mark"])
+        proven = (bool(need["complete"])
                   and bool(author_families)
                   and len(reviewer_families) >= required
                   and (not seats or covered >= required))
@@ -891,6 +905,8 @@ def check_milestones(lots: list[dict], milestones: list[dict],
             why = "no ok verdict on the frozen head"
         elif not need["mark"]:
             why = "no designation mark"
+        elif not need["complete"]:
+            why = "incomplete designation (%s)" % need["why"]
         elif not author_families:
             why = "author family unknown"
         elif not reviewer_families:
