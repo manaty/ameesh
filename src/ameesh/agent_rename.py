@@ -180,6 +180,12 @@ KEPT = (
     "standing_approvals.approver", "standing_approvals.registered_by",
     "standing_approvals.revoked_by", "turn_cost_corrections.actor",
     "work_module_milestones.actor",
+    # #9569 (0618): who lifted the creation freeze, validated by
+    # `work.corrector` at the time of the gesture — dated audit evidence like
+    # `work_module_milestones.actor`, never an identity link. Nothing looks a
+    # gate up by this spelling, and a rename must not rewrite the history of
+    # who lift an incident.
+    "work_creation_gate.lifted_by",
 ) + dev_tables.KEPT
 
 #: Noms de colonnes qui peuvent désigner une identité d'agent quelque part
