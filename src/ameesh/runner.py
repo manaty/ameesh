@@ -2400,7 +2400,7 @@ class AgentWorker(threading.Thread):
     #: sans session ne doit ni compter ni remplacer (rotation, plafond de
     #: contexte, base ``R_session``).
     _PROBE_SESSION_MEASURES = (
-        "session_turns", "session_tokens",
+        "session_turns", "session_tokens", "last_turn_seconds",
         "last_turn_context", "last_turn_context_session",
         "last_turn_reread", "last_turn_reread_session",
         "last_turn_main_reread", "last_turn_subagent_reread",
@@ -10534,8 +10534,12 @@ class AgentWorker(threading.Thread):
     def _run_turn_sous_battement(self, spec: dict) -> bool:
         #: #8552 : faux par défaut ; posé par le tour de sonde qui doit
         #: laisser intacte la session d'une bascule en attente. Remis ici
-        #: pour un appel direct au banc, sans le `finally` de `_run_turn`.
-        self._probe_session_restore()
+        #: pour un appel direct au banc, sans le `finally` de `_run_turn` ;
+        #: une mesure encore de côté n'est rendue que si elle existe (un
+        #: worker partiel du banc n'en a pas, #9572).
+        if getattr(self, "_probe_session_measures", None):
+            self._probe_session_restore()
+        self._probe_sessionless = False
         if spec.get("lot_switch_failed"):
             registry.restore_prompt(self.db, self.name, self.runner.runner_id, self.epoch)
             return False

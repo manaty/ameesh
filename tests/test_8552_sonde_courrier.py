@@ -420,12 +420,13 @@ class ProbeTurnSelectionTest(ProbeMailBase):
         with self.pending_switch(worker):
             spec = worker.pick()
             worker.session_turns, worker.session_tokens = 4, 12345.0
+            worker.last_turn_seconds = 42.0
             worker.last_turn_context = 90000
             worker.last_turn_context_session = 'sess-1'
             self.assertTrue(worker.run_turn(spec))
             self.assert_session_kept(worker)
-        self.assertEqual((worker.session_turns, worker.session_tokens),
-                         (4, 12345.0))
+        self.assertEqual((worker.session_turns, worker.session_tokens,
+                          worker.last_turn_seconds), (4, 12345.0, 42.0))
         self.assertEqual((worker.last_turn_context,
                           worker.last_turn_context_session),
                          (90000, 'sess-1'))
