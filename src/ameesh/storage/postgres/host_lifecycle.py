@@ -196,7 +196,10 @@ def _guest_evidence(tx, host, *, lending, age_s):
     `guest_jobs` and `guest_shell` come from the same reading, written by the
     host's own runner (not by the offload client). Only a fresh reading of a
     runner new enough to report them can prove that no old shell or job is
-    alive; anything else defers."""
+    alive; anything else defers. The runner reads the shell digest *before*
+    counting the jobs, so a mixed reading across an install can only pair the
+    old digest with a later zero (a deferral), never a new digest with a zero
+    that missed an old shell started in between (B de cx2 sur 9dec45c6)."""
     from ...host_lifecycle import staleness_s
 
     limit = float(age_s) if age_s is not None else staleness_s(0)

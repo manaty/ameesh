@@ -1531,11 +1531,18 @@ def sample(host: str, *, path: str | None = None, now: float | None = None,
     out.update(psi())
     cgroups = guest_cgroups()
     out["guest_mem_bytes"] = guest_memory(cgroups)
+    # #8553 (B de cx2 sur 9dec45c6) : la coquille AVANT le compte. Le drain
+    # exige du même relevé zéro job et l'empreinte de sa release ; dans
+    # l'ordre inverse, un job d'ancien shell lancé entre les deux lectures
+    # puis une installation de coquille donnaient « zéro job + nouvelle
+    # empreinte ». Ici, toute coquille née avant la lecture de l'empreinte
+    # est vue par le compte qui suit ; une coquille lancée après lit le
+    # fichier déjà remplacé (la nouvelle, qui refuse l'ancien client), et
+    # une installation entre les deux ne peut que produire l'ancienne
+    # empreinte avec un zéro plus récent — donc différer, jamais prouver.
+    out["guest_shell"] = guest_shell_digest()
     # #7687: the live offloaded jobs of a lending host, for `runs_interface`
     out["guest_jobs"] = guest_jobs()
-    # #8553 (B de cx2): the installed guest shell, so a drain can prove the
-    # lender was updated, not only that no lease is held.
-    out["guest_shell"] = guest_shell_digest()
     out.update(_CPU_METER.read(cgroups=cgroups))
     # #2814 : la mesure du cgroup de CE processus, publiée avec le relevé ;
     # elle sert l'admission (`own_cgroup`) et `ameesh hosts` sur un conteneur

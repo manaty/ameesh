@@ -191,16 +191,29 @@ class GuestJobsTest(unittest.TestCase):
     # -- the measure and the installed guest stay in step --------------------
 
     def test_the_reading_publishes_the_count(self):
-        with mock.patch.object(resources, "guest_jobs", return_value=3) as scan, \
+        order = []
+
+        def count():
+            order.append("jobs")
+            return 3
+
+        def shell():
+            order.append("shell")
+            return "ab" * 32
+
+        with mock.patch.object(resources, "guest_jobs", side_effect=count), \
                 mock.patch.object(resources, "guest_shell_digest",
-                                  return_value="ab" * 32) as digest, \
+                                  side_effect=shell), \
                 mock.patch.object(resources, "runner_cgroups", return_value=[]):
             out = resources.sample("vm", now=NOW)
         self.assertEqual(out["guest_jobs"], 3)
         # #8553 (B de cx2): the same reading carries the installed shell
         self.assertEqual(out["guest_shell"], "ab" * 32)
-        scan.assert_called_once_with()
-        digest.assert_called_once_with()
+        # #8553 (B de cx2 sur 9dec45c6): the digest is read before the count,
+        # so a job started under the old shell before an install is seen by
+        # the count that follows; the other order could pair a fresh count
+        # with the new digest across an install.
+        self.assertEqual(order, ["shell", "jobs"])
 
     def test_the_installed_shell_digest_is_the_file_content(self):
         # #8553 (B de cx2): the proof is the file itself, not a version word
