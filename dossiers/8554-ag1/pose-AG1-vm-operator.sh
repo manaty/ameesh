@@ -13,7 +13,8 @@
 #   ./pose-AG1-vm-operator.sh [--dry-run|--apply] cle             # agent@BG : paire dédiée ag1_vm-operator
 #   ./pose-AG1-vm-operator.sh [--dry-run|--apply] ag1             # agent@BG -> root@AG1 (gestes root AG1)
 #   ./pose-AG1-vm-operator.sh [--dry-run|--apply] passfile-de-ag3 <TS>  # root AG3 -> root AG1, flux sans disque BG
-#   sudo ./pose-AG1-vm-operator.sh [--dry-run|--apply] bg         # ROOT sur BG (clé, known_hosts, cible)
+#   sudo ./pose-AG1-vm-operator.sh [--dry-run|--apply] bg         # ROOT sur BG (temps 1 : clé ag1, known_hosts_ag1, cible)
+#   FP_HUB=<empreinte> sudo ./pose-AG1-vm-operator.sh [--dry-run|--apply] bg-hub   # ROOT BG, temps 2 : clé vm-veille, known_hosts_hub (reprise)
 #   HUB_SSH='<route root hub>' ./pose-AG1-vm-operator.sh [--dry-run|--apply] releve-hub   # lecture seule hub
 #   HUB_SSH='<route root hub>' ./pose-AG1-vm-operator.sh [--dry-run|--apply] hub          # gestes root hub H1-H5
 # Puis : tests-AG1-vm-operator.sh. Retour : retour-AG1-vm-operator.sh.
@@ -41,7 +42,7 @@ MV=${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh}   # chemin s
 E=/etc/ameesh-vm-adapter
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|releve-hub|hub|hub-pg-hba}; shift || true
+PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|bg-hub|releve-hub|hub|hub-pg-hba}; shift || true
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
 trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG1-vm-operator.sh --dry-run puis --apply" >&2' ERR
@@ -390,36 +391,45 @@ fi
 echo "passfile posé sur AG1 pour $DB_HOST:$DB_PORT (valeur jamais affichée ni écrite sur BG)"
 ;;
 # ---------------------------------------------------------------------------------------------------
-bg)       # ROOT sur BG (B1-B3) — v3.10 : partie annoncée depuis v1 mais jamais écrite (constat au jour J).
-# Temps 1 : clé AG1, known_hosts_ag1, cible. Clé hub_vm-veille + known_hosts_hub seulement avec AVEC_HUB=1 (temps 2) :
-# le 30/11, le pare-feu du hub (chaîne BG-IN) n'ouvre que 5432 à BG, donc pas de keyscan :22 possible avant le temps 2.
-# Écrit les reçus /root/ameesh-operator-8554-BG-$TS attendus par retour-AG1-vm-operator.sh bg <TS>.
+bg)       # ROOT sur BG, temps 1 (B1-B3 partie AG1) — v3.11 : partie annoncée depuis v1 mais jamais écrite (constat jour J).
+# Pose la clé ag1, known_hosts_ag1 et la cible. La partie hub (clé vm-veille, known_hosts_hub) est « bg-hub », au temps 2 :
+# le 30/11, le pare-feu du hub (chaîne BG-IN) n'ouvre que 5432 à BG, donc aucun keyscan :22 n'est possible avant.
+# Reçus /root/ameesh-operator-8554-BG-$TS (enrollment.sha256), attendus par retour-AG1-vm-operator.sh bg <TS>.
 [ "$(id -u)" = 0 ] || stop "partie bg : root BG requis"
-AVEC_HUB=${AVEC_HUB:-0}; [ "$AVEC_HUB" = 0 ] || : "${FP_HUB:?FP_HUB requis avec AVEC_HUB=1 (releve-hub, E14)}"
 U=agent; KH_AGENT=/home/agent/.ssh/known_hosts; CIBLE_SRC="$(dirname "$0")/cible-ameesh-agents-1.json"
 python3 -I -c "import json,sys; sys.exit('$HOTE' in json.load(open('$E/enrollment.json'))['targets'])" || stop "$HOTE déjà inscrit"
-for f in "$E/ssh/ag1_vm-operator.key" "$E/ssh/hub_vm-veille.key" "$E/ssh/known_hosts_ag1" "$E/ssh/known_hosts_hub" "$E/cibles/$HOTE.json"; do
-  [ ! -e "$f" ] || stop "déjà présent : $f"; done
-for k in "$CLE" $([ "$AVEC_HUB" = 1 ] && echo "$CLE_HUB"); do [ -f "$k" ] && [ "$(stat -c '%U %a' "$k")" = "$U 600" ] || stop "clé source absente ou mal protégée : $k"; done
+for f in "$E/ssh/ag1_vm-operator.key" "$E/ssh/known_hosts_ag1" "$E/cibles/$HOTE.json"; do [ ! -e "$f" ] || stop "déjà présent : $f"; done
+[ -f "$CLE" ] && [ "$(stat -c '%U %a' "$CLE")" = "$U 600" ] || stop "clé source absente ou mal protégée : $CLE"
 [ "$(cd "$(dirname "$0")" && grep ' cible-ameesh-agents-1.json$' SHA256SUMS | sha256sum -c --quiet - && echo ok)" = ok ] || stop "cible non conforme à SHA256SUMS"
 KH1=$(ssh-keygen -F "$AG1" -f "$KH_AGENT" | grep -v '^#' | grep ' ssh-ed25519 ') || stop "aucune entrée ed25519 de confiance d'agent pour $AG1"
-if [ "$AVEC_HUB" = 1 ]; then
-  KHH=$(ssh-keyscan -T 10 -t ed25519 "$HUB_DEST" 2>/dev/null | grep ' ssh-ed25519 ') || stop "keyscan $HUB_DEST vide"
-  [ "$(printf '%s\n' "$KHH" | ssh-keygen -lf - | awk '{print $2}')" = "$FP_HUB" ] || stop "empreinte du hub ≠ FP_HUB"; fi
 if [ $APPLY = 0 ]; then
-  echo "(à blanc) poserait : $E/ssh/ag1_vm-operator.key (cmp puis shred de la source), known_hosts_ag1 ($(printf '%s\n' "$KH1" | ssh-keygen -lf - | awk '{print $2}')), cibles/$HOTE.json (agent 0600) ; partie hub (clé vm-veille, known_hosts_hub) : $([ "$AVEC_HUB" = 1 ] && echo "posée ($FP_HUB)" || echo "reportée au temps 2")"; exit 0; fi
+  echo "(à blanc) poserait : $E/ssh/ag1_vm-operator.key (cmp puis shred de la source), known_hosts_ag1 ($(printf '%s\n' "$KH1" | ssh-keygen -lf - | awk '{print $2}')), cibles/$HOTE.json (agent 0600) ; partie hub : « bg-hub » au temps 2"; exit 0; fi
 TS=$(date -u +%Y%m%dT%H%M%SZ)-$$; RB=/root/ameesh-operator-8554-BG-$TS; install -d -m 700 "$RB"; sha256sum "$E/enrollment.json" > "$RB/enrollment.sha256"
-# B1 : clés (agent 0600), copie vérifiée, puis destruction des sources.
-install -m 600 -o $U -g $U "$CLE" "$E/ssh/ag1_vm-operator.key"; cmp -s "$CLE" "$E/ssh/ag1_vm-operator.key" || stop "copie de ag1_vm-operator.key différente"; shred -u "$CLE"
-if [ "$AVEC_HUB" = 1 ]; then install -m 600 -o $U -g $U "$CLE_HUB" "$E/ssh/hub_vm-veille.key"; cmp -s "$CLE_HUB" "$E/ssh/hub_vm-veille.key" || stop "copie de hub_vm-veille.key différente"; shred -u "$CLE_HUB"; fi
-# B2 : known_hosts (agent 0600).
+install -m 600 -o $U -g $U "$CLE" "$E/ssh/ag1_vm-operator.key"; cmp -s "$CLE" "$E/ssh/ag1_vm-operator.key" || stop "copie de la clé ag1 différente"; shred -u "$CLE"
 printf '%s\n' "$KH1" > "$RB/known_hosts_ag1"; install -m 600 -o $U -g $U "$RB/known_hosts_ag1" "$E/ssh/known_hosts_ag1"
-[ "$AVEC_HUB" = 0 ] || { printf '%s\n' "$KHH" > "$RB/known_hosts_hub"; install -m 600 -o $U -g $U "$RB/known_hosts_hub" "$E/ssh/known_hosts_hub"; }
-# B3 : cible (agent 0600), conforme à SHA256SUMS.
 install -m 600 -o $U -g $U "$CIBLE_SRC" "$E/cibles/$HOTE.json"; cmp -s "$CIBLE_SRC" "$E/cibles/$HOTE.json" || stop "cible copiée différente"
 cmp -s <(sha256sum "$E/enrollment.json") "$RB/enrollment.sha256" || stop "enrollment.json modifié pendant la pose"
 stat -c '%a %U:%G %n' "$E"/ssh/* "$E"/cibles/*
-echo "pose BG faite ($RB). TS=$TS — enrollment.json inchangé, $HOTE NON inscrit."
+echo "pose BG (temps 1) faite ($RB). TS=$TS — enrollment.json inchangé, $HOTE NON inscrit."
+;;
+bg-hub)   # ROOT sur BG, temps 2 (partie hub de B1-B2), REPRISE après « bg » : exige les artefacts AG1 déjà posés et intacts.
+[ "$(id -u)" = 0 ] || stop "partie bg-hub : root BG requis"
+: "${FP_HUB:?FP_HUB requis (releve-hub, E14)}"; U=agent
+python3 -I -c "import json,sys; sys.exit('$HOTE' in json.load(open('$E/enrollment.json'))['targets'])" || stop "$HOTE déjà inscrit"
+for f in "$E/ssh/ag1_vm-operator.key" "$E/ssh/known_hosts_ag1" "$E/cibles/$HOTE.json"; do
+  [ "$(stat -c '%U %a' "$f" 2>/dev/null)" = "$U 600" ] || stop "temps 1 absent ou altéré : $f (poser « bg » d'abord)"; done
+cmp -s "$(dirname "$0")/cible-ameesh-agents-1.json" "$E/cibles/$HOTE.json" || stop "cible en place ≠ cible relue"
+for f in "$E/ssh/hub_vm-veille.key" "$E/ssh/known_hosts_hub"; do [ ! -e "$f" ] || stop "déjà présent : $f"; done
+[ -f "$CLE_HUB" ] && [ "$(stat -c '%U %a' "$CLE_HUB")" = "$U 600" ] || stop "clé source absente ou mal protégée : $CLE_HUB"
+KHH=$(ssh-keyscan -T 10 -t ed25519 "$HUB_DEST" 2>/dev/null | grep ' ssh-ed25519 ') || stop "keyscan $HUB_DEST vide (pare-feu du hub ouvert à BG sur :22 ?)"
+[ "$(printf '%s\n' "$KHH" | ssh-keygen -lf - | awk '{print $2}')" = "$FP_HUB" ] || stop "empreinte du hub ≠ FP_HUB"
+if [ $APPLY = 0 ]; then echo "(à blanc) poserait : $E/ssh/hub_vm-veille.key (cmp puis shred), known_hosts_hub ($FP_HUB)"; exit 0; fi
+TS=$(date -u +%Y%m%dT%H%M%SZ)-$$; RB=/root/ameesh-operator-8554-BG-HUB-$TS; install -d -m 700 "$RB"; sha256sum "$E/enrollment.json" > "$RB/enrollment.sha256"
+install -m 600 -o $U -g $U "$CLE_HUB" "$E/ssh/hub_vm-veille.key"; cmp -s "$CLE_HUB" "$E/ssh/hub_vm-veille.key" || stop "copie de la clé hub différente"; shred -u "$CLE_HUB"
+printf '%s\n' "$KHH" > "$RB/known_hosts_hub"; install -m 600 -o $U -g $U "$RB/known_hosts_hub" "$E/ssh/known_hosts_hub"
+cmp -s <(sha256sum "$E/enrollment.json") "$RB/enrollment.sha256" || stop "enrollment.json modifié pendant la pose"
+stat -c '%a %U:%G %n' "$E/ssh/hub_vm-veille.key" "$E/ssh/known_hosts_hub"
+echo "pose BG partie hub faite ($RB). TS=$TS. Retour : retour-AG1-vm-operator.sh bg <TS du temps 1> retire aussi ces deux fichiers."
 ;;
 releve-hub)   # E3/E9/E14 : lecture seule sur le hub (route root de la décision), jamais d'effet.
 RH "$MV" "$VLOGIN" "$REGLE_SQL" <<'EOS'
