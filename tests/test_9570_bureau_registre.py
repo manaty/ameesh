@@ -106,6 +106,11 @@ class CourrierEtHandoffTest(_CanonDbCase):
         with mock.patch.object(canon_mod, "configured",
                                return_value=("acme",)), \
                 mock.patch.object(canon_mod, "from_config_all", return_value=canons):
+            with mock.patch("ameesh.work.configured_canons", return_value=canons):
+                primary: list = []
+                undeliverable.check_send(self.plain_cfg(), self.db, sender="orchestre",
+                                         dest="ouvrier-b", primary=primary)
+                self.assertEqual(primary, ["ouvrier"])   # substitué par la CLI
             mail.send(self.db, "orchestre", "ouvrier-b", "Lot 12 : à reprendre demain.")
             stored = self.db.query("SELECT recipient FROM agent_mailbox "
                                    "WHERE body = 'Lot 12 : à reprendre demain.'")
@@ -116,6 +121,53 @@ class CourrierEtHandoffTest(_CanonDbCase):
         self.sync("banc")                          # puis la synchro de son hôte
         self.assertEqual([m["body"] for m in mail.unread(self.db, "ouvrier")],
                          ["Lot 12 : à reprendre demain."])
+
+    def alias_ouvrier(self, root: str, title: str = "ouvrier") -> None:
+        path = os.path.join(root, "agents", "ouvrier.md")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        text = text.replace("team: acme-web\n", "team: acme-web\naliases: [ouvrier-b]\n", 1)
+        if title != "ouvrier":
+            text = text.replace("title: ouvrier\n", "title: %s\n" % title, 1)
+            placement = os.path.join(root, "placements", "ouvrier-banc.md")
+            with open(placement, encoding="utf-8") as f:
+                card = f.read()
+            with open(placement, "w", encoding="utf-8") as f:
+                f.write(card.replace("agent: ouvrier\n", "agent: %s\n" % title, 1))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def refused_everywhere(self, canons, body: str) -> None:
+        """Ni accepté (`check_send`, `canonical_handoff`), ni routé (`mail.send`)."""
+        with mock.patch("ameesh.work.configured_canons", return_value=canons):
+            with self.assertRaises(undeliverable.Refused):
+                undeliverable.check_send(self.plain_cfg(), self.db, sender="orchestre",
+                                         dest="ouvrier-b")
+        with mock.patch.object(rc.canon_mod, "load_configured", return_value=canons):
+            with self.assertRaisesRegex(rc.ReleaseError, "not a registered agent"):
+                rc.canonical_handoff(self.plain_cfg(), self.db, "ouvrier-b")
+        with mock.patch.object(canon_mod, "configured", return_value=("acme",)), \
+                mock.patch.object(canon_mod, "from_config_all", return_value=canons):
+            mail.send(self.db, "orchestre", "ouvrier-b", body)
+        stored = self.db.query("SELECT recipient FROM agent_mailbox WHERE body = %s", (body,))
+        self.assertEqual([r["recipient"] for r in stored], ["ouvrier-b"])
+
+    def test_alias_ambigu_entre_deux_canons_jamais_route(self):
+        """B cx2 #239451 : deux canons, le même alias pour deux identités absentes."""
+        self.alias_ouvrier(self.root)
+        other = self.example_copy()
+        self.alias_ouvrier(other, title="ouvrier-deux")
+        canons = [self.load(), canon_mod.load(other, untrusted=True)]
+        self.assertIsNone(canon_sync.declared_identity(canons, "ouvrier-b", self.db))
+        self.refused_everywhere(canons, "Alias ambigu : pour qui ?")
+
+    def test_primaire_deja_inscrit_a_une_autre_identite_jamais_route(self):
+        """B dev3 #239457 : le titre est inscrit au registre sans cet alias."""
+        self.alias_ouvrier(self.root)
+        registry.upsert(self.db, "ouvrier", harness="codex", host="atelier", cwd="/autre")
+        canons = [self.load()]
+        self.assertIsNone(canon_sync.declared_identity(canons, "ouvrier-b", self.db))
+        self.refused_everywhere(canons, "Pas pour l'homonyme.")
 
     def test_alerte_du_courrier_en_attente_dit_la_reinscription(self):
         alert = {"type": "mail_undeliverable", "agent": "ouvrier", "value": 2,

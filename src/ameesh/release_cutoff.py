@@ -1435,7 +1435,7 @@ def canonical_handoff(cfg, db, name: str) -> str:
             # (poste de son hôte éteint après un vidage) n'est pas un nom
             # inconnu : le lot d'attestation et le rapport l'attendent.
             from . import canon_sync
-            declared = canon_sync.declared_identity(_configured_canons(cfg), canonical)
+            declared = canon_sync.declared_identity(_configured_canons(cfg), canonical, db)
             if declared:
                 return declared
             raise ReleaseError(

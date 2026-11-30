@@ -744,14 +744,21 @@ def cmd_send(bk, cfg: Config, args: list[str]) -> int:
     # qu'un lot soit créé ou rattaché). Le repli fichier n'a pas de registre.
     if bk.kind == "pg":
         from . import undeliverable
+        declared: list[str] = []
         try:
             notes = undeliverable.check_send(cfg, bk.db, sender=sender, dest=dest, queue=queue,
-                                             explicit=explicit, binding=binding)
+                                             explicit=explicit, binding=binding,
+                                             primary=declared)
         except undeliverable.Refused as exc:
             print("message not delivered — %s" % exc, file=sys.stderr)
             return 2
         for note in notes:
             print("warning: %s" % note, file=sys.stderr)
+        if declared and not signed:
+            # #9570 : un alias d'identité du canon absente s'écrit sous le
+            # primaire partout (dépôt, lien de lot, fil) ; un message signé
+            # garde le destinataire couvert par sa signature.
+            dest = declared[0]
 
     # L125 : ce qui réveille le destinataire. Un humain réveille tout de suite
     # (jamais d'accusé reconnu pour lui) ; un accusé de réception — `--ack`, ou

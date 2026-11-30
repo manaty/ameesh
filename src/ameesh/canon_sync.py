@@ -1487,21 +1487,33 @@ def _declared_values(canon: Canon, ident: str, agent, admission, host: str, *,
     }
 
 
-def declared_identity(canons, name: str) -> str | None:
+def declared_identity(canons, name: str, db: Db | None = None) -> str | None:
     """#9570 : nom primaire de la fiche Agent ADMISE (Placement nommant au
     moins un hôte) qui déclare `name` (titre ou alias), sinon None.
 
     C'est l'identité que la synchro de n'importe quel hôte du mesh (ré)inscrit
     au registre (`sync`) : absente à l'instant, elle n'est pas un nom inconnu
-    (courrier mis en file, staging_handoff en attente)."""
+    (courrier mis en file, staging_handoff en attente). Jamais de routage
+    douteux (B cx2/dev3) : None si les canons configurés désignent plusieurs
+    identités pour ce nom, ou si, `db` donnée, le primaire d'un alias est déjà
+    inscrit au registre (le registre, qui n'a pas résolu l'alias, le tient
+    pour une autre identité : jamais de dépôt chez un homonyme)."""
+    found: set[str] = set()
     for canon in canons or ():
-        agent = canon.agent(name)
-        if agent is None:
-            continue
-        admission = placement_mod.admission_of(canon, agent.title)
-        if admission is not None and placement_mod.admitted_hosts(canon, admission):
-            return agent.title
-    return None
+        for agent in canon.agents:
+            if name != agent.title and name not in (agent.aliases or ()):
+                continue
+            admission = placement_mod.admission_of(canon, agent.title)
+            if admission is not None and placement_mod.admitted_hosts(canon, admission):
+                found.add(agent.title)
+            elif agent.title != name:
+                return None            # alias aussi tenu par une fiche non admise
+    if len(found) != 1:
+        return None
+    primary = found.pop()
+    if db is not None and primary != name and registry.get(db, primary) is not None:
+        return None
+    return primary
 
 
 def absent_from_registry(db: Db, canons) -> list[tuple[str, list[str]]]:
@@ -1513,11 +1525,13 @@ def absent_from_registry(db: Db, canons) -> list[tuple[str, list[str]]]:
         for agent in canon.agents:
             if agent.title in seen:
                 continue
-            seen.add(agent.title)
             admission = placement_mod.admission_of(canon, agent.title)
             hosts = (placement_mod.admitted_hosts(canon, admission)
                      if admission is not None else [])
-            if hosts and registry.get(db, agent.title) is None:
+            if not hosts:
+                continue               # un canon suivant peut l'admettre
+            seen.add(agent.title)
+            if registry.get(db, agent.title) is None:
                 out.append((agent.title, hosts))
     return out
 

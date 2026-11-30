@@ -68,7 +68,7 @@ MAX_SUGGESTIONS = 5
 #: orchestrateurs déclarés (comme `ameesh alerts --orchestrators`)
 ORCHESTRATORS_ENV = "AMEESH_ALERT_ORCHESTRATORS"
 #: raisons de `mail_undeliverable` : destinataire arrêté, ou absent du registre
-REASONS = ("arrete", "inconnu")
+REASONS = ("arrete", "inconnu", "retire", "canon")
 
 
 class Refused(Exception):
@@ -360,7 +360,7 @@ def watch_sender_note(name: str) -> str:
             "orchestrator), never to %s" % (name, name))
 
 
-def declared_absent(cfg, name: str, *, canons=None) -> str | None:
+def declared_absent(cfg, name: str, *, canons=None, db=None) -> str | None:
     """#9570 : le nom primaire de la fiche admise du canon qui déclare `name`,
     absent du registre, sinon None. Jamais d'exception : un canon illisible
     ne déclare rien (le nom reste inconnu). `canons` : les canons chargés, ou
@@ -370,7 +370,7 @@ def declared_absent(cfg, name: str, *, canons=None) -> str | None:
         if canons is None:
             canons = _canons_once(cfg)
         loaded = canons() if callable(canons) else canons
-        return canon_sync.declared_identity(loaded, name)
+        return canon_sync.declared_identity(loaded, name, db)
     except db_mod.SchemaMissing:
         raise
     except Exception:
@@ -574,7 +574,8 @@ def wake_note(cfg, db, name: str, row: dict, *, sender: str | None = None) -> li
 
 
 def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
-               explicit: bool = False, binding=None, now: float | None = None) -> list[str]:
+               explicit: bool = False, binding=None, now: float | None = None,
+               primary: list | None = None) -> list[str]:
     """Contrôle d'un envoi `agent-mail send`, AVANT tout dépôt (base seulement).
 
     Lève `Refused` (rien n'est déposé, aucun agent créé) : identité
@@ -590,7 +591,9 @@ def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
     identité sans boîte lue — le message part, mais les réponses sont
     perdues). `explicit` : l'expéditeur vient de `--from` ; `binding` :
     l'identité déjà résolue de la session, s'il y en a une. « all » ne
-    contrôle que l'expéditeur (la diffusion écarte elle-même les arrêtés)."""
+    contrôle que l'expéditeur (la diffusion écarte elle-même les arrêtés).
+    `primary` (liste) reçoit le nom primaire d'une identité du canon absente
+    du registre (#9570), que l'appelant substitue au nom saisi."""
     names = [sender] if dest in ("all", sender) else [sender, dest]
     rows = registry_rows(db, names)
     row = rows.get(sender)
@@ -609,8 +612,10 @@ def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
         raise Refused(watch_sender_text(dest))
     row = rows.get(dest)
     if row is None:
-        declared = declared_absent(cfg, dest)
+        declared = declared_absent(cfg, dest, db=db)
         if declared:
+            if primary is not None:
+                primary.append(declared)   # #9570 : le nom sous lequel tout s'écrit
             # #9570 : identité du canon absente du registre à l'instant (poste
             # de son hôte éteint après un vidage) : la synchro d'un hôte du
             # mesh la réinscrit, le courrier attend sa boîte.
@@ -729,7 +734,7 @@ def alerts(cfg, db, listing: list, now: float, *, threshold_s: float = DEFAULT_T
                 detail += _retention_note(cfg)
                 extra.update(stop_reason=row.get("stop_reason") or None,
                              successor=heir_text or None, host=row.get("host") or None)
-        elif declared_absent(cfg, name, canons=declared_canons):
+        elif declared_absent(cfg, name, canons=declared_canons, db=db):
             # #9570 : déclaré au canon, en attente de sa réinscription
             teams = {team_of(r) for r in senders if r}
             reason = "canon"

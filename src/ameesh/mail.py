@@ -278,7 +278,7 @@ def _recipient_primary(db: Db, recipient: str) -> str:
         from . import canon_sync
         if not canon_mod.configured(cfg) or storage.of(db).agents.get(recipient) is not None:
             return primary
-        return canon_sync.declared_identity(canon_mod.from_config_all(cfg), recipient) \
+        return canon_sync.declared_identity(canon_mod.from_config_all(cfg), recipient, db) \
             or primary
     except DbError:
         raise
