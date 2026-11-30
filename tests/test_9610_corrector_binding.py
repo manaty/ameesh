@@ -13,6 +13,9 @@ class CorrectorBindingTest(unittest.TestCase):
             with self.assertRaisesRegex(work.WorkError, "unbound session.*mesh-design.*mail bind"):
                 work.corrector(None, None, "mesh-design")
             self.assertEqual(work.corrector(None, None, "human:smichea"), "human:smichea")
+            with mock.patch.object(work, "known_human", return_value="human:smichea"):
+                with self.assertRaises(work.WorkError):
+                    work.corrector(None, None, "smichea")
 
     def test_bound_agent_accepted_only_as_itself(self):
         binding = identity.Binding(name="mesh-design", source="session", ok=True)
