@@ -3035,6 +3035,10 @@ def train_enrollment(cfg, db, project, lot, *, clone, actor="") -> dict | None:
     s'applique).
     """
     from . import train_assembly
+    if project is None:
+        # #1761: a host without a declared radar project passes project=None
+        # and opens the ordinary queue from a disposable clone.
+        return None
     try:
         spec = train_assembly.project_of(cfg, project.name, host_check=False)
     except train_assembly.ConfigurationError:

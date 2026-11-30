@@ -137,6 +137,11 @@ class QueueAddTrainEnrollmentTest(unittest.TestCase):
                 side_effect=self.train_assembly.ConfigurationError("no train")):
             self.assertIsNone(self.call())
 
+    def test_a_host_without_a_declared_radar_project_opens_the_disposable_queue(self):
+        # #1761: project=None is a supported path; no attribute may be read.
+        self.assertIsNone(self.merge_queue.train_enrollment(
+            self.cfg, None, None, 4, clone=object(), actor="orch"))
+
     def test_an_active_train_candidate_is_enrolled_as_a_packet(self):
         from ameesh import pilot_gesture
         spec = types.SimpleNamespace(candidate=True, target="main")
