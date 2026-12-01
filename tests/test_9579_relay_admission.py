@@ -134,6 +134,26 @@ class SelectionAdmissionTest(unittest.TestCase):
                                     json.dumps(data).encode()).status, 400)
 
 class SelectionConfigurationTest(unittest.TestCase):
+    def test_plan_availability_uses_relay_owned_profiles_and_fails_closed(self):
+        from ameesh.mediated_executor.server import configure_relay_selection
+        from ameesh import mediated_plan_auth
+        app, cfg = mock.Mock(), mock.Mock()
+        config = {'policies': {'mesh': {'ref': 'p', 'order': ['plan'],
+                                        'allow_paid_fallback': False}},
+                  'base_urls': {'plan': 'https://relay.example/plan/v1'},
+                  'has_deepseek_harness': False}
+        with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(config))), \
+             mock.patch('ameesh.mediated_relay_grants.finalizer_for_pool') as finalizer:
+            configure_relay_selection(app, 'config', cfg=cfg)
+        available = finalizer.call_args.kwargs['plan_available']
+        with mock.patch('ameesh.accounts.profiles', return_value=['relay-profile']) as profiles, \
+             mock.patch('ameesh.mediated_plan_auth.credentials') as credentials:
+            self.assertTrue(available('human:alice', 'seat'))
+            profiles.assert_called_once_with(cfg, 'codex')
+            credentials.assert_called_once_with(['relay-profile'], 'human:alice', 'seat')
+            credentials.side_effect = mediated_plan_auth.PlanAuthError()
+            self.assertFalse(available('human:alice', 'seat'))
+
     def test_explicit_config_installs_callbacks_and_rejects_unsafe_urls(self):
         from ameesh.mediated_executor.server import configure_relay_selection
         app = mock.Mock()

@@ -813,7 +813,7 @@ def build(cfg, auth: ExecutorAuth, *, mesh: str, pool_size: int = 8,
                    rate_per_minute=rate_per_minute, extra_routes=extra_routes)
 
 
-def configure_relay_selection(app, path):
+def configure_relay_selection(app, path, *, cfg=None):
     """Install opt-in, server-owned relay policy from a JSON configuration."""
     from .. import mediated_relay_grants as grants
     from .. import relay as relay_mod
@@ -843,9 +843,20 @@ def configure_relay_selection(app, path):
         for tier in policy.order:
             if tier not in urls:
                 raise ValueError("missing relay tier URL")
+    def plan_available(responsible, account_name):
+        if cfg is None:
+            return False
+        from .. import accounts, mediated_plan_auth
+        try:
+            mediated_plan_auth.credentials(accounts.profiles(cfg, "codex"),
+                                           responsible, account_name)
+            return True
+        except (mediated_plan_auth.PlanAuthError, OSError, ValueError):
+            return False
+
     app.relay_admission = grants.admission_for_pool(app.pool, policies=compiled)
     app.relay_finalize = grants.finalizer_for_pool(app.pool, policies=compiled,
-        base_urls=urls, has_deepseek_harness=capability)
+        base_urls=urls, has_deepseek_harness=capability, plan_available=plan_available)
 
 
 def build_relay(cfg, identity: LockedIdentity, pool: ConnectionPool):
@@ -1059,7 +1070,7 @@ def main(argv=None) -> int:
             print("ameesh serve : sélection relais exige relais et identité L110", file=sys.stderr)
             return 2
         try:
-            configure_relay_selection(app, args.relay_selection_config)
+            configure_relay_selection(app, args.relay_selection_config, cfg=cfg)
         except (OSError, ValueError, TypeError) as exc:
             print("ameesh serve : configuration de sélection relais invalide (%s)" % type(exc).__name__,
                   file=sys.stderr)

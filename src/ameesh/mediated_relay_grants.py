@@ -164,11 +164,6 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
                 or (tier == 'api_key' and not policy.allow_paid_fallback)
                 or (tier == 'deepseek' and not has_deepseek_harness)):
             raise AuthError('token_invalid', 'tier or policy no longer admitted')
-        # A name supplied by an executor is not evidence that a corresponding
-        # account exists on the relay or belongs to the lease's human.
-        if tier == 'plan' and (plan_available is None
-                               or plan_available(responsible, account_name) is not True):
-            raise AuthError('token_invalid', 'plan account unavailable')
         base_url = base_urls.get(tier)
         if not isinstance(base_url, str):
             raise ValueError('missing server relay URL')
@@ -195,6 +190,12 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
               principal.agent, principal.epoch, responsible))
         if not rows:
             raise AuthError('token_expired', 'lease or responsible changed')
+        # Check the login only after the insert has verified the live lease and
+        # responsible. Failure rolls back the insert and cannot probe another
+        # human's account or trigger a refresh for it.
+        if tier == 'plan' and (plan_available is None
+                               or plan_available(responsible, account_name) is not True):
+            raise AuthError('token_invalid', 'plan account unavailable')
     return Grant(tier, base_url, token, float(rows[0]['expires_ts']), policy_ref)
 
 

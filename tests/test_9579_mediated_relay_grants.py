@@ -2,6 +2,7 @@
 from unittest import TestCase, mock
 from types import SimpleNamespace
 import threading
+from contextlib import contextmanager
 
 from ameesh import mediated_relay_grants as grants, relay
 from ameesh.mediated_executor import identity
@@ -11,6 +12,26 @@ from .support import PgTestCase
 
 
 class RouteTierTest(TestCase):
+    def test_unmatched_responsible_never_consults_plan_login(self):
+        principal = SimpleNamespace(agent='builder', mesh='ima', executor_id='exec', epoch=1)
+        tx = mock.Mock()
+        tx.query.return_value = []
+        @contextmanager
+        def transaction():
+            yield tx
+        db = SimpleNamespace(transaction=transaction)
+        policy = Policy('server', ('plan',))
+        available = mock.Mock(return_value=True)
+        with mock.patch.object(grants.identity.DbIdentityProvider, 'verify_kind', return_value=principal), \
+             mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            with self.assertRaises(AuthError):
+                grants.finalize(db, session_token='session', run_ref='turn',
+                    policies={'ima': policy}, base_urls={'plan': 'https://relay.example/plan/v1'},
+                    tier='plan', account_name='seat', responsible='human:bob',
+                    policy_ref=policy.fingerprint(), has_deepseek_harness=False,
+                    plan_available=available)
+        available.assert_not_called()
+
     def test_scoped_bearer_is_verified_for_the_route_tier(self):
         scoped = SimpleNamespace(headers={'authorization': 'Bearer amrg1.' + 'x' * 43})
         server = SimpleNamespace(db=object(), _db_lock=threading.Lock(), verifier=mock.Mock())
@@ -84,8 +105,10 @@ class GrantsTest(PgTestCase):
             with self.assertRaises(relay.TokenError):
                 grants.verify(self.db, grant.turn_token, tier='plan')
             self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+            availability = mock.Mock(return_value=True)
             with self.assertRaises(AuthError):
-                grants.finalize(self.db, **dict(args, responsible='human:bob'))
+                grants.finalize(self.db, **dict(args, responsible='human:bob', plan_available=availability))
+            availability.assert_not_called()
             with self.assertRaises(AuthError):
                 grants.finalize(self.db, **dict(args, policy_ref='sha256:stale'))
             with self.assertRaises(AuthError):
