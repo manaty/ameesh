@@ -429,6 +429,58 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
     return resultat, reportes
 
 
+#: #9623 : etapes d'observation qui ne prouvent pas l'activation et ne
+#: doivent jamais borner une preuve (verdict `retard`, pas `ko`).
+CONTROLES_VM_ETAPE = "controles-vm"
+
+
+def controles_vm(evenements: list[dict], hotes=None) -> dict | None:
+    """#9623: the root VM controls compared with the deployed commit.
+
+    `staging.sh` traces one `controles-vm` report per host.  The report is
+    evidence, never a failure: a stale copy is reported in the attestation
+    and its mail, and does not withhold the activation proof.  Returns None
+    when the launcher of the journal did not run the comparison (older
+    checkout), so the attestation schema stays unchanged for them.
+    """
+    retenus = set(hotes) if hotes is not None else None
+    hotes_vus = {}
+    for evenement in evenements:
+        if evenement.get("etape") != CONTROLES_VM_ETAPE:
+            continue
+        hote = evenement.get("hote")
+        if not isinstance(hote, str) or not hote:
+            continue
+        if retenus is not None and hote not in retenus:
+            continue
+        rapport = evenement.get("rapport")
+        if not isinstance(rapport, dict):
+            hotes_vus[hote] = {
+                "verdict": "non-concluant",
+                "detail": str(evenement.get("detail") or "rapport illisible"),
+                "fichiers": {},
+            }
+            continue
+        hotes_vus[hote] = {
+            "verdict": str(rapport.get("verdict") or "non-concluant"),
+            "detail": str(rapport.get("detail") or ""),
+            "fichiers": rapport.get("fichiers") if isinstance(
+                rapport.get("fichiers"), dict) else {},
+        }
+    if not hotes_vus:
+        return None
+    verdicts = [fiche["verdict"] for fiche in hotes_vus.values()]
+    if "retard" in verdicts:
+        verdict = "retard"
+    elif "non-concluant" in verdicts:
+        verdict = "non-concluant"
+    elif all(v == "absent" for v in verdicts):
+        verdict = "absent"
+    else:
+        verdict = "ok"
+    return {"verdict": verdict, "hotes": hotes_vus}
+
+
 def controle_message(row: object, hote: str, sonde: dict, sha: str,
                      apres_ts: object = None) -> dict:
     """Le message de sonde existe, a ete remis, pour cet hote et ce commit.
@@ -566,6 +618,10 @@ def attestation_partagee(attestation: dict) -> dict:
     }
     if "vm_adapter" in attestation:
         partage["vm_adapter"] = attestation["vm_adapter"]
+    if attestation.get("controles_vm"):
+        #: #9623 : la preuve des copies root reste lisible des autres hotes
+        #: (alerte `vm_checks_stale`) sans ssh ni fichier local.
+        partage["controles_vm"] = attestation["controles_vm"]
     if attestation.get("retour_automatique"):
         partage["retour_automatique"] = attestation["retour_automatique"]
     return partage
@@ -660,6 +716,22 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
         if worker["state"] != "rattrape":
             lignes.append("  Rattrapage au bureau par mecanisme autorise ; sans tag : "
                           "en retard, attend tag ; jamais en dessous.")
+    controles = attestation.get("controles_vm")
+    if controles:
+        #: #9623 : les copies root ne suivent pas le staging ; le dire dans la
+        #: preuve et nommer le geste, sans retenir l'activation (canon §3).
+        lignes.append("- Contrôles VM (/opt/ameesh-vm-adapter) : %s"
+                      % controles.get("verdict"))
+        for hote, fiche in sorted((controles.get("hotes") or {}).items()):
+            if fiche.get("verdict") == "ok":
+                continue
+            lignes.append("  - %s : %s — %s" % (
+                hote, fiche.get("verdict"), fiche.get("detail") or "sans detail"))
+        if controles.get("verdict") in ("retard", "non-concluant"):
+            lignes.append("  Geste root attendu (bureau) : reposer les fichiers "
+                          "/opt/ameesh-vm-adapter depuis le commit deploye "
+                          "(pose-AG1-vm-operator.sh), puis verifier le recu de "
+                          "sante ; l'activation n'est pas retenue.")
     if attestation["lots"]:
         lignes += ["", "Lots concernes : %s"
                    % ", ".join("#%s" % lot for lot in attestation["lots"])]
@@ -736,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
                 "sante sans sonde de remise reelle : activation non prouvee")
         evenements = lire_journal(journal, args.depuis)
         preuve, reportes = preuves(evenements, sha, actifs, modes, absents)
+        controles = controles_vm(evenements, set(preuve))
         try:
             verifier_remises(preuve, sha)
         except PreuveManquante:
@@ -778,6 +851,10 @@ def main(argv: list[str] | None = None) -> int:
         "emissions": emissions,
         "cloture": "aucune : verification apres deploiement par le rapporteur",
     }
+    if controles is not None:
+        #: #9623 : preuve que les copies root de l'adaptateur VM suivent (ou
+        #: non) le commit deploye ; absente d'un ancien journal.
+        attestation["controles_vm"] = controles
     if args.sans_retour:
         #: #4616 : sequence menee avec --sans-retour (migration non additive)
         attestation["retour_automatique"] = RETOUR_DESACTIVE

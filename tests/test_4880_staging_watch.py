@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ameesh import alert_briefs, staging_watch
+from ameesh import alert_briefs, exploitation, notify, staging_watch
 from tests import test_1155_staging as fixture
 
 
@@ -31,6 +31,73 @@ def beating(now, *, ident=1, progress=None, beat=None, deadline=None, runners=20
                silence_s=900, stall_s=2700, hosts={"vm-1": {
                    "stage": "redemarrer", "verdict": "en-cours", "since": 100,
                    "deadline": deadline or 100 + budget}})
+
+
+def attestation_row(ident, controles, sha='b' * 40, project='ameesh'):
+    return dict(id=ident, object='staging:%s' % sha, project=project,
+                data=dict(sha=sha, hotes={}, reportes={},
+                          controles_vm=controles))
+
+
+class VmChecksTest(unittest.TestCase):
+    """#9623: root VM controls behind the deployed commit, from the shared log."""
+
+    def test_retard_leve_une_alerte_par_hote_concerne(self):
+        hotes = {
+            'ameesh-agents-1': {'verdict': 'retard',
+                                'detail': 'health.py: retard (installé c9deda1d, attendu d91d96e7)'},
+            'ameesh-agents-2': {'verdict': 'ok', 'detail': ''},
+        }
+        found = staging_watch.vm_checks_findings(
+            [attestation_row(4, {'verdict': 'retard', 'hotes': hotes})])
+        self.assertEqual(len(found), 1)
+        alerte = found[0]
+        self.assertEqual(alerte['type'], 'vm_checks_stale')
+        self.assertEqual(alerte['hosts'], ['ameesh-agents-1'])
+        self.assertIn('health.py', alerte['detail'])
+        self.assertIn('b' * 12, alerte['detail'])
+        self.assertIn('Bureau', alerte['detail'])
+        self.assertIn('not withheld', alerte['detail'])
+
+    def test_ok_absent_et_sans_champ_ne_levent_rien(self):
+        self.assertEqual(staging_watch.vm_checks_findings(
+            [attestation_row(5, {'verdict': 'ok', 'hotes': {}})]), [])
+        self.assertEqual(staging_watch.vm_checks_findings(
+            [attestation_row(5, {'verdict': 'absent', 'hotes': {}})]), [])
+        self.assertEqual(staging_watch.vm_checks_findings(
+            [dict(id=5, data=dict(sha='b' * 40, hotes={}))]), [])
+
+    def test_une_attestation_plus_recente_resout_le_retard(self):
+        retard = attestation_row(9, {'verdict': 'retard', 'hotes': {
+            'ameesh-agents-1': {'verdict': 'retard'}}})
+        self.assertEqual(len(staging_watch.vm_checks_findings([retard])), 1)
+        # Le journal n'est pas trie : l'id le plus grand fait foi.
+        self.assertEqual(staging_watch.vm_checks_findings(
+            [retard, attestation_row(4, {'verdict': 'ok', 'hotes': {}})]),
+            staging_watch.vm_checks_findings([retard]))
+        self.assertEqual(staging_watch.vm_checks_findings(
+            [attestation_row(10, {'verdict': 'ok', 'hotes': {}}), retard]), [])
+
+    def test_alerts_relaie_le_retard_du_journal_partage(self):
+        store = mock.Mock()
+        store.events.latest_type.side_effect = (
+            lambda kind, days, limit: [attestation_row(7, {
+                'verdict': 'retard',
+                'hotes': {'ameesh-agents-1': {'verdict': 'retard'}}})]
+            if kind == 'staging.attested' else [])
+        store.events.recent_type.return_value = []
+        with mock.patch.object(staging_watch.storage, 'of', return_value=store):
+            out = staging_watch.alerts(object(), now=1000.0, cfg=None)
+        self.assertEqual([a['type'] for a in out], ['vm_checks_stale'])
+
+    def test_type_brief_et_libelle_enregistres(self):
+        self.assertIn('vm_checks_stale', exploitation.ALERT_TYPES)
+        self.assertIn('vm_checks_stale', alert_briefs.BRIEFED_TYPES)
+        self.assertIn('vm_checks_stale', notify.TYPE_LABELS)
+        brief = alert_briefs.briefs(
+            {'type': 'vm_checks_stale', 'detail': 'copies root en retard'},
+            [], orchestrator_names=('pilote',))
+        self.assertEqual(brief, {'pilote': 'copies root en retard'})
 
 
 class LivenessTest(unittest.TestCase):

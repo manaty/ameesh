@@ -77,9 +77,22 @@ def detail_sonde(hote, sha=SHA, verdict='ok', message=MESSAGE,
                        'sonde': sonde, 'pourquoi': pourquoi})
 
 
-def evenement(hote, etape, verdict='ok', detail=None, ts=TS, sha=SHA):
-    return {'ts': ts, 'hote': hote, 'etape': etape, 'verdict': verdict,
-            'sha': sha, 'precedent': None, 'detail': detail}
+def evenement(hote, etape, verdict='ok', detail=None, ts=TS, sha=SHA,
+              rapport=None):
+    ligne = {'ts': ts, 'hote': hote, 'etape': etape, 'verdict': verdict,
+             'sha': sha, 'precedent': None, 'detail': detail}
+    if rapport is not None:
+        ligne['rapport'] = rapport
+    return ligne
+
+
+def rapport_controles(hote, verdict='ok', fichiers=None):
+    """Rapport JSON de controles-vm.py tel que staging.sh le journalise."""
+    return {'schema': 'ameesh-controles-vm/1', 'hote': hote, 'sha': SHA,
+            'adapter': '/opt/ameesh-vm-adapter', 'verdict': verdict,
+            'detail': 'contrôles VM en retard: /opt/ameesh-vm-adapter/checks/health.py'
+                      if verdict == 'retard' else '',
+            'fichiers': fichiers or {}}
 
 
 def journal_complet():
@@ -87,6 +100,23 @@ def journal_complet():
     out = []
     for hote in HOTES:
         out.append(evenement(hote, 'installer', detail='installe %s' % SHA[:9]))
+        out.append(evenement(hote, 'redemarrer'))
+        out.append(evenement(hote, 'controler'))
+        out.append(evenement(hote, 'sante', detail=detail_sonde(hote)))
+    out.append(evenement(None, 'sequence'))
+    return out
+
+
+def journal_controles_vm(verdicts=None):
+    """Sequence complete, avec la trace #9623 apres chaque installation."""
+    out = []
+    verdicts = verdicts or {}
+    for hote in HOTES:
+        verdict = verdicts.get(hote, 'ok')
+        out.append(evenement(hote, 'installer', detail='installe %s' % SHA[:9]))
+        out.append(evenement(hote, 'controles-vm', verdict=verdict,
+                             detail=rapport_controles(hote, verdict)['detail'],
+                             rapport=rapport_controles(hote, verdict)))
         out.append(evenement(hote, 'redemarrer'))
         out.append(evenement(hote, 'controler'))
         out.append(evenement(hote, 'sante', detail=detail_sonde(hote)))
@@ -365,6 +395,54 @@ class ActifTest(unittest.TestCase):
             self.assertNotIn('sante', evenement['hotes'][hote])
         self.assertNotIn('notifies', evenement)
         self.assertNotIn('emissions', evenement)
+
+    def test_controles_vm_retard_sans_retenir_l_attestation(self):
+        """#9623 : une copie root en retard est un fait dans la preuve, pas un
+        `ko` ; l'activation reste attestee et le courrier nomme le geste."""
+        self.ecrire(journal_controles_vm({'ameesh-agents-1': 'retard'}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '917',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        controles = attestation['controles_vm']
+        self.assertEqual(controles['verdict'], 'retard')
+        self.assertEqual(controles['hotes']['ameesh-agents-1']['verdict'],
+                         'retard')
+        self.assertEqual(controles['hotes']['ameesh-agents-2']['verdict'], 'ok')
+        # La trace reste une observation : l'hote est actif et atteste.
+        self.assertEqual(attestation['hotes']['ameesh-agents-1']['actif'], SHA)
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['controles_vm'], controles)
+        self.assertIn('Contrôles VM', self.envois[0]['corps'])
+        self.assertIn('retard', self.envois[0]['corps'])
+        self.assertIn('bureau', self.envois[0]['corps'])
+
+    def test_sans_trace_controles_vm_aucun_champ_nouveau(self):
+        self.ecrire(journal_complet())
+        self.lancer(*self.hotes(), '--rapporteur', 'docs01')
+        attestation = json.loads(self.attestations()[0].read_text())
+        self.assertNotIn('controles_vm', attestation)
+        self.assertNotIn('controles_vm', self.enregistre.call_args.args[0])
+        self.assertNotIn('Contrôles VM', self.envois[0]['corps'])
+
+    def test_controles_vm_agrege_les_verdicts_et_borne_aux_hotes_prouves(self):
+        self.assertIsNone(self.actif.controles_vm([]))
+        evenements = [
+            evenement('a', 'controles-vm', rapport=rapport_controles('a', 'retard')),
+            evenement('b', 'controles-vm', rapport=rapport_controles('b', 'absent')),
+            evenement('c', 'controles-vm', rapport=None),
+            evenement('hors', 'controles-vm', rapport=rapport_controles('hors')),
+        ]
+        agregat = self.actif.controles_vm(evenements, {'a', 'b', 'c'})
+        self.assertEqual(sorted(agregat['hotes']), ['a', 'b', 'c'])
+        self.assertEqual(agregat['verdict'], 'retard')
+        self.assertEqual(agregat['hotes']['c']['verdict'], 'non-concluant')
+        self.assertEqual(self.actif.controles_vm(evenements, {'b'})['verdict'],
+                         'absent')
+        self.assertEqual(self.actif.controles_vm(
+            [evenement('b', 'controles-vm',
+                       rapport=rapport_controles('b', 'absent'))],
+            {'b'})['verdict'], 'absent')
 
     def test_sans_retour_porte_la_mention_retour_automatique_desactive(self):
         """#4616 : attestation, preuve partagee et courrier le disent ; sans

@@ -219,6 +219,30 @@ case "$*" in
     precedent=$(sed -n "s/^previous-${cible}=//p" "$FAKE_STATE/scenario" 2>/dev/null | head -1)
     if [ -n "$precedent" ]; then printf '%s\n' "$precedent"; exit 0; fi
     exit 255 ;;
+  *ameesh-sauvegarde.service*)
+    # relecture dev1 #3848 : dump serveur quand le poste est absent. Ce cas
+    # precede `sha256sum` : le script de sauvegarde en porte un aussi.
+    cat >/dev/null || true
+    printf 'sauvegarde-serveur %s\n' "$*" >> "$FAKE_STATE/calls.log"
+    if grep -qx "ko=sauvegarde" "$FAKE_STATE/scenario" 2>/dev/null; then
+      echo "sauvegarde injectee KO" >&2
+      exit 1
+    fi
+    printf '/home/ameesh/sauvegardes/ameesh-2026-10-27.dump\n4096\n%064d\n' 0
+    exit 0 ;;
+  *"sha256sum "*)
+    # #9623 : lecture des copies root de l'adaptateur VM. Le bac remplace
+    # /opt par CONTROLES_VM_DIR ; un fichier absent laisse sha256sum en
+    # echec, comme la commande distante qui porte `|| true`.
+    if grep -qx "ko=controles-vm" "$FAKE_STATE/scenario" 2>/dev/null; then
+      echo "ssh: connect to host: Connection refused" >&2
+      exit 255
+    fi
+    tout="$*"
+    reste=${tout#*sha256sum }
+    reste=${reste% 2>/dev/null || true}
+    sha256sum $reste 2>/dev/null || true
+    exit 0 ;;
   *"cat > "*)
     # #3981 : journal copie sur HOTE_OUTILS avant actif.py ; la source arrive
     # sur l'entree standard de ssh.
@@ -274,16 +298,6 @@ case "$*" in
       exit 1
     fi
     printf '{"hote": "%s", "verdict": "ok"}\n' "$hote"
-    exit 0 ;;
-  *ameesh-sauvegarde.service*)
-    # relecture dev1 #3848 : dump serveur quand le poste est absent
-    cat >/dev/null || true
-    printf 'sauvegarde-serveur %s\n' "$*" >> "$FAKE_STATE/calls.log"
-    if grep -qx "ko=sauvegarde" "$FAKE_STATE/scenario" 2>/dev/null; then
-      echo "sauvegarde injectee KO" >&2
-      exit 1
-    fi
-    printf '/home/ameesh/sauvegardes/ameesh-2026-10-27.dump\n4096\n%064d\n' 0
     exit 0 ;;
 esac
 exit 255
@@ -404,8 +418,26 @@ class StagingTest(unittest.TestCase):
         self.repo = self.root / 'repo'
         self.script_dir = self.repo / 'deploy/mise-a-jour'
         self.script_dir.mkdir(parents=True)
-        for name in ('staging.sh', 'sante-courrier.py', 'actif.py'):
+        for name in ('staging.sh', 'sante-courrier.py', 'actif.py',
+                     'controles-vm.py'):
             (self.script_dir / name).write_text((DEPLOY / name).read_text())
+        # #9623 : les copies root de l'adaptateur VM, comparees au commit du
+        # bac. Le depot doit porter les sources a `self.sha`.
+        self.controles_source = {
+            'deploy/vm-adapter/remote/checks/health.py': 'health fixture\n',
+            'deploy/mise-a-jour/venv-processus.py': 'venv fixture\n',
+            'deploy/vm-adapter/remote/vm-remote.py': 'remote fixture\n',
+        }
+        self.controles_relatifs = {
+            'checks/health.py': 'deploy/vm-adapter/remote/checks/health.py',
+            'checks/venv-processus.py': 'deploy/mise-a-jour/venv-processus.py',
+            'remote/vm-remote.py': 'deploy/vm-adapter/remote/vm-remote.py',
+        }
+        for source, contenu in self.controles_source.items():
+            chemin = self.repo / source
+            chemin.parent.mkdir(parents=True, exist_ok=True)
+            chemin.write_text(contenu)
+        self.controles = self.root / 'opt-ameesh-vm-adapter'
         source = self.repo / 'src/ameesh'
         source.mkdir(parents=True)
         shutil.copy2(ROOT / 'src/ameesh/staging_watch.py', source)
@@ -439,7 +471,7 @@ class StagingTest(unittest.TestCase):
         subprocess.run(run + ['init', '-q'], check=True, capture_output=True)
         env = self.git_env()
         (self.repo / 'marque').write_text('x\n')
-        subprocess.run(run + ['add', 'marque'], check=True, capture_output=True, env=env)
+        subprocess.run(run + ['add', '.'], check=True, capture_output=True, env=env)
         subprocess.run(run + ['-c', 'user.email=t@invalid', '-c', 'user.name=t',
                               'commit', '-qm', 'base'], check=True, capture_output=True, env=env)
         # un deuxieme commit : la cible du staging doit avoir un parent
@@ -465,6 +497,9 @@ class StagingTest(unittest.TestCase):
                         # absent et les sequences completes ne testeraient plus
                         # les cinq hotes.
                         HOTE_LOCAL='pc-smichea',
+                        # #9623 : /opt remplace par un bac ; sans copie, le
+                        # verdict est `absent`, jamais bloquant.
+                        CONTROLES_VM_DIR=str(self.controles),
                         # jamais la configuration, l'etat ni le DSN reels : les
                         # replis de config.load() (AGENT_MESH_CONFIG, alias
                         # *_DATABASE_URL) sont retires par le filtre ; le chemin
@@ -890,6 +925,93 @@ class StagingTest(unittest.TestCase):
                                 and t['verdict'] == 'ok' for t in traces), traces)
         self.assertEqual((self.home / '.local/state/ameesh/mise-a-jour').stat().st_mode & 0o777, 0o700)
         self.assertEqual(list(self.script_dir.glob('staging-*.env')), [])
+
+    def installer_controles(self, contenus=None):
+        """Pose les copies root de l'adaptateur VM dans le bac (#9623)."""
+        for relatif, source in self.controles_relatifs.items():
+            contenu = (contenus or {}).get(relatif,
+                                           self.controles_source[source])
+            chemin = self.controles / relatif
+            chemin.parent.mkdir(parents=True, exist_ok=True)
+            chemin.write_text(contenu)
+
+    def test_controles_vm_a_jour_traces_sans_demande(self):
+        self.installer_controles()
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        traces = self.traces()
+        for hote in ('ameesh-agents-1', 'ameesh-agents-2', 'ameesh-agents-3',
+                     'manaty-mesh-1', 'pc-smichea'):
+            lignes = [t for t in traces if t['hote'] == hote
+                      and t['etape'] == 'controles-vm']
+            self.assertEqual(len(lignes), 1, traces)
+            self.assertEqual(lignes[0]['verdict'], 'ok', lignes[0])
+            self.assertEqual(lignes[0]['rapport']['verdict'], 'ok', lignes[0])
+            self.assertEqual(
+                lignes[0]['rapport']['fichiers'][str(self.controles / 'checks/health.py')]['verdict'],
+                'ok')
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('venv-python - bureau ')],
+                         self.calls())
+        # La comparaison precede l'activation : le dernier etat de l'hote
+        # reste `sante`, que staging_watch resout.
+        rangs = {(t['hote'], t['etape']): i for i, t in enumerate(traces)}
+        self.assertLess(rangs[('ameesh-agents-1', 'installer')],
+                        rangs[('ameesh-agents-1', 'controles-vm')])
+        self.assertLess(rangs[('ameesh-agents-1', 'controles-vm')],
+                        rangs[('ameesh-agents-1', 'redemarrer')])
+
+    def test_controles_vm_en_retard_traces_et_demande_au_bureau(self):
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        traces = self.traces()
+        for hote in ('ameesh-agents-1', 'ameesh-agents-2', 'ameesh-agents-3',
+                     'manaty-mesh-1', 'pc-smichea'):
+            ligne = [t for t in traces if t['hote'] == hote
+                     and t['etape'] == 'controles-vm']
+            self.assertEqual(len(ligne), 1, traces)
+            self.assertEqual(ligne[0]['verdict'], 'retard', ligne[0])
+            self.assertEqual(ligne[0]['rapport']['verdict'], 'retard')
+            self.assertIn('health.py', ligne[0]['detail'])
+        demandes = [l for l in self.calls()
+                    if l.startswith('venv-python - bureau ')]
+        # Une seule demande agregee, pas une par hote.
+        self.assertEqual(len(demandes), 1, self.calls())
+        self.assertIn('contrôles VM en retard', demandes[0])
+        self.assertTrue([l for l in self.calls() if 'controles-vm-' in l],
+                        self.calls())
+        self.assertIn('contrôles VM en retard', p.stderr)
+
+    def test_controles_vm_illisibles_non_concluants_sans_demande(self):
+        self.installer_controles()
+        (self.state / 'scenario').write_text('ko=controles-vm\n')
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        traces = self.traces()
+        for hote in ('ameesh-agents-1', 'ameesh-agents-2', 'ameesh-agents-3',
+                     'manaty-mesh-1'):
+            ligne = [t for t in traces if t['hote'] == hote
+                     and t['etape'] == 'controles-vm']
+            self.assertEqual(ligne[0]['verdict'], 'non-concluant', ligne[0])
+            self.assertIn('ssh code 255', ligne[0]['detail'])
+        # Le poste lit localement : la panne ssh ne le rend pas douteux.
+        poste = [t for t in traces if t['hote'] == 'pc-smichea'
+                 and t['etape'] == 'controles-vm']
+        self.assertEqual(poste[0]['verdict'], 'ok', poste[0])
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('venv-python - bureau ')])
+
+    def test_controles_vm_absents_sans_demande(self):
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        traces = self.traces()
+        for hote in ('ameesh-agents-1', 'pc-smichea'):
+            ligne = [t for t in traces if t['hote'] == hote
+                     and t['etape'] == 'controles-vm']
+            self.assertEqual(ligne[0]['verdict'], 'absent', ligne[0])
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('venv-python - bureau ')])
 
     def units(self):
         return [json.loads(line) for line in

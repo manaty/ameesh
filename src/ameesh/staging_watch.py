@@ -1314,6 +1314,42 @@ def vm_adapter_alerts(db, *, cfg, now):
                                descends=vm_adapter_descends(ancestry_repos(cfg)))
 
 
+def vm_checks_findings(attested) -> list[dict]:
+    """#9623: root VM controls left behind by the deployed commit.
+
+    The staging sequence does not install `/opt/ameesh-vm-adapter`; it records
+    a `controles-vm` verdict per host in its attestation.  A `retard` there is
+    a durable fact (a fix merged in `checks/health.py` stays inactive until
+    the office replays the root gesture), so it surfaces as an alert until a
+    newer attestation reports the copies caught up.  `absent` (adapter never
+    installed) and a missing field (older launcher) raise nothing.
+    """
+    newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
+    data = newest.get('data') or {}
+    controles = data.get('controles_vm')
+    if not isinstance(controles, dict) or controles.get('verdict') != 'retard':
+        return []
+    hotes = controles.get('hotes')
+    if not isinstance(hotes, dict):
+        return []
+    en_retard = sorted(hote for hote, fiche in hotes.items()
+                       if isinstance(fiche, dict) and fiche.get('verdict') == 'retard')
+    if not en_retard:
+        return []
+    details = '; '.join(
+        '%s: %s' % (hote, (hotes[hote].get('detail') or 'copie en retard'))
+        for hote in en_retard)
+    sha = str(data.get('sha') or '')
+    return [dict(schema='ameesh-alert/1', type='vm_checks_stale', agent=None,
+                 since=None, value=None, threshold=None, host=None,
+                 reason='vm-checks', sha=sha, urgent=False, hosts=en_retard,
+                 detail=('VM root controls (/opt/ameesh-vm-adapter) are stale '
+                         'at %s: %s. Bureau: replay the root installation from '
+                         'the deployed commit, then check the health receipt. '
+                         'Staging activation is not withheld (canon §3).'
+                         % (sha[:12] if sha else 'inconnu', details)))]
+
+
 def executor_alerts(db, *, now: float, cfg) -> list[dict]:
     """#7164: `executor_version_findings` over the shared log."""
     from . import release_cutoff
@@ -1364,7 +1400,8 @@ def alerts(db, *, now: float, cfg=None) -> list[dict]:
     descends = git_descends(ancestry_repos(cfg))
     return (findings(rows, now=now, attested=attested, descends=descends)
             + request_findings(requests, now=now, attested=attested,
-                               sequences=rows, descends=descends))
+                               sequences=rows, descends=descends)
+            + vm_checks_findings(attested))
 
 
 def main(argv=None) -> int:

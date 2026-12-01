@@ -481,6 +481,14 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    producteur lit celles que le gestionnaire utilisateur active ou fait
    tourner (`checks/diagnostics.md`) ; la clé `units` d'une ancienne carte
    est ignorée.
+   Depuis #9623, `deploy/mise-a-jour/controles-vm.py` compare ces copies root
+   (`checks/health.py`, `checks/venv-processus.py`, `remote/vm-remote.py`) au
+   commit que le staging déploie : chaque hôte porte une trace `controles-vm`,
+   l'attestation partagée et son courrier reprennent le verdict, et un
+   `retard` envoie une demande idempotente au bureau. Un `retard` n'arrête pas
+   le staging et ne retient pas l'activation (canon §3) : le geste root reste
+   celui du bureau, qui repose les fichiers depuis le commit fusionné puis
+   vérifie le reçu de santé.
 3. Créer uniquement `/var/lib/ameesh-vm-remote` sous le compte VM, 0700.
    Le compte y écrit ses reçus et son verrou, jamais dans le dépôt ni dans
    les répertoires des agents. Archiver les anciens reçus hors activation
