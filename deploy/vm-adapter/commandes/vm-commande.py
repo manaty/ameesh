@@ -318,17 +318,19 @@ class Commande:
         return 'ok'
 
     def health_checks(self, progress):
-        """Run the health checks not yet passed for this launch, in order.
+        """Replay the whole health suite on each attempt, in order.
 
-        #9645: each check owns the remaining budget; one that cannot start or
-        answer stops the attempt after recording the ones already passed, so
-        the next tick resumes there instead of replaying them.
+        #9645: a check that passed on an earlier tick is not a proof for this
+        one — the guest may have changed while a later check was running (a
+        runner stopping during a slow doctor). The suite is replayed from
+        zero every tick, so the ready is backed by a single fresh pass; only
+        the receipt is durable. Each check owns the remaining budget.
         """
         checks = self.t['remote']['health']
-        for index in range(progress['passed'], len(checks)):
-            self.step = index + 1
+        for index, command in enumerate(checks, 1):
+            self.step = index
             self.stage_budget(max(0.0, self.left()))
-            verdict = transport(self.ssh(checks[index])[0])
+            verdict = transport(self.ssh(command)[0])
             self.stage_budget(None)
             if verdict != 'ok':
                 if verdict in ('unstarted', 'timeout'):
@@ -338,8 +340,6 @@ class Commande:
                         progress.update(stage='check', tries=1)
                     self.save('checks', progress)
                 return verdict
-            progress.update(passed=index + 1, stage=None, tries=0)
-            self.save('checks', progress)
         return 'ok'
 
     # -- #8072: the bounded health line -----------------------------------------
@@ -398,22 +398,21 @@ class Commande:
             os.close(directory)
 
     def progress(self, launch):
-        """#9645: the health checks already passed for this very launch.
+        """#9645: the durable progress of this very launch's return.
 
         The return is retried tick after tick with the same probe. The receipt
-        and the passed checks are kept across attempts, so a slow stage can
-        consume its own slice without making the next attempt start over. A
-        new launch (nonce, generation, epoch) starts from zero; anything
-        unreadable is also zero, never trusted.
+        is kept once proven (an immutable fact of the launch), and the misses
+        are counted so a wait is bounded; the health suite itself is replayed
+        every tick and never trusted from a previous one. A new launch (nonce,
+        generation, epoch) starts from zero; anything unreadable is also zero,
+        never trusted.
         """
         key = {k: launch[k] for k in FIELDS}
         value = self.load('checks')
         if (not isinstance(value, dict) or {k: value.get(k) for k in key} != key
-                or type(value.get('passed')) is not int
-                or not 0 <= value['passed'] <= len(self.t['remote']['health'])
                 or type(value.get('tries')) is not int or value['tries'] < 0
                 or type(value.get('receipt')) is not bool):
-            value = dict(key, passed=0, stage=None, tries=0, receipt=False)
+            value = dict(key, stage=None, tries=0, receipt=False)
         return value
 
     def exclusive(self):

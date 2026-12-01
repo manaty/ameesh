@@ -503,10 +503,10 @@ class CloudCycleTest(Files, PgTestCase):
 
     def test_slow_doctor_returns_within_the_same_return(self):
         # #9645: the real worker cycle, not two direct calls. The doctor does
-        # not fit after previous-boot on the first tick; the checks already
-        # passed are kept, the worker stays on the same probe, and the next
-        # tick resumes after them: the VM returns without a premature failure
-        # or a new probe.
+        # not fit after previous-boot on the first tick; the halt proof is
+        # dropped, the worker stays on the same probe, and the next tick
+        # replays the whole suite with the full budget: the VM returns without
+        # a premature failure, a stale pass or a new probe.
         self.returning()
         self.cible_marker()
         with FRESH:
@@ -525,6 +525,31 @@ class CloudCycleTest(Files, PgTestCase):
             self.assertEqual(self.request('busy')['status'], 'done')
         self.assertEqual(len(self.vm.launches), 1)
         self.assertTrue(any(call[0].endswith('/journalctl') for call in self.vm.calls))
+
+    def test_a_check_that_passed_before_is_rechecked_before_ready(self):
+        # #9645 (review #241177): runners passes on the first tick, then stops
+        # while doctor misses its slice. The stored pass must not be trusted:
+        # the next tick replays runners and fails, instead of opening the
+        # claims after doctor alone.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            clock = Clock()
+            self.vm.clock = clock
+            self.probe_clock = clock
+            self.vm.delays = {'journalctl': 1.5, 'version-mode': 0.1,
+                              'runners': 0.1, 'doctor': 7.4}
+            self.assertEqual(self.tick(), 'health pending')  # doctor misses
+            self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
+            self.vm.failing.add('runners')  # stopped during the doctor miss
+            self.assertEqual(self.tick(), 'health failed')
+        self.assertEqual(self.control(), ('draining', False, None))
+        self.assertFalse(self.q.control('burst')['claims_open'])
+        self.assertEqual(len(self.vm.launches), 1)
+        self.assertGreaterEqual(sum(call[0].endswith('/runners') for call in self.vm.calls), 2)
 
     def test_a_check_that_never_fits_is_a_named_ko_after_three_tries(self):
         # #9645: the same check may miss its slice twice (wait, same probe);
