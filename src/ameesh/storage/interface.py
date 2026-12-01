@@ -5060,12 +5060,21 @@ HOLD_NOTE_WHITESPACE = ("\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
 def _transitions(events) -> list[dict]:
     """Lignes où l'état d'un lot change (la première de chaque lot en fait
     partie), texte des notes écarté : la règle de `lot_transitions`, partagée
-    avec le repli de `lot_hold_events` (#1647, #1664)."""
+    avec le repli de `lot_hold_events` (#1647, #1664).
+
+    #9631 : une ligne `delivered` est une note, jamais une transition. Depuis
+    #9625 `work.note` écrit l'état réel de la colonne ; sur un lot livré
+    celle-ci vaut `delivered` (cœur générique), alors que la transition de
+    livraison s'écrit au journal sous son étape `merged`/`promoted`. La ligne
+    est donc ignorée AVANT de servir d'état précédent, comme le fait le pilote
+    PostgreSQL : une note ne déguise ni ne masque un changement d'état."""
     out: list[dict] = []
     previous: dict[int, str] = {}
     for ev in events or ():
-        lot = int(ev["work_item_id"])
         state = ev.get("state")
+        if state == lifecycle.DELIVERY_RECORDED:
+            continue
+        lot = int(ev["work_item_id"])
         if lot not in previous or previous[lot] != state:
             out.append({key: value for key, value in ev.items() if key != "note"})
         previous[lot] = state
@@ -5097,9 +5106,13 @@ class Progress(Domain):
     def lot_transitions(self, item_ids: Sequence[int]) -> list[dict]:
         """Transitions SEULES de ces lots (id, work_item_id, state, actor,
         created_ts), dans l'ordre d'écriture : les lignes qui répètent l'état
-        précédent (notes) sont écartées, et leur texte n'est jamais lu. C'est
-        ce que demandent les vues groupées (`work list`, `progress`,
-        `roadmap`) : le journal complet ne sert qu'au détail d'un lot.
+        précédent (notes) sont écartées, et leur texte n'est jamais lu. Une
+        ligne `delivered` est une note (#9625, #9631) : la transition de
+        livraison s'écrit sous son étape `merged`/`promoted`, jamais sous le
+        cœur générique, donc elle ne compte ni comme transition ni comme état
+        précédent. C'est ce que demandent les vues groupées (`work list`,
+        `progress`, `roadmap`) : le journal complet ne sert qu'au détail d'un
+        lot.
 
         Lecture DÉRIVÉE (pas une opération du contrat médié) : le stockage
         peut l'optimiser — agrégation SQL — sans changer ce que reçoit
