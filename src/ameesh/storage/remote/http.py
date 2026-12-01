@@ -396,6 +396,7 @@ class HttpTransport(ExecTransport):
     def relay_grant(self, run_ref: str):
         """Request a turn-scoped relay grant using the lease session token."""
         from ...mediated_relay_grants import Grant
+        from ...relay import check_upstream
         from ...mediated_relay_policy import TIERS
         if not isinstance(run_ref, str) or not 1 <= len(run_ref) <= 256:
             raise ValueError("invalid run_ref")
@@ -413,7 +414,7 @@ class HttpTransport(ExecTransport):
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", policy_ref)):
             raise db_mod.DbError("réponse d'admission relais invalide")
         try:
-            check_url(url)
+            check_upstream(url)
         except ValueError:
             raise db_mod.DbError("URL relais invalide") from None
         return Grant(tier, url, token, float(expiry), policy_ref)

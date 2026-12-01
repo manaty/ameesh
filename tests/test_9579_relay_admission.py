@@ -55,3 +55,7 @@ class RelayAdmissionClientTest(unittest.TestCase):
             response.body['tier'] = 'plan'
             with self.assertRaises(db.DbError):
                 client.relay_grant('turn')
+            response.body['tier'] = 'deepseek'
+            response.body['base_url'] = 'https://user:secret@relay.example'
+            with self.assertRaises(db.DbError):
+                client.relay_grant('turn')
