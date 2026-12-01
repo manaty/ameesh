@@ -1314,6 +1314,70 @@ def vm_adapter_alerts(db, *, cfg, now):
                                descends=vm_adapter_descends(ancestry_repos(cfg)))
 
 
+def vm_checks_findings(attested) -> list[dict]:
+    """#9623: root VM controls left behind by the deployed commit.
+
+    The staging sequence does not install `/opt/ameesh-vm-adapter`; it records
+    a `controles-vm` verdict per host in its attestation, with the lots whose
+    delivered change sits in the stale file (lot/host/file link).  A `retard`
+    there is a durable fact (a fix merged in `checks/health.py` stays inactive
+    until the office replays the root gesture), so it surfaces as an alert
+    until a newer attestation reports the copies caught up.  The alert names
+    those lots: they are not active, hence not done (canon §5), while host
+    activation itself is not withheld (canon §3).  `absent` (adapter never
+    installed) and a missing field (older launcher) raise nothing.
+    """
+    newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
+    data = newest.get('data') or {}
+    controles = data.get('controles_vm')
+    if not isinstance(controles, dict) or controles.get('verdict') != 'retard':
+        return []
+    hotes = controles.get('hotes')
+    if not isinstance(hotes, dict):
+        return []
+    en_retard = sorted(hote for hote, fiche in hotes.items()
+                       if isinstance(fiche, dict) and fiche.get('verdict') == 'retard')
+    if not en_retard:
+        return []
+    lots = set()
+    for hote in en_retard:
+        fiche = hotes[hote]
+        for lot in fiche.get('lots') or ():
+            if isinstance(lot, str) and lot.startswith('#'):
+                lots.add(lot)
+        fichiers = fiche.get('fichiers')
+        if isinstance(fichiers, dict):
+            for detail in fichiers.values():
+                if not isinstance(detail, dict) or detail.get('verdict') != 'retard':
+                    continue
+                for lot in detail.get('lots') or ():
+                    if isinstance(lot, str) and lot.startswith('#'):
+                        lots.add(lot)
+    lots = sorted(lots, key=lambda lot: int(lot[1:]) if lot[1:].isdigit() else 0)
+    details = '; '.join(
+        '%s: %s' % (hote, (hotes[hote].get('detail') or 'copie en retard'))
+        for hote in en_retard)
+    sha = str(data.get('sha') or '')
+    texte = ('VM root controls (/opt/ameesh-vm-adapter) are stale '
+             'at %s: %s. ' % (sha[:12] if sha else 'inconnu', details))
+    texte += ('No lot touching these files is active while the copy is stale '
+              '(do not declare one done, canon §5). ')
+    if lots:
+        texte += 'Lots named by the history: %s. ' % ', '.join(lots)
+    if not controles.get('lots_complets', True):
+        texte += ('The lot list is incomplete (an uninstalled fix names no lot '
+                  'or the history walk is bounded). ')
+    texte += ('Bureau: replay the root installation from the deployed commit, '
+              'then check the health receipt. Staging host activation is not '
+              'withheld (canon §3).')
+    inactifs = [entree for entree in (controles.get('lots_inactifs') or ())
+                if isinstance(entree, dict) and entree.get('lot')]
+    return [dict(schema='ameesh-alert/1', type='vm_checks_stale', agent=None,
+                 since=None, value=None, threshold=None, host=None,
+                 reason='vm-checks', sha=sha, urgent=False, hosts=en_retard,
+                 lots=lots, lots_inactifs=inactifs, detail=texte)]
+
+
 def executor_alerts(db, *, now: float, cfg) -> list[dict]:
     """#7164: `executor_version_findings` over the shared log."""
     from . import release_cutoff
@@ -1364,7 +1428,8 @@ def alerts(db, *, now: float, cfg=None) -> list[dict]:
     descends = git_descends(ancestry_repos(cfg))
     return (findings(rows, now=now, attested=attested, descends=descends)
             + request_findings(requests, now=now, attested=attested,
-                               sequences=rows, descends=descends))
+                               sequences=rows, descends=descends)
+            + vm_checks_findings(attested))
 
 
 def main(argv=None) -> int:

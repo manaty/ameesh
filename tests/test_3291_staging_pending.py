@@ -46,6 +46,28 @@ class ActiveFloorTest(ReleaseFixtureMixin, unittest.TestCase):
             self.assertEqual(active[hote]["sha"], self.head)
             self.assertTrue(active[hote]["attestation"].startswith("ameesh_events:"))
 
+    def test_root_copy_controls_follow_the_active_host(self):
+        """#9623 : la comparaison /opt du commit atteste accompagne l'hote
+        actif, pour que `activation` ne compte pas un lot reste dans l'ancienne
+        copie."""
+        controls = {
+            "verdict": "retard",
+            "hotes": {hote: {"verdict": "retard", "lots": ["#7"],
+                             "lots_complets": True}
+                      for hote in canon_staging.AGENTS},
+            "lots": ["#7"], "lots_inactifs": [], "lots_complets": True,
+        }
+        data = {"sha": self.head, "date": "2026-10-24T04:00:00Z",
+                "hotes": {hote: {"actif": self.head}
+                          for hote in canon_staging.AGENTS},
+                "controles_vm": controls}
+        with mock.patch.object(release_cutoff, "stored_attestations",
+                               return_value=[data]):
+            active = staging_pending.active_hosts(db=object())
+        for hote in canon_staging.AGENTS:
+            self.assertEqual(active[hote]["sha"], self.head)
+            self.assertEqual(active[hote]["controles_vm"], controls)
+
     def test_reported_poste_supersedes_older_active_and_does_not_regress(self):
         """#3848 : une attestation plus recente qui reporte le poste remplace
         son ancien commit actif ; le poste absent ne retient aucun contenu."""

@@ -142,10 +142,21 @@ def release_receipts(cfg, project):
         lots = report.get("included") or attestation.get("lots") or []
         if not isinstance(lots, list):
             continue
+        #: #9623 : un lot exclu par la comparaison /opt (copie root ancienne
+        #: ou liste incomplete) n'est pas actif ; la coupure ne doit pas le
+        #: confirmer « livré dans la release ».
+        exclus = set()
+        for ref in attestation.get("lots_inactifs") or []:
+            if isinstance(ref, int) and not isinstance(ref, bool) and ref > 0:
+                exclus.add(ref)
+            elif isinstance(ref, str) and re.fullmatch(r"[1-9][0-9]*", ref):
+                exclus.add(int(ref))
         for lot in lots:
             # actif's --lot values are strings; cutoff's included values are ints.
             if ((isinstance(lot, int) and not isinstance(lot, bool) and lot > 0)
                     or (isinstance(lot, str) and re.fullmatch(r"[1-9][0-9]*", lot))):
+                if int(lot) in exclus:
+                    continue
                 receipts.setdefault(int(lot), []).append(
                     (version, day, float(report.get("completed_at"))))
     return receipts
