@@ -67,7 +67,7 @@ class RecoveryTest(unittest.TestCase):
 
     def test_standalone_git_bundle_and_compressed_archive_are_kept(self):
         backup = os.path.join(self.path, "backup")
-        for header in (b"# v2 git bundle\n", b"PACK", b"\x1f\x8b"):
+        for header in (b"# v2 git bundle\n", b"PACK", b"\x1f\x8b", b"\x78\x9c"):
             with self.subTest(header=header):
                 with open(backup, "wb") as stream:
                     stream.write(header)
@@ -76,7 +76,12 @@ class RecoveryTest(unittest.TestCase):
                 self.assertEqual(self.row["action"], "garde")
 
     def test_recreated_path_and_unnotified_entry_are_kept(self):
+        identity = self.row["data"]["identity"]
         self.row["data"]["identity"] = [-1, -1]
+        self.run_recovery()
+        self.assertTrue(os.path.exists(self.path))
+        self.row["data"]["identity"] = identity
+        self.row["data"].pop("notice_id")
         self.run_recovery()
         self.assertTrue(os.path.exists(self.path))
 
@@ -104,9 +109,6 @@ class RecoveryTest(unittest.TestCase):
             self.run_recovery()
         self.assertEqual(self.report["entries"][-1]["action"], "partial")
         self.assertEqual(self.report["entries"][-1]["bytes"], 8)
-        self.row["data"].pop("notice_id")
-        self.run_recovery()
-        self.assertTrue(os.path.exists(self.path))
 
 
 if __name__ == "__main__":

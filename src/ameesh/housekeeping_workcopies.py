@@ -50,6 +50,10 @@ def _saved_payload(path, *, budget=None):
                     os.close(fd)
                 if header.startswith(signatures) or header[257:262] == b"ustar":
                     return True
+                # Git's loose objects are zlib streams, including commit
+                # objects copied out of an otherwise missing repository.
+                if len(header) >= 2 and header[0] == 0x78 and header[1] in (0x01, 0x5e, 0x9c, 0xda):
+                    return True
         return False
     except OSError:
         return True

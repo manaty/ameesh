@@ -344,6 +344,34 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                         git_data = _git_inventory(path, budget=budget, deadline=deadline)
                         git_data.update(modified_ts=modified_ts, size_complete=complete,
                                         agent_source="name" if named_agent else None)
+                        # A linked tree may belong to a repository outside the
+                        # local agents' own checkouts. Adopt it only if Git's
+                        # worktree list proves this exact path and the common
+                        # directory still matches; normal lot and activity
+                        # guards then apply, starting with a fresh age.
+                        repo = git_data.get("repository")
+                        if not inventory_only and named_agent and git_data.get("git_complete") \
+                                and repo and not exhausted():
+                            listed = hk.list_worktrees(path, budget=budget)
+                            if any(hk._real(item.get("path") or "") == hk._real(path)
+                                   and not item.get("bare") for item in listed) \
+                                    and hk.same_repository(path, repo, budget=budget):
+                                agent, lot = _attribution(db, path, git_data.get("branch") or "",
+                                                          agents, named_agent)
+                                line = dict(kind="worktree", path=path, agent=agent, lot=lot,
+                                            detail="discovered linked worktree in another repository; fresh age guard",
+                                            bytes=size if complete else None, modified_ts=modified_ts,
+                                            data=git_data)
+                                plan.append(dict(line, action="register"))
+                                if not dry_run:
+                                    fresh = store.register_worktree(
+                                        host=host, path=path, repo=repo, agent=agent, lot=lot,
+                                        turn_id=None, branch=git_data.get("branch") or "",
+                                        head=git_data["head"])
+                                    if fresh is not None:
+                                        store.set_worktree_status(fresh["id"], "active", line["detail"])
+                                        entries.append(dict(line, action="registered"))
+                                continue
                         signal(path, "linked worktree outside the known local repositories; kept",
                                bytes=size if complete else None, modified_ts=modified_ts,
                                data=git_data, **attribution)

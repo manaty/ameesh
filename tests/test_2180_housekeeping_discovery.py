@@ -73,6 +73,20 @@ class DiscoveryTest(PgTestCase):
     def discover(self, dry_run=False):
         return discovery.discover(self.db, "pc", self.agents, (self.root,), dry_run=dry_run)
 
+    def test_adopts_named_linked_worktree_of_another_repository(self):
+        other_base = os.path.join(self.tmp, "other")
+        os.mkdir(other_base)
+        other = _repo(other_base)
+        path = os.path.join(self.root, "a1-scratch")
+        _git("worktree", "add", "-q", path, "-b", "scratch", cwd=other)
+        report = self.discover()
+        self.assertIn(path, [line["path"] for line in report["entries"]
+                             if line["action"] == "registered"])
+        row, = [row for row in self.store.worktrees("pc") if row["path"] == path]
+        self.assertEqual(row["agent"], "a1")
+        self.assertIsNone(row["lot"])
+        self.assertTrue(hk.same_repository(path, row["repo"]))
+
     def test_dry_run_lists_lost_worktrees_and_plain_dirs_without_writing(self):
         linked = self.linked("a1-review", "review/topic")
         clone = os.path.join(self.root, "clone")

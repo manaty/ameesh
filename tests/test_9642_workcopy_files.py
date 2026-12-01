@@ -44,6 +44,11 @@ class LooseFilesTest(unittest.TestCase):
             self.assertEqual(row["data"]["unpushed_commits"], [head])
             self.assertTrue(row["data"]["git_complete"])
             self.assertEqual(row["action"], "garde")
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                full = discovery.discover(None, "host", {"agent1": "/elsewhere"},
+                                          [root], dry_run=True, inventory_only=False)
+            self.assertEqual(full["plan"][0]["action"], "register")
+            self.assertEqual(full["plan"][0]["data"]["head"], head)
 
     def test_named_scratch_has_inferred_agent_but_no_lot(self):
         with tempfile.TemporaryDirectory() as root:
