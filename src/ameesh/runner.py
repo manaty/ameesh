@@ -953,11 +953,20 @@ class AgentWorker(threading.Thread):
         #: après la réponse de la base (prise ou renouvellement + ttl) : jamais
         #: avant l'échéance de la base, quel que soit l'écart des horloges
         self.lease_held_until = self._held_until()
+        #: #9620 : la ligne de registre de l'agent a disparu (TRUNCATE,
+        #: restauration, réconciliation). Le worker se gare au lieu de mourir :
+        #: le processus `ameesh run` reste vivant, la réclamation est retentée
+        #: et le service reprend dès que la ligne revient.
+        self._row_missing = False
+        self._row_missing_since: float | None = None
+        self._row_missing_log_at = 0.0
         #: L159f4 r2 : le fil de renouvellement du worker (son renouvellement en
         #: cours peut encore prolonger `lease_held_until` après la fin du tour)
         self.heartbeat_thread: threading.Thread | None = None
         self._heartbeat_done: threading.Event | None = None
-        self._renew_lock = threading.Lock()
+        #: #9620 : réentrant — le garage d'une ligne absente peut être posé
+        #: depuis le battement, qui tient déjà ce verrou pour renouveler.
+        self._renew_lock = threading.RLock()
         self._preparation_phase: tuple[str, float] | None = None
         #: #8166 : au repos (`_idle_sleep`), le battement groupé renouvelle
         self._resting = False
@@ -1500,6 +1509,120 @@ class AgentWorker(threading.Thread):
             return False, None, None
         return True, result.get("expires"), result.get("error")
 
+    #: #9620 : ligne absente — pas de tour, mais pas d'arrêt du worker. Le
+    #: processus reste vivant (`Restart=on-failure` ne voit pas un worker qui
+    #: s'arrête proprement) et réessaie la réclamation à ce pas.
+    ROW_MISSING_RETRY_S = 5.0
+    ROW_MISSING_LOG_S = 300.0
+
+    def _park_row_missing(self, cause: str) -> None:
+        """#9620 : garer un worker dont la ligne de registre a disparu.
+
+        L'échéance locale est neutralisée : sans ligne, le battement n'a rien à
+        renouveler et le veilleur ne doit pas déclarer un bail perdu. Le worker
+        reste dans la boucle du runner ; `_retry_missing_row` reprend le bail
+        dès que la ligne revient (restauration d'un dump, réconciliation).
+        """
+        with self._renew_lock:
+            premier = not self._row_missing
+            maintenant = time.monotonic()
+            self._row_missing = True
+            self.lease_deadline = 0.0
+            self.lease_held_until = 0.0
+            if self._row_missing_since is None:
+                self._row_missing_since = maintenant
+            if premier or maintenant - self._row_missing_log_at >= self.ROW_MISSING_LOG_S:
+                log("[%s] registry row missing (%s): worker parked, retrying the "
+                    "claim every %ds — the runner process stays alive"
+                    % (self.name, cause, int(self.ROW_MISSING_RETRY_S)))
+                self._row_missing_log_at = maintenant
+        # L76 : aucun harnais ne survit au bail, pas même un résident entre
+        # deux tours. Fermé ici plutôt qu'au `finally` du worker, qui ne vient
+        # plus : le worker est garé, pas arrêté.
+        try:
+            self._close_resident("registry row missing")
+        except Exception as exc:  # noqa: BLE001 — le garage ne casse jamais
+            log_async("[%s] resident close failed while parking (%s)"
+                      % (self.name, exc))
+
+    def _note_row_missing(self, ou: str, detail: str = "") -> None:
+        """Diagnostic borné du worker garé : jamais une ligne par réessai."""
+        maintenant = time.monotonic()
+        if maintenant - self._row_missing_log_at < self.ROW_MISSING_LOG_S:
+            return
+        suffixe = (": " + detail) if detail else ""
+        duree = maintenant - (self._row_missing_since or maintenant)
+        log_async("[%s] registry row still missing (%s)%s: parked for %ds, "
+                  "retrying the claim"
+                  % (self.name, ou, suffixe, int(duree)))
+        self._row_missing_log_at = maintenant
+
+    def _retry_missing_row(self, ou: str) -> bool:
+        """#9620 : tenter de reprendre le service après une ligne disparue.
+
+        Vrai : le worker détient de nouveau un bail et sert. Faux : toujours
+        garé (ligne absente, ou pas encore réclamable) ; le worker ne meurt
+        pas. Une ligne revenue en `stopped` est un arrêt délibéré : le worker
+        s'arrête normalement, comme avant.
+        """
+        with self._renew_lock:
+            return self._retry_missing_row_locked(ou)
+
+    def _retry_missing_row_locked(self, ou: str) -> bool:
+        if not self._row_missing:
+            return True
+        if self.proc is not None or getattr(self, "_turn_live", False):
+            # Un tour est encore en train de se solder (son harnais peut même
+            # être déjà tué) : ne pas réclamer un second bail sous ses pieds.
+            self._note_row_missing(ou, "turn still closing")
+            return False
+        if (self.runner.stop.is_set() or self.runner.draining.is_set()
+                or self.runner.gate_holds()
+                or getattr(self, "host_yield", None) is not None):
+            # Le garage ne court-circuite pas les gardes de l'hôte : la ligne
+            # peut revenir pendant une porte fermée, un drainage ou un arrêt.
+            self._note_row_missing(ou, "host gate or stop: claim deferred")
+            return False
+        try:
+            row = registry.get(self.db, self.name)
+            if row is None:
+                self._note_row_missing(ou)
+                return False
+            if row.get("status") == "stopped":
+                log("[%s] registry row is back but stopped (%s): worker stops"
+                    % (self.name, row.get("status_text") or "no reason"))
+                self.stopping.set()
+                return False
+            lease = registry.claim(
+                self.db, self.name, self.runner.runner_id,
+                max(1.0, float(self.lease_ttl or 0.0)),
+                host=self.runner.host)
+        except db_mod.DbError as exc:
+            self._note_row_missing(ou, "registry unreadable (%s)" % db_mod.explain(exc))
+            return False
+        if not lease:
+            # Ligne présente mais bail non réclamable (bail d'un autre
+            # exécuteur encore vivant, tour marqué `running`, admission) :
+            # on garde le worker garé et on réessaie ; `claim` ne prendra
+            # jamais un bail vivant, donc aucun chevauchement.
+            self._note_row_missing(ou, "row is back, lease not claimable yet")
+            return False
+        self.agent = row
+        self.epoch = int(lease["lease_epoch"])
+        self.lease_deadline = float(lease.get("lease_expires_ts") or 0.0)
+        self.lease_held_until = self._held_until()
+        self._row_missing = False
+        self._row_missing_since = None
+        self.lease_lost.clear()
+        # Le garage a pu armer le latch d'arrêt d'un harnais pas encore publié
+        # (`stop_group_now` sans `proc`) : il ne doit pas tuer le premier tour
+        # de la reprise.
+        self.stop_requested.clear()
+        self._stop_reason = ""
+        log("[%s] registry row is back (%s): lease re-acquired (epoch %d), "
+            "serving again" % (self.name, ou, self.epoch))
+        return True
+
     def renew(self) -> bool:
         """Prolonge le bail. Une panne de base ne laisse pas le harnais tourner
         sans bail : après quelques échecs ou à l'échéance connue, on l'arrête.
@@ -1515,6 +1638,10 @@ class AgentWorker(threading.Thread):
             return AgentWorker._renew_serialized(self)
 
     def _renew_serialized(self) -> bool:
+        if self._row_missing:
+            # #9620 : ligne absente, aucun bail à renouveler. Le battement
+            # réessaie la réclamation ; il ne pose pas « bail perdu ».
+            return self._retry_missing_row_locked("heartbeat")
         if self.lease_lost.is_set():
             return False
         if self.deadline_passed():
@@ -1563,6 +1690,22 @@ class AgentWorker(threading.Thread):
             log_async(echec)
             return False
         if expires is None:
+            # #9620 : une ligne disparue n'est pas un bail perdu. On arrête le
+            # harnais (il n'a plus de bail démontrable) mais le worker se gare
+            # et reprendra si la ligne revient ; un vrai changement d'époque,
+            # lui, termine le worker comme avant.
+            try:
+                ligne = registry.get(self.db, self.name)
+            except db_mod.DbError:
+                ligne = object()  # lecture impossible : traiter comme bail perdu
+            if ligne is None:
+                self._park_row_missing("vanished on renewal")
+                self.lease_lost.set()
+                self.stop_group_now("lease lost (registry row missing)",
+                                    grace=0, hard=True)
+                log_async("[%s] registry row missing: harness stopped, worker "
+                          "parked (the runner process stays alive)" % self.name)
+                return False
             self.lease_lost.set()
             self.stop_group_now("lease lost (epoch %d)" % self.epoch, grace=0, hard=True)
             return False
@@ -2054,7 +2197,8 @@ class AgentWorker(threading.Thread):
         (sonde codex3 B5a-S). Seuls le relâchement du bail (`watchdog_stop`,
         posé par `release_lease`) ou la perte déjà consommée l'arrêtent.
         """
-        while not self.watchdog_stop.is_set() and not self.lease_lost.is_set():
+        while not self.watchdog_stop.is_set() and not (
+                self.lease_lost.is_set() and not self._row_missing):
             deadline = self.lease_deadline
             if deadline <= 0:
                 self.watchdog_stop.wait(self.WATCHDOG_TICK)
@@ -2167,7 +2311,9 @@ class AgentWorker(threading.Thread):
         attente = self.renew_wait(interval)
         while not stop_event.wait(self.wait_timeout(attente)):
             phase = getattr(self, "_preparation_phase", None)
-            if self.watchdog_stop.is_set() or self.lease_lost.is_set():
+            if self.watchdog_stop.is_set():
+                return
+            if self.lease_lost.is_set() and not self._row_missing:
                 return
             couvert = self._group_beat_margin()
             if couvert is not None:
@@ -2188,6 +2334,11 @@ class AgentWorker(threading.Thread):
                     log_async("[%s] preparation waiting: %s (%.1fs elapsed)"
                               % (self.name, phase[0], elapsed))
             if not self.renew():
+                if self._row_missing and not stop_event.is_set():
+                    # #9620 : garé sur une ligne absente — le battement est le
+                    # réessai périodique, il ne meurt pas avec le worker.
+                    attente = min(interval, self.ROW_MISSING_RETRY_S)
+                    continue
                 return
             if self.renew_failures:
                 attente = reprise.echec()
@@ -7397,7 +7548,12 @@ class AgentWorker(threading.Thread):
         return True
 
     def _pick(self) -> dict | None:
-        if self._turn_selection_quiet():
+        if self._row_missing:
+            # #9620 : garé sur une ligne absente — le réessai passe avant le
+            # saut de sélection au repos (qui pourrait différer 15 min).
+            if not self._retry_missing_row("picking the turn"):
+                return None
+        elif self._turn_selection_quiet():
             return None
         #: #8326 : une sélection complète a eu lieu — borne du filet et base
         #: de l'empreinte pour les sauts suivants. La première lecture de
@@ -7411,9 +7567,14 @@ class AgentWorker(threading.Thread):
         if not keep_sig:
             self._quiet_sig = None
         agent = registry.get(self.db, self.name)
-        if agent is None or agent.get("status") == "stopped":
-            if agent is not None:
-                log("[%s] stopped in the registry" % self.name)
+        if agent is None:
+            # #9620 : la ligne a disparu (TRUNCATE, restauration). Ce n'est pas
+            # un arrêt délibéré : le worker se gare, le processus reste vivant
+            # et la réclamation reprend quand la ligne revient.
+            self._park_row_missing("row absent at turn selection")
+            return None
+        if agent.get("status") == "stopped":
+            log("[%s] stopped in the registry" % self.name)
             self.stopping.set()
             return None
         self.agent = agent
@@ -13032,7 +13193,9 @@ class AgentWorker(threading.Thread):
                     break
                 # #5849 : le battement renouvelle déjà au pas TTL/3, même au
                 # repos. Une écriture par passe doublait inutilement sa charge.
-                if self.lease_lost.is_set():
+                # #9620 : un bail consommé parce que la ligne a disparu ne
+                # termine pas le worker — il se gare et réessaie.
+                if self.lease_lost.is_set() and not self._row_missing:
                     break
                 if self.deadline_passed():
                     self.renew()  # arrêt immédiat, sans appel de base
@@ -13129,6 +13292,13 @@ class AgentWorker(threading.Thread):
                     continue
                 self._base_retablie()
                 if spec is None:
+                    if self._row_missing:
+                        # #9620 : pas de tour, mais réessai court (le sommeil
+                        # au repos peut durer 15 min) ; le processus vit.
+                        self.wake.wait(timeout=self.wait_timeout(
+                            self.ROW_MISSING_RETRY_S))
+                        self.wake.clear()
+                        continue
                     self._deferral_over()  # #1914 : plus rien à prendre
                     self._resident_between_turns()  # L76 : mort, sommeil
                     admission_lock.reset()  # #4602 : la passe prioritaire est finie
@@ -13170,6 +13340,11 @@ class AgentWorker(threading.Thread):
                     self._host_reason, self._host_delay = "", 0.0  # L106
                     continue
                 if self.lease_lost.is_set():
+                    if self._row_missing and self.proc is None:
+                        # #9620 : le harnais du tour est arrêté et la ligne a
+                        # disparu ; le worker se gare au lieu de sortir.
+                        self.lease_lost.clear()
+                        continue
                     break
                 if self.host_yield is not None or self.runner.gate_holds():
                     continue  # L112 : retrait de l'hôte, pas un échec de tour

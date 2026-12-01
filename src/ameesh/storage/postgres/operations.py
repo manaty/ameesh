@@ -210,6 +210,10 @@ class Operations(interface.Operations):
                    (r.lease_owner IS NOT NULL
                     AND r.lease_expires_at > clock_timestamp()) AS lease_live,
                    extract(epoch from r.lease_expires_at)::float8 AS lease_expires_ts,
+                   -- #9620 : « runner vivant, 0 worker servi » — la preuve de
+                   -- vie de l'exécuteur et son hôte, à côté du bail
+                   extract(epoch from r.runner_seen_at)::float8 AS runner_seen_ts,
+                   r.runner_seen_host, r.runner_seen_owner,
                    extract(epoch from r.status_since)::float8     AS status_since_ts,
                    -- #1521 : le début du motif affiché (status_text), pas du statut
                    extract(epoch from r.status_reason_since)::float8 AS status_reason_since_ts,

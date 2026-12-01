@@ -166,7 +166,7 @@ SKIPPABLE_PASSES = ("issues", "github-watch", "ci", "alerts")
 DEFAULT_TYPES = ("stopped_with_mail", "avatar_failover", "orphan_lot",
                  # #8204 : l'humain apprend que la session de son avatar est perdue
                  "attached_session_forgotten",
-                 "dead_runner", "idle_with_mail",
+                 "dead_runner", "runner_no_worker", "idle_with_mail",
                  "delegation_expired", "engagement_overdue", "plan_underused",
                  # #8196 : un suivi que plus aucun réveil ne suit — à l'humain
                  # seulement une heure après le brief de l'assigné (`human_due`)
@@ -399,6 +399,8 @@ TYPE_LABELS = {
     "avatar_failover": "avatar failed over after its runner stopped",
     "orphan_lot": "orphan {work}",
     "dead_runner": "dead runner",
+    # #9620 : l'exécuteur bat encore, mais aucun worker ne sert d'agent
+    "runner_no_worker": "runner alive, no worker served",
     "idle_with_mail": "agent idle with mail",
     # #7933 : la minuterie de veille d'un agent n'a plus rien déposé
     "watch_silent": "watch silent",
