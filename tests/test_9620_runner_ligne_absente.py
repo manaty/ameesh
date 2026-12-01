@@ -138,6 +138,14 @@ class RunnerNoWorkerAlertTest(PgTestCase):
         self.assertIn("holds no live lease", out[0]["detail"])
         self.assertIn("attente", out[0]["detail"])
 
+    def test_alert_identity_is_the_runner_and_host(self):
+        out = self.alertes()
+        self.assertEqual(len(out), 1, out)
+        self.assertEqual(
+            exploitation.alert_key(out[0]),
+            ("runner_no_worker", "runner-attente@%s" % self.cfg.host,
+             self.cfg.host))
+
     def test_runner_serving_another_agent_is_not_a_dead_worker(self):
         registry.upsert(self.db, "servi", harness="claude", host=self.cfg.host)
         self.db.execute(
