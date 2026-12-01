@@ -533,12 +533,19 @@ install -m 755 -o root -g root "$OPS/ameesh-mode-veille.v316" "$W"; echo "envelo
 EOS
 ;;
 hub-enveloppeur-sortir)   # v3.17 (réserve B impl-03 / mesh-design #240402) : la ligne « sortir » de l'enveloppeur posé passe à « sortir --pour ameesh-agents-1 ».
-RH "$MV" "${TS_HUB:?TS_HUB de la pose hub}" "$APPLY" <<'EOS'
-set -euo pipefail; MV=$1; OPS=/root/ameesh-operator-8554-HUB-$2; APPLY=$3; W=/usr/local/sbin/ameesh-mode-veille
+RH "$MV" "${TS_HUB:?TS_HUB de la pose hub}" "$APPLY" "${SHA_8557:?SHA_8557 (commit de #8557 contenant sortir --pour)}" <<'EOS'
+set -euo pipefail; MV=$1; OPS=/root/ameesh-operator-8554-HUB-$2; APPLY=$3; SHA_8557=$4; W=/usr/local/sbin/ameesh-mode-veille
 [ -d "$OPS" ] && [ -f "$W" ] || { echo "pose hub $OPS ou $W absente"; exit 1; }
 grep -q 'AMEESH_REPLICATION_NOM=manaty-mesh-1' "$W" || { echo "enveloppeur sans v3.16 : hub-enveloppeur d'abord"; exit 1; }
 grep -q -- 'sortir --pour ameesh-agents-1' "$W" && { echo "enveloppeur déjà en v3.17"; exit 1; }
-"$MV" --help 2>&1 | grep -q -- 'sortir.*--pour\|--pour NOM' || grep -q -- 'sortir --pour' "$MV" || { echo "$MV ne documente pas sortir --pour"; exit 1; }
+# v3.17b (avis cx2 B) : preuve de VERSION, pas de texte : le fichier exécuté est celui du dépôt, et le dépôt contient #8557.
+preuve_mv() { local R=/opt/ameesh/src F=deploy/serveur/replication/mode-veille.sh
+  [ "$(readlink -f "$MV")" = "$R/$F" ] || { echo "$MV n'est pas $R/$F"; return 1; }
+  git -C "$R" merge-base --is-ancestor "$SHA_8557" HEAD || { echo "$R ne contient pas #8557 ($SHA_8557)"; return 1; }
+  git -C "$R" diff --quiet HEAD -- "$F" || { echo "$F modifié localement"; return 1; }
+  [ -z "$(git -C "$R" status --porcelain -- "$F")" ] || { echo "$F non suivi ou modifié"; return 1; }
+  echo "preuve sortir --pour : $F = HEAD $(git -C "$R" rev-parse --short HEAD) ⊇ #8557 $(git -C "$R" rev-parse --short "$SHA_8557")"; }
+preuve_mv
 VIEUX="  sortir) exec $MV sortir --raison \"vm-adapter #8029 #8554\" ;;"
 NEUF="  sortir) exec $MV sortir --pour ameesh-agents-1 --raison \"vm-adapter #8029 #8554\" ;;"
 [ "$(grep -cxF -- "$VIEUX" "$W")" = 1 ] || { echo "ligne sortir attendue absente ou multiple"; exit 1; }
@@ -563,6 +570,9 @@ set -euo pipefail; MV=$1; L=$2; SHA_8557=$3   # v3.16 : SHA_8557 transmis (absen
 grep -q -- '--pour' "$MV" || { echo "$MV sans --pour : #8557 pas encore sur le hub, partie hub reportée"; exit 1; }
 [ -n "${SHA_8557:-}" ] || { echo "SHA_8557 obligatoire (commit de #8557 actif en staging, mesh-design #238034)"; exit 1; }
 git -C /opt/ameesh/src merge-base --is-ancestor "$SHA_8557" HEAD || { echo "/opt/ameesh/src ne contient pas #8557"; exit 1; }
+# v3.17b (avis cx2 B) : le fichier exécuté est celui du dépôt (sortir --pour de #8557), pas une copie divergente.
+[ "$(readlink -f "$MV")" = /opt/ameesh/src/deploy/serveur/replication/mode-veille.sh ] || { echo "$MV n'est pas le fichier du dépôt"; exit 1; }
+git -C /opt/ameesh/src diff --quiet HEAD -- deploy/serveur/replication/mode-veille.sh || { echo "mode-veille.sh modifié localement"; exit 1; }
 ! getent passwd "$L" >/dev/null || { echo "compte $L existe"; exit 1; }
 for f in /usr/local/sbin/ameesh-mode-veille /usr/local/sbin/ameesh-mode-veille-ssh /etc/sudoers.d/ameesh-vm-veille "/etc/ssh/authorized_keys/$L" /etc/ssh/sshd_config.d/55-ameesh-vm-veille.conf; do
   { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "présent : $f"; exit 1; }; done
