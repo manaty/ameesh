@@ -5,7 +5,7 @@ A module may declare, next to ``ACTION_CONNECTORS``, one ``ACTION_SCHEMAS``
 entry per connector and operation::
 
     ACTION_SCHEMAS = {
-        "tpk-email": {
+        "example-mail": {
             "send": {
                 "args": {"type": "object",
                          "properties": {"to": {"type": "string"},
@@ -336,7 +336,7 @@ def validate_untyped(arguments):
 # --------------------------------------------------------------------------
 
 def tool_name(connector, operation):
-    """`tpk-email` + `send` → `tpk_email_send` (MCP tool name)."""
+    """`example-mail` + `send` → `example_mail_send` (MCP tool name)."""
     return re.sub(r"[^A-Za-z0-9_]", "_", "%s_%s" % (connector, operation))
 
 

@@ -3,7 +3,7 @@
 
 A stdio MCP server (JSON-RPC 2.0, one message per line). It exposes one tool
 per operation admitted for the caller's project (a canon class in
-``action_classes``), named ``<connector>_<operation>`` (``tpk_email_send``).
+``action_classes``), named ``<connector>_<operation>`` (``example_mail_send``).
 A typed operation's input schema is the module's ``ACTION_SCHEMAS`` args
 schema; an untyped one takes ``{target, args}`` and says so.
 
@@ -20,7 +20,7 @@ A call never goes around the gate; it does exactly what
 
 Declared in an agent card as ``mcp:ameesh-actions`` (the project's
 ``.mcp.json`` runs ``ameesh mcp actions``), with the exact tools
-(``mcp__ameesh-actions__tpk_email_send``) in ``enforce`` mode.
+(``mcp__ameesh-actions__example_mail_send``) in ``enforce`` mode.
 
   ameesh mcp actions [--project P]
 """

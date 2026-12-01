@@ -110,9 +110,9 @@ class SchemaContractTest(unittest.TestCase):
                             ctx.exception.errors)
 
     def test_tool_names(self):
-        self.assertEqual(action_schemas.tool_name('tpk-email', 'send'), 'tpk_email_send')
-        self.assertEqual(action_schemas.tool_name('tpk-ima-documents', 'doc:create'),
-                         'tpk_ima_documents_doc_create')
+        self.assertEqual(action_schemas.tool_name('example-mail', 'send'), 'example_mail_send')
+        self.assertEqual(action_schemas.tool_name('example-documents', 'doc:create'),
+                         'example_documents_doc_create')
 
 
 class GateBase(ActionsBase):
