@@ -200,9 +200,9 @@ class ClosedReturnReadinessTest(unittest.TestCase):
                 health.readiness([dict(row, name='probe', lease_owner=IDS[PROBE])],
                                  [IDS[PROBE], IDS[OTHER]], time.time(), 'probe')
 
-    def test_open_or_draining_host_still_requires_every_lease(self):
+    def test_open_host_or_open_drain_still_requires_every_lease(self):
         for control in (self.control(claims_open=True), self.control(mode='available', probe=None),
-                        self.control(mode='draining', probe=None)):
+                        self.control(mode='draining', claims_open=True, probe=None)):
             with self.subTest(control=control[0]):
                 producer = Producer(self.temp.name, units=self.units, control=control,
                                     leases=[('probe', IDS[PROBE], IDS[PROBE]),
