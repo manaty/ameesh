@@ -194,6 +194,19 @@ def closed_return_probe(control, host):
     return row['return_probe']
 
 
+def closed_drain(control, host):
+    """#9638: the one control row of `host` proves a drain whose claims are
+    closed (mode `draining`, `claims_open` false), so no runner can take a
+    lease any more. A `returning` return has its own probe and is not a
+    drain; any unreadable or ambiguous control is a refusal, never an
+    excuse."""
+    if (not isinstance(control, list) or len(control) != 1 or not isinstance(control[0], dict)
+            or control[0].get('host') != host):
+        raise ValueError('host control unreadable')
+    row = control[0]
+    return row.get('mode') == 'draining' and row.get('claims_open') is False
+
+
 def live(ts, now):
     return type(ts) in (float, int) and math.isfinite(ts) and ts > now
 
@@ -236,16 +249,21 @@ def lacking(rows, runner_ids, now):
             and not excused(rows, runner_id, now)]
 
 
-def readiness(rows, runner_ids, now, probe=None):
+def readiness(rows, runner_ids, now, probe=None, drained=False):
     """Each launched runner holds a live lease and reports no host block.
 
     #8069: in a `returning` return whose claims are still closed (`probe`
     named), only the probe agent can be claimed (#7874); the other runners
     hold no lease and stay proven by runner_state (active, execute, venv).
     The probe's own lease is then required, from one of the launched runners.
-    #9577: elsewhere, a runner without a lease must be `excused`."""
+    #9577: elsewhere, a runner without a lease must be `excused`.
+    #9638: on a drain whose claims are closed (`drained`), no runner can take
+    a lease: they are all excused and stay proven by runner_state. A lease
+    still held is checked (expiry, host block) like anywhere else."""
     if not isinstance(rows, list):
         raise ValueError('invalid agent overview')
+    if probe is not None and drained:
+        raise ValueError('host control ambiguous')
     required = runner_ids
     if probe is not None:
         owners = [row.get('lease_owner') for row in rows
@@ -253,6 +271,8 @@ def readiness(rows, runner_ids, now, probe=None):
         if len(owners) != 1 or owners[0] not in runner_ids:
             raise ValueError('probe holds no lease')
         required = owners
+    elif drained:
+        required = ()
     for runner_id in runner_ids:
         held = [row for row in rows if isinstance(row, dict)
                 and row.get('lease_owner') == runner_id]
@@ -352,15 +372,18 @@ def produce(*, card=CARD, boot=BOOT, reader=document):
             stage = 'readiness'
             # Bounded: one registry read, after doctor, for the runners above;
             # the host control is read only when a runner holds no lease
-            # and is not excused (#9577).
+            # and is not excused (#9577); a closed return names its probe, a
+            # closed drain excuses every runner (#9638).
             rows = json.loads(command(transient(8, 'list', '--json'), end))
             ids = [state[2] for state in before]
-            probe = None
+            probe, drained = None, False
             if isinstance(rows, list) and lacking(rows, ids, time.time()):
                 host = runner_host(rows, ids)
-                probe = closed_return_probe(json.loads(command(
-                    transient(8, 'host', 'status', host), end)), host)
-            readiness(rows, ids, time.time(), probe)
+                control = json.loads(command(
+                    transient(8, 'host', 'status', host), end))
+                probe = closed_return_probe(control, host)
+                drained = closed_drain(control, host)
+            readiness(rows, ids, time.time(), probe=probe, drained=drained)
             healthy = True
         except Exception as error:
             # doctor red does not hide version_mode, still proven below.
