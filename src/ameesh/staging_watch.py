@@ -1367,9 +1367,9 @@ def vm_checks_findings(attested) -> list[dict]:
     if not controles.get('lots_complets', True):
         texte += ('The lot list is incomplete (an uninstalled fix names no lot '
                   'or the history walk is bounded). ')
-    texte += ('Bureau: replay the root installation from the deployed commit, '
-              'then check the health receipt. Staging host activation is not '
-              'withheld (canon §3).')
+    texte += ('Operator with root on the host: replay the root installation '
+              'from the deployed commit, then check the health receipt. '
+              'Staging host activation is not withheld (canon §3).')
     inactifs = [entree for entree in (controles.get('lots_inactifs') or ())
                 if isinstance(entree, dict) and entree.get('lot')]
     return [dict(schema='ameesh-alert/1', type='vm_checks_stale', agent=None,

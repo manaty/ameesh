@@ -70,7 +70,7 @@ class VmChecksTest(unittest.TestCase):
         self.assertIn('No lot touching these files is active', alerte['detail'])
         self.assertIn('canon §5', alerte['detail'])
         self.assertIn('b' * 12, alerte['detail'])
-        self.assertIn('Bureau', alerte['detail'])
+        self.assertIn('Operator with root on the host', alerte['detail'])
         self.assertIn('not withheld', alerte['detail'])
 
     def test_liste_bornee_est_dite_dans_l_alerte(self):
