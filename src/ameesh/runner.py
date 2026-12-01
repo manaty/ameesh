@@ -400,13 +400,6 @@ OPERATOR_PAUSE_EVERY_S = 15.0
 #: rendu à la suivante ; la transaction revérifie toujours l'agent et le lot
 #: (`stopped_with`, #753).
 STOPPED_LOTS_EVERY_S = 10.0
-#: #9643 : les exécuteurs d'un même hôte relèvent le même hôte. Le premier
-#: relevé encore frais suffit : les autres sautent la collecte et la
-#: publication, au lieu de sérialiser 45 fois sur le verrou `host-gate`
-#: (`Hosts.record`, jusqu'à 1,9 s d'attente) et de recalculer 45 fois
-#: l'agrégat du jour (#9644). La fraction borne le pire à un relevé par
-#: 0,75 période (45 s pour la période de 60 s), soit 1,33 au plus par période.
-RESOURCE_FRESH_FRACTION = 0.75
 #: L85 : rétention du journal d'événements, au plus une fois par heure
 EVENTS_PRUNE_EVERY_S = 3600.0
 #: CTX-02b (#4870) : la qualité d'une session reprise par un worker neuf se
@@ -16910,33 +16903,6 @@ class Runner:
         threading.Thread(target=boucle, daemon=True, name="solde").start()
 
     # -- ressources de l'hôte (L31, 0028) -----------------------------------
-    def _fresh_host_reading(self, db) -> dict | None:
-        """#9643 : le relevé d'un pair encore frais, sinon None.
-
-        Les exécuteurs d'un même hôte mesurent le même hôte. Au diagnostic
-        #5764, 45 exécuteurs publiaient 45 fois la même lecture par période :
-        chacun prenait le verrou consultatif `host-gate:<hôte>` (jusqu'à 1,9 s
-        d'attente) et recalculait l'agrégat du jour. Un relevé plus récent que
-        `RESOURCE_FRESH_FRACTION` de la période dispense de collecter ; le
-        cycle de vie de l'hôte continue de tourner (`host_lifecycle_once`).
-        L'horloge de la base fixe `sampled_ts` ; les horloges du mesh sont
-        synchronisées (NTP), et un écart ne fait que décaler la fenêtre d'un
-        relevé — le pair qui publie est sur le même hôte.
-        """
-        interval = float(getattr(self.cfg, "resource_interval", 0) or 0)
-        if interval <= 0 or getattr(self, "once", False):
-            return None
-        try:
-            reading = storage.of(db).hosts.latest(self.host)
-        except db_mod.DbError:
-            return None  # relevé illisible : la collecte tranche
-        sampled = (reading or {}).get("sampled_ts")
-        if sampled is None:
-            return None
-        if time.time() - float(sampled) < interval * RESOURCE_FRESH_FRACTION:
-            return reading
-        return None
-
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def resource_once(self) -> dict | None:
         """Relève et publie les ressources de l'hôte ; ne lève jamais.
@@ -16986,12 +16952,6 @@ class Runner:
         try:
             from .scoped_db import ScopedDb
             db = ScopedDb(self.cfg, family="runner.scoped.resource")
-            fresh = self._fresh_host_reading(db)
-            if fresh is not None:
-                # #9643 : un pair vient de publier ; on ne sérialise pas
-                # derrière lui sur le verrou de la porte d'hôte.
-                Runner.host_lifecycle_once(self, db)
-                return fresh
             gate = self.host_gate
             reading = resources_mod.collect(
                 self.cfg, db, policy=self.housekeeping_policy(),

@@ -2,23 +2,25 @@
 """#9643 (diagnostic #5764) : au repos, le coût du mesh ne suit plus le nombre
 d'exécuteurs.
 
-Trois balayages étaient payés par CHAQUE passe de CHAQUE runner, sans travail :
+Deux balayages étaient payés par CHAQUE passe de CHAQUE runner, sans travail :
 
 - `ameesh_operator_pause_expire(NULL)` : 37,8 M appels à 15 ms (558 ks de
   PostgreSQL) ; la levée est un travail de mesh, pas de runner ;
 - la liste des agents arrêtés puis l'agrégat `bool_or` de leurs lots :
-  25,4 M appels à 11 ms (279 ks) ; 11 agents `manuel` sans lot sur le hub ;
-- le relevé d'hôte : 45 exécuteurs publiaient 45 fois la même lecture et
-  sérialisaient sur `host-gate:<hôte>` (jusqu'à 1,9 s d'attente).
+  25,4 M appels à 11 ms (279 ks) ; 11 agents `manuel` sans lot sur le hub.
 
 Ici : la fenêtre de contrôle et la sonde d'index des pauses, le verrou de mesh
-qui n'en laisse qu'un lever, la fenêtre du balayage d'arrêts (seulement quand
-il n'y a rien à dessaisir), le relevé frais d'un pair, et la lecture de phase
-sans `to_jsonb`. Les chiffres avant/après mesurés sont dans la note du lot.
+qui n'en laisse qu'un lever, et la fenêtre du balayage d'arrêts (seulement
+quand il n'y a rien à dessaisir). Les chiffres avant/après mesurés sont dans
+la note du lot.
+
+Le relevé d'hôte (verrou `host-gate:<hôte>`, ligne par exécuteur) et le
+`held_by` sans `to_jsonb` restent au lot frère #9644 : la première tentative
+de dédoublonnage du relevé perdait les champs par exécuteur (`runner_id`,
+`runner_zombies`, `gate_*`) lus par `hosts.runners()` ; elle a été retirée.
 """
 from __future__ import annotations
 
-import dataclasses
 import time
 import types
 from unittest import mock
@@ -144,91 +146,3 @@ class StoppedSweepWindowTest(_Base):
         out = runner_mod.Runner.release_stopped_lots_once(fake)
         self.assertEqual([row["id"] for row in out if row.get("id")], [item["id"]])
         self.assertIsNone(work.get(self.db, item["id"])["assignee"])
-
-
-class HeldLotsReadTest(_Base):
-    """`held_by` lit la colonne de phase, pas la ligne sérialisée en JSON."""
-
-    def test_phase_is_read_from_the_column(self):
-        self.agent("dev1")
-        item = work.add(self.db, title="A", app="nexlink")
-        work.assign(self.db, item["id"], "dev1", cfg=self.cfg,
-                    force="test: fixture #9643")
-        db_mod.TRACE.reset()
-        work.held_lots(self.db, ["dev1"])     # chauffe la sonde de colonne
-        work.held_lots(self.db, ["dev1"])
-        last = db_mod.TRACE.statements[-1]
-        self.assertIn("work_items.legacy_state", last)
-        self.assertNotIn("to_jsonb", last)
-
-
-class FreshHostReadingTest(_Base):
-    """Les exécuteurs d'un hôte partagent le relevé ; un pair frais dispense
-    de collecter et de reprendre `host-gate`."""
-
-    def reading(self, age_s=0.0):
-        self.db.execute("DELETE FROM host_resources")
-        self.db.execute(
-            "INSERT INTO host_resources (host, sampled_at)"
-            " VALUES (%s, clock_timestamp() - make_interval(secs => %s))",
-            (self.cfg.host, float(age_s)))
-
-    def helper_runner(self, **kw):
-        cfg = dataclasses.replace(self.cfg, resource_interval=60.0)
-        base = dict(cfg=cfg, host=self.cfg.host, once=False)
-        base.update(kw)
-        return types.SimpleNamespace(**base)
-
-    def test_a_fresh_peer_reading_is_reused(self):
-        self.reading(age_s=0)
-        reading = runner_mod.Runner._fresh_host_reading(
-            self.helper_runner(), self.db)
-        self.assertIsNotNone(reading)
-        self.assertEqual(reading["host"], self.cfg.host)
-
-    def test_a_stale_reading_is_collected_again(self):
-        self.reading(age_s=65.0)      # > 0,75 × 60 s
-        self.assertIsNone(runner_mod.Runner._fresh_host_reading(
-            self.helper_runner(), self.db))
-
-    def test_once_and_disabled_intervals_always_collect(self):
-        self.reading(age_s=0)
-        self.assertIsNone(runner_mod.Runner._fresh_host_reading(
-            self.helper_runner(once=True), self.db))
-        cfg = dataclasses.replace(self.cfg, resource_interval=0.0)
-        self.assertIsNone(runner_mod.Runner._fresh_host_reading(
-            self.helper_runner(cfg=cfg), self.db))
-
-    def test_resource_once_skips_the_collect_and_the_gate(self):
-        fresh = {"host": self.cfg.host, "sampled_ts": time.time()}
-        fake = types.SimpleNamespace(
-            db=self.db, cfg=self.cfg, dry_run=False, mediated=False,
-            host=self.cfg.host, host_gate=None,
-            _pod_supervisor=lambda: False,
-            _fresh_host_reading=lambda db: fresh,
-            housekeeping_policy=lambda: None)
-        scoped = types.SimpleNamespace(close=lambda: None)
-        with mock.patch("ameesh.scoped_db.ScopedDb", return_value=scoped), \
-                mock.patch.object(runner_mod.Runner, "host_lifecycle_once") as life, \
-                mock.patch("ameesh.resources.collect") as collect:
-            out = runner_mod.Runner.resource_once.__wrapped__(fake)
-        self.assertIs(out, fresh)
-        collect.assert_not_called()
-        life.assert_called_once()
-
-    def test_resource_once_collects_when_no_peer_is_fresh(self):
-        reading = {"host": self.cfg.host, "sampled_ts": time.time()}
-        fake = types.SimpleNamespace(
-            db=self.db, cfg=self.cfg, dry_run=False, mediated=False,
-            host=self.cfg.host, host_gate=None,
-            _pod_supervisor=lambda: False,
-            _fresh_host_reading=lambda db: None,
-            housekeeping_policy=lambda: None)
-        scoped = types.SimpleNamespace(close=lambda: None)
-        with mock.patch("ameesh.scoped_db.ScopedDb", return_value=scoped), \
-                mock.patch.object(runner_mod.Runner, "host_lifecycle_once"), \
-                mock.patch("ameesh.resources.collect",
-                           return_value=reading) as collect:
-            out = runner_mod.Runner.resource_once.__wrapped__(fake)
-        self.assertIs(out, reading)
-        collect.assert_called_once()
