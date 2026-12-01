@@ -21,12 +21,13 @@ Les parades, appelées par `ameesh mail send|forward`, `ameesh alerts` /
   (`stopped` : ni en pause, ni au repos) est refusé sauf `--queue`, avec
   depuis quand, la raison, le responsable et l'agent qui a repris son
   travail s'il est connu ; une identité d'expéditeur arrêtée est refusée,
-  avec l'identité liée à la session (`agent-mail whoami`) ; un courrier
-  adressé à l'identité d'ÉMISSION de la veille (`watch.SENDER`, « veille »)
-  est refusé : elle n'a pas de lecteur, les comptes rendus qu'on lui
-  envoyait s'y perdaient (#3342) ; un message ÉMIS par cette identité part
-  quand même, mais l'expéditeur est averti que les réponses ne sont pas
-  livrées (#7725) ;
+  avec l'identité liée à la session (`agent-mail whoami`) — sauf l'identité
+  d'ÉMISSION de la veille (`watch.SENDER`, « veille »), qui émet toujours,
+  arrêtée comme retirée (#3342, #3460, #9621) ; un courrier adressé à cette
+  identité est refusé : elle n'a pas de lecteur, les comptes rendus qu'on
+  lui envoyait s'y perdaient (#3342) ; un message ÉMIS par cette identité
+  part quand même, mais l'expéditeur est averti que les réponses ne sont
+  pas livrées (#7725) ;
 * `alerts` : `mail_undeliverable`, du courrier en attente depuis plus de
   15 min chez un agent arrêté ou inexistant, pour le responsable humain et,
   par courrier (`orchestrator_briefs`), les orchestrateurs de l'équipe ;
@@ -579,12 +580,13 @@ def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
     """Contrôle d'un envoi `agent-mail send`, AVANT tout dépôt (base seulement).
 
     Lève `Refused` (rien n'est déposé, aucun agent créé) : identité
-    d'expéditeur arrêtée ou retirée ; destinataire absent du registre ;
+    d'expéditeur arrêtée ou retirée, sauf l'identité d'ÉMISSION de la veille
+    (`veille`, #3342, #9621) ; destinataire absent du registre ;
     destinataire retiré, même avec `queue` (#3460) ; destinataire arrêté sans
     `queue` ; courrier adressé à l'identité d'émission de la veille
     (`veille`, qui ne lit aucune boîte — #3342). `veille` reste une identité
-    d'émission système, comme « ameesh » : retirée, elle émet encore les
-    veilles et les réveils (#3460). Rend les
+    d'émission système, comme « ameesh » : arrêtée ou retirée, elle émet
+    encore les veilles et les réveils (#3460, #9621). Rend les
     avertissements à dire (destinataire arrêté avec `queue` ; #858 :
     destinataire inscrit mais non réveillable à l'instant — le message part
     quand même, le réveil attend ; #7725 : l'expéditeur émet depuis une
@@ -597,7 +599,8 @@ def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
     names = [sender] if dest in ("all", sender) else [sender, dest]
     rows = registry_rows(db, names)
     row = rows.get(sender)
-    if row is not None and row.get("status") == "stopped":
+    if (row is not None and row.get("status") == "stopped"
+            and not watch_sender(sender)):
         raise Refused(stopped_sender_text(cfg, db, row, explicit=explicit, binding=binding,
                                           now=now))
     if row is not None and row.get("retired_ts") and not watch_sender(sender):
