@@ -174,10 +174,11 @@ class Operations(interface.Operations):
                            AND """ + _current_verdict("w") + """ IS NULL)""")
         return self.db.query(
             """
+            SELECT
             -- #9620 : l'unité d'un agent renommé garde son ancien nom ; ses
             -- orthographes connues évitent de la prendre pour une ligne
             -- disparue.
-            SELECT r.name, r.aliases, r.chantier, r.team, r.projects, r.harness, r.host, r.model,
+            r.name, r.aliases, r.chantier, r.team, r.projects, r.harness, r.host, r.model,
                    r.relit, r.session_harness, r.session_account,
                    -- #7874 : `wake_due`, `return_targets` et `release_check`
                    -- excluent les rôles élus (`releve: election/preference`)
