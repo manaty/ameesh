@@ -91,6 +91,9 @@ PREFIX = "/api/exec/v1/llm/"
 
 #: fournisseurs relayés : nom de route → (harnais du grand livre, amont par défaut)
 PROVIDERS = {
+    "plan": {"harness": "codex",
+             "upstream": "https://chatgpt.com/backend-api/codex",
+             "upstream_env": "AMEESH_RELAY_PLAN_UPSTREAM"},
     "deepseek": {"harness": "deepseek",
                  "upstream": "https://api.deepseek.com/anthropic",
                  "upstream_env": "AMEESH_RELAY_DEEPSEEK_UPSTREAM",
@@ -704,7 +707,8 @@ class Relay:
             except db_mod.DbError as exc:
                 log.error("relay writer admission refused (%s)", type(exc).__name__)
                 raise Refused(503, "api_error", "relay schema compatibility unavailable") from None
-            identity = self._authenticate(handler, tier=provider)
+            grant = self._plan_grant(handler) if provider == "plan" else None
+            identity = grant.identity if grant else self._authenticate(handler, tier=provider)
             wait = self.limiter.take(identity.agent)
             if wait:
                 raise Refused(429, "rate_limit_error", "débit du relais dépassé", wait)
@@ -727,20 +731,33 @@ class Relay:
                             identity.agent, identity.host, reason)
                 raise Refused(403, "permission_error", reason)
             cap = self.config.max_tokens
-            asked = body.get("max_tokens")
-            if not isinstance(asked, int) or asked <= 0 or asked > cap:
-                body["max_tokens"] = cap
+            token_field = "max_output_tokens" if provider == "plan" else "max_tokens"
+            asked = body.get(token_field)
+            if provider != "plan" and (not isinstance(asked, int) or asked <= 0 or asked > cap):
+                body[token_field] = cap
+            elif provider == "plan" and asked is not None and (type(asked) is not int or asked <= 0 or asked > cap):
+                raise Refused(400, "invalid_request_error", "invalid max_output_tokens")
             self._check_budget(identity, provider)
-            self._check_credentials(provider)
+            if provider != "plan":
+                self._check_credentials(provider)
             if not self.limiter.enter(identity.agent):
                 raise Refused(429, "rate_limit_error", "trop de flux simultanés pour cet agent", 1.0)
             slot = True
-            try:
-                key = self.secrets.key(provider)
-            except SecretError as exc:
-                log.error("relais : %s", exc)
-                raise Refused(503, "api_error", "relais indisponible (clé du serveur)") from None
-            self._forward(handler, identity, provider, rest, body, key, len(raw))
+            account_id = None
+            if grant:
+                from . import accounts, mediated_plan_auth
+                try:
+                    key, account_id = mediated_plan_auth.credentials(
+                        accounts.profiles(self.cfg, "codex"), grant.responsible, grant.account_name)
+                except mediated_plan_auth.PlanAuthError:
+                    raise Refused(503, "api_error", "plan account unavailable") from None
+            else:
+                try:
+                    key = self.secrets.key(provider)
+                except SecretError as exc:
+                    log.error("relais : %s", exc)
+                    raise Refused(503, "api_error", "relais indisponible (clé du serveur)") from None
+            self._forward(handler, identity, provider, rest, body, key, len(raw), account_id=account_id)
         except Refused as exc:
             self._error(handler, exc)
         finally:
@@ -781,9 +798,11 @@ class Relay:
         if provider not in PROVIDERS:
             raise Refused(404, "not_found_error", "fournisseur inconnu")
         rest = rest.rstrip("/")
-        if handler.command == "POST" and rest == "v1/messages":
+        if provider == "plan" and handler.command == "POST" and rest == "v1/responses":
             return provider, rest
-        if handler.command == "GET" and rest == "v1/models":
+        if provider != "plan" and handler.command == "POST" and rest == "v1/messages":
+            return provider, rest
+        if provider != "plan" and handler.command == "GET" and rest == "v1/models":
             return provider, rest
         # `/v1/files` n'est pas relayé : les fichiers téléversés vivraient
         # sous la clé du serveur, partagée entre appareils ; dsh retombe sur
@@ -810,6 +829,16 @@ class Relay:
             return self.verifier.verify_token(token)
         except TokenError as exc:
             raise Refused(401, "authentication_error", "jeton refusé (%s)" % exc) from None
+
+    def _plan_grant(self, handler):
+        from . import mediated_relay_grants
+        auth = handler.headers.get("authorization") or ""
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        try:
+            with self._db_lock:
+                return mediated_relay_grants.verify(self.db, token, tier="plan")
+        except TokenError:
+            raise Refused(401, "authentication_error", "jeton refusé") from None
 
     def _read_body(self, handler) -> bytes:
         length = handler.headers.get("content-length")
@@ -925,12 +954,13 @@ class Relay:
         return kind(parts.hostname, parts.port, timeout=self.config.upstream_timeout)
 
     def _forward(self, handler, identity: Identity, provider: str, rest: str, body: dict,
-                 key: str, request_bytes: int) -> None:
+                 key: str, request_bytes: int, *, account_id: str | None = None) -> None:
         base = self.config.upstreams[provider]
         target = urllib.parse.urlsplit(base)
         prefix = target.path.rstrip("/")
         # même règle que dsh : un `/v1` final de la base est réutilisé
-        path = (prefix[:-3] if prefix.endswith("/v1") else prefix) + "/" + rest
+        path = (prefix + "/responses" if provider == "plan" else
+                (prefix[:-3] if prefix.endswith("/v1") else prefix) + "/" + rest)
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json",
                    "Accept": "text/event-stream" if body.get("stream") else "application/json",
@@ -941,7 +971,14 @@ class Relay:
             value = handler.headers.get(name)
             if value:
                 headers[name] = value
-        meter = UsageMeter(str(body.get("model") or ""))
+        if provider == "plan":
+            headers.pop("x-api-key")
+            headers.pop("anthropic-version")
+            for name in FORWARD_HEADERS:
+                headers.pop(name, None)
+            headers["Authorization"] = "Bearer " + key
+            headers["ChatGPT-Account-Id"] = account_id
+        meter = (ResponsesUsageMeter if provider == "plan" else UsageMeter)(str(body.get("model") or ""))
         started = time.time()
         turn = identity.turn or self._turn_header(handler)
         session = (handler.headers.get("x-deepseek-harness-session-id") or "").strip()
@@ -972,7 +1009,7 @@ class Relay:
             raw = None
             if not streaming:
                 raw = response.read(MAX_BUFFERED_RESPONSE + 1)
-                if status == 401 or (status == 403 and upstream_auth_error(raw)):
+                if provider != "plan" and (status == 401 or (status == 403 and upstream_auth_error(raw))):
                     self._auth_failed(provider, key, status)
             handler.send_response(status)
             handler.send_header("Content-Type", ctype)
@@ -1000,7 +1037,7 @@ class Relay:
         finally:
             conn.close()
             if reached and status == 200:
-                billed = settle(meter.usage, request_bytes, int(body.get("max_tokens") or 0))
+                billed = settle(meter.usage, request_bytes, int(body.get("max_output_tokens" if provider == "plan" else "max_tokens") or self.config.max_tokens))
                 self._record(identity, provider, billed, turn, session or None,
                              started=started, relay_request=relay_request)
 

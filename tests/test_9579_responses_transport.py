@@ -1,0 +1,66 @@
+import io
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+from ameesh import relay
+
+
+class ResponsesTransportTest(unittest.TestCase):
+    def test_native_credentials_and_allowlisted_headers_reach_only_upstream(self):
+        seen = []
+        class Upstream(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, dict(self.headers), json.loads(
+                    self.rfile.read(int(self.headers['Content-Length'])))))
+                data = json.dumps({'model': 'served', 'usage': {'input_tokens': 10,
+                    'input_tokens_details': {'cached_tokens': 3}, 'output_tokens': 2}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            instance = relay.Relay.__new__(relay.Relay)
+            instance.config = relay.RelayConfig(upstreams={
+                'plan': 'http://127.0.0.1:%d/backend-api/codex' % server.server_port})
+            instance._record = mock.Mock()
+            handler = mock.Mock()
+            handler.headers = {'authorization': 'Bearer opaque-turn', 'cookie': 'private',
+                               'anthropic-beta': 'unwanted'}
+            handler.wfile = io.BytesIO()
+            identity = relay.Identity('exec', 'host', 'agent', 'owner', 1)
+            instance._forward(handler, identity, 'plan', 'v1/responses',
+                              {'model': 'model', 'stream': False}, 'native-secret', 60,
+                              account_id='account-id')
+            path, headers, body = seen[0]
+            self.assertEqual(path, '/backend-api/codex/responses')
+            self.assertEqual(headers['Authorization'], 'Bearer native-secret')
+            self.assertEqual(headers['ChatGPT-Account-Id'], 'account-id')
+            self.assertNotIn('Cookie', headers)
+            self.assertNotIn('anthropic-beta', headers)
+            self.assertNotIn('max_output_tokens', body)
+            self.assertNotIn(b'native-secret', handler.wfile.getvalue())
+            usage = instance._record.call_args.args[2]
+            self.assertEqual((usage.input_tokens, usage.cache_read_tokens, usage.output_tokens), (7, 3, 2))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_plan_rejects_regular_session_token(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        instance._db_lock = threading.Lock()
+        instance.db = mock.Mock()
+        instance.verifier = mock.Mock()
+        handler = mock.Mock(headers={'authorization': 'Bearer session-token'})
+        with self.assertRaises(relay.Refused):
+            instance._plan_grant(handler)
+        instance.verifier.verify_token.assert_not_called()
