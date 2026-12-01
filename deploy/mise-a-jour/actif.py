@@ -429,6 +429,104 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
     return resultat, reportes
 
 
+#: #9623 : etapes d'observation qui ne prouvent pas l'activation et ne
+#: doivent jamais borner une preuve (verdict `retard`, pas `ko`).
+CONTROLES_VM_ETAPE = "controles-vm"
+
+
+def controles_vm(evenements: list[dict], hotes=None) -> dict | None:
+    """#9623: the root VM controls compared with the deployed commit.
+
+    `staging.sh` traces one `controles-vm` report per host.  The report names,
+    per diverging file, the lots whose delivered change still sits in the
+    repository and not under `/opt` (the helper walks the file history back to
+    the installed copy).  Those lots are **not active** on that host: the
+    attestation carries the lot/host/file link, removes them from its per-lot
+    proof (`lots`) and says so in the mail, so a lot touching
+    `deploy/vm-adapter/remote/**` is never declared done through a stale root
+    copy (canon §5).  An incomplete attribution excludes every requested lot
+    instead of guessing: an unnamed fix may touch any of them.  Host
+    activation itself is not withheld (canon §3): the host does run the
+    deployed commit.  Returns None when the launcher of the journal did not
+    run the comparison (older checkout), so the attestation schema stays
+    unchanged for them.
+    """
+    retenus = set(hotes) if hotes is not None else None
+    hotes_vus = {}
+    inactifs: dict[str, dict] = {}
+    for evenement in evenements:
+        if evenement.get("etape") != CONTROLES_VM_ETAPE:
+            continue
+        hote = evenement.get("hote")
+        if not isinstance(hote, str) or not hote:
+            continue
+        if retenus is not None and hote not in retenus:
+            continue
+        rapport = evenement.get("rapport")
+        if not isinstance(rapport, dict):
+            hotes_vus[hote] = {
+                "verdict": "non-concluant",
+                "detail": str(evenement.get("detail") or "rapport illisible"),
+                "fichiers": {},
+                "lots": [],
+                "lots_complets": True,
+            }
+            continue
+        fichiers = rapport.get("fichiers") if isinstance(
+            rapport.get("fichiers"), dict) else {}
+        verdict_hote = str(rapport.get("verdict") or "non-concluant")
+        lots_hote = set()
+        if verdict_hote == "retard":
+            # Only a stale or missing copy hides a delivered fix; under a
+            # `non-concluant` read the same files are a doubt, not a lot
+            # declared inactive.
+            for chemin, fiche in sorted(fichiers.items()):
+                if not isinstance(fiche, dict) or fiche.get("verdict") not in (
+                        "retard", "manquant"):
+                    continue
+                for lot in fiche.get("lots") or ():
+                    if (not isinstance(lot, str) or not lot.startswith("#")
+                            or not lot[1:].isdigit()):
+                        continue
+                    lots_hote.add(lot)
+                    entree = inactifs.setdefault(
+                        lot, {"lot": lot, "hotes": [], "fichiers": []})
+                    if hote not in entree["hotes"]:
+                        entree["hotes"].append(hote)
+                    if chemin not in entree["fichiers"]:
+                        entree["fichiers"].append(chemin)
+        hotes_vus[hote] = {
+            "verdict": verdict_hote,
+            "detail": str(rapport.get("detail") or ""),
+            "fichiers": fichiers,
+            "lots": sorted(lots_hote, key=lambda lot: int(lot[1:])),
+            "lots_complets": bool(rapport.get("lots_complets", True)),
+        }
+    if not hotes_vus:
+        return None
+    verdicts = [fiche["verdict"] for fiche in hotes_vus.values()]
+    if "retard" in verdicts:
+        verdict = "retard"
+    elif "non-concluant" in verdicts:
+        verdict = "non-concluant"
+    elif all(v == "absent" for v in verdicts):
+        verdict = "absent"
+    else:
+        verdict = "ok"
+    return {
+        "verdict": verdict,
+        "hotes": hotes_vus,
+        "lots": sorted(inactifs, key=lambda lot: int(lot[1:])),
+        "lots_inactifs": [
+            dict(entree, hotes=sorted(entree["hotes"]),
+                 fichiers=sorted(entree["fichiers"]))
+            for _, entree in sorted(inactifs.items(),
+                                    key=lambda item: int(item[0][1:]))],
+        "lots_complets": all(fiche["lots_complets"]
+                             for fiche in hotes_vus.values()),
+    }
+
+
 def controle_message(row: object, hote: str, sonde: dict, sha: str,
                      apres_ts: object = None) -> dict:
     """Le message de sonde existe, a ete remis, pour cet hote et ce commit.
@@ -562,10 +660,19 @@ def attestation_partagee(attestation: dict) -> dict:
         "reportes": attestation.get("reportes") or {},
         "non_concluants": attestation.get("non_concluants") or {},
         "lots": attestation.get("lots") or [],
+        #: #9623 : la preuve par lot se lit avec son exclusion.  Un lot absent
+        #: de `lots` n'est pas actif (copie root ancienne) ; `lots_demandes`
+        #: garde la demande du staging pour le diagnostic et le courrier.
+        "lots_demandes": attestation.get("lots_demandes") or [],
+        "lots_inactifs": attestation.get("lots_inactifs") or [],
         "rapporteurs": attestation.get("rapporteurs") or [],
     }
     if "vm_adapter" in attestation:
         partage["vm_adapter"] = attestation["vm_adapter"]
+    if attestation.get("controles_vm"):
+        #: #9623 : la preuve des copies root reste lisible des autres hotes
+        #: (alerte `vm_checks_stale`) sans ssh ni fichier local.
+        partage["controles_vm"] = attestation["controles_vm"]
     if attestation.get("retour_automatique"):
         partage["retour_automatique"] = attestation["retour_automatique"]
     return partage
@@ -611,7 +718,8 @@ def rapport_worker(sha):
         return staging_watch.vm_adapter_report(conn, cfg=cfg, sha=sha, now=time.time())
     except Exception as exc:
         return {"state": "reporte", "sha": sha,
-                "detail": "preuve worker illisible: " + type(exc).__name__}
+                "detail": "preuve worker illisible: %s: %s"
+                          % (type(exc).__name__, exc)}
     finally:
         if conn is not None:
             try:
@@ -660,9 +768,53 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
         if worker["state"] != "rattrape":
             lignes.append("  Rattrapage au bureau par mecanisme autorise ; sans tag : "
                           "en retard, attend tag ; jamais en dessous.")
-    if attestation["lots"]:
-        lignes += ["", "Lots concernes : %s"
-                   % ", ".join("#%s" % lot for lot in attestation["lots"])]
+    controles = attestation.get("controles_vm")
+    if controles:
+        #: #9623 : les copies root ne suivent pas le staging ; le dire dans la
+        #: preuve et nommer le geste. L'activation de l'HOTE n'est pas retenue
+        #: (canon §3), mais les lots dont le correctif est dans la copie
+        #: ancienne ne sont pas actifs (canon §5).
+        lignes.append("- Contrôles VM (/opt/ameesh-vm-adapter) : %s"
+                      % controles.get("verdict"))
+        for hote, fiche in sorted((controles.get("hotes") or {}).items()):
+            if fiche.get("verdict") == "ok":
+                continue
+            lignes.append("  - %s : %s — %s" % (
+                hote, fiche.get("verdict"), fiche.get("detail") or "sans detail"))
+        inactifs = [entree for entree in (controles.get("lots_inactifs") or ())
+                    if isinstance(entree, dict) and entree.get("lot")]
+        if inactifs:
+            lignes.append("  Lots NON actifs tant que la copie root n'est pas "
+                          "reposee (ne pas les declarer faits, canon §5) :")
+            for entree in inactifs:
+                lignes.append("  - %s : hote(s) %s ; %s" % (
+                    entree["lot"], ", ".join(entree.get("hotes") or ["?"]),
+                    ", ".join(entree.get("fichiers") or ["fichier inconnu"])))
+            if not controles.get("lots_complets", True):
+                lignes.append("  (liste incomplete : un correctif de la copie "
+                              "ancienne n'est pas attribue a un lot ; aucun lot "
+                              "touchant ces fichiers n'est actif tant que la copie "
+                              "reste en retard)")
+        if controles.get("verdict") == "retard":
+            lignes.append("  Tant que la copie root est en retard, aucun lot "
+                          "touchant ces fichiers n'est actif (canon §5).")
+        if controles.get("verdict") in ("retard", "non-concluant"):
+            lignes.append("  Geste root attendu (bureau) : reposer les fichiers "
+                          "/opt/ameesh-vm-adapter depuis le commit deploye "
+                          "(pose-AG1-vm-operator.sh), puis verifier le recu de "
+                          "sante ; l'activation des hotes n'est pas retenue.")
+    demandes = attestation.get("lots_demandes") or []
+    exclus = attestation.get("lots_inactifs") or []
+    if demandes:
+        #: #9623 : `lots` est la preuve par lot (actifs seulement).  Un lot
+        #: demande mais absent de la preuve est nomme ici : la copie root
+        #: ancienne, ou une liste d'attribution incomplete, l'a exclu.
+        texte = ", ".join("#%s" % lot for lot in attestation["lots"]) or "aucun"
+        lignes += ["", "Lots actifs : %s" % texte]
+        if exclus:
+            lignes.append("Lots NON actifs (copie root ancienne ou liste "
+                          "incomplete) : %s"
+                          % ", ".join("#%s" % lot for lot in exclus))
     lignes += ["", "Preuves : journal %s ; attestation %s"
                % (attestation["journal"], chemin),
                "Aucune cloture automatique : reprends ta verification apres "
@@ -736,6 +888,7 @@ def main(argv: list[str] | None = None) -> int:
                 "sante sans sonde de remise reelle : activation non prouvee")
         evenements = lire_journal(journal, args.depuis)
         preuve, reportes = preuves(evenements, sha, actifs, modes, absents)
+        controles = controles_vm(evenements, set(preuve))
         try:
             verifier_remises(preuve, sha)
         except PreuveManquante:
@@ -745,6 +898,26 @@ def main(argv: list[str] | None = None) -> int:
     except PreuveManquante as exc:
         print("signal actif NON emis : %s" % exc, file=sys.stderr)
         return 3
+
+    #: #9623 : un lot dont le correctif est reste dans une copie root ancienne
+    #: n'est pas actif (canon §5), meme si le commit de l'hote l'est (canon §3).
+    #: La preuve par lot (`lots`) ne le porte donc pas ; `lots_inactifs` le
+    #: nomme.  Liste d'attribution incomplete : aucun lot demande ne peut etre
+    #: prouve actif, un correctif non attribue peut toucher n'importe lequel.
+    lots_demandes = sorted(set(args.lot))
+    lots_inactifs: set[str] = set()
+    if controles is not None:
+        for entree in controles.get("lots_inactifs") or ():
+            if not isinstance(entree, dict):
+                continue
+            lot = str(entree.get("lot") or "")
+            if lot.startswith("#") and lot[1:].isdigit():
+                if lot[1:] in lots_demandes:
+                    lots_inactifs.add(lot[1:])
+        if (controles.get("verdict") == "retard"
+                and not controles.get("lots_complets", True)):
+            lots_inactifs.update(lots_demandes)
+    lots_actifs = [lot for lot in lots_demandes if lot not in lots_inactifs]
 
     etat_dir = Path(args.etat_dir)
     chemin = etat_dir / ("actif-%s.json" % sha[:12])
@@ -770,7 +943,12 @@ def main(argv: list[str] | None = None) -> int:
         #: #4126 : hotes attestes sans preuve de remise, sonde a reprendre
         "non_concluants": {h: p["non_concluant"] for h, p in sorted(preuve.items())
                            if p.get("non_concluant")},
-        "lots": sorted(set(args.lot)),
+        "lots": lots_actifs,
+        #: #9623 : la demande et l'exclusion restent lisibles separement ; un
+        #: consommateur qui exige une preuve par lot ne voit que `lots`.
+        "lots_demandes": lots_demandes,
+        "lots_inactifs": sorted(lots_inactifs,
+                                key=lambda lot: int(lot) if lot.isdigit() else 0),
         "rapporteurs": sorted(set(args.rapporteur)),
         "notifies": notifies,
         #: emissions en cours : cle ecrite AVANT l'envoi, pour reconcilier
@@ -778,6 +956,10 @@ def main(argv: list[str] | None = None) -> int:
         "emissions": emissions,
         "cloture": "aucune : verification apres deploiement par le rapporteur",
     }
+    if controles is not None:
+        #: #9623 : preuve que les copies root de l'adaptateur VM suivent (ou
+        #: non) le commit deploye ; absente d'un ancien journal.
+        attestation["controles_vm"] = controles
     if args.sans_retour:
         #: #4616 : sequence menee avec --sans-retour (migration non additive)
         attestation["retour_automatique"] = RETOUR_DESACTIVE

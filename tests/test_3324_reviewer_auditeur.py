@@ -56,7 +56,7 @@ class ReviewerAuditorTest(PgTestCase):
         self._qa(lot)
 
         proc = self.mesh("work", "reviewer", str(lot["id"]), "relecteur",
-                         "--actor", "auditeur", env=self._env())
+                         "--actor", "auditeur", env=self._env(AGENT_MAIL_NAME="auditeur"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("reviewer relecteur", proc.stdout)
         self.assertEqual(work.get(self.db, lot["id"])["reviewer"], "relecteur")
@@ -64,7 +64,7 @@ class ReviewerAuditorTest(PgTestCase):
         self.assertTrue(any("reviewer relecteur designated" in n for n in notes), notes)
 
         proc = self.mesh("work", "reviewer", str(lot["id"]), "--remove",
-                         "--actor", "auditeur", env=self._env())
+                         "--actor", "auditeur", env=self._env(AGENT_MAIL_NAME="auditeur"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("designation removed", proc.stdout)
         self.assertEqual(work.get(self.db, lot["id"])["reviewer"], "")
@@ -133,7 +133,7 @@ class ReviewerAuditorTest(PgTestCase):
 
         proc = self.mesh("work", "move", str(lot["id"]), "qa",
                          "--reviewer", "relecteur", "--actor", "auditeur",
-                         env=self._env())
+                         env=self._env(AGENT_MAIL_NAME="auditeur"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(work.get(self.db, lot["id"])["reviewer"], "relecteur")
 

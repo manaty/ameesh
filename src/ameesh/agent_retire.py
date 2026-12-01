@@ -23,7 +23,7 @@ bail vivant, un lot ouvert assigné ou réservé comme exécutant externe, ou un
 veille `ameesh watch` qui lui écrit : l'agent les rend d'abord.
 `watch.SENDER` (« veille ») reste une identité
 d'émission système, comme « ameesh » : les veilles et les réveils émettent
-toujours sous ce nom, retiré ou non (#3342). Les unités héritées
+toujours sous ce nom, arrêté, retiré ou non (#3342, #9621). Les unités héritées
 `ameesh-veille-<agent>` (L121) de l'hôte émettent elles aussi sous ce nom ;
 elles sont nommées en avertissement, sans refus : leur sort relève d'une autre
 décision.

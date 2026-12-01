@@ -636,6 +636,19 @@ class VerificateursTest(unittest.TestCase):
                                            "staging": "obs-staging-deployed"}),
                    two))
 
+    def test_cloture_refusee_sans_la_preuve_par_lot(self):
+        """#9623 (3) : une attestation qui exclut le lot (copie root ancienne)
+        ne produit pas d'observation `deployed` ; la cloture est refusee, puis
+        permise quand la preuve suivante porte le lot."""
+        missing = tuple(observation for observation in OBSERVATIONS
+                        if observation["id"] != "obs-staging-deployed")
+        self.assertRefusal(
+            "evidence-missing",
+            verify(command_for("merged_and_staging_deployed"),
+                   full_snapshot(observations=missing)))
+        self.assertTrue(verify(command_for("merged_and_staging_deployed"),
+                               full_snapshot()).accepted)
+
     def test_reparation_refuse_un_blocage_remplace_par_un_go(self):
         """N1 #1924 : le ok du relecteur leve son propre blocage (plus de
         reparation) ; la fixture nommee rouvre la reparation sur un blocage
