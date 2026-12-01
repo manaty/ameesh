@@ -974,14 +974,18 @@ class Operations(interface.Operations):
         return rows[0]
 
     def recent_balance(self, *, provider, account, within_s) -> bool:
+        # #9644 : `coalesce(account, '')` est l'expression de la série (NULL et
+        # '' sont le compte par défaut, comme `balance_series`) ; elle permet à
+        # `provider_balances_account_time_idx` de rendre la réponse sans lire
+        # l'historique du fournisseur.
         rows = self.db.query(
             """
             SELECT 1 AS found FROM provider_balances
-             WHERE provider = %s AND account IS NOT DISTINCT FROM %s
+             WHERE provider = %s AND coalesce(account, '') = %s
                AND observed_at > now() - make_interval(secs => %s)
              LIMIT 1
             """,
-            (provider, account, float(within_s)),
+            (provider, account or "", float(within_s)),
         )
         return bool(rows)
 
@@ -989,7 +993,7 @@ class Operations(interface.Operations):
         filtre = " AND provider = %s" if provider else ""
         extra = [provider] if provider else []
         if account:
-            filtre += " AND account = %s"
+            filtre += " AND coalesce(account, '') = %s"
             extra.append(account)
         # #3923 : plus de DISTINCT ON sur tout l'historique (un tri de ~3 000
         # lignes à chaque lecture, 211 ms mesurés) ; la fenêtre se lit
@@ -999,31 +1003,57 @@ class Operations(interface.Operations):
         # fenêtre — une série entièrement couverte n'a rien à ajouter, et
         # l'ancienne lecture hashait tout l'historique à chaque appel (111 000 s
         # cumulées sur 1,68 M d'appels) pour un résultat vide.
-        params: list = [float(since_s)] + extra + extra + [float(since_s)] + [float(since_s)]
+        # #9644 : les séries sont énumérées par saut d'index (CTE récursive sur
+        # `provider, currency, coalesce(account,'')`, l'ordre de
+        # `provider_balances_series_idx`) au lieu d'un `SELECT DISTINCT` qui
+        # relisait tout l'historique ; une sonde par série rend ensuite
+        # l'antérieur. Mêmes lignes, même ordre.
+        params: list = [float(since_s)] + extra + extra + extra
         return _sans_compte_nul(self.db.query(
             """
-            SELECT provider, currency, total::float8 AS total, granted::float8 AS granted,
-                   topped_up::float8 AS topped_up, available, account,
+            WITH RECURSIVE cutoff AS (
+                SELECT now() - make_interval(secs => %s) AS at
+            ), series(provider, currency, account) AS (
+                (SELECT pb.provider, pb.currency, coalesce(pb.account, '')
+                   FROM provider_balances pb
+                  WHERE true""" + filtre + """
+                  ORDER BY pb.provider, pb.currency, coalesce(pb.account, '')
+                  LIMIT 1)
+                UNION ALL
+                SELECT n.provider, n.currency, n.account
+                  FROM series s
+                  CROSS JOIN LATERAL (
+                    SELECT pb.provider, pb.currency,
+                           coalesce(pb.account, '') AS account
+                      FROM provider_balances pb
+                     WHERE (pb.provider, pb.currency, coalesce(pb.account, ''))
+                           > (s.provider, s.currency, s.account)""" + filtre + """
+                     ORDER BY pb.provider, pb.currency, coalesce(pb.account, '')
+                     LIMIT 1) n
+                 WHERE s.provider IS NOT NULL)
+            SELECT provider, currency, total::float8 AS total,
+                   granted::float8 AS granted, topped_up::float8 AS topped_up,
+                   available, account,
                    extract(epoch from observed_at)::float8 AS observed_ts
               FROM (
                 SELECT provider, currency, total, granted, topped_up, available,
                        account, observed_at, id
-                  FROM provider_balances
-                 WHERE observed_at >= now() - make_interval(secs => %s)""" + filtre + """
+                  FROM provider_balances, cutoff
+                 WHERE observed_at >= cutoff.at""" + filtre + """
                 UNION ALL
                 SELECT last.provider, last.currency, last.total, last.granted,
                        last.topped_up, last.available, last.account,
                        last.observed_at, last.id
-                  FROM (SELECT DISTINCT provider, currency, account
-                          FROM provider_balances
-                         WHERE true""" + filtre + """
-                           AND observed_at < now() - make_interval(secs => %s)) s
+                  FROM series s, cutoff
                   CROSS JOIN LATERAL (
-                    SELECT pb.* FROM provider_balances pb
+                    SELECT pb.provider, pb.currency, pb.total, pb.granted,
+                           pb.topped_up, pb.available, pb.account,
+                           pb.observed_at, pb.id
+                      FROM provider_balances pb
                      WHERE pb.provider = s.provider
                        AND pb.currency = s.currency
-                       AND pb.account IS NOT DISTINCT FROM s.account
-                       AND pb.observed_at < now() - make_interval(secs => %s)
+                       AND coalesce(pb.account, '') = s.account
+                       AND pb.observed_at < cutoff.at
                      ORDER BY pb.observed_at DESC, pb.id DESC
                      LIMIT 1) last
               ) u

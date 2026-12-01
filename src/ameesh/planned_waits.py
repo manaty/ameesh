@@ -903,6 +903,10 @@ def human_waits(db, item_ids=None, *, cfg=None, now=None,
             "SELECT DISTINCT e.work_item_id FROM work_item_events e"
             "  JOIN work_items w ON w.id = e.work_item_id"
             " WHERE w.state <> ALL(%s::text[])"
+            # #9644 : même clause que le prédicat de
+            # `work_item_events_hold_idx` (plus large que `hold:`, qui filtre
+            # toujours) : la lecture part des seules notes hold/levée.
+            "   AND e.note ~* '^[^[:alnum:]]*(?:un)?hold'"
             "   AND e.note ~* '^[[:space:]]*hold:'"
             "   AND e.created_at <= now() - make_interval(hours => %s)",
             (list(lifecycle.COMPLETED), HUMAN_WAIT_BLOCK_HOURS))

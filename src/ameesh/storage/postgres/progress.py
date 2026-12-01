@@ -157,6 +157,11 @@ class Progress(interface.Progress):
             # planned_waits, ARE) : le texte des notes ordinaires (des
             # mégaoctets sur une liste de lots) n'est ni lu ni transféré. La
             # ligne à note l'emporte sur la transition de même id.
+            # #9644 : la même clause que le prédicat de
+            # `work_item_events_hold_idx` rend l'index partiel utilisable ;
+            # elle est plus large que les motifs exacts (toute ponctuation
+            # initiale), qui filtrent toujours, et ne peut donc pas manquer
+            # une note retenue.
             where = " OR ".join(["btrim(note, %s) ~* %s"] * len(wanted))
             note_params = tuple(value for pattern in wanted
                                 for value in (interface.HOLD_NOTE_WHITESPACE, pattern))
@@ -166,7 +171,9 @@ class Progress(interface.Progress):
                         "       extract(epoch from created_at)::float8 AS created_ts"
                         "  FROM work_item_events"
                         " WHERE work_item_id = ANY(%%s::bigint[])"
-                        "   AND note IS NOT NULL AND (%s)"
+                        "   AND note IS NOT NULL"
+                        "   AND note ~* '^[^[:alnum:]]*(?:un)?hold'"
+                        "   AND (%s)"
                         " ORDER BY id" % where,
                         (page,) + note_params):
                     merged[(int(ev["work_item_id"]), int(ev["id"]))] = ev
