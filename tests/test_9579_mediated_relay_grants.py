@@ -77,6 +77,9 @@ class GrantsTest(PgTestCase):
             self.assertEqual((row['tier'], row['responsible'], row['account_name']),
                              ('plan', 'human:alice', 'alice-codex'))
             self.assertEqual(grant.base_url, 'https://relay.example/codex/v1')
+            verified = grants.verify(self.db, grant.turn_token, tier='plan')
+            self.assertEqual((verified.responsible, verified.account_name),
+                             ('human:alice', 'alice-codex'))
             self.db.execute("UPDATE agent_registry SET responsible = 'human:bob' WHERE name = 'builder'")
             with self.assertRaises(relay.TokenError):
                 grants.verify(self.db, grant.turn_token, tier='plan')

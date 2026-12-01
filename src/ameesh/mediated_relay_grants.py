@@ -238,6 +238,8 @@ class VerifiedGrant:
     identity: relay.Identity
     tier: str
     policy_ref: str
+    responsible: str | None = None
+    account_name: str | None = None
 
 
 def verify(db, token, *, tier):
@@ -246,6 +248,7 @@ def verify(db, token, *, tier):
         raise relay.TokenError('invalid mediated relay token')
     rows = db.query('''
         SELECT g.executor_id, g.agent, g.lease_epoch, g.run_ref, g.tier, g.policy_ref,
+               g.responsible, g.account_name,
                e.host, a.lease_owner, extract(epoch from g.expires_at)::float8 AS expires_ts
           FROM mediated_relay_grants g
           JOIN executors e ON e.id = g.executor_id
@@ -262,7 +265,7 @@ def verify(db, token, *, tier):
     return VerifiedGrant(relay.Identity(row['executor_id'], row['host'], row['agent'],
                                         row['lease_owner'], row['lease_epoch'],
                                         turn=row['run_ref'], expires_ts=row['expires_ts']),
-                         row['tier'], row['policy_ref'])
+                         row['tier'], row['policy_ref'], row['responsible'], row['account_name'])
 
 
 def revoke(db, token):
