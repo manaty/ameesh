@@ -25,7 +25,11 @@ Les percentiles sont exacts (`percentile_cont(0.95)`). Le relevé d'hôte et
 son agrégat sont publiés dans la même transaction, mais l'agrégat n'est
 recalculé qu'une fois par période de dix minutes et par journée (`refreshed_at`
 porte l'instant du dernier calcul) : les percentiles ne se fusionnent pas, et
-refaire la passe complète à chaque relevé coûtait 260 ms sur le hub. Les
+refaire la passe complète à chaque relevé coûtait 260 ms sur le hub. Une
+journée est finalisée dès que `refreshed_at` passe minuit (le premier relevé
+du jour suivant, ou le premier relevé après un arrêt du collecteur, reprend
+les journées restées en attente) : un pic juste avant minuit n'est pas perdu ;
+un relevé antidaté rafraîchit toujours sa journée passée. Les
 compteurs de tour et leur agrégat sont publiés sous le même verrou par hôte ;
 l'agrégat de tours reste recalculé à chaque fermeture (une lecture indexée de
 la journée). Rejouer la collecte ne double pas les compteurs. Les agrégats

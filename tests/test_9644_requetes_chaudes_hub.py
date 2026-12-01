@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from datetime import date, timedelta
 from unittest import mock
 
 from ameesh import db as db_mod
@@ -68,6 +69,72 @@ class SizingPeriodTest(PgTestCase):
         fresh = self.db.query(
             "SELECT host_metrics FROM host_resource_daily")[0]
         self.assertEqual(decoded(fresh["host_metrics"])["samples"], 2)
+
+    def _reading_at(self, day, hhmm, cpu):
+        self.db.execute(
+            "INSERT INTO host_resources(host, sampled_at, app_cpu,"
+            " mem_total_bytes, mem_available_bytes)"
+            " VALUES ('h', (%s::date + %s::time) AT TIME ZONE 'UTC', %s, 1000, 400)",
+            (day.isoformat(), hhmm, cpu))
+
+    def _today(self):
+        value = self.db.query(
+            "SELECT (now() AT TIME ZONE 'UTC')::date AS d")[0]["d"]
+        return date.fromisoformat(str(value))
+
+    def _day_metrics(self, day):
+        return decoded(self.db.query(
+            "SELECT host_metrics FROM host_resource_daily"
+            " WHERE host = 'h' AND day = %s::date", (day.isoformat(),))[0]["host_metrics"])
+
+    def test_previous_day_is_finalized_when_the_next_day_starts(self):
+        today = self._today()
+        yesterday = today - timedelta(days=1)
+        self._reading_at(yesterday, "23:40", 1)
+        self.assertTrue(sizing_history._refresh_day(
+            self.db, "h", yesterday.isoformat()))
+        # L'agrégat est resté au dernier calcul de 23:45 : le pic de 23:59
+        # n'y est pas, et aucun relevé de la veille ne viendra plus.
+        self.db.execute("UPDATE host_resource_daily"
+                        " SET refreshed_at = %s::date + time '23:45'",
+                        (yesterday.isoformat(),))
+        self._reading_at(yesterday, "23:59", 9)
+        self._reading_at(today, "00:05", 2)
+        self.assertTrue(sizing_history.refresh_host(
+            self.db, "h", today.isoformat()))
+        old = self._day_metrics(yesterday)
+        self.assertEqual(old["samples"], 2)
+        self.assertEqual(old["app_cpu_max"], 9)
+        self.assertEqual(self._day_metrics(today)["samples"], 1)
+
+    def test_resume_after_days_finalizes_the_last_active_day(self):
+        today = self._today()
+        last = today - timedelta(days=3)
+        self._reading_at(last, "10:00", 1)
+        self.assertTrue(sizing_history._refresh_day(
+            self.db, "h", last.isoformat()))
+        self.db.execute("UPDATE host_resource_daily"
+                        " SET refreshed_at = %s::date + time '10:05'",
+                        (last.isoformat(),))
+        self._reading_at(last, "23:00", 7)
+        self._reading_at(today, "09:00", 2)
+        self.assertTrue(sizing_history.refresh_host(
+            self.db, "h", today.isoformat()))
+        old = self._day_metrics(last)
+        self.assertEqual(old["samples"], 2)
+        self.assertEqual(old["app_cpu_max"], 7)
+        self.assertEqual(self._day_metrics(today)["samples"], 1)
+
+    def test_a_past_day_is_refreshed_for_a_late_reading(self):
+        today = self._today()
+        day = today - timedelta(days=1)
+        self._reading_at(day, "12:00", 1)
+        self.assertTrue(sizing_history._refresh_day(self.db, "h", day.isoformat()))
+        self._reading_at(day, "12:30", 5)   # relevé antidaté
+        self.assertFalse(sizing_history.refresh_host(self.db, "h", day.isoformat()))
+        metrics = self._day_metrics(day)
+        self.assertEqual(metrics["samples"], 2)
+        self.assertEqual(metrics["app_cpu_max"], 5)
 
     def test_turn_refresh_reports_the_new_day(self):
         self.assertTrue(sizing_history.refresh_turns(self.db, "h", "2026-01-01"))
