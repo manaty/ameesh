@@ -4,7 +4,7 @@
 
   ameesh accounts list | use <harness> <account> | auto [harness]
         multiple accounts per provider: active, gauges, override (L30);
-  ameesh action propose|show|list|request|approve|execute|reconcile|retry|replace|cancel
+  ameesh action propose|describe|show|list|request|approve|execute|reconcile|retry|replace|cancel
         gated actions (spec §7);
   ameesh activity <persona> [--since 24h] [--json]   persona activity log (L59);
   ameesh adopt <agent> --session ID --harness claude|codex|deepseek [--account C]
@@ -164,6 +164,8 @@
   ameesh mail returns [--replay] [--agent NAME] [--json]
         #8113: the durable return queue of mail closed at a retirement;
         --replay re-sends notices and the pilot relay, never twice;
+  ameesh mcp actions [--project P]   typed MCP tools per admitted action operation,
+        a front door to the gate (propose, standing approval, execute) (#9650);
   ameesh memory status|consolidate|close <persona>   neutral persona memory (L54);
   ameesh migrate [--dry-run [--json] | --additive-only]
         apply schema migrations; `--dry-run --json` is the stable
@@ -474,6 +476,10 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "module":
         from . import modules
         return modules.main(rest)
+    if command == "mcp" and rest[:1] == ["actions"]:
+        # #9650: typed MCP front door to the action gate
+        from . import mcp_actions
+        return mcp_actions.main(rest[1:])
     if command == "modules":
         # L98 (#4308) : lecture du registre, sans import d'implémentation.
         from .modules import registry

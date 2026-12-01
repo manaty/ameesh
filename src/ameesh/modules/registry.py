@@ -43,6 +43,8 @@ class Module:
     descriptor_sha256: str = ""
     card_ref: str | None = None      # L103 T2: canon_ref of a Pipeline card
     action_connectors: tuple[str, ...] = ()
+    #: #9650: ``(connector, operation)`` pairs with an ``ACTION_SCHEMAS`` entry
+    action_schemas: tuple[tuple[str, str], ...] = ()
     #: #7663: release model names the module provides through ``release_model``.
     release_models: tuple[str, ...] = ()
     #: P1a #7649: logical schema name, declared migrations and schema
@@ -63,6 +65,10 @@ class Module:
                 "requires": list(self.requires)}
         if self.action_connectors:
             result["action_connectors"] = list(self.action_connectors)
+            typed = {}
+            for connector, operation in self.action_schemas:
+                typed.setdefault(connector, []).append(operation)
+            result["action_schemas"] = typed
         if self.release_models:
             result["release_models"] = list(self.release_models)
         return result
@@ -152,10 +158,18 @@ def _describe(name, module, compiled, *, source, version, distribution=None,
                   storage=tuple(compiled["types"]), distribution=distribution,
                   entry_point=entry_point, descriptor_sha256=_digest(compiled),
                   action_connectors=tuple(sorted(getattr(module, "ACTION_CONNECTORS", {}))),
+                  action_schemas=_schema_pairs(name, module),
                   release_models=tuple(sorted(getattr(module, "RELEASE_MODELS", ()) or ())),
                   schema=declaration["schema"],
                   migrations=declaration["migrations"],
                   requires=declaration["requires"])
+
+
+def _schema_pairs(name, module):
+    from .. import action_schemas
+    return tuple(sorted((connector, operation)
+                        for connector, operations in action_schemas.declared(name, module).items()
+                        for operation in operations))
 
 
 def _core_version():
@@ -296,6 +310,9 @@ def _action_declarations(providers):
                     or (name == "git-merge" and module is not _builtin().get("dev"))):
                 raise ValueError("duplicate action connector: %r (module %s)" % (name, provider))
             found[name] = (provider, connector)
+        # #9650: typed operations are checked with the connectors they describe
+        from .. import action_schemas
+        action_schemas.declared(provider, module)
     return found
 
 

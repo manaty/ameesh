@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""ameesh mcp actions — typed front door to the action gate (#9650, manaty/ameesh#6881).
+
+A stdio MCP server (JSON-RPC 2.0, one message per line). It exposes one tool
+per operation admitted for the caller's project (a canon class in
+``action_classes``), named ``<connector>_<operation>`` (``tpk_email_send``).
+A typed operation's input schema is the module's ``ACTION_SCHEMAS`` args
+schema; an untyped one takes ``{target, args}`` and says so.
+
+A call never goes around the gate; it does exactly what
+``action propose``, ``action approve --standing`` and ``action execute`` do:
+
+1. validate the input (refused before anything is recorded);
+2. derive the target from the args (typed) or take it (untyped);
+3. ``actions.propose`` as the caller (``agent:$AGENT_MAIL_NAME``);
+4. ``actions.approve(standing=True)``: no covering standing approval →
+   ``needs_ok`` with the action id and its summary, the action stays
+   ``proposed`` for a human receipt;
+5. ``actions.execute``: ``confirmed``, ``failed`` or ``unknown``.
+
+Declared in an agent card as ``mcp:ameesh-actions`` (the project's
+``.mcp.json`` runs ``ameesh mcp actions``), with the exact tools
+(``mcp__ameesh-actions__tpk_email_send``) in ``enforce`` mode.
+
+  ameesh mcp actions [--project P]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from . import action_schemas, actions, connectors, config as config_mod, db as db_mod
+
+SERVER = "ameesh-actions"
+PROTOCOL = "2025-06-18"
+
+
+class Gate:
+    """The project, caller and database the tools act for."""
+
+    def __init__(self, db, project, proposer, *, connector=None, policy=None):
+        self.db = db
+        self.project = project
+        self.proposer = proposer
+        self.connector = connector or (lambda name: connectors.get(name))
+        self.policy = policy
+
+    def operations(self):
+        """Admitted operations by tool name; a colliding or too long name is dropped."""
+        rows = action_schemas.admitted(self.db, self.project)
+        counts = {}
+        for row in rows:
+            counts[row["tool"]] = counts.get(row["tool"], 0) + 1
+        tools = {}
+        for row in rows:
+            name = row["tool"]
+            if counts[name] > 1 or len(name) > action_schemas.TOOL_NAME_MAX:
+                print("ameesh mcp actions: %s/%s not exposed (tool name %s %s)" % (
+                    row["connector"], row["operation"], name,
+                    "collides" if counts[name] > 1 else "too long"), file=sys.stderr)
+                continue
+            tools[name] = row
+        return tools
+
+    def tools(self):
+        listed = []
+        for name, row in sorted(self.operations().items()):
+            schema = row["schema"]
+            head = "%s %s (class %s, project %s)" % (row["connector"], row["operation"],
+                                                    row["class"], self.project)
+            if schema is None:
+                listed.append({"name": name,
+                               "description": "%s. UNTYPED: the module declares no schema; "
+                                              "give the target and the args." % head,
+                               "inputSchema": action_schemas.UNTYPED_INPUT})
+            else:
+                listed.append({"name": name,
+                               "description": "%s. %s Target: %s." % (
+                                   head, schema["description"], schema["target"]),
+                               "inputSchema": schema["args"]})
+        return listed
+
+    def call(self, name, arguments):
+        """The gate's answer for one tool call (a dict with a ``status``)."""
+        row = self.operations().get(name)
+        if row is None:
+            return {"status": "refused", "code": "unknown_tool",
+                    "reason": "no admitted operation %r for project %s" % (name, self.project)}
+        if arguments is None:
+            arguments = {}
+        try:
+            if not isinstance(arguments, dict):
+                raise action_schemas.InvalidArgs(["input: object expected"])
+            if row["schema"] is None:
+                args, target = action_schemas.validate_untyped(arguments)
+            else:
+                args, target = action_schemas.validate(row["schema"], arguments)
+        except action_schemas.InvalidArgs as exc:
+            return {"status": "refused", "code": actions.INVALID, "errors": exc.errors,
+                    "reason": "invalid args, nothing recorded"}
+        try:
+            connector = self.connector(row["connector"])
+            action = actions.propose(self.db, connector, project=self.project,
+                                     operation=row["operation"], args=args, target=target,
+                                     proposed_by=self.proposer)
+        except actions.ActionError as exc:
+            return {"status": "refused", "code": exc.code, "reason": exc.reason}
+        except connectors.ConnectorError as exc:
+            return {"status": "refused", "code": actions.CONNECTOR, "reason": str(exc)}
+        action_id = action["action_id"]
+        try:
+            actions.approve(self.db, action_id, None, standing=True, policy=self.policy,
+                            by=self.proposer)
+        except actions.ActionError as exc:
+            if exc.code != actions.NO_COVER:
+                return {"status": "refused", "code": exc.code, "reason": exc.reason,
+                        "action_id": action_id, "state": action["state"]}
+            return {"status": "needs_ok", "action_id": action_id, "state": "proposed",
+                    "class": action["class"], "target": target,
+                    "summary": actions.summary(action),
+                    "next": "a human approves it: ameesh action request %s "
+                            "--approver human:<id>" % action_id}
+        try:
+            result = actions.execute(self.db, action_id, connector, policy=self.policy,
+                                     by=self.proposer)
+        except actions.ActionError as exc:
+            current = actions.get(self.db, action_id) or action
+            return {"status": "refused", "code": exc.code, "reason": exc.reason,
+                    "action_id": action_id, "state": current["state"]}
+        return {"status": result["state"], "action_id": action_id,
+                "state": result["state"], "attempt": result.get("attempt"),
+                "external_ref": result.get("external_ref"),
+                "detail": result.get("detail") or ""}
+
+
+def _result(answer):
+    return {"content": [{"type": "text",
+                         "text": json.dumps(answer, ensure_ascii=False, sort_keys=True)}],
+            "structuredContent": answer,
+            "isError": answer["status"] not in ("confirmed", "needs_ok")}
+
+
+def handle(gate, message):
+    """One JSON-RPC message → its response (None for a notification)."""
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "invalid request"}}
+    method = message.get("method")
+    if "id" not in message:
+        return None  # notifications (initialized, cancelled): nothing to answer
+    ident = message["id"]
+    params = message.get("params") or {}
+
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": ident, "result": result}
+
+    if method == "initialize":
+        version = params.get("protocolVersion") if isinstance(params, dict) else None
+        from . import version as ameesh_version
+        return ok({"protocolVersion": version if isinstance(version, str) else PROTOCOL,
+                   "capabilities": {"tools": {"listChanged": False}},
+                   "serverInfo": {"name": SERVER, "version": ameesh_version()}})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": gate.tools()})
+    if method == "tools/call":
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            return {"jsonrpc": "2.0", "id": ident,
+                    "error": {"code": -32602, "message": "tools/call: name expected"}}
+        return ok(_result(gate.call(params["name"], params.get("arguments"))))
+    return {"jsonrpc": "2.0", "id": ident,
+            "error": {"code": -32601, "message": "method not found: %s" % (method,)}}
+
+
+def serve(gate, reader, writer):
+    for line in reader:
+        if not line.strip():
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            response = {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32700, "message": "parse error"}}
+        else:
+            try:
+                response = handle(gate, message)
+            except (db_mod.DbError, actions.ActionError, connectors.ConnectorError,
+                    ValueError, OSError) as exc:
+                response = {"jsonrpc": "2.0", "id": message.get("id"),
+                            "error": {"code": -32603, "message": str(exc)}}
+        if response is not None:
+            writer.write(json.dumps(response, ensure_ascii=False) + "\n")
+            writer.flush()
+
+
+def caller_project(cfg, db, explicit=None):
+    """``--project``, else ``AMEESH_PROJECT``, else the caller's primary project."""
+    if explicit:
+        return explicit
+    if cfg.project:
+        return cfg.project
+    name = os.environ.get("AGENT_MAIL_NAME")
+    if name:
+        from . import projects
+        rows = db.query("SELECT * FROM agent_registry WHERE name = %s", (name,))
+        if rows:
+            names = projects.agent_projects(rows[0])
+            if names:
+                return names[0]
+    return None
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="ameesh mcp actions",
+                                     description="typed MCP front door to the action gate")
+    parser.add_argument("--project", default=None,
+                        help="project (default AMEESH_PROJECT, else the caller's)")
+    args = parser.parse_args(argv)
+    name = os.environ.get("AGENT_MAIL_NAME")
+    if not name:
+        print("ameesh mcp actions: AGENT_MAIL_NAME is required (the proposer)",
+              file=sys.stderr)
+        return 2
+    cfg = config_mod.load()
+    db = db_mod.open_db(cfg)
+    try:
+        project = caller_project(cfg, db, args.project)
+        if not project:
+            print("ameesh mcp actions: no project (--project or AMEESH_PROJECT)",
+                  file=sys.stderr)
+            return 2
+        serve(Gate(db, project, "agent:%s" % name), sys.stdin, sys.stdout)
+    finally:
+        db.close()
+    return 0

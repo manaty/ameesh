@@ -5,6 +5,9 @@
                         [--args JSON | --args-file F] [--class C] [--amount N --currency EUR]
                         [--work-item ID] [--approver human:ID]… [--policy-version V]
                         [--receipt-class C]… [--by agent:ID] [--json]
+  ameesh action describe [<connector> [<operation>]] [--project P] [--json]
+        #9650: operations admitted for the project (canon class), with the
+        module's args schema, target pattern and class, or flagged untyped
   ameesh action show <id> [--json]          action, attempts, log
   ameesh action list [--state S] [--project P] [--limit N] [--json]
   ameesh action journal [--since 7d] [--until ISO] [--json]
@@ -189,6 +192,45 @@ def cmd_propose(cfg: Config, args: argparse.Namespace) -> int:
         action.get("target") or "—", action["class"],
         "receipt required" if action["requires_receipt"] else "no receipt"))
     print("digest: %s" % action["digest"])
+    return 0
+
+
+def cmd_describe(cfg: Config, args: argparse.Namespace) -> int:
+    from . import action_schemas, mcp_actions
+    db = _open(cfg)
+    try:
+        project = mcp_actions.caller_project(cfg, db, args.project)
+        if not project:
+            print("error: no project (--project or AMEESH_PROJECT)", file=sys.stderr)
+            return 2
+        rows = [row for row in action_schemas.admitted(db, project)
+                if args.connector in (None, row["connector"])
+                and args.operation in (None, row["operation"])]
+    finally:
+        db.close()
+    described = [action_schemas.describe_row(row) for row in rows]
+    if args.json:
+        _dump({"project": project, "operations": described})
+        return 0 if described or args.connector is None else 1
+    if not described:
+        print("no admitted operation%s for project %s" % (
+            "" if args.connector is None else " matching %s%s" % (
+                args.connector, "" if args.operation is None else " " + args.operation),
+            project), file=sys.stderr if args.connector else sys.stdout)
+        return 0 if args.connector is None else 1
+    for row in described:
+        print("%s %s  class %s  tool %s" % (row["connector"], row["operation"],
+                                           row["class"], row["tool"]))
+        if not row["typed"]:
+            print("  untyped: --target and free-form --args")
+            continue
+        if row["module_class"] != row["class"]:
+            print("  module class %s, canon class %s applies" % (row["module_class"],
+                                                                 row["class"]))
+        print("  %s" % row["description"])
+        print("  target: %s" % row["target"])
+        print("  args: %s" % json.dumps(row["args_schema"], ensure_ascii=False,
+                                         sort_keys=True))
     return 0
 
 
@@ -1139,6 +1181,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     _connector_options(p)
     p.set_defaults(func=cmd_propose)
+
+    p = act.add_parser("describe", help="typed operations admitted for a project (#9650)")
+    p.add_argument("connector", nargs="?", default=None)
+    p.add_argument("operation", nargs="?", default=None)
+    p.add_argument("--project", default=None,
+                   help="project (default AMEESH_PROJECT, else the caller's)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_describe)
 
     p = act.add_parser("show")
     p.add_argument("id")
