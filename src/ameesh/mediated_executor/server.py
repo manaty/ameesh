@@ -778,6 +778,7 @@ def _parse(argv) -> argparse.Namespace:
     p.add_argument("--tls-key")
     p.add_argument("--allow-plain", action="store_true")
     p.add_argument("--no-relay", action="store_true")
+    p.add_argument("--relay-selection-config", default="")
     p.add_argument("--canon-sync", type=float, default=60.0)
     p.add_argument("--work-repos", default="")
     p.add_argument("--work-cache", default="")
@@ -810,6 +811,41 @@ def build(cfg, auth: ExecutorAuth, *, mesh: str, pool_size: int = 8,
     hub.start()
     return ExecApp(dispatcher, auth, hub, mesh=mesh, policy=policy, server_url=server_url,
                    rate_per_minute=rate_per_minute, extra_routes=extra_routes)
+
+
+def configure_relay_selection(app, path):
+    """Install opt-in, server-owned relay policy from a JSON configuration."""
+    from .. import mediated_relay_grants as grants
+    from .. import relay as relay_mod
+    from ..mediated_relay_policy import Policy
+    with open(path, encoding="utf-8") as source:
+        raw = json.load(source)
+    if not isinstance(raw, dict) or set(raw) != {"policies", "base_urls", "has_deepseek_harness"}:
+        raise ValueError("invalid relay selection configuration")
+    policies, urls, capability = raw["policies"], raw["base_urls"], raw["has_deepseek_harness"]
+    if (not isinstance(policies, dict) or not policies or not isinstance(urls, dict)
+            or not isinstance(capability, bool)):
+        raise ValueError("invalid relay selection configuration")
+    compiled = {}
+    for mesh, value in policies.items():
+        if (not isinstance(mesh, str) or not mesh or not isinstance(value, dict)
+                or set(value) != {"ref", "order", "allow_paid_fallback"}
+                or not isinstance(value["order"], list)):
+            raise ValueError("invalid mesh policy")
+        compiled[mesh] = Policy(value["ref"], tuple(value["order"]), value["allow_paid_fallback"])
+    if set(urls) - {"deepseek", "api_key"}:
+        raise ValueError("invalid relay tier URL")
+    for url in urls.values():
+        if not isinstance(url, str):
+            raise ValueError("invalid relay URL")
+        relay_mod.check_upstream(url)
+    for policy in compiled.values():
+        for tier in policy.order:
+            if tier != "plan" and tier not in urls:
+                raise ValueError("missing relay tier URL")
+    app.relay_admission = grants.admission_for_pool(app.pool, policies=compiled)
+    app.relay_finalize = grants.finalizer_for_pool(app.pool, policies=compiled,
+        base_urls=urls, has_deepseek_harness=capability)
 
 
 def build_relay(cfg, identity: LockedIdentity, pool: ConnectionPool):
@@ -1018,6 +1054,16 @@ def main(argv=None) -> int:
                   " --auth-file), ou --no-relay", file=sys.stderr)
             return 2
         app.extra_routes["llm"] = build_relay(cfg, auth, app.pool)
+    if args.relay_selection_config:
+        if args.no_relay or not isinstance(auth, LockedIdentity):
+            print("ameesh serve : sélection relais exige relais et identité L110", file=sys.stderr)
+            return 2
+        try:
+            configure_relay_selection(app, args.relay_selection_config)
+        except (OSError, ValueError, TypeError) as exc:
+            print("ameesh serve : configuration de sélection relais invalide (%s)" % type(exc).__name__,
+                  file=sys.stderr)
+            return 2
     if args.work_repos:
         from . import work_repo
         try:

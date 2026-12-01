@@ -114,3 +114,20 @@ class SelectionAdmissionTest(unittest.TestCase):
         data['auth_json'] = 'secret'
         self.assertEqual(app.handle('POST', '/api/exec/v1/relay-selection', headers,
                                     json.dumps(data).encode()).status, 400)
+
+class SelectionConfigurationTest(unittest.TestCase):
+    def test_explicit_config_installs_callbacks_and_rejects_unsafe_urls(self):
+        from ameesh.mediated_executor.server import configure_relay_selection
+        app = mock.Mock()
+        config = {'policies': {'mesh': {'ref': 'p', 'order': ['plan', 'deepseek'],
+                                        'allow_paid_fallback': False}},
+                  'base_urls': {'deepseek': 'https://relay.example'},
+                  'has_deepseek_harness': True}
+        with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(config))):
+            configure_relay_selection(app, 'config')
+        self.assertTrue(callable(app.relay_admission))
+        self.assertTrue(callable(app.relay_finalize))
+        config['base_urls']['deepseek'] = 'https://user:secret@relay.example'
+        with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(config))):
+            with self.assertRaises(ValueError):
+                configure_relay_selection(app, 'config')
