@@ -963,42 +963,35 @@ def _heads_on_merge(db, lot: int, merged: str, repo: Optional[str] = None) -> li
     return heads
 
 
-def _ancestor_or_equal(repo: Optional[str], ancestor: str, descendant: str) -> Optional[bool]:
-    """`ancestor` est-il `descendant` ou l'un de ses ancêtres, dans `repo` ?
+def _entered_in_candidates(db, item: dict, merged: str, frozen: str,
+                           repo: Optional[str] = None) -> bool:
+    """Le gel `frozen` est-il **entré tel quel** dans le commit `merged` ?
 
-    L'égalité exacte ne demande aucun dépôt. L'ancêtre, lui, est une preuve
-    Git : `None` quand elle est impossible (dépôt absent, commit illisible),
-    jamais `False` par défaut — un doute ne dispense de rien (§8)."""
-    if not ancestor or not descendant:
-        return None
-    if plan_git.same_commit(ancestor, descendant):
-        return True
-    if not repo:
-        return None
-    try:
-        return plan_git._is_ancestor_checked(str(repo), str(ancestor), str(descendant))
-    except Exception:  # noqa: BLE001 - preuve impossible : pas de dispense
-        return None
-
-
-def _ancestor_in_candidates(db, item: dict, ancestor: str, descendant: str,
-                            repo: Optional[str] = None) -> bool:
-    """La preuve d'ancêtre, dans le dépôt nommé ou les dépôts candidats du lot.
+    Preuve de contenu, jamais d'ascendance seule (B1/P1 cx1/dev1 #2585) :
+    l'égalité exacte, ou `_entered` — le delta net du commit fusionné depuis
+    son premier parent a le même patch-id que le delta du gel depuis sa base
+    (`_entered`). Un gel A validé, puis C poussé sur A sans regel et fusionné,
+    a un delta A+C : `_entered` est faux et la relecture reste due. Une
+    résolution de fusion qui ajoute du contenu est refusée de même.
 
     `catch_up` ne reçoit pas de dépôt : il vérifie seulement qu'un candidat
     existe sur l'hôte (`_host_holds_lot_repo`) puis laisse `class_at_merge`
-    résoudre le clone. La preuve de quorum suit la même résolution, sinon la
-    tête gelée d'une composition (jamais égale au commit fusionné) ne serait
-    jamais prouvée à distance. Un dépôt explicite reste autoritaire, comme
-    pour `_heads_on_merge`."""
-    if _ancestor_or_equal(repo, ancestor, descendant):
+    résoudre le clone. La preuve de contenu suit la même résolution, sinon la
+    tête gelée d'une composition ne serait jamais prouvée à distance. Un
+    dépôt explicite reste autoritaire (aucun repli), comme pour
+    `_heads_on_merge`."""
+    if plan_git.same_commit(frozen, merged):
         return True
-    try:
-        candidates = _candidate_repos(db, item, repo or "")
-    except Exception:  # noqa: BLE001 - résolution impossible : pas de dispense
-        return False
-    return any(_ancestor_or_equal(path, ancestor, descendant)
-               for path in candidates)
+    if not frozen or not merged or not repo:
+        candidates = []
+    else:
+        candidates = [repo]
+    if not candidates:
+        try:
+            candidates = _candidate_repos(db, item, repo or "")
+        except Exception:  # noqa: BLE001 - résolution impossible : pas de dispense
+            return False
+    return any(_entered(path, merged, frozen) for path in candidates)
 
 
 def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
@@ -1065,17 +1058,20 @@ def _validated_on_merge(db, item: dict, *, merged: str,
     Le passage en `validated` est écrit quand la porte des avis a atteint son
     quorum sur la **tête gelée** ; il survit à la perte des jalons `verdict`
     (#9565) et le repos des jalons `merged` (#9587) ne le rouvre pas. La
-    preuve vaut si le gel que la porte a validé est **ancêtre du commit
-    fusionné** (ou égal) : une composition empile le gel sous un commit dont
-    le delta net n'est pas le sien, et `_entered` ne peut pas le prouver ; le
-    gel inclus dans la fusion est alors la preuve de contenu.
+    preuve vaut si le gel que la porte a validé est **entré tel quel** dans le
+    commit fusionné — commit égal, ou même delta net (`_entered`, B1/P1
+    #2585) : une simple ascendance ne suffit jamais (une tête C poussée après
+    le gel et fusionnée a A pour ancêtre, jamais pour contenu relu).
 
     Deux gardes de temps : le passage `validated` doit précéder le jalon
     `merged` (une note d'entretien post-fusion écrit `validated` sans quorum,
-    #8396), et aucun gel **postérieur** entré dans la fusion ne doit exister
-    (un regel a changé la tête ; la validation de l'ancienne ne couvre pas la
-    nouvelle). La preuve ne remplace jamais une famille désignée : l'appelant
-    l'écarte pour une mission #6990, qui attend un avis nommé.
+    #8396) ; et **tout gel postérieur au passage, jusqu'à la fusion**, rend la
+    preuve caduque — un regel a changé la tête, et douter ne dispense jamais
+    (§8). Un gel postérieur à la fusion (correctif) ne compte pas : il n'est
+    pas entré dans ce commit.
+
+    La preuve ne remplace jamais une famille désignée : l'appelant l'écarte
+    pour une mission #6990, qui attend un avis nommé.
 
     Rend `{freeze, at_ts, source, how}` ou `None` ; ne lève jamais."""
     if not merged or not item:
@@ -1106,15 +1102,14 @@ def _validated_on_merge(db, item: dict, *, merged: str,
         if not frozen_sha:
             continue
         after = [row for row in freezes
-                 if float(row.get("at_ts") or 0.0) > at
+                 if at < float(row.get("at_ts") or 0.0) <= merged_at
                  and not plan_git.same_commit(row.get("sha"), frozen_sha)]
-        if any(_ancestor_in_candidates(db, item, str(row.get("sha") or ""),
-                                       merged, repo) for row in after):
-            continue                       # un regel est entré : preuve caduque
+        if after:
+            continue          # un regel a changé la tête : preuve caduque
         how = ("equal" if plan_git.same_commit(frozen_sha, merged)
-               else "ancestor")
-        if how == "equal" or _ancestor_in_candidates(db, item, frozen_sha,
-                                                     merged, repo):
+               else "entered")
+        if how == "equal" or _entered_in_candidates(db, item, merged,
+                                                    frozen_sha, repo):
             return {"freeze": frozen_sha, "at_ts": at,
                     "source": str(event.get("source") or ""), "how": how}
     return None

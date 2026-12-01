@@ -4,16 +4,17 @@
 Les verdicts d'un lot peuvent manquer (restauration #9565) alors que la porte
 des avis l'a bien passé `validated` sur sa tête gelée avant la fusion. Le
 repos des jalons `merged` (#9587) rouvrait alors des `REVUE #N` sans objet.
-La preuve vaut si le gel validé est ancêtre du commit fusionné (ou égal) :
-une composition empile le gel sous un commit dont le delta net n'est pas le
-sien, donc `_entered` ne peut pas la lire. Le journal du mesh
+La preuve vaut si le gel validé est **entré tel quel** dans le commit
+fusionné — commit égal, ou même delta net (`_entered`) : une simple
+ascendance ne suffit jamais (B1/P1 #2585, une tête C poussée après le gel a
+A pour ancêtre sans l'avoir fait relire). Le journal du mesh
 (`ameesh_events`, append-only) garde la transition quand le journal du lot a
 été réécrit par une restauration.
 
 Témoins : `catch_up` n'ouvre rien sur un lot validé avant sa fusion sans
 verdict ; la preuve survit au vidage du journal du lot ; un `validated` écrit
-après la fusion, un regel entré dans la fusion et une relecture à deux avis
-(#2374) ne sont pas dispensés.
+après la fusion, une tête poussée après le gel sans regel, un regel
+postérieur et une relecture à deux avis (#2374) ne sont pas dispensés.
 """
 from __future__ import annotations
 
@@ -166,6 +167,21 @@ class ValidatedQuorumDbTest(PgTestCase):
         """#8396 : une note d'entretien post-fusion écrit `validated`."""
         self.merge_branch()
         self.validated()
+        out = self.catch_up()
+        self.assertEqual(out["opened"], 1, out)
+        self.assertEqual(len(self.reviews()), 1)
+
+    def test_une_tete_poussee_apres_le_gel_ne_dispense_pas(self):
+        """B1/P1 #2585 : A validé, C = A + X poussé sans regel puis fusionné.
+
+        A est ancêtre du commit fusionné, jamais son delta : `_entered` est
+        faux et la relecture reste due. C'est le témoin refusé à la revue du
+        premier gel (#9618)."""
+        self.validated()
+        self._git("checkout", "-q", "lot/9618-A")
+        self.commit("X")                    # poussé, PAS regelé
+        self._git("checkout", "-q", "main")
+        self.merge_branch()
         out = self.catch_up()
         self.assertEqual(out["opened"], 1, out)
         self.assertEqual(len(self.reviews()), 1)
