@@ -47,6 +47,7 @@ import stat
 import subprocess
 import tarfile
 import time
+from datetime import datetime, timezone
 
 #: directory of the archives, under the managed directory of the state
 ARCHIVE_DIR = "worktree-archives"
@@ -83,6 +84,58 @@ def require_offsite_commits(path: str, head: str) -> None:
     such proof.
     """
     raise ArchiveRefused("off-host commit archive destination not configured")
+
+
+def archive_private_origin(path: str, head: str, host: str, agent: str) -> dict:
+    """Push and verify a commit archive on a positively identified private GitHub repo.
+
+    Call only after all removal eligibility checks, never in a dry run. Refuse
+    uncertainty, including URL rewrites that could send a push elsewhere.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head or ""):
+        raise ArchiveRefused("unreadable archive HEAD")
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]+", x or "") for x in (host, agent)):
+        raise ArchiveRefused("archive host or agent is unknown or unsafe")
+    def output(*args):
+        return _git(path, *args).stdout.decode("utf-8", "strict").strip()
+    try:
+        fetch_url = output("remote", "get-url", "origin")
+        push_url = output("remote", "get-url", "--push", "--all", "origin")
+        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", fetch_url)
+        if not match or push_url != fetch_url:
+            raise ArchiveRefused("origin is not an unambiguous GitHub push destination")
+        repo = "/".join(match.groups())
+        proc = subprocess.run(["gh", "api", "repos/" + repo], capture_output=True,
+                              timeout=GIT_TIMEOUT, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+        if proc.returncode or json.loads(proc.stdout).get("private") is not True:
+            raise ArchiveRefused("origin privacy is public or unreadable")
+        current = output("rev-parse", "--verify", "HEAD")
+        if current != head:
+            raise ArchiveRefused("HEAD changed before archive")
+        # A linked worktree shares refs with its repository. Conservatively
+        # refuse if any locally referenced unpushed commit is outside HEAD;
+        # pushing just HEAD cannot preserve that other history.
+        commits = output("rev-list", "--all", "--not", "--remotes").splitlines()
+        for commit in commits:
+            _git(path, "merge-base", "--is-ancestor", commit, head)
+        date = datetime.now(timezone.utc).strftime("%Y%m%d")
+        ref = "refs/archive/%s/%s/%s-%s" % (host, agent, date, head[:12])
+        existing = output("ls-remote", "origin", ref).splitlines()
+        if existing and existing != [head + "\t" + ref]:
+            raise ArchiveRefused("archive ref already points to a different commit")
+        if not existing:
+            _git(path, "push", "origin", "%s:%s" % (head, ref))
+        remote = output("ls-remote", "origin", ref).splitlines()
+        if remote != [head + "\t" + ref]:
+            raise ArchiveRefused("remote archive ref does not match HEAD")
+        if output("rev-parse", "--verify", "HEAD") != head:
+            raise ArchiveRefused("HEAD changed during archive")
+        return {"repository": repo, "ref": ref, "sha": head,
+                "timestamp": datetime.now(timezone.utc).isoformat(), "verified": True}
+    except ArchiveRefused:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError) as exc:
+        raise ArchiveRefused("origin archive verification failed (%s)" % exc) from exc
 
 
 def root_of(state_dir: str, managed_dir: str) -> str:

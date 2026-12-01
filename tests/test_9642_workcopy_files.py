@@ -66,6 +66,25 @@ class LooseFilesTest(unittest.TestCase):
             self.assertEqual(report["entries"], [])
 
 class CommitPreservationTest(unittest.TestCase):
+    def test_remote_archive_refuses_non_private_origin_before_push(self):
+        from ameesh import housekeeping_archive as archive
+        def git(_path, *args, **kwargs):
+            return SimpleNamespace(stdout=b"https://github.com/acme/repo.git\n")
+        with mock.patch.object(archive, "_git", side_effect=git) as calls, \
+             mock.patch.object(archive.subprocess, "run", return_value=SimpleNamespace(
+                 returncode=0, stdout=b'{"private":false}')):
+            with self.assertRaises(archive.ArchiveRefused):
+                archive.archive_private_origin("/tree", "a" * 40, "host", "agent")
+        self.assertFalse(any(call.args[1] == "push" for call in calls.call_args_list))
+
+    def test_remote_archive_refuses_ambiguous_push_destination(self):
+        from ameesh import housekeeping_archive as archive
+        with mock.patch.object(archive, "_git", side_effect=[
+                SimpleNamespace(stdout=b"https://github.com/acme/repo.git\n"),
+                SimpleNamespace(stdout=b"https://github.com/acme/repo.git\nhttps://elsewhere/repo\n")]):
+            with self.assertRaises(archive.ArchiveRefused):
+                archive.archive_private_origin("/tree", "a" * 40, "host", "agent")
+
     def test_squash_integration_is_not_proof_the_original_commit_was_pushed(self):
         from ameesh import housekeeping as hk
         state = {"exists": True, "locked": False, "gitdir": "/repo/.git",
