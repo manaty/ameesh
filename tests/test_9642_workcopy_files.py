@@ -103,6 +103,11 @@ class LooseFilesTest(unittest.TestCase):
             self.assertEqual(report["plan"][0]["path"], scratch)
             self.assertEqual(report["plan"][0]["data"]["first_seen"], 123)
             self.assertEqual(report["entries"], [])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                preview = discovery.discover(None, "host", {}, [root], dry_run=True,
+                                             inventory_only=True)
+            self.assertEqual(preview["plan"][0]["data"]["first_seen"], 123)
+            self.assertEqual(preview["entries"], [])
 
     def test_reused_path_gets_a_new_observation(self):
         with tempfile.TemporaryDirectory() as root:

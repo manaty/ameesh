@@ -161,7 +161,10 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
     # Frequent inventories must not add the same warning on every pass.
     # The plan still shows all current findings; the journal refreshes daily.
     recent = {}
-    if not dry_run and hasattr(store, "latest_by_path"):
+    # A dry run must use the same observation history as an applied pass:
+    # reading the journal has no side effects and is needed to show the true
+    # age of a previously signaled entry.
+    if hasattr(store, "latest_by_path"):
         recent = {row["path"]: row for row in store.latest_by_path(
             host, "workcopy", only_paths_with=("signaled",))}
 
