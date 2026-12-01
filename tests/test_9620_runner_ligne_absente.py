@@ -22,13 +22,20 @@ from ameesh.runner import AgentWorker, Runner
 
 
 class _LeaseLostSpy:
-    """Event `lease_lost` qui journalise son `set()` dans l'ordre des gestes."""
+    """Event `lease_lost` qui journalise son `set()` dans l'ordre des gestes.
 
-    def __init__(self, event, events):
+    `probe` est appelé juste avant le `set()` : c'est le point d'entrelacement
+    où un autre fil peut lire l'état du worker.
+    """
+
+    def __init__(self, event, events, probe=None):
         self._event = event
         self._events = events
+        self._probe = probe
 
     def set(self):
+        if self._probe is not None:
+            self._events.append(("probe", self._probe()))
         self._events.append("lease_lost")
         self._event.set()
 
@@ -123,9 +130,11 @@ class MissingRowParksTest(_WorkerCase):
         self.assertFalse(self.worker._row_missing)
 
     def _assert_renewal_order(self, *, active: bool) -> list:
-        """Le garage vient après `lease_lost` et le signal, jamais avant."""
+        """Le garage est publié avant `lease_lost`, le signal vient ensuite."""
         events = []
-        self.worker.lease_lost = _LeaseLostSpy(self.worker.lease_lost, events)
+        self.worker.lease_lost = _LeaseLostSpy(
+            self.worker.lease_lost, events,
+            probe=lambda: self.worker._row_missing)
         self.worker.stop_group_now = mock.Mock(
             side_effect=lambda *a, **k: events.append("stop"))
         self.worker._close_resident = mock.Mock(
@@ -137,7 +146,11 @@ class MissingRowParksTest(_WorkerCase):
         with mock.patch("ameesh.runner.log",
                         side_effect=lambda msg: events.append("log")):
             self.assertFalse(self.worker.renew())
-        self.assertEqual(events[:3], ["lease_lost", "stop", "log"])
+        # Au point d'entrelacement de `lease_lost.set()`, le garage est déjà
+        # publié : veilleur, battement et boucle du worker ne peuvent pas
+        # sortir sur `lease_lost and not _row_missing`.
+        self.assertEqual(events[0], ("probe", True))
+        self.assertEqual(events[1:4], ["lease_lost", "stop", "log"])
         self.assertTrue(self.worker._row_missing)
         return events
 

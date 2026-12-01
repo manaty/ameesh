@@ -1530,12 +1530,16 @@ class AgentWorker(threading.Thread):
         dès que la ligne revient (restauration d'un dump, réconciliation).
         """
         with getattr(self, "_renew_lock", nullcontext()):
-            premier = not getattr(self, "_row_missing", False)
+            # Revue B (cx2, impl-12) : `_row_missing` peut déjà être publié par
+            # l'appelant avant `lease_lost` (course du renouvellement) ; la
+            # première entrée dans le garage se reconnaît donc à l'absence de
+            # date de début, pas à l'état déjà posé.
+            premier = getattr(self, "_row_missing_since", None) is None
             maintenant = time.monotonic()
             self._row_missing = True
             self.lease_deadline = 0.0
             self.lease_held_until = 0.0
-            if getattr(self, "_row_missing_since", None) is None:
+            if premier:
                 self._row_missing_since = maintenant
             if (premier or maintenant - getattr(self, "_row_missing_log_at", 0.0)
                     >= self.ROW_MISSING_LOG_S):
@@ -1713,13 +1717,15 @@ class AgentWorker(threading.Thread):
             except db_mod.DbError:
                 ligne = object()  # lecture impossible : traiter comme bail perdu
             if ligne is None:
-                # Revue B (cx2) : l'ordre de perte du bail prime sur le
-                # garage. `lease_lost` d'abord (sans E/S), SIGKILL aussitôt
-                # (`stop_group_now` arme le latch si le harnais n'est pas
-                # publié), puis seulement le garage — dont le journal et la
-                # fermeture du résident sont bloquants : les faire avant le
-                # signal laisserait un harnais sans bail vivant pendant qu'un
-                # remplaçant réclame déjà.
+                # Revues B (cx2, impl-12) : publier l'état « ligne absente »
+                # AVANT `lease_lost` (écriture mémoire, sans E/S), sinon les
+                # lecteurs `lease_lost and not _row_missing` — veilleur,
+                # battement, boucle du worker — peuvent sortir pendant
+                # `stop_group_now` et perdre le garage. Puis le signal
+                # immédiatement (SIGKILL, ou latch si le harnais n'est pas
+                # publié), et seulement ensuite le garage, dont le journal et
+                # la fermeture du résident sont bloquants.
+                self._row_missing = True
                 self.lease_lost.set()
                 self.stop_group_now("lease lost (registry row missing)",
                                     grace=0, hard=True)
