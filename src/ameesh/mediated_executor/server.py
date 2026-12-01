@@ -833,7 +833,7 @@ def configure_relay_selection(app, path):
                 or not isinstance(value["order"], list)):
             raise ValueError("invalid mesh policy")
         compiled[mesh] = Policy(value["ref"], tuple(value["order"]), value["allow_paid_fallback"])
-    if set(urls) - {"deepseek", "api_key"}:
+    if set(urls) - {"plan", "deepseek", "api_key"}:
         raise ValueError("invalid relay tier URL")
     for url in urls.values():
         if not isinstance(url, str):
@@ -841,7 +841,7 @@ def configure_relay_selection(app, path):
         relay_mod.check_upstream(url)
     for policy in compiled.values():
         for tier in policy.order:
-            if tier != "plan" and tier not in urls:
+            if tier not in urls:
                 raise ValueError("missing relay tier URL")
     app.relay_admission = grants.admission_for_pool(app.pool, policies=compiled)
     app.relay_finalize = grants.finalizer_for_pool(app.pool, policies=compiled,

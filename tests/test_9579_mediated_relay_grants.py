@@ -63,15 +63,20 @@ class GrantsTest(PgTestCase):
         self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
         policy = Policy('server', ('plan', 'deepseek'))
         args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
-                    base_urls={}, tier='plan', account_name='alice-codex',
+                    base_urls={'plan': 'https://relay.example/codex/v1'}, tier='plan', account_name='alice-codex',
                     responsible='human:alice', policy_ref=policy.fingerprint(),
-                    has_deepseek_harness=False)
+                    has_deepseek_harness=False,
+                    plan_available=lambda holder, name: (holder, name) == ('human:alice', 'alice-codex'))
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            with self.assertRaises(AuthError):
+                grants.finalize(self.db, **dict(args, plan_available=None))
+            with self.assertRaises(AuthError):
+                grants.finalize(self.db, **dict(args, plan_available=lambda holder, name: False))
             grant = grants.finalize(self.db, **args)
             row = self.db.query('SELECT tier, responsible, account_name FROM mediated_relay_grants')[0]
             self.assertEqual((row['tier'], row['responsible'], row['account_name']),
                              ('plan', 'human:alice', 'alice-codex'))
-            self.assertEqual(grant.base_url, '')
+            self.assertEqual(grant.base_url, 'https://relay.example/codex/v1')
             self.db.execute("UPDATE agent_registry SET responsible = 'human:bob' WHERE name = 'builder'")
             with self.assertRaises(relay.TokenError):
                 grants.verify(self.db, grant.turn_token, tier='plan')

@@ -99,6 +99,24 @@ class RegistryAdmissionTest(unittest.TestCase):
             self.assertEqual(client.relay_admission()['responsible'], 'human:alice')
 
 class SelectionAdmissionTest(unittest.TestCase):
+    def test_plan_selection_requires_a_safe_relay_url(self):
+        from ameesh import db
+        from ameesh.storage.remote.http import HttpTransport, StaticTokenSource
+        client = HttpTransport('https://relay.example', session_tokens=StaticTokenSource('session'))
+        response = mock.Mock()
+        response.body = {'schema': 'ameesh-relay-grant/1', 'tier': 'plan',
+                         'base_url': 'https://relay.example/codex/v1',
+                         'turn_token': 'amrg1.' + 'A' * 43,
+                         'expires_at': 123, 'policy_ref': 'hash'}
+        args = dict(run_ref='turn', tier='plan', account_name='alice',
+                    responsible='human:alice', policy_ref='hash')
+        with mock.patch.object(client, 'request', return_value=response):
+            self.assertEqual(client.relay_selection(**args).base_url, response.body['base_url'])
+            for url in ('', 'https://user:secret@relay.example'):
+                response.body['base_url'] = url
+                with self.assertRaises(db.DbError):
+                    client.relay_selection(**args)
+
     def test_selection_is_scoped_to_session_and_contains_no_credentials(self):
         auth, dispatcher = mock.Mock(), mock.Mock()
         auth.verify.return_value = Principal('session', 'exec1', 'mesh', 'host', agent='agent', epoch=1)
@@ -121,7 +139,8 @@ class SelectionConfigurationTest(unittest.TestCase):
         app = mock.Mock()
         config = {'policies': {'mesh': {'ref': 'p', 'order': ['plan', 'deepseek'],
                                         'allow_paid_fallback': False}},
-                  'base_urls': {'deepseek': 'https://relay.example'},
+                  'base_urls': {'plan': 'https://relay.example/codex/v1',
+                                'deepseek': 'https://relay.example'},
                   'has_deepseek_harness': True}
         with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(config))):
             configure_relay_selection(app, 'config')

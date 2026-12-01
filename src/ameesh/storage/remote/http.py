@@ -437,11 +437,7 @@ class HttpTransport(ExecTransport):
                 or type(expiry) not in (int, float) or not math.isfinite(expiry)):
             raise db_mod.DbError("réponse de sélection relais invalide")
         try:
-            if tier == "plan":
-                if url:
-                    raise ValueError("plan must have no relay URL")
-            else:
-                check_upstream(url)
+            check_upstream(url)
         except ValueError:
             raise db_mod.DbError("URL relais invalide") from None
         return Grant(tier, url, token, float(expiry), ref)

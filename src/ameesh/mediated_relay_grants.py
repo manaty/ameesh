@@ -132,7 +132,8 @@ def issue(db, *, session_token, role, run_ref, policies, base_urls,
 
 
 def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
-             account_name, responsible, policy_ref, has_deepseek_harness):
+             account_name, responsible, policy_ref, has_deepseek_harness,
+             plan_available=None):
     """Record the locally selected tier after revalidating the lease and policy.
 
     The executor must select in server order and filter local plan profiles by
@@ -163,11 +164,15 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
                 or (tier == 'api_key' and not policy.allow_paid_fallback)
                 or (tier == 'deepseek' and not has_deepseek_harness)):
             raise AuthError('token_invalid', 'tier or policy no longer admitted')
-        base_url = '' if tier == 'plan' else base_urls.get(tier)
+        # A name supplied by an executor is not evidence that a corresponding
+        # account exists on the relay or belongs to the lease's human.
+        if tier == 'plan' and (plan_available is None
+                               or plan_available(responsible, account_name) is not True):
+            raise AuthError('token_invalid', 'plan account unavailable')
+        base_url = base_urls.get(tier)
         if not isinstance(base_url, str):
             raise ValueError('missing server relay URL')
-        if tier != 'plan':
-            relay.check_upstream(base_url)
+        relay.check_upstream(base_url)
         rows = tx.query("""
             INSERT INTO mediated_relay_grants
                 (token_sha256, executor_id, agent, lease_epoch, run_ref, tier,
@@ -193,13 +198,15 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
     return Grant(tier, base_url, token, float(rows[0]['expires_ts']), policy_ref)
 
 
-def finalizer_for_pool(pool, *, policies, base_urls, has_deepseek_harness):
+def finalizer_for_pool(pool, *, policies, base_urls, has_deepseek_harness,
+                       plan_available=None):
     policies, base_urls = dict(policies), dict(base_urls)
 
     def finalize_session(session_token, data):
         with pool.connection() as conn:
             return finalize(conn, session_token=session_token, policies=policies,
                             base_urls=base_urls, has_deepseek_harness=has_deepseek_harness,
+                            plan_available=plan_available,
                             **data)
     return finalize_session
 
