@@ -963,6 +963,163 @@ def _heads_on_merge(db, lot: int, merged: str, repo: Optional[str] = None) -> li
     return heads
 
 
+def _ancestor_or_equal(repo: Optional[str], ancestor: str, descendant: str) -> Optional[bool]:
+    """`ancestor` est-il `descendant` ou l'un de ses ancêtres, dans `repo` ?
+
+    L'égalité exacte ne demande aucun dépôt. L'ancêtre, lui, est une preuve
+    Git : `None` quand elle est impossible (dépôt absent, commit illisible),
+    jamais `False` par défaut — un doute ne dispense de rien (§8)."""
+    if not ancestor or not descendant:
+        return None
+    if plan_git.same_commit(ancestor, descendant):
+        return True
+    if not repo:
+        return None
+    try:
+        return plan_git._is_ancestor_checked(str(repo), str(ancestor), str(descendant))
+    except Exception:  # noqa: BLE001 - preuve impossible : pas de dispense
+        return None
+
+
+def _ancestor_in_candidates(db, item: dict, ancestor: str, descendant: str,
+                            repo: Optional[str] = None) -> bool:
+    """La preuve d'ancêtre, dans le dépôt nommé ou les dépôts candidats du lot.
+
+    `catch_up` ne reçoit pas de dépôt : il vérifie seulement qu'un candidat
+    existe sur l'hôte (`_host_holds_lot_repo`) puis laisse `class_at_merge`
+    résoudre le clone. La preuve de quorum suit la même résolution, sinon la
+    tête gelée d'une composition (jamais égale au commit fusionné) ne serait
+    jamais prouvée à distance. Un dépôt explicite reste autoritaire, comme
+    pour `_heads_on_merge`."""
+    if _ancestor_or_equal(repo, ancestor, descendant):
+        return True
+    try:
+        candidates = _candidate_repos(db, item, repo or "")
+    except Exception:  # noqa: BLE001 - résolution impossible : pas de dispense
+        return False
+    return any(_ancestor_or_equal(path, ancestor, descendant)
+               for path in candidates)
+
+
+def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
+    """L'instant du jalon `merged` effectif qui nomme `merged` (ou le dernier).
+
+    Sert de borne haute au passage en `validated` : une note d'entretien peut
+    écrire un état `validated` après la fusion (#8396), jamais une preuve de
+    quorum **avant** elle. Un jalon annulé par une correction est ignoré
+    (#2317) ; un sha absent de tout jalon retombe sur le dernier effectif."""
+    try:
+        rows = [mark for mark in work.milestones(db, int(lot), limit=None) or []
+                if str(mark.get("kind") or "") == "merged"
+                and not mark.get("annulled")
+                and mark.get("at_ts") is not None]
+    except Exception:  # noqa: BLE001 - jalon illisible : pas de borne
+        return None
+    if not rows:
+        return None
+    matching = [mark for mark in rows
+                if plan_git.same_commit(mark.get("sha"), merged)]
+    return max(float(mark["at_ts"]) for mark in (matching or rows))
+
+
+def _validated_events(db, lot: int) -> list[dict]:
+    """Les passages du lot à `validated`, du plus ancien au plus récent.
+
+    Le journal du lot (`work_item_events`) est la source première. Le journal
+    du mesh (`ameesh_events`, append-only, 0396) a survécu au vidage de
+    #9565 : c'est lui que l'auditeur a relu pour #9593-#9598, et le relire ici
+    empêche qu'une restauration perde la preuve de quorum avec les verdicts.
+    Les deux journaux sont lus et dédupliqués par instant (la même transition
+    est écrite dans les deux par le trigger) ; un journal illisible ne rend
+    que l'autre, jamais une preuve inventée."""
+    found: dict[float, dict] = {}
+    try:
+        for event in storage.of(db).work.events(int(lot), None) or []:
+            if str(event.get("state") or "") != "validated":
+                continue
+            at = float(event.get("created_ts") or 0.0)
+            if at > 0:
+                found.setdefault(round(at, 3), {"at_ts": at, "source": "lot"})
+    except Exception:  # noqa: BLE001 - journal du lot illisible : le mesh reste
+        pass
+    try:
+        rows = db.query(
+            "SELECT extract(epoch from created_at)::float8 AS at_ts"
+            "  FROM ameesh_events"
+            " WHERE type = 'lot.updated' AND object = %s"
+            "   AND data->>'state' = 'validated'"
+            " ORDER BY id", ("lot:%d" % int(lot),))
+        for row in rows or []:
+            at = float(row.get("at_ts") or 0.0)
+            if at > 0:
+                found.setdefault(round(at, 3), {"at_ts": at, "source": "mesh"})
+    except Exception:  # noqa: BLE001 - journal du mesh indisponible
+        pass
+    return sorted(found.values(), key=lambda row: row["at_ts"])
+
+
+def _validated_on_merge(db, item: dict, *, merged: str,
+                        repo: Optional[str] = None) -> Optional[dict]:
+    """#9618 : le quorum prouvé au journal (`validated`) couvre-t-il la fusion ?
+
+    Le passage en `validated` est écrit quand la porte des avis a atteint son
+    quorum sur la **tête gelée** ; il survit à la perte des jalons `verdict`
+    (#9565) et le repos des jalons `merged` (#9587) ne le rouvre pas. La
+    preuve vaut si le gel que la porte a validé est **ancêtre du commit
+    fusionné** (ou égal) : une composition empile le gel sous un commit dont
+    le delta net n'est pas le sien, et `_entered` ne peut pas le prouver ; le
+    gel inclus dans la fusion est alors la preuve de contenu.
+
+    Deux gardes de temps : le passage `validated` doit précéder le jalon
+    `merged` (une note d'entretien post-fusion écrit `validated` sans quorum,
+    #8396), et aucun gel **postérieur** entré dans la fusion ne doit exister
+    (un regel a changé la tête ; la validation de l'ancienne ne couvre pas la
+    nouvelle). La preuve ne remplace jamais une famille désignée : l'appelant
+    l'écarte pour une mission #6990, qui attend un avis nommé.
+
+    Rend `{freeze, at_ts, source, how}` ou `None` ; ne lève jamais."""
+    if not merged or not item:
+        return None
+    lot = int(item.get("id") or 0)
+    if not lot:
+        return None
+    freezes = [row for row in _freezes(db, lot)
+               if str(row.get("sha") or "").strip()
+               and row.get("at_ts") is not None]
+    if not freezes:
+        return None
+    merged_at = _merged_moment(db, lot, merged)
+    if merged_at is None:
+        # Sans borne haute, « avant la fusion » n'est pas prouvé : la
+        # relecture reste due, jamais dispensée par une note tardive.
+        return None
+    for event in reversed(_validated_events(db, lot)):
+        at = float(event.get("at_ts") or 0.0)
+        if at <= 0 or at > merged_at:
+            continue
+        before = [row for row in freezes
+                  if float(row.get("at_ts") or 0.0) <= at]
+        if not before:
+            continue
+        frozen = before[-1]
+        frozen_sha = str(frozen.get("sha") or "").strip()
+        if not frozen_sha:
+            continue
+        after = [row for row in freezes
+                 if float(row.get("at_ts") or 0.0) > at
+                 and not plan_git.same_commit(row.get("sha"), frozen_sha)]
+        if any(_ancestor_in_candidates(db, item, str(row.get("sha") or ""),
+                                       merged, repo) for row in after):
+            continue                       # un regel est entré : preuve caduque
+        how = ("equal" if plan_git.same_commit(frozen_sha, merged)
+               else "ancestor")
+        if how == "equal" or _ancestor_in_candidates(db, item, frozen_sha,
+                                                     merged, repo):
+            return {"freeze": frozen_sha, "at_ts": at,
+                    "source": str(event.get("source") or ""), "how": how}
+    return None
+
+
 def _fallback_claims(ops, lot: int) -> list:
     """#7012 : les marques de repli lisibles du journal du lot, sans conclure.
 
@@ -1038,15 +1195,23 @@ def _family_at(db, actor: str, at_ts, *, families) -> str:
 
 def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
                       author: Optional[dict] = None, families,
-                      only_families=()) -> dict:
+                      only_families=(), merged: str = "",
+                      repo: Optional[str] = None) -> dict:
     """Les avis `ok` d'une **autre famille** qui couvrent déjà `heads` (#2585).
 
-    Rend `{done, accepted, blocked}`. `done` n'est vrai qu'avec assez d'avis
-    indépendants : dernier verdict de chaque relecteur, `ok`, sur une des
-    têtes, d'un acteur distinct de l'auteur, de famille **tracée à l'instant
-    du verdict** (`_family_at`) et différente de celle de l'auteur (un auteur
-    humain n'a pas de famille). Un `blocked` courant interdit la dispense :
-    la correction puis un `ok` restent dus.
+    Rend `{done, accepted, blocked, validated}`. `done` n'est vrai qu'avec
+    assez d'avis indépendants : dernier verdict de chaque relecteur, `ok`, sur
+    une des têtes, d'un acteur distinct de l'auteur, de famille **tracée à
+    l'instant du verdict** (`_family_at`) et différente de celle de l'auteur
+    (un auteur humain n'a pas de famille). Un `blocked` courant interdit la
+    dispense : la correction puis un `ok` restent dus.
+
+    #9618 : quand les verdicts manquent, l'état `validated` du journal est la
+    preuve que la porte a atteint son quorum sur la tête gelée. Il ne remplace
+    les avis que pour **un** avis dû (la preuve ne nomme pas les familles) et
+    jamais pour une mission #6990 de famille en pause (`only_families`), qui
+    attend un avis nommé. La preuve de contenu est portée par `validated` :
+    gel ancêtre ou égal au commit fusionné, avant la fusion.
 
     `only_families` (#6990) restreint la preuve aux familles nommées : la
     relecture due après un repli est celle de la famille en pause, jamais
@@ -1060,7 +1225,7 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
     jamais de fermer une preuve manquante."""
     only = {str(family).strip().lower() for family in only_families or ()
             if str(family).strip()}
-    out = {"done": False, "accepted": [], "blocked": []}
+    out = {"done": False, "accepted": [], "blocked": [], "validated": None}
     author = author or {}
     name = str(author.get("name") or "").strip()
     if not name or not heads:
@@ -1106,9 +1271,19 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
     if blocked:
         # Un avis bloquant n'est pas une relecture rendue : la relecture
         # après fusion reste due (la correction suit son propre lot).
-        return {"done": False, "accepted": accepted, "blocked": blocked}
-    out.update({"done": len(accepted) >= int(required),
-                "accepted": accepted, "blocked": blocked})
+        return {"done": False, "accepted": accepted, "blocked": blocked,
+                "validated": None}
+    out.update({"accepted": accepted, "blocked": blocked})
+    out["done"] = len(accepted) >= int(required)
+    # #9618 : la porte a pu valider la tête gelée avant la fusion ; ses
+    # verdicts peuvent manquer (restauration #9565) sans que le quorum soit
+    # perdu. La preuve ne vaut que pour un avis (elle ne nomme pas de
+    # familles) et jamais pour une mission de famille en pause (#6990).
+    if not out["done"] and not only and int(required) <= 1:
+        proof = _validated_on_merge(db, item, merged=merged, repo=repo)
+        if proof:
+            out["done"] = True
+            out["validated"] = proof
     return out
 
 
@@ -1119,7 +1294,8 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     """Ouvre le lot de relecture du lot léger `lot`, s'il n'existe pas déjà.
 
     Rend `{lot, id, created, class, merged_class, critical, reviews,
-    already_reviewed, reviewed_by, fallback, why}` — ne lève jamais. `klass`
+    already_reviewed, reviewed_by, validated, fallback, why}` — ne lève
+    jamais. `klass`
     est la classe lue sur le diff fusionné ; seule `light` ouvre un lot de
     relecture, un doute ou une classe supérieure n'ouvre rien (le canon §2 ne
     demande une relecture après fusion que pour les lots légers), sauf le repli
@@ -1136,6 +1312,12 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     entrée dans la fusion (`repo` : `_entered`). Un avis bloquant, une famille
     inconnue, un sha différent ou une preuve Git absente laissent la relecture
     due.
+
+    #9618 : sans verdicts, un passage `validated` du journal (quorum de la
+    porte sur la tête gelée), antérieur à la fusion et dont le gel est ancêtre
+    du commit fusionné, dispense la relecture d'un seul avis : `validated`
+    porte la preuve, `reviewed_by` reste vide. Une mission #6990 et une
+    relecture à deux avis (#2374) gardent leur dû.
 
     #4747 : un porteur de paquet (`integration/**`) n'ouvre rien — ses unités
     ont leurs avis sur leur tête gelée, et son éventuel delta propre de
@@ -1169,7 +1351,7 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     out = {"lot": lot, "id": None, "created": False, "class": review_class,
            "merged_class": merged_class, "critical": critical,
            "reviews": reviews, "already_reviewed": False, "reviewed_by": [],
-           "fallback_unproven": False, "why": ""}
+           "validated": None, "fallback_unproven": False, "why": ""}
     ops = storage.of(db).work
     # #6990 : un lot admis par le repli d'une famille en pause (décision owner
     # #213032 a) garde une relecture due **après** fusion, celle de la famille
@@ -1254,21 +1436,39 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     # contenu. Les familles de l'auteur et des relecteurs sont celles du canon
     # compilé (#2664), jamais une liste locale.
     try:
+        heads = _heads_on_merge(db, lot, merged_sha, repo=repo)
         reviewed = _reviewed_on_head(
-            db, item, heads=_heads_on_merge(db, lot, merged_sha, repo=repo),
-            required=reviews, author=author, families=families,
+            db, item, heads=heads, required=reviews, author=author,
+            families=families,
             only_families=((str(fallback.get("family") or ""),)
-                           if fallback is not None else ()))
+                           if fallback is not None else ()),
+            merged=(heads[0] if heads else ""), repo=repo)
     except Exception:  # noqa: BLE001 - lecture impossible : la relecture reste due
-        reviewed = {"done": False, "accepted": [], "blocked": []}
+        reviewed = {"done": False, "accepted": [], "blocked": [],
+                    "validated": None}
     if reviewed["done"]:
+        proof = reviewed.get("validated") or {}
         reviewed_by = ", ".join("%s (%s)" % (entry["actor"], entry["family"])
                                 for entry in reviewed["accepted"])
+        if proof:
+            proof_text = ("état `validated` du journal sur la tête gelée %s, "
+                          "avant la fusion" % str(proof.get("freeze") or "")[:12])
+            why = ("quorum déjà prouvé au journal sur la tête fusionnée : %s — "
+                   "pas de lot de relecture ouvert" % proof_text)
+            terminal_note = ("%s%d quorum `validated` sur la tête gelée %s : "
+                             "pas de lot de relecture ouvert"
+                             % (TERMINAL_PREFIX, lot,
+                                str(proof.get("freeze") or "")[:12]))
+        else:
+            why = ("avis déjà rendu sur la tête fusionnée : %s — pas de lot de "
+                   "relecture ouvert" % reviewed_by)
+            terminal_note = ("%s%d avis déjà rendu sur la tête fusionnée : %s"
+                             % (TERMINAL_PREFIX, lot, reviewed_by))
         out.update({
             "already_reviewed": True,
             "reviewed_by": reviewed["accepted"],
-            "why": ("avis déjà rendu sur la tête fusionnée : %s — pas de lot de "
-                    "relecture ouvert" % reviewed_by),
+            "validated": proof or None,
+            "why": why,
         })
         # La marque terminale est le fait durable : le rattrapage ne
         # réexaminera pas un lot déjà relu (souvent sans dépôt pour prouver le
@@ -1277,9 +1477,7 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
         # avis dû.
         try:
             ops.log_review_attempt(
-                lot, str(item.get("state") or ""),
-                "%s%d avis déjà rendu sur la tête fusionnée : %s"
-                % (TERMINAL_PREFIX, lot, reviewed_by), actor)
+                lot, str(item.get("state") or ""), terminal_note, actor)
         except Exception:  # noqa: BLE001 - marque de confort, jamais bloquante
             pass
         return out
@@ -1701,8 +1899,8 @@ def open_for_merge(db, lot: int, *, merged_sha: str = "", pr=None,
     lot = int(lot)
     out = {"lot": lot, "id": None, "created": False, "class": "",
            "merged_class": "", "critical": False, "reviews": 0,
-           "already_reviewed": False, "reviewed_by": [], "fallback": None,
-           "fallback_unproven": False, "why": ""}
+           "already_reviewed": False, "reviewed_by": [], "validated": None,
+           "fallback": None, "fallback_unproven": False, "why": ""}
     try:
         item = work.get(db, lot)
         if item is None:
@@ -1744,6 +1942,7 @@ def open_for_merge(db, lot: int, *, merged_sha: str = "", pr=None,
                     "reviews": int(opened.get("reviews") or 0),
                     "already_reviewed": bool(opened.get("already_reviewed")),
                     "reviewed_by": list(opened.get("reviewed_by") or []),
+                    "validated": opened.get("validated"),
                     "fallback": opened.get("fallback"),
                     "fallback_unproven": bool(opened.get("fallback_unproven")),
                     "why": opened.get("why") or ""})
@@ -1900,6 +2099,10 @@ def catch_up(db, *, repo: str = "", target: str = "",
     #2585 : un candidat dont la tête est déjà relue par une autre famille
     n'ouvre rien ; il reçoit la marque terminale (`reviewed`) au lieu d'être
     retenté à chaque balayage — la relecture est rendue, pas manquante.
+    #9618 : la preuve peut être le passage `validated` du journal (quorum de
+    la porte sur la tête gelée), lu aussi dans `ameesh_events` quand une
+    restauration a vidé le journal du lot (#9565) : le repos des jalons
+    `merged` (#9587) ne rouvre pas une relecture sans objet.
 
     #3426 (pilote, 24/10/2026) : le rattrapage tourne sur **chaque hôte**, mais
     seul un hôte qui peut nommer un dépôt pour le lot le tente
@@ -2068,16 +2271,25 @@ def catch_up(db, *, repo: str = "", target: str = "",
                 # #2585 : la relecture est déjà rendue sur la tête fusionnée ;
                 # aucune mission n'est due, et le candidat ne doit pas revenir
                 # à chaque balayage (marque terminale, pas une tentative).
+                # #9618 : la preuve peut être l'état `validated` du journal,
+                # dont les verdicts ont disparu au vidage (#9565).
                 out["reviewed"] += 1
                 out["terminal"] += 1
-                reviewed_by = ", ".join(
-                    "%s (%s)" % (entry.get("actor"), entry.get("family"))
-                    for entry in done.get("reviewed_by") or ()) or "?"
+                proof = done.get("validated") or {}
+                if proof:
+                    detail = ("quorum `validated` au journal sur la tête gelée "
+                              "%s, avant la fusion"
+                              % str(proof.get("freeze") or "?")[:12])
+                else:
+                    reviewed_by = ", ".join(
+                        "%s (%s)" % (entry.get("actor"), entry.get("family"))
+                        for entry in done.get("reviewed_by") or ()) or "?"
+                    detail = ("avis déjà rendu sur la tête fusionnée : %s"
+                              % reviewed_by)
                 # `open_after_merge` a déjà posé la marque terminale avec la
                 # même raison ; ne pas la doubler (elle est best effort, le
                 # repli la pose si elle a manqué).
-                close_terminal(lot, state, "avis déjà rendu sur la tête fusionnée : %s"
-                               % reviewed_by)
+                close_terminal(lot, state, detail)
                 continue
             if done.get("id") or "déjà" in str(done.get("why") or ""):
                 # un autre exécuteur a ouvert la relecture entre la sélection
