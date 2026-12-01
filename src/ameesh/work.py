@@ -231,7 +231,7 @@ def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
     fiche Agent au canon, `AMEESH_ALERT_ORCHESTRATORS`, ou lots confiés
     récemment) ; elle ne peut pas corriger au nom d'un autre. Une session sans
     identité d'agent (un humain à son terminal) dit qui corrige : `--actor
-    human:<id>`, un humain connu, ou un orchestrateur. `history=False` (#740) :
+    human:<id>`. `history=False` (#740) :
     les lots confiés récemment ne comptent pas, seul un rôle déclaré compte.
 
     `auditor=True` (#3324) ajoute l'auditeur aux autorités : la désignation et
@@ -248,7 +248,7 @@ def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
     la déclaration, le retrait et la levée d'une réservation restent des
     gestes de pilote (`set_external_executor`, `declare_external_executor`,
     `retire_external_executor`)."""
-    from . import assignments, identity, registry
+    from . import assignments, identity
 
     text = (explicit or "").strip()
     from .agent_names import resolve
@@ -300,17 +300,12 @@ def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
             "never a lot reserved to %s" % (what, text, text, text, target))
     if text.startswith(HUMAN_PREFIX):
         return text
-    human = known_human(db, text, cfg)
-    if human:
-        return human
-    if registry.get(db, text) is not None \
-            and assignments.is_orchestrator(cfg, db, text, roles=CORRECTOR_ROLES,
-                                            history=history):
-        return text
-    if auditor and registry.get(db, text) is not None \
-            and is_auditor(cfg, db, text):
-        return text
-    raise WorkError(refus % text)
+    if text.startswith(SYSTEM_PREFIX):
+        raise WorkError(refus % text)
+    raise WorkError(
+        (refus % text) + "; an unbound session cannot act on behalf of agent "
+        "%s; bind the session (ameesh mail bind) or name the human with "
+        "--actor human:<id>" % text)
 
 
 def claims_pilot(cfg, db, who: str) -> bool:

@@ -18,7 +18,7 @@ import os
 import unittest
 from unittest import mock
 
-from ameesh import debit, mail, storage, work
+from ameesh import debit, identity, mail, storage, work
 from .support import PgTestCase
 from .test_3437_debit_dependance import H, T
 from .test_3498_hold_externe import event, item, run
@@ -115,7 +115,9 @@ class QuorumNotifiesHolderTest(PgTestCase):
                 if (row.get("payload") or {}).get("validated_hold")]
 
     def test_quorum_ecrit_au_detenteur_du_hold(self):
-        work.note(self.db, self.lot, CAUSE, actor="mesh-design")
+        binding = identity.Binding(name="mesh-design", source="session", ok=True)
+        with mock.patch.object(identity, "resolve_binding", return_value=binding):
+            work.note(self.db, self.lot, CAUSE, actor="mesh-design")
         work.note(self.db, self.lot, "hold: le mien", actor="mty-amh-impl-05")
         self.gate.return_value = {"ok": True}
         self.mark()
