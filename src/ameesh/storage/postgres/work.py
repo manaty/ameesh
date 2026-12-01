@@ -2347,7 +2347,7 @@ class WorkItems(interface.WorkItems):
                     return
                 WorkItems(tx).note(item_id, rows[0]["state"], text, actor)
             return
-        self._event(int(item_id), state, text, actor)
+        self._event(int(item_id), state, text, actor, actual_state=True)
         self.db.execute("UPDATE work_items SET updated_at = now() WHERE id = %s",
                         (int(item_id),))
 
@@ -2375,7 +2375,8 @@ class WorkItems(interface.WorkItems):
                                  " WHERE work_item_id = %s AND note = %s LIMIT 1",
                                  (int(item_id), text)):
                 return
-            WorkItems(tx)._event(int(item_id), rows[0]["state"], text, actor)
+            WorkItems(tx)._event(int(item_id), rows[0]["state"], text, actor,
+                                 actual_state=True)
             # l'échéance est écrite avec la note : jamais une retenue dont
             # l'échéance s'est perdue.
             tx.execute(
@@ -4279,17 +4280,17 @@ class WorkItems(interface.WorkItems):
             "   AND coalesce(tr.started_at, tc.started_at) IS NOT NULL"
             " ORDER BY start_ts, tc.id", (int(item_id),))
 
-    def _event(self, item_id, state, note, actor, *, evidence=None) -> None:
+    def _event(self, item_id, state, note, actor, *, evidence=None,
+               actual_state=False) -> None:
         # Historical journals and signed receipts retain their stage vocabulary.
-        # A note on a delivered core must not erase the merge/promotion phase
-        # from the previous-event checks used for merge annulment and SLOs.
+        # Free notes instead record the actual column, read in the INSERT.
         # #6365 : `evidence` n'est passé que par un écrivain système (la marque
         # de désignation) ; aucune écriture à texte libre ne le remplit.
         self.db.execute(
             "INSERT INTO work_item_events (work_item_id, state, note, actor, evidence) "
-            "SELECT id, CASE WHEN %s = 'delivered' THEN "
+            "SELECT id, CASE WHEN %s THEN work_items.state WHEN %s = 'delivered' THEN "
             "coalesce(to_jsonb(work_items)->>'legacy_state', state) ELSE %s END, %s, %s, "
             "%s::jsonb FROM work_items WHERE id = %s",
-            (state, state, note or "", actor or "",
+            (actual_state, state, state, note or "", actor or "",
              None if evidence is None else json.dumps(evidence), item_id),
         )
