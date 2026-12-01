@@ -35,7 +35,10 @@ K8S = os.path.join(REPO, "deploy", "k8s")
 SIGNATURES = {
     # #5921: internal sizing telemetry; no supervisor grants changed.
     "turn_resources": {"memory_peak_bytes", "cpu_usage_usec"},
-    "host_resource_daily": {"host", "day", "host_metrics", "turn_metrics"},
+    # #9644: instant du dernier recalcul de l'agrégat ; aucune lecture
+    # superviseur ne le demande, il reste interne.
+    "host_resource_daily": {"host", "day", "host_metrics", "turn_metrics",
+                            "refreshed_at"},
     # #5925: operator queue and observations are internal, no grants added.
     "vm_adapter_requests": {"host", "generation", "release_epoch", "state", "status",
                             "created_at", "updated_at", "result"},
