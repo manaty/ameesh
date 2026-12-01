@@ -401,6 +401,19 @@ class Agents(Domain):
         l'humain qui les avait posées ; rend les pauses levées."""
 
     @abc.abstractmethod
+    def operator_pause_expire_due(self) -> list[dict]:
+        """#9643 : lève les pauses échues sans payer le balayage quand aucune
+        ne l'est.
+
+        Le mesh compte beaucoup d'exécuteurs sans travail : chacun appelait
+        `operator_pause_expire(None)` à chaque passe (37,8 M appels, diagnostic
+        #5764). Une sonde sur l'index partiel
+        `agent_registry_operator_pause_until_idx` sort avant l'appel quand rien
+        n'est échu ; quand une échéance est due, un verrou consultatif de mesh
+        n'en laisse qu'un exécuteur lever à la fois (les autres n'attendent
+        pas). Rend les pauses levées, comme `operator_pause_expire(None)`."""
+
+    @abc.abstractmethod
     def retire(self, name: str, *, actor: str, reason: str) -> dict | None:
         """#3460 : retire l'agent sous le verrou de sa ligne ; None s'il est inconnu.
 

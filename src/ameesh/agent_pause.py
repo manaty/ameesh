@@ -160,9 +160,16 @@ def _staging_scope(paused, reason, expect_reason, not_after, until, indefinite) 
 
 def expire(db, name: str | None = None) -> list[dict]:
     """#3961 : lève les pauses échues (toutes, ou celle de `name`), une fois
-    chacune, avec un événement au nom de l'humain qui les avait posées."""
+    chacune, avec un événement au nom de l'humain qui les avait posées.
+
+    #9643 : sans nom, `operator_pause_expire_due` sonde l'index partiel et
+    n'appelle la fonction SQL que si une échéance est due ; un verrou de mesh
+    n'en laisse qu'un exécuteur lever. Le chemin nommé (tests, geste ciblé)
+    garde l'appel direct."""
     if storage.is_remote(db):
         return []
+    if name is None:
+        return storage.of(db).agents.operator_pause_expire_due()
     return storage.of(db).agents.operator_pause_expire(name)
 
 
