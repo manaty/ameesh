@@ -28,6 +28,16 @@ class LooseFilesTest(unittest.TestCase):
             self.assertTrue(all(row["action"] == "garde" for row in rows))
             self.assertEqual(report["entries"], [])
 
+    def test_directory_size_marks_a_bounded_reading_incomplete(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "file"), "w") as stream:
+                stream.write("saved work")
+            size, complete = discovery._directory_size(root)
+            self.assertTrue(complete)
+            self.assertGreater(size, 0)
+            _size, complete = discovery._directory_size(root, limit=0)
+            self.assertFalse(complete)
+
     def test_quick_inventory_reports_scratch_without_repeating_recent_warning(self):
         with tempfile.TemporaryDirectory() as root:
             scratch = os.path.join(root, "scratch")

@@ -37,6 +37,34 @@ def _marker(path: str) -> str:
     return "clone" if stat.S_ISDIR(mode) else "unsafe"
 
 
+def _directory_size(path: str, *, seconds: float = 0.05, limit: int = 2000):
+    """Count allocated bytes without following links; flag a partial reading."""
+    deadline = time.monotonic() + seconds
+    try:
+        device = os.lstat(path).st_dev
+        total, count, pending, seen = 0, 0, [path], set()
+        while pending:
+            if time.monotonic() >= deadline:
+                return total, False
+            with os.scandir(pending.pop()) as children:
+                for child in children:
+                    count += 1
+                    if count > limit or time.monotonic() >= deadline:
+                        return total, False
+                    st = child.stat(follow_symlinks=False)
+                    identity = (st.st_dev, st.st_ino)
+                    if identity not in seen:
+                        total += st.st_blocks * 512
+                        seen.add(identity)
+                    if stat.S_ISDIR(st.st_mode):
+                        if st.st_dev != device:
+                            return total, False
+                        pending.append(child.path)
+        return total, True
+    except OSError:
+        return 0, False
+
+
 def _attribution(db, path: str, branch: str, agents: dict, witness: str):
     nested = [(name, cwd) for name, cwd in agents.items()
               if hk._under(path, hk._real(cwd))]
@@ -194,10 +222,12 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                             continue
                         if stat.S_ISREG(st.st_mode):
                             signal(path, "file outside a registered worktree; kept",
-                                   bytes=st.st_size, modified_ts=st.st_mtime)
+                                   bytes=st.st_size, modified_ts=st.st_mtime,
+                                   data={"modified_ts": st.st_mtime, "size_complete": True})
                         else:
                             signal(path, "non-regular entry outside a registered worktree; kept",
-                                   bytes=st.st_size, modified_ts=st.st_mtime)
+                                   bytes=st.st_size, modified_ts=st.st_mtime,
+                                   data={"modified_ts": st.st_mtime, "size_complete": True})
                         continue
                     if path in protected or path in candidates or path in tracked:
                         continue
@@ -212,8 +242,13 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                         except OSError:
                             signal(path, "directory metadata unreadable; kept")
                         else:
+                            # Limit each size reading so one large scratch tree cannot
+                            # consume the worktree phase; incomplete readings are
+                            # explicitly marked as such.
+                            size, complete = _directory_size(path)
                             signal(path, "directory without a Git marker; never removed automatically",
-                                   modified_ts=modified_ts)
+                                   bytes=size if complete else None, modified_ts=modified_ts,
+                                   data={"modified_ts": modified_ts, "size_complete": complete})
                     elif kind == "linked":
                         signal(path, "linked worktree not inspected in this pass; kept"
                                if inventory_only else
