@@ -65,6 +65,41 @@ def _directory_size(path: str, *, seconds: float = 0.05, limit: int = 2000):
         return 0, False
 
 
+def _git_inventory(path: str, *, budget=None, deadline=None) -> dict:
+    """Read an unknown worktree without registering or authorizing its removal.
+
+    Remote-tracking refs are a local snapshot, not proof of the server state.
+    Missing or incomplete Git readings remain explicitly unknown.
+    """
+    result = {"repository": None, "branch": None, "head": None,
+              "unpushed_commits": None, "git_complete": False,
+              "remote_refs_source": "local snapshot"}
+    commands = (
+        ("repository", ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        ("head", ["rev-parse", "--verify", "HEAD"]),
+        ("branch", ["symbolic-ref", "-q", "--short", "HEAD"]),
+        ("unpushed_commits", ["rev-list", "--max-count=1001", "HEAD", "--not", "--remotes"]),
+    )
+    for key, args in commands:
+        remaining = 0.5 if deadline is None else min(0.5, deadline - time.monotonic())
+        if remaining <= 0:
+            return result
+        proc = hk._git(args, path, timeout=remaining, budget=budget)
+        if proc is None or (proc.returncode != 0 and not (key == "branch" and proc.returncode == 1)):
+            return result
+        value = proc.stdout.strip()
+        if key == "unpushed_commits":
+            commits = value.splitlines() if value else []
+            if len(commits) > 1000:
+                result["unpushed_commits_truncated"] = True
+                commits = commits[:1000]
+            result[key] = commits
+        else:
+            result[key] = value or None
+    result["git_complete"] = True
+    return result
+
+
 def _attribution(db, path: str, branch: str, agents: dict, witness: str):
     nested = [(name, cwd) for name, cwd in agents.items()
               if hk._under(path, hk._real(cwd))]
@@ -259,9 +294,17 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                                          "agent_source": "name" if named_agent else None},
                                    **attribution)
                     elif kind == "linked":
-                        signal(path, "linked worktree not inspected in this pass; kept"
-                               if inventory_only else
-                               "linked worktree outside the known local repositories; kept")
+                        try:
+                            modified_ts = child.stat(follow_symlinks=False).st_mtime
+                        except OSError:
+                            modified_ts = None
+                        size, complete = _directory_size(path)
+                        git_data = _git_inventory(path, budget=budget, deadline=deadline)
+                        git_data.update(modified_ts=modified_ts, size_complete=complete,
+                                        agent_source="name" if named_agent else None)
+                        signal(path, "linked worktree outside the known local repositories; kept",
+                               bytes=size if complete else None, modified_ts=modified_ts,
+                               data=git_data, **attribution)
                     else:
                         signal(path, "unreadable directory or symbolic Git marker; kept")
         except OSError:

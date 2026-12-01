@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Loose files in an agent work root must not disappear from discovery."""
 import os
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -10,6 +11,39 @@ from ameesh import housekeeping_discovery as discovery
 
 
 class LooseFilesTest(unittest.TestCase):
+    def test_git_inventory_reports_failed_read_as_unknown(self):
+        with mock.patch.object(discovery.hk, "_git", return_value=None):
+            data = discovery._git_inventory("/unreadable")
+        self.assertFalse(data["git_complete"])
+        self.assertIsNone(data["unpushed_commits"])
+
+    def test_unknown_linked_worktree_inventories_head_and_unpushed_commits(self):
+        with tempfile.TemporaryDirectory() as base:
+            repo = os.path.join(base, "repo")
+            root = os.path.join(base, "work")
+            os.mkdir(repo)
+            os.mkdir(root)
+            def git(*args):
+                return subprocess.run(["git", "-C", repo, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "--allow-empty", "-qm", "initial")
+            wt = os.path.join(root, "agent1-scratch")
+            git("worktree", "add", "-qb", "scratch", wt)
+            head = git("rev-parse", "HEAD")
+            store = SimpleNamespace(worktrees=lambda *args: [])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                report = discovery.discover(None, "host", {"agent1": "/elsewhere"},
+                                            [root], dry_run=True, inventory_only=True)
+            row, = report["plan"]
+            self.assertEqual(row["agent"], "agent1")
+            self.assertEqual(row["data"]["head"], head)
+            self.assertEqual(row["data"]["branch"], "scratch")
+            self.assertEqual(row["data"]["unpushed_commits"], [head])
+            self.assertTrue(row["data"]["git_complete"])
+            self.assertEqual(row["action"], "garde")
+
     def test_named_scratch_has_inferred_agent_but_no_lot(self):
         with tempfile.TemporaryDirectory() as root:
             os.mkdir(os.path.join(root, "agent1-scratch-42"))
