@@ -3,7 +3,8 @@
 
 A stdio MCP server (JSON-RPC 2.0, one message per line). It exposes one tool
 per operation admitted for the caller's project (a canon class in
-``action_classes``), named ``<connector>_<operation>`` (``example_mail_send``).
+``action_classes``), named ``<connector>__<operation>`` (``example_mail__send``, see
+``action_schemas.tool_name``).
 A typed operation's input schema is the module's ``ACTION_SCHEMAS`` args
 schema; an untyped one takes ``{target, args}`` and says so.
 
@@ -18,9 +19,10 @@ A call never goes around the gate; it does exactly what
    ``proposed`` for a human receipt;
 5. ``actions.execute``: ``confirmed``, ``failed`` or ``unknown``.
 
-Declared in an agent card as ``mcp:ameesh-actions`` (the project's
-``.mcp.json`` runs ``ameesh mcp actions``), with the exact tools
-(``mcp__ameesh-actions__example_mail_send``) in ``enforce`` mode.
+Declared in an agent card as ``mcp:ameesh-actions``: a built-in server
+(``spawn.BUILTIN_SERVERS``) that runs ``ameesh mcp actions`` without a
+project ``.mcp.json`` entry, with the exact tools
+(``mcp__ameesh-actions__example_mail__send``) in ``enforce`` mode.
 
   ameesh mcp actions [--project P]
 """
@@ -48,20 +50,16 @@ class Gate:
         self.policy = policy
 
     def operations(self):
-        """Admitted operations by tool name; a colliding or too long name is dropped."""
-        rows = action_schemas.admitted(self.db, self.project)
-        counts = {}
-        for row in rows:
-            counts[row["tool"]] = counts.get(row["tool"], 0) + 1
+        """Admitted operations by tool name (`action_schemas.tool_name`: unique
+        by construction; a clash would be a hash collision and stops the call
+        rather than hiding an operation)."""
         tools = {}
-        for row in rows:
-            name = row["tool"]
-            if counts[name] > 1 or len(name) > action_schemas.TOOL_NAME_MAX:
-                print("ameesh mcp actions: %s/%s not exposed (tool name %s %s)" % (
-                    row["connector"], row["operation"], name,
-                    "collides" if counts[name] > 1 else "too long"), file=sys.stderr)
-                continue
-            tools[name] = row
+        for row in action_schemas.admitted(self.db, self.project):
+            other = tools.setdefault(row["tool"], row)
+            if other is not row:
+                raise ValueError("tool name %s serves %s/%s and %s/%s" % (
+                    row["tool"], other["connector"], other["operation"],
+                    row["connector"], row["operation"]))
         return tools
 
     def tools(self):

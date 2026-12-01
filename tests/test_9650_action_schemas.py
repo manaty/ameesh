@@ -109,10 +109,82 @@ class SchemaContractTest(unittest.TestCase):
             self.assertTrue(any(fragment in error for error in ctx.exception.errors),
                             ctx.exception.errors)
 
-    def test_tool_names(self):
-        self.assertEqual(action_schemas.tool_name('example-mail', 'send'), 'example_mail_send')
-        self.assertEqual(action_schemas.tool_name('example-documents', 'doc:create'),
-                         'example_documents_doc_create')
+    def test_tool_names_are_readable_when_reversible(self):
+        self.assertEqual(action_schemas.tool_name('example-mail', 'send'), 'example_mail__send')
+        self.assertEqual(action_schemas.tool_name('example-documents', 'create-draft'),
+                         'example_documents__create_draft')
+
+    def test_tool_names_never_collide(self):
+        # Single-underscore flattening merged these pairs (review B, ameesh-cx2).
+        pairs = [('foo-bar', 'baz'), ('foo', 'bar-baz'), ('foo_bar', 'baz'),
+                 ('foo', 'bar_baz'), ('foo.bar', 'baz'), ('foo', 'bar.baz'),
+                 ('foo', 'bar:baz'), ('foo', 'bar/baz'), ('foo', 'h' + '0' * 16),
+                 ('example-documents', 'doc:create'), ('c' * 64, 'send'),
+                 ('c' * 64, 'sent'), ('a' * 30, 'b' * 40), ('a' * 30, 'b' * 41)]
+        names = [action_schemas.tool_name(c, o) for c, o in pairs]
+        self.assertEqual(len(set(names)), len(names), names)
+        for name in names:
+            self.assertRegex(name, r'^[A-Za-z0-9_-]{1,64}$')
+            # one MCP tool for the avatar allow-list: server, then this name
+            self.assertEqual(spawn_tool_re().fullmatch('mcp__ameesh-actions__' + name).group(2),
+                             name)
+        self.assertEqual(action_schemas.tool_name('foo', 'bar:baz'),
+                         action_schemas.tool_name('foo', 'bar:baz'))
+
+
+def spawn_tool_re():
+    from ameesh import avatar_connectors
+    return avatar_connectors._TOOL_RE
+
+
+class BuiltinServerTest(unittest.TestCase):
+    """`mcp:ameesh-actions` on a card launches without a project entry."""
+
+    def setUp(self):
+        from tests.test_7630_avatar_tools import avatar, mesh
+        from ameesh import canon
+        tmp = self.enterContext(__import__('tempfile').TemporaryDirectory())
+        self.root, self.out = os.path.join(tmp, 'avatar'), os.path.join(tmp, 'out')
+        os.makedirs(self.root)
+        os.makedirs(self.out)
+        self.card = avatar(dict(tools=['Read', 'mcp:ameesh-actions',
+                                       'mcp__ameesh-actions__typed_mail__send']))
+        self.enterContext(mock.patch.object(canon, 'load_configured',
+                                            side_effect=lambda cfg: [mesh(self.card, 'enforce')]))
+
+    def prepare(self):
+        from ameesh import avatar_tools
+        return avatar_tools.prepare(None, dict(name='avatar', canon_governed=True,
+                                               harness='claude', cwd=self.root),
+                                    self.out, self.root)
+
+    def written(self, name):
+        with open(os.path.join(self.out, name), encoding='utf-8') as handle:
+            return json.load(handle)
+
+    def test_a_card_resolves_the_builtin_server_and_its_exact_tool(self):
+        from ameesh import avatar_connectors, spawn
+        applied = self.prepare()
+        servers = self.written(spawn.MCP_FILE)['mcpServers']
+        self.assertEqual(servers, {'ameesh-actions': {'type': 'stdio', 'command': 'ameesh',
+                                                      'args': ['mcp', 'actions']}})
+        self.assertEqual(applied.proof['mcp_tools'],
+                         {'ameesh-actions': ['mcp__ameesh-actions__typed_mail__send']})
+        settings = self.written(avatar_connectors.SETTINGS_FILE)
+        self.assertIn({'serverName': 'ameesh-actions'}, settings['allowedMcpServers'])
+        refuse = settings['hooks']['PreToolUse'][0]['matcher']
+        import re
+        self.assertIsNone(re.match(refuse, 'mcp__ameesh-actions__typed_mail__send'))
+        self.assertIsNotNone(re.match(refuse, 'mcp__ameesh-actions__typed_mail__archive'))
+
+    def test_a_project_definition_keeps_precedence(self):
+        from ameesh import spawn
+        with open(os.path.join(self.root, '.mcp.json'), 'w', encoding='utf-8') as handle:
+            json.dump({'mcpServers': {'ameesh-actions': {'command': '/opt/ameesh/bin/ameesh',
+                                                         'args': ['mcp', 'actions']}}}, handle)
+        self.prepare()
+        self.assertEqual(self.written(spawn.MCP_FILE)['mcpServers']['ameesh-actions']['command'],
+                         '/opt/ameesh/bin/ameesh')
 
 
 class GateBase(ActionsBase):
@@ -169,12 +241,12 @@ class DescribeTest(GateBase):
         self.assertEqual(code, 0)
         document = json.loads(out)
         by_tool = {row['tool']: row for row in document['operations']}
-        self.assertEqual(sorted(by_tool), ['bench_journal_publish', 'typed_mail_send'])
-        send = by_tool['typed_mail_send']
+        self.assertEqual(sorted(by_tool), ['bench_journal__publish', 'typed_mail__send'])
+        send = by_tool['typed_mail__send']
         self.assertEqual((send['class'], send['module_class'], send['typed'], send['target']),
                          ('irreversible', 'reversible', True, 'mailbox:{to}'))
         self.assertEqual(send['args_schema']['required'], ['to', 'subject'])
-        self.assertFalse(by_tool['bench_journal_publish']['typed'])
+        self.assertFalse(by_tool['bench_journal__publish']['typed'])
 
     def test_describe_filters_by_connector_and_operation(self):
         code, out = self.describe('typed-mail', 'send', '--project', 'demo')
@@ -189,30 +261,40 @@ class DescribeTest(GateBase):
 class McpGateTest(GateBase):
     def test_tool_list_matches_admitted_operations(self):
         tools = {tool['name']: tool for tool in self.gate.tools()}
-        self.assertEqual(sorted(tools), ['bench_journal_publish', 'typed_mail_send'])
-        self.assertEqual(tools['typed_mail_send']['inputSchema'],
+        self.assertEqual(sorted(tools), ['bench_journal__publish', 'typed_mail__send'])
+        self.assertEqual(tools['typed_mail__send']['inputSchema'],
                          typed_module().ACTION_SCHEMAS['typed-mail']['send']['args'])
-        self.assertIn('UNTYPED', tools['bench_journal_publish']['description'])
-        self.assertEqual(tools['bench_journal_publish']['inputSchema'],
+        self.assertIn('UNTYPED', tools['bench_journal__publish']['description'])
+        self.assertEqual(tools['bench_journal__publish']['inputSchema'],
                          action_schemas.UNTYPED_INPUT)
 
     def test_invalid_args_are_refused_before_any_proposal(self):
-        for name, arguments in (('typed_mail_send', dict(SEND, to='nobody')),
-                                ('typed_mail_send', {'subject': 'x'}),
-                                ('typed_mail_send', ['not', 'an', 'object']),
-                                ('bench_journal_publish', {'args': {}})):
+        for name, arguments in (('typed_mail__send', dict(SEND, to='nobody')),
+                                ('typed_mail__send', {'subject': 'x'}),
+                                ('typed_mail__send', ['not', 'an', 'object']),
+                                ('bench_journal__publish', {'args': {}})):
             with self.subTest(arguments=arguments):
                 answer = self.call(name, arguments)
                 self.assertEqual((answer['status'], answer['code']), ('refused', actions.INVALID))
         self.assertEqual(actions.list_actions(self.db), [])
 
+    def test_operations_whose_flat_names_met_are_both_exposed(self):
+        rows = [{'connector': c, 'operation': o, 'provider': 'p', 'class': 'reversible',
+                 'schema': None, 'tool': action_schemas.tool_name(c, o)}
+                for c, o in (('foo-bar', 'baz'), ('foo', 'bar-baz'), ('c' * 64, 'send'))]
+        with mock.patch.object(action_schemas, 'admitted', return_value=rows):
+            listed = [tool['name'] for tool in self.gate.tools()]
+        self.assertEqual(len(listed), 3, listed)
+        self.assertIn('foo_bar__baz', listed)
+        self.assertIn('foo__bar_baz', listed)
+
     def test_an_operation_without_canon_class_is_not_a_tool(self):
-        answer = self.call('typed_mail_archive', {'message': 1})
+        answer = self.call('typed_mail__archive', {'message': 1})
         self.assertEqual((answer['status'], answer['code']), ('refused', 'unknown_tool'))
         self.assertEqual(actions.list_actions(self.db), [])
 
     def test_uncovered_call_needs_ok_and_stays_proposed(self):
-        answer = self.call('typed_mail_send', dict(SEND))
+        answer = self.call('typed_mail__send', dict(SEND))
         self.assertEqual(answer['status'], 'needs_ok')
         action = actions.get(self.db, answer['action_id'])
         self.assertEqual((action['state'], action['class'], action['target'], action['proposed_by']),
@@ -222,7 +304,7 @@ class McpGateTest(GateBase):
 
     def test_covered_call_confirms_through_the_gate(self):
         grant = self.grant('typed-mail', ['send'], 'irreversible')
-        answer = self.call('typed_mail_send', dict(SEND))
+        answer = self.call('typed_mail__send', dict(SEND))
         self.assertEqual(answer['status'], 'confirmed', answer)
         action = actions.get(self.db, answer['action_id'])
         self.assertEqual((action['state'], action['auth_kind'], action['auth_grant_id']),
@@ -232,13 +314,13 @@ class McpGateTest(GateBase):
 
     def test_covered_call_reports_a_certain_failure(self):
         self.grant('typed-mail', ['send'], 'irreversible')
-        answer = self.call('typed_mail_send', dict(SEND, subject='fail'))
+        answer = self.call('typed_mail__send', dict(SEND, subject='fail'))
         self.assertEqual(answer['status'], 'failed', answer)
         self.assertEqual(actions.get(self.db, answer['action_id'])['state'], 'failed')
 
     def test_untyped_operation_keeps_the_gate_and_reports_unknown(self):
         self.grant('bench-journal', ['publish'], 'reversible')
-        answer = self.call('bench_journal_publish',
+        answer = self.call('bench_journal__publish',
                            {'target': 'journal', 'args': {'directory': self.journal}})
         self.assertEqual(answer['status'], 'unknown', answer)
         self.assertEqual(actions.get(self.db, answer['action_id'])['state'], 'unknown')
@@ -252,9 +334,9 @@ class McpGateTest(GateBase):
             {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
             {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
             {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
-             'params': {'name': 'typed_mail_send', 'arguments': dict(SEND)}},
+             'params': {'name': 'typed_mail__send', 'arguments': dict(SEND)}},
             {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
-             'params': {'name': 'typed_mail_send', 'arguments': {'to': 'x'}}},
+             'params': {'name': 'typed_mail__send', 'arguments': {'to': 'x'}}},
             {'jsonrpc': '2.0', 'id': 5, 'method': 'resources/list'},
         ]
         reader = io.StringIO(''.join(json.dumps(r) + '\n' for r in requests) + 'not json\n')

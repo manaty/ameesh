@@ -335,9 +335,28 @@ def validate_untyped(arguments):
 # admitted operations of a project
 # --------------------------------------------------------------------------
 
+_PLAIN = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
+
+
 def tool_name(connector, operation):
-    """`example-mail` + `send` → `example_mail_send` (MCP tool name)."""
-    return re.sub(r"[^A-Za-z0-9_]", "_", "%s_%s" % (connector, operation))
+    """The MCP tool name of an operation: unique, stable, at most 64 characters.
+
+    A pure function of the pair, never of the other admitted operations:
+    `example-mail` + `send` → `example_mail__send`. Readable only when the
+    mapping is reversible (both parts are dash-separated alphanumerics, so
+    `__` splits them and `_` gives `-` back) and fits; otherwise
+    `<prefix>___<16 hex of sha256>`. A readable name never contains `___`,
+    so the two forms cannot meet.
+    """
+    if _PLAIN.fullmatch(connector) and _PLAIN.fullmatch(operation):
+        name = "%s__%s" % (connector.replace("-", "_"), operation.replace("-", "_"))
+        if len(name) <= TOOL_NAME_MAX:
+            return name
+    import hashlib
+    digest = hashlib.sha256(("%s\0%s" % (connector, operation)).encode("utf-8")).hexdigest()
+    prefix = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9]", "_", "%s_%s" % (connector, operation)))
+    prefix = prefix.strip("_")[:TOOL_NAME_MAX - 19] or "op"
+    return "%s___%s" % (prefix.rstrip("_"), digest[:16])
 
 
 def admitted(db, project):
