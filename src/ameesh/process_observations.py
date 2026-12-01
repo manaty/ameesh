@@ -49,7 +49,11 @@ Fraicheur (constantes nommees, documentees dans
   (au moins deux periodes de refresh dans le TTL) ; desaccord d'horloge 60 s ;
 * ``deployed`` : **pas d'expiration a l'age** ; il est remplace par le
   deploiement suivant du meme environnement, sur le meme lot et le meme
-  projet, et le courant est le dernier non revoque ;
+  projet, et le courant est le dernier non revoque. Une attestation fraiche
+  qui exclut le lot (``lots_inactifs``, copie root ancienne ou attribution
+  incomplete) **revoque** le deploiement courant plus ancien : la preuve
+  n'est plus lisible par ``read_sources``, et une preuve ulterieure qui rend
+  le lot actif enregistre un nouveau deploiement ;
 * QA ``pass`` / ``fail`` : 7 jours (``QA_TTL_S``) ; une acceptation humaine
   suit l'echeance de la projection #4006, sans TTL propre.
 
@@ -1112,6 +1116,25 @@ class Candidate:
     revoked_reason: str = ""
 
 
+@dataclass(frozen=True)
+class Exclusion:
+    """#9623 : une preuve de staging fraiche declare un lot NON actif.
+
+    ``lots_inactifs`` nomme les lots dont le correctif reste dans une copie
+    root ``/opt`` ancienne (ou qu'une attribution incomplete ne permet pas
+    d'exonerer). Aucune observation ``deployed`` n'est produite pour eux ;
+    cette exclusion invalide le deploiement courant anterieur du meme lot, qui
+    sinon resterait courant (``deployed`` n'expire jamais). Une preuve
+    ulterieure qui rend le lot actif enregistre un nouveau deploiement.
+    """
+
+    app: str
+    work_item_id: int
+    environment: str
+    observed_at: dt.datetime
+    reason: str = "root-copy-stale"
+
+
 class Journal:
     """Le journal append-only : lecture, chaine de digests, ecritures bornees.
 
@@ -1489,7 +1512,33 @@ def _check_host_proofs(payload: Mapping, sha: str, required: Iterable[str],
                          % ", ".join(missing))
 
 
-def _actif_candidates(source: Source, path: str) -> list[Candidate]:
+def _exclusion_reason(payload: Mapping, lot: int) -> str:
+    """#9623 : pourquoi une attestation declare le lot non actif.
+
+    Un lot nomme par l'attribution par fichier est cache par la copie root
+    ancienne ; un lot exclu seulement parce que l'attribution est incomplete
+    (un correctif non nomme peut le toucher) garde la raison ``incomplete``.
+    La preuve d'hote, elle, n'est pas affectee.
+    """
+    controles = payload.get("controles_vm")
+    if not isinstance(controles, Mapping):
+        return "root-copy-stale"
+    named: set[int] = set()
+    for entry in controles.get("lots_inactifs") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        reference = str(entry.get("lot") or "")
+        if reference.startswith("#") and reference[1:].isdigit():
+            named.add(int(reference[1:]))
+    if lot in named:
+        return "root-copy-stale"
+    if not controles.get("lots_complets", True):
+        return "root-copy-incomplete"
+    return "root-copy-stale"
+
+
+def _actif_candidates(
+        source: Source, path: str) -> tuple[list[Candidate], list[Exclusion]]:
     payload = _read_source_json(path)
     if payload.get("schema") != "ameesh-staging-actif/1":
         raise ValueError("unknown attestation schema")
@@ -1503,6 +1552,12 @@ def _actif_candidates(source: Source, path: str) -> list[Candidate]:
     exclus = _lot_list(payload.get("lots_inactifs") or [])
     if set(lots) & set(exclus):
         raise ValueError("a lot cannot be both active and excluded")
+    observed_at = _staging_date(payload.get("date"))
+    exclusions = [Exclusion(app=source.staging_app, work_item_id=lot,
+                            environment=ENVIRONMENT_STAGING,
+                            observed_at=observed_at,
+                            reason=_exclusion_reason(payload, lot))
+                  for lot in exclus]
     if not lots:
         #: #9623 : tous les lots demandes sont exclus (copie root ancienne ou
         #: attribution incomplete). L'attestation reste une preuve d'hote
@@ -1511,8 +1566,7 @@ def _actif_candidates(source: Source, path: str) -> list[Candidate]:
         demandes = _lot_list(payload.get("lots_demandes") or [])
         if not exclus or not demandes or set(demandes) != set(exclus):
             raise ValueError("attestation without lot")
-        return []
-    observed_at = _staging_date(payload.get("date"))
+        return [], exclusions
     relative = os.path.relpath(path, source.staging_state_dir)
     digest = _attestation_digest(payload, lots, app=source.staging_app,
                                  ref=relative)
@@ -1533,10 +1587,11 @@ def _actif_candidates(source: Source, path: str) -> list[Candidate]:
             source_revision=str(payload.get("cle") or sha[:12]),
             actor="", observed_at=observed_at, provenance=provenance,
             source_digest=digest)))
-    return candidates
+    return candidates, exclusions
 
 
-def _release_candidates(source: Source, path: str) -> list[Candidate]:
+def _release_candidates(
+        source: Source, path: str) -> tuple[list[Candidate], list[Exclusion]]:
     report = _read_source_json(path)
     if report.get("schema") != "ameesh-release-cutoff/1":
         raise ValueError("unknown release report schema")
@@ -1577,6 +1632,11 @@ def _release_candidates(source: Source, path: str) -> list[Candidate]:
     # pas remplacer un deploiement plus recent. `completed_at` reste dans le
     # digest et la provenance, jamais dans l'ordre des observations.
     observed_at = _staging_date(attestation.get("date"))
+    exclusions = [Exclusion(app=source.staging_app, work_item_id=lot,
+                            environment=ENVIRONMENT_STAGING,
+                            observed_at=observed_at,
+                            reason=_exclusion_reason(attestation, lot))
+                  for lot in exclus]
     completed_at: dt.datetime | None = None
     completed = report.get("completed_at")
     if isinstance(completed, (int, float)) and not isinstance(completed, bool):
@@ -1620,10 +1680,11 @@ def _release_candidates(source: Source, path: str) -> list[Candidate]:
             source_revision=str(report.get("tag") or sha[:12]),
             actor="", observed_at=observed_at, provenance=provenance,
             source_digest=digest)))
-    return candidates
+    return candidates, exclusions
 
 
-def _collect_staging(source: Source) -> tuple[list[Candidate], list[dict]]:
+def _collect_staging(
+        source: Source) -> tuple[list[Candidate], list[Exclusion], list[dict]]:
     root = source.staging_state_dir
     try:
         root_info = os.stat(root)
@@ -1668,18 +1729,21 @@ def _collect_staging(source: Source) -> tuple[list[Candidate], list[dict]]:
         paths = paths[:MAX_STAGING_FILES]
         refusals.append({"code": "source-bounds", "source": "staging"})
     candidates: list[Candidate] = []
+    exclusions: list[Exclusion] = []
     for path in paths:
         try:
             if os.path.basename(path).startswith("actif-"):
-                candidates.extend(_actif_candidates(source, path))
+                found, excluded = _actif_candidates(source, path)
             else:
-                candidates.extend(_release_candidates(source, path))
+                found, excluded = _release_candidates(source, path)
+            candidates.extend(found)
+            exclusions.extend(excluded)
         except (OSError, OverflowError, ReaderError, TypeError, ValueError):
             # Un fichier illisible ou incomplet ne prouve rien : il est
             # consigne sans contenu, jamais interprete comme un succes.
             refusals.append({"code": "source-invalid",
                              "source": os.path.basename(path)})
-    return candidates, refusals
+    return candidates, exclusions, refusals
 
 
 def _approval_candidates(source: Source, approvals: Any, *,
@@ -1874,7 +1938,8 @@ def build_projection(source: Source, journal: Journal, *,
 
 
 def _merge(source: Source, journal: Journal, candidates: list[Candidate],
-           refusals: list[dict], *, now: dt.datetime) -> Projection:
+           exclusions: list[Exclusion], refusals: list[dict], *,
+           now: dt.datetime) -> Projection:
     def state_only(exc: JournalError) -> bool:
         """Une transition deja faite n'est pas une panne d'ecriture."""
         return exc.code in ("observation-missing", "observation-revoked",
@@ -1969,16 +2034,48 @@ def _merge(source: Source, journal: Journal, candidates: list[Candidate],
             except JournalError as exc:
                 if not state_only(exc):
                     raise
+
+    # #9623 : une attestation fraiche qui declare un lot non actif (copie root
+    # ancienne, ou attribution incomplete) invalide le deploiement courant
+    # anterieur de ce lot. Sans cette revocation, l'observation `deployed`
+    # precedente resterait courante — elle n'expire jamais — et une porte de
+    # cloture pourrait encore l'accepter. Une preuve plus recente que
+    # l'exclusion (copie reposee) n'est pas touchee : la mise a jour produit un
+    # nouveau deploiement, qui reste le courant.
+    if exclusions:
+        derived = journal.derive()[0]
+        current = [item for item in derived
+                   if item.state == STATE_CURRENT
+                   and item.kind == KIND_DEPLOYED
+                   and item.work_item_id is not None]
+        for exclusion in exclusions:
+            for observation in current:
+                if (observation.app, observation.work_item_id,
+                        observation.environment) != (
+                            exclusion.app, exclusion.work_item_id,
+                            exclusion.environment):
+                    continue
+                if observation.observed_at > exclusion.observed_at:
+                    continue
+                try:
+                    journal.revoke(observation.id, reason=exclusion.reason,
+                                   at=now, actor="collector")
+                except JournalError as exc:
+                    if not state_only(exc):
+                        raise
     return build_projection(source, journal, now=now, refusals=refusals)
 
 
-def _collect_sources(source: Source, approvals: Any, *,
-                     now: dt.datetime) -> tuple[list[Candidate], list[dict]]:
+def _collect_sources(
+        source: Source, approvals: Any, *,
+        now: dt.datetime) -> tuple[list[Candidate], list[Exclusion], list[dict]]:
     candidates: list[Candidate] = []
+    exclusions: list[Exclusion] = []
     refusals: list[dict] = []
     if source.staging_state_dir:
-        found, witnesses = _collect_staging(source)
+        found, excluded, witnesses = _collect_staging(source)
         candidates.extend(found)
+        exclusions.extend(excluded)
         refusals.extend(witnesses)
     if source.acceptances:
         found, witnesses = _collect_acceptances(source, approvals, now=now)
@@ -1988,7 +2085,7 @@ def _collect_sources(source: Source, approvals: Any, *,
         # Refuser avant toute ecriture : une collecte qui depasse la borne de
         # projection ne doit pas laisser un journal a moitie ecrit.
         raise ReaderError("reader-bounds", "too many observations collected")
-    return candidates, refusals
+    return candidates, exclusions, refusals
 
 
 def _check_acceptances_disabled(source: Source, journal: Journal) -> None:
@@ -2026,13 +2123,17 @@ def refresh(source: Source, *, now: dt.datetime | None = None,
     if dry_run:
         journal.reload()
         _check_acceptances_disabled(source, journal)
-        candidates, refusals = _collect_sources(source, approvals, now=current)
-        return _merge(source, journal, candidates, refusals, now=current)
+        candidates, exclusions, refusals = _collect_sources(
+            source, approvals, now=current)
+        return _merge(source, journal, candidates, exclusions, refusals,
+                      now=current)
     with journal.lock():
         journal.reload()
         _check_acceptances_disabled(source, journal)
-        candidates, refusals = _collect_sources(source, approvals, now=current)
-        return _merge(source, journal, candidates, refusals, now=current)
+        candidates, exclusions, refusals = _collect_sources(
+            source, approvals, now=current)
+        return _merge(source, journal, candidates, exclusions, refusals,
+                      now=current)
 
 
 # ---------------------------------------------------------------------------

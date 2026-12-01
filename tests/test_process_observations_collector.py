@@ -232,6 +232,85 @@ class StagingCollectorTest(Bench):
                                   now=NOW + dt.timedelta(minutes=5))
         self.assertEqual([item["sha"] for item in sources], [SHA])
 
+    def test_stale_root_copy_revokes_the_previous_deployment_until_updated(self):
+        """#9623 (3) : preuve active, puis copie root en retard. Le deploiement
+        deja enregistre n'expire pas, mais l'attestation qui exclut le lot doit
+        l'invalider : `read_sources` ne le rend plus (cloture refusee). La
+        copie reposee, l'attestation suivante produit une nouvelle preuve."""
+        path = os.path.join(self.staging, "mise-a-jour", "actif-a.json")
+        actif(path, SHA, "2026-10-29T10:00:00Z", [7])
+        source = self.source()
+        first = self.refresh(source)
+        deployed = [record for record in first.observations
+                    if record.state == po.STATE_CURRENT]
+        self.assertEqual([(record.work_item_id, record.artifact)
+                          for record in deployed], [(7, SHA)])
+        first_id = deployed[0].id
+        self.assertEqual(
+            [item["id"] for item in po.read_sources(
+                first, work_item_id=7, app="ameesh", now=NOW)],
+            [first_id])
+
+        # La copie root est en retard : le lot est declare non actif.
+        actif(path, SHA, "2026-10-29T10:05:00Z", [],
+              lots_demandes=[7], lots_inactifs=[7])
+        second = self.refresh(source, now=NOW + dt.timedelta(minutes=5))
+        old = second.by_id(first_id)
+        self.assertIsNotNone(old)
+        self.assertEqual(old.state, po.STATE_REVOKED)
+        revocation = next(item for item in second.revocations
+                          if item["target"] == first_id)
+        self.assertEqual(revocation["reason"], "root-copy-stale")
+        self.assertEqual(
+            po.read_sources(second, work_item_id=7, app="ameesh",
+                            now=NOW + dt.timedelta(minutes=5)), [])
+
+        # La copie est reposee : une preuve ulterieure porte le lot et devient
+        # la seule courante ; l'ancienne reste revoquee dans l'historique.
+        actif(path, OTHER, "2026-10-29T10:10:00Z", [7])
+        third = self.refresh(source, now=NOW + dt.timedelta(minutes=10))
+        current = [record for record in third.observations
+                   if record.state == po.STATE_CURRENT]
+        self.assertEqual([(record.work_item_id, record.artifact)
+                          for record in current], [(7, OTHER)])
+        self.assertEqual(third.by_id(first_id).state, po.STATE_REVOKED)
+        sources = po.read_sources(third, work_item_id=7, app="ameesh",
+                                  now=NOW + dt.timedelta(minutes=10))
+        self.assertEqual([item["sha"] for item in sources], [OTHER])
+
+    def test_an_older_exclusion_does_not_revoke_a_newer_deployment(self):
+        """#9623 (3) : une exclusion ancienne ne doit pas invalider une preuve
+        de deploiement plus recente (la copie a ete reposee depuis)."""
+        actif(os.path.join(self.staging, "mise-a-jour", "actif-old.json"),
+              SHA, "2026-10-29T10:00:00Z", [],
+              lots_demandes=[7], lots_inactifs=[7])
+        actif(os.path.join(self.staging, "mise-a-jour", "actif-new.json"),
+              OTHER, "2026-10-29T10:05:00Z", [7])
+        projection = self.refresh(self.source())
+        sources = po.read_sources(projection, work_item_id=7, app="ameesh",
+                                  now=NOW)
+        self.assertEqual([item["sha"] for item in sources], [OTHER])
+        self.assertEqual(projection.revocations, ())
+
+    def test_an_incomplete_attribution_revokes_with_its_own_reason(self):
+        """#9623 (3) : une liste root incomplete exclut le lot sans pouvoir le
+        nommer ; le deploiement anterieur est invalide avec la raison adaptee."""
+        path = os.path.join(self.staging, "mise-a-jour", "actif-a.json")
+        actif(path, SHA, "2026-10-29T10:00:00Z", [7])
+        first = self.refresh(self.source())
+        first_id = next(record.id for record in first.observations
+                        if record.state == po.STATE_CURRENT)
+        actif(path, SHA, "2026-10-29T10:05:00Z", [],
+              lots_demandes=[7], lots_inactifs=[7],
+              controles_vm={"lots_complets": False, "lots_inactifs": []})
+        second = self.refresh(self.source(), now=NOW + dt.timedelta(minutes=5))
+        self.assertEqual(second.by_id(first_id).state, po.STATE_REVOKED)
+        revocation = next(item for item in second.revocations
+                          if item["target"] == first_id)
+        self.assertEqual(revocation["reason"], "root-copy-incomplete")
+        self.assertEqual(po.read_sources(second, work_item_id=7, app="ameesh",
+                                         now=NOW + dt.timedelta(minutes=5)), [])
+
     def test_release_declared_lot_excluded_by_stale_copy_is_not_deployed(self):
         """#9623 (3) : la coupure peut declarer un lot que le staging n'a pas
         rendu actif ; le rapport de release ne doit pas le prouver deploye."""
@@ -244,6 +323,34 @@ class StagingCollectorTest(Bench):
         self.assertEqual([record.work_item_id for record in current], [8])
         self.assertEqual(po.read_sources(projection, work_item_id=7,
                                          app="ameesh", now=NOW), [])
+
+    def test_release_exclusion_also_revokes_the_previous_deployment(self):
+        """#9623 (3) : une coupure dont l'attestation exclut le lot invalide le
+        deploiement anterieur, meme si son rapport ne le declare pas deploye."""
+        actif(os.path.join(self.staging, "mise-a-jour", "actif-a.json"),
+              SHA, "2026-10-29T10:00:00Z", [7, 8])
+        release(os.path.join(self.staging, "release", "reports", "r1.json"),
+                OTHER, NOW.timestamp(), [7, 8],
+                date="2026-10-29T10:05:00Z",
+                attestation_extra={"lots_inactifs": [7]})
+        projection = self.refresh(self.source())
+        current = [record for record in projection.observations
+                   if record.state == po.STATE_CURRENT]
+        self.assertEqual([(record.work_item_id, record.artifact)
+                          for record in current], [(8, OTHER)])
+        old = next(record for record in projection.observations
+                   if record.work_item_id == 7
+                   and record.artifact == SHA)
+        self.assertEqual(old.state, po.STATE_REVOKED)
+        revocation = next(item for item in projection.revocations
+                          if item["target"] == old.id)
+        self.assertEqual(revocation["reason"], "root-copy-stale")
+        self.assertEqual(po.read_sources(projection, work_item_id=7,
+                                         app="ameesh", now=NOW), [])
+        self.assertEqual(
+            [item["sha"] for item in po.read_sources(
+                projection, work_item_id=8, app="ameesh", now=NOW)],
+            [OTHER])
 
     def test_two_identical_attestations_are_not_an_edit(self):
         """Le chemin fait partie de l'id : un doublon n'est pas une edition."""
