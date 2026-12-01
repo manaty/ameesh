@@ -4924,6 +4924,7 @@
     "note_unleased",
     "operator_pause",
     "operator_pause_expire",
+    "operator_pause_expire_due",
     "retire",
     "restore",
     "reachability",

@@ -385,6 +385,21 @@ LIVE_REVIEW_START_SLACK_S = 300.0
 #: délibérés tourne à chaque passe — on espace cette lecture d'une fenêtre,
 #: l'auditeur nommé (`auditeur`) restant résolu sans canon.
 MEASURE_CANONS_TTL_S = 300.0
+#: #9643 : la levée des pauses opérateur est un travail de MESH, pas de runner.
+#: Tant que chaque passe de chaque exécuteur balayait toutes les pauses
+#: (`ameesh_operator_pause_expire` sans nom), 45 runners faisaient 37,8 M
+#: appels à 15 ms (558 ks de PostgreSQL, diagnostic #5764). Un contrôle par
+#: fenêtre et par exécuteur, avec une sonde d'index qui sort avant l'appel
+#: quand rien n'est échu, garde la levée dans la minute (#3961) sans coût
+#: proportionnel au nombre d'agents.
+OPERATOR_PAUSE_EVERY_S = 15.0
+#: #9643 : même règle pour le dessaisissement des arrêts délibérés : la liste
+#: des agents arrêtés change rarement, et la relire à chaque passe coûtait
+#: l'agrégat `bool_or(to_jsonb(work_items))` par assigné (25,4 M appels à
+#: 11 ms, 279 ks). Un lot assigné à un agent arrêté entre deux fenêtres est
+#: rendu à la suivante ; la transaction revérifie toujours l'agent et le lot
+#: (`stopped_with`, #753).
+STOPPED_LOTS_EVERY_S = 10.0
 #: L85 : rétention du journal d'événements, au plus une fois par heure
 EVENTS_PRUNE_EVERY_S = 3600.0
 #: CTX-02b (#4870) : la qualité d'une session reprise par un worker neuf se
@@ -14695,11 +14710,21 @@ class Runner:
         SKIP LOCKED). La levée a son événement d'audit (`operator_pause_events`)
         et une note dans le fil du projet de l'agent ; le déclencheur de 0441
         réveille l'exécuteur qui le tient. Une erreur de base est journalisée
-        une fois, jamais fatale à la passe."""
+        une fois, jamais fatale à la passe.
+
+        #9643 : au plus un contrôle par `OPERATOR_PAUSE_EVERY_S`, et
+        `agent_pause.expire` sonde l'index partiel avant d'appeler la fonction
+        SQL : au repos, aucun appel `ameesh_operator_pause_expire` ne part.
+        Un verrou consultatif de mesh, pris par `expire` seulement quand une
+        échéance est due, n'en laisse qu'un exécuteur lever à la fois."""
         from . import agent_pause
 
         if getattr(self, "mediated", False) or self.dry_run:
             return []
+        now = time.monotonic()
+        if now < getattr(self, "_operator_pause_next", 0.0):
+            return []
+        self._operator_pause_next = now + OPERATOR_PAUSE_EVERY_S
         try:
             done = agent_pause.expire(self.db)
         except db_mod.DbError as exc:
@@ -14943,11 +14968,23 @@ class Runner:
         Claude, B1). La transaction de `release_agent` revérifie elle-même
         l'état du registre (`stopped_with`, N3). Ne dépend d'aucun agent : tout
         exécuteur vivant le fait ; idempotent. Une erreur de base n'est pas
-        fatale à la passe ; `--dry-run` dit ce qui serait fait sans écrire."""
+        fatale à la passe ; `--dry-run` dit ce qui serait fait sans écrire.
+
+        #9643 : au repos (aucun agent arrêté, ou aucun d'eux ne tient de lot),
+        la liste n'est relue qu'une fois par `STOPPED_LOTS_EVERY_S` et par
+        exécuteur. Les agents arrêtés d'un mesh (11 sur le hub au diagnostic)
+        ne changent qu'à l'arrêt d'un agent : relire à chaque passe de chaque
+        exécuteur la liste puis l'agrégat `bool_or` de leurs lots coûtait
+        25,4 M appels à 11 ms. Un lot assigné à un agent arrêté entre deux
+        fenêtres est rendu à la suivante ; dès qu'un arrêté tient un lot, la
+        passe reprend à chaque fois (le dessaisissement n'attend pas)."""
         from . import work as work_mod
 
         if getattr(self, "mediated", False):
             return []  # L109 : le registre est tenu par le serveur
+        mono = time.monotonic()
+        if mono < getattr(self, "_stopped_lots_next", 0.0):
+            return []
         # #3907 : le balayage tourne à chaque passe de chaque exécuteur, et une
         # passe suit chaque NOTIFY du mesh. `overview()` y coûtait 0,4 à 1,2 s
         # et saturait la base commune (27/10, charge 44 sur 4 vCPU) : le filtre
@@ -14969,6 +15006,8 @@ class Runner:
         # chaque passe.
         stopped = [{"name": name} for name in names]
         if not stopped:
+            # #9643 : rien à dessaisir — la fenêtre court avant la relecture.
+            self._stopped_lots_next = mono + STOPPED_LOTS_EVERY_S
             return []
         # #2877 : ce que ces agents tiennent encore, en UNE lecture sans verrou.
         # `release_lots` verrouille la ligne du registre de l'agent le temps de
@@ -14987,6 +15026,10 @@ class Runner:
             return []
         stopped = [a for a in stopped if a["name"] in held]
         if not stopped:
+            # #9643 : des agents arrêtés, mais plus rien de tenu — le cas au
+            # repos du hub (11 agents `manuel` sans lot) : une lecture par
+            # fenêtre et par exécuteur, pas une par passe.
+            self._stopped_lots_next = mono + STOPPED_LOTS_EVERY_S
             return []
         cache = getattr(self, "_measure_canons_cache", None)
         now = time.time()
