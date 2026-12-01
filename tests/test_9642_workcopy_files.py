@@ -59,6 +59,25 @@ class LooseFilesTest(unittest.TestCase):
             self.assertIsNone(named["lot"])
             self.assertIsNone(anonymous["agent"])
 
+    def test_quick_inventory_includes_clone_without_deep_pass(self):
+        with tempfile.TemporaryDirectory() as root:
+            clone = os.path.join(root, "agent1-scratch")
+            os.mkdir(clone)
+            subprocess.run(["git", "-C", clone, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", clone, "-c", "user.name=Test", "-c",
+                            "user.email=test@example.com", "commit", "--allow-empty",
+                            "-qm", "initial"], check=True)
+            store = SimpleNamespace(worktrees=lambda *args: [])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                report = discovery.discover(None, "host", {"agent1": "/elsewhere"},
+                                            [root], dry_run=True, inventory_only=True)
+            row, = report["plan"]
+            self.assertEqual(row["path"], clone)
+            self.assertEqual(row["agent"], "agent1")
+            self.assertTrue(row["data"]["git_complete"])
+            self.assertEqual(len(row["data"]["unpushed_commits"]), 1)
+            self.assertEqual(row["action"], "garde")
+
     def test_loose_files_are_reported_in_name_order_without_following_links(self):
         with tempfile.TemporaryDirectory() as root:
             for name in ("z.patch", "a.log"):

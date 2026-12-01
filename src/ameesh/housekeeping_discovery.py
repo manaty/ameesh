@@ -290,8 +290,21 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                         continue
                     kind = _marker(path)
                     if kind == "clone":
-                        # #2743: `housekeeping_clones` owns ad-hoc clones
-                        # (attribution, dry-run report, removal guards).
+                        # The deep clone pass owns removal and the full report.
+                        # It does not run on frequent inventories, which must
+                        # nevertheless show a newly created top-level clone.
+                        if inventory_only:
+                            try:
+                                modified_ts = child.stat(follow_symlinks=False).st_mtime
+                            except OSError:
+                                modified_ts = None
+                            size, complete = _directory_size(path)
+                            git_data = _git_inventory(path, budget=budget, deadline=deadline)
+                            git_data.update(modified_ts=modified_ts, size_complete=complete,
+                                            agent_source="name" if named_agent else None)
+                            signal(path, "clone outside a registered worktree; kept",
+                                   bytes=size if complete else None, modified_ts=modified_ts,
+                                   data=git_data, **attribution)
                         continue
                     elif kind == "plain":
                         try:
