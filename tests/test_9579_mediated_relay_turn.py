@@ -4,10 +4,22 @@ from unittest import mock
 from ameesh.accounts import Profile
 from ameesh.mediated_relay_grants import Grant
 from ameesh.mediated_relay_policy import Policy
-from ameesh.mediated_relay_turn import prepare
+from ameesh.mediated_relay_turn import codex_provider, prepare
 
 
 class PrepareTurnTest(unittest.TestCase):
+    def test_codex_provider_keeps_turn_bearer_out_of_arguments(self):
+        grant = Grant('plan', 'https://relay.example/codex/v1', 'opaque-secret', 123, 'p')
+        args, env = codex_provider(grant)
+        self.assertNotIn('opaque-secret', repr(args))
+        self.assertEqual(env, {'AMEESH_PLAN_RELAY_TOKEN': 'opaque-secret'})
+        self.assertIn('model_providers.ameesh_relay.wire_api="responses"', args)
+        self.assertIn('model_providers.ameesh_relay.supports_websockets=false', args)
+        with self.assertRaises(ValueError):
+            codex_provider(Grant('plan', 'http://remote.example/v1', 'opaque', 123, 'p'))
+        with self.assertRaises(ValueError):
+            codex_provider(Grant('deepseek', 'https://relay.example', 'opaque', 123, 'p'))
+
     def test_selects_only_responsible_and_reports_name_without_path(self):
         policy = Policy('server', ('plan', 'deepseek'))
         transport = mock.Mock()
