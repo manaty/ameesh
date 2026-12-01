@@ -1739,6 +1739,10 @@ class StagingTest(unittest.TestCase):
         self.assertIn('runuser -u ameesh -- env HOME=/home/ameesh', ligne)
         self.assertIn("'--journal'", ligne)
         self.assertIn('/home/ameesh/.local/state/ameesh/mise-a-jour/staging-', ligne)
+        # #9622 : distant aussi, actif.py lit le src du commit deploye, jamais
+        # le paquet INSTALLE du venv (qui peut etre N-1).
+        self.assertIn("PYTHONPATH='/home/ameesh/work/snap-%s/src'" % self.sha[:8],
+                      ligne)
         copies = [l for l in self.calls() if l.startswith('ssh-copie-journal ')]
         self.assertEqual(len(copies), 1, self.calls())
         # #5797 : ecriture sous l'identite ameesh, jamais root ni chown.
