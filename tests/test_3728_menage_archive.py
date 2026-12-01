@@ -83,6 +83,22 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
         _write(os.path.join(wt, "__pycache__", "m.pyc"))              # cache
         return wt
 
+    def test_change_during_archive_keeps_worktree(self):
+        wt = self.dirty("lot-7")
+        original = ha.archive
+
+        def archive_then_change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            changed = os.path.join(wt, "notes", "todo.md")
+            _write(changed, text="changed after archive\n")
+            os.utime(changed, (time.time() + LATER, time.time() + LATER))
+            return result
+
+        with mock.patch.object(ha, "archive", side_effect=archive_then_change):
+            _store, _entries, plan = self.run_pass(wt, {7: "merged"})
+        self.assertTrue(os.path.isdir(wt))
+        self.assertIn("changed during archive", plan[0]["detail"])
+
     def test_merged_dirty_worktree_archived_then_removed(self):
         wt = self.dirty("lot-7")
         head = _git("rev-parse", "HEAD", cwd=wt).strip()

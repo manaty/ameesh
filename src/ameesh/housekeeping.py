@@ -5525,6 +5525,16 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
             refusal = archive()
             if refusal:
                 return "garde", freed, refusal, built
+            # Archiving and the off-host push can take time. A writer may have
+            # changed a file after its contents were copied without changing
+            # HEAD. Recheck the idle guard before moving the tree to trash.
+            if idle_before is not None:
+                again = build_artifacts.survey(path, rules, skip_roots=skip_roots,
+                                               skip_ids=skip_ids, budget=work_budget)
+                if not again["complete"] or again["identity"] != ident:
+                    return "garde", freed, "worktree rescan incomplete or changed", built
+                if again["latest"] > idle_before:
+                    return "garde", freed, "worktree changed during archive", built
         else:
             # the build output is gone; its links (#7189) were never artifacts
             leftovers = ignored_leftovers(path, budget=window, links=rules)
