@@ -956,10 +956,9 @@ class AgentWorker(threading.Thread):
         #: #9620 : la ligne de registre de l'agent a disparu (TRUNCATE,
         #: restauration, réconciliation). Le worker se gare au lieu de mourir :
         #: le processus `ameesh run` reste vivant, la réclamation est retentée
-        #: et le service reprend dès que la ligne revient.
-        self._row_missing = False
-        self._row_missing_since: float | None = None
-        self._row_missing_log_at = 0.0
+        #: et le service reprend dès que la ligne revient. L'état vit en défauts
+        #: de classe (`_row_missing*`), pour les workers construits sans
+        #: `__init__` par les tests.
         #: L159f4 r2 : le fil de renouvellement du worker (son renouvellement en
         #: cours peut encore prolonger `lease_held_until` après la fin du tour)
         self.heartbeat_thread: threading.Thread | None = None
@@ -1514,6 +1513,13 @@ class AgentWorker(threading.Thread):
     #: s'arrête proprement) et réessaie la réclamation à ce pas.
     ROW_MISSING_RETRY_S = 5.0
     ROW_MISSING_LOG_S = 300.0
+    #: #9620 : état du garage, en défauts de classe pour qu'un worker construit
+    #: sans `__init__` (tests) le lise comme « ligne présente ». `__init__` ne
+    #: le repose pas : seuls `_park_row_missing` et `_retry_missing_row` le
+    #: changent.
+    _row_missing = False
+    _row_missing_since: float | None = None
+    _row_missing_log_at = 0.0
 
     def _park_row_missing(self, cause: str) -> None:
         """#9620 : garer un worker dont la ligne de registre a disparu.

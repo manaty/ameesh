@@ -4,7 +4,9 @@
 Témoin du lot : supprimer la ligne d'un agent servi → le worker se gare, le
 processus reste vivant et le journal dit la cause ; la ligne revient → le bail
 est repris et le service reprend. La readiness/alerte voit « runner vivant,
-0 worker servi » quand un tour attend sans bail.
+0 worker servi » quand un tour attend sans bail ; une ligne supprimée ne
+supprime plus la preuve de vie, l'alerte `runner_row_missing` lit l'unité
+vivante dans le relevé de l'hôte (`cgroup.runners`).
 """
 from __future__ import annotations
 
@@ -182,6 +184,93 @@ class RunnerNoWorkerAlertTest(PgTestCase):
             "UPDATE agent_registry SET status = 'idle', pending_prompt = NULL"
             " WHERE name = 'attente'")
         self.assertEqual(self.alertes(), [])
+
+
+class RunnerRowMissingAlertTest(PgTestCase):
+    """#9620 : la ligne supprimée ne supprime plus la preuve de vie.
+
+    La présence vient du relevé de l'hôte (`host_resources.cgroup.runners`,
+    mesuré dans les cgroups), pas de `agent_registry` : supprimer la ligne d'un
+    agent servi laisse une unité vivante et lève `runner_row_missing`.
+    """
+
+    NAME = "phenix"
+
+    def setUp(self):
+        super().setUp()
+        registry.upsert(self.db, self.NAME, harness="claude", host=self.cfg.host)
+        self.record_unit(self.NAME)
+
+    def record_unit(self, agent, *, host=None):
+        """Le relevé que l'exécuteur publie : son unité est mesurée vivante."""
+        host = host or self.cfg.host
+        storage.of(self.db).hosts.record({
+            "host": host,
+            "runner_id": "runner-%s@%s" % (agent, host),
+            "mem_available_bytes": 8 * 1024 ** 3,
+            "cgroup": {"runners": [{
+                "agent": agent,
+                "unit": "ameesh-runner-agent@%s.service" % agent,
+                "path": "/sys/fs/cgroup/ameesh.slice/ameesh-agents.slice/"
+                        "ameesh-runner-agent@%s.service" % agent,
+                "mem_used": 0.1,
+            }]},
+        })
+
+    def delete_row(self):
+        self.db.execute("DELETE FROM agent_registry WHERE name = %s", (self.NAME,))
+        self.assertIsNone(registry.get(self.db, self.NAME))
+
+    def alerts(self):
+        return [a for a in exploitation.alerts(
+                    self.cfg, self.db, now=time.time(), local_pool=False)
+                if a["type"] == "runner_row_missing"]
+
+    def test_missing_row_alerts_from_the_independent_unit_reading(self):
+        self.delete_row()
+        out = self.alerts()
+        self.assertEqual(len(out), 1, out)
+        alert = out[0]
+        self.assertEqual(alert["agent"], self.NAME)
+        self.assertEqual(alert["host"], self.cfg.host)
+        self.assertEqual(alert["unit"],
+                         "ameesh-runner-agent@%s.service" % self.NAME)
+        self.assertIn("no registry row", alert["detail"])
+        self.assertIn("ameesh-runner-agent@%s.service" % self.NAME,
+                      alert["detail"])
+        self.assertEqual(exploitation.alert_key(alert),
+                         ("runner_row_missing", self.NAME, self.cfg.host))
+
+    def test_the_returning_row_resolves_the_alert(self):
+        self.delete_row()
+        self.assertEqual(len(self.alerts()), 1)
+        registry.upsert(self.db, self.NAME, harness="claude", host=self.cfg.host)
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_renamed_agent_does_not_alert_on_its_old_unit(self):
+        # L'unité garde le nom d'avant le renommage ; la ligne porte l'alias.
+        self.delete_row()
+        registry.upsert(self.db, "nouveau", harness="claude", host=self.cfg.host)
+        self.db.execute(
+            "UPDATE agent_registry SET aliases = %s WHERE name = 'nouveau'",
+            (["phenix"],))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_stale_reading_does_not_prove_the_unit_alive(self):
+        self.delete_row()
+        self.db.execute(
+            "UPDATE host_resources SET sampled_at = now() - interval '1 hour'")
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_reading_without_the_unit_does_not_alert(self):
+        self.delete_row()
+        self.db.execute("UPDATE host_resources SET cgroup = '{}'::jsonb")
+        self.assertEqual(self.alerts(), [])
+
+    def test_the_alert_is_pushed_by_default(self):
+        from ameesh import notify
+        self.assertIn("runner_row_missing", notify.DEFAULT_TYPES)
+        self.assertIn("runner_row_missing", notify.TYPE_LABELS)
 
 
 class RunnerServiceParkTest(PgTestCase):
