@@ -110,7 +110,7 @@ class LooseFilesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             scratch = os.path.join(root, "scratch")
             os.mkdir(scratch)
-            detail = "directory without a Git marker; never removed automatically"
+            detail = "directory without a Git marker; kept pending recovery checks"
             st = os.lstat(scratch)
             store = SimpleNamespace(worktrees=lambda *args: [],
                 latest_by_path=lambda *args, **kwargs: [{"path": scratch, "detail": detail,
@@ -132,7 +132,7 @@ class LooseFilesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             scratch = os.path.join(root, "scratch")
             os.mkdir(scratch)
-            detail = "directory without a Git marker; never removed automatically"
+            detail = "directory without a Git marker; kept pending recovery checks"
             store = SimpleNamespace(worktrees=lambda *args: [],
                 latest_by_path=lambda *args, **kwargs: [{"path": scratch, "detail": detail,
                     "action": "signaled", "at_ts": time.time(),
@@ -142,6 +142,58 @@ class LooseFilesTest(unittest.TestCase):
                                             inventory_only=True)
             self.assertEqual(len(report["entries"]), 1)
             self.assertGreater(report["entries"][0]["data"]["first_seen"], 123)
+
+    def test_notice_is_journaled_only_after_delivery_and_not_repeated(self):
+        row = {"kind": "workcopy", "path": "/work/a-scratch", "agent": "a",
+               "data": {"identity": [1, 2], "first_seen": 123, "agent_source": "name"}}
+        report = {"plan": [row], "entries": [], "skipped": []}
+        with mock.patch("ameesh.mail.send", return_value=42) as send:
+            discovery.notify_workcopies(None, "host", report, now=456, dry_run=True)
+            send.assert_not_called()
+            discovery.notify_workcopies(None, "host", report, now=456, dry_run=False)
+        event, = report["entries"]
+        self.assertEqual(event["data"]["notice_id"], 42)
+        self.assertEqual(event["data"]["notice_at"], 456)
+        report = {"plan": [event], "entries": [], "skipped": []}
+        with mock.patch("ameesh.mail.send") as send:
+            discovery.notify_workcopies(None, "host", report, now=500, dry_run=False)
+            send.assert_not_called()
+
+    def test_failed_notice_never_starts_delay(self):
+        row = {"kind": "workcopy", "path": "/work/a-scratch", "agent": "a",
+               "data": {"identity": [1, 2], "first_seen": 123, "agent_source": "name"}}
+        report = {"plan": [row], "entries": [], "skipped": []}
+        with mock.patch("ameesh.mail.send", side_effect=RuntimeError("mail unavailable")):
+            discovery.notify_workcopies(None, "host", report, now=456, dry_run=False)
+        self.assertEqual(report["entries"], [])
+        self.assertTrue(report["skipped"])
+
+    def test_notice_respects_pass_budget(self):
+        row = {"kind": "workcopy", "path": "/work/a-scratch", "agent": "a",
+               "data": {"identity": [1, 2], "first_seen": 123, "agent_source": "name"}}
+        report = {"plan": [row], "entries": [], "skipped": []}
+        with mock.patch("ameesh.mail.send") as send:
+            discovery.notify_workcopies(None, "host", report, now=456, dry_run=False,
+                                        budget=SimpleNamespace(expired=lambda: True))
+            send.assert_not_called()
+        self.assertTrue(report["skipped"])
+
+    def test_notice_follows_same_entry_across_inventory_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "agent1-scratch")
+            os.mkdir(path)
+            st = os.lstat(path)
+            previous = {"path": path, "action": "signaled", "at_ts": time.time(),
+                        "detail": "directory without a Git marker; kept pending recovery checks",
+                        "data": {"identity": [st.st_dev, st.st_ino], "first_seen": 123,
+                                 "notice_agent": "agent1", "notice_at": 456, "notice_id": 42}}
+            store = SimpleNamespace(worktrees=lambda *args: [],
+                                    latest_by_path=lambda *args, **kwargs: [previous])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                report = discovery.discover(None, "host", {"agent1": "/elsewhere"},
+                                            [root], dry_run=True, inventory_only=True)
+            self.assertEqual(report["plan"][0]["data"]["notice_id"], 42)
+            self.assertEqual(report["plan"][0]["data"]["notice_at"], 456)
 
 class CommitPreservationTest(unittest.TestCase):
     def test_remote_archive_verifies_ref_and_reports_evidence(self):

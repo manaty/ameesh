@@ -11,6 +11,7 @@ registration and age guard.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import time
@@ -186,6 +187,9 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
         now = time.time()
         data = dict(metadata.pop("data", {}) or {})
         data.update(identity=identity, first_seen=(prior_data.get("first_seen") if same else now))
+        if same and prior_data.get("notice_agent") == agent:
+            data.update(notice_agent=agent, notice_at=prior_data.get("notice_at"),
+                        notice_id=prior_data.get("notice_id"))
         line = dict(kind="workcopy", path=path, agent=agent, lot=None, detail=detail,
                     data=data, **metadata)
         plan.append(dict(line, action="garde"))
@@ -326,7 +330,7 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                             # consume the worktree phase; incomplete readings are
                             # explicitly marked as such.
                             size, complete = _directory_size(path)
-                            signal(path, "directory without a Git marker; never removed automatically",
+                            signal(path, "directory without a Git marker; kept pending recovery checks",
                                    bytes=size if complete else None, modified_ts=modified_ts,
                                    data={"modified_ts": modified_ts, "size_complete": complete,
                                          "agent_source": "name" if named_agent else None},
@@ -350,3 +354,51 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
     if exhausted() or len(remaining) > DISCOVERY_LIMIT:
         skipped.append("work copy discovery: bounded inventory incomplete")
     return {"entries": entries, "plan": plan, "skipped": skipped}
+
+
+def notify_workcopies(db, host: str, report: dict, *, now: float, dry_run: bool,
+                      budget=None) -> None:
+    """Inform named agents of newly discovered loose entries in bounded batches.
+
+    A name is only a clue, which the message makes explicit. A successful
+    notice is journaled with the entry identity; an unreadable mailbox leaves
+    the entry unnotified and cannot start its recovery delay.
+    """
+    if dry_run:
+        return
+    from . import mail
+
+    grouped = {}
+    for row in report["plan"]:
+        data = row.get("data") or {}
+        agent = row.get("agent")
+        if (row.get("kind") != "workcopy" or not agent or not data.get("identity")
+                or data.get("agent_source") != "name" or data.get("notice_id")):
+            continue
+        grouped.setdefault(agent, []).append(row)
+    for agent, rows in sorted(grouped.items()):
+        if budget is not None and budget.expired():
+            report["skipped"].append("workcopy notices: pass budget reached")
+            break
+        rows = rows[:50]
+        paths = "\n".join("- " + row["path"] for row in rows)
+        body = ("Le ménage a repéré sur %s des entrées dont le nom vous cite. "
+                "Cette attribution est indicative. Vérifiez-les et placez le travail "
+                "à conserver dans un worktree enregistré ; le ménage pourra récupérer "
+                "les entrées éligibles après 24 h.\n\n%s" % (host, paths))
+        identity = repr([(row["path"], row["data"]["identity"],
+                          row["data"]["first_seen"]) for row in rows])
+        key = "workcopy-" + hashlib.sha256((host + agent + identity).encode()).hexdigest()
+        try:
+            notice_id = mail.send(db, "ameesh", agent, body, host=host,
+                                  kind="notify", idempotency_key=key)
+            if not notice_id:
+                raise ValueError("mail not delivered")
+        except Exception as exc:  # no notice, no recovery clock
+            report["skipped"].append("workcopy notice to %s failed (%s)" %
+                                     (agent, type(exc).__name__))
+            continue
+        for row in rows:
+            data = dict(row["data"], notice_agent=agent, notice_at=now,
+                        notice_id=notice_id)
+            report["entries"].append(dict(row, action="signaled", data=data))

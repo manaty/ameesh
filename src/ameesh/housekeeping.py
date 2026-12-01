@@ -7065,6 +7065,15 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
         found = housekeeping_discovery.discover(
             db, host, local, policy.worktree_roots, dry_run=dry_run,
             budget=worktrees_budget, inventory_only=not artifact_scan)
+        housekeeping_discovery.notify_workcopies(db, host, found, now=now,
+                                                  dry_run=dry_run, budget=worktrees_budget)
+        from . import housekeeping_workcopies
+        housekeeping_workcopies.recover(
+            db, found, host=host, roots=policy.worktree_roots,
+            protected=protected | {troot, croot, cfg.state_dir, *_shared_roots()},
+            running=(running & set(local)) | agents_in_turn | ({"host-busy"} if busy else set()),
+            policy=policy, now=now, dry_run=dry_run,
+            budget=worktrees_budget)
         entries += found["entries"]
         plan += found["plan"]
         skipped += found["skipped"]
@@ -7214,6 +7223,8 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
     # #3802 : la trace des phases reste au journal (relevé `mesure`), pas
     # seulement dans la sortie de cette passe.
     report_measure["host_pass"] = budget.summary()
+    from . import housekeeping_workcopies
+    report_measure["workcopy_recovery"] = housekeeping_workcopies.summary(entries)
     report_measure["deps_kept"] = [dict(line) for line in entries
                                    if line.get("kind") == "deps"
                                    and line.get("action") == "kept"]
