@@ -135,7 +135,8 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                 or (budget is not None and budget.expired()))
 
     def signal(path, detail, **metadata):
-        line = dict(kind="workcopy", path=path, agent=None, lot=None, detail=detail,
+        agent = metadata.pop("agent", None)
+        line = dict(kind="workcopy", path=path, agent=agent, lot=None, detail=detail,
                     **metadata)
         plan.append(dict(line, action="garde"))
         previous = recent.get(path)
@@ -214,6 +215,10 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                         break
                     inspected += 1
                     path = child.path
+                    # A name is a clue, not proof of who created the entry.
+                    # Expose it for follow-up; it must never authorize removal.
+                    named_agent, _ = hk.worktree_named_lots(path, agents)
+                    attribution = {"agent": named_agent or None}
                     if not child.is_dir(follow_symlinks=False):
                         try:
                             st = child.stat(follow_symlinks=False)
@@ -223,7 +228,9 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                         if stat.S_ISREG(st.st_mode):
                             signal(path, "file outside a registered worktree; kept",
                                    bytes=st.st_size, modified_ts=st.st_mtime,
-                                   data={"modified_ts": st.st_mtime, "size_complete": True})
+                                   data={"modified_ts": st.st_mtime, "size_complete": True,
+                                         "agent_source": "name" if named_agent else None},
+                                   **attribution)
                         else:
                             signal(path, "non-regular entry outside a registered worktree; kept",
                                    bytes=st.st_size, modified_ts=st.st_mtime,
@@ -248,7 +255,9 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                             size, complete = _directory_size(path)
                             signal(path, "directory without a Git marker; never removed automatically",
                                    bytes=size if complete else None, modified_ts=modified_ts,
-                                   data={"modified_ts": modified_ts, "size_complete": complete})
+                                   data={"modified_ts": modified_ts, "size_complete": complete,
+                                         "agent_source": "name" if named_agent else None},
+                                   **attribution)
                     elif kind == "linked":
                         signal(path, "linked worktree not inspected in this pass; kept"
                                if inventory_only else

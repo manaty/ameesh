@@ -10,6 +10,20 @@ from ameesh import housekeeping_discovery as discovery
 
 
 class LooseFilesTest(unittest.TestCase):
+    def test_named_scratch_has_inferred_agent_but_no_lot(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "agent1-scratch-42"))
+            os.mkdir(os.path.join(root, "anonymous"))
+            store = SimpleNamespace(worktrees=lambda *args: [])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                report = discovery.discover(None, "host", {"agent1": "/elsewhere"},
+                                            [root], dry_run=True, inventory_only=True)
+            named, anonymous = report["plan"]
+            self.assertEqual(named["agent"], "agent1")
+            self.assertEqual(named["data"]["agent_source"], "name")
+            self.assertIsNone(named["lot"])
+            self.assertIsNone(anonymous["agent"])
+
     def test_loose_files_are_reported_in_name_order_without_following_links(self):
         with tempfile.TemporaryDirectory() as root:
             for name in ("z.patch", "a.log"):
