@@ -94,14 +94,14 @@ class DiscoveryTest(PgTestCase):
         # #2743: ad-hoc clones belong to `housekeeping_clones`, never to this
         # discovery (no duplicate report).
         self.assertNotIn(clone, plan)
-        self.assertNotIn(os.path.join(self.root, "symlink"), plan)
+        self.assertIn("non-regular", plan[os.path.join(self.root, "symlink")]["detail"])
         self.assertEqual(report["entries"], [])
         self.assertEqual(self.store.worktrees("pc"), [])
         self.assertEqual(self.store.recent("pc", 3600), [])
 
         applied = self.discover()
         self.assertEqual([row["path"] for row in self.store.worktrees("pc")], [linked])
-        self.assertEqual(sum(row["action"] == "signaled" for row in applied["entries"]), 2)
+        self.assertEqual(sum(row["action"] == "signaled" for row in applied["entries"]), 3)
         self.assertTrue(all(os.path.isdir(path) for path in (linked, clone, plain, outside)))
         self.assertFalse(any(row["action"] == "registered" for row in self.discover()["entries"]))
 
@@ -169,7 +169,11 @@ class DiscoveryTest(PgTestCase):
         registry.upsert(self.db, "remote", harness="claude", host="other-host", cwd=remote_main)
         cfg = _Cfg(os.path.join(self.tmp, "cleanup-state"))
         policy = hk.Policy(worktree_roots=(self.root,), artifacts=(), deps=False)
-        hk.run_pass(cfg, self.db, policy, host="pc", actor="test", artifact_scan=False)
+        scratch = os.path.join(self.root, "scratch-not-registered")
+        os.mkdir(scratch)
+        quick = hk.run_pass(cfg, self.db, policy, host="pc", actor="test", artifact_scan=False)
+        self.assertTrue(any(row["path"] == scratch and row["action"] == "garde"
+                            for row in quick["plan"]))
         self.assertEqual(self.store.worktrees("pc"), [])
         report = hk.run_pass(cfg, self.db, policy, host="pc", actor="test", artifact_scan=True)
         self.assertEqual([row["path"] for row in self.store.worktrees("pc")], [local])

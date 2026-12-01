@@ -79,12 +79,14 @@ def _attribution(db, path: str, branch: str, agents: dict, witness: str):
 
 
 def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
-             budget=None) -> dict:
+             budget=None, inventory_only: bool = False) -> dict:
     """Bounded, shallow inventory; dry run performs no registration or log.
 
     `agents` contains only this host's registered working directories.
     `roots` comes from its Host card, never from a guess about HOME. Git
     lists each known repository once, including siblings outside the roots.
+    `inventory_only` reports root entries without enumerating repositories or
+    registering worktrees; it is suitable for the frequent runner pass.
     `budget` (#3802), a `housekeeping.PassBudget`: the inventory stops at its
     next step when the pass budget is spent.
     """
@@ -92,18 +94,27 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
     deadline = time.monotonic() + DISCOVERY_BUDGET_S
     seen, candidates = set(), {}
     inspected = 0
+    store = storage.of(db).housekeeping
+    # Frequent inventories must not add the same warning on every pass.
+    # The plan still shows all current findings; the journal refreshes daily.
+    recent = {}
+    if not dry_run and hasattr(store, "latest_by_path"):
+        recent = {row["path"]: row for row in store.latest_by_path(
+            host, "workcopy", since_s=24 * 3600, only_paths_with=("signaled",))}
 
     def exhausted():
         return (inspected >= DISCOVERY_LIMIT or time.monotonic() >= deadline
                 or (budget is not None and budget.expired()))
 
-    def signal(path, detail):
-        line = dict(kind="workcopy", path=path, agent=None, lot=None, detail=detail)
+    def signal(path, detail, **metadata):
+        line = dict(kind="workcopy", path=path, agent=None, lot=None, detail=detail,
+                    **metadata)
         plan.append(dict(line, action="garde"))
-        if not dry_run:
+        previous = recent.get(path)
+        if not dry_run and (not previous or previous.get("detail") != detail):
             entries.append(dict(line, action="signaled"))
 
-    for name, cwd in sorted(agents.items()):
+    for name, cwd in (() if inventory_only else sorted(agents.items())):
         if exhausted():
             break
         cwd = hk._expand(cwd)
@@ -123,7 +134,6 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                 candidates[path] = (row, repo, name)
 
     protected = {hk._real(cwd) for cwd in agents.values()}
-    store = storage.of(db).housekeeping
     tracked = {row["path"] for row in store.worktrees(host, ("active", "kept"))}
     remaining = [item for item in sorted(candidates.items())
                  if item[0] not in protected and item[0] not in tracked]
@@ -171,14 +181,25 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
             continue
         try:
             with os.scandir(root) as children:
-                for child in children:
+                for child in sorted(children, key=lambda entry: entry.name):
                     if exhausted():
                         break
                     inspected += 1
-                    if not child.is_dir(follow_symlinks=False):
-                        continue
                     path = child.path
-                    if path in protected or path in candidates:
+                    if not child.is_dir(follow_symlinks=False):
+                        try:
+                            st = child.stat(follow_symlinks=False)
+                        except OSError:
+                            signal(path, "entry unreadable; kept")
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            signal(path, "file outside a registered worktree; kept",
+                                   bytes=st.st_size, modified_ts=st.st_mtime)
+                        else:
+                            signal(path, "non-regular entry outside a registered worktree; kept",
+                                   bytes=st.st_size, modified_ts=st.st_mtime)
+                        continue
+                    if path in protected or path in candidates or path in tracked:
                         continue
                     kind = _marker(path)
                     if kind == "clone":
@@ -188,7 +209,9 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                     elif kind == "plain":
                         signal(path, "directory without a Git marker; never removed automatically")
                     elif kind == "linked":
-                        signal(path, "linked worktree outside the known local repositories; kept")
+                        signal(path, "linked worktree not inspected in this pass; kept"
+                               if inventory_only else
+                               "linked worktree outside the known local repositories; kept")
                     else:
                         signal(path, "unreadable directory or symbolic Git marker; kept")
         except OSError:

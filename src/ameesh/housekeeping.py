@@ -7017,16 +7017,15 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
         # sans registre, ni dossiers d'agents ni tours en cours connus
         skipped.append("worktrees: registry unreadable, no removal")
     elif policy.worktrees:
-        if artifact_scan:
-            from . import housekeeping_discovery
-            local = {row["name"]: row["cwd"] for row in agent_rows
-                     if row.get("host") == host and row.get("cwd")}
-            found = housekeeping_discovery.discover(
-                db, host, local, policy.worktree_roots, dry_run=dry_run,
-                budget=worktrees_budget)
-            entries += found["entries"]
-            plan += found["plan"]
-            skipped += found["skipped"]
+        from . import housekeeping_discovery
+        local = {row["name"]: row["cwd"] for row in agent_rows
+                 if row.get("host") == host and row.get("cwd")}
+        found = housekeeping_discovery.discover(
+            db, host, local, policy.worktree_roots, dry_run=dry_run,
+            budget=worktrees_budget, inventory_only=not artifact_scan)
+        entries += found["entries"]
+        plan += found["plan"]
+        skipped += found["skipped"]
         wt_entries, wt_plan = _worktree_pass(db, host, dry_run=dry_run,
                                              protected=protected, now=now, running=running,
                                              artifacts=policy.artifacts,

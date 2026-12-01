@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Loose files in an agent work root must not disappear from discovery."""
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from ameesh import housekeeping_discovery as discovery
+
+
+class LooseFilesTest(unittest.TestCase):
+    def test_loose_files_are_reported_in_name_order_without_following_links(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("z.patch", "a.log"):
+                with open(os.path.join(root, name), "w") as stream:
+                    stream.write("abc")
+            os.symlink("a.log", os.path.join(root, "link"))
+            store = SimpleNamespace(worktrees=lambda *args: [])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                report = discovery.discover(None, "host", {}, [root], dry_run=True)
+            rows = report["plan"]
+            self.assertEqual([os.path.basename(row["path"]) for row in rows],
+                             ["a.log", "link", "z.patch"])
+            self.assertEqual(rows[0]["bytes"], 3)
+            self.assertIn("modified_ts", rows[0])
+            self.assertIn("non-regular", rows[1]["detail"])
+            self.assertTrue(all(row["action"] == "garde" for row in rows))
+            self.assertEqual(report["entries"], [])
+
+    def test_quick_inventory_reports_scratch_without_repeating_recent_warning(self):
+        with tempfile.TemporaryDirectory() as root:
+            scratch = os.path.join(root, "scratch")
+            os.mkdir(scratch)
+            detail = "directory without a Git marker; never removed automatically"
+            store = SimpleNamespace(worktrees=lambda *args: [],
+                latest_by_path=lambda *args, **kwargs: [{"path": scratch, "detail": detail}])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                report = discovery.discover(None, "host", {}, [root], dry_run=False,
+                                            inventory_only=True)
+            self.assertEqual(report["plan"][0]["path"], scratch)
+            self.assertEqual(report["entries"], [])
