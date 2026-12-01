@@ -1800,7 +1800,12 @@ else
       rc=1
     fi
   else
-    "$VENV/bin/python" "$ACTIF_PY" --journal "$JOURNAL_ACTIF" "${ARGS_ACTIF[@]}" || rc=$?
+    # #9622 : actif.py lit `ameesh` dans le DEPOT deploye, jamais le paquet
+    # INSTALLE du venv, qui peut etre en retard (N-1) apres une passe
+    # interrompue ; sans cela `vm_adapter_report`, entree apres coup, manque
+    # et le rapport worker devient illisible (AttributeError).
+    PYTHONPATH="$DEPOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+      "$VENV/bin/python" "$ACTIF_PY" --journal "$JOURNAL_ACTIF" "${ARGS_ACTIF[@]}" || rc=$?
   fi
   if [ "$rc" -ne 0 ]; then
     arreter_battement

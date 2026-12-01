@@ -1806,12 +1806,18 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 "reminder_due": bool(reminder_ts is not None and now >= reminder_ts),
                 "gesture": gesture,
             })
-        if terminal_ts is None:
+        # #9617 : un journal qui finit sur `merged` dit la fin du lot, même
+        # sans jalon terminal. Une note sur un lot `delivered` y inscrit sa
+        # phase (`legacy_state`, `_event`) : le 30/11, 23 lots livrés sont
+        # ressortis « qa · aucun relecteur ». Ni revue ni branche ouverte ;
+        # ses retenues et réveils restent lus (déploiement attendu).
+        finished = terminal_ts is not None or state in _TERMINAL_STATES
+        if not finished:
             branch = _branch_name(item.get("branch"))
             if branch:
                 open_branches.setdefault(
                     (str(item.get("app") or ""), branch), []).append(ident)
-        if freeze is not None and terminal_ts is None:
+        if freeze is not None and not finished:
             designation = designations(lot_milestones, lot_events,
                                        agent_families=agent_families)
             unreadable.extend("%s: %s" % (ident, text)

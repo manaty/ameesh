@@ -611,7 +611,8 @@ def rapport_worker(sha):
         return staging_watch.vm_adapter_report(conn, cfg=cfg, sha=sha, now=time.time())
     except Exception as exc:
         return {"state": "reporte", "sha": sha,
-                "detail": "preuve worker illisible: " + type(exc).__name__}
+                "detail": "preuve worker illisible: %s: %s"
+                          % (type(exc).__name__, exc)}
     finally:
         if conn is not None:
             try:

@@ -424,6 +424,27 @@ class WatchTest(PgTestCase):
         with self.assertRaises(watch.WatchError):
             watch.disable(self.here, self.db, "w121", run=self.run_, env=self.env)
 
+    def test_a_stopped_veille_still_emits(self):
+        """#9621 : `veille` est l'identité d'ÉMISSION de la consigne (#3342) ;
+        R3 l'a restaurée à `stopped` le 30/11 et les veilles L121 ont échoué
+        741 fois. Un arrêt du registre ne fait pas taire la minuterie, comme
+        un retrait (#3460) : la veille dépose son instruction."""
+        self.db.execute("DELETE FROM agent_registry WHERE name = %s", (watch.SENDER,))
+        self.addCleanup(self.db.execute, "DELETE FROM agent_registry WHERE name = %s",
+                        (watch.SENDER,))
+        self.db.execute(
+            "INSERT INTO agent_registry (name, harness, host, status, stop_reason,"
+            " status_since) VALUES (%s, 'claude', %s, 'stopped', 'erreur',"
+            " now() - interval '1 hour')",
+            (watch.SENDER, self.here.host))
+        with mock.patch.object(watch.fil, "record"):
+            self.enable()
+            self.assertIn("instruction sent to w121",
+                          watch.send(self.here, self.db, "w121"))
+        [message] = [m for m in storage.of(self.db).mailbox.unread("w121", 200)
+                     if m["sender"] == watch.SENDER]
+        self.assertEqual(message["body"], watch.consigne("w121"))
+
     def test_a_firing_reads_first_and_only_wakes_on_change(self):
         # #5698: a firing reads projects, alerts and due lots first; an
         # unchanged reading never opens a turn.

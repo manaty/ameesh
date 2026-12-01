@@ -264,6 +264,21 @@ class EnvoiRefuseTest(_Base):
         self.assertEqual(self.pending("veille"), [])
         self.assertEqual(self.pending("orchestrateur"), [])
 
+    def test_identite_de_veille_arretee_emet_quand_meme(self):
+        """#9621 : `veille` est l'identité d'ÉMISSION de la consigne (#3342).
+        R3 l'a restaurée à `stopped` le 30/11 et les veilles L121 ont échoué
+        741 fois ; un arrêt du registre ne la fait pas taire, comme un retrait
+        (#3460), et l'expéditeur reste averti que les réponses sont perdues."""
+        self.agent("veille", team="", harness="other", mode="externe")
+        self.stop("veille", reason="erreur", text="restaurée à stopped par R3")
+        proc = self.send("orchestrateur", "Veille 12:30 faite, rien à signaler.",
+                         "--from", "veille", AGENT_MAIL_NAME="claude1")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("delivered to orchestrateur", proc.stdout)
+        self.assertIn("warning: replies to veille are not delivered", proc.stderr)
+        self.assertEqual(self.pending("orchestrateur"),
+                         ["Veille 12:30 faite, rien à signaler."])
+
     def test_destinataire_non_reveillable_le_message_part_avec_avertissement(self):
         """#858 : agent inscrit mais non réveillable à l'instant (profil divergé,
         en attente du prochain canon sync) : le message est déposé, le réveil

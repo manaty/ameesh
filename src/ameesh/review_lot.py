@@ -91,7 +91,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
-from . import lot_class, plan_git, projects, storage, work
+from . import lot_class, plan_git, projects, storage, work, work_lifecycle as lifecycle
 
 #: la référence qui identifie le lot de relecture d'un lot fusionné
 PREFIX = "review-after-merge:"
@@ -963,6 +963,274 @@ def _heads_on_merge(db, lot: int, merged: str, repo: Optional[str] = None) -> li
     return heads
 
 
+def _entered_in_candidates(db, item: dict, merged: str, frozen: str,
+                           repo: Optional[str] = None) -> bool:
+    """Le gel `frozen` est-il **entré tel quel** dans le commit `merged` ?
+
+    Preuve de contenu, jamais d'ascendance seule (B1/P1 cx1/dev1 #2585) :
+    l'égalité exacte, ou `_entered` — le delta net du commit fusionné depuis
+    son premier parent a le même patch-id que le delta du gel depuis sa base
+    (`_entered`). Un gel A validé, puis C poussé sur A sans regel et fusionné,
+    a un delta A+C : `_entered` est faux et la relecture reste due. Une
+    résolution de fusion qui ajoute du contenu est refusée de même.
+
+    `catch_up` ne reçoit pas de dépôt : il vérifie seulement qu'un candidat
+    existe sur l'hôte (`_host_holds_lot_repo`) puis laisse `class_at_merge`
+    résoudre le clone. La preuve de contenu suit la même résolution, sans
+    jamais l'élargir : une composition dont le commit fusionné porte d'autres
+    lots a un delta net différent, `_entered` est faux et la relecture reste
+    due (conservateur, §8). Un dépôt explicite reste autoritaire (aucun
+    repli), comme pour `_heads_on_merge`."""
+    if plan_git.same_commit(frozen, merged):
+        return True
+    if not frozen or not merged or not repo:
+        candidates = []
+    else:
+        candidates = [repo]
+    if not candidates:
+        try:
+            candidates = _candidate_repos(db, item, repo or "")
+        except Exception:  # noqa: BLE001 - résolution impossible : pas de dispense
+            return False
+    return any(_entered(path, merged, frozen) for path in candidates)
+
+
+#: Les états depuis lesquels une entrée en `validated` est une transition de
+#: quorum. `work.move` n'autorise `validated` que depuis ceux-là ; une note
+#: écrite pendant `validated` a le même état mais un prédécesseur `validated`.
+_VALIDATED_FROM = (lifecycle.QA, lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
+#: Le trigger écrit la ligne du lot et l'événement du mesh dans la même
+#: transaction ; deux instants à moins d'une seconde sont le même fait, et
+#: c'est la ligne du lot (qui porte la note) qui tranche.
+_SAME_EVENT_S = 1.0
+
+
+def _merge_event_moment(db, lot: int, *,
+                        not_before: Optional[float] = None) -> Optional[float]:
+    """Le premier passage du journal à l'état `merged` après `not_before`.
+
+    Le jalon `merged` peut avoir été **reposé** tardivement (#9587) : son
+    `at` est alors une date de pose, pas la fusion. Le journal garde la
+    transition réelle. Le journal du mesh (0396) est lu d'abord, parce qu'il
+    a survécu au vidage de #9565 et que le journal du lot peut n'avoir qu'une
+    note `merged` rejouée par une restauration ; le journal du lot sert de
+    repli quand le mesh n'a pas la ligne (lots antérieurs à 0396).
+
+    `not_before` borne la lecture au gel courant : une fusion antérieure du
+    même lot (ou un événement rejoué) ne date pas cette fusion-ci."""
+    bound = ""
+    mesh_params: tuple = ("lot:%d" % int(lot),)
+    lot_params: tuple = (int(lot),)
+    if not_before is not None:
+        bound = " AND created_at >= to_timestamp(%s)"
+        mesh_params += (float(not_before),)
+        lot_params += (float(not_before),)
+    try:
+        rows = db.query(
+            "SELECT extract(epoch from created_at)::float8 AS at_ts"
+            "  FROM ameesh_events"
+            " WHERE type = 'lot.updated' AND object = %s"
+            "   AND data->>'state' = 'merged'" + bound +
+            " ORDER BY id LIMIT 1", mesh_params)
+        if rows:
+            at = float(rows[0].get("at_ts") or 0.0)
+            if at > 0:
+                return at
+    except Exception:  # noqa: BLE001 - journal du mesh illisible
+        pass
+    try:
+        rows = db.query(
+            "SELECT extract(epoch from created_at)::float8 AS at_ts"
+            "  FROM work_item_events"
+            " WHERE work_item_id = %s AND state = 'merged'" + bound +
+            " ORDER BY id LIMIT 1", lot_params)
+        if rows:
+            at = float(rows[0].get("at_ts") or 0.0)
+            if at > 0:
+                return at
+    except Exception:  # noqa: BLE001 - journal du lot illisible
+        pass
+    return None
+
+
+def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
+    """L'instant de la fusion effective, jamais la seule pose du jalon.
+
+    Le jalon `merged` nomme le sha fusionné, mais son `at` peut avoir été
+    reposé après coup (#9587) : une note `validated` écrite entre la fusion
+    et ce repos passerait alors pour antérieure. Le premier passage du
+    journal à `merged` (la transition réelle) borne la fusion ; on garde le
+    plus tôt des deux, un doute ne recule jamais la borne. **Sans passage
+    daté au journal, la pose du jalon ne date rien** : la dispense est
+    refusée (doute, §8), jamais accordée sur une date peut-être reposée. Un
+    jalon annulé par une correction est ignoré (#2317) ; un sha absent de
+    tout jalon retombe sur le dernier effectif."""
+    try:
+        rows = [mark for mark in work.milestones(db, int(lot), limit=None) or []
+                if str(mark.get("kind") or "") == "merged"
+                and not mark.get("annulled")
+                and mark.get("at_ts") is not None]
+    except Exception:  # noqa: BLE001 - jalon illisible : pas de borne
+        return None
+    if not rows:
+        return None
+    matching = [mark for mark in rows
+                if plan_git.same_commit(mark.get("sha"), merged)]
+    posed = max(float(mark["at_ts"]) for mark in (matching or rows))
+    before = [mark for mark in _freezes(db, lot)
+              if mark.get("at_ts") is not None
+              and float(mark["at_ts"]) <= posed]
+    not_before = float(before[-1]["at_ts"]) if before else None
+    event_at = _merge_event_moment(db, lot, not_before=not_before)
+    if event_at is None:
+        return None       # pas de preuve datée : le jalon peut être reposé
+    if event_at < posed:
+        return event_at
+    return posed
+
+
+def _validated_events(db, lot: int) -> list[dict]:
+    """Les **transitions** du lot à `validated`, du plus ancien au plus récent.
+
+    Le journal du lot (`work_item_events`) est la source première. Le journal
+    du mesh (`ameesh_events`, append-only, 0396) a survécu au vidage de
+    #9565 : c'est lui que l'auditeur a relu pour #9593-#9598, et le relire ici
+    empêche qu'une restauration perde la preuve de quorum avec les verdicts.
+    Les deux journaux sont lus et dédupliqués par instant (la même transition
+    est écrite dans les deux par le trigger) ; un journal illisible ne rend
+    que l'autre, jamais une preuve inventée.
+
+    #9618 (B cx2) : **une note n'est pas une transition**. Une ligne
+    `work_item_events` porte l'état courant du lot, pas seulement les
+    changements : toute note écrite pendant `validated` a `state='validated'`
+    (et #8396 : une note d'entretien peut écrire `validated` après la fusion).
+    Seule une entrée en `validated` depuis un état qui l'autorise, avec la
+    note de transition (`… → validated`), prouve le quorum. Le journal du lot
+    tranche quand il a la ligne (il porte la note) ; le mesh, qui n'a pas la
+    note, ne peut distinguer que par l'état précédent et ne sert que pour les
+    lignes perdues par la restauration."""
+    found: dict[float, dict] = {}
+    lot_times: list[float] = []
+    try:
+        rows = sorted(storage.of(db).work.events(int(lot), None) or [],
+                      key=lambda event: int(event.get("id") or 0))
+        previous = None
+        for event in rows:
+            state = str(event.get("state") or "")
+            if state == "validated":
+                at = float(event.get("created_ts") or 0.0)
+                if at > 0:
+                    note = str(event.get("note") or "")
+                    lot_times.append(at)
+                    found[round(at, 3)] = {
+                        "at_ts": at,
+                        "source": "lot",
+                        # `work.move` écrit « <état> → validated » en tête ;
+                        # une note libre, même au même état, ne le fait pas.
+                        "transition": (previous in _VALIDATED_FROM
+                                       and note.startswith(
+                                           "%s → validated" % previous)),
+                    }
+            previous = state
+    except Exception:  # noqa: BLE001 - journal du lot illisible : le mesh reste
+        pass
+    try:
+        rows = db.query(
+            "SELECT id, extract(epoch from created_at)::float8 AS at_ts,"
+            "       data->>'state' AS state"
+            "  FROM ameesh_events"
+            " WHERE type = 'lot.updated' AND object = %s"
+            " ORDER BY id", ("lot:%d" % int(lot),))
+        previous = None
+        for row in rows or []:
+            state = str(row.get("state") or "")
+            if state == "validated":
+                at = float(row.get("at_ts") or 0.0)
+                key = round(at, 3)
+                duplicate = any(abs(at - moment) <= _SAME_EVENT_S
+                                for moment in lot_times)
+                if at > 0 and key not in found and not duplicate:
+                    found[key] = {   # le journal du lot tranche quand il l'a
+                        "at_ts": at,
+                        "source": "mesh",
+                        "transition": previous in _VALIDATED_FROM,
+                    }
+            previous = state
+    except Exception:  # noqa: BLE001 - journal du mesh indisponible
+        pass
+    return sorted(found.values(), key=lambda row: row["at_ts"])
+
+
+def _validated_on_merge(db, item: dict, *, merged: str,
+                        repo: Optional[str] = None) -> Optional[dict]:
+    """#9618 : le quorum prouvé au journal (`validated`) couvre-t-il la fusion ?
+
+    Le passage en `validated` est écrit quand la porte des avis a atteint son
+    quorum sur la **tête gelée** ; il survit à la perte des jalons `verdict`
+    (#9565) et le repos des jalons `merged` (#9587) ne le rouvre pas. Seule
+    une **transition** de quorum compte : une note écrite pendant `validated`
+    — notamment la note d'entretien post-fusion de #8396 — porte le même état
+    sans prouver de passage de porte, et ne dispense de rien.
+
+    La preuve vaut si le gel que la porte a validé est **entré tel quel** dans
+    le commit fusionné — commit égal, ou même delta net (`_entered`, B1/P1
+    #2585) : une simple ascendance ne suffit jamais (une tête C poussée après
+    le gel et fusionnée a A pour ancêtre, jamais pour contenu relu).
+
+    Deux gardes de temps : le passage `validated` doit précéder la fusion
+    **réelle** — le premier passage du journal à `merged`, jamais la seule
+    date de pose d'un jalon reposé (#9587) ; et **tout gel postérieur au
+    passage, jusqu'à la fusion**, rend la preuve caduque — un regel a changé
+    la tête, et douter ne dispense jamais (§8). Un gel postérieur à la fusion
+    (correctif) ne compte pas : il n'est pas entré dans ce commit.
+
+    La preuve ne remplace jamais une famille désignée : l'appelant l'écarte
+    pour une mission #6990, qui attend un avis nommé.
+
+    Rend `{freeze, at_ts, source, how}` ou `None` ; ne lève jamais."""
+    if not merged or not item:
+        return None
+    lot = int(item.get("id") or 0)
+    if not lot:
+        return None
+    freezes = [row for row in _freezes(db, lot)
+               if str(row.get("sha") or "").strip()
+               and row.get("at_ts") is not None]
+    if not freezes:
+        return None
+    merged_at = _merged_moment(db, lot, merged)
+    if merged_at is None:
+        # Sans borne haute, « avant la fusion » n'est pas prouvé : la
+        # relecture reste due, jamais dispensée par une note tardive.
+        return None
+    for event in reversed(_validated_events(db, lot)):
+        if not event.get("transition"):
+            continue          # une note n'est pas un passage de porte
+        at = float(event.get("at_ts") or 0.0)
+        if at <= 0 or at > merged_at:
+            continue
+        before = [row for row in freezes
+                  if float(row.get("at_ts") or 0.0) <= at]
+        if not before:
+            continue
+        frozen = before[-1]
+        frozen_sha = str(frozen.get("sha") or "").strip()
+        if not frozen_sha:
+            continue
+        after = [row for row in freezes
+                 if at < float(row.get("at_ts") or 0.0) <= merged_at
+                 and not plan_git.same_commit(row.get("sha"), frozen_sha)]
+        if after:
+            continue          # un regel a changé la tête : preuve caduque
+        how = ("equal" if plan_git.same_commit(frozen_sha, merged)
+               else "entered")
+        if how == "equal" or _entered_in_candidates(db, item, merged,
+                                                    frozen_sha, repo):
+            return {"freeze": frozen_sha, "at_ts": at,
+                    "source": str(event.get("source") or ""), "how": how}
+    return None
+
+
 def _fallback_claims(ops, lot: int) -> list:
     """#7012 : les marques de repli lisibles du journal du lot, sans conclure.
 
@@ -1038,15 +1306,24 @@ def _family_at(db, actor: str, at_ts, *, families) -> str:
 
 def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
                       author: Optional[dict] = None, families,
-                      only_families=()) -> dict:
+                      only_families=(), merged: str = "",
+                      repo: Optional[str] = None) -> dict:
     """Les avis `ok` d'une **autre famille** qui couvrent déjà `heads` (#2585).
 
-    Rend `{done, accepted, blocked}`. `done` n'est vrai qu'avec assez d'avis
-    indépendants : dernier verdict de chaque relecteur, `ok`, sur une des
-    têtes, d'un acteur distinct de l'auteur, de famille **tracée à l'instant
-    du verdict** (`_family_at`) et différente de celle de l'auteur (un auteur
-    humain n'a pas de famille). Un `blocked` courant interdit la dispense :
-    la correction puis un `ok` restent dus.
+    Rend `{done, accepted, blocked, validated}`. `done` n'est vrai qu'avec
+    assez d'avis indépendants : dernier verdict de chaque relecteur, `ok`, sur
+    une des têtes, d'un acteur distinct de l'auteur, de famille **tracée à
+    l'instant du verdict** (`_family_at`) et différente de celle de l'auteur
+    (un auteur humain n'a pas de famille). Un `blocked` courant interdit la
+    dispense : la correction puis un `ok` restent dus.
+
+    #9618 : quand les verdicts manquent, une **transition** `validated` du
+    journal est la preuve que la porte a atteint son quorum sur la tête gelée.
+    Elle ne remplace les avis que pour **un** avis dû (la preuve ne nomme pas
+    les familles) et jamais pour une mission #6990 de famille en pause
+    (`only_families`), qui attend un avis nommé. La preuve de contenu est
+    portée par `validated` : gel entré tel quel (égalité ou `_entered`) avant
+    la fusion réelle ; une note au même état ne prouve rien.
 
     `only_families` (#6990) restreint la preuve aux familles nommées : la
     relecture due après un repli est celle de la famille en pause, jamais
@@ -1060,7 +1337,7 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
     jamais de fermer une preuve manquante."""
     only = {str(family).strip().lower() for family in only_families or ()
             if str(family).strip()}
-    out = {"done": False, "accepted": [], "blocked": []}
+    out = {"done": False, "accepted": [], "blocked": [], "validated": None}
     author = author or {}
     name = str(author.get("name") or "").strip()
     if not name or not heads:
@@ -1106,9 +1383,19 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
     if blocked:
         # Un avis bloquant n'est pas une relecture rendue : la relecture
         # après fusion reste due (la correction suit son propre lot).
-        return {"done": False, "accepted": accepted, "blocked": blocked}
-    out.update({"done": len(accepted) >= int(required),
-                "accepted": accepted, "blocked": blocked})
+        return {"done": False, "accepted": accepted, "blocked": blocked,
+                "validated": None}
+    out.update({"accepted": accepted, "blocked": blocked})
+    out["done"] = len(accepted) >= int(required)
+    # #9618 : la porte a pu valider la tête gelée avant la fusion ; ses
+    # verdicts peuvent manquer (restauration #9565) sans que le quorum soit
+    # perdu. La preuve ne vaut que pour un avis (elle ne nomme pas de
+    # familles) et jamais pour une mission de famille en pause (#6990).
+    if not out["done"] and not only and int(required) <= 1:
+        proof = _validated_on_merge(db, item, merged=merged, repo=repo)
+        if proof:
+            out["done"] = True
+            out["validated"] = proof
     return out
 
 
@@ -1119,7 +1406,8 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     """Ouvre le lot de relecture du lot léger `lot`, s'il n'existe pas déjà.
 
     Rend `{lot, id, created, class, merged_class, critical, reviews,
-    already_reviewed, reviewed_by, fallback, why}` — ne lève jamais. `klass`
+    already_reviewed, reviewed_by, validated, fallback, why}` — ne lève
+    jamais. `klass`
     est la classe lue sur le diff fusionné ; seule `light` ouvre un lot de
     relecture, un doute ou une classe supérieure n'ouvre rien (le canon §2 ne
     demande une relecture après fusion que pour les lots légers), sauf le repli
@@ -1136,6 +1424,13 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     entrée dans la fusion (`repo` : `_entered`). Un avis bloquant, une famille
     inconnue, un sha différent ou une preuve Git absente laissent la relecture
     due.
+
+    #9618 : sans verdicts, une **transition** `validated` du journal (quorum
+    de la porte sur la tête gelée), antérieure à la fusion réelle et dont le
+    gel est entré tel quel (égalité ou `_entered`), dispense la relecture d'un
+    seul avis : `validated` porte la preuve, `reviewed_by` reste vide. Une
+    note au même état, une mission #6990 et une relecture à deux avis (#2374)
+    gardent leur dû.
 
     #4747 : un porteur de paquet (`integration/**`) n'ouvre rien — ses unités
     ont leurs avis sur leur tête gelée, et son éventuel delta propre de
@@ -1169,7 +1464,7 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     out = {"lot": lot, "id": None, "created": False, "class": review_class,
            "merged_class": merged_class, "critical": critical,
            "reviews": reviews, "already_reviewed": False, "reviewed_by": [],
-           "fallback_unproven": False, "why": ""}
+           "validated": None, "fallback_unproven": False, "why": ""}
     ops = storage.of(db).work
     # #6990 : un lot admis par le repli d'une famille en pause (décision owner
     # #213032 a) garde une relecture due **après** fusion, celle de la famille
@@ -1254,21 +1549,39 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     # contenu. Les familles de l'auteur et des relecteurs sont celles du canon
     # compilé (#2664), jamais une liste locale.
     try:
+        heads = _heads_on_merge(db, lot, merged_sha, repo=repo)
         reviewed = _reviewed_on_head(
-            db, item, heads=_heads_on_merge(db, lot, merged_sha, repo=repo),
-            required=reviews, author=author, families=families,
+            db, item, heads=heads, required=reviews, author=author,
+            families=families,
             only_families=((str(fallback.get("family") or ""),)
-                           if fallback is not None else ()))
+                           if fallback is not None else ()),
+            merged=(heads[0] if heads else ""), repo=repo)
     except Exception:  # noqa: BLE001 - lecture impossible : la relecture reste due
-        reviewed = {"done": False, "accepted": [], "blocked": []}
+        reviewed = {"done": False, "accepted": [], "blocked": [],
+                    "validated": None}
     if reviewed["done"]:
+        proof = reviewed.get("validated") or {}
         reviewed_by = ", ".join("%s (%s)" % (entry["actor"], entry["family"])
                                 for entry in reviewed["accepted"])
+        if proof:
+            proof_text = ("état `validated` du journal sur la tête gelée %s, "
+                          "avant la fusion" % str(proof.get("freeze") or "")[:12])
+            why = ("quorum déjà prouvé au journal sur la tête fusionnée : %s — "
+                   "pas de lot de relecture ouvert" % proof_text)
+            terminal_note = ("%s%d quorum `validated` sur la tête gelée %s : "
+                             "pas de lot de relecture ouvert"
+                             % (TERMINAL_PREFIX, lot,
+                                str(proof.get("freeze") or "")[:12]))
+        else:
+            why = ("avis déjà rendu sur la tête fusionnée : %s — pas de lot de "
+                   "relecture ouvert" % reviewed_by)
+            terminal_note = ("%s%d avis déjà rendu sur la tête fusionnée : %s"
+                             % (TERMINAL_PREFIX, lot, reviewed_by))
         out.update({
             "already_reviewed": True,
             "reviewed_by": reviewed["accepted"],
-            "why": ("avis déjà rendu sur la tête fusionnée : %s — pas de lot de "
-                    "relecture ouvert" % reviewed_by),
+            "validated": proof or None,
+            "why": why,
         })
         # La marque terminale est le fait durable : le rattrapage ne
         # réexaminera pas un lot déjà relu (souvent sans dépôt pour prouver le
@@ -1277,9 +1590,7 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
         # avis dû.
         try:
             ops.log_review_attempt(
-                lot, str(item.get("state") or ""),
-                "%s%d avis déjà rendu sur la tête fusionnée : %s"
-                % (TERMINAL_PREFIX, lot, reviewed_by), actor)
+                lot, str(item.get("state") or ""), terminal_note, actor)
         except Exception:  # noqa: BLE001 - marque de confort, jamais bloquante
             pass
         return out
@@ -1701,8 +2012,8 @@ def open_for_merge(db, lot: int, *, merged_sha: str = "", pr=None,
     lot = int(lot)
     out = {"lot": lot, "id": None, "created": False, "class": "",
            "merged_class": "", "critical": False, "reviews": 0,
-           "already_reviewed": False, "reviewed_by": [], "fallback": None,
-           "fallback_unproven": False, "why": ""}
+           "already_reviewed": False, "reviewed_by": [], "validated": None,
+           "fallback": None, "fallback_unproven": False, "why": ""}
     try:
         item = work.get(db, lot)
         if item is None:
@@ -1744,6 +2055,7 @@ def open_for_merge(db, lot: int, *, merged_sha: str = "", pr=None,
                     "reviews": int(opened.get("reviews") or 0),
                     "already_reviewed": bool(opened.get("already_reviewed")),
                     "reviewed_by": list(opened.get("reviewed_by") or []),
+                    "validated": opened.get("validated"),
                     "fallback": opened.get("fallback"),
                     "fallback_unproven": bool(opened.get("fallback_unproven")),
                     "why": opened.get("why") or ""})
@@ -1900,6 +2212,10 @@ def catch_up(db, *, repo: str = "", target: str = "",
     #2585 : un candidat dont la tête est déjà relue par une autre famille
     n'ouvre rien ; il reçoit la marque terminale (`reviewed`) au lieu d'être
     retenté à chaque balayage — la relecture est rendue, pas manquante.
+    #9618 : la preuve peut être le passage `validated` du journal (quorum de
+    la porte sur la tête gelée), lu aussi dans `ameesh_events` quand une
+    restauration a vidé le journal du lot (#9565) : le repos des jalons
+    `merged` (#9587) ne rouvre pas une relecture sans objet.
 
     #3426 (pilote, 24/10/2026) : le rattrapage tourne sur **chaque hôte**, mais
     seul un hôte qui peut nommer un dépôt pour le lot le tente
@@ -2068,16 +2384,25 @@ def catch_up(db, *, repo: str = "", target: str = "",
                 # #2585 : la relecture est déjà rendue sur la tête fusionnée ;
                 # aucune mission n'est due, et le candidat ne doit pas revenir
                 # à chaque balayage (marque terminale, pas une tentative).
+                # #9618 : la preuve peut être l'état `validated` du journal,
+                # dont les verdicts ont disparu au vidage (#9565).
                 out["reviewed"] += 1
                 out["terminal"] += 1
-                reviewed_by = ", ".join(
-                    "%s (%s)" % (entry.get("actor"), entry.get("family"))
-                    for entry in done.get("reviewed_by") or ()) or "?"
+                proof = done.get("validated") or {}
+                if proof:
+                    detail = ("quorum `validated` au journal sur la tête gelée "
+                              "%s, avant la fusion"
+                              % str(proof.get("freeze") or "?")[:12])
+                else:
+                    reviewed_by = ", ".join(
+                        "%s (%s)" % (entry.get("actor"), entry.get("family"))
+                        for entry in done.get("reviewed_by") or ()) or "?"
+                    detail = ("avis déjà rendu sur la tête fusionnée : %s"
+                              % reviewed_by)
                 # `open_after_merge` a déjà posé la marque terminale avec la
                 # même raison ; ne pas la doubler (elle est best effort, le
                 # repli la pose si elle a manqué).
-                close_terminal(lot, state, "avis déjà rendu sur la tête fusionnée : %s"
-                               % reviewed_by)
+                close_terminal(lot, state, detail)
                 continue
             if done.get("id") or "déjà" in str(done.get("why") or ""):
                 # un autre exécuteur a ouvert la relecture entre la sélection

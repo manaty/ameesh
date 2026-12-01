@@ -19,6 +19,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,8 @@ import tempfile
 import unittest
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
+
+from ameesh import staging_watch
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / 'deploy/mise-a-jour'
@@ -1413,6 +1416,15 @@ class StagingSignalTest(unittest.TestCase):
         self.assertIn('--mode pc-smichea=poste', ligne)
         self.assertNotIn('--sans-sonde', ligne)
 
+    def test_actif_local_lit_le_src_du_depot_pas_le_venv(self):
+        """#9622 : le venv peut etre N-1 ; le signal lit `$DEPOT/src`, le
+        depot deploye, et non le paquet installe du venv."""
+        self.creer_poste_installe()
+        p = self.run_staging('--rapporteurs', 'docs01')
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        ligne = self.actifs()[0]
+        self.assertIn('PYTHONPATH=%s/src' % self.repo, ligne)
+
     def test_journal_porte_la_preuve_de_sonde_en_json(self):
         """B2 : le detail de `sante` est le rapport structure, lie au commit."""
         self.creer_poste_installe()
@@ -1595,7 +1607,8 @@ case "${1:-}" in
   -) printf 'venv-python notification %s\n' "$*" >> "$state/calls.log"; exit 0 ;;
 esac
 if [ "$(basename "${1:-}")" = actif.py ]; then
-  printf 'actif %s\n' "$*" >> "$state/calls.log"
+  # #9622 : le PYTHONPATH dit d'ou actif.py lit `ameesh` (depot, pas venv).
+  printf 'actif PYTHONPATH=%s | %s\n' "${PYTHONPATH:-}" "$*" >> "$state/calls.log"
   # arguments exacts (une raison contient des espaces) pour rejouer le vrai
   # controle des preuves sur le journal reel (#3853)
   printf '%s\0' "$@" > "$state/actif.args"
@@ -1692,6 +1705,82 @@ while index < len(args):
         break
 raise SystemExit(subprocess.run(args[index:], cwd=cwd, env=env).returncode)
 '''
+
+
+#: #9622 : temoin « venv N-1, depot N ». Charge actif.py comme le vrai
+#: lancement, mais remplace la seule lecture de base par un rapport fixe ;
+#: imprime le module `staging_watch` reellement importe.
+TEMOIN_WORKER = r'''
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location('actif_9622', sys.argv[1])
+actif = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(actif)
+from ameesh import staging_watch
+if not hasattr(staging_watch, 'vm_adapter_report'):
+    print(json.dumps({'state': 'n-1',
+                      'module': getattr(staging_watch, '__file__', '')}))
+    raise SystemExit(0)
+staging_watch.vm_adapter_report = lambda *a, **k: {
+    'state': 'temoin', 'module': staging_watch.__file__}
+actif.config.load = lambda: object()
+class Conn:
+    def close(self):
+        pass
+actif.db_mod.connect = lambda cfg: Conn()
+print(json.dumps(actif.rapport_worker(sys.argv[2])))
+'''
+
+
+class RapportWorkerTest(unittest.TestCase):
+    """#9622 : le rapport worker vient du depot deploye et dit son erreur."""
+
+    def setUp(self):
+        self.actif = charger_actif()
+
+    def test_detail_porte_le_type_et_le_message_de_l_exception(self):
+        conn = mock.Mock()
+        with mock.patch.object(staging_watch, 'vm_adapter_report',
+                               side_effect=AttributeError('module staging_watch incomplet')), \
+                mock.patch.object(self.actif.config, 'load', return_value=mock.Mock()), \
+                mock.patch.object(self.actif.db_mod, 'connect', return_value=conn):
+            rapport = self.actif.rapport_worker(SHA)
+        self.assertEqual('reporte', rapport['state'])
+        self.assertIn('AttributeError', rapport['detail'])
+        self.assertIn('module staging_watch incomplet', rapport['detail'])
+        conn.close.assert_called_once_with()
+
+    def test_temoin_venv_n_moins_1_et_depot_n(self):
+        """Un venv N-1 (sans `vm_adapter_report`) et un depot N : le rapport
+        worker vient du `src` du depot, pas du paquet installe."""
+        with tempfile.TemporaryDirectory(prefix='ameesh-9622-') as tmp:
+            tmp = Path(tmp)
+            vieux = tmp / 'site-venv'
+            shutil.copytree(ROOT / 'src/ameesh', vieux / 'ameesh',
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            module = vieux / 'ameesh/staging_watch.py'
+            texte = module.read_text(encoding='utf-8')
+            self.assertIn('def vm_adapter_report(', texte)
+            module.write_text(texte.replace(
+                'def vm_adapter_report(',
+                'def vm_adapter_report_n_moins_1('), encoding='utf-8')
+            travail = tmp / 'travail'
+            travail.mkdir()
+            env = dict(env_isole(), PYTHONPATH=os.pathsep.join(
+                [str(ROOT / 'src'), str(vieux)]))
+            env['AMEESH_CONFIG'] = os.environ.get('AMEESH_CONFIG', '')
+            env['AGENT_MESH_CONFIG'] = env['AMEESH_CONFIG']
+            p = subprocess.run(
+                [sys.executable, '-c', TEMOIN_WORKER,
+                 str(DEPLOY / 'actif.py'), SHA],
+                cwd=travail, env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            rapport = json.loads(p.stdout)
+            self.assertEqual('temoin', rapport['state'], rapport)
+            self.assertEqual((ROOT / 'src/ameesh/staging_watch.py').resolve(),
+                             Path(rapport['module']).resolve())
 
 
 class HotesPartagesTest(unittest.TestCase):
