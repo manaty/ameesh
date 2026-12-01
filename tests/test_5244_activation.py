@@ -34,6 +34,30 @@ class Steps(unittest.TestCase):
         self.assertFalse(activation.step_of(lot(1), "b" * 12, receipts=None,
                                             proof=PROOF)["counted"])
 
+    def test_stale_root_copy_blocks_activation_until_the_copy_is_reposed(self):
+        """#9623 (3) : le commit est celui de l'hote, mais le correctif du lot
+        dort dans /opt ; le lot n'est pas actif. La copie reposee, la meme
+        preuve sans exclusion l'active (temoin refuse puis permis)."""
+        stale = activation.Evidence(ancestors=PROOF.ancestors,
+                                    known=PROOF.known, lots_inactifs={1})
+        view = activation.step_of(lot(1), "a" * 12, receipts=None, proof=stale)
+        self.assertEqual((view["step"], view["counted"]), ("merged", False))
+        self.assertEqual(view["reason"], "root-copy-stale")
+        view = activation.step_of(lot(1), "a" * 12, receipts=None, proof=PROOF)
+        self.assertEqual((view["step"], view["counted"]), ("active", True))
+
+    def test_incomplete_root_list_withholds_every_lot(self):
+        """#9623 (3) : un correctif non attribue peut toucher n'importe quel
+        lot; une liste incomplete n'exonere donc aucun lot."""
+        incomplete = activation.Evidence(ancestors=PROOF.ancestors,
+                                         known=PROOF.known,
+                                         lots_incomplets=True)
+        for ident in (1, 2):
+            view = activation.step_of(lot(ident), "a" * 12, receipts=None,
+                                      proof=incomplete)
+            self.assertEqual((view["step"], view["counted"]), ("merged", False))
+            self.assertEqual(view["reason"], "root-copy-incomplete")
+
     def test_absence_of_evidence_is_not_a_negative(self):
         for item, sha, proof in ((lot(1), "d" * 12, PROOF),  # commit absent du clone
                                  (lot(1), None, PROOF),
@@ -183,6 +207,50 @@ class Clone(unittest.TestCase):
         self.assertTrue(proof.contains(self.first[:12]))
         self.assertFalse(proof.contains(self.second[:12]))
         self.assertEqual(proof.known, {self.second})
+
+    def test_evidence_reads_the_stale_root_copy_per_host(self):
+        """#9623 (3) : la preuve d'activation lit la comparaison /opt de
+        chaque hote actif ; une liste incomplete ne nomme aucun lot sur."""
+        controls = {
+            "verdict": "retard",
+            "hotes": {
+                "vm1": {"verdict": "retard", "lots": ["#7"],
+                        "lots_complets": True},
+                "vm2": {"verdict": "ok", "lots": [], "lots_complets": True},
+            },
+            "lots": ["#7"], "lots_inactifs": [], "lots_complets": True,
+        }
+        hosts = {"vm1": {"sha": self.second, "controles_vm": controls},
+                 "vm2": {"sha": self.second},
+                 # un poste reporte ne porte aucun contenu : son ancienne
+                 # comparaison ne retient rien.
+                 "poste": {"sha": None, "absent": True,
+                           "controles_vm": controls}}
+        proof = self.evidence(hosts, [self.second])
+        self.assertEqual(proof.lots_inactifs, {7})
+        self.assertFalse(proof.lots_incomplets)
+        view = activation.step_of(lot(7), self.second[:12], receipts=None,
+                                  proof=proof)
+        self.assertEqual((view["step"], view["counted"]), ("merged", False))
+        # une liste incomplete ne nomme aucun lot sur : le lot reste merged
+        controls["hotes"]["vm1"]["lots_complets"] = False
+        controls["hotes"]["vm1"]["lots"] = []
+        controls["lots"] = []
+        controls["lots_complets"] = False
+        proof = self.evidence(hosts, [self.second])
+        self.assertTrue(proof.lots_incomplets)
+        view = activation.step_of(lot(7), self.second[:12], receipts=None,
+                                  proof=proof)
+        self.assertEqual((view["step"], view["counted"]), ("merged", False))
+        self.assertEqual(view["reason"], "root-copy-incomplete")
+        # la copie reposee : la preuve suivante ne porte plus d'exclusion
+        hosts["vm1"].pop("controles_vm")
+        proof = self.evidence(hosts, [self.second])
+        self.assertEqual(proof.lots_inactifs, set())
+        self.assertFalse(proof.lots_incomplets)
+        view = activation.step_of(lot(7), self.second[:12], receipts=None,
+                                  proof=proof)
+        self.assertEqual((view["step"], view["counted"]), ("active", True))
 
     def test_unknown_attested_commit_measures_nothing(self):
         self.assertIsNone(self.evidence({"vm1": {"sha": "d" * 40}}).ancestors)

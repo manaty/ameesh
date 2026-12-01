@@ -441,12 +441,15 @@ def controles_vm(evenements: list[dict], hotes=None) -> dict | None:
     per diverging file, the lots whose delivered change still sits in the
     repository and not under `/opt` (the helper walks the file history back to
     the installed copy).  Those lots are **not active** on that host: the
-    attestation carries the lot/host/file link and the mail says so, so a lot
-    touching `deploy/vm-adapter/remote/**` is never declared done through a
-    stale root copy (canon §5).  Host activation itself is not withheld
-    (canon §3): the host does run the deployed commit.  Returns None when the
-    launcher of the journal did not run the comparison (older checkout), so
-    the attestation schema stays unchanged for them.
+    attestation carries the lot/host/file link, removes them from its per-lot
+    proof (`lots`) and says so in the mail, so a lot touching
+    `deploy/vm-adapter/remote/**` is never declared done through a stale root
+    copy (canon §5).  An incomplete attribution excludes every requested lot
+    instead of guessing: an unnamed fix may touch any of them.  Host
+    activation itself is not withheld (canon §3): the host does run the
+    deployed commit.  Returns None when the launcher of the journal did not
+    run the comparison (older checkout), so the attestation schema stays
+    unchanged for them.
     """
     retenus = set(hotes) if hotes is not None else None
     hotes_vus = {}
@@ -657,6 +660,11 @@ def attestation_partagee(attestation: dict) -> dict:
         "reportes": attestation.get("reportes") or {},
         "non_concluants": attestation.get("non_concluants") or {},
         "lots": attestation.get("lots") or [],
+        #: #9623 : la preuve par lot se lit avec son exclusion.  Un lot absent
+        #: de `lots` n'est pas actif (copie root ancienne) ; `lots_demandes`
+        #: garde la demande du staging pour le diagnostic et le courrier.
+        "lots_demandes": attestation.get("lots_demandes") or [],
+        "lots_inactifs": attestation.get("lots_inactifs") or [],
         "rapporteurs": attestation.get("rapporteurs") or [],
     }
     if "vm_adapter" in attestation:
@@ -794,16 +802,18 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
                           "/opt/ameesh-vm-adapter depuis le commit deploye "
                           "(pose-AG1-vm-operator.sh), puis verifier le recu de "
                           "sante ; l'activation des hotes n'est pas retenue.")
-    if attestation["lots"]:
-        inactifs_lots = sorted(
-            {entree.get("lot") for entree in (controles or {}).get("lots_inactifs") or ()
-             if isinstance(entree, dict) and entree.get("lot")},
-            key=lambda lot: int(lot[1:]) if lot[1:].isdigit() else 0)
-        texte = ", ".join("#%s" % lot for lot in attestation["lots"])
-        if inactifs_lots:
-            texte += " ; NON actifs sur la copie root actuelle : %s" % (
-                ", ".join(inactifs_lots))
-        lignes += ["", "Lots concernes : %s" % texte]
+    demandes = attestation.get("lots_demandes") or []
+    exclus = attestation.get("lots_inactifs") or []
+    if demandes:
+        #: #9623 : `lots` est la preuve par lot (actifs seulement).  Un lot
+        #: demande mais absent de la preuve est nomme ici : la copie root
+        #: ancienne, ou une liste d'attribution incomplete, l'a exclu.
+        texte = ", ".join("#%s" % lot for lot in attestation["lots"]) or "aucun"
+        lignes += ["", "Lots actifs : %s" % texte]
+        if exclus:
+            lignes.append("Lots NON actifs (copie root ancienne ou liste "
+                          "incomplete) : %s"
+                          % ", ".join("#%s" % lot for lot in exclus))
     lignes += ["", "Preuves : journal %s ; attestation %s"
                % (attestation["journal"], chemin),
                "Aucune cloture automatique : reprends ta verification apres "
@@ -888,6 +898,26 @@ def main(argv: list[str] | None = None) -> int:
         print("signal actif NON emis : %s" % exc, file=sys.stderr)
         return 3
 
+    #: #9623 : un lot dont le correctif est reste dans une copie root ancienne
+    #: n'est pas actif (canon §5), meme si le commit de l'hote l'est (canon §3).
+    #: La preuve par lot (`lots`) ne le porte donc pas ; `lots_inactifs` le
+    #: nomme.  Liste d'attribution incomplete : aucun lot demande ne peut etre
+    #: prouve actif, un correctif non attribue peut toucher n'importe lequel.
+    lots_demandes = sorted(set(args.lot))
+    lots_inactifs: set[str] = set()
+    if controles is not None:
+        for entree in controles.get("lots_inactifs") or ():
+            if not isinstance(entree, dict):
+                continue
+            lot = str(entree.get("lot") or "")
+            if lot.startswith("#") and lot[1:].isdigit():
+                if lot[1:] in lots_demandes:
+                    lots_inactifs.add(lot[1:])
+        if (controles.get("verdict") == "retard"
+                and not controles.get("lots_complets", True)):
+            lots_inactifs.update(lots_demandes)
+    lots_actifs = [lot for lot in lots_demandes if lot not in lots_inactifs]
+
     etat_dir = Path(args.etat_dir)
     chemin = etat_dir / ("actif-%s.json" % sha[:12])
     ancienne = {}
@@ -912,7 +942,12 @@ def main(argv: list[str] | None = None) -> int:
         #: #4126 : hotes attestes sans preuve de remise, sonde a reprendre
         "non_concluants": {h: p["non_concluant"] for h, p in sorted(preuve.items())
                            if p.get("non_concluant")},
-        "lots": sorted(set(args.lot)),
+        "lots": lots_actifs,
+        #: #9623 : la demande et l'exclusion restent lisibles separement ; un
+        #: consommateur qui exige une preuve par lot ne voit que `lots`.
+        "lots_demandes": lots_demandes,
+        "lots_inactifs": sorted(lots_inactifs,
+                                key=lambda lot: int(lot) if lot.isdigit() else 0),
         "rapporteurs": sorted(set(args.rapporteur)),
         "notifies": notifies,
         #: emissions en cours : cle ecrite AVANT l'envoi, pour reconcilier

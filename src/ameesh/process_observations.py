@@ -1500,8 +1500,18 @@ def _actif_candidates(source: Source, path: str) -> list[Candidate]:
                        source.staging_reportable_hosts,
                        source.staging_active_hosts)
     lots = _lot_list(payload.get("lots"))
+    exclus = _lot_list(payload.get("lots_inactifs") or [])
+    if set(lots) & set(exclus):
+        raise ValueError("a lot cannot be both active and excluded")
     if not lots:
-        raise ValueError("attestation without lot")
+        #: #9623 : tous les lots demandes sont exclus (copie root ancienne ou
+        #: attribution incomplete). L'attestation reste une preuve d'hote
+        #: valable, mais aucun deploiement n'est invente pour ces lots : sans
+        #: observation, la porte de cloture les refuse.
+        demandes = _lot_list(payload.get("lots_demandes") or [])
+        if not exclus or not demandes or set(demandes) != set(exclus):
+            raise ValueError("attestation without lot")
+        return []
     observed_at = _staging_date(payload.get("date"))
     relative = os.path.relpath(path, source.staging_state_dir)
     digest = _attestation_digest(payload, lots, app=source.staging_app,
@@ -1553,9 +1563,15 @@ def _release_candidates(source: Source, path: str) -> list[Candidate]:
     _check_host_proofs(attestation, sha, source.staging_hosts,
                        source.staging_reportable_hosts,
                        source.staging_active_hosts)
-    lots = _lot_list(report.get("included") or attestation.get("lots"))
-    if not lots:
+    declared = _lot_list(report.get("included") or attestation.get("lots"))
+    if not declared:
         raise ValueError("release report without included lot")
+    #: #9623 : la coupure peut declarer un lot que le staging n'a pas rendu
+    #: actif (copie root ancienne).  Le rapport reste la trace de la release,
+    #: mais aucune observation `deployed` n'est inventee pour ce lot : la
+    #: porte de cloture le refuse jusqu'a la preuve suivante.
+    exclus = _lot_list(attestation.get("lots_inactifs") or [])
+    lots = [lot for lot in declared if lot not in set(exclus)]
     # Le deploiement est date par l'attestation staging, pas par la coupure de
     # release : un rapport coupe plus tard pour un commit plus ancien ne doit
     # pas remplacer un deploiement plus recent. `completed_at` reste dans le
@@ -1576,7 +1592,7 @@ def _release_candidates(source: Source, path: str) -> list[Candidate]:
         "release_sha": sha,
         "tag": str(report.get("tag") or ""),
         "version": str(report.get("version") or ""),
-        "included": sorted(lots),
+        "included": sorted(declared),
         "completed_at": _iso(completed_at) if completed_at else "",
         "ref": relative,
         "attestation": {

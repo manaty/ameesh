@@ -86,24 +86,28 @@ def evenement(hote, etape, verdict='ok', detail=None, ts=TS, sha=SHA,
     return ligne
 
 
-def fichier_controles(lots, chemin='/opt/ameesh-vm-adapter/checks/health.py'):
+def fichier_controles(lots, chemin='/opt/ameesh-vm-adapter/checks/health.py',
+                      complets=True):
     """Fiche d'un fichier root en retard, avec les lots rattaches (canon §5)."""
     return {chemin: {'source': 'deploy/vm-adapter/remote/checks/health.py',
                      'attendu': 'd' * 64, 'installe': 'c' * 64,
                      'verdict': 'retard', 'commit_installe': 'b' * 40,
-                     'lots': list(lots), 'lots_complets': True}}
+                     'lots': list(lots), 'lots_complets': complets}}
 
 
-def rapport_controles(hote, verdict='ok', fichiers=None):
+def rapport_controles(hote, verdict='ok', fichiers=None, complets=None):
     """Rapport JSON de controles-vm.py tel que staging.sh le journalise."""
     fichiers = fichiers or {}
     lots = sorted({lot for fiche in fichiers.values()
                    for lot in fiche.get('lots') or ()})
+    if complets is None:
+        complets = all(fiche.get('lots_complets', True)
+                       for fiche in fichiers.values())
     return {'schema': 'ameesh-controles-vm/1', 'hote': hote, 'sha': SHA,
             'adapter': '/opt/ameesh-vm-adapter', 'verdict': verdict,
             'detail': 'contrôles VM en retard: /opt/ameesh-vm-adapter/checks/health.py'
                       if verdict == 'retard' else '',
-            'fichiers': fichiers, 'lots': lots, 'lots_complets': True}
+            'fichiers': fichiers, 'lots': lots, 'lots_complets': complets}
 
 
 def journal_complet():
@@ -465,19 +469,70 @@ class ActifTest(unittest.TestCase):
         ])
         self.assertTrue(controles['lots_complets'])
         # L'hote reste actif : c'est le lot qui n'est pas actif tant que la
-        # copie root n'est pas reposee.
+        # copie root n'est pas reposee ; la preuve par lot ne le porte donc
+        # pas, et `lots_inactifs` garde le lien avec la demande du staging.
         self.assertEqual(attestation['hotes']['ameesh-agents-1']['actif'], SHA)
+        self.assertEqual(attestation['lots'], [])
+        self.assertEqual(attestation['lots_demandes'], ['9577'])
+        self.assertEqual(attestation['lots_inactifs'], ['9577'])
         partage = self.enregistre.call_args.args[0]
         self.assertEqual(partage['controles_vm'], controles)
+        self.assertEqual(partage['lots'], [])
+        self.assertEqual(partage['lots_demandes'], ['9577'])
+        self.assertEqual(partage['lots_inactifs'], ['9577'])
         corps = self.envois[0]['corps']
         self.assertIn('Lots NON actifs', corps)
         self.assertIn('#9577', corps)
         self.assertIn('#9600', corps)
         self.assertIn(chemin, corps)
         self.assertIn('ne pas les declarer faits', corps)
-        # Le lot deploye par ce staging est nomme non actif dans la liste des
-        # lots concernes, pas seulement dans le paragraphe des controles.
-        self.assertIn('Lots concernes : #9577 ; NON actifs', corps)
+        self.assertIn('Lots actifs : aucun', corps)
+        self.assertIn('Lots NON actifs (copie root ancienne ou liste '
+                      'incomplete) : #9577', corps)
+
+    def test_lot_actif_reste_dans_la_preuve_et_l_inactif_en_est_exclu(self):
+        """#9623 (3) : l'exclusion est par lot ; un lot sans correctif dans la
+        copie ancienne reste dans la preuve du staging."""
+        self.ecrire(journal_controles_vm(
+            {'ameesh-agents-1': 'retard'},
+            {'ameesh-agents-1': fichier_controles(['#9577'])}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '9600',
+                                      '--lot', '9577', '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        self.assertEqual(attestation['lots'], ['9600'])
+        self.assertEqual(attestation['lots_demandes'], ['9577', '9600'])
+        self.assertEqual(attestation['lots_inactifs'], ['9577'])
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['lots'], ['9600'])
+        self.assertEqual(partage['lots_inactifs'], ['9577'])
+        corps = self.envois[0]['corps']
+        self.assertIn('Lots actifs : #9600', corps)
+        self.assertIn('Lots NON actifs (copie root ancienne ou liste '
+                      'incomplete) : #9577', corps)
+
+    def test_liste_incomplete_exclut_tous_les_lots_demandes(self):
+        """#9623 (3) : un correctif non attribue peut toucher n'importe quel
+        lot ; une liste incomplete ne permet donc d'exonerer aucun lot."""
+        self.ecrire(journal_controles_vm(
+            {'ameesh-agents-1': 'retard'},
+            {'ameesh-agents-1': fichier_controles(['#9577'], complets=False)}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '9600',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        controles = attestation['controles_vm']
+        self.assertFalse(controles['lots_complets'])
+        self.assertEqual(attestation['lots'], [])
+        self.assertEqual(attestation['lots_demandes'], ['9600'])
+        self.assertEqual(attestation['lots_inactifs'], ['9600'])
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['lots'], [])
+        self.assertEqual(partage['lots_inactifs'], ['9600'])
+        corps = self.envois[0]['corps']
+        self.assertIn('liste incomplete', corps)
+        self.assertIn('Lots actifs : aucun', corps)
+        self.assertIn('#9600', corps)
 
     def test_controles_vm_agrege_les_verdicts_et_borne_aux_hotes_prouves(self):
         self.assertIsNone(self.actif.controles_vm([]))

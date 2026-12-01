@@ -876,6 +876,17 @@ ignorent le runtime ne prouvent pas le rattrapage.
 Le rapport n'execute aucun geste privilegie : le bureau rattrape par son
 mecanisme autorise ; sans tag, il rapporte « en retard, attend tag ».
 
+Depuis #9623, l'attestation porte aussi le champ additif `controles_vm` :
+verdict des copies root `/opt/ameesh-vm-adapter` par hote, lots dont le
+correctif n'est pas installe avec leurs hotes et fichiers, et drapeau
+`lots_complets`. `lots` ne contient que les lots actifs : un lot exclu par une
+copie root ancienne, ou par une liste d'attribution incomplete, passe dans
+`lots_inactifs` (`lots_demandes` garde la demande du staging). Les
+consommateurs qui deduisent une livraison (`activation`, observations
+`deployed`, confirmation GitHub de release) ne comptent pas un lot exclu ;
+une attestation sans lot actif reste une preuve d'hote valable. Les anciens
+lecteurs peuvent ignorer ces champs.
+
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
 or add a revision section after it by hand; see
