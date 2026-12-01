@@ -1814,6 +1814,22 @@ class DevWork(DevDomain):
                    " AND w.id IN (%s)" % ", ".join(["%s"] * len(ids)))
             params += ids
         else:
+            # #9644 : quand une fenêtre est donnée, `need` part des fusions
+            # effectives de cette fenêtre (index partiel des jalons `merged`,
+            # même condition que le LATERAL `fus`) au lieu des 6 775 lots
+            # démarrés ; la lecture des lots suit par clé primaire. Sans
+            # fenêtre, la sélection reste celle de #5411.
+            window = ""
+            window_params: list = []
+            if since_s is not None:
+                window = (
+                    "     AND w.id IN (SELECT x.work_item_id"
+                    "                   FROM work_item_milestones x"
+                    "                  WHERE x.kind = 'merged'"
+                    "                    AND x.at > now() - make_interval(secs => %s)"
+                    "                    AND " + self._core()._effective_merged("x") + ")"
+                )
+                window_params.append(float(since_s))
             sql = (
                 "WITH need AS MATERIALIZED ("
                 "  SELECT w.id, w.state, w.assignee, w.branch, w.branch_target,"
@@ -1826,6 +1842,7 @@ class DevWork(DevDomain):
                 f"   WHERE w.started_at IS NOT NULL AND w.state <> '{lifecycle.CLOSED}'"
                 "     AND (m.work_item_id IS NULL OR m.diff_files IS NULL"
                 "          OR (m.ci_minutes IS NULL AND w.branch IS NOT NULL))"
+                + window +
                 ") SELECT n.id, n.state, n.assignee, n.branch, n.branch_target,"
                 "         n.change_size, n.issue_ref, n.app,"
                 "         extract(epoch from n.started_at)::float8 AS started_ts,"
@@ -1841,6 +1858,7 @@ class DevWork(DevDomain):
                 "                   ORDER BY x.at DESC, x.id DESC LIMIT 1) fus ON true"
                 "   WHERE (NOT n.measured"
                 "          OR fus.at > now() - make_interval(secs => %s))")
+            params += window_params
             params.append(float(retry_diff_s))
             if since_s is not None:
                 sql += " AND fus.at > now() - make_interval(secs => %s)"
