@@ -89,6 +89,9 @@ class DiscoveryTest(PgTestCase):
         report = self.discover(dry_run=True)
         plan = {row["path"]: row for row in report["plan"]}
         self.assertEqual(plan[linked]["action"], "register")
+        self.assertTrue(plan[linked]["data"]["git_complete"])
+        self.assertEqual(plan[linked]["data"]["branch"], "review/topic")
+        self.assertIsNotNone(plan[linked]["modified_ts"])
         for path in (plain, marker_link):
             self.assertEqual(plan[path]["action"], "garde")
         # #2743: ad-hoc clones belong to `housekeeping_clones`, never to this

@@ -213,7 +213,7 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                 candidates[path] = (row, repo, name)
 
     protected = {hk._real(cwd) for cwd in agents.values()}
-    tracked = {row["path"] for row in store.worktrees(host, ("active", "kept"))}
+    tracked = {row["path"] for row in store.worktrees(host, ("active", "kept"), None)}
     remaining = [item for item in sorted(candidates.items())
                  if item[0] not in protected and item[0] not in tracked]
     for path, (row, repo, witness) in remaining[:DISCOVERY_LIMIT]:
@@ -240,7 +240,17 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
         detail = ("discovered linked worktree; fresh age guard and normal cleanup checks"
                   if lot else "%s: discovered linked worktree; normal orphan checks"
                   % hk.UNATTRIBUTED)
-        line = dict(kind="worktree", path=path, agent=agent, lot=lot, detail=detail)
+        # Report the same inventory for adoptable worktrees as for unknown
+        # repositories; adoption itself still uses the checked values above.
+        size, complete = _directory_size(path)
+        git_data = _git_inventory(path, budget=budget, deadline=deadline)
+        try:
+            modified_ts = os.lstat(path).st_mtime
+        except OSError:
+            modified_ts = None
+        git_data.update(modified_ts=modified_ts, size_complete=complete)
+        line = dict(kind="worktree", path=path, agent=agent, lot=lot, detail=detail,
+                    bytes=size if complete else None, modified_ts=modified_ts, data=git_data)
         plan.append(dict(line, action="register"))
         if dry_run:
             continue
