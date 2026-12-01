@@ -276,10 +276,12 @@ class Hosts(interface.HostResources):
             sizing_history.prune(self.db)
         # Historique court : au-delà de sept jours, la ligne n'a plus d'usage
         # et la table ne doit pas grandir sans fin. Les tranches suivent la
-        # même rétention.
+        # même rétention. La borne est partagée avec `sizing_history`, qui
+        # refuse de recalculer un agrégat sur un reliquat partiel (#9644).
         self.db.execute(
             "DELETE FROM host_resources"
-            " WHERE sampled_at < now() - interval '7 days'", ())
+            " WHERE sampled_at < now() - make_interval(days => %s)",
+            (sizing_history.HOST_RAW_RETENTION_DAYS,))
         self.db.execute(
             "DELETE FROM host_resource_slots"
             " WHERE slot_start < now() - interval '7 days'", ())

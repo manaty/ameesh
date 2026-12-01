@@ -21,6 +21,12 @@ from __future__ import annotations
 #: une journée terminée est finalisée dès le premier relevé suivant.
 HOST_REFRESH_PERIOD_S = 600.0
 
+#: #9644 : rétention des relevés bruts, la même que la purge de `hosts.py`.
+#: La purge est glissante : une journée plus ancienne peut n'en garder qu'une
+#: partie. Recalculer l'agrégat sur ce reliquat écraserait les maxima et
+#: percentiles déjà calculés ; une telle journée est finalisée telle quelle.
+HOST_RAW_RETENTION_DAYS = 7
+
 
 def _refresh_day(db, host, day) -> bool:
     """Recalcule l'agrégat d'une journée ; True quand la ligne est créée."""
@@ -57,6 +63,22 @@ def _refresh_day(db, host, day) -> bool:
     return bool(rows) and bool(rows[0].get("inserted"))
 
 
+def _finalize_day(db, host, day) -> None:
+    """Finalise une journée sans recalculer son agrégat.
+
+    Les relevés bruts sont purgés au-delà de `HOST_RAW_RETENTION_DAYS`
+    (`hosts.py`), et la purge est glissante : pour une journée plus ancienne,
+    il peut n'en rester qu'une partie. L'agrégat est alors la seule trace
+    complète ; le marquer final évite de l'écraser avec ce reliquat (maxima et
+    percentiles perdus) et de le laisser en attente indéfiniment.
+    """
+    db.execute("""
+        UPDATE host_resource_daily SET refreshed_at = now()
+         WHERE host = %s AND day = %s::date
+           AND refreshed_at < ((day + 1)::timestamp AT TIME ZONE 'UTC')
+    """, (host, day))
+
+
 def refresh_host(db, host, day, period_s=HOST_REFRESH_PERIOD_S) -> bool:
     """Refresh the UTC day's host aggregate, at most once per period.
 
@@ -70,8 +92,15 @@ def refresh_host(db, host, day, period_s=HOST_REFRESH_PERIOD_S) -> bool:
     its last readings (up to one period, or the readings written before a
     collector stop) are not in the aggregate. The next reading of any later
     day refreshes those pending days first, so a peak just before midnight is
-    not lost. A reading dated in the past always refreshes its own day: past
-    days are immutable, and a late reading must still be counted.
+    not lost. A reading dated in the past refreshes its own day while its raw
+    readings are still complete: past days are immutable, and a late reading
+    must still be counted.
+
+    A day older than the raw-reading retention is not recomputed: the purge
+    is sliding, so only part of its readings may remain, and recomputing on
+    that remnant would overwrite a complete aggregate (maxima, percentiles).
+    Such a day is finalised as is. The same guard protects a late reading
+    dated inside the purged window.
 
     The gate is a separate lookup *before* the aggregate: a `NOT EXISTS` in
     the INSERT's WHERE would not skip the pass, because an aggregate without
@@ -79,21 +108,26 @@ def refresh_host(db, host, day, period_s=HOST_REFRESH_PERIOD_S) -> bool:
     nothing — the row would then overwrite the day with zeros.
     """
     pending = db.query("""
-        SELECT d.day FROM host_resource_daily d
+        SELECT d.day,
+               d.day::timestamp AT TIME ZONE 'UTC'
+                   >= now() - make_interval(days => %s) AS complete,
+               EXISTS (SELECT 1 FROM host_resources r
+                        WHERE r.host = d.host
+                          AND r.sampled_at >= d.day::timestamp AT TIME ZONE 'UTC'
+                          AND r.sampled_at < (d.day + 1)::timestamp AT TIME ZONE 'UTC') AS has_raw
+          FROM host_resource_daily d
          WHERE d.host = %s AND d.day < %s::date
            AND d.host_metrics IS NOT NULL
            AND d.refreshed_at < ((d.day + 1)::timestamp AT TIME ZONE 'UTC')
-           -- Journée encore couverte par les relevés bruts : après la purge
-           -- à sept jours, l'agrégat est la seule trace et ne doit pas être
-           -- recalculé sur un ensemble vide (B #49740).
-           AND EXISTS (SELECT 1 FROM host_resources r
-                        WHERE r.host = d.host
-                          AND r.sampled_at >= d.day::timestamp AT TIME ZONE 'UTC'
-                          AND r.sampled_at < (d.day + 1)::timestamp AT TIME ZONE 'UTC')
          ORDER BY d.day
-    """, (host, day))
+    """, (HOST_RAW_RETENTION_DAYS, host, day))
     for row in pending:
-        _refresh_day(db, host, row["day"])
+        if row["complete"] and row["has_raw"]:
+            _refresh_day(db, host, row["day"])
+        else:
+            # Journée entièrement ou partiellement purgée : l'agrégat est la
+            # seule trace, on le garde (B #49740 et relecture de ccc9c8703).
+            _finalize_day(db, host, row["day"])
     fresh = db.query("""
         SELECT 1 AS found FROM host_resource_daily
          WHERE host = %s AND day = %s::date AND host_metrics IS NOT NULL
@@ -101,6 +135,17 @@ def refresh_host(db, host, day, period_s=HOST_REFRESH_PERIOD_S) -> bool:
            AND refreshed_at > now() - make_interval(secs => %s)
     """, (host, day, day, float(period_s)))
     if fresh:
+        return False
+    state = db.query("""
+        SELECT d.host_metrics IS NOT NULL AS has_metrics,
+               d.day::timestamp AT TIME ZONE 'UTC'
+                   >= now() - make_interval(days => %s) AS complete
+          FROM host_resource_daily d
+         WHERE d.host = %s AND d.day = %s::date
+    """, (HOST_RAW_RETENTION_DAYS, host, day))
+    if state and state[0]["has_metrics"] and not state[0]["complete"]:
+        # Relevé antidaté dans la fenêtre purgée : ne pas réécrire l'agrégat.
+        _finalize_day(db, host, day)
         return False
     return _refresh_day(db, host, day)
 

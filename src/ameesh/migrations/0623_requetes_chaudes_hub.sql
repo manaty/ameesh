@@ -25,7 +25,8 @@ set local lock_timeout = '5s';
 -- `sizing_history.refresh_host` recalcule les percentiles de la journée à
 -- chaque relevé ; le relevé ne rafraîchit plus l'agrégat qu'une fois par
 -- période (10 min), et la purge des journées n'a lieu qu'au changement de
--- jour. La colonne porte l'instant du dernier rafraîchissement ; les
+-- jour. La colonne porte l'instant du dernier rafraîchissement, ou de la
+-- finalisation d'une journée dont les relevés bruts sont incomplets ; les
 -- écrivains N-1 l'ignorent et prennent le défaut, sans casser.
 alter table host_resource_daily
     add column if not exists refreshed_at timestamptz not null default now();

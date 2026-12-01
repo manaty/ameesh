@@ -154,6 +154,40 @@ class SizingPeriodTest(PgTestCase):
             self.db, "h", day.isoformat()))
         self.assertEqual(self._day_metrics(day)["samples"], 5)
 
+    def test_a_partially_purged_day_keeps_its_aggregate(self):
+        today = self._today()
+        # Journée hors de la fenêtre de sept jours : la purge étant glissante,
+        # il n'en reste qu'un reliquat de fin de journée (le cas D+7 après
+        # minuit est la même branche). Recalculer écraserait l'agrégat complet.
+        day = today - timedelta(days=8)
+        self.db.execute(
+            "INSERT INTO host_resource_daily(host, day, host_metrics)"
+            " VALUES ('h', %s::date,"
+            " '{\"samples\": 4, \"app_cpu_max\": 9}')", (day.isoformat(),))
+        self.db.execute("UPDATE host_resource_daily SET refreshed_at ="
+                        " %s::date + time '23:00'", (day.isoformat(),))
+        self._reading_at(day, "23:30", 2)   # seul reliquat de la journée
+        self._reading_at(today, "09:00", 1)
+        self.assertTrue(sizing_history.refresh_host(
+            self.db, "h", today.isoformat()))
+        metrics = self._day_metrics(day)
+        self.assertEqual(metrics["samples"], 4)
+        self.assertEqual(metrics["app_cpu_max"], 9)
+        # La journée est finalisée sans recalcul : elle n'attend plus.
+        done = self.db.query(
+            "SELECT refreshed_at >= (%s::date + 1)::timestamp AT TIME ZONE 'UTC'"
+            " AS done FROM host_resource_daily"
+            " WHERE host = 'h' AND day = %s::date",
+            (day.isoformat(), day.isoformat()))[0]["done"]
+        self.assertTrue(done)
+        # Un relevé antidaté ne réécrit pas non plus l'agrégat partiel.
+        self._reading_at(day, "23:45", 8)
+        self.assertFalse(sizing_history.refresh_host(
+            self.db, "h", day.isoformat()))
+        metrics = self._day_metrics(day)
+        self.assertEqual(metrics["samples"], 4)
+        self.assertEqual(metrics["app_cpu_max"], 9)
+
     def test_turn_refresh_reports_the_new_day(self):
         self.assertTrue(sizing_history.refresh_turns(self.db, "h", "2026-01-01"))
         self.assertFalse(sizing_history.refresh_turns(self.db, "h", "2026-01-01"))

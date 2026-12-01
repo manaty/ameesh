@@ -29,13 +29,18 @@ refaire la passe complète à chaque relevé coûtait 260 ms sur le hub. Une
 journée est finalisée dès que `refreshed_at` passe minuit (le premier relevé
 du jour suivant, ou le premier relevé après un arrêt du collecteur, reprend
 les journées restées en attente) : un pic juste avant minuit n'est pas perdu ;
-un relevé antidaté rafraîchit toujours sa journée passée. Les
+un relevé antidaté rafraîchit sa journée passée tant que ses relevés bruts
+sont dans la fenêtre de rétention. Les
 compteurs de tour et leur agrégat sont publiés sous le même verrou par hôte ;
 l'agrégat de tours reste recalculé à chaque fermeture (une lecture indexée de
 la journée). Rejouer la collecte ne double pas les compteurs. Les agrégats
 restent après la purge à sept jours des relevés bruts ; la purge des journées
 hors rétention n'a lieu qu'au premier relevé d'un nouveau jour, pas à chaque
-écriture. Un mesh sans écriture ne déclenche pas de purge. Les journées
+écriture. Une journée plus ancienne que cette fenêtre n'est plus recalculée :
+la purge étant glissante, un reliquat partiel écraserait les maxima et
+percentiles déjà agrégés ; elle est finalisée telle quelle, et un relevé
+antidaté dans cette fenêtre ne la réécrit pas. Un mesh sans écriture ne
+déclenche pas de purge. Les journées
 antérieures à l'activation ne sont pas reconstruites ; le premier relevé
 inclut les mesures brutes déjà présentes du jour courant.
 
