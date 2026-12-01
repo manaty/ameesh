@@ -1060,9 +1060,11 @@ def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
     reposé après coup (#9587) : une note `validated` écrite entre la fusion
     et ce repos passerait alors pour antérieure. Le premier passage du
     journal à `merged` (la transition réelle) borne la fusion ; on garde le
-    plus tôt des deux, un doute ne recule jamais la borne. Un jalon annulé
-    par une correction est ignoré (#2317) ; un sha absent de tout jalon
-    retombe sur le dernier effectif."""
+    plus tôt des deux, un doute ne recule jamais la borne. **Sans passage
+    daté au journal, la pose du jalon ne date rien** : la dispense est
+    refusée (doute, §8), jamais accordée sur une date peut-être reposée. Un
+    jalon annulé par une correction est ignoré (#2317) ; un sha absent de
+    tout jalon retombe sur le dernier effectif."""
     try:
         rows = [mark for mark in work.milestones(db, int(lot), limit=None) or []
                 if str(mark.get("kind") or "") == "merged"
@@ -1080,7 +1082,9 @@ def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
               and float(mark["at_ts"]) <= posed]
     not_before = float(before[-1]["at_ts"]) if before else None
     event_at = _merge_event_moment(db, lot, not_before=not_before)
-    if event_at is not None and event_at < posed:
+    if event_at is None:
+        return None       # pas de preuve datée : le jalon peut être reposé
+    if event_at < posed:
         return event_at
     return posed
 

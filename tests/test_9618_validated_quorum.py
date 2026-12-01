@@ -84,25 +84,27 @@ class ValidatedQuorumDbTest(PgTestCase):
                        repo=self.repo)
         self.merged = ""
 
-    def merge_branch(self):
+    def merge_branch(self, *, journal=True):
         """Fusionne la branche du lot dans `main` et enregistre le jalon."""
         self._git("merge", "-q", "--no-ff", "-m", "merge 9618",
                   "lot/9618-A")
         self.merged = self._git("rev-parse", "HEAD")
-        self.record_merged(self.merged)
+        self.record_merged(self.merged, journal=journal)
         return self.merged
 
-    def record_merged(self, sha):
+    def record_merged(self, sha, *, journal=True):
         """Le lot entre `merged` et son jalon porte `sha` (reposé, #9587).
 
         La transition réelle est écrite au journal avant le jalon : c'est
-        elle qui date la fusion, pas la pose du jalon."""
+        elle qui date la fusion, pas la pose du jalon. `journal=False` simule
+        les journaux de fusion absents ou illisibles."""
         self.db.execute("UPDATE work_items SET state = 'merged', updated_at = now()"
                         " WHERE id = %s", (self.lot,))
-        self.db.execute(
-            "INSERT INTO work_item_events (work_item_id, state, note, actor)"
-            " VALUES (%s, 'merged', 'transition', 'ameesh')",
-            (self.lot,))
+        if journal:
+            self.db.execute(
+                "INSERT INTO work_item_events (work_item_id, state, note, actor)"
+                " VALUES (%s, 'merged', 'transition', 'ameesh')",
+                (self.lot,))
         self.db.execute("UPDATE work_item_milestones SET sha = %s, actor = 'restauration',"
                         " note = '#9587 : jalon reposé sur preuve'"
                         " WHERE work_item_id = %s AND kind = 'merged'",
@@ -269,6 +271,24 @@ class ValidatedQuorumDbTest(PgTestCase):
                        actor="a1", repo=self.repo)
         self._git("checkout", "-q", "main")
         self.merge_branch()
+        out = self.catch_up()
+        self.assertEqual(out["opened"], 1, out)
+        self.assertEqual(len(self.reviews()), 1)
+
+    def test_sans_evenement_merged_le_jalon_repose_ne_date_pas_la_fusion(self):
+        """B cx2 : sans passage daté à `merged`, la pose du jalon ne prouve rien.
+
+        La fusion réelle n'est pas journalisée (les deux journaux manquent) ;
+        une transition `validated` post-fusion, puis le jalon `merged` reposé
+        plus tard, ne doivent pas dispenser la relecture."""
+        self.merge_branch(journal=False)
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor,"
+            "                              created_at)"
+            " VALUES (%s, 'validated',"
+            "         'qa → validated — review quorum (#4423)', 'ameesh',"
+            "         now() + interval '1 second')", (self.lot,))
+        self.repose_merged(seconds=5)
         out = self.catch_up()
         self.assertEqual(out["opened"], 1, out)
         self.assertEqual(len(self.reviews()), 1)
