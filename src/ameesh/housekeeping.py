@@ -4766,6 +4766,7 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                             lock_path, journal_path, skip_roots,
                             held: str = "modified or untracked files",
                             orphan: bool = False, opaque: bool = False,
+                            host: str = "",
                             budget: PassBudget | None = None,
                             reserve_s: float = 0.0) -> dict:
     """#3728 : archive puis retrait d'un worktree gardé pour des fichiers
@@ -4794,6 +4795,15 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                 "entries": [], "removed": False}
     made: dict = {}
 
+    def verify_head() -> str:
+        if not made:
+            return ""
+        head = _git(["rev-parse", "--verify", "HEAD"], path,
+                    budget=budget.window(reserve_s) if budget is not None else None)
+        if head is None or head.returncode or head.stdout.strip() != st.get("head"):
+            return "HEAD changed since archive; kept"
+        return ""
+
     def keep_archive() -> str:
         try:
             deadline = None if budget is None else budget.deadline - max(0.0, reserve_s)
@@ -4811,6 +4821,9 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                     lot=base.get("lot"), state=state or "", branch=st.get("branch") or "",
                     head=st.get("head") or "", repo=repo or "", now=now,
                     retention_s=float(archive["retention"]), deadline=deadline))
+            if not st.get("pushed"):
+                made["offsite"] = housekeeping_archive.archive_private_origin(
+                    path, st.get("head") or "", host, base.get("agent") or "")
         except (housekeeping_archive.ArchiveRefused, OSError) as exc:
             return "not archived: %s" % exc
         return ""
@@ -4820,9 +4833,13 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
         allow=allow, lock_path=lock_path, journal_path=journal_path, skip_roots=skip_roots,
         idle_before=now - due_after,
         idle_note="worktree active within %s" % fmt_idle(due_after),
-        archive=keep_archive, opaque=opaque, budget=budget, reserve_s=reserve_s)
+        archive=keep_archive, opaque=opaque, verify=verify_head,
+        budget=budget, reserve_s=reserve_s)
     entries = [dict(base, kind="artifact", detail="%s; %s" % (why, b.pop("detail")), **b)
                for b in built]
+    if made.get("offsite"):
+        entries.append(dict(base, action="archive_verified", detail="private origin archive verified",
+                            data={"offsite": made["offsite"]}))
     if outcome in ("garde", "attend"):
         if made:
             # removal refused after the archive: the archive goes, the
@@ -4853,6 +4870,7 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
         "tracked": made.get("tracked"), "files": made.get("files"),
         "commits": made.get("commits"), "bundle_bytes": made.get("bundle_bytes"),
         "mode": made.get("mode") or "patches",
+        "offsite": made.get("offsite"),
         "retain_until_ts": made.get("retain_until_ts"), "outcome": outcome}))
     return {"plan": dict(base, action="retrait", bytes=freed, detail=detail),
             "entries": entries, "removed": True}
@@ -5195,17 +5213,13 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # #9642: a local bundle is not off-host preservation. An unreadable
         # HEAD cannot establish whether commits would be lost either. Never
         # start artifact or worktree removal without the external proof.
-        if broken or not st.get("head") or not st.get("pushed"):
-            from . import housekeeping_archive
-            try:
-                housekeeping_archive.require_offsite_commits(path, st.get("head") or "")
-            except housekeeping_archive.ArchiveRefused as exc:
-                detail = "%s; kept: %s" % (why, exc)
-                plan.append(dict(base, action="garde", detail=detail))
-                if not dry_run and (row["status"] != "kept" or row.get("detail") != detail):
-                    store.set_worktree_status(row["id"], "kept", detail)
-                    entries.append(dict(base, action="kept", detail=detail))
-                continue
+        if broken or not st.get("head"):
+            detail = "%s; kept: unreadable HEAD cannot prove off-host preservation" % why
+            plan.append(dict(base, action="garde", detail=detail))
+            if not dry_run and (row["status"] != "kept" or row.get("detail") != detail):
+                store.set_worktree_status(row["id"], "kept", detail)
+                entries.append(dict(base, action="kept", detail=detail))
+            continue
         # #4442 : le statut `kept` (et son alerte) porte la raison NORMALISÉE,
         # sans le SHA ni le nombre de fichiers : un détail qui bouge d'un
         # passage à l'autre ne remet plus la grâce de 24 h à zéro, et
@@ -5323,7 +5337,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 plan.append(dict(base, action="garde", detail=
                                  "ignored files unreadable (git status --ignored)"))
                 continue
-        unpushed = bool(st.get("head")) and not st["pushed"] and not st["integrated"]
+        unpushed = bool(st.get("head")) and not st["pushed"]
         unsaved = not st["clean"] or unpushed or bool(leftovers) or unreadable
         if archive and (ended or orphan) and unsaved and (st["head"] or opaque) \
                 and not st["locked"] and not submodules_hold \
@@ -5336,6 +5350,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                 allow=allow, lock_path=lock_path, journal_path=journal_path,
                 skip_roots=skip_roots, held=held, orphan=orphan, opaque=opaque,
+                host=host,
                 budget=budget, reserve_s=reserve_s)
             entries += done["entries"]
             if done["plan"]["action"] != "garde":
@@ -5347,7 +5362,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             # dev3 N3: the refusal is the kept reason, in the status and
             # the `kept` line (written when it changes), not only in a plan
             detail = held_by_archive["detail"]
-        if not st["clean"] or not st["integrated"] or submodules_hold or leftovers \
+        if not st["clean"] or not st["integrated"] or not st["pushed"] or submodules_hold or leftovers \
                 or unreadable:
             if leftovers and held_by_archive is None:
                 detail = "%s; %d ignored file(s) outside build artifacts (%s)" % (
@@ -5399,7 +5414,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
 def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow, lock_path,
                           journal_path, skip_roots=(), idle_before: float | None = None,
                           idle_note: str = "worktree active within 24 h", archive=None,
-                          opaque: bool = False,
+                          opaque: bool = False, verify=None,
                           budget: PassBudget | None = None, reserve_s: float = 0.0
                           ) -> tuple[str, int, str, list]:
     """L230/#1665: removal of a kept worktree (lot merged, or orphan), under the
@@ -5456,6 +5471,8 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
             held = again.holders(path)
             refusal = again.doubt() or ("processus dedans (%s)" % ", ".join(held[:3])
                                         if held else "")
+            if not refusal and verify is not None:
+                refusal = verify()
             # #8516: an opaque archive is precisely the case where the git
             # administrative directory may be gone; the `.gitmodules` check
             # below still refuses a real submodule tree.

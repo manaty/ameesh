@@ -143,11 +143,11 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
         _git("commit", "-q", "-m", "unpublished", cwd=wt)
         _store, entries, plan = self.run_pass(wt, {9642: "merged"})
         self.assertEqual(plan[0]["action"], "garde")
-        self.assertIn("off-host commit archive destination not configured", plan[0]["detail"])
+        self.assertIn("origin is not an unambiguous GitHub push destination", plan[0]["detail"])
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(any(row["action"] == "archived" for row in entries))
 
-    @mock.patch("ameesh.housekeeping_archive.require_offsite_commits", return_value=None)
+    @mock.patch("ameesh.housekeeping_archive.archive_private_origin", return_value={"verified": True})
     def test_unpushed_commits_archived_with_the_policy_kept_without(self, _offsite_proof):
         """#4442 : la politique déclarée couvre aussi les commits absents de
         la forge (`HEAD.bundle`) ; sans elle, le worktree reste gardé."""
@@ -158,6 +158,7 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
         _store, entries, plan = self.run_pass(wt, {9: "merged"})
         self.assertEqual(plan[0]["action"], "retrait", plan)
         archived, = [e for e in entries if e["action"] == "archived"]
+        self.assertEqual(archived["data"]["offsite"], {"verified": True})
         self.assertEqual(archived["data"]["commits"], 1)
         self.assertTrue(os.path.isfile(os.path.join(
             archived["data"]["archive"], "HEAD.bundle")))

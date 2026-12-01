@@ -66,6 +66,34 @@ class LooseFilesTest(unittest.TestCase):
             self.assertEqual(report["entries"], [])
 
 class CommitPreservationTest(unittest.TestCase):
+    def test_remote_archive_verifies_ref_and_reports_evidence(self):
+        from ameesh import housekeeping_archive as archive
+        head = "a" * 40
+        refs = []
+        def git(_path, *args, **kwargs):
+            if args[:2] == ("remote", "get-url"):
+                out = "https://github.com/acme/repo.git"
+            elif args[0] == "rev-parse":
+                out = head
+            elif args[0] == "rev-list":
+                out = head
+            elif args[0] == "push":
+                refs.append(args[-1].split(":", 1)[1])
+                out = ""
+            elif args[0] == "ls-remote":
+                out = head + "\t" + args[-1] if refs else ""
+            else:
+                out = ""
+            return SimpleNamespace(stdout=out.encode())
+        with mock.patch.object(archive, "_git", side_effect=git), \
+             mock.patch.object(archive.subprocess, "run", return_value=SimpleNamespace(
+                 returncode=0, stdout=b'{"private":true}')):
+            result = archive.archive_private_origin("/tree", head, "host", "agent")
+        self.assertEqual(result["repository"], "acme/repo")
+        self.assertEqual(result["ref"], refs[0])
+        self.assertEqual(result["sha"], head)
+        self.assertTrue(result["verified"])
+
     def test_remote_archive_refuses_non_private_origin_before_push(self):
         from ameesh import housekeeping_archive as archive
         def git(_path, *args, **kwargs):
@@ -84,6 +112,26 @@ class CommitPreservationTest(unittest.TestCase):
                 SimpleNamespace(stdout=b"https://github.com/acme/repo.git\nhttps://elsewhere/repo\n")]):
             with self.assertRaises(archive.ArchiveRefused):
                 archive.archive_private_origin("/tree", "a" * 40, "host", "agent")
+
+    def test_existing_different_archive_ref_is_never_overwritten(self):
+        from ameesh import housekeeping_archive as archive
+        head = "a" * 40
+        def git(_path, *args, **kwargs):
+            if args[0] == "remote":
+                out = "git@github.com:acme/repo.git"
+            elif args[0] == "rev-parse":
+                out = head
+            elif args[0] == "ls-remote":
+                out = "b" * 40 + "\t" + args[-1]
+            else:
+                out = ""
+            return SimpleNamespace(stdout=out.encode())
+        with mock.patch.object(archive, "_git", side_effect=git) as calls, \
+             mock.patch.object(archive.subprocess, "run", return_value=SimpleNamespace(
+                 returncode=0, stdout=b'{"private":true}')):
+            with self.assertRaises(archive.ArchiveRefused):
+                archive.archive_private_origin("/tree", head, "host", "agent")
+        self.assertFalse(any(call.args[1] == "push" for call in calls.call_args_list))
 
     def test_squash_integration_is_not_proof_the_original_commit_was_pushed(self):
         from ameesh import housekeeping as hk

@@ -105,7 +105,7 @@ def archive_private_origin(path: str, head: str, host: str, agent: str) -> dict:
         if not match or push_url != fetch_url:
             raise ArchiveRefused("origin is not an unambiguous GitHub push destination")
         repo = "/".join(match.groups())
-        proc = subprocess.run(["gh", "api", "repos/" + repo], capture_output=True,
+        proc = subprocess.run(["gh", "api", "--hostname", "github.com", "repos/" + repo], capture_output=True,
                               timeout=GIT_TIMEOUT, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
         if proc.returncode or json.loads(proc.stdout).get("private") is not True:
             raise ArchiveRefused("origin privacy is public or unreadable")
