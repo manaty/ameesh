@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -322,12 +323,14 @@ class CloudCycleTest(Files, PgTestCase):
                 '/opt/ameesh-vm-adapter/venv/bin/python', '-I',
                 '/opt/ameesh-vm-adapter/commandes/vm-commande.py', verb, str(self.path)]
         self.verbs = []
+        self.probe_clock = None
 
     def probe(self, argv, timeout, *, pending=False):
         """`run_probe` for the enrolled argv, with the fake guest behind ssh."""
         self.assertEqual(timeout, 10)
         self.verbs.append(argv[-2])
-        code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db), runner=self.vm.run)
+        code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db), runner=self.vm.run,
+                        clock=self.probe_clock or time.monotonic)
         if pending and code == cmd.WAIT:
             return 'pending'
         return code == 0
@@ -471,8 +474,8 @@ class CloudCycleTest(Files, PgTestCase):
 
     def test_a_previous_boot_slice_that_does_not_answer_is_a_named_ko(self):
         # #9645: a 2,5 s slice that expires (timeout) or a stage that cannot
-        # start (unstarted) must not come back as a transport wait: the line
-        # names the ko and the marker stays for the next attempt.
+        # start (unstarted) is named in the line, waits twice at most, then
+        # becomes a ko; the marker stays for the next attempt throughout.
         self.returning()
         self.cible_marker()
         with FRESH:
@@ -486,17 +489,24 @@ class CloudCycleTest(Files, PgTestCase):
                 with contextlib.redirect_stdout(out):
                     code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
                                     runner=self.vm.run)
-                self.assertEqual(code, 1)
+                self.assertEqual(code, cmd.WAIT)  # bounded progress, no premature failure
                 self.assertIn('previous_boot=' + named, out.getvalue())
                 self.assertTrue(self.marker('halt').exists())
+            self.vm.unreachable = {'journalctl': None}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
+                                runner=self.vm.run)
+            self.assertEqual(code, 1)  # third miss: named ko
+            self.assertIn('previous_boot=timeout', out.getvalue())
+            self.assertTrue(self.marker('halt').exists())
 
-    def test_slow_doctor_does_not_starve_previous_boot(self):
-        # #9645: probe + health ate the 9 s budget (slow doctor, saturated
-        # hub #5764), so the previous-boot proof was never launched: the
-        # return waited forever at `previous-boot`, transport, exit 75. The
-        # proof has its own slice and runs before the checks; once it passes,
-        # the marker is dropped. The first attempt then names the check that
-        # could not start instead of waiting again; the next one finishes.
+    def test_slow_doctor_returns_within_the_same_return(self):
+        # #9645: the real worker cycle, not two direct calls. The doctor does
+        # not fit after previous-boot on the first tick; the checks already
+        # passed are kept, the worker stays on the same probe, and the next
+        # tick resumes after them: the VM returns without a premature failure
+        # or a new probe.
         self.returning()
         self.cible_marker()
         with FRESH:
@@ -505,21 +515,39 @@ class CloudCycleTest(Files, PgTestCase):
             self.complete()
             clock = Clock()
             self.vm.clock = clock
-            self.vm.delays = {'doctor': 7.5, 'journalctl': 1.5}
-            argv = self.policy['targets']['burst']['health_argv']
+            self.probe_clock = clock
+            self.vm.delays = {'journalctl': 1.5, 'version-mode': 0.1,
+                              'runners': 0.1, 'doctor': 7.4}
+            self.assertEqual(self.tick(), 'health pending')
+            self.assertFalse(self.marker('halt').exists())
+            self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
+            self.assertEqual(self.tick(), 'ready')
+            self.assertEqual(self.request('busy')['status'], 'done')
+        self.assertEqual(len(self.vm.launches), 1)
+        self.assertTrue(any(call[0].endswith('/journalctl') for call in self.vm.calls))
+
+    def test_a_check_that_never_fits_is_a_named_ko_after_three_tries(self):
+        # #9645: the same check may miss its slice twice (wait, same probe);
+        # the third miss is a named ko, so the wait is bounded.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            clock = Clock()
+            self.vm.clock = clock
+            self.probe_clock = clock
+            self.vm.delays = {'journalctl': 1.5, 'doctor': 20.0}
+            self.assertEqual(self.tick(), 'health pending')
+            self.assertEqual(self.tick(), 'health pending')
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                first = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
-                                 runner=self.vm.run, clock=clock)
-            self.assertEqual(first, 1)
-            self.assertIn('checks=unstarted', out.getvalue())
-            self.assertIn('step=4', out.getvalue())
-            self.assertTrue(any(call[0].endswith('/journalctl') for call in self.vm.calls))
-            self.assertFalse(self.marker('halt').exists())
-            clock.now = 0.0
-            second = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
-                              runner=self.vm.run, clock=clock)
-            self.assertEqual(second, 0)
+                self.assertEqual(self.tick(), 'health failed')
+            self.assertIn('checks=timeout', out.getvalue())
+            self.assertIn('step=3', out.getvalue())
+        self.assertEqual(self.control(), ('draining', False, None))
+        self.assertEqual(len(self.vm.launches), 1)
 
     def test_unclean_previous_boot_fails_health(self):
         self.returning()

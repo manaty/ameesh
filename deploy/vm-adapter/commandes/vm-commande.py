@@ -67,6 +67,10 @@ WAIT = 75  # ameesh.host_release.ADAPTER_WAIT_CODE, EX_TEMPFAIL
 #: transport -> WAIT). It owns this slice of the same total and runs before
 #: the checks; measured at 1.5 s by hand (bureau #241110).
 PREVIOUS_BOOT_BUDGET_S = 2.5
+#: #9645: a stage that keeps missing its slice is a named ko after this many
+#: returns, so a wait cannot repeat without end. Progress between attempts is
+#: durable (`Commande.progress`); a 255 or a pending receipt never counts.
+MAX_STAGE_TRIES = 3
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 OUTPUT = 65536
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
@@ -313,6 +317,31 @@ class Commande:
                 return verdict
         return 'ok'
 
+    def health_checks(self, progress):
+        """Run the health checks not yet passed for this launch, in order.
+
+        #9645: each check owns the remaining budget; one that cannot start or
+        answer stops the attempt after recording the ones already passed, so
+        the next tick resumes there instead of replaying them.
+        """
+        checks = self.t['remote']['health']
+        for index in range(progress['passed'], len(checks)):
+            self.step = index + 1
+            self.stage_budget(max(0.0, self.left()))
+            verdict = transport(self.ssh(checks[index])[0])
+            self.stage_budget(None)
+            if verdict != 'ok':
+                if verdict in ('unstarted', 'timeout'):
+                    if progress['stage'] == 'check':
+                        progress['tries'] += 1
+                    else:
+                        progress.update(stage='check', tries=1)
+                    self.save('checks', progress)
+                return verdict
+            progress.update(passed=index + 1, stage=None, tries=0)
+            self.save('checks', progress)
+        return 'ok'
+
     # -- #8072: the bounded health line -----------------------------------------
     def note(self, **fields):
         for key, value in fields.items():
@@ -367,6 +396,25 @@ class Commande:
             os.fsync(directory)
         finally:
             os.close(directory)
+
+    def progress(self, launch):
+        """#9645: the health checks already passed for this very launch.
+
+        The return is retried tick after tick with the same probe. The receipt
+        and the passed checks are kept across attempts, so a slow stage can
+        consume its own slice without making the next attempt start over. A
+        new launch (nonce, generation, epoch) starts from zero; anything
+        unreadable is also zero, never trusted.
+        """
+        key = {k: launch[k] for k in FIELDS}
+        value = self.load('checks')
+        if (not isinstance(value, dict) or {k: value.get(k) for k in key} != key
+                or type(value.get('passed')) is not int
+                or not 0 <= value['passed'] <= len(self.t['remote']['health'])
+                or type(value.get('tries')) is not int or value['tries'] < 0
+                or type(value.get('receipt')) is not bool):
+            value = dict(key, passed=0, stage=None, tries=0, receipt=False)
+        return value
 
     def exclusive(self):
         """The operator lock of this VM, held by the caller until it closes
@@ -462,41 +510,62 @@ class Commande:
             # lost answer or a crash never launches a second probe turn.
             launch = dict(key, nonce=secrets.token_hex(16), launched_at=self.natif.now())
             self.save('probe', launch)
+            self.drop('checks')  # a new launch starts its health checks from zero
             self.launch = launch
             self.note(stage='launched')
             self.ssh(self.substituted(self.t['remote']['probe_start'], launch))
             return WAIT
         self.launch = launch
+        progress = self.progress(launch)
         self.note(stage='receipt')
-        # #9645: the receipt reserves the previous-boot slice, so a slow
-        # receipt cannot leave the one-time proof unstarted.
-        self.stage_budget(max(1.0, self.t['budget_s'] - PREVIOUS_BOOT_BUDGET_S))
-        code, out, _err = self.ssh(self.substituted(self.t['remote']['probe_receipt'], launch),
-                                   capture=True)
-        self.stage_budget(None)
-        answer = transport(code)
-        self.note(answer=answer)
-        if answer in ('unstarted', 'timeout'):
-            return 1
-        verdict = receipt(out, launch) if code == 0 else 'pending'
-        self.note(verdict=verdict, **(receipt_flags(out, launch) if code == 0 else {}))
-        if verdict != 'ok':
-            return WAIT if verdict == 'pending' else 1
+        if not progress['receipt']:
+            # #9645: the receipt reserves the previous-boot slice, so a slow
+            # receipt cannot leave the one-time proof unstarted. Once this
+            # very launch's receipt is proven, the next tick skips the read:
+            # a receipt is durable for its nonce, and the budget goes to the
+            # stages that are not done yet.
+            self.stage_budget(max(1.0, self.t['budget_s'] - PREVIOUS_BOOT_BUDGET_S))
+            code, out, _err = self.ssh(self.substituted(self.t['remote']['probe_receipt'], launch),
+                                       capture=True)
+            self.stage_budget(None)
+            answer = transport(code)
+            self.note(answer=answer)
+            if answer in ('unstarted', 'timeout'):
+                if progress['stage'] == 'receipt':
+                    progress['tries'] += 1
+                else:
+                    progress.update(stage='receipt', tries=1)
+                self.save('checks', progress)
+                return 1 if progress['tries'] >= MAX_STAGE_TRIES else WAIT
+            if progress['stage'] == 'receipt':
+                progress.update(stage=None, tries=0)
+                self.save('checks', progress)
+            verdict = receipt(out, launch) if code == 0 else 'pending'
+            self.note(verdict=verdict, **(receipt_flags(out, launch) if code == 0 else {}))
+            if verdict != 'ok':
+                return WAIT if verdict == 'pending' else 1
+            progress.update(receipt=True, stage=None, tries=0)
+            self.save('checks', progress)
         if self.load('halt') is not None:
             # #9645: the halt's previous-boot proof is a one-time, independent
             # stage. It owns a slice of the budget, taken before the slow
-            # health checks, and a slice that expires is a named ko instead of
-            # a transport wait that no retry can ever end. Once it passes, the
-            # marker is dropped: a retry of the checks then gets the whole
-            # remaining budget.
+            # health checks; a slice that keeps expiring is a named ko after
+            # MAX_STAGE_TRIES, never an endless transport wait. Once it
+            # passes, the marker is dropped: a retry of the checks then gets
+            # the whole remaining budget and resumes where it stopped.
             self.stage_budget(min(PREVIOUS_BOOT_BUDGET_S, self.t['budget_s']))
             self.note(stage='previous-boot')
             code, out, _err = self.ssh(self.t['remote']['previous_boot'], capture=True)
             self.stage_budget(None)
             verdict = transport(code)
             if verdict in ('unstarted', 'timeout'):
+                if progress['stage'] == 'previous-boot':
+                    progress['tries'] += 1
+                else:
+                    progress.update(stage='previous-boot', tries=1)
+                self.save('checks', progress)
                 self.note(previous_boot=verdict)
-                return 1
+                return 1 if progress['tries'] >= MAX_STAGE_TRIES else WAIT
             if verdict == 'transport':
                 self.note(previous_boot='transport')
                 return WAIT
@@ -510,15 +579,22 @@ class Commande:
                 return 1
             self.note(previous_boot='ok')
             self.drop('halt')
+            progress.update(stage=None, tries=0)
+            self.save('checks', progress)
         # #9645: ssh's own 255 is a wait (bounded by health_deadline_s), but a
-        # check that could not start or answer inside its slice is a named ko.
+        # check that could not start or answer inside its slice is counted;
+        # after MAX_STAGE_TRIES it is a named ko. Progress already recorded
+        # for this launch is kept, so the next tick resumes there.
         self.note(stage='checks')
-        verdict = self.outcome('health')
+        verdict = self.health_checks(progress)
         self.note(checks=verdict, **({'step': self.step} if verdict != 'ok' else {}))
         if verdict == 'transport':
             return WAIT
+        if verdict in ('unstarted', 'timeout'):
+            return 1 if progress['tries'] >= MAX_STAGE_TRIES else WAIT
         if verdict != 'ok':
             return 1
+        self.drop('checks')
         self.note(stage='done')
         return 0
 
