@@ -263,20 +263,27 @@ class ExecApp:
     def _relay_grant(self, principal, headers, body) -> Response:
         """The role is taken from the authenticated session, never the request."""
         if self.relay_grant_issuer is None:
+            self._audit(principal, "/relay-grant", 404, "op_not_allowed")
             return _error("op_not_allowed", "admission relais non configurée")
         if principal.kind != "session" or not principal.agent:
+            self._audit(principal, "/relay-grant", 401, "token_invalid")
             return _error("token_invalid", "jeton de session attendu")
         data, refusal = _json_body(body)
         if refusal:
+            self._audit(principal, "/relay-grant", 400, "bad_request")
             return refusal
         if set(data) != {"run_ref"} or not isinstance(data["run_ref"], str) \
                 or not 1 <= len(data["run_ref"]) <= 256:
+            self._audit(principal, "/relay-grant", 400, "bad_request")
             return _error("bad_request", "run_ref invalide")
         token = headers["authorization"].partition(" ")[2].strip()
         try:
             grant = self.relay_grant_issuer(token, principal.agent, data["run_ref"])
         except AuthError as exc:
-            return _error(exc.code if exc.code in contract.ERRORS else "token_invalid")
+            code = exc.code if exc.code in contract.ERRORS else "token_invalid"
+            self._audit(principal, "/relay-grant", contract.ERRORS[code].status, code)
+            return _error(code)
+        self._audit(principal, "/relay-grant", 201, None)
         return Response(201, {"schema": "ameesh-relay-grant/1", "tier": grant.tier,
                               "base_url": grant.base_url, "turn_token": grant.turn_token,
                               "expires_at": grant.expires_at, "policy_ref": grant.policy_ref},

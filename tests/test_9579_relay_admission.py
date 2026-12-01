@@ -14,6 +14,7 @@ class RelayAdmissionTest(unittest.TestCase):
         auth.verify.return_value = Principal('session', 'exec1', 'mesh', 'host', agent='agent', epoch=1)
         self.issuer = mock.Mock(return_value=Grant('deepseek', 'https://relay.example', 'secret', 123, 'hash'))
         self.app = ExecApp(dispatcher, auth, mock.Mock(), mesh='mesh', relay_grant_issuer=self.issuer)
+        self.app._audit = mock.Mock()
         self.headers = {'Authorization': 'Bearer session-token'}
 
     def request(self, data):
@@ -26,6 +27,7 @@ class RelayAdmissionTest(unittest.TestCase):
         self.issuer.assert_called_once_with('session-token', 'agent', 'turn')
         self.assertEqual(result.headers['Cache-Control'], 'no-store')
         self.assertEqual(result.body['turn_token'], 'secret')
+        self.app._audit.assert_called_once_with(self.app.auth.verify.return_value, '/relay-grant', 201, None)
 
     def test_role_and_policy_cannot_be_submitted(self):
         self.assertEqual(self.request({'run_ref': 'turn', 'role': 'other'}).status, 400)
