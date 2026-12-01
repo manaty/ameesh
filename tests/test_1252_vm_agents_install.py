@@ -226,9 +226,18 @@ elif sys.argv[1:] == ['list', '--json']:
     print(json.dumps(agents))
 elif sys.argv[1] == 'show':
     name = sys.argv[2]
-    row = dict(next(a for a in agents if a['name'] == name),
-               lease_owner='runner-%s@host-agents' % name, lease_epoch=7,
-               lease_expires_ts=time.time() + 3600)
+    row = dict(next(a for a in agents if a['name'] == name))
+    if (state / 'claims-closed').exists():
+        # #9645 : hôte drainé au repos — le runner a rendu son bail et écrit
+        # la fermeture des prises ; aucun tour ne peut s'ouvrir.
+        row.update(lease_owner=None, lease_epoch=0, lease_expires_ts=None,
+                   status_text='host claims closed (draining or returning)')
+    elif (state / 'no-lease').exists():
+        # Même absence de bail, mais prises ouvertes : la preuve reste due.
+        row.update(lease_owner=None, lease_epoch=0, lease_expires_ts=None)
+    else:
+        row.update(lease_owner='runner-%s@host-agents' % name, lease_epoch=7,
+                   lease_expires_ts=time.time() + 3600)
     epoch = state / ('lease-epoch-' + name)
     if epoch.exists():
         row['lease_epoch'] = int(epoch.read_text())
@@ -269,6 +278,16 @@ elif 'role_timers' in code:
     # de l'auditeur (« - » : code antérieur à #5863).
     marker = state / 'auditor-pass'
     print(marker.read_text().strip() if marker.exists() else 'auditeur-court')
+elif 'ameesh_agent_claims_open' in code:
+    # #9645 : prédicat de `begin_turn` relu par le contrôle de l'hôte, avec le
+    # mode de cycle de vie (draining/returning seulement).
+    mode = (state / 'host-mode').read_text().strip() if (state / 'host-mode').exists() else 'draining'
+    if (state / 'claims-closed').exists():
+        if mode not in ('draining', 'returning'):
+            sys.exit(3)
+        print('fermees')
+    else:
+        print('ouvertes')
 else:
     sys.exit('unexpected database probe: ' + code)
 '''
@@ -1230,6 +1249,44 @@ class VmAgentsInstallTest(VmAgentsHarness):
         self.assertIn('role timers --role auditeur --check', log)
         python = (self.state / 'python.log').read_text()
         self.assertIn('role_timers', python)
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_control_accepts_a_drained_host_at_rest_without_a_lease(self):
+        # #9645 : AG3 drainé au repos (release idle-drained, prises fermées) :
+        # le runner au repos a rendu son bail et aucun tour ne peut s'ouvrir.
+        # Le préflight prouve l'unité et le venv vivant, pas un bail qui ne
+        # peut plus exister ; sans quoi 1.82.1 restait bloquée.
+        (self.state / 'claims-closed').write_text('1')
+        (self.state / 'host-mode').write_text('draining')
+        p = self.run_vm('verifier')
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn('prises de host-agents fermées', p.stdout)
+        self.assertIn('contrôles verts', p.stdout)
+        self.assertNotIn('bail absent', p.stderr)
+        # Le prédicat lu est bien la fonction SQL de `begin_turn`, pas une
+        # méthode Python supposée du magasin : une lecture impossible laisse
+        # la règle stricte s'appliquer, et le correctif serait alors inerte.
+        self.assertIn('ameesh_agent_claims_open',
+                      (self.state / 'python.log').read_text())
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_control_still_refuses_a_missing_lease_when_claims_are_open(self):
+        # La tolérance #9645 ne vaut que prises fermées : sans bail et prises
+        # ouvertes, le contrôle échoue comme avant.
+        (self.state / 'no-lease').write_text('1')
+        p = self.run_vm('controler')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('bail absent', p.stderr)
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_control_still_refuses_a_lost_host_without_a_lease(self):
+        # Un hôte « lost » n'est pas un retrait volontaire au repos : la
+        # tolérance ne s'applique pas, le bail reste exigé.
+        (self.state / 'claims-closed').write_text('1')
+        (self.state / 'host-mode').write_text('lost')
+        p = self.run_vm('controler')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('bail absent', p.stderr)
 
     def test_preflight_on_older_code_names_the_auditor_step_without_failing(self):
         # #5937 : CLI antérieur à #5863 (préflight d'une montée, retour
