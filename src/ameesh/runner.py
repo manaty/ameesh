@@ -1713,10 +1713,17 @@ class AgentWorker(threading.Thread):
             except db_mod.DbError:
                 ligne = object()  # lecture impossible : traiter comme bail perdu
             if ligne is None:
-                self._park_row_missing("vanished on renewal")
+                # Revue B (cx2) : l'ordre de perte du bail prime sur le
+                # garage. `lease_lost` d'abord (sans E/S), SIGKILL aussitôt
+                # (`stop_group_now` arme le latch si le harnais n'est pas
+                # publié), puis seulement le garage — dont le journal et la
+                # fermeture du résident sont bloquants : les faire avant le
+                # signal laisserait un harnais sans bail vivant pendant qu'un
+                # remplaçant réclame déjà.
                 self.lease_lost.set()
                 self.stop_group_now("lease lost (registry row missing)",
                                     grace=0, hard=True)
+                self._park_row_missing("vanished on renewal")
                 log_async("[%s] registry row missing: harness stopped, worker "
                           "parked (the runner process stays alive)" % self.name)
                 return False

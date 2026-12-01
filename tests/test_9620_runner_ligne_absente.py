@@ -21,6 +21,27 @@ from ameesh import exploitation, registry, storage
 from ameesh.runner import AgentWorker, Runner
 
 
+class _LeaseLostSpy:
+    """Event `lease_lost` qui journalise son `set()` dans l'ordre des gestes."""
+
+    def __init__(self, event, events):
+        self._event = event
+        self._events = events
+
+    def set(self):
+        self._events.append("lease_lost")
+        self._event.set()
+
+    def is_set(self):
+        return self._event.is_set()
+
+    def clear(self):
+        return self._event.clear()
+
+    def wait(self, timeout=None):
+        return self._event.wait(timeout)
+
+
 class _WorkerCase(PgTestCase):
     NAME = "absent"
 
@@ -100,6 +121,37 @@ class MissingRowParksTest(_WorkerCase):
         self.assertTrue(self.worker._retry_missing_row("test"))
         self.assertFalse(self.worker.lease_lost.is_set())
         self.assertFalse(self.worker._row_missing)
+
+    def _assert_renewal_order(self, *, active: bool) -> list:
+        """Le garage vient après `lease_lost` et le signal, jamais avant."""
+        events = []
+        self.worker.lease_lost = _LeaseLostSpy(self.worker.lease_lost, events)
+        self.worker.stop_group_now = mock.Mock(
+            side_effect=lambda *a, **k: events.append("stop"))
+        self.worker._close_resident = mock.Mock(
+            side_effect=lambda *a, **k: events.append("resident"))
+        self.worker._renew_call = lambda: (True, None, None)
+        if active:
+            self.worker.proc = object()
+        self.delete_row()
+        with mock.patch("ameesh.runner.log",
+                        side_effect=lambda msg: events.append("log")):
+            self.assertFalse(self.worker.renew())
+        self.assertEqual(events[:3], ["lease_lost", "stop", "log"])
+        self.assertTrue(self.worker._row_missing)
+        return events
+
+    def test_renewal_missing_row_kills_before_parking_an_active_turn(self):
+        """Tour actif : le harnais publié est tué avant le journal du garage."""
+        events = self._assert_renewal_order(active=True)
+        self.assertNotIn("resident", events)
+
+    def test_renewal_missing_row_kills_before_parking_a_preparing_turn(self):
+        """Tour en préparation : latch posé avant la fermeture du résident."""
+        events = self._assert_renewal_order(active=False)
+        self.assertIn("resident", events)
+        self.assertGreater(events.index("resident"), events.index("stop"))
+
 
 
 class RunnerNoWorkerAlertTest(PgTestCase):
