@@ -23,3 +23,13 @@ class ResponsesMeterTest(unittest.TestCase):
         meter.sse_line(b'data: {"type":"response.created"}\n')
         usage = settle(meter.usage, 300, 1000)
         self.assertEqual((usage.input_tokens, usage.output_tokens), (100, 1000))
+
+    def test_invalid_cached_count_does_not_reduce_billable_input(self):
+        for cached in (101, -1, True, '40'):
+            with self.subTest(cached=cached):
+                meter = ResponsesUsageMeter('requested')
+                meter.body(json.dumps({'usage': {'input_tokens': 100,
+                    'input_tokens_details': {'cached_tokens': cached},
+                    'output_tokens': 12}}).encode())
+                usage = settle(meter.usage, 300, 1000)
+                self.assertEqual((usage.input_tokens, usage.cache_read_tokens), (100, 0))

@@ -494,8 +494,11 @@ class ResponsesUsageMeter(UsageMeter):
         self.usage.output_tokens = max(self.usage.output_tokens, _int(usage.get('output_tokens')))
         details = usage.get('input_tokens_details')
         cached = 0
-        if isinstance(details, dict):
-            cached = _int(details.get('cached_tokens'))
+        total = usage.get('input_tokens')
+        if (isinstance(details, dict) and type(total) is int and total >= 0
+                and type(details.get('cached_tokens')) is int
+                and 0 <= details['cached_tokens'] <= total):
+            cached = details['cached_tokens']
             self.usage.cache_read_tokens = max(self.usage.cache_read_tokens, cached)
         # Responses includes cached tokens in input_tokens, whereas the ledger
         # records full-price and cached input separately.
