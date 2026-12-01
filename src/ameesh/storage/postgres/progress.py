@@ -85,18 +85,24 @@ class Progress(interface.Progress):
     def lot_transitions(self, item_ids) -> list[dict]:
         # Seules les lignes où l'état change sortent : le texte des notes
         # (des mégaoctets sur une liste de lots) n'est ni lu ni transféré.
+        # #9631 : une ligne `delivered` est une note (depuis #9625 elle porte
+        # l'état réel de la colonne) ; la transition de livraison s'écrit sous
+        # son étape `merged`/`promoted`. Ignorée AVANT le lag : une note n'est
+        # jamais l'état précédent d'une transition. L'état est une constante du
+        # cycle de vie, inlinée pour garder UN tableau lié par page (#5585).
+        sql = ("SELECT id, work_item_id, state, actor,"
+               "       extract(epoch from created_at)::float8 AS created_ts"
+               "  FROM (SELECT id, work_item_id, state, actor, created_at,"
+               "               lag(state) OVER (PARTITION BY work_item_id"
+               "                               ORDER BY id) AS prev"
+               "          FROM work_item_events"
+               "         WHERE work_item_id = ANY(%%s::bigint[])"
+               "           AND state <> '%s') marked"
+               " WHERE prev IS DISTINCT FROM state"
+               " ORDER BY id" % lifecycle.DELIVERY_RECORDED)
         rows: list[dict] = []
         for page in _id_pages(item_ids):
-            rows += self.db.query(
-                "SELECT id, work_item_id, state, actor,"
-                "       extract(epoch from created_at)::float8 AS created_ts"
-                "  FROM (SELECT id, work_item_id, state, actor, created_at,"
-                "               lag(state) OVER (PARTITION BY work_item_id"
-                "                               ORDER BY id) AS prev"
-                "          FROM work_item_events"
-                "         WHERE work_item_id = ANY(%s::bigint[])) marked"
-                " WHERE prev IS DISTINCT FROM state"
-                " ORDER BY id", (page,))
+            rows += self.db.query(sql, (page,))
         return sorted(rows, key=lambda row: int(row["id"]))
 
     def lot_event_last(self, item_ids) -> list[dict]:
