@@ -385,6 +385,7 @@ TYPE_LABELS = {
     "migration_pending_non_additive": "non-additive migration waiting",
     "staging_canon_stale": "staging executor canon behind the agents' canon",
     "vm_adapter_drift": "VM adapter runtime or canon behind staging",
+    "vm_checks_stale": "VM root controls (/opt/ameesh-vm-adapter) behind the deployed commit",
     "staging_executor_stale": "staging executor venv behind the staging it deploys",
     # #6649: routine GitHub polls deferred to keep the gate/merge reserve
     "github_quota_low": "GitHub API quota reserve reached",
@@ -2897,7 +2898,8 @@ class Notifier:
             if (entry["alert"].get("type") == "vm_adapter_drift"
                     and "vmadapter.worker" in unreadable):
                 continue
-            if (entry["alert"].get("type") == "staging_interrupted"
+            if (entry["alert"].get("type") in ("staging_interrupted",
+                                               "vm_checks_stale")
                     and "staging.sequence" in unreadable):
                 continue
             if (entry["alert"].get("type") == app_alerts.ALERT_TYPE
@@ -3984,7 +3986,8 @@ class Notifier:
                 entry = sent[key]
                 if entry.get("type") == "vm_adapter_drift" and "vmadapter.worker" in unreadable:
                     continue
-                if entry.get("type") == "staging_interrupted" and "staging.sequence" in unreadable:
+                if (entry.get("type") in ("staging_interrupted", "vm_checks_stale")
+                        and "staging.sequence" in unreadable):
                     continue
                 if entry.get("type") in ("review_family_paused",
                                          "critical_budget_pause") and (

@@ -4,10 +4,14 @@
 Canon §5: done means active, and for ameesh active means staging (§14). Merging
 code therefore only reaches the first step. The steps of a lot that was done:
 
-* `merged`: merged, and its commit is known not to be in the attested staging;
+* `merged`: merged, and its commit is known not to be in the attested staging,
+  or its delivered change still sits in a stale root `/opt` copy (the
+  attestation names the lot, #9623);
 * `active`: its commit is an ancestor of the commit attested on every host
   actually active (`staging_pending.active_hosts`, a reported host holds
-  nothing, as in `staging_pending.waiting`);
+  nothing, as in `staging_pending.waiting`) **and** no stale root copy hides
+  its delivered change.  An incomplete attribution names no lot: no lot is
+  then proven active (canon §5);
 * `gesture`: an operator gesture (closed `done`, reserved to an external
   executor) with no receipt: neither the closure nor a signed answer proves the
   effect, an answer may refuse, or authorize what was never run;
@@ -52,6 +56,11 @@ class Evidence:
     ancestors: list | None = None
     known: set = field(default_factory=set)
     repo: str | None = None
+    #: #9623 : lots named by the latest attestation of an active host as
+    #: having their delivered change still in the old root `/opt` copy.
+    lots_inactifs: set = field(default_factory=set)
+    #: #9623 : an incomplete attribution cannot exonerate any lot.
+    lots_incomplets: bool = False
 
     def contains(self, sha: str) -> bool:
         rows = self.ancestors or []
@@ -101,18 +110,52 @@ def _ancestors(active: list, cfg) -> tuple[str | None, list] | None:
     return None
 
 
+def root_copy_exclusions(hosts) -> tuple[set[int], bool]:
+    """#9623: lots hidden by a stale root copy on an active host.
+
+    Each host's latest attestation carries the comparison of
+    `/opt/ameesh-vm-adapter` with the deployed commit and names, per stale
+    file, the lots whose fix is not installed.  A list declared incomplete
+    cannot name the hidden lot: every lot is then unproven, never guessed
+    active (canon §5, §8 doubt).  An absent host or an older attestation
+    without the comparison excludes nothing.
+    """
+    lots: set[int] = set()
+    incomplete = False
+    for host, entry in (hosts or {}).items():
+        if not isinstance(entry, dict) or entry.get("absent"):
+            continue
+        controles = entry.get("controles_vm")
+        if not isinstance(controles, dict):
+            continue
+        fiche = (controles.get("hotes") or {}).get(host)
+        if not isinstance(fiche, dict) or fiche.get("verdict") not in (
+                "retard", "manquant"):
+            continue
+        for ref in fiche.get("lots") or ():
+            text = str(ref or "")
+            if text.startswith("#") and text[1:].isdigit():
+                lots.add(int(text[1:]))
+        if not fiche.get("lots_complets", True):
+            incomplete = True
+    return lots, incomplete
+
+
 def evidence(db, shas=(), *, cfg=None) -> Evidence:
     """The staging evidence; `shas`: the merged commits to tell apart from a
     commit this clone does not have."""
     from . import staging_pending
     cfg = cfg if cfg is not None else getattr(db, "cfg", None)
-    active = sorted({e["sha"] for e in staging_pending.active_hosts(db).values()
+    hosts = staging_pending.active_hosts(db)
+    active = sorted({e["sha"] for e in hosts.values()
                      if not e.get("absent") and e.get("sha")})
     found = _ancestors(active, cfg) if active else None
     if found is None:
         return Evidence()
     repo, ancestors = found
-    out = Evidence(ancestors=ancestors, repo=repo)
+    inactifs, incomplets = root_copy_exclusions(hosts)
+    out = Evidence(ancestors=ancestors, repo=repo,
+                   lots_inactifs=inactifs, lots_incomplets=incomplets)
     wanted = sorted({str(s).lower() for s in shas if s})
     # A commit absent from the clone is not known to be missing from staging.
     listed = _git(repo, "cat-file", "--batch-check=%(objectname)", stdin=
@@ -165,6 +208,13 @@ def step_of(item: dict, sha: str | None, *, receipts: dict | None, proof: Eviden
             or proof.ancestors is None or not sha:
         return _view(UNMEASURED, False)
     if proof.contains(sha):
+        #: #9623 : le commit est bien celui de l'hote, mais un lot dont le
+        #: correctif dort dans une copie root ancienne n'est pas actif ; une
+        #: attribution incomplete ne permet d'exonerer aucun lot.
+        if int(item["id"]) in proof.lots_inactifs:
+            return _view(MERGED, False, reason="root-copy-stale")
+        if proof.lots_incomplets:
+            return _view(MERGED, False, reason="root-copy-incomplete")
         return _view(ACTIVE, True)
     return _view(MERGED, False) if sha in proof.known else _view(UNMEASURED, False)
 

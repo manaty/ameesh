@@ -201,6 +201,13 @@ class StageCommentsTest(unittest.TestCase):
         report = self.release_report(hosts=hosts, reportes={}, lots=(12,))
         self.assertEqual(sorted(self.receipts(report)), [12])
 
+    def test_release_receipts_skip_a_lot_excluded_by_a_stale_root_copy(self):
+        """#9623 (3) : un lot exclu par la comparaison /opt n'est pas actif ;
+        la coupure ne le confirme pas « livré dans la release »."""
+        report = self.release_report(lots=(12,), include=[12, 13])
+        report["staging"]["attestation"]["lots_inactifs"] = ["12"]
+        self.assertEqual(sorted(self.receipts(report)), [13])
+
     def test_release_receipts_refuse_an_incomplete_sequence(self):
         report = self.release_report(lots=(12,))
         del report["staging"]["attestation"]["reportes"]

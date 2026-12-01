@@ -131,6 +131,11 @@ def _merge_attestation(out: dict, data, at: float, source: str) -> None:
     reportes = data.get("reportes") or {}
     if not isinstance(reportes, dict):
         return
+    #: #9623 : la preuve des copies root accompagne le commit atteste de
+    #: l'hote ; `activation` la relit pour ne pas compter un lot dont le
+    #: correctif dort dans `/opt`.
+    controles = data.get("controles_vm")
+    controles = controles if isinstance(controles, dict) else None
     for host, detail in reportes.items():
         raison = (str(detail.get("raison") or "").strip()
                   if isinstance(detail, dict) else "")
@@ -145,8 +150,11 @@ def _merge_attestation(out: dict, data, at: float, source: str) -> None:
                 sha.startswith(current) or current.startswith(sha)):
             continue
         if host not in out or at >= out[host]["at"]:
-            out[host] = {"sha": sha, "absent": False, "at": at,
-                         "attestation": source}
+            entry = {"sha": sha, "absent": False, "at": at,
+                     "attestation": source}
+            if controles is not None:
+                entry["controles_vm"] = controles
+            out[host] = entry
 
 
 def _stamp(data, fallback: float) -> float:

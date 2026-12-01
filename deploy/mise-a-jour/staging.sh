@@ -184,6 +184,7 @@ VM_SH="$ICI/vm.sh"
 POSTE_SH="$ICI/poste.sh"
 SONDE_PY="$ICI/sante-courrier.py"
 ACTIF_PY="$ICI/actif.py"
+CONTROLES_PY="$ICI/controles-vm.py"
 SUIVI_PY="$DEPOT/src/ameesh/staging_watch.py"
 PARTAGE="$HOME/.local/share/ameesh"
 VENV="$PARTAGE/venv"
@@ -204,6 +205,15 @@ ATTENTE_CIBLE=${ATTENTE_CIBLE:-300}
 NON_CONCLUANTS=()
 SOUFFRANCE_COURRIER=${SOUFFRANCE_COURRIER:-900}
 NOTIF_STAGING=${NOTIF_STAGING:-mesh-design}
+#: #9623 : les fichiers root de l'adaptateur VM (/opt/ameesh-vm-adapter) ne
+#: sont pas poses par le staging. Une divergence est tracee par hote, puis
+#: demandee au bureau qui seul a le geste root ; jamais un `ko` (l'hote reste
+#: actif, l'attestation n'est pas retenue).
+CONTROLES_VM_DIR=${CONTROLES_VM_DIR:-/opt/ameesh-vm-adapter}
+NOTIF_BUREAU=${NOTIF_BUREAU:-bureau}
+CONTROLES_VM_RETARD=()
+CONTROLES_VM_DETAILS=()
+CONTROLES_VM_LOTS=()
 LOTS_VERIF=${LOTS_VERIF:-}
 RAPPORTEURS_VERIF=${RAPPORTEURS_VERIF:-}
 #: ordre canonique du staging : VM d'abord, poste en dernier
@@ -999,20 +1009,24 @@ sante_hote() {  # nom [jamais] : la preuve (rapport JSON) va dans SANTE_DETAIL
     *) SANTE_RC=$rc; return 3 ;;
   esac
 }
-notifier() {  # sujet corps
-  local sujet=$1 corps=$2
-  py_sequence - "$NOTIF_STAGING" "$sujet" "$corps" <<'PY' \
+notifier_a() {  # dest sujet corps [cle idempotente]
+  local dest=$1 sujet=$2 corps=$3 cle=${4:-}
+  py_sequence - "$dest" "$sujet" "$corps" "$cle" <<'PY' \
     || echo "notification non remise (courrier indisponible)" >&2
 import sys
 from ameesh import config, db, mail, work
-dest, sujet, corps = sys.argv[1:4]
+dest, sujet, corps, cle = sys.argv[1:5]
 conn = db.connect(config.load())
 try:
     mail.send(conn, work.SYSTEM_SENDER, dest, "%s\n\n%s" % (sujet, corps),
-              kind="event", payload={"urgent": True, "staging": {"sujet": sujet}})
+              kind="event", payload={"urgent": True, "staging": {"sujet": sujet}},
+              idempotency_key=cle or None)
 finally:
     conn.close()
 PY
+}
+notifier() {  # sujet corps
+  notifier_a "$NOTIF_STAGING" "$1" "$2"
 }
 
 # #5450 : etape de retour apres arret, rejouee par le superviseur qui a tue le
@@ -1648,6 +1662,42 @@ else
   trace poste migrations ok "migrations de $SHA_TRAVE passees avant toute installation"
 fi
 
+# #9623 : comparer les copies root de l'adaptateur VM au commit deploye. Le
+# staging ne les installe pas (le bureau les pose root:root) : une difference
+# est un fait, pas une panne de l'hote. La trace `controles-vm` porte le
+# rapport JSON complet (fichier, sha installe, sha attendu) ; `retard` est
+# repris dans l'attestation et une demande idempotente part au bureau. Aucun
+# `ko` : l'hote reste actif et l'attestation n'est pas retenue (canon §3).
+controles_vm_hote() {  # nom -> rapport JSON, code 0 (ok/absent) | 1 (retard) | 3 (doute)
+  local nom=$1 cible=${CIBLE[$1]} sortie rc=0 chemin
+  local -a chemins=()
+  if [ ! -r "$CONTROLES_PY" ]; then
+    printf '{"schema": "ameesh-controles-vm/1", "hote": "%s", "verdict": "non-concluant", "detail": "outil controles-vm.py absent du depot deploye", "fichiers": {}}\n' "$nom"
+    return 3
+  fi
+  mapfile -t chemins < <(python3 "$CONTROLES_PY" --chemins --adapter "$CONTROLES_VM_DIR" 2>/dev/null) || true
+  if [ "${#chemins[@]}" -eq 0 ]; then
+    printf '{"schema": "ameesh-controles-vm/1", "hote": "%s", "verdict": "non-concluant", "detail": "liste des fichiers controles illisible", "fichiers": {}}\n' "$nom"
+    return 3
+  fi
+  if [ "$(mode_de "$nom")" = poste ]; then
+    python3 "$CONTROLES_PY" --repo "$DEPOT" --sha "$SHA" --hote "$nom" \
+      --adapter "$CONTROLES_VM_DIR" --local
+    return $?
+  fi
+  local commande=sha256sum
+  for chemin in "${chemins[@]}"; do commande+=" $(printf '%q' "$chemin")"; done
+  # `|| true` borne le code du sha256sum distant (fichier absent) ; seul
+  # l'echec ssh (255) rend la lecture non concluante.
+  sortie=$(ssh_lire "$cible" "$commande 2>/dev/null || true") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '{"schema": "ameesh-controles-vm/1", "hote": "%s", "verdict": "non-concluant", "detail": "lecture des fichiers /opt impossible (ssh code %s)", "fichiers": {}}\n' "$nom" "$rc"
+    return 3
+  fi
+  printf '%s\n' "$sortie" | python3 "$CONTROLES_PY" --repo "$DEPOT" --sha "$SHA" \
+    --hote "$nom" --adapter "$CONTROLES_VM_DIR" --lecture -
+}
+
 # --- sequence par hote ----------------------------------------------------
 for nom in "${HOTES[@]}"; do
   installe=$(sha_installe "$nom" || true)
@@ -1678,6 +1728,44 @@ for nom in "${HOTES[@]}"; do
     fi
     trace "$nom" installer ok "installe ${SHA_TRAVE} (precedent ${PRECEDENT:-inconnu})"
   fi
+  # #9623 : le commit est installe ; comparer les copies root de l'adaptateur
+  # VM au depot deploye. La trace precede les etapes d'activation pour que le
+  # dernier etat de l'hote reste `sante` (staging_watch) ; le rapport complet
+  # reste lisible par actif.py dans le journal.
+  controles_json=""
+  controles_json=$(controles_vm_hote "$nom") || true
+  controles_verdict=""
+  controles_detail=""
+  controles_lots=""
+  IFS=$'\t' read -r controles_verdict controles_detail controles_lots < <(printf '%s' "$controles_json" | python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
+                      data.get("detail") or "rapport illisible",
+                      ",".join(data.get("lots") or [])))
+' 2>/dev/null) || true
+  [ -n "$controles_verdict" ] || controles_verdict="non-concluant"
+  [ -n "$controles_detail" ] || controles_detail="rapport illisible"
+  trace "$nom" controles-vm "$controles_verdict" "$controles_detail" "$controles_json"
+  case "$controles_verdict" in
+    retard)
+      CONTROLES_VM_RETARD+=("$nom")
+      CONTROLES_VM_DETAILS+=("$controles_detail")
+      if [ -n "$controles_lots" ]; then
+        # Newline: `read` renvoie 1 a EOF sans fin de ligne, et `set -e`
+        # arreterait la sequence juste apres l'installation.
+        IFS=, read -r -a _lots_hote < <(printf '%s\n' "$controles_lots")
+        CONTROLES_VM_LOTS+=("${_lots_hote[@]}")
+      fi
+      echo "contrôles VM en retard sur $nom : $controles_detail" >&2 ;;
+    non-concluant)
+      echo "contrôles VM non concluants sur $nom : $controles_detail" >&2 ;;
+  esac
   if [ "$(mode_de "$nom")" = poste ]; then
     etape "$nom : role"
     debut_etape "$nom" role
@@ -1745,6 +1833,27 @@ print("%s%s" % (etat, ": " + raison if raison else ""))
   # objet `rapport` pour la lecture structuree de la trace (#2190).
   trace "$nom" sante ok "$SANTE_DETAIL" "$SANTE_DETAIL"
 done
+
+# #9623 : une divergence des copies root est un fait durable, pas une panne de
+# l'hote. La demande part au bureau (seul detenteur du geste root), une seule
+# fois pour un meme couple commit + etat des fichiers : la cle d'idempotence
+# ne porte ni l'heure ni le journal, sinon chaque staging la renverrait.
+if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ]; then
+  controles_texte="Contrôles VM en retard au commit $SHA_TRAVE :"
+  for i in "${!CONTROLES_VM_RETARD[@]}"; do
+    controles_texte+=$'\n'"- ${CONTROLES_VM_RETARD[$i]} : ${CONTROLES_VM_DETAILS[$i]}"
+  done
+  controles_texte+=$'\n'"Tant que la copie root est en retard, aucun lot touchant ces fichiers n'est actif (canon §5)."
+  if [ "${#CONTROLES_VM_LOTS[@]}" -gt 0 ]; then
+    controles_lots_texte=$(printf '%s\n' "${CONTROLES_VM_LOTS[@]}" \
+      | sort -u | tr '\n' ' ')
+    controles_texte+=$'\n'"Lots dont le correctif reste inactif tant que la copie root n'est pas reposee (ne pas les declarer faits) : ${controles_lots_texte% }."
+  fi
+  controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
+  controles_cle=$(printf '%s\n' "$SHA" "${CONTROLES_VM_DETAILS[@]}" | sha256sum | cut -d' ' -f1)
+  notifier_a "$NOTIF_BUREAU" "staging : contrôles VM en retard ($SHA_TRAVE)" "$controles_texte" "controles-vm-$controles_cle"
+  echo "contrôles VM en retard : demande envoyée à $NOTIF_BUREAU (${CONTROLES_VM_RETARD[*]})" >&2
+fi
 
 etape "sequence staging terminee : ${HOTES[*]} sur $SHA_TRAVE"
 if [ "${#NON_CONCLUANTS[@]}" -gt 0 ]; then

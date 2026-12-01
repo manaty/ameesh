@@ -240,6 +240,8 @@ def _work_item_milestones(item: dict, events: Iterable[dict], actions: Iterable[
     ev_verdicts: list = []                # (instant, ok|blocked, auteur)
     for ev in events:
         state, at = ev.get("state"), ev.get("created_ts")
+        if state == "delivered":
+            continue                      # note sur un lot livré, pas une transition
         if prev is None:
             prev = state
             if requested is None:
