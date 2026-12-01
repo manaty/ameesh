@@ -126,7 +126,11 @@ class StorageTest(unittest.TestCase):
         rows = pg_hosts.Hosts(db).current(None)
         self.assertEqual([r["guard_restart"] for r in rows], [RESTART, None])
         self.assertIn("guard_restart::text AS guard_restart", pg_hosts.READING_COLUMNS)
-        pg_hosts.Hosts(db).record({"host": "vm", "guard_restart": RESTART})
+        # #9644 : refresh_host interroge les journées en attente ; ce test
+        # mocke les lectures, on isole l'agrégat (couvert par test_9644).
+        with mock.patch("ameesh.storage.postgres.sizing_history.refresh_host",
+                        return_value=False):
+            pg_hosts.Hosts(db).record({"host": "vm", "guard_restart": RESTART})
         insert = db.query.call_args_list[-1][0]
         self.assertIn("%s::jsonb", insert[0])
         self.assertIn(json.dumps(RESTART), insert[1])
