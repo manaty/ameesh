@@ -61,7 +61,7 @@ def issue(db, *, session_token, role, run_ref, policies, base_urls,
         if not isinstance(base_url, str):
             raise ValueError('missing server relay URL')
         relay.check_upstream(base_url)
-        policy_ref = policy.ref
+        policy_ref = policy.fingerprint()
         rows = tx.query('''
             INSERT INTO mediated_relay_grants
                 (token_sha256, executor_id, agent, lease_epoch, run_ref, tier, policy_ref, expires_at)

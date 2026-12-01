@@ -1,11 +1,26 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-from unittest import mock
+from unittest import TestCase, mock
+from types import SimpleNamespace
+import threading
 
 from ameesh import mediated_relay_grants as grants, relay
 from ameesh.mediated_executor import identity
 from ameesh.mediated_executor.interfaces import AuthError
 from ameesh.mediated_relay_policy import Policy
 from .support import PgTestCase
+
+
+class RouteTierTest(TestCase):
+    def test_scoped_bearer_is_verified_for_the_route_tier(self):
+        scoped = SimpleNamespace(headers={'authorization': 'Bearer amrg1.' + 'x' * 43})
+        server = SimpleNamespace(db=object(), _db_lock=threading.Lock(), verifier=mock.Mock())
+        result = SimpleNamespace(identity=object())
+        with mock.patch.object(grants, 'verify', return_value=result) as verify:
+            self.assertIs(relay.Relay._authenticate(server, scoped, tier='plan'), result.identity)
+            verify.assert_called_once_with(server.db, 'amrg1.' + 'x' * 43, tier='plan')
+            with self.assertRaises(relay.Refused):
+                relay.Relay._authenticate(server, scoped)
+        server.verifier.verify_token.assert_not_called()
 
 
 class GrantsTest(PgTestCase):

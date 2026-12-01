@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Responses transport for a server-selected, turn-bound Codex plan grant.
+"""Experimental Responses transport for a server-selected plan grant.
 
 Admission owns account selection and the ledger marker. The transport never
 accepts an upstream, account, token or tier from the caller. Credentials are
 resolved on the relay host after authenticating each request.
+
+This transport was prepared for an application-managed OAuth token; it is not
+a native Codex auth.json adapter. It must not be wired to native credentials
+without an independently supported transport and per-human authorization.
 """
 from __future__ import annotations
 
@@ -80,7 +84,7 @@ class ResponsesRelay:
         try:
             if handler.command != "POST" or urllib.parse.urlsplit(handler.path).path != PATH:
                 raise relay.Refused(404, "not_found_error", "unknown Responses route")
-            identity = parent._authenticate(handler)
+            identity = parent._authenticate(handler, tier="plan")
             if not identity.turn:
                 raise relay.Refused(403, "permission_error", "turn-scoped grant required")
             from . import db as db_mod, migrations

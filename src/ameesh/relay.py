@@ -712,7 +712,7 @@ class Relay:
             except db_mod.DbError as exc:
                 log.error("relay writer admission refused (%s)", type(exc).__name__)
                 raise Refused(503, "api_error", "relay schema compatibility unavailable") from None
-            identity = self._authenticate(handler)
+            identity = self._authenticate(handler, tier=provider)
             wait = self.limiter.take(identity.agent)
             if wait:
                 raise Refused(429, "rate_limit_error", "débit du relais dépassé", wait)
@@ -798,7 +798,7 @@ class Relay:
         # les images en ligne (base64) quand la résolution d'un fichier échoue.
         raise Refused(404, "not_found_error", "route non relayée")
 
-    def _authenticate(self, handler) -> Identity:
+    def _authenticate(self, handler, *, tier=None) -> Identity:
         token = (handler.headers.get("x-api-key") or "").strip()
         if not token:
             auth = handler.headers.get("authorization") or ""
@@ -807,6 +807,14 @@ class Relay:
         if not token:
             raise Refused(401, "authentication_error", "jeton de session absent")
         try:
+            # Narrow mediated grants are never handed to the legacy session
+            # verifier and cannot be replayed against a different tier.
+            from . import mediated_relay_grants
+            if token.startswith(mediated_relay_grants.PREFIX):
+                if tier not in mediated_relay_grants.TIERS:
+                    raise TokenError("relay tier required")
+                with self._db_lock:
+                    return mediated_relay_grants.verify(self.db, token, tier=tier).identity
             return self.verifier.verify_token(token)
         except TokenError as exc:
             raise Refused(401, "authentication_error", "jeton refusé (%s)" % exc) from None

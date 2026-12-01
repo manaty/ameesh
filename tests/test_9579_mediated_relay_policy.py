@@ -37,6 +37,11 @@ class MediatedRelayPolicyTests(unittest.TestCase):
             with self.subTest(order=order), self.assertRaises(ValueError):
                 Policy("ima", order)
 
+    def test_policy_reference_tracks_configuration(self):
+        first = Policy('ima', ('plan', 'deepseek', 'api_key'), True)
+        self.assertEqual(first.fingerprint(), Policy('ima', first.order, True).fingerprint())
+        self.assertNotEqual(first.fingerprint(), Policy('ima', ('plan', 'deepseek')).fingerprint())
+
 
 if __name__ == "__main__":
     unittest.main()

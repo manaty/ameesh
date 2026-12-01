@@ -8,6 +8,8 @@ alone is never an authorization to use a provider.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 from typing import Callable
 
 TIERS = ("plan", "deepseek", "api_key")
@@ -29,6 +31,14 @@ class Policy:
             raise ValueError("paid fallback must be explicitly configured")
         if "api_key" in self.order and not self.allow_paid_fallback:
             raise ValueError("paid fallback is not authorized")
+
+    def fingerprint(self) -> str:
+        """Stable reference to the actual policy, not a caller-supplied label."""
+        encoded = json.dumps({"ref": self.ref, "order": self.order,
+                              "allow_paid_fallback": self.allow_paid_fallback},
+                             sort_keys=True, separators=(',', ':'),
+                             ensure_ascii=True).encode('ascii')
+        return 'sha256:' + hashlib.sha256(encoded).hexdigest()
 
 
 def select(policy: Policy, *, has_deepseek_harness: bool,
