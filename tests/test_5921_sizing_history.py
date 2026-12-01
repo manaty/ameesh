@@ -100,19 +100,25 @@ class HistoryTest(PgTestCase):
         return decoded(row['metrics'])
 
     def test_host_exact_p95_utc_isolation_and_unknowns(self):
+        # #9647 : la journée doit rester dans la rétention des relevés bruts
+        # (sept jours glissants), sinon son agrégat n'est plus recalculé.
+        row = self.db.query(
+            "SELECT ((now() AT TIME ZONE 'UTC')::date - 1)::text AS day,"
+            "       (now() AT TIME ZONE 'UTC')::date::text AS next_day")[0]
+        day, next_day = str(row['day']), str(row['next_day'])
         for host, instant, cpu, memory in [
-            ('test-host', '2026-01-02 00:30+01', 1, 100),
-            ('test-host', '2026-01-01 23:40+00', 3, 300),
-            ('test-host', '2026-01-02 00:01+00', 99, 900),
-            ('other-host', '2026-01-01 23:40+00', 88, 800),
-            ('test-host', '2026-01-01 23:50+00', None, None),
+            ('test-host', next_day + ' 00:30+01', 1, 100),
+            ('test-host', day + ' 23:40+00', 3, 300),
+            ('test-host', next_day + ' 00:01+00', 99, 900),
+            ('other-host', day + ' 23:40+00', 88, 800),
+            ('test-host', day + ' 23:50+00', None, None),
         ]:
             self.db.execute('INSERT INTO host_resources(host, sampled_at, app_cpu, '
                             'mem_total_bytes, mem_available_bytes, turns_in_progress, psi_mem_some) '
                             'VALUES (%s, %s::timestamptz, %s, 1000, %s, 2, 5)',
                             (host, instant, cpu, None if memory is None else 1000-memory))
-        sizing_history.refresh_host(self.db, 'test-host', '2026-01-01')
-        m = self.metrics('2026-01-01')
+        sizing_history.refresh_host(self.db, 'test-host', day)
+        m = self.metrics(day)
         self.assertEqual(m['samples'], 3)
         self.assertEqual(m['memory_samples'], 2)
         self.assertEqual(m['memory_max_bytes'], 300)

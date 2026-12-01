@@ -29,7 +29,11 @@ refaire la passe complète à chaque relevé coûtait 260 ms sur le hub. Une
 journée est finalisée dès que `refreshed_at` passe minuit (le premier relevé
 du jour suivant, ou le premier relevé après un arrêt du collecteur, reprend
 les journées restées en attente) : un pic juste avant minuit n'est pas perdu ;
-un relevé antidaté rafraîchit toujours sa journée passée. Les
+un relevé antidaté rafraîchit toujours sa journée passée, tant qu'elle reste
+entièrement couverte par la rétention des relevés bruts (sept jours glissants).
+Au-delà, une journée peut n'avoir été purgée qu'en partie : la recalculer sur
+les seuls relevés restants remplacerait son agrégat complet par une version
+tronquée, donc l'agrégat existant est conservé tel quel. Les
 compteurs de tour et leur agrégat sont publiés sous le même verrou par hôte ;
 l'agrégat de tours reste recalculé à chaque fermeture (une lecture indexée de
 la journée). Rejouer la collecte ne double pas les compteurs. Les agrégats

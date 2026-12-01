@@ -12,6 +12,11 @@ the day (260 ms per reading, 1.6 M readings at the hub). `refresh_host` now
 refreshes at most once per period (10 min) per host and UTC day; the first
 reading of a new day still builds the row, and `prune` runs only when that
 row is created (once per host and day) instead of on every reading.
+
+#9647: a day whose UTC start has left the raw-reading retention may have lost
+part of its readings to the sliding seven-day purge. Its aggregate is the only
+trace left, so it is never recomputed from the surviving readings: that would
+replace a complete aggregate with a truncated one (maxima and samples lost).
 """
 from __future__ import annotations
 
@@ -21,9 +26,35 @@ from __future__ import annotations
 #: une journée terminée est finalisée dès le premier relevé suivant.
 HOST_REFRESH_PERIOD_S = 600.0
 
+#: #9647 : la rétention des relevés bruts de `hosts.py` (sept jours glissants).
+#: Une journée dont le début UTC n'est plus dans cette fenêtre peut avoir été
+#: partiellement purgée ; son agrégat ne doit plus être recalculé.
+RAW_RETENTION_DAYS = 7
+
+
+def _day_in_raw_retention(db, day) -> bool:
+    """La journée est-elle encore entièrement couverte par les relevés bruts ?
+
+    #9647 : la purge est glissante (`sampled_at < now() - 7 days`). Tant que
+    le début UTC de la journée est dans la fenêtre, aucun de ses relevés n'a
+    pu être purgé ; après, une partie seulement peut subsister.
+    """
+    rows = db.query(
+        "SELECT %s::date::timestamp AT TIME ZONE 'UTC'"
+        " >= now() - make_interval(days => %s) AS retained",
+        (day, RAW_RETENTION_DAYS))
+    return bool(rows) and bool(rows[0]["retained"])
+
 
 def _refresh_day(db, host, day) -> bool:
-    """Recalcule l'agrégat d'une journée ; True quand la ligne est créée."""
+    """Recalcule l'agrégat d'une journée ; True quand la ligne est créée.
+
+    #9647 : une journée partiellement purgée n'est pas recalculée — l'agrégat
+    déjà écrit est la seule trace complète qui reste. La garde vaut aussi pour
+    un relevé antidaté, qui passerait par le rafraîchissement direct.
+    """
+    if not _day_in_raw_retention(db, day):
+        return False
     rows = db.query("""
         INSERT INTO host_resource_daily(host, day, host_metrics)
         SELECT %s, %s::date, jsonb_build_object(
@@ -71,7 +102,9 @@ def refresh_host(db, host, day, period_s=HOST_REFRESH_PERIOD_S) -> bool:
     collector stop) are not in the aggregate. The next reading of any later
     day refreshes those pending days first, so a peak just before midnight is
     not lost. A reading dated in the past always refreshes its own day: past
-    days are immutable, and a late reading must still be counted.
+    days are immutable, and a late reading must still be counted — unless the
+    day has left the raw-reading retention: its beginning may then be purged,
+    and recomputing it would truncate the only remaining trace (#9647).
 
     The gate is a separate lookup *before* the aggregate: a `NOT EXISTS` in
     the INSERT's WHERE would not skip the pass, because an aggregate without
@@ -83,15 +116,21 @@ def refresh_host(db, host, day, period_s=HOST_REFRESH_PERIOD_S) -> bool:
          WHERE d.host = %s AND d.day < %s::date
            AND d.host_metrics IS NOT NULL
            AND d.refreshed_at < ((d.day + 1)::timestamp AT TIME ZONE 'UTC')
-           -- Journée encore couverte par les relevés bruts : après la purge
-           -- à sept jours, l'agrégat est la seule trace et ne doit pas être
-           -- recalculé sur un ensemble vide (B #49740).
+           -- Journée sans aucun relevé brut (purge complète, incident) :
+           -- l'agrégat est la seule trace et ne doit pas être recalculé sur
+           -- un ensemble vide (B #49740).
            AND EXISTS (SELECT 1 FROM host_resources r
                         WHERE r.host = d.host
                           AND r.sampled_at >= d.day::timestamp AT TIME ZONE 'UTC'
                           AND r.sampled_at < (d.day + 1)::timestamp AT TIME ZONE 'UTC')
+           -- #9647 : la purge glissante peut n'avoir enlevé qu'une partie
+           -- de la journée. Sa fin subsiste, mais la recalculer perdrait les
+           -- maxima et les échantillons déjà agrégés du début : on ne
+           -- finalise que si le début du jour est encore dans la rétention.
+           AND (d.day::timestamp AT TIME ZONE 'UTC')
+               >= now() - make_interval(days => %s)
          ORDER BY d.day
-    """, (host, day))
+    """, (host, day, RAW_RETENTION_DAYS))
     for row in pending:
         _refresh_day(db, host, row["day"])
     fresh = db.query("""
