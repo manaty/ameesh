@@ -472,6 +472,47 @@ class UsageMeter:
                 and usage["output_tokens"] >= 0)
 
 
+class ResponsesUsageMeter(UsageMeter):
+    """Measure the final Responses event without changing its streamed bytes."""
+
+    def event(self, data: dict) -> None:
+        if not isinstance(data, dict):
+            return
+        if data.get('type') not in ('response.completed', 'response.incomplete', 'response.failed'):
+            return
+        response = data.get('response')
+        if not isinstance(response, dict):
+            return
+        self._response(response)
+
+    def _response(self, response):
+        if response.get('model'):
+            self.usage.model = str(response['model'])[:200]
+        usage = response.get('usage')
+        if not isinstance(usage, dict):
+            return
+        self.usage.output_tokens = max(self.usage.output_tokens, _int(usage.get('output_tokens')))
+        details = usage.get('input_tokens_details')
+        cached = 0
+        if isinstance(details, dict):
+            cached = _int(details.get('cached_tokens'))
+            self.usage.cache_read_tokens = max(self.usage.cache_read_tokens, cached)
+        # Responses includes cached tokens in input_tokens, whereas the ledger
+        # records full-price and cached input separately.
+        self.usage.input_tokens = max(self.usage.input_tokens,
+                                      _int(usage.get('input_tokens')) - cached)
+        self.usage.started |= type(usage.get('input_tokens')) is int and usage['input_tokens'] >= 0
+        self.usage.complete |= self._has_output(usage)
+
+    def body(self, raw: bytes) -> None:
+        try:
+            response = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(response, dict):
+            self._response(response)
+
+
 def price_usage(usage: Usage, harness: str, prices: dict, started: float | None = None,
                 ended: float | None = None) -> float:
     """Coût en dollars : barème × jetons ; un modèle inconnu du barème est
