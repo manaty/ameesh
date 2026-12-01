@@ -15,6 +15,19 @@ class AccountHolderTest(unittest.TestCase):
             with self.subTest(holder=holder), self.assertRaises(accounts.AccountError):
                 accounts.parse({'codex': [{'name': 'one', 'holder': holder}]})
 
+class PlanProfileEligibilityTest(unittest.TestCase):
+    def test_only_personal_codex_config_for_registry_responsible(self):
+        from ameesh.mediated_relay_policy import eligible_plan_profiles
+        profiles = [accounts.Profile('codex', 'matching', holder='human:alice'),
+                    accounts.Profile('codex', 'missing'),
+                    accounts.Profile('codex', 'other', holder='human:bob'),
+                    accounts.Profile('codex', 'org', scope='organization', holder='human:alice'),
+                    accounts.Profile('codex', 'key', kind='api_key_env', holder='human:alice'),
+                    accounts.Profile('claude', 'wrong-harness', holder='human:alice')]
+        self.assertEqual([p.name for p in eligible_plan_profiles(profiles, 'human:alice')], ['matching'])
+        for invalid in ('', None, 'alice', 'human:'):
+            self.assertEqual(eligible_plan_profiles(profiles, invalid), [])
+
 
 if __name__ == '__main__':
     unittest.main()

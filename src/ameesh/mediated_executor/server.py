@@ -183,6 +183,7 @@ class ExecApp:
                  rate_per_minute: int = DEFAULT_RATE_PER_MINUTE,
                  ip_rate_per_minute: int = DEFAULT_IP_RATE_PER_MINUTE,
                  extra_routes: Optional[Mapping[str, Callable]] = None,
+                 relay_grant_issuer: Optional[Callable] = None,
                  clock: Callable[[], float] = time.time):
         self.dispatcher = dispatcher
         self.pool = dispatcher.pool
@@ -195,6 +196,7 @@ class ExecApp:
         self.limiter = RateLimiter(rate_per_minute)
         self.ip_limiter = RateLimiter(ip_rate_per_minute)
         self.extra_routes = dict(extra_routes or {})
+        self.relay_grant_issuer = relay_grant_issuer
         self.clock = clock
         self._admitted_cache: dict = {}
         self._cache_lock = threading.Lock()
@@ -232,7 +234,7 @@ class ExecApp:
             return self._token(body)
         name = self._extra_name(sub)
         known = {("GET", "/host"), ("PUT", "/host/availability"), ("POST", "/op"),
-                 ("POST", "/session-token"), ("POST", "/session/op"), ("GET", "/events")}
+                 ("POST", "/session-token"), ("POST", "/session/op"), ("POST", "/relay-grant"), ("GET", "/events")}
         if (method, sub) not in known and name is None:
             return _error("op_not_allowed", "route inconnue")
         principal, refusal = self._authenticate(headers, sub)
@@ -243,6 +245,8 @@ class ExecApp:
             return _error("rate_limited", "trop de requêtes", retry_after=2)
         if name is not None:
             return self.extra_routes[name](self, principal, method, sub, headers, body)
+        if sub == "/relay-grant":
+            return self._relay_grant(principal, headers, body)
         if sub == "/op" or sub == "/session/op":
             return self._op(principal, sub[1:], headers, body)
         if principal.kind != "executor":
@@ -255,6 +259,28 @@ class ExecApp:
         if sub == "/session-token":
             return self._session_token(principal, body)
         return self._events(principal, query, headers)
+
+    def _relay_grant(self, principal, headers, body) -> Response:
+        """The role is taken from the authenticated session, never the request."""
+        if self.relay_grant_issuer is None:
+            return _error("op_not_allowed", "admission relais non configurée")
+        if principal.kind != "session" or not principal.agent:
+            return _error("token_invalid", "jeton de session attendu")
+        data, refusal = _json_body(body)
+        if refusal:
+            return refusal
+        if set(data) != {"run_ref"} or not isinstance(data["run_ref"], str) \
+                or not 1 <= len(data["run_ref"]) <= 256:
+            return _error("bad_request", "run_ref invalide")
+        token = headers["authorization"].partition(" ")[2].strip()
+        try:
+            grant = self.relay_grant_issuer(token, principal.agent, data["run_ref"])
+        except AuthError as exc:
+            return _error(exc.code if exc.code in contract.ERRORS else "token_invalid")
+        return Response(201, {"schema": "ameesh-relay-grant/1", "tier": grant.tier,
+                              "base_url": grant.base_url, "turn_token": grant.turn_token,
+                              "expires_at": grant.expires_at, "policy_ref": grant.policy_ref},
+                        {"Cache-Control": "no-store"})
 
     def raw_route(self, target: str) -> Optional[Any]:
         """Une route montée au niveau HTTP (objet doté de `handle(handler)`,

@@ -56,3 +56,18 @@ def select(policy: Policy, *, has_deepseek_harness: bool,
         if available(tier) is True:
             return tier
     return None
+
+
+def eligible_plan_profiles(profiles, responsible: str):
+    """Filter before account selection; never infer a human from a profile name.
+
+    ``responsible`` must come from the authenticated agent's registry row.
+    Returning an empty list forces the caller to consider the next tier.
+    """
+    import re
+    if not isinstance(responsible, str) or not re.fullmatch(
+            r"human:[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}", responsible):
+        return []
+    return [profile for profile in profiles
+            if profile.harness == "codex" and profile.kind == "config_dir"
+            and profile.scope == "personal" and profile.holder == responsible]

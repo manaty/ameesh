@@ -85,6 +85,19 @@ def issue(db, *, session_token, role, run_ref, policies, base_urls,
     return Grant(tier, base_url, token, float(rows[0]['expires_ts']), policy_ref)
 
 
+def issuer_for_pool(pool, *, policies, base_urls, has_deepseek_harness, available):
+    """Bind trusted server configuration to the HTTP admission callback."""
+    policies = dict(policies)
+    base_urls = dict(base_urls)
+
+    def issue_for_session(session_token, role, run_ref):
+        with pool.connection() as conn:
+            return issue(conn, session_token=session_token, role=role, run_ref=run_ref,
+                         policies=policies, base_urls=base_urls,
+                         has_deepseek_harness=has_deepseek_harness, available=available)
+    return issue_for_session
+
+
 @dataclasses.dataclass(frozen=True)
 class VerifiedGrant:
     identity: relay.Identity
