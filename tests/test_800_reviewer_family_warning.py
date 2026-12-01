@@ -25,7 +25,7 @@ class ReviewerFamilyWarningTest(PgTestCase):
         return work.add(self.db, title=title, assignee=assignee, **extra)
 
     def _env(self):
-        return self.env(AMEESH_ALERT_ORCHESTRATORS="chef")
+        return self.env(AMEESH_ALERT_ORCHESTRATORS="chef", AGENT_MAIL_NAME="chef")
 
     def _qa(self, lot, *args):
         proc = self.mesh("work", "move", str(lot["id"]), "build", env=self._env())
