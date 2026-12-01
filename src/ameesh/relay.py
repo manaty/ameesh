@@ -472,51 +472,6 @@ class UsageMeter:
                 and usage["output_tokens"] >= 0)
 
 
-class ResponsesUsageMeter(UsageMeter):
-    """Measure Responses usage, whose input total includes cached tokens."""
-
-    def _absorb(self, usage: dict) -> None:
-        if not isinstance(usage, dict):
-            return
-        details = usage.get("input_tokens_details")
-        cached = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
-        total = _int(usage.get("input_tokens"))
-        cached = min(cached, total)
-        self.usage.input_tokens = max(self.usage.input_tokens, total - cached)
-        self.usage.cache_read_tokens = max(self.usage.cache_read_tokens, cached)
-        self.usage.output_tokens = max(self.usage.output_tokens, _int(usage.get("output_tokens")))
-
-    def event(self, data: dict) -> None:
-        if not isinstance(data, dict):
-            return
-        kind = data.get("type")
-        if kind in ("response.completed", "response.incomplete", "response.failed"):
-            response = data.get("response")
-            if isinstance(response, dict):
-                self._response(response)
-        elif kind in ("response.output_text.delta", "response.refusal.delta"):
-            delta = data.get("delta")
-            if isinstance(delta, str):
-                self.usage.produced_chars += len(delta)
-
-    def _response(self, data: dict) -> None:
-        if data.get("model"):
-            self.usage.model = str(data["model"])[:200]
-        usage = data.get("usage")
-        if isinstance(usage, dict):
-            self._absorb(usage)
-            self.usage.started = type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0
-            self.usage.complete = self._has_output(usage)
-
-    def body(self, raw: bytes) -> None:
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return
-        if isinstance(data, dict):
-            self._response(data)
-
-
 def price_usage(usage: Usage, harness: str, prices: dict, started: float | None = None,
                 ended: float | None = None) -> float:
     """Coût en dollars : barème × jetons ; un modèle inconnu du barème est
@@ -668,8 +623,7 @@ class Relay:
     def __init__(self, *, verifier: TokenVerifier, policy: ModelPolicy, db, cfg,
                  secrets: ServerSecrets | None = None, config: RelayConfig | None = None,
                  prices: dict | None = None, budget_cache=None,
-                 paid_harnesses: Callable[[], tuple] | None = None,
-                 responses=None):
+                 paid_harnesses: Callable[[], tuple] | None = None):
         from . import budget as budget_mod
         self.verifier = verifier
         self.policy = policy
@@ -683,7 +637,6 @@ class Relay:
             os.environ.get("AMEESH_PRICES"))
         self.budget_cache = budget_cache or budget_mod.Cache()
         self.paid_harnesses = paid_harnesses or cost_mod.paid_harnesses_of
-        self.responses = responses
         self.limiter = Limiter(self.config.rate_per_minute, self.config.concurrency)
         self._db_lock = threading.Lock()
         #: dépenses mesurées dont l'écriture a échoué : comptées au plafond et
@@ -694,11 +647,6 @@ class Relay:
     # -- entrée -------------------------------------------------------------
     def handle(self, handler: BaseHTTPRequestHandler) -> None:
         """Traite une requête dont le chemin commence par `PREFIX`."""
-        if self.responses is not None:
-            from .responses_relay import PATH
-            if urllib.parse.urlsplit(handler.path).path == PATH:
-                self.responses.handle(self, handler)
-                return
         identity = None
         slot = False
         try:
