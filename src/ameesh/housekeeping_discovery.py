@@ -163,7 +163,7 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
     recent = {}
     if not dry_run and hasattr(store, "latest_by_path"):
         recent = {row["path"]: row for row in store.latest_by_path(
-            host, "workcopy", since_s=24 * 3600, only_paths_with=("signaled",))}
+            host, "workcopy", only_paths_with=("signaled",))}
 
     def exhausted():
         return (inspected >= DISCOVERY_LIMIT or time.monotonic() >= deadline
@@ -171,11 +171,23 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
 
     def signal(path, detail, **metadata):
         agent = metadata.pop("agent", None)
+        previous = recent.get(path) or {}
+        prior_data = previous.get("data") or {}
+        try:
+            st = os.lstat(path)
+            identity = [st.st_dev, st.st_ino]
+        except OSError:
+            identity = None
+        same = bool(identity and prior_data.get("identity") == identity
+                    and previous.get("action") == "signaled")
+        now = time.time()
+        data = dict(metadata.pop("data", {}) or {})
+        data.update(identity=identity, first_seen=(prior_data.get("first_seen") if same else now))
         line = dict(kind="workcopy", path=path, agent=agent, lot=None, detail=detail,
-                    **metadata)
+                    data=data, **metadata)
         plan.append(dict(line, action="garde"))
-        previous = recent.get(path)
-        if not dry_run and (not previous or previous.get("detail") != detail):
+        if not dry_run and (not same or previous.get("detail") != detail
+                            or now - float(previous.get("at_ts") or 0) >= 24 * 3600):
             entries.append(dict(line, action="signaled"))
 
     for name, cwd in (() if inventory_only else sorted(agents.items())):

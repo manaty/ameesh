@@ -3,6 +3,7 @@
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -91,13 +92,32 @@ class LooseFilesTest(unittest.TestCase):
             scratch = os.path.join(root, "scratch")
             os.mkdir(scratch)
             detail = "directory without a Git marker; never removed automatically"
+            st = os.lstat(scratch)
             store = SimpleNamespace(worktrees=lambda *args: [],
-                latest_by_path=lambda *args, **kwargs: [{"path": scratch, "detail": detail}])
+                latest_by_path=lambda *args, **kwargs: [{"path": scratch, "detail": detail,
+                    "action": "signaled", "at_ts": time.time(),
+                    "data": {"identity": [st.st_dev, st.st_ino], "first_seen": 123}}])
             with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
                 report = discovery.discover(None, "host", {}, [root], dry_run=False,
                                             inventory_only=True)
             self.assertEqual(report["plan"][0]["path"], scratch)
+            self.assertEqual(report["plan"][0]["data"]["first_seen"], 123)
             self.assertEqual(report["entries"], [])
+
+    def test_reused_path_gets_a_new_observation(self):
+        with tempfile.TemporaryDirectory() as root:
+            scratch = os.path.join(root, "scratch")
+            os.mkdir(scratch)
+            detail = "directory without a Git marker; never removed automatically"
+            store = SimpleNamespace(worktrees=lambda *args: [],
+                latest_by_path=lambda *args, **kwargs: [{"path": scratch, "detail": detail,
+                    "action": "signaled", "at_ts": time.time(),
+                    "data": {"identity": [-1, -1], "first_seen": 123}}])
+            with mock.patch.object(discovery.storage, "of", return_value=SimpleNamespace(housekeeping=store)):
+                report = discovery.discover(None, "host", {}, [root], dry_run=False,
+                                            inventory_only=True)
+            self.assertEqual(len(report["entries"]), 1)
+            self.assertGreater(report["entries"][0]["data"]["first_seen"], 123)
 
 class CommitPreservationTest(unittest.TestCase):
     def test_remote_archive_verifies_ref_and_reports_evidence(self):
