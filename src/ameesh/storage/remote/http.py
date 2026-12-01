@@ -23,6 +23,8 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import math
+import re
 import os
 import ssl
 import threading
@@ -390,6 +392,31 @@ class HttpTransport(ExecTransport):
                                kind="session")
         except (KeyError, TypeError, ValueError) as exc:
             raise db_mod.DbError("jeton de session illisible : %s" % exc)
+
+    def relay_grant(self, run_ref: str):
+        """Request a turn-scoped relay grant using the lease session token."""
+        from ...mediated_relay_grants import Grant
+        from ...mediated_relay_policy import TIERS
+        if not isinstance(run_ref, str) or not 1 <= len(run_ref) <= 256:
+            raise ValueError("invalid run_ref")
+        resp = self.request("POST", self._path("relay_grant"), {"run_ref": run_ref},
+                            source=self.session_tokens)
+        body = resp.body
+        if not isinstance(body, dict) or body.get("schema") != "ameesh-relay-grant/1":
+            raise db_mod.DbError("réponse d'admission relais illisible")
+        tier, url, token, expiry, policy_ref = (body.get(k) for k in
+            ("tier", "base_url", "turn_token", "expires_at", "policy_ref"))
+        if (tier not in TIERS or tier == "plan" or not isinstance(url, str)
+                or not isinstance(token, str) or not re.fullmatch(r"amrg1\.[A-Za-z0-9_-]{43}", token)
+                or type(expiry) not in (int, float) or not math.isfinite(expiry)
+                or not isinstance(policy_ref, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", policy_ref)):
+            raise db_mod.DbError("réponse d'admission relais invalide")
+        try:
+            check_url(url)
+        except ValueError:
+            raise db_mod.DbError("URL relais invalide") from None
+        return Grant(tier, url, token, float(expiry), policy_ref)
 
     # -- dépôt de travail (L113) -------------------------------------------------
     def _bundle_headers(self, fence: C.Fence) -> dict:

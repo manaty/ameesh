@@ -38,3 +38,20 @@ class RelayAdmissionTest(unittest.TestCase):
         self.app.relay_grant_issuer = None
         self.assertEqual(self.request({'run_ref': 'turn'}).status, 404)
         self.issuer.assert_not_called()
+
+class RelayAdmissionClientTest(unittest.TestCase):
+    def test_request_uses_session_and_rejects_bad_response(self):
+        from ameesh import db
+        from ameesh.storage.remote.http import HttpTransport, StaticTokenSource
+        session = StaticTokenSource('session')
+        client = HttpTransport('https://relay.example', session_tokens=session)
+        response = mock.Mock()
+        response.body = {'schema': 'ameesh-relay-grant/1', 'tier': 'deepseek',
+                         'base_url': 'https://relay.example', 'turn_token': 'amrg1.' + 'A' * 43,
+                         'expires_at': 123, 'policy_ref': 'sha256:' + 'a' * 64}
+        with mock.patch.object(client, 'request', return_value=response) as request:
+            self.assertEqual(client.relay_grant('turn').tier, 'deepseek')
+            self.assertIs(request.call_args.kwargs['source'], session)
+            response.body['tier'] = 'plan'
+            with self.assertRaises(db.DbError):
+                client.relay_grant('turn')
