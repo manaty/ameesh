@@ -48,7 +48,7 @@ MV=${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh}   # chemin s
 E=/etc/ameesh-vm-adapter
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|hub-pare-feu|bg-hub|releve-hub|hub|hub-enveloppeur|hub-pg-hba}; shift || true
+PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|hub-pare-feu|bg-hub|releve-hub|hub|hub-enveloppeur|hub-enveloppeur-sortir|hub-pg-hba}; shift || true
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
 trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG1-vm-operator.sh --dry-run puis --apply" >&2' ERR
@@ -532,6 +532,23 @@ cp -p "$W" "$OPS/ameesh-mode-veille.avant-v316"; printf '%s\n' "$N" > "$OPS/amee
 install -m 755 -o root -g root "$OPS/ameesh-mode-veille.v316" "$W"; echo "enveloppeur v3.16 posé (avant : $OPS/ameesh-mode-veille.avant-v316)"
 EOS
 ;;
+hub-enveloppeur-sortir)   # v3.17 (réserve B impl-03 / mesh-design #240402) : la ligne « sortir » de l'enveloppeur posé passe à « sortir --pour ameesh-agents-1 ».
+RH "$MV" "${TS_HUB:?TS_HUB de la pose hub}" "$APPLY" <<'EOS'
+set -euo pipefail; MV=$1; OPS=/root/ameesh-operator-8554-HUB-$2; APPLY=$3; W=/usr/local/sbin/ameesh-mode-veille
+[ -d "$OPS" ] && [ -f "$W" ] || { echo "pose hub $OPS ou $W absente"; exit 1; }
+grep -q 'AMEESH_REPLICATION_NOM=manaty-mesh-1' "$W" || { echo "enveloppeur sans v3.16 : hub-enveloppeur d'abord"; exit 1; }
+grep -q -- 'sortir --pour ameesh-agents-1' "$W" && { echo "enveloppeur déjà en v3.17"; exit 1; }
+"$MV" --help 2>&1 | grep -q -- 'sortir.*--pour\|--pour NOM' || grep -q -- 'sortir --pour' "$MV" || { echo "$MV ne documente pas sortir --pour"; exit 1; }
+VIEUX="  sortir) exec $MV sortir --raison \"vm-adapter #8029 #8554\" ;;"
+NEUF="  sortir) exec $MV sortir --pour ameesh-agents-1 --raison \"vm-adapter #8029 #8554\" ;;"
+[ "$(grep -cxF -- "$VIEUX" "$W")" = 1 ] || { echo "ligne sortir attendue absente ou multiple"; exit 1; }
+N=$(awk -v v="$VIEUX" -v n="$NEUF" '$0==v{print n; next}{print}' "$W")
+[ "$(diff <(cat "$W") <(printf '%s\n' "$N") | grep -c '^[<>]')" = 2 ] || { echo "modification inattendue de l'enveloppeur"; exit 1; }
+if [ "$APPLY" != 1 ]; then diff <(cat "$W") <(printf '%s\n' "$N") || true; echo "(à blanc)"; exit 0; fi
+cp -p "$W" "$OPS/ameesh-mode-veille.avant-v317"; printf '%s\n' "$N" > "$OPS/ameesh-mode-veille.v317"; bash -n "$OPS/ameesh-mode-veille.v317"
+install -m 755 -o root -g root "$OPS/ameesh-mode-veille.v317" "$W"; echo "enveloppeur v3.17 posé (avant : $OPS/ameesh-mode-veille.avant-v317)"
+EOS
+;;
 hub)      # Gestes root HUB H1-H5 : enveloppeur mode-veille + compte vm-veille à clé forcée (README vm-adapter
           # « Mode veille de la base » : contrôleur ≠ hub → commande SSH forcée ; sudoers à deux argv).
 [ -f "$CLE_HUB.pub" ] || stop "clé publique hub_vm-veille absente : partie cle d'abord"
@@ -565,7 +582,7 @@ useradd --system --shell /bin/sh --home-dir /nonexistent --no-create-home --user
 # H2 enveloppeur fixe (README vm-adapter, #238024) : deux argv exacts, attentes sous standby_timeout_s = 90.
 # `entrer ameesh-agents-1` → mode-veille.sh entrer --pour ameesh-agents-1 (#8557 : 0 sans toucher la liste si
 # l'autre candidate est en flux et rattrapée ; sinon liste vidée sans attendre les tours du mesh ; flock).
-# `sortir ameesh-agents-1` → mode-veille.sh sortir (idempotent ; à aligner si #8557 ajoute --pour à sortir).
+# `sortir ameesh-agents-1` → mode-veille.sh sortir --pour ameesh-agents-1 (v3.17 : seul ce sortir efface la marque de partante d'AG1, #8557).
 cat > "$OPS/ameesh-mode-veille" <<SH
 #!/bin/bash
 # #8554 / #8557 : argv exacts « entrer ameesh-agents-1 » et « sortir ameesh-agents-1 » seulement.
@@ -574,7 +591,7 @@ set -euo pipefail
 export AMEESH_REPLICATION_ATTENTE_TOURS=40 AMEESH_REPLICATION_ATTENTE_REVEIL=40 AMEESH_REPLICATION_NOM=manaty-mesh-1  # v3.16 : hostname ameesh-mesh-manaty ≠ noeuds.conf
 case \$1 in
   entrer) exec $MV entrer --pour ameesh-agents-1 --raison "vm-adapter #8029 #8554" ;;
-  sortir) exec $MV sortir --raison "vm-adapter #8029 #8554" ;;
+  sortir) exec $MV sortir --pour ameesh-agents-1 --raison "vm-adapter #8029 #8554" ;;   # v3.17 : efface la marque d'AG1 (#8557)
   *) exit 2 ;;
 esac
 SH
