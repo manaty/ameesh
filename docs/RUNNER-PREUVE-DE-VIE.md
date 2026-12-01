@@ -41,3 +41,28 @@ homogène dans le mesh, y compris pour le runner de l’hôte distant.
 L’âge est mesuré avec l’heure de la base. Cette preuve évite un avertissement
 quand le runner a rendu normalement le bail ; elle ne garantit pas un tour
 immédiat et ne change pas la valeur `runner_live`, réservée au bail.
+
+## Ligne de registre disparue (#9620)
+
+Une ligne absente n’est pas un arrêt délibéré. Le worker se gare : il journalise
+la cause, rend son échéance locale inconnue, ferme son éventuel résident, et
+réessaie la réclamation toutes les 5 s. Le processus `ameesh run` reste vivant ;
+`Restart=on-failure` ne voit donc rien à redémarrer. Dès que la ligne revient
+(restauration d’un dump, réconciliation), le bail est repris et le service
+reprend, avec une ligne « registry row is back … serving again ». Une ligne
+revenue `stopped` arrête le worker comme avant. L’alerte `runner_no_worker`
+signale l’autre moitié du défaut : une preuve de vie fraîche de l’exécuteur,
+aucun bail vivant, et un tour qui attend (consigne en attente ou ligne restée
+`running`). Elle se résout au retour du bail.
+
+La preuve de vie de `runner_no_worker` est écrite **sur la ligne de l’agent**
+(`runner_seen_at`) : supprimer cette ligne supprime aussi la preuve. L’alerte
+`runner_row_missing` couvre ce cas avec une source indépendante, le relevé de
+l’hôte : `host_resources.cgroup.runners` liste les unités
+`ameesh-runner-agent@<agent>.service` mesurées vivantes dans les cgroups par
+l’exécuteur lui-même. Si une de ces unités n’a plus aucune ligne de registre
+(orthographes `aliases` comprises), l’alerte nomme l’agent, l’hôte et l’unité :
+le worker ne peut réclamer aucun tour et reste garé ; recréer la ligne
+(`ameesh run register …`) ou arrêter l’unité. Un relevé de plus de deux
+périodes d’échantillonnage ne prouve rien (un hôte muet a `host_unsampled`) ;
+l’alerte se résout dès que la ligne revient.
