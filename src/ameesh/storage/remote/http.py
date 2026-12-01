@@ -393,6 +393,59 @@ class HttpTransport(ExecTransport):
         except (KeyError, TypeError, ValueError) as exc:
             raise db_mod.DbError("jeton de session illisible : %s" % exc)
 
+    def relay_admission(self):
+        """Fetch server policy and registry owner over the session connection."""
+        from ...mediated_relay_policy import Policy
+        resp = self.request("POST", self._path("relay_admission"), {}, source=self.session_tokens)
+        body = resp.body
+        if not isinstance(body, dict) or body.get("schema") != "ameesh-relay-admission/1":
+            raise db_mod.DbError("réponse d'admission relais illisible")
+        responsible, order, paid, ref, label, expiry = (body.get(k) for k in
+            ("responsible", "order", "allow_paid_fallback", "policy_ref", "policy_label", "expires_at"))
+        if (not isinstance(responsible, str) or not re.fullmatch(
+                r"human:[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}", responsible)
+                or not isinstance(order, list) or not isinstance(ref, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", ref)
+                or type(expiry) not in (int, float) or not math.isfinite(expiry)):
+            raise db_mod.DbError("réponse d'admission relais invalide")
+        try:
+            policy = Policy(label, tuple(order), paid)
+            if policy.fingerprint() != ref:
+                raise ValueError("policy fingerprint mismatch")
+        except (ValueError, TypeError):
+            raise db_mod.DbError("politique relais invalide") from None
+        return {"responsible": responsible, "policy": policy, "policy_ref": ref,
+                "expires_at": float(expiry)}
+
+    def relay_selection(self, *, run_ref, tier, account_name, responsible, policy_ref):
+        """Record the selected tier; no provider credentials are submitted."""
+        from ...mediated_relay_grants import Grant
+        from ...mediated_relay_policy import TIERS
+        from ...relay import check_upstream
+        payload = dict(run_ref=run_ref, tier=tier, account_name=account_name,
+                       responsible=responsible, policy_ref=policy_ref)
+        resp = self.request("POST", self._path("relay_selection"), payload,
+                            source=self.session_tokens)
+        body = resp.body
+        if not isinstance(body, dict) or body.get("schema") != "ameesh-relay-grant/1":
+            raise db_mod.DbError("réponse de sélection relais illisible")
+        returned_tier, url, token, expiry, ref = (body.get(k) for k in
+            ("tier", "base_url", "turn_token", "expires_at", "policy_ref"))
+        if (returned_tier != tier or returned_tier not in TIERS or ref != policy_ref
+                or not isinstance(url, str)
+                or not isinstance(token, str) or not re.fullmatch(r"amrg1\.[A-Za-z0-9_-]{43}", token)
+                or type(expiry) not in (int, float) or not math.isfinite(expiry)):
+            raise db_mod.DbError("réponse de sélection relais invalide")
+        try:
+            if tier == "plan":
+                if url:
+                    raise ValueError("plan must have no relay URL")
+            else:
+                check_upstream(url)
+        except ValueError:
+            raise db_mod.DbError("URL relais invalide") from None
+        return Grant(tier, url, token, float(expiry), ref)
+
     def relay_grant(self, run_ref: str):
         """Request a turn-scoped relay grant using the lease session token."""
         from ...mediated_relay_grants import Grant

@@ -45,3 +45,26 @@ class MediatedRelayPolicyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class LocalSelectionTest(unittest.TestCase):
+    def test_owner_filter_and_ordered_fallback(self):
+        from ameesh.accounts import Profile
+        from ameesh.mediated_relay_policy import Policy, choose_local
+        alice = Profile('codex', 'alice', holder='human:alice')
+        bob = Profile('codex', 'bob', holder='human:bob')
+        policy = Policy('server', ('plan', 'deepseek', 'api_key'), True)
+        seen = []
+        def at_cap(profiles):
+            seen.extend(profiles)
+            return None
+        self.assertEqual(choose_local(policy, responsible='human:alice', profiles=[bob, alice],
+                          choose_plan=at_cap, has_deepseek_harness=True,
+                          available=lambda tier: True), ('deepseek', None))
+        self.assertEqual(seen, [alice])
+        with self.assertRaises(ValueError):
+            choose_local(policy, responsible='human:alice', profiles=[bob, alice],
+                         choose_plan=lambda profiles: bob, has_deepseek_harness=True,
+                         available=lambda tier: True)
+        self.assertEqual(choose_local(Policy('only-plan', ('plan',)), responsible='human:alice',
+                          profiles=[bob], choose_plan=lambda profiles: bob,
+                          has_deepseek_harness=True, available=lambda tier: True), (None, None))

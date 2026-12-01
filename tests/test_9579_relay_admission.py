@@ -61,3 +61,56 @@ class RelayAdmissionClientTest(unittest.TestCase):
             response.body['base_url'] = 'https://user:secret@relay.example'
             with self.assertRaises(db.DbError):
                 client.relay_grant('turn')
+
+class RegistryAdmissionTest(unittest.TestCase):
+    def test_server_returns_registry_and_policy_only_to_session(self):
+        from ameesh.mediated_relay_grants import Admission
+        from ameesh.mediated_relay_policy import Policy
+        auth, dispatcher = mock.Mock(), mock.Mock()
+        auth.verify.return_value = Principal('session', 'exec1', 'mesh', 'host', agent='agent', epoch=1)
+        callback = mock.Mock(return_value=Admission('human:alice', Policy('p', ('plan', 'deepseek')), 123))
+        app = ExecApp(dispatcher, auth, mock.Mock(), mesh='mesh', relay_admission=callback)
+        app._audit = mock.Mock()
+        headers = {'Authorization': 'Bearer session-token'}
+        result = app.handle('POST', '/api/exec/v1/relay-admission', headers, b'{}')
+        self.assertEqual(result.status, 200)
+        self.assertEqual(result.body['responsible'], 'human:alice')
+        self.assertEqual(result.body['order'], ['plan', 'deepseek'])
+        callback.assert_called_once_with('session-token')
+        self.assertEqual(app.handle('POST', '/api/exec/v1/relay-admission', headers,
+                                    b'{"responsible":"human:bob"}').status, 400)
+        auth.verify.return_value = Principal('executor', 'exec1', 'mesh', 'host')
+        self.assertEqual(app.handle('POST', '/api/exec/v1/relay-admission', headers, b'{}').status, 401)
+
+    def test_client_rejects_unapproved_paid_fallback(self):
+        from ameesh import db
+        from ameesh.storage.remote.http import HttpTransport, StaticTokenSource
+        from ameesh.mediated_relay_policy import Policy
+        client = HttpTransport('https://relay.example', session_tokens=StaticTokenSource('session'))
+        response = mock.Mock()
+        response.body = {'schema': 'ameesh-relay-admission/1', 'responsible': 'human:alice',
+                         'order': ['plan', 'api_key'], 'allow_paid_fallback': False,
+                         'policy_label': 'p', 'policy_ref': Policy('p', ('plan', 'api_key'), True).fingerprint(),
+                         'expires_at': 123}
+        with mock.patch.object(client, 'request', return_value=response):
+            with self.assertRaises(db.DbError):
+                client.relay_admission()
+            response.body['allow_paid_fallback'] = True
+            self.assertEqual(client.relay_admission()['responsible'], 'human:alice')
+
+class SelectionAdmissionTest(unittest.TestCase):
+    def test_selection_is_scoped_to_session_and_contains_no_credentials(self):
+        auth, dispatcher = mock.Mock(), mock.Mock()
+        auth.verify.return_value = Principal('session', 'exec1', 'mesh', 'host', agent='agent', epoch=1)
+        finalize = mock.Mock(return_value=Grant('plan', '', 'token', 123, 'hash'))
+        app = ExecApp(dispatcher, auth, mock.Mock(), mesh='mesh', relay_finalize=finalize)
+        app._audit = mock.Mock()
+        headers = {'Authorization': 'Bearer session-token'}
+        data = dict(run_ref='turn', tier='plan', account_name='alice',
+                    responsible='human:alice', policy_ref='hash')
+        result = app.handle('POST', '/api/exec/v1/relay-selection', headers, json.dumps(data).encode())
+        self.assertEqual(result.status, 201)
+        finalize.assert_called_once_with('session-token', data)
+        data['auth_json'] = 'secret'
+        self.assertEqual(app.handle('POST', '/api/exec/v1/relay-selection', headers,
+                                    json.dumps(data).encode()).status, 400)

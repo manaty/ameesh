@@ -9,6 +9,8 @@ create table mediated_relay_grants (
     run_ref text not null,
     tier text not null check (tier in ('plan', 'deepseek', 'api_key')),
     policy_ref text not null,
+    responsible text,
+    account_name text,
     expires_at timestamptz not null,
     revoked_at timestamptz,
     created_at timestamptz not null default clock_timestamp()

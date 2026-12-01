@@ -71,3 +71,31 @@ def eligible_plan_profiles(profiles, responsible: str):
     return [profile for profile in profiles
             if profile.harness == "codex" and profile.kind == "config_dir"
             and profile.scope == "personal" and profile.holder == responsible]
+
+
+def choose_local(policy: Policy, *, responsible: str, profiles,
+                 choose_plan: Callable, has_deepseek_harness: bool,
+                 available: Callable[[str], bool]):
+    """Apply server order and existing account selection to eligible profiles.
+
+    ``choose_plan`` applies normal account limits and pacing to its input and
+    returns an eligible Profile or None. A bad selector fails closed.
+    """
+    if not isinstance(policy, Policy) or not isinstance(has_deepseek_harness, bool):
+        raise ValueError("invalid selection inputs")
+    eligible = eligible_plan_profiles(profiles, responsible)
+    for tier in policy.order:
+        if tier == "plan":
+            if not eligible:
+                continue
+            chosen = choose_plan(list(eligible))
+            if chosen is None:
+                continue
+            if chosen not in eligible:
+                raise ValueError("plan selector returned a profile outside the responsible's accounts")
+            return tier, chosen
+        if tier == "deepseek" and not has_deepseek_harness:
+            continue
+        if available(tier) is True:
+            return tier, None
+    return None, None

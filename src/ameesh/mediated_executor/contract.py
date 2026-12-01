@@ -75,6 +75,8 @@ ROUTES = {
     "session_token": ("POST", "/session-token"),
     "session_op": ("POST", "/session/op"),
     "relay_grant": ("POST", "/relay-grant"),
+    "relay_admission": ("POST", "/relay-admission"),
+    "relay_selection": ("POST", "/relay-selection"),
     "events": ("GET", "/events"),
     "bundle_in": ("GET", "/work/{agent}/bundle"),
     "bundle_out": ("POST", "/work/{agent}/bundle"),

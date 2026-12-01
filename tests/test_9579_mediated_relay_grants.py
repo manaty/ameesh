@@ -45,6 +45,44 @@ class GrantsTest(PgTestCase):
         args.update(kw)
         return grants.issue(self.db, **args)
 
+    def test_admission_returns_registry_responsible_and_server_policy(self):
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+        policy = Policy('server', ('plan', 'deepseek'))
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            admission = grants.admit(self.db, session_token=self.session, policies={'ima': policy})
+            self.assertEqual(admission.responsible, 'human:alice')
+            self.assertEqual(admission.policy, policy)
+            self.db.execute("UPDATE agent_registry SET responsible = NULL WHERE name = 'builder'")
+            with self.assertRaises(AuthError):
+                grants.admit(self.db, session_token=self.session, policies={'ima': policy})
+            self.db.execute("UPDATE agent_registry SET responsible = 'human:alice', lease_epoch = 8 WHERE name = 'builder'")
+            with self.assertRaises(AuthError):
+                grants.admit(self.db, session_token=self.session, policies={'ima': policy})
+
+    def test_finalize_records_plan_and_rechecks_responsible_and_policy(self):
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+        policy = Policy('server', ('plan', 'deepseek'))
+        args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
+                    base_urls={}, tier='plan', account_name='alice-codex',
+                    responsible='human:alice', policy_ref=policy.fingerprint(),
+                    has_deepseek_harness=False)
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            grant = grants.finalize(self.db, **args)
+            row = self.db.query('SELECT tier, responsible, account_name FROM mediated_relay_grants')[0]
+            self.assertEqual((row['tier'], row['responsible'], row['account_name']),
+                             ('plan', 'human:alice', 'alice-codex'))
+            self.assertEqual(grant.base_url, '')
+            self.db.execute("UPDATE agent_registry SET responsible = 'human:bob' WHERE name = 'builder'")
+            with self.assertRaises(relay.TokenError):
+                grants.verify(self.db, grant.turn_token, tier='plan')
+            self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+            with self.assertRaises(AuthError):
+                grants.finalize(self.db, **dict(args, responsible='human:bob'))
+            with self.assertRaises(AuthError):
+                grants.finalize(self.db, **dict(args, policy_ref='sha256:stale'))
+            with self.assertRaises(AuthError):
+                grants.finalize(self.db, **dict(args, tier='api_key', account_name=None))
+
     def test_scoped_bearer_and_immediate_lease_and_executor_revocation(self):
         # Scope has its own integration tests; keep the real L110 token and SQL here.
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
