@@ -145,6 +145,16 @@ class TriggerTest(unittest.TestCase):
         # #8388 : l'alerte porte le déclencheur du courrier de repli.
         self.assertTrue(cap["alerts"][0]["fallback"])
 
+    def test_pilot_hold_suppresses_fallback_and_explains_it(self):
+        hold = {"by": "pilote", "note": "hold: attente motivée"}
+        cap = measure(team(2, 8), open_lots=[split_lot()],
+                      project_holds={"ameesh": hold})
+        alert = cap["alerts"][0]
+        self.assertFalse(alert["fallback"])
+        self.assertIn("tenu par le pilote", alert["gesture"])
+        self.assertNotIn("crée les lots", alert["gesture"])
+        self.assertIn("attente motivée", " ".join(debit._capacity_text(cap)))
+
     def test_a_startable_lot_is_not_a_fallback_even_on_a_quiet_split(self):
         # #8388 : confier d'abord ; le repli ne part pas quand un lot
         # démarrable attend un preneur.
@@ -667,6 +677,7 @@ class ReadCapacityTest(unittest.TestCase):
         db.query.return_value = []
         unreadable: list = []
         with mock.patch("ameesh.storage.of", return_value=store), \
+                mock.patch("ameesh.creation_gate.project_hold", return_value=None), \
                 mock.patch("ameesh.mechanics.configured", return_value=rule), \
                 mock.patch("ameesh.account_turn.turn_hold", return_value=""), \
                 mock.patch("ameesh.sous_utilisation.critical_verdict",
@@ -700,6 +711,7 @@ class ReadCapacityTest(unittest.TestCase):
         db = mock.Mock()
         db.query.side_effect = query
         with mock.patch("ameesh.storage.of", return_value=store), \
+                mock.patch("ameesh.creation_gate.project_hold", return_value=None), \
                 mock.patch("ameesh.mechanics.configured", return_value=rule), \
                 mock.patch("ameesh.account_turn.turn_hold", return_value=""), \
                 mock.patch("ameesh.sous_utilisation.waiting_project_lots", return_value=[]), \
@@ -739,6 +751,7 @@ class ReadCapacityTest(unittest.TestCase):
         db = mock.Mock()
         db.query.side_effect = query
         with mock.patch("ameesh.storage.of", return_value=store), \
+                mock.patch("ameesh.creation_gate.project_hold", return_value=None), \
                 mock.patch("ameesh.mechanics.configured", return_value=mechanics_doc()), \
                 mock.patch("ameesh.account_turn.turn_hold", return_value=""), \
                 mock.patch("ameesh.sous_utilisation.waiting_project_lots", return_value=[]), \
