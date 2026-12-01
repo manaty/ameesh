@@ -17,7 +17,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.support import PgTestCase
 from ameesh import exploitation, host_release, resources, storage
+from ameesh.storage.postgres.vm_adapter import Queue
 
 HOST = "ameesh-agents-3"
 NOW = 10_000_000.0
@@ -36,7 +38,7 @@ def control(**extra) -> dict:
 
 class AutoReleaseUnsampledTest(unittest.TestCase):
     def alerts(self, *, now=NOW, controls=(), provider="stopped",
-               orphans=()) -> list[dict]:
+               orphans=(), read=None) -> list[dict]:
         store = mock.MagicMock()
         store.hosts.current.return_value = [
             {"host": HOST, "sampled_ts": NOW - 600.0}]
@@ -53,11 +55,11 @@ class AutoReleaseUnsampledTest(unittest.TestCase):
             return {"limits": resources.thresholds(None), "max_agents": 3,
                     "origin": {}, "fiches": []}
 
+        read = read or mock.Mock(return_value=provider)
         with mock.patch.object(storage, "of", return_value=store), \
                 mock.patch("ameesh.canon.load_configured", return_value=[]), \
                 mock.patch.object(resources, "host_limits", side_effect=physical), \
-                mock.patch.object(host_release, "_adapter_provider_state",
-                                  return_value=provider), \
+                mock.patch.object(host_release, "_adapter_provider_state", read), \
                 mock.patch.object(exploitation, "_housekeeping_alerts", return_value=[]):
             return exploitation._host_alerts(CFG, None, now=now + 120.0)
 
@@ -85,6 +87,18 @@ class AutoReleaseUnsampledTest(unittest.TestCase):
                                             provider=provider),
                                  ["host_unsampled"])
 
+    def test_the_provider_read_is_bounded_by_the_adapter_stall_bound(self):
+        read = mock.Mock(return_value="stopped")
+        self.assertEqual(self.types(controls=[control()], read=read), [])
+        read.assert_called_once_with(mock.ANY, HOST, max_age_s=900.0)
+
+    def test_a_lost_reading_after_stopped_alerts(self):
+        # Scénario « stopped puis perte de lecture » : l'observation n'est
+        # plus fraîche, la borne rend None et l'alerte revient.
+        read = mock.Mock(return_value=None)
+        self.assertEqual(self.types(controls=[control()], read=read),
+                         ["host_unsampled"])
+
     def test_a_requested_return_is_bounded_by_the_boot_grace(self):
         waking = control(return_requested_ts=NOW)
         self.assertEqual(self.types(now=NOW + 300.0, controls=[waking],
@@ -98,6 +112,42 @@ class AutoReleaseUnsampledTest(unittest.TestCase):
     def test_an_unreadable_lifecycle_alerts(self):
         self.assertEqual(self.types(controls=RuntimeError("db")),
                          ["host_unsampled"])
+
+
+class ProviderObservationFreshnessTest(PgTestCase):
+    """#9640 : sur la vraie table, « stopped puis perte de lecture ».
+
+    Le worker VM réécrit `updated_at` à chaque tick (timer de 30 s) tant que
+    l'hôte est sous release. Une observation plus vieille que la borne de
+    l'adaptateur (`host_release_adapter_stall`) n'est plus une lecture : elle
+    ne doit plus prouver que la VM est encore arrêtée. La lecture brute, elle,
+    garde le dernier état conservé pour les alertes de l'adaptateur.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("DELETE FROM vm_adapter_observations")
+        self.q = Queue(self.db)
+
+    def test_a_fresh_stopped_observation_is_read(self):
+        self.q.observe(HOST, "stopped", 90)
+        self.assertEqual(self.q.provider_state(HOST, max_age_s=900.0),
+                         "stopped")
+        self.assertEqual(
+            host_release._adapter_provider_state(self.db, HOST, max_age_s=900.0),
+            "stopped")
+
+    def test_a_stale_stopped_observation_is_no_longer_read(self):
+        self.q.observe(HOST, "stopped", 90)
+        self.db.execute(
+            "UPDATE vm_adapter_observations SET updated_at="
+            "clock_timestamp()-interval '20 minutes' WHERE host=%s", (HOST,))
+        self.assertIsNone(self.q.provider_state(HOST, max_age_s=900.0))
+        self.assertIsNone(
+            host_release._adapter_provider_state(self.db, HOST, max_age_s=900.0))
+        # Sans borne, le dernier état reste lisible : c'est
+        # `host_release_adapter_stalled` qui nomme l'arrêt du worker.
+        self.assertEqual(self.q.provider_state(HOST), "stopped")
 
 
 if __name__ == "__main__":

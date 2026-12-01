@@ -1606,11 +1606,15 @@ def _adapter_worker_seen(db, host):
         return None
 
 
-def _adapter_provider_state(db, host):
-    """#6074: provider state seen by the last VM adapter tick, or None."""
+def _adapter_provider_state(db, host, *, max_age_s=None):
+    """#6074: provider state seen by the last VM adapter tick, or None.
+
+    #9640: `max_age_s` borne la fraîcheur de l'observation ; au-delà, le
+    dernier état lu ne prouve plus l'état courant de la VM (le worker ne
+    tique plus, ou la lecture fournisseur échoue) et None le dit."""
     try:
         from .storage.postgres.vm_adapter import Queue
-        return Queue(db).provider_state(host)
+        return Queue(db).provider_state(host, max_age_s=max_age_s)
     except Exception:
         return None
 
