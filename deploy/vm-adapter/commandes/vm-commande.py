@@ -62,11 +62,10 @@ import time
 
 VERBS = ('quiesce', 'halt', 'halted', 'health', 'reconcile')
 WAIT = 75  # ameesh.host_release.ADAPTER_WAIT_CODE, EX_TEMPFAIL
-#: #9645: a slow doctor used to consume the whole `budget_s` before the
-#: previous-boot proof, which was then never launched (`left() <= 0` ->
-#: 'unstarted' -> transport -> WAIT). The proof runs first and owns this
-#: slice of the same total; the command answered in 1.5 s when run by hand
-#: (bureau #241110), so 2.5 s leaves a margin on a saturated hub.
+#: #9645: the previous-boot proof used to run after the slow doctor, inside
+#: the same 9 s, and was never launched (`left() <= 0` -> 'unstarted' ->
+#: transport -> WAIT). It owns this slice of the same total and runs before
+#: the checks; measured at 1.5 s by hand (bureau #241110).
 PREVIOUS_BOOT_BUDGET_S = 2.5
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 OUTPUT = 65536
@@ -92,13 +91,13 @@ ANSWERED = ('Permission denied', 'Host key verification failed',
 #: #8072: the only words and values of the health line (`Commande.said`).
 REPORT = {'stage': ('control', 'admission', 'launched', 'receipt', 'checks',
                     'previous-boot', 'done'),
-          'answer': ('ok', 'transport', 'failed'),
+          'answer': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
           'verdict': ('ok', 'ko', 'pending'),
           'delivered': ('true', 'false', 'absent'),
           'acknowledged': ('true', 'false', 'absent'),
           'turn_ended': ('true', 'false', 'absent'),
-          'checks': ('ok', 'transport', 'failed'),
-          'previous_boot': ('ok', 'transport', 'failed')}
+          'checks': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
+          'previous_boot': ('ok', 'transport', 'failed', 'unstarted', 'timeout')}
 
 
 class Refus(ValueError):
@@ -264,9 +263,10 @@ class Commande:
     def stage_budget(self, seconds=None):
         """Bound one stage inside the command's budget (None: no stage bound).
 
-        #9645: the previous-boot proof must not inherit a budget already
-        consumed by the slow health checks; it gets its own slice, and the
-        total stays within `budget_s`.
+        #9645: every stage of a return owns a slice of the same total, so a
+        slow stage cannot leave the next one unstarted. A stage that cannot
+        start or answer inside its slice is a named ko (see `ssh`), never an
+        endless transport wait.
         """
         self.stage_deadline = None if seconds is None else self.clock() + seconds
 
@@ -286,19 +286,29 @@ class Commande:
                 '--', s['destination'], shlex.join(remote)]
         if self.left() <= 0:
             return 'unstarted', b'', b''  # never read as a silent VM
-        return self.runner(argv, self.left(), capture=capture or alive)
+        code, out, err = self.runner(argv, self.left(), capture=capture or alive)
+        if code is None and self.stage_deadline is not None:
+            # #9645: the stage had its own slice and did not answer inside it.
+            # Retrying the same slice would wait forever, so name the ko.
+            return 'timeout', out, err
+        return code, out, err
 
     def checks(self, key):
         """Every remote argv of `key` answers 0, in order, within the budget."""
         return self.outcome(key) == 'ok'
 
     def outcome(self, key):
-        """'ok', 'transport' (no answer: bound reached, ssh not started, ssh's
-        own 255) or 'failed' (a remote command answered non-zero). Stops at
-        the first argv that is not 'ok'; `self.step` is its 1-based rank."""
+        """'ok', 'transport' (ssh's own 255), 'unstarted'/'timeout' (the
+        stage could not start or did not answer inside its slice) or 'failed'
+        (a remote command answered non-zero). Stops at the first argv that is
+        not 'ok'; `self.step` is its 1-based rank."""
         for rank, argv in enumerate(self.t['remote'][key], 1):
             self.step = rank
+            # #9645: each remote check owns the remaining budget, so a slow
+            # one is a named ko instead of starving the next behind a wait.
+            self.stage_budget(max(0.0, self.left()))
             verdict = transport(self.ssh(argv)[0])
+            self.stage_budget(None)
             if verdict != 'ok':
                 return verdict
         return 'ok'
@@ -458,40 +468,57 @@ class Commande:
             return WAIT
         self.launch = launch
         self.note(stage='receipt')
+        # #9645: the receipt reserves the previous-boot slice, so a slow
+        # receipt cannot leave the one-time proof unstarted.
+        self.stage_budget(max(1.0, self.t['budget_s'] - PREVIOUS_BOOT_BUDGET_S))
         code, out, _err = self.ssh(self.substituted(self.t['remote']['probe_receipt'], launch),
                                    capture=True)
-        self.note(answer=transport(code))
+        self.stage_budget(None)
+        answer = transport(code)
+        self.note(answer=answer)
+        if answer in ('unstarted', 'timeout'):
+            return 1
         verdict = receipt(out, launch) if code == 0 else 'pending'
         self.note(verdict=verdict, **(receipt_flags(out, launch) if code == 0 else {}))
         if verdict != 'ok':
             return WAIT if verdict == 'pending' else 1
         if self.load('halt') is not None:
             # #9645: the halt's previous-boot proof is a one-time, independent
-            # stage. Run it first with its own slice of the budget, before the
-            # slow health checks can consume all of it; once it passes, drop
-            # the marker so a retry of the (possibly cut) checks gets the full
-            # remaining budget instead of waiting forever behind this proof.
+            # stage. It owns a slice of the budget, taken before the slow
+            # health checks, and a slice that expires is a named ko instead of
+            # a transport wait that no retry can ever end. Once it passes, the
+            # marker is dropped: a retry of the checks then gets the whole
+            # remaining budget.
             self.stage_budget(min(PREVIOUS_BOOT_BUDGET_S, self.t['budget_s']))
             self.note(stage='previous-boot')
             code, out, _err = self.ssh(self.t['remote']['previous_boot'], capture=True)
             self.stage_budget(None)
-            if transport(code) == 'transport':
+            verdict = transport(code)
+            if verdict in ('unstarted', 'timeout'):
+                self.note(previous_boot=verdict)
+                return 1
+            if verdict == 'transport':
                 self.note(previous_boot='transport')
                 return WAIT
+            if verdict == 'failed':
+                self.note(previous_boot='failed')
+                return 1
             lines = [l for l in out.decode('utf-8', 'replace').splitlines() if l.strip()]
-            if (code != 0 or len(out) > OUTPUT or not lines
-                    or not re.fullmatch(self.t['previous_boot_end'], lines[-1].strip())):
+            if len(out) > OUTPUT or not lines \
+                    or not re.fullmatch(self.t['previous_boot_end'], lines[-1].strip()):
                 self.note(previous_boot='failed')
                 return 1
             self.note(previous_boot='ok')
             self.drop('halt')
-        # Transport unavailable is a wait (bounded by health_deadline_s), a
-        # remote check that answers non-zero is a real health failure.
+        # #9645: ssh's own 255 is a wait (bounded by health_deadline_s), but a
+        # check that could not start or answer inside its slice is a named ko.
         self.note(stage='checks')
         verdict = self.outcome('health')
         self.note(checks=verdict, **({'step': self.step} if verdict != 'ok' else {}))
+        if verdict == 'transport':
+            return WAIT
         if verdict != 'ok':
-            return WAIT if verdict == 'transport' else 1
+            return 1
         self.note(stage='done')
         return 0
 
@@ -503,11 +530,15 @@ class Commande:
 
 
 def transport(code):
-    """ssh's own 255, a bound reached (None) or no ssh at all ('unstarted')
-    say nothing about the guest; only a remote answer is a verdict."""
+    """The stage verdict: 'ok'; ssh's own 255 says nothing about the guest and
+    stays a wait ('transport'); 'unstarted' (no time to launch) and 'timeout'
+    (its slice expired) are local budget answers, named as such; a remote
+    non-zero is 'failed'."""
     if code == 0:
         return 'ok'
-    return 'transport' if code in (None, 'unstarted', 255) else 'failed'
+    if code in ('unstarted', 'timeout'):
+        return code
+    return 'transport' if code in (None, 255) else 'failed'
 
 
 def _receipt_of(raw, launch):

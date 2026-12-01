@@ -6,7 +6,9 @@ base is the test schema, and the worker is the real `vm_adapter.tick_host`."""
 from __future__ import annotations
 
 from dataclasses import replace
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -445,33 +447,56 @@ class CloudCycleTest(Files, PgTestCase):
         self.assertEqual(len(self.vm.launches), 1)
 
     def test_transport_cut_after_the_receipt_is_a_wait(self):
-        # #6252 B (impl-03): no answer from ssh says nothing about the guest.
-        # #9645: the previous-boot proof now runs before the health checks; a
-        # cut on either keeps the marker and waits.
+        # #6252 B (impl-03): ssh's own 255 says nothing about the guest.
+        # #9645: only that transport answer is a wait; a stage that cannot
+        # start or answer inside its own slice is a named ko (next test).
         self.returning()
         self.cible_marker()
         with FRESH:
             self.assertEqual(self.tick(), 'probe admitted')
             self.assertEqual(self.tick(), 'health pending')
             self.complete()
-            for cut in (None, 255, 'unstarted'):
-                self.vm.unreachable = {'journalctl': cut}
-                self.assertEqual(self.tick(), 'health pending')
-                self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
-                self.assertTrue(self.marker('halt').exists())
-            self.vm.unreachable = {'runners': None}
+            self.vm.unreachable = {'journalctl': 255}
+            self.assertEqual(self.tick(), 'health pending')
+            self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
+            self.assertTrue(self.marker('halt').exists())
+            # The proof passes, then the first health check is cut: a wait,
+            # with the marker already dropped.
+            self.vm.unreachable = {'runners': 255}
             self.assertEqual(self.tick(), 'health pending')
             self.assertFalse(self.marker('halt').exists())
             self.vm.unreachable = {}
             self.assertEqual(self.tick(), 'ready')
         self.assertEqual(len(self.vm.launches), 1)
 
+    def test_a_previous_boot_slice_that_does_not_answer_is_a_named_ko(self):
+        # #9645: a 2,5 s slice that expires (timeout) or a stage that cannot
+        # start (unstarted) must not come back as a transport wait: the line
+        # names the ko and the marker stays for the next attempt.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            argv = self.policy['targets']['burst']['health_argv']
+            for cut, named in ((None, 'timeout'), ('unstarted', 'unstarted')):
+                self.vm.unreachable = {'journalctl': cut}
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
+                                    runner=self.vm.run)
+                self.assertEqual(code, 1)
+                self.assertIn('previous_boot=' + named, out.getvalue())
+                self.assertTrue(self.marker('halt').exists())
+
     def test_slow_doctor_does_not_starve_previous_boot(self):
         # #9645: probe + health ate the 9 s budget (slow doctor, saturated
         # hub #5764), so the previous-boot proof was never launched: the
         # return waited forever at `previous-boot`, transport, exit 75. The
-        # proof now runs first with its own slice; once it passes, the marker
-        # is dropped and a retry gives the whole remaining budget to checks.
+        # proof has its own slice and runs before the checks; once it passes,
+        # the marker is dropped. The first attempt then names the check that
+        # could not start instead of waiting again; the next one finishes.
         self.returning()
         self.cible_marker()
         with FRESH:
@@ -482,9 +507,13 @@ class CloudCycleTest(Files, PgTestCase):
             self.vm.clock = clock
             self.vm.delays = {'doctor': 7.5, 'journalctl': 1.5}
             argv = self.policy['targets']['burst']['health_argv']
-            first = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
-                             runner=self.vm.run, clock=clock)
-            self.assertEqual(first, cmd.WAIT)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                first = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
+                                 runner=self.vm.run, clock=clock)
+            self.assertEqual(first, 1)
+            self.assertIn('checks=unstarted', out.getvalue())
+            self.assertIn('step=4', out.getvalue())
             self.assertTrue(any(call[0].endswith('/journalctl') for call in self.vm.calls))
             self.assertFalse(self.marker('halt').exists())
             clock.now = 0.0
