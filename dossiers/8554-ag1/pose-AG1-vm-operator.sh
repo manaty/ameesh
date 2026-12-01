@@ -48,7 +48,7 @@ MV=${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh}   # chemin s
 E=/etc/ameesh-vm-adapter
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|hub-pare-feu|bg-hub|releve-hub|hub|hub-enveloppeur|hub-enveloppeur-sortir|hub-pg-hba}; shift || true
+PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|hub-pare-feu|bg-hub|releve-hub|hub|hub-enveloppeur|hub-enveloppeur-sortir|hub-pg-hba|ag1-health}; shift || true
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
 trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG1-vm-operator.sh --dry-run puis --apply" >&2' ERR
@@ -397,6 +397,27 @@ fi
    chown vm-operator:vm-operator \"\$T\"; chmod 600 \"\$T\"; mv -T \"\$T\" /var/lib/ameesh-vm-remote/vm_probe.pgpass; \
    touch $OPS/passfile-pose; stat -c '%a %U:%G %n' /var/lib/ameesh-vm-remote/vm_probe.pgpass" || stop "copie du passfile refusée"
 echo "passfile posé sur AG1 pour $DB_HOST:$DB_PORT (valeur jamais affichée ni écrite sur BG)"
+;;
+ag1-health)   # v3.18 (auditeur #240410, #9577) : remplace SEULEMENT /opt/ameesh-vm-adapter/checks/health.py d'AG1 par celui de v1.81.0.
+# Source : tag v1.81.0 vérifié à la forge (commit e541d927…), fichier extrait par git show, empreinte figée ci-dessous.
+TAG=v1.81.0; TAGC=e541d9272d324ab3ca59955da9685fb33b9aa16c; HSHA=d91d96e7a52df09bdafd4947462ffe84681acfc1a14e16dd42f2e8fd6e25c9b8
+[ "$(git ls-remote https://github.com/manaty/ameesh "refs/tags/$TAG^{}" | cut -f1)" = "$TAGC" ] || stop "tag $TAG ≠ $TAGC à la forge"
+NOUV=$(git -C "$SRC" show "$TAGC:deploy/vm-adapter/remote/checks/health.py" | base64 -w0) || stop "lecture de health.py au tag"
+[ "$(printf '%s' "$NOUV" | base64 -d | sha256sum | cut -c1-64)" = "$HSHA" ] || stop "health.py au tag ≠ empreinte figée"
+R1 "$NOUV" "$HSHA" "$APPLY" <<'EOS'
+set -euo pipefail; NOUV=$1; HSHA=$2; APPLY=$3; F=/opt/ameesh-vm-adapter/checks/health.py
+AV=$(sha256sum "$F" | cut -c1-64); echo "AG1 health.py actuel ${AV:0:12}, cible ${HSHA:0:12}"
+[ "$AV" != "$HSHA" ] || { echo "déjà à jour"; exit 0; }
+[ "$APPLY" = 1 ] || { echo "(à blanc)"; exit 0; }
+TS=$(date -u +%Y%m%dT%H%M%SZ); OPS=/root/ameesh-operator-8554-AG1-HEALTH-$TS; install -d -m 700 "$OPS"; cp -p "$F" "$OPS/health.py.avant"
+T=$(mktemp /opt/ameesh-vm-adapter/checks/.health.XXXXXX); printf '%s' "$NOUV" | base64 -d > "$T"
+[ "$(sha256sum "$T" | cut -c1-64)" = "$HSHA" ] || { rm -f "$T"; echo "copie ≠ empreinte"; exit 1; }
+python3 -I -B -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$T" || { rm -f "$T"; echo "health.py ne se lit pas"; exit 1; }   # sans .pyc
+chown root:root "$T"; chmod 644 "$T"; mv -T "$T" "$F"; echo "posé ($OPS ; retour : install -m 644 $OPS/health.py.avant $F)"
+ID=$(id -u ameesh); U() { runuser -u ameesh -- env XDG_RUNTIME_DIR=/run/user/$ID systemctl --user "$@"; }
+U start ameesh-vm-health.service || true; sleep 2
+echo "service : $(U show -p Result --value ameesh-vm-health.service) ; reçu : $(stat -c '%y %s' /var/lib/ameesh-vm-health/health.json 2>&1)"
+EOS
 ;;
 # ---------------------------------------------------------------------------------------------------
 bg)       # ROOT sur BG, temps 1 (B1-B3 partie AG1) — v3.11 : partie annoncée depuis v1 mais jamais écrite (constat jour J).
