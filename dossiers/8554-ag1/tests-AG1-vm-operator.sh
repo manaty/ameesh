@@ -74,7 +74,9 @@ PY2
       getfacl -p "$d" | grep -qx "user:$L:--x" || echo "KO acl $d"; getfacl -p "$d" | grep -q "^default:" && echo "KO defaut $d"; done
     runuser -u $L -- ls /home/ameesh >/dev/null 2>&1 && echo "KO liste"
     [ "$(stat -c "%a %U:%G" /var/lib/ameesh-vm-remote/vm_probe.pgpass)" = "600 $L:$L" ] || echo "KO passfile"
-    [ "$(systemd-analyze cat-config systemd/journald.conf | grep -E "^Storage=" | tail -1)" = Storage=persistent ] || echo "KO journald"
+    # v3.19 : même règle que la pose (v3.8) : persistent, ou auto (défaut) avec /var/log/journal présent.
+    st=$(systemd-analyze cat-config systemd/journald.conf | sed -n "s/^Storage=//p" | tail -1)
+    { [ "$st" = persistent ] || { [ "${st:-auto}" = auto ] && [ -d /var/log/journal ]; }; } || echo "KO journald (Storage=${st:-auto})"
     runuser -u $L -- journalctl --list-boots --no-pager >/dev/null 2>&1 || echo "KO list-boots sous $L"
     set -- $(stat -c "%a %U:%G %Y" /var/lib/ameesh-vm-health/health.json) $(stat -c "%a %U:%G" /var/lib/ameesh-vm-health) $(date +%s)
     [ "$1 $2 $4 $5" = "640 ameesh:$L 2750 ameesh:$L" ] && [ $(( $6 - $3 )) -lt 180 ] || echo "KO reçu santé"
