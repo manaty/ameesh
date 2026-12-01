@@ -568,7 +568,12 @@ revision), `source_revision`, `actor`, `observed_at`, `state`
   deployment. `completed_at` stays in the digest and the provenance.
   The observation id is derived from a digest of the attestation (or report)
   and the lot, so the attestation's notification bookkeeping can be rewritten
-  without changing the id.
+  without changing the id. `lots` is the per-lot proof and carries **active
+  lots only**; `lots_demandes` keeps the request and `lots_inactifs` names the
+  lots hidden by a stale root `/opt` copy (or by an incomplete attribution).
+  An attestation that names no active lot is still a valid host proof, but it
+  produces no `deployed` observation; its exclusions invalidate the earlier
+  deployments (see below).
 * **Human acceptances**: the local #4006 projection
   (`process-approvals`), with its revocation and its expiry → `pass`,
   environment `acceptance`, no lot and no app (global acceptance), provenance
@@ -593,6 +598,13 @@ two refresh periods), refreshed every minute, with a 60 s clock skew.
 * `deployed` never expires by age. The latest non-revoked deployment of the
   same `(app, work_item_id, environment)` supersedes the previous ones
   (`next-deployment`); a newer record in another environment does not.
+* #9623: a fresh staging attestation that names a lot in `lots_inactifs`
+  (stale `/opt` copy, or an incomplete attribution that cannot exonerate it)
+  **revokes** the current deployment of that lot when it is not newer than the
+  attestation (`root-copy-stale` / `root-copy-incomplete`). No `deployed`
+  observation is invented for the excluded lot, so a closure gate reading
+  `read_sources` cannot keep using the previous one; a later attestation that
+  includes the lot again records a new deployment and becomes current.
 * QA `pass`/`fail` expire after `QA_TTL_S` (7 days).
 * Human acceptances follow the #4006 projection and the approval's own
   `expires_at`; an expired approval is revoked `acceptance-expired`.
