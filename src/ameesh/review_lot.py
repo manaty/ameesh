@@ -91,7 +91,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
-from . import lot_class, plan_git, projects, storage, work
+from . import lot_class, plan_git, projects, storage, work, work_lifecycle as lifecycle
 
 #: la référence qui identifie le lot de relecture d'un lot fusionné
 PREFIX = "review-after-merge:"
@@ -976,10 +976,11 @@ def _entered_in_candidates(db, item: dict, merged: str, frozen: str,
 
     `catch_up` ne reçoit pas de dépôt : il vérifie seulement qu'un candidat
     existe sur l'hôte (`_host_holds_lot_repo`) puis laisse `class_at_merge`
-    résoudre le clone. La preuve de contenu suit la même résolution, sinon la
-    tête gelée d'une composition ne serait jamais prouvée à distance. Un
-    dépôt explicite reste autoritaire (aucun repli), comme pour
-    `_heads_on_merge`."""
+    résoudre le clone. La preuve de contenu suit la même résolution, sans
+    jamais l'élargir : une composition dont le commit fusionné porte d'autres
+    lots a un delta net différent, `_entered` est faux et la relecture reste
+    due (conservateur, §8). Un dépôt explicite reste autoritaire (aucun
+    repli), comme pour `_heads_on_merge`."""
     if plan_git.same_commit(frozen, merged):
         return True
     if not frozen or not merged or not repo:
@@ -994,13 +995,74 @@ def _entered_in_candidates(db, item: dict, merged: str, frozen: str,
     return any(_entered(path, merged, frozen) for path in candidates)
 
 
-def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
-    """L'instant du jalon `merged` effectif qui nomme `merged` (ou le dernier).
+#: Les états depuis lesquels une entrée en `validated` est une transition de
+#: quorum. `work.move` n'autorise `validated` que depuis ceux-là ; une note
+#: écrite pendant `validated` a le même état mais un prédécesseur `validated`.
+_VALIDATED_FROM = (lifecycle.QA, lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
+#: Le trigger écrit la ligne du lot et l'événement du mesh dans la même
+#: transaction ; deux instants à moins d'une seconde sont le même fait, et
+#: c'est la ligne du lot (qui porte la note) qui tranche.
+_SAME_EVENT_S = 1.0
 
-    Sert de borne haute au passage en `validated` : une note d'entretien peut
-    écrire un état `validated` après la fusion (#8396), jamais une preuve de
-    quorum **avant** elle. Un jalon annulé par une correction est ignoré
-    (#2317) ; un sha absent de tout jalon retombe sur le dernier effectif."""
+
+def _merge_event_moment(db, lot: int, *,
+                        not_before: Optional[float] = None) -> Optional[float]:
+    """Le premier passage du journal à l'état `merged` après `not_before`.
+
+    Le jalon `merged` peut avoir été **reposé** tardivement (#9587) : son
+    `at` est alors une date de pose, pas la fusion. Le journal garde la
+    transition réelle. Le journal du mesh (0396) est lu d'abord, parce qu'il
+    a survécu au vidage de #9565 et que le journal du lot peut n'avoir qu'une
+    note `merged` rejouée par une restauration ; le journal du lot sert de
+    repli quand le mesh n'a pas la ligne (lots antérieurs à 0396).
+
+    `not_before` borne la lecture au gel courant : une fusion antérieure du
+    même lot (ou un événement rejoué) ne date pas cette fusion-ci."""
+    bound = ""
+    mesh_params: tuple = ("lot:%d" % int(lot),)
+    lot_params: tuple = (int(lot),)
+    if not_before is not None:
+        bound = " AND created_at >= to_timestamp(%s)"
+        mesh_params += (float(not_before),)
+        lot_params += (float(not_before),)
+    try:
+        rows = db.query(
+            "SELECT extract(epoch from created_at)::float8 AS at_ts"
+            "  FROM ameesh_events"
+            " WHERE type = 'lot.updated' AND object = %s"
+            "   AND data->>'state' = 'merged'" + bound +
+            " ORDER BY id LIMIT 1", mesh_params)
+        if rows:
+            at = float(rows[0].get("at_ts") or 0.0)
+            if at > 0:
+                return at
+    except Exception:  # noqa: BLE001 - journal du mesh illisible
+        pass
+    try:
+        rows = db.query(
+            "SELECT extract(epoch from created_at)::float8 AS at_ts"
+            "  FROM work_item_events"
+            " WHERE work_item_id = %s AND state = 'merged'" + bound +
+            " ORDER BY id LIMIT 1", lot_params)
+        if rows:
+            at = float(rows[0].get("at_ts") or 0.0)
+            if at > 0:
+                return at
+    except Exception:  # noqa: BLE001 - journal du lot illisible
+        pass
+    return None
+
+
+def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
+    """L'instant de la fusion effective, jamais la seule pose du jalon.
+
+    Le jalon `merged` nomme le sha fusionné, mais son `at` peut avoir été
+    reposé après coup (#9587) : une note `validated` écrite entre la fusion
+    et ce repos passerait alors pour antérieure. Le premier passage du
+    journal à `merged` (la transition réelle) borne la fusion ; on garde le
+    plus tôt des deux, un doute ne recule jamais la borne. Un jalon annulé
+    par une correction est ignoré (#2317) ; un sha absent de tout jalon
+    retombe sur le dernier effectif."""
     try:
         rows = [mark for mark in work.milestones(db, int(lot), limit=None) or []
                 if str(mark.get("kind") or "") == "merged"
@@ -1012,11 +1074,19 @@ def _merged_moment(db, lot: int, merged: str) -> Optional[float]:
         return None
     matching = [mark for mark in rows
                 if plan_git.same_commit(mark.get("sha"), merged)]
-    return max(float(mark["at_ts"]) for mark in (matching or rows))
+    posed = max(float(mark["at_ts"]) for mark in (matching or rows))
+    before = [mark for mark in _freezes(db, lot)
+              if mark.get("at_ts") is not None
+              and float(mark["at_ts"]) <= posed]
+    not_before = float(before[-1]["at_ts"]) if before else None
+    event_at = _merge_event_moment(db, lot, not_before=not_before)
+    if event_at is not None and event_at < posed:
+        return event_at
+    return posed
 
 
 def _validated_events(db, lot: int) -> list[dict]:
-    """Les passages du lot à `validated`, du plus ancien au plus récent.
+    """Les **transitions** du lot à `validated`, du plus ancien au plus récent.
 
     Le journal du lot (`work_item_events`) est la source première. Le journal
     du mesh (`ameesh_events`, append-only, 0396) a survécu au vidage de
@@ -1024,28 +1094,64 @@ def _validated_events(db, lot: int) -> list[dict]:
     empêche qu'une restauration perde la preuve de quorum avec les verdicts.
     Les deux journaux sont lus et dédupliqués par instant (la même transition
     est écrite dans les deux par le trigger) ; un journal illisible ne rend
-    que l'autre, jamais une preuve inventée."""
+    que l'autre, jamais une preuve inventée.
+
+    #9618 (B cx2) : **une note n'est pas une transition**. Une ligne
+    `work_item_events` porte l'état courant du lot, pas seulement les
+    changements : toute note écrite pendant `validated` a `state='validated'`
+    (et #8396 : une note d'entretien peut écrire `validated` après la fusion).
+    Seule une entrée en `validated` depuis un état qui l'autorise, avec la
+    note de transition (`… → validated`), prouve le quorum. Le journal du lot
+    tranche quand il a la ligne (il porte la note) ; le mesh, qui n'a pas la
+    note, ne peut distinguer que par l'état précédent et ne sert que pour les
+    lignes perdues par la restauration."""
     found: dict[float, dict] = {}
+    lot_times: list[float] = []
     try:
-        for event in storage.of(db).work.events(int(lot), None) or []:
-            if str(event.get("state") or "") != "validated":
-                continue
-            at = float(event.get("created_ts") or 0.0)
-            if at > 0:
-                found.setdefault(round(at, 3), {"at_ts": at, "source": "lot"})
+        rows = sorted(storage.of(db).work.events(int(lot), None) or [],
+                      key=lambda event: int(event.get("id") or 0))
+        previous = None
+        for event in rows:
+            state = str(event.get("state") or "")
+            if state == "validated":
+                at = float(event.get("created_ts") or 0.0)
+                if at > 0:
+                    note = str(event.get("note") or "")
+                    lot_times.append(at)
+                    found[round(at, 3)] = {
+                        "at_ts": at,
+                        "source": "lot",
+                        # `work.move` écrit « <état> → validated » en tête ;
+                        # une note libre, même au même état, ne le fait pas.
+                        "transition": (previous in _VALIDATED_FROM
+                                       and note.startswith(
+                                           "%s → validated" % previous)),
+                    }
+            previous = state
     except Exception:  # noqa: BLE001 - journal du lot illisible : le mesh reste
         pass
     try:
         rows = db.query(
-            "SELECT extract(epoch from created_at)::float8 AS at_ts"
+            "SELECT id, extract(epoch from created_at)::float8 AS at_ts,"
+            "       data->>'state' AS state"
             "  FROM ameesh_events"
             " WHERE type = 'lot.updated' AND object = %s"
-            "   AND data->>'state' = 'validated'"
             " ORDER BY id", ("lot:%d" % int(lot),))
+        previous = None
         for row in rows or []:
-            at = float(row.get("at_ts") or 0.0)
-            if at > 0:
-                found.setdefault(round(at, 3), {"at_ts": at, "source": "mesh"})
+            state = str(row.get("state") or "")
+            if state == "validated":
+                at = float(row.get("at_ts") or 0.0)
+                key = round(at, 3)
+                duplicate = any(abs(at - moment) <= _SAME_EVENT_S
+                                for moment in lot_times)
+                if at > 0 and key not in found and not duplicate:
+                    found[key] = {   # le journal du lot tranche quand il l'a
+                        "at_ts": at,
+                        "source": "mesh",
+                        "transition": previous in _VALIDATED_FROM,
+                    }
+            previous = state
     except Exception:  # noqa: BLE001 - journal du mesh indisponible
         pass
     return sorted(found.values(), key=lambda row: row["at_ts"])
@@ -1057,18 +1163,22 @@ def _validated_on_merge(db, item: dict, *, merged: str,
 
     Le passage en `validated` est écrit quand la porte des avis a atteint son
     quorum sur la **tête gelée** ; il survit à la perte des jalons `verdict`
-    (#9565) et le repos des jalons `merged` (#9587) ne le rouvre pas. La
-    preuve vaut si le gel que la porte a validé est **entré tel quel** dans le
-    commit fusionné — commit égal, ou même delta net (`_entered`, B1/P1
+    (#9565) et le repos des jalons `merged` (#9587) ne le rouvre pas. Seule
+    une **transition** de quorum compte : une note écrite pendant `validated`
+    — notamment la note d'entretien post-fusion de #8396 — porte le même état
+    sans prouver de passage de porte, et ne dispense de rien.
+
+    La preuve vaut si le gel que la porte a validé est **entré tel quel** dans
+    le commit fusionné — commit égal, ou même delta net (`_entered`, B1/P1
     #2585) : une simple ascendance ne suffit jamais (une tête C poussée après
     le gel et fusionnée a A pour ancêtre, jamais pour contenu relu).
 
-    Deux gardes de temps : le passage `validated` doit précéder le jalon
-    `merged` (une note d'entretien post-fusion écrit `validated` sans quorum,
-    #8396) ; et **tout gel postérieur au passage, jusqu'à la fusion**, rend la
-    preuve caduque — un regel a changé la tête, et douter ne dispense jamais
-    (§8). Un gel postérieur à la fusion (correctif) ne compte pas : il n'est
-    pas entré dans ce commit.
+    Deux gardes de temps : le passage `validated` doit précéder la fusion
+    **réelle** — le premier passage du journal à `merged`, jamais la seule
+    date de pose d'un jalon reposé (#9587) ; et **tout gel postérieur au
+    passage, jusqu'à la fusion**, rend la preuve caduque — un regel a changé
+    la tête, et douter ne dispense jamais (§8). Un gel postérieur à la fusion
+    (correctif) ne compte pas : il n'est pas entré dans ce commit.
 
     La preuve ne remplace jamais une famille désignée : l'appelant l'écarte
     pour une mission #6990, qui attend un avis nommé.
@@ -1090,6 +1200,8 @@ def _validated_on_merge(db, item: dict, *, merged: str,
         # relecture reste due, jamais dispensée par une note tardive.
         return None
     for event in reversed(_validated_events(db, lot)):
+        if not event.get("transition"):
+            continue          # une note n'est pas un passage de porte
         at = float(event.get("at_ts") or 0.0)
         if at <= 0 or at > merged_at:
             continue
@@ -1201,12 +1313,13 @@ def _reviewed_on_head(db, item: dict, *, heads: list, required: int,
     (un auteur humain n'a pas de famille). Un `blocked` courant interdit la
     dispense : la correction puis un `ok` restent dus.
 
-    #9618 : quand les verdicts manquent, l'état `validated` du journal est la
-    preuve que la porte a atteint son quorum sur la tête gelée. Il ne remplace
-    les avis que pour **un** avis dû (la preuve ne nomme pas les familles) et
-    jamais pour une mission #6990 de famille en pause (`only_families`), qui
-    attend un avis nommé. La preuve de contenu est portée par `validated` :
-    gel ancêtre ou égal au commit fusionné, avant la fusion.
+    #9618 : quand les verdicts manquent, une **transition** `validated` du
+    journal est la preuve que la porte a atteint son quorum sur la tête gelée.
+    Elle ne remplace les avis que pour **un** avis dû (la preuve ne nomme pas
+    les familles) et jamais pour une mission #6990 de famille en pause
+    (`only_families`), qui attend un avis nommé. La preuve de contenu est
+    portée par `validated` : gel entré tel quel (égalité ou `_entered`) avant
+    la fusion réelle ; une note au même état ne prouve rien.
 
     `only_families` (#6990) restreint la preuve aux familles nommées : la
     relecture due après un repli est celle de la famille en pause, jamais
@@ -1308,11 +1421,12 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     inconnue, un sha différent ou une preuve Git absente laissent la relecture
     due.
 
-    #9618 : sans verdicts, un passage `validated` du journal (quorum de la
-    porte sur la tête gelée), antérieur à la fusion et dont le gel est ancêtre
-    du commit fusionné, dispense la relecture d'un seul avis : `validated`
-    porte la preuve, `reviewed_by` reste vide. Une mission #6990 et une
-    relecture à deux avis (#2374) gardent leur dû.
+    #9618 : sans verdicts, une **transition** `validated` du journal (quorum
+    de la porte sur la tête gelée), antérieure à la fusion réelle et dont le
+    gel est entré tel quel (égalité ou `_entered`), dispense la relecture d'un
+    seul avis : `validated` porte la preuve, `reviewed_by` reste vide. Une
+    note au même état, une mission #6990 et une relecture à deux avis (#2374)
+    gardent leur dû.
 
     #4747 : un porteur de paquet (`integration/**`) n'ouvre rien — ses unités
     ont leurs avis sur leur tête gelée, et son éventuel delta propre de

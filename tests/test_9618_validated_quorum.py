@@ -93,13 +93,41 @@ class ValidatedQuorumDbTest(PgTestCase):
         return self.merged
 
     def record_merged(self, sha):
-        """Le lot entre `merged` et son jalon porte `sha` (reposé, #9587)."""
+        """Le lot entre `merged` et son jalon porte `sha` (reposé, #9587).
+
+        La transition réelle est écrite au journal avant le jalon : c'est
+        elle qui date la fusion, pas la pose du jalon."""
         self.db.execute("UPDATE work_items SET state = 'merged', updated_at = now()"
                         " WHERE id = %s", (self.lot,))
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor)"
+            " VALUES (%s, 'merged', 'transition', 'ameesh')",
+            (self.lot,))
         self.db.execute("UPDATE work_item_milestones SET sha = %s, actor = 'restauration',"
                         " note = '#9587 : jalon reposé sur preuve'"
                         " WHERE work_item_id = %s AND kind = 'merged'",
                         (sha, self.lot))
+
+    def repose_merged(self, seconds=5.0):
+        """Le jalon `merged` est reposé plus tard (#9587) : sa date de pose
+        n'est plus celle de la fusion."""
+        self.db.execute(
+            "UPDATE work_item_milestones"
+            "   SET at = now() + make_interval(secs => %s),"
+            "       note = '#9587 : jalon reposé tardivement'"
+            " WHERE work_item_id = %s AND kind = 'merged'",
+            (float(seconds), self.lot))
+
+    def validated_note(self, seconds=0.0, note=(
+            "review-canon-refresh:9618:49616:90d92e5206cd39adae1b9a95bfd9e1082e"
+            "346a5d80dd9acab34a977900878278:checked: canon policy rechecked")):
+        """Une **note** portant `state=validated`, jamais une transition."""
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor,"
+            "                              created_at)"
+            " VALUES (%s, 'validated', %s, 'ameesh',"
+            "         now() + make_interval(secs => %s))",
+            (self.lot, note, float(seconds)))
 
     def validated(self):
         """Un passage `validated` au journal du lot (la porte a le quorum)."""
@@ -137,17 +165,18 @@ class ValidatedQuorumDbTest(PgTestCase):
         self._git("checkout", "-q", "main")
         self._git("merge", "-q", "--ff-only", "lot/9618-A")
         self.merged = self._git("rev-parse", "HEAD")
-        self.record_merged(self.merged)
-        # le passage est daté entre le gel et le jalon : l'égalité seule fait
-        # la preuve, sans dépôt à interroger. Le trigger du journal du mesh
-        # l'écrit à l'instant présent, après la fusion : il ne compte pas.
+        # le passage est écrit avant la transition `merged`, daté entre le
+        # gel et la fusion : l'égalité seule fait la preuve, sans dépôt à
+        # interroger. Le trigger du journal du mesh l'écrit à l'instant
+        # présent, après le jalon : c'est le journal du lot qui tranche.
         self.db.execute(
             "INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)"
             " SELECT %s, 'validated', 'qa → validated', 'ameesh',"
-            "        at + interval '100 milliseconds'"
+            "        at + interval '1 millisecond'"
             "   FROM work_item_milestones"
             "  WHERE work_item_id = %s AND kind = 'frozen'"
             "  ORDER BY at DESC LIMIT 1", (self.lot, self.lot))
+        self.record_merged(self.merged)
         out = self.catch_up()
         self.assertEqual(out["opened"], 0, out)
         self.assertEqual(self.reviews(), [])
@@ -167,6 +196,51 @@ class ValidatedQuorumDbTest(PgTestCase):
         """#8396 : une note d'entretien post-fusion écrit `validated`."""
         self.merge_branch()
         self.validated()
+        out = self.catch_up()
+        self.assertEqual(out["opened"], 1, out)
+        self.assertEqual(len(self.reviews()), 1)
+
+    def test_une_note_validated_ne_prouve_pas_le_quorum(self):
+        """B cx2 : une note `validated` n'est pas une transition de porte.
+
+        Elle porte l'état lu avant la fusion (#8396) ; même avant le jalon
+        `merged` reposé plus tard, elle ne prouve aucun quorum."""
+        self.validated_note()
+        self.merge_branch()
+        self.repose_merged()
+        out = self.catch_up()
+        self.assertEqual(out["opened"], 1, out)
+        self.assertEqual(len(self.reviews()), 1)
+
+    def test_une_note_validated_apres_la_fusion_ne_dispense_pas_malgre_le_repos(self):
+        """B cx2 : fusion, note `validated`, jalon `merged` reposé plus tard.
+
+        Le jalon est daté de sa pose tardive (#9587) ; la note tombe entre la
+        fusion réelle et ce repos. La date réelle est la transition du
+        journal, pas la pose du jalon."""
+        self.merge_branch()
+        self.validated_note(seconds=1)
+        self.repose_merged(seconds=5)
+        out = self.catch_up()
+        self.assertEqual(out["opened"], 1, out)
+        self.assertEqual(len(self.reviews()), 1)
+
+    def test_une_transition_validated_apres_la_fusion_reste_due(self):
+        """B cx2 : même une transition `qa → validated` post-fusion ne
+        dispense pas quand le jalon `merged` a été reposé plus tard."""
+        self.merge_branch()
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor,"
+            "                              created_at)"
+            " VALUES (%s, 'qa', 'correction: merged → qa', 'ameesh',"
+            "         now() + interval '1 second')", (self.lot,))
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor,"
+            "                              created_at)"
+            " VALUES (%s, 'validated',"
+            "         'qa → validated — review quorum (#4423)', 'ameesh',"
+            "         now() + interval '2 seconds')", (self.lot,))
+        self.repose_merged(seconds=5)
         out = self.catch_up()
         self.assertEqual(out["opened"], 1, out)
         self.assertEqual(len(self.reviews()), 1)
