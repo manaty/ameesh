@@ -38,6 +38,14 @@ def example():
     return json.loads((ADAPTER / 'commandes' / 'cible.example.json').read_text())
 
 
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
 class FakeVM:
     """One guest behind ssh, and its provider state."""
 
@@ -46,14 +54,21 @@ class FakeVM:
         self.calls, self.launches, self.receipt = [], [], None
         self.failing, self.unreachable = set(), {}
         self.on_halt = self.on_start = None
+        self.clock, self.delays = None, {}
 
     def run(self, argv, timeout, *, capture=False):
         assert argv[0] == '/usr/bin/ssh' and argv[-3] == '--' and timeout <= 9.5
         remote = shlex.split(argv[-1])
         self.calls.append(remote)
+        name = remote[0].rsplit('/', 1)[-1]
+        if self.clock is not None:
+            delay = self.delays.get(name, 0.0)
+            if delay > timeout:
+                self.clock.now += timeout
+                return None, b'', b''
+            self.clock.now += delay
         if not self.up:
             return 255, b'', b'ssh: connect to host 192.0.2.10 port 22: Connection timed out\n'
-        name = remote[0].rsplit('/', 1)[-1]
         if name in self.unreachable:  # the transport, not the guest
             return self.unreachable[name], b'', b''
         if name in self.failing:
@@ -431,6 +446,8 @@ class CloudCycleTest(Files, PgTestCase):
 
     def test_transport_cut_after_the_receipt_is_a_wait(self):
         # #6252 B (impl-03): no answer from ssh says nothing about the guest.
+        # #9645: the previous-boot proof now runs before the health checks; a
+        # cut on either keeps the marker and waits.
         self.returning()
         self.cible_marker()
         with FRESH:
@@ -438,15 +455,42 @@ class CloudCycleTest(Files, PgTestCase):
             self.assertEqual(self.tick(), 'health pending')
             self.complete()
             for cut in (None, 255, 'unstarted'):
-                self.vm.unreachable = {'runners': cut}
+                self.vm.unreachable = {'journalctl': cut}
                 self.assertEqual(self.tick(), 'health pending')
                 self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
-            self.vm.unreachable = {'journalctl': None}
+                self.assertTrue(self.marker('halt').exists())
+            self.vm.unreachable = {'runners': None}
             self.assertEqual(self.tick(), 'health pending')
-            self.assertTrue(self.marker('halt').exists())
+            self.assertFalse(self.marker('halt').exists())
             self.vm.unreachable = {}
             self.assertEqual(self.tick(), 'ready')
         self.assertEqual(len(self.vm.launches), 1)
+
+    def test_slow_doctor_does_not_starve_previous_boot(self):
+        # #9645: probe + health ate the 9 s budget (slow doctor, saturated
+        # hub #5764), so the previous-boot proof was never launched: the
+        # return waited forever at `previous-boot`, transport, exit 75. The
+        # proof now runs first with its own slice; once it passes, the marker
+        # is dropped and a retry gives the whole remaining budget to checks.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            clock = Clock()
+            self.vm.clock = clock
+            self.vm.delays = {'doctor': 7.5, 'journalctl': 1.5}
+            argv = self.policy['targets']['burst']['health_argv']
+            first = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
+                             runner=self.vm.run, clock=clock)
+            self.assertEqual(first, cmd.WAIT)
+            self.assertTrue(any(call[0].endswith('/journalctl') for call in self.vm.calls))
+            self.assertFalse(self.marker('halt').exists())
+            clock.now = 0.0
+            second = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
+                              runner=self.vm.run, clock=clock)
+            self.assertEqual(second, 0)
 
     def test_unclean_previous_boot_fails_health(self):
         self.returning()

@@ -62,6 +62,12 @@ import time
 
 VERBS = ('quiesce', 'halt', 'halted', 'health', 'reconcile')
 WAIT = 75  # ameesh.host_release.ADAPTER_WAIT_CODE, EX_TEMPFAIL
+#: #9645: a slow doctor used to consume the whole `budget_s` before the
+#: previous-boot proof, which was then never launched (`left() <= 0` ->
+#: 'unstarted' -> transport -> WAIT). The proof runs first and owns this
+#: slice of the same total; the command answered in 1.5 s when run by hand
+#: (bureau #241110), so 2.5 s leaves a margin on a saturated hub.
+PREVIOUS_BOOT_BUDGET_S = 2.5
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 OUTPUT = 65536
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
@@ -245,11 +251,24 @@ class Commande:
     def __init__(self, cible, *, natif, runner=run, clock=time.monotonic):
         self.t, self.natif, self.runner, self.clock = cible, natif, runner, clock
         self.deadline = clock() + cible['budget_s']
+        self.stage_deadline = None
         self.state = Path(cible['state_dir'])
 
     # -- transport -----------------------------------------------------------
     def left(self):
-        return self.deadline - self.clock()
+        left = self.deadline - self.clock()
+        if self.stage_deadline is not None:
+            left = min(left, self.stage_deadline - self.clock())
+        return left
+
+    def stage_budget(self, seconds=None):
+        """Bound one stage inside the command's budget (None: no stage bound).
+
+        #9645: the previous-boot proof must not inherit a budget already
+        consumed by the slow health checks; it gets its own slice, and the
+        total stays within `budget_s`.
+        """
+        self.stage_deadline = None if seconds is None else self.clock() + seconds
 
     def ssh(self, remote, *, capture=False, alive=False):
         s = self.t['ssh']
@@ -446,16 +465,16 @@ class Commande:
         self.note(verdict=verdict, **(receipt_flags(out, launch) if code == 0 else {}))
         if verdict != 'ok':
             return WAIT if verdict == 'pending' else 1
-        # Transport unavailable is a wait (bounded by health_deadline_s), a
-        # remote check that answers non-zero is a real health failure.
-        self.note(stage='checks')
-        verdict = self.outcome('health')
-        self.note(checks=verdict, **({'step': self.step} if verdict != 'ok' else {}))
-        if verdict != 'ok':
-            return WAIT if verdict == 'transport' else 1
         if self.load('halt') is not None:
+            # #9645: the halt's previous-boot proof is a one-time, independent
+            # stage. Run it first with its own slice of the budget, before the
+            # slow health checks can consume all of it; once it passes, drop
+            # the marker so a retry of the (possibly cut) checks gets the full
+            # remaining budget instead of waiting forever behind this proof.
+            self.stage_budget(min(PREVIOUS_BOOT_BUDGET_S, self.t['budget_s']))
             self.note(stage='previous-boot')
             code, out, _err = self.ssh(self.t['remote']['previous_boot'], capture=True)
+            self.stage_budget(None)
             if transport(code) == 'transport':
                 self.note(previous_boot='transport')
                 return WAIT
@@ -466,6 +485,13 @@ class Commande:
                 return 1
             self.note(previous_boot='ok')
             self.drop('halt')
+        # Transport unavailable is a wait (bounded by health_deadline_s), a
+        # remote check that answers non-zero is a real health failure.
+        self.note(stage='checks')
+        verdict = self.outcome('health')
+        self.note(checks=verdict, **({'step': self.step} if verdict != 'ok' else {}))
+        if verdict != 'ok':
+            return WAIT if verdict == 'transport' else 1
         self.note(stage='done')
         return 0
 
@@ -524,7 +550,7 @@ def receipt(raw, launch):
     return 'pending'
 
 
-def main(argv=None, *, natif=None, runner=run):
+def main(argv=None, *, natif=None, runner=run, clock=time.monotonic):
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 2 or args[0] not in VERBS:
         return 2
@@ -533,7 +559,7 @@ def main(argv=None, *, natif=None, runner=run):
     try:
         # A missing or unreadable operator file is a refusal, never a wait.
         cible = target(read_json(args[1]))
-        command = Commande(cible, natif=natif, runner=runner)
+        command = Commande(cible, natif=natif, runner=runner, clock=clock)
         command.preflight()
     except (Refus, OSError):
         return 1
