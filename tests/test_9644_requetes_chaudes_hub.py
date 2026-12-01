@@ -136,6 +136,24 @@ class SizingPeriodTest(PgTestCase):
         self.assertEqual(metrics["samples"], 2)
         self.assertEqual(metrics["app_cpu_max"], 5)
 
+    def test_a_purged_day_keeps_its_aggregate(self):
+        today = self._today()
+        day = today - timedelta(days=8)
+        self.db.execute(
+            "INSERT INTO host_resource_daily(host, day, host_metrics)"
+            " VALUES ('h', %s::date, '{\"samples\": 5}')", (day.isoformat(),))
+        self.db.execute("UPDATE host_resource_daily SET refreshed_at ="
+                        " %s::date + time '12:00'", (day.isoformat(),))
+        # Plus aucun relevé brut pour cette journée (purge à sept jours) ;
+        # un autre relevé, plus récent, ne doit pas écraser l'agrégat.
+        self._reading_at(today, "09:00", 2)
+        self.assertTrue(sizing_history.refresh_host(
+            self.db, "h", today.isoformat()))
+        self.assertEqual(self._day_metrics(day)["samples"], 5)
+        self.assertFalse(sizing_history._refresh_day(
+            self.db, "h", day.isoformat()))
+        self.assertEqual(self._day_metrics(day)["samples"], 5)
+
     def test_turn_refresh_reports_the_new_day(self):
         self.assertTrue(sizing_history.refresh_turns(self.db, "h", "2026-01-01"))
         self.assertFalse(sizing_history.refresh_turns(self.db, "h", "2026-01-01"))
@@ -218,10 +236,13 @@ class HoldEventsTest(PgTestCase):
         self.db.execute("DELETE FROM work_item_events")
         self.db.execute("DELETE FROM work_items")
 
-    def test_a_hold_preceded_by_nbsp_is_still_returned(self):
-        item = self.db.query(
+    def _lot(self):
+        return self.db.query(
             "INSERT INTO work_items(title, app, state)"
             " VALUES ('x', 'ameesh', 'intake') RETURNING id")[0]["id"]
+
+    def test_a_hold_preceded_by_nbsp_is_still_returned(self):
+        item = self._lot()
         notes = [("\u00a0hold: attente owner", True),   # NBSP : absent de [[:space:]]
                  ("hold: attente CI", True),
                  ("unhold: repris", True),
@@ -237,6 +258,35 @@ class HoldEventsTest(PgTestCase):
         got = {int(event["id"]) for event in events}
         for note, wanted in notes:
             self.assertEqual(ids[note] in got, wanted, note)
+
+
+class OtherNoteFamiliesTest(PgTestCase):
+    """B #49740 : le préfiltre hold ne masque pas les autres familles."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("DELETE FROM work_item_events")
+        self.db.execute("DELETE FROM work_items")
+
+    def test_prod_gate_and_packet_notes_are_still_read(self):
+        from ameesh import packet_guard, packet_unit_red, prod_gate
+        item = self.db.query(
+            "INSERT INTO work_items(title, app, state)"
+            " VALUES ('x', 'ameesh', 'intake') RETURNING id")[0]["id"]
+        notes = {
+            "prod-gate : bloqué": prod_gate.NOTE_PATTERNS,
+            "packet-exception incident": (packet_guard.PATTERN,),
+            "packet-unit-red: test": (packet_unit_red.PATTERN,),
+        }
+        progress = storage.of(self.db).progress
+        for note, patterns in notes.items():
+            ident = self.db.query(
+                "INSERT INTO work_item_events(work_item_id, state, note, actor)"
+                " VALUES (%s, 'intake', %s, 'tester') RETURNING id",
+                (item, note))[0]["id"]
+            got = {int(event["id"]) for event in
+                   progress.lot_hold_events([item], patterns)}
+            self.assertIn(ident, got, note)
 
 
 class BalancesSeriesTest(PgTestCase):

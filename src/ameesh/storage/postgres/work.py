@@ -3263,8 +3263,8 @@ class WorkItems(interface.WorkItems):
         if not names:
             return {}
         # #9644 : lire la colonne `legacy_state` (et non le `to_jsonb` de la
-        # ligne entière, corps compris) laisse l'index partiel des lots
-        # assignés ouverts servir la lecture : 25,4 M appels à 11 ms.
+        # ligne entière, corps compris) ramène la lecture à l'index des
+        # assignés : 25,4 M appels à 11 ms.
         legacy = legacy_state_column(self.db, "work_items")
         rows = self.db.query(
             f"SELECT assignee, bool_or(coalesce({legacy}, state) <> 'promoted') AS open,"

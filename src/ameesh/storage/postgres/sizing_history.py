@@ -49,6 +49,7 @@ def _refresh_day(db, host, day) -> bool:
          WHERE host = %s
            AND sampled_at >= %s::date::timestamp AT TIME ZONE 'UTC'
            AND sampled_at < (%s::date + 1)::timestamp AT TIME ZONE 'UTC'
+        HAVING count(*) > 0
         ON CONFLICT (host, day) DO UPDATE SET host_metrics = excluded.host_metrics,
                                              refreshed_at = now()
         RETURNING (xmax = 0) AS inserted
@@ -82,6 +83,13 @@ def refresh_host(db, host, day, period_s=HOST_REFRESH_PERIOD_S) -> bool:
          WHERE d.host = %s AND d.day < %s::date
            AND d.host_metrics IS NOT NULL
            AND d.refreshed_at < ((d.day + 1)::timestamp AT TIME ZONE 'UTC')
+           -- Journée encore couverte par les relevés bruts : après la purge
+           -- à sept jours, l'agrégat est la seule trace et ne doit pas être
+           -- recalculé sur un ensemble vide (B #49740).
+           AND EXISTS (SELECT 1 FROM host_resources r
+                        WHERE r.host = d.host
+                          AND r.sampled_at >= d.day::timestamp AT TIME ZONE 'UTC'
+                          AND r.sampled_at < (d.day + 1)::timestamp AT TIME ZONE 'UTC')
          ORDER BY d.day
     """, (host, day))
     for row in pending:
