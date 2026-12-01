@@ -414,9 +414,23 @@ T=$(mktemp /opt/ameesh-vm-adapter/checks/.health.XXXXXX); printf '%s' "$NOUV" | 
 [ "$(sha256sum "$T" | cut -c1-64)" = "$HSHA" ] || { rm -f "$T"; echo "copie ≠ empreinte"; exit 1; }
 python3 -I -B -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$T" || { rm -f "$T"; echo "health.py ne se lit pas"; exit 1; }   # sans .pyc
 chown root:root "$T"; chmod 644 "$T"; mv -T "$T" "$F"; echo "posé ($OPS ; retour : install -m 644 $OPS/health.py.avant $F)"
-ID=$(id -u ameesh); U() { runuser -u ameesh -- env XDG_RUNTIME_DIR=/run/user/$ID systemctl --user "$@"; }
-U start ameesh-vm-health.service || true; sleep 2
-echo "service : $(U show -p Result --value ameesh-vm-health.service) ; reçu : $(stat -c '%y %s' /var/lib/ameesh-vm-health/health.json 2>&1)"
+# v3.18b (avis cx2 B) : succès = service lancé AVEC succès ET reçu RENOUVELÉ après le lancement, doctor=true, reason vide ;
+# sinon retour automatique à l'ancien health.py, et rc 1 (rc 3 si le retour lui-même n'est pas prouvé).
+ID=$(id -u ameesh); U() { runuser -u ameesh -- env XDG_RUNTIME_DIR=/run/user/$ID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$ID/bus systemctl --user "$@"; }
+RC=/var/lib/ameesh-vm-health/health.json; T0=$(date +%s.%N)
+retour() { set +e; echo "ÉCHEC validation : $1 — retour à l'ancien health.py" >&2
+  install -m 644 -o root -g root "$OPS/health.py.avant" "$F" && cmp -s "$OPS/health.py.avant" "$F" && { echo "retour PROUVÉ (health.py d'avant, ${AV:0:12})" >&2; exit 1; }
+  echo "ALERTE : retour NON prouvé — $F à restaurer depuis $OPS/health.py.avant" >&2; exit 3; }
+U start ameesh-vm-health.service || retour "démarrage du service en échec ($(U show -p Result --value ameesh-vm-health.service))"
+[ "$(U show -p Result --value ameesh-vm-health.service)" = success ] || retour "Result ≠ success"
+python3 -I -B - "$RC" "$T0" <<'PY' || retour "reçu non renouvelé ou non sain"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("schema") == "ameesh-vm-health/1", d.get("schema")
+assert float(d["timestamp"]) > float(sys.argv[2]), "reçu antérieur au lancement"
+assert d.get("doctor") is True and not d.get("reason"), (d.get("doctor"), d.get("reason"))
+print("reçu renouvelé : doctor=true, reason vide, mode", d.get("mode"))
+PY
 EOS
 ;;
 # ---------------------------------------------------------------------------------------------------
