@@ -385,6 +385,28 @@ LIVE_REVIEW_START_SLACK_S = 300.0
 #: délibérés tourne à chaque passe — on espace cette lecture d'une fenêtre,
 #: l'auditeur nommé (`auditeur`) restant résolu sans canon.
 MEASURE_CANONS_TTL_S = 300.0
+#: #9643 : la levée des pauses opérateur est un travail de MESH, pas de runner.
+#: Tant que chaque passe de chaque exécuteur balayait toutes les pauses
+#: (`ameesh_operator_pause_expire` sans nom), 45 runners faisaient 37,8 M
+#: appels à 15 ms (558 ks de PostgreSQL, diagnostic #5764). Un contrôle par
+#: fenêtre et par exécuteur, avec une sonde d'index qui sort avant l'appel
+#: quand rien n'est échu, garde la levée dans la minute (#3961) sans coût
+#: proportionnel au nombre d'agents.
+OPERATOR_PAUSE_EVERY_S = 15.0
+#: #9643 : même règle pour le dessaisissement des arrêts délibérés : la liste
+#: des agents arrêtés change rarement, et la relire à chaque passe coûtait
+#: l'agrégat `bool_or(to_jsonb(work_items))` par assigné (25,4 M appels à
+#: 11 ms, 279 ks). Un lot assigné à un agent arrêté entre deux fenêtres est
+#: rendu à la suivante ; la transaction revérifie toujours l'agent et le lot
+#: (`stopped_with`, #753).
+STOPPED_LOTS_EVERY_S = 10.0
+#: #9643 : les exécuteurs d'un même hôte relèvent le même hôte. Le premier
+#: relevé encore frais suffit : les autres sautent la collecte et la
+#: publication, au lieu de sérialiser 45 fois sur le verrou `host-gate`
+#: (`Hosts.record`, jusqu'à 1,9 s d'attente) et de recalculer 45 fois
+#: l'agrégat du jour (#9644). La fraction borne le pire à un relevé par
+#: 0,75 période (45 s pour la période de 60 s), soit 1,33 au plus par période.
+RESOURCE_FRESH_FRACTION = 0.75
 #: L85 : rétention du journal d'événements, au plus une fois par heure
 EVENTS_PRUNE_EVERY_S = 3600.0
 #: CTX-02b (#4870) : la qualité d'une session reprise par un worker neuf se
@@ -14695,11 +14717,21 @@ class Runner:
         SKIP LOCKED). La levée a son événement d'audit (`operator_pause_events`)
         et une note dans le fil du projet de l'agent ; le déclencheur de 0441
         réveille l'exécuteur qui le tient. Une erreur de base est journalisée
-        une fois, jamais fatale à la passe."""
+        une fois, jamais fatale à la passe.
+
+        #9643 : au plus un contrôle par `OPERATOR_PAUSE_EVERY_S`, et
+        `agent_pause.expire` sonde l'index partiel avant d'appeler la fonction
+        SQL : au repos, aucun appel `ameesh_operator_pause_expire` ne part.
+        Un verrou consultatif de mesh, pris par `expire` seulement quand une
+        échéance est due, n'en laisse qu'un exécuteur lever à la fois."""
         from . import agent_pause
 
         if getattr(self, "mediated", False) or self.dry_run:
             return []
+        now = time.monotonic()
+        if now < getattr(self, "_operator_pause_next", 0.0):
+            return []
+        self._operator_pause_next = now + OPERATOR_PAUSE_EVERY_S
         try:
             done = agent_pause.expire(self.db)
         except db_mod.DbError as exc:
@@ -14943,11 +14975,23 @@ class Runner:
         Claude, B1). La transaction de `release_agent` revérifie elle-même
         l'état du registre (`stopped_with`, N3). Ne dépend d'aucun agent : tout
         exécuteur vivant le fait ; idempotent. Une erreur de base n'est pas
-        fatale à la passe ; `--dry-run` dit ce qui serait fait sans écrire."""
+        fatale à la passe ; `--dry-run` dit ce qui serait fait sans écrire.
+
+        #9643 : au repos (aucun agent arrêté, ou aucun d'eux ne tient de lot),
+        la liste n'est relue qu'une fois par `STOPPED_LOTS_EVERY_S` et par
+        exécuteur. Les agents arrêtés d'un mesh (11 sur le hub au diagnostic)
+        ne changent qu'à l'arrêt d'un agent : relire à chaque passe de chaque
+        exécuteur la liste puis l'agrégat `bool_or` de leurs lots coûtait
+        25,4 M appels à 11 ms. Un lot assigné à un agent arrêté entre deux
+        fenêtres est rendu à la suivante ; dès qu'un arrêté tient un lot, la
+        passe reprend à chaque fois (le dessaisissement n'attend pas)."""
         from . import work as work_mod
 
         if getattr(self, "mediated", False):
             return []  # L109 : le registre est tenu par le serveur
+        mono = time.monotonic()
+        if mono < getattr(self, "_stopped_lots_next", 0.0):
+            return []
         # #3907 : le balayage tourne à chaque passe de chaque exécuteur, et une
         # passe suit chaque NOTIFY du mesh. `overview()` y coûtait 0,4 à 1,2 s
         # et saturait la base commune (27/10, charge 44 sur 4 vCPU) : le filtre
@@ -14969,6 +15013,8 @@ class Runner:
         # chaque passe.
         stopped = [{"name": name} for name in names]
         if not stopped:
+            # #9643 : rien à dessaisir — la fenêtre court avant la relecture.
+            self._stopped_lots_next = mono + STOPPED_LOTS_EVERY_S
             return []
         # #2877 : ce que ces agents tiennent encore, en UNE lecture sans verrou.
         # `release_lots` verrouille la ligne du registre de l'agent le temps de
@@ -14987,6 +15033,10 @@ class Runner:
             return []
         stopped = [a for a in stopped if a["name"] in held]
         if not stopped:
+            # #9643 : des agents arrêtés, mais plus rien de tenu — le cas au
+            # repos du hub (11 agents `manuel` sans lot) : une lecture par
+            # fenêtre et par exécuteur, pas une par passe.
+            self._stopped_lots_next = mono + STOPPED_LOTS_EVERY_S
             return []
         cache = getattr(self, "_measure_canons_cache", None)
         now = time.time()
@@ -16860,6 +16910,33 @@ class Runner:
         threading.Thread(target=boucle, daemon=True, name="solde").start()
 
     # -- ressources de l'hôte (L31, 0028) -----------------------------------
+    def _fresh_host_reading(self, db) -> dict | None:
+        """#9643 : le relevé d'un pair encore frais, sinon None.
+
+        Les exécuteurs d'un même hôte mesurent le même hôte. Au diagnostic
+        #5764, 45 exécuteurs publiaient 45 fois la même lecture par période :
+        chacun prenait le verrou consultatif `host-gate:<hôte>` (jusqu'à 1,9 s
+        d'attente) et recalculait l'agrégat du jour. Un relevé plus récent que
+        `RESOURCE_FRESH_FRACTION` de la période dispense de collecter ; le
+        cycle de vie de l'hôte continue de tourner (`host_lifecycle_once`).
+        L'horloge de la base fixe `sampled_ts` ; les horloges du mesh sont
+        synchronisées (NTP), et un écart ne fait que décaler la fenêtre d'un
+        relevé — le pair qui publie est sur le même hôte.
+        """
+        interval = float(getattr(self.cfg, "resource_interval", 0) or 0)
+        if interval <= 0 or getattr(self, "once", False):
+            return None
+        try:
+            reading = storage.of(db).hosts.latest(self.host)
+        except db_mod.DbError:
+            return None  # relevé illisible : la collecte tranche
+        sampled = (reading or {}).get("sampled_ts")
+        if sampled is None:
+            return None
+        if time.time() - float(sampled) < interval * RESOURCE_FRESH_FRACTION:
+            return reading
+        return None
+
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def resource_once(self) -> dict | None:
         """Relève et publie les ressources de l'hôte ; ne lève jamais.
@@ -16909,6 +16986,12 @@ class Runner:
         try:
             from .scoped_db import ScopedDb
             db = ScopedDb(self.cfg, family="runner.scoped.resource")
+            fresh = self._fresh_host_reading(db)
+            if fresh is not None:
+                # #9643 : un pair vient de publier ; on ne sérialise pas
+                # derrière lui sur le verrou de la porte d'hôte.
+                Runner.host_lifecycle_once(self, db)
+                return fresh
             gate = self.host_gate
             reading = resources_mod.collect(
                 self.cfg, db, policy=self.housekeeping_policy(),

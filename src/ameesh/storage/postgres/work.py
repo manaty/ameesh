@@ -3262,11 +3262,16 @@ class WorkItems(interface.WorkItems):
         names = sorted({str(name) for name in agents if name})
         if not names:
             return {}
+        # #5404/#9643 : la phase se lit dans la colonne quand le schéma est
+        # courant (`legacy_state_column`). `to_jsonb(work_items)` sérialisait
+        # chaque ligne assignée, corps compris : 11 ms par appel sur le hub,
+        # 25,4 M appels (279 ks de PostgreSQL, diagnostic #5764).
+        phase = "coalesce(%s, state)" % legacy_state_column(self.db, "work_items")
         rows = self.db.query(
-            f"SELECT assignee, bool_or(coalesce(to_jsonb(work_items)->>'legacy_state', state) <> 'promoted') AS open,"
-            f"       bool_or(coalesce(to_jsonb(work_items)->>'legacy_state', state) = 'promoted') AS promoted"
+            f"SELECT assignee, bool_or({phase} <> 'promoted') AS open,"
+            f"       bool_or({phase} = 'promoted') AS promoted"
             "  FROM work_items"
-            f" WHERE assignee IN (%s) AND coalesce(to_jsonb(work_items)->>'legacy_state', state) NOT IN ('merged', 'closed')"
+            f" WHERE assignee IN (%s) AND {phase} NOT IN ('merged', 'closed')"
             # #8191: a follow-up stays with its stopped agent (_release_agent); counting it would relock forever.
             "   AND type <> 'follow-up'"
             " GROUP BY assignee" % ", ".join(["%s"] * len(names)), tuple(names))
