@@ -136,7 +136,19 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
             self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives))
 
-    def test_unpushed_commits_archived_with_the_policy_kept_without(self):
+    def test_unpushed_commit_is_kept_until_offsite_backup_is_verified(self):
+        wt = self.dirty("lot-9642")
+        _write(os.path.join(wt, "local.txt"))
+        _git("add", "local.txt", cwd=wt)
+        _git("commit", "-q", "-m", "unpublished", cwd=wt)
+        _store, entries, plan = self.run_pass(wt, {9642: "merged"})
+        self.assertEqual(plan[0]["action"], "garde")
+        self.assertIn("off-host commit archive destination not configured", plan[0]["detail"])
+        self.assertTrue(os.path.isdir(wt))
+        self.assertFalse(any(row["action"] == "archived" for row in entries))
+
+    @mock.patch("ameesh.housekeeping_archive.require_offsite_commits", return_value=None)
+    def test_unpushed_commits_archived_with_the_policy_kept_without(self, _offsite_proof):
         """#4442 : la politique déclarée couvre aussi les commits absents de
         la forge (`HEAD.bundle`) ; sans elle, le worktree reste gardé."""
         wt = self.dirty("lot-9")

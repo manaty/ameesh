@@ -74,6 +74,17 @@ class ArchiveRefused(Exception):
     """The worktree cannot be archived whole: it is kept (the message says why)."""
 
 
+def require_offsite_commits(path: str, head: str) -> None:
+    """Require verified off-host preservation before deleting unpushed commits.
+
+    No destination is configured yet: callers must keep the worktree. A
+    future backend must refuse an unreadable head and verify the exact head at
+    an approved private destination before returning; a local bundle is not
+    such proof.
+    """
+    raise ArchiveRefused("off-host commit archive destination not configured")
+
+
 def root_of(state_dir: str, managed_dir: str) -> str:
     return os.path.join(state_dir, managed_dir, ARCHIVE_DIR)
 

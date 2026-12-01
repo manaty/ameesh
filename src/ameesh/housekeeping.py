@@ -2959,7 +2959,8 @@ def _git_copy_work(copy: str, entry: str, rules=()) -> str:
         return "%s has submodules" % copy
     if not st["clean"]:
         return "%s: %s" % (copy, st["reason"] or "uncommitted changes")
-    if not (st["pushed"] or st["integrated"]):
+    # Integration by squash or rebase does not preserve the original commit.
+    if not st["pushed"]:
         return "%s: HEAD %s on no remote branch" % (copy, st["head"][:12] or "?")
     # an ignored `.env` or dataset would go with the directory (relecture
     # cx1 sur ab2a2c8c, #2512) ; only regenerable build output is exempt
@@ -3002,7 +3003,7 @@ def tmp_git_work(path: str, rules=(), *,
                  allow=()) -> str:
     """#2493 (N2) : why a Git copy inside a temporary directory must be kept,
     empty when every copy is safe to recover: the saved-work guards of
-    `_git_copy_work` (clean, pushed or integrated, no ignored file outside
+    `_git_copy_work` (clean, pushed, no ignored file outside
     the build output, for a clone no local ref commit outside remote branches,
     stash, other linked worktree nor remote inside the directory, and no linked worktree
     whose common repository is inside it) and no process inside.
@@ -5191,6 +5192,20 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             plan.append(dict(base, action="attend",
                              detail="%s; %s" % (why, holder_detail)))
             continue
+        # #9642: a local bundle is not off-host preservation. An unreadable
+        # HEAD cannot establish whether commits would be lost either. Never
+        # start artifact or worktree removal without the external proof.
+        if broken or not st.get("head") or not st.get("pushed"):
+            from . import housekeeping_archive
+            try:
+                housekeeping_archive.require_offsite_commits(path, st.get("head") or "")
+            except housekeeping_archive.ArchiveRefused as exc:
+                detail = "%s; kept: %s" % (why, exc)
+                plan.append(dict(base, action="garde", detail=detail))
+                if not dry_run and (row["status"] != "kept" or row.get("detail") != detail):
+                    store.set_worktree_status(row["id"], "kept", detail)
+                    entries.append(dict(base, action="kept", detail=detail))
+                continue
         # #4442 : le statut `kept` (et son alerte) porte la raison NORMALISÉE,
         # sans le SHA ni le nombre de fichiers : un détail qui bouge d'un
         # passage à l'autre ne remet plus la grâce de 24 h à zéro, et

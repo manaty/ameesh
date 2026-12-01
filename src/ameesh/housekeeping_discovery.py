@@ -207,7 +207,13 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                         # (attribution, dry-run report, removal guards).
                         continue
                     elif kind == "plain":
-                        signal(path, "directory without a Git marker; never removed automatically")
+                        try:
+                            modified_ts = child.stat(follow_symlinks=False).st_mtime
+                        except OSError:
+                            signal(path, "directory metadata unreadable; kept")
+                        else:
+                            signal(path, "directory without a Git marker; never removed automatically",
+                                   modified_ts=modified_ts)
                     elif kind == "linked":
                         signal(path, "linked worktree not inspected in this pass; kept"
                                if inventory_only else

@@ -103,7 +103,8 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertEqual(storage.of(self.db).housekeeping.worktrees("pc")[0]["status"],
                          "removed")
 
-    def test_orphelin_non_pousse_bundle_puis_retrait(self):
+    @mock.patch("ameesh.housekeeping_archive.require_offsite_commits", return_value=None)
+    def test_orphelin_non_pousse_bundle_puis_retrait(self, _offsite_proof):
         """Un orphelin dont le seul travail est un commit non poussé part dans
         `HEAD.bundle` avant le retrait."""
         main = _repo(self.tmp)
@@ -138,7 +139,8 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
 
-    def test_orphelin_git_illisible_archive_opaque(self):
+    @mock.patch("ameesh.housekeeping_archive.require_offsite_commits", return_value=None)
+    def test_orphelin_git_illisible_archive_opaque(self, _offsite_proof):
         """#8516 : un `.git` dont le répertoire administratif a disparu ne
         répond plus. L'arbre entier (fichier suivi modifié + fichier non
         suivi) part dans `tree.tar.gz`, puis le worktree est retiré."""
@@ -217,7 +219,8 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
 
-    def test_git_imbrique_refuse_l_archive_opaque(self):
+    @mock.patch("ameesh.housekeeping_archive.require_offsite_commits", return_value=None)
+    def test_git_imbrique_refuse_l_archive_opaque(self, _offsite_proof):
         """B impl-11 : un dépôt autonome imbriqué garde ses objets et ses
         commits non poussés dans son `.git` ; l'archive opaque de ses seuls
         fichiers ne les restaurerait pas. Le retrait est refusé, le worktree

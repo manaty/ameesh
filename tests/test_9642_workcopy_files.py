@@ -40,3 +40,13 @@ class LooseFilesTest(unittest.TestCase):
                                             inventory_only=True)
             self.assertEqual(report["plan"][0]["path"], scratch)
             self.assertEqual(report["entries"], [])
+
+class CommitPreservationTest(unittest.TestCase):
+    def test_squash_integration_is_not_proof_the_original_commit_was_pushed(self):
+        from ameesh import housekeeping as hk
+        state = {"exists": True, "locked": False, "gitdir": "/repo/.git",
+                 "submodules": "", "clean": True, "pushed": False,
+                 "integrated": True, "head": "1234567890", "reason": ""}
+        with mock.patch.object(hk, "worktree_state", return_value=state):
+            reason = hk._git_copy_work("/work/copy", "/work", ())
+        self.assertIn("on no remote branch", reason)
