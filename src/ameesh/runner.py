@@ -1539,11 +1539,12 @@ class AgentWorker(threading.Thread):
         # L76 : aucun harnais ne survit au bail, pas même un résident entre
         # deux tours. Fermé ici plutôt qu'au `finally` du worker, qui ne vient
         # plus : le worker est garé, pas arrêté.
-        try:
-            self._close_resident("registry row missing")
-        except Exception as exc:  # noqa: BLE001 — le garage ne casse jamais
-            log_async("[%s] resident close failed while parking (%s)"
-                      % (self.name, exc))
+        if self.proc is None:
+            try:
+                self._close_resident("registry row missing")
+            except Exception as exc:  # noqa: BLE001 — le garage ne casse jamais
+                log_async("[%s] resident close failed while parking (%s)"
+                          % (self.name, exc))
 
     def _note_row_missing(self, ou: str, detail: str = "") -> None:
         """Diagnostic borné du worker garé : jamais une ligne par réessai."""
