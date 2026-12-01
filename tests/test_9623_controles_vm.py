@@ -63,6 +63,14 @@ class ControlesVmVmTest(unittest.TestCase):
         return subprocess.run(['git', '-C', str(self.repo), *args],
                               check=True, capture_output=True, text=True)
 
+    def commit(self, message, contenu,
+               source='deploy/vm-adapter/remote/checks/health.py'):
+        ecrire(self.repo / source, contenu)
+        self.git('add', '.')
+        self.git('-c', 'user.email=t@invalid', '-c', 'user.name=t',
+                 'commit', '-qm', message)
+        return self.git('rev-parse', 'HEAD').stdout.strip()
+
     def installer(self, contenu=None):
         """Copy the sources to their installed path (optionally overridden)."""
         for source, source_contenu in self.objets.items():
@@ -123,6 +131,11 @@ class ControlesVmVmTest(unittest.TestCase):
         self.assertEqual(data['lecture'], 'local')
         self.assertEqual({fiche['verdict'] for fiche in data['fichiers'].values()},
                          {'ok'})
+        # Une copie a jour ne rend aucun lot inactif (canon §5).
+        self.assertEqual(data['lots'], [])
+        self.assertTrue(data['lots_complets'])
+        self.assertTrue(all(fiche['lots'] == []
+                            for fiche in data['fichiers'].values()))
 
     def test_copie_ancienne_retard_et_detail(self):
         self.installer({'deploy/vm-adapter/remote/checks/health.py': b'health v1\n'})
@@ -140,6 +153,102 @@ class ControlesVmVmTest(unittest.TestCase):
         self.assertEqual(fiche['attendu'],
                          hashlib.sha256(b'health v2\n').hexdigest())
 
+    def test_copie_ancienne_nomme_les_lots_non_installes(self):
+        """#9623 (3) : le lot dont le correctif dort dans la copie ancienne est
+        nomme, avec le commit de la copie installee (rattachement lot/fichier)."""
+        base = self.sha
+        self.commit('#9577: corrige la sante', b'health v3\n')
+        sha = self.commit('#9600: suite de la sante', b'health v4\n')
+        self.installer({'deploy/vm-adapter/remote/checks/health.py': b'health v2\n'})
+        p, data = self.rapport('--repo', str(self.repo), '--sha', sha,
+                               '--hote', 'ameesh-agents-1',
+                               '--adapter', str(self.adapter), '--local')
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(data['verdict'], 'retard', data)
+        self.assertEqual(data['lots'], ['#9577', '#9600'])
+        self.assertTrue(data['lots_complets'], data)
+        fiche = data['fichiers'][str(self.adapter / 'checks/health.py')]
+        self.assertEqual(fiche['lots'], ['#9577', '#9600'])
+        self.assertEqual(fiche['commit_installe'], base)
+        # Les autres copies n'ont pas bouge : aucun lot ne leur est rattache.
+        self.assertEqual(data['fichiers'][str(self.adapter / 'remote/vm-remote.py')]['lots'],
+                         [])
+
+    def test_copie_absente_rattache_les_lots_de_l_historique(self):
+        """Une copie absente n'a pas de commit de reference : les lots de
+        l'historique scanne sont nommes, la liste reste bornee."""
+        self.commit('#9577: corrige la sante', b'health v3\n')
+        sha = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.installer()
+        (self.adapter / 'checks/health.py').unlink()
+        p, data = self.rapport('--repo', str(self.repo), '--sha', sha,
+                               '--hote', 'ameesh-agents-1',
+                               '--adapter', str(self.adapter), '--local')
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(data['verdict'], 'retard', data)
+        fiche = data['fichiers'][str(self.adapter / 'checks/health.py')]
+        self.assertEqual(fiche['verdict'], 'manquant')
+        self.assertEqual(fiche['lots'], ['#9577'])
+        self.assertIsNone(fiche['commit_installe'])
+        self.assertIn('#9577', data['lots'])
+
+    def test_un_lot_cite_dans_le_corps_n_est_pas_rattache(self):
+        """Le corps cite souvent un autre lot ou une revue ; seul le sujet
+        nomme le lot par convention."""
+        self.commit('correctif sans reference\n\nvoir #9999 pour le detail',
+                    b'health v3\n')
+        self.installer({'deploy/vm-adapter/remote/checks/health.py': b'health v2\n'})
+        p, data = self.rapport('--repo', str(self.repo), '--sha',
+                               self.git('rev-parse', 'HEAD').stdout.strip(),
+                               '--hote', 'ameesh-agents-1',
+                               '--adapter', str(self.adapter), '--local')
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(data['lots'], [])
+        # Le correctif n'est pas attribue : la liste se declare incomplete,
+        # donc aucun lot touchant ce fichier ne peut etre declare actif.
+        self.assertFalse(data['lots_complets'], data)
+        fiche = data['fichiers'][str(self.adapter / 'checks/health.py')]
+        self.assertEqual(fiche['commits_sans_lot'],
+                         [self.git('rev-parse', 'HEAD').stdout.strip()])
+
+    def test_seul_le_premier_lot_du_sujet_est_rattache(self):
+        """Un constat cite apres le lot (`#9582: correctif B (#49543)`) n'est
+        pas un lot : seul le premier `#N` du sujet nomme le lot."""
+        self.commit('#9582: correctif B de cx2 (#49543)', b'health v3\n')
+        self.installer({'deploy/vm-adapter/remote/checks/health.py': b'health v2\n'})
+        p, data = self.rapport('--repo', str(self.repo), '--sha',
+                               self.git('rev-parse', 'HEAD').stdout.strip(),
+                               '--hote', 'ameesh-agents-1',
+                               '--adapter', str(self.adapter), '--local')
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(data['lots'], ['#9582'])
+        self.assertTrue(data['lots_complets'], data)
+
+    def test_un_lot_aux_plusieurs_commits_est_nomme_une_fois(self):
+        self.commit('#9577: premier correctif', b'health v3\n')
+        self.commit('#9577: second correctif', b'health v4\n')
+        self.installer({'deploy/vm-adapter/remote/checks/health.py': b'health v2\n'})
+        p, data = self.rapport('--repo', str(self.repo), '--sha',
+                               self.git('rev-parse', 'HEAD').stdout.strip(),
+                               '--hote', 'ameesh-agents-1',
+                               '--adapter', str(self.adapter), '--local')
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(data['lots'], ['#9577'])
+
+    def test_historique_borne_marque_la_liste_incomplete(self):
+        self.mod.HISTORIQUE_MAX = 1
+        self.commit('#9577: premier', b'health v3\n')
+        sha = self.commit('#9600: second', b'health v4\n')
+        lots, baseline, sans_lot, complets = self.mod.lots_inactifs(
+            str(self.repo), sha, 'deploy/vm-adapter/remote/checks/health.py',
+            hashlib.sha256(b'health v2\n').hexdigest())
+        # Un seul commit scanne : la liste nomme ce qu'elle a lu et se declare
+        # bornee, jamais complete a tort.
+        self.assertEqual(lots, ['#9600'])
+        self.assertIsNone(baseline)
+        self.assertEqual(sans_lot, [])
+        self.assertFalse(complets)
+
     def test_adaptateur_absent_absent_et_non_bloquant(self):
         p, data = self.rapport('--repo', str(self.repo), '--sha', self.sha,
                                '--hote', 'ameesh-agents-1',
@@ -149,6 +258,10 @@ class ControlesVmVmTest(unittest.TestCase):
         self.assertIn('non installé', data['detail'])
         self.assertEqual({fiche['verdict'] for fiche in data['fichiers'].values()},
                          {'manquant'})
+        # Adaptateur jamais installe : aucun lot ne peut etre declare inactif
+        # par cette comparaison (le staging ne demande rien).
+        self.assertEqual(data['lots'], [])
+        self.assertTrue(data['lots_complets'])
 
     def test_source_disparue_laisse_la_copie_obsolete(self):
         """Un nom installe sans source dans la cible : la fiche le dit, sans

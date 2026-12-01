@@ -213,6 +213,7 @@ CONTROLES_VM_DIR=${CONTROLES_VM_DIR:-/opt/ameesh-vm-adapter}
 NOTIF_BUREAU=${NOTIF_BUREAU:-bureau}
 CONTROLES_VM_RETARD=()
 CONTROLES_VM_DETAILS=()
+CONTROLES_VM_LOTS=()
 LOTS_VERIF=${LOTS_VERIF:-}
 RAPPORTEURS_VERIF=${RAPPORTEURS_VERIF:-}
 #: ordre canonique du staging : VM d'abord, poste en dernier
@@ -1735,7 +1736,8 @@ for nom in "${HOTES[@]}"; do
   controles_json=$(controles_vm_hote "$nom") || true
   controles_verdict=""
   controles_detail=""
-  IFS=$'\t' read -r controles_verdict controles_detail < <(printf '%s' "$controles_json" | python3 -c '
+  controles_lots=""
+  IFS=$'\t' read -r controles_verdict controles_detail controles_lots < <(printf '%s' "$controles_json" | python3 -c '
 import json, sys
 try:
     data = json.loads(sys.stdin.read() or "{}")
@@ -1743,8 +1745,9 @@ except ValueError:
     data = {}
 if not isinstance(data, dict):
     data = {}
-print("%s\t%s" % (data.get("verdict") or "non-concluant",
-                  data.get("detail") or "rapport illisible"))
+print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
+                      data.get("detail") or "rapport illisible",
+                      ",".join(data.get("lots") or [])))
 ' 2>/dev/null) || true
   [ -n "$controles_verdict" ] || controles_verdict="non-concluant"
   [ -n "$controles_detail" ] || controles_detail="rapport illisible"
@@ -1753,6 +1756,12 @@ print("%s\t%s" % (data.get("verdict") or "non-concluant",
     retard)
       CONTROLES_VM_RETARD+=("$nom")
       CONTROLES_VM_DETAILS+=("$controles_detail")
+      if [ -n "$controles_lots" ]; then
+        # Newline: `read` renvoie 1 a EOF sans fin de ligne, et `set -e`
+        # arreterait la sequence juste apres l'installation.
+        IFS=, read -r -a _lots_hote < <(printf '%s\n' "$controles_lots")
+        CONTROLES_VM_LOTS+=("${_lots_hote[@]}")
+      fi
       echo "contrôles VM en retard sur $nom : $controles_detail" >&2 ;;
     non-concluant)
       echo "contrôles VM non concluants sur $nom : $controles_detail" >&2 ;;
@@ -1834,7 +1843,13 @@ if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ]; then
   for i in "${!CONTROLES_VM_RETARD[@]}"; do
     controles_texte+=$'\n'"- ${CONTROLES_VM_RETARD[$i]} : ${CONTROLES_VM_DETAILS[$i]}"
   done
-  controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; attestation staging."
+  controles_texte+=$'\n'"Tant que la copie root est en retard, aucun lot touchant ces fichiers n'est actif (canon §5)."
+  if [ "${#CONTROLES_VM_LOTS[@]}" -gt 0 ]; then
+    controles_lots_texte=$(printf '%s\n' "${CONTROLES_VM_LOTS[@]}" \
+      | sort -u | tr '\n' ' ')
+    controles_texte+=$'\n'"Lots dont le correctif reste inactif tant que la copie root n'est pas reposee (ne pas les declarer faits) : ${controles_lots_texte% }."
+  fi
+  controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
   controles_cle=$(printf '%s\n' "$SHA" "${CONTROLES_VM_DETAILS[@]}" | sha256sum | cut -d' ' -f1)
   notifier_a "$NOTIF_BUREAU" "staging : contrôles VM en retard ($SHA_TRAVE)" "$controles_texte" "controles-vm-$controles_cle"
   echo "contrôles VM en retard : demande envoyée à $NOTIF_BUREAU (${CONTROLES_VM_RETARD[*]})" >&2

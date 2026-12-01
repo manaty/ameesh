@@ -983,6 +983,43 @@ class StagingTest(unittest.TestCase):
                         self.calls())
         self.assertIn('contrôles VM en retard', p.stderr)
 
+    def test_controles_vm_en_retard_nomme_les_lots_non_actifs(self):
+        """#9623 (3) : la demande au bureau nomme les lots dont le correctif
+        reste dans la copie root ancienne, pour qu'ils ne soient pas declares
+        faits tant qu'elle n'est pas reposee (canon §5)."""
+        self.installer_controles()
+        # Un lot suivant a change health.py apres le commit dont la copie
+        # root est posee : son correctif dort dans l'ancienne copie.
+        (self.repo / 'deploy/vm-adapter/remote/checks/health.py').write_text(
+            'health corrige\n')
+        run = ['git', '-C', str(self.repo)]
+        env = self.git_env()
+        subprocess.run(run + ['add', '.'], check=True, capture_output=True, env=env)
+        subprocess.run(run + ['-c', 'user.email=t@invalid', '-c', 'user.name=t',
+                              'commit', '-qm', '#9577: corrige la sante'],
+                       check=True, capture_output=True, env=env)
+        subprocess.run(run + ['update-ref', 'refs/remotes/origin/main', 'HEAD'],
+                       check=True, capture_output=True, env=env)
+        self.sha = subprocess.run(run + ['rev-parse', 'HEAD'], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        demandes = [l for l in self.calls()
+                    if l.startswith('venv-python - bureau ')]
+        self.assertEqual(len(demandes), 1, self.calls())
+        # Le corps du courrier est multiligne : le lire apres sa premiere ligne.
+        journal = (self.state / 'calls.log').read_text()
+        corps = journal[journal.index(demandes[0]):]
+        self.assertIn('#9577', corps)
+        self.assertIn('ne pas les declarer faits', corps)
+        # La trace porte le rapport complet, donc le rattachement par fichier.
+        trace = [t for t in self.traces()
+                 if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'controles-vm'][0]
+        fiche = trace['rapport']['fichiers'][str(self.controles / 'checks/health.py')]
+        self.assertEqual(fiche['lots'], ['#9577'])
+        self.assertIsNotNone(fiche['commit_installe'])
+
     def test_controles_vm_illisibles_non_concluants_sans_demande(self):
         self.installer_controles()
         (self.state / 'scenario').write_text('ko=controles-vm\n')

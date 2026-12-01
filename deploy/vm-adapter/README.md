@@ -485,8 +485,16 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    (`checks/health.py`, `checks/venv-processus.py`, `remote/vm-remote.py`) au
    commit que le staging déploie : chaque hôte porte une trace `controles-vm`,
    l'attestation partagée et son courrier reprennent le verdict, et un
-   `retard` envoie une demande idempotente au bureau. Un `retard` n'arrête pas
-   le staging et ne retient pas l'activation (canon §3) : le geste root reste
+   `retard` envoie une demande idempotente au bureau. L'outil remonte
+   l'historique du fichier jusqu'au commit dont le contenu est installé : il
+   nomme les lots dont le correctif livré n'est pas sous `/opt`, avec leurs
+   hôtes et fichiers. Ces lots ne sont **pas actifs** tant que la copie root
+   n'est pas reposée (canon §5) : l'attestation et le courrier le disent, et
+   l'alerte `vm_checks_stale` les nomme. Si un correctif non installé ne nomme
+   aucun lot (ou si l'historique est borné), la liste est dite incomplète et
+   aucun lot touchant ces fichiers ne peut être déclaré actif. Un `retard`
+   n'arrête pas le staging
+   et ne retient pas l'activation de l'hôte (canon §3) ; le geste root reste
    celui du bureau, qui repose les fichiers depuis le commit fusionné puis
    vérifie le reçu de santé.
 3. Créer uniquement `/var/lib/ameesh-vm-remote` sous le compte VM, 0700.

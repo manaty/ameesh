@@ -86,13 +86,24 @@ def evenement(hote, etape, verdict='ok', detail=None, ts=TS, sha=SHA,
     return ligne
 
 
+def fichier_controles(lots, chemin='/opt/ameesh-vm-adapter/checks/health.py'):
+    """Fiche d'un fichier root en retard, avec les lots rattaches (canon §5)."""
+    return {chemin: {'source': 'deploy/vm-adapter/remote/checks/health.py',
+                     'attendu': 'd' * 64, 'installe': 'c' * 64,
+                     'verdict': 'retard', 'commit_installe': 'b' * 40,
+                     'lots': list(lots), 'lots_complets': True}}
+
+
 def rapport_controles(hote, verdict='ok', fichiers=None):
     """Rapport JSON de controles-vm.py tel que staging.sh le journalise."""
+    fichiers = fichiers or {}
+    lots = sorted({lot for fiche in fichiers.values()
+                   for lot in fiche.get('lots') or ()})
     return {'schema': 'ameesh-controles-vm/1', 'hote': hote, 'sha': SHA,
             'adapter': '/opt/ameesh-vm-adapter', 'verdict': verdict,
             'detail': 'contrôles VM en retard: /opt/ameesh-vm-adapter/checks/health.py'
                       if verdict == 'retard' else '',
-            'fichiers': fichiers or {}}
+            'fichiers': fichiers, 'lots': lots, 'lots_complets': True}
 
 
 def journal_complet():
@@ -107,16 +118,21 @@ def journal_complet():
     return out
 
 
-def journal_controles_vm(verdicts=None):
-    """Sequence complete, avec la trace #9623 apres chaque installation."""
+def journal_controles_vm(verdicts=None, fichiers=None):
+    """Sequence complete, avec la trace #9623 apres chaque installation.
+
+    `fichiers` associe un hote a la fiche de ses fichiers root en retard.
+    """
     out = []
     verdicts = verdicts or {}
+    fichiers = fichiers or {}
     for hote in HOTES:
         verdict = verdicts.get(hote, 'ok')
+        rapport = rapport_controles(hote, verdict,
+                                    fichiers.get(hote) if verdict == 'retard' else None)
         out.append(evenement(hote, 'installer', detail='installe %s' % SHA[:9]))
         out.append(evenement(hote, 'controles-vm', verdict=verdict,
-                             detail=rapport_controles(hote, verdict)['detail'],
-                             rapport=rapport_controles(hote, verdict)))
+                             detail=rapport['detail'], rapport=rapport))
         out.append(evenement(hote, 'redemarrer'))
         out.append(evenement(hote, 'controler'))
         out.append(evenement(hote, 'sante', detail=detail_sonde(hote)))
@@ -425,6 +441,44 @@ class ActifTest(unittest.TestCase):
         self.assertNotIn('controles_vm', self.enregistre.call_args.args[0])
         self.assertNotIn('Contrôles VM', self.envois[0]['corps'])
 
+    def test_controles_vm_rattache_chaque_lot_a_ses_hotes_et_fichiers(self):
+        """#9623 (3) : un lot dont le correctif est dans la copie ancienne n'est
+        pas actif ; la preuve porte le lien lot/hote/fichier et le courrier le
+        dit sans retenir l'activation de l'hote (canon §3, §5)."""
+        self.ecrire(journal_controles_vm(
+            {'ameesh-agents-1': 'retard', 'ameesh-agents-2': 'retard'},
+            {'ameesh-agents-1': fichier_controles(['#9577']),
+             'ameesh-agents-2': fichier_controles(['#9577', '#9600'])}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '9577',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        controles = attestation['controles_vm']
+        chemin = '/opt/ameesh-vm-adapter/checks/health.py'
+        self.assertEqual(controles['lots'], ['#9577', '#9600'])
+        self.assertEqual(controles['lots_inactifs'], [
+            {'lot': '#9577',
+             'hotes': ['ameesh-agents-1', 'ameesh-agents-2'],
+             'fichiers': [chemin]},
+            {'lot': '#9600', 'hotes': ['ameesh-agents-2'],
+             'fichiers': [chemin]},
+        ])
+        self.assertTrue(controles['lots_complets'])
+        # L'hote reste actif : c'est le lot qui n'est pas actif tant que la
+        # copie root n'est pas reposee.
+        self.assertEqual(attestation['hotes']['ameesh-agents-1']['actif'], SHA)
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['controles_vm'], controles)
+        corps = self.envois[0]['corps']
+        self.assertIn('Lots NON actifs', corps)
+        self.assertIn('#9577', corps)
+        self.assertIn('#9600', corps)
+        self.assertIn(chemin, corps)
+        self.assertIn('ne pas les declarer faits', corps)
+        # Le lot deploye par ce staging est nomme non actif dans la liste des
+        # lots concernes, pas seulement dans le paragraphe des controles.
+        self.assertIn('Lots concernes : #9577 ; NON actifs', corps)
+
     def test_controles_vm_agrege_les_verdicts_et_borne_aux_hotes_prouves(self):
         self.assertIsNone(self.actif.controles_vm([]))
         evenements = [
@@ -436,6 +490,8 @@ class ActifTest(unittest.TestCase):
         agregat = self.actif.controles_vm(evenements, {'a', 'b', 'c'})
         self.assertEqual(sorted(agregat['hotes']), ['a', 'b', 'c'])
         self.assertEqual(agregat['verdict'], 'retard')
+        self.assertEqual(agregat['lots'], [])
+        self.assertEqual(agregat['lots_inactifs'], [])
         self.assertEqual(agregat['hotes']['c']['verdict'], 'non-concluant')
         self.assertEqual(self.actif.controles_vm(evenements, {'b'})['verdict'],
                          'absent')

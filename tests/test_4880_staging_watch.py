@@ -44,20 +44,42 @@ class VmChecksTest(unittest.TestCase):
 
     def test_retard_leve_une_alerte_par_hote_concerne(self):
         hotes = {
-            'ameesh-agents-1': {'verdict': 'retard',
-                                'detail': 'health.py: retard (installé c9deda1d, attendu d91d96e7)'},
+            'ameesh-agents-1': {
+                'verdict': 'retard',
+                'detail': 'health.py: retard (installé c9deda1d, attendu d91d96e7)',
+                'lots': ['#9577'],
+                'fichiers': {
+                    '/opt/ameesh-vm-adapter/checks/health.py': {
+                        'verdict': 'retard', 'lots': ['#9577', '#9600']}}},
             'ameesh-agents-2': {'verdict': 'ok', 'detail': ''},
         }
+        lien = [{'lot': '#9577', 'hotes': ['ameesh-agents-1'],
+                 'fichiers': ['/opt/ameesh-vm-adapter/checks/health.py']}]
         found = staging_watch.vm_checks_findings(
-            [attestation_row(4, {'verdict': 'retard', 'hotes': hotes})])
+            [attestation_row(4, {'verdict': 'retard', 'hotes': hotes,
+                                 'lots_inactifs': lien, 'lots_complets': True})])
         self.assertEqual(len(found), 1)
         alerte = found[0]
         self.assertEqual(alerte['type'], 'vm_checks_stale')
         self.assertEqual(alerte['hosts'], ['ameesh-agents-1'])
+        self.assertEqual(alerte['lots'], ['#9577', '#9600'])
+        self.assertEqual(alerte['lots_inactifs'], lien)
         self.assertIn('health.py', alerte['detail'])
+        self.assertIn('#9577', alerte['detail'])
+        self.assertIn('#9600', alerte['detail'])
+        self.assertIn('No lot touching these files is active', alerte['detail'])
+        self.assertIn('canon §5', alerte['detail'])
         self.assertIn('b' * 12, alerte['detail'])
         self.assertIn('Bureau', alerte['detail'])
         self.assertIn('not withheld', alerte['detail'])
+
+    def test_liste_bornee_est_dite_dans_l_alerte(self):
+        hotes = {'ameesh-agents-1': {'verdict': 'retard', 'lots': ['#9577']}}
+        found = staging_watch.vm_checks_findings(
+            [attestation_row(4, {'verdict': 'retard', 'hotes': hotes,
+                                 'lots_complets': False})])
+        self.assertEqual(found[0]['lots'], ['#9577'])
+        self.assertIn('incomplete', found[0]['detail'])
 
     def test_ok_absent_et_sans_champ_ne_levent_rien(self):
         self.assertEqual(staging_watch.vm_checks_findings(
