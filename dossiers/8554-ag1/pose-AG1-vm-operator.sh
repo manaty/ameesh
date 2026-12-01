@@ -48,7 +48,7 @@ MV=${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh}   # chemin s
 E=/etc/ameesh-vm-adapter
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|hub-pare-feu|bg-hub|releve-hub|hub|hub-pg-hba}; shift || true
+PARTIE=${1:?partie : releve|cle|ag1|passfile-de-ag3|bg|hub-pare-feu|bg-hub|releve-hub|hub|hub-enveloppeur|hub-pg-hba}; shift || true
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
 trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG1-vm-operator.sh --dry-run puis --apply" >&2' ERR
@@ -519,13 +519,26 @@ echo "(relevé hub seul, aucun effet)"
 EOS
 ;;
 # ---------------------------------------------------------------------------------------------------
+hub-enveloppeur)   # v3.16 : remplace SEULEMENT /usr/local/sbin/ameesh-mode-veille posé en v3.15 (AMEESH_REPLICATION_NOM).
+RH "$MV" "${TS_HUB:?TS_HUB de la pose hub}" "$APPLY" <<'EOS'
+set -euo pipefail; MV=$1; OPS=/root/ameesh-operator-8554-HUB-$2; APPLY=$3; W=/usr/local/sbin/ameesh-mode-veille
+[ -d "$OPS" ] && [ -f "$W" ] || { echo "pose hub $OPS ou $W absente"; exit 1; }
+grep -q 'AMEESH_REPLICATION_NOM=' "$W" && { echo "enveloppeur déjà corrigé"; exit 1; }
+grep -qx 'manaty-mesh-1 .*primaire.*' <(sed -E 's/[[:space:]]+/ /g' "$(dirname "$MV")/noeuds.conf") || { echo "manaty-mesh-1 non primaire dans noeuds.conf"; exit 1; }
+N=$(sed 's/^export AMEESH_REPLICATION_ATTENTE_TOURS=40 AMEESH_REPLICATION_ATTENTE_REVEIL=40$/& AMEESH_REPLICATION_NOM=manaty-mesh-1/' "$W")
+[ "$(diff <(cat "$W") <(printf '%s\n' "$N") | grep -c '^[<>]')" = 2 ] || { echo "modification inattendue de l'enveloppeur"; exit 1; }
+if [ "$APPLY" != 1 ]; then diff <(cat "$W") <(printf '%s\n' "$N") || true; echo "(à blanc)"; exit 0; fi
+cp -p "$W" "$OPS/ameesh-mode-veille.avant-v316"; printf '%s\n' "$N" > "$OPS/ameesh-mode-veille.v316"; bash -n "$OPS/ameesh-mode-veille.v316"
+install -m 755 -o root -g root "$OPS/ameesh-mode-veille.v316" "$W"; echo "enveloppeur v3.16 posé (avant : $OPS/ameesh-mode-veille.avant-v316)"
+EOS
+;;
 hub)      # Gestes root HUB H1-H5 : enveloppeur mode-veille + compte vm-veille à clé forcée (README vm-adapter
           # « Mode veille de la base » : contrôleur ≠ hub → commande SSH forcée ; sudoers à deux argv).
 [ -f "$CLE_HUB.pub" ] || stop "clé publique hub_vm-veille absente : partie cle d'abord"
 HPUB=$(awk '{print $2}' "$CLE_HUB.pub"); [[ $HPUB =~ ^[A-Za-z0-9+/]+=*$ ]] && [ "$(awk '{print $1}' "$CLE_HUB.pub")" = ssh-ed25519 ] || stop "clé hub illisible"
 FROM_BG=${FROM_BG:?FROM_BG = adresse source de BG vue par le hub (relevé E14, ex. 10.77.0.6)}
-RH "$MV" "$VLOGIN" <<'EOS' || stop "préalables hub"
-set -euo pipefail; MV=$1; L=$2
+RH "$MV" "$VLOGIN" "${SHA_8557:-}" <<'EOS' || stop "préalables hub"
+set -euo pipefail; MV=$1; L=$2; SHA_8557=$3   # v3.16 : SHA_8557 transmis (absent du shell distant en v3.15)
 [ "$(runuser -u postgres -- psql -XAt -c 'select pg_is_in_recovery()')" = f ] || { echo "ce nœud n'est pas primaire : STOP (jamais #7314)"; exit 1; }
 [ "$(stat -c '%F %U' "$MV")" = "regular file root" ] && [ $(( 0$(stat -c '%a' "$MV") & 022 )) -eq 0 ] || { echo "$MV absent ou inscriptible"; exit 1; }
 "$MV" etat | grep -qx 'mode=actif' || { echo "mode veille non « actif »"; exit 1; }
@@ -558,7 +571,7 @@ cat > "$OPS/ameesh-mode-veille" <<SH
 # #8554 / #8557 : argv exacts « entrer ameesh-agents-1 » et « sortir ameesh-agents-1 » seulement.
 set -euo pipefail
 [ \$# -eq 2 ] && [ "\$2" = ameesh-agents-1 ] || exit 2
-export AMEESH_REPLICATION_ATTENTE_TOURS=40 AMEESH_REPLICATION_ATTENTE_REVEIL=40
+export AMEESH_REPLICATION_ATTENTE_TOURS=40 AMEESH_REPLICATION_ATTENTE_REVEIL=40 AMEESH_REPLICATION_NOM=manaty-mesh-1  # v3.16 : hostname ameesh-mesh-manaty ≠ noeuds.conf
 case \$1 in
   entrer) exec $MV entrer --pour ameesh-agents-1 --raison "vm-adapter #8029 #8554" ;;
   sortir) exec $MV sortir --raison "vm-adapter #8029 #8554" ;;
