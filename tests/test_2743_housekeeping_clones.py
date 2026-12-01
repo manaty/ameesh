@@ -93,6 +93,15 @@ class CloneReapTest(PgTestCase):
         self.assertIn("#999999 unknown", row["detail"])
         self.assertTrue(os.path.isdir(path))
 
+    def test_unattributed_clone_still_reports_git_inventory(self):
+        path = self.clone("scratch")
+        row = self.plan_for(path)
+        self.assertEqual(row["action"], "garde")
+        self.assertTrue(row["data"]["git_complete"])
+        self.assertEqual(row["data"]["head"], _git("rev-parse", "HEAD", cwd=path).strip())
+        self.assertEqual(row["data"]["unpushed_commits"], [])
+        self.assertIsNotNone(row["modified_ts"])
+
 
     def test_dependency_proof_does_not_depend_on_the_candidate_bound(self):
         _sans_processus(self)
