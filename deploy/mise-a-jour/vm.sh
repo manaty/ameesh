@@ -539,6 +539,39 @@ statut() {  # #4358 : « illisible » plutôt qu'une trace JSONDecodeError
 pause_de_json() {  # stdin : show JSON → « budget », « sommeil », « opérateur » ou vide
   python3 "$ICI/pause-type.py"
 }
+# #9645 : un hôte en retrait (draining, ou returning prises fermées) ne peut
+# ouvrir aucun tour : ses agents n'ont donc pas de bail à reprendre, et son
+# contrôle de préflight ne doit pas échouer sur cette absence. Le prédicat est
+# celui de `begin_turn` (`ameesh_agent_claims_open`, 0417/0552), lu sur la base
+# du mesh ; la tolérance ne vaut que pour un retrait volontaire (`draining` ou
+# `returning`), jamais pour un hôte `lost` ni pour une simple fermeture de
+# fence. Une lecture impossible (base, fonction absente sur un schéma
+# antérieur) ne conclut rien et laisse la règle stricte du bail s'appliquer.
+# 0 = prises fermées.
+prises_fermees_agents() {  # persona
+  local etat
+  etat=$(python_agents -c 'import sys
+from ameesh import config, db
+conn = db.connect(config.load())
+try:
+    ligne = conn.query(
+        "SELECT h.mode AS mode, ameesh_agent_claims_open(h.host, %s) AS ouvert"
+        " FROM host_lifecycle h WHERE h.host = %s",
+        (sys.argv[2], sys.argv[1]))
+    if not ligne:
+        raise SystemExit(3)
+    mode, ouvert = ligne[0].get("mode"), ligne[0].get("ouvert")
+    if mode not in ("draining", "returning") or not isinstance(ouvert, bool):
+        raise SystemExit(3)
+    print("fermees" if not ouvert else "ouvertes")
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(3)
+finally:
+    conn.close()' "$HOTE_AGENTS" "$1") || return 1
+  [ "$etat" = fermees ]
+}
 heure_base() {
   if [ "$MODE" = agents ]; then
     python_agents -c 'from ameesh import config,db
@@ -2247,6 +2280,12 @@ controler_agents() {
       # vivant ailleurs convient.
       if detail=$(role_elu_repris_ailleurs "$p" 0); then
         echo "WARNING $p: $detail — preuve locale non concluante (sans retour)"
+      elif prises_fermees_agents "$p"; then
+        # #9645 : hôte retiré du service (draining, ou returning prises
+        # fermées) : aucun tour ne peut s'ouvrir, donc aucun bail à reprendre.
+        # L'unité et le venv vivant sont prouvés plus haut ; le préflight d'un
+        # hôte drainé au repos ne doit pas échouer sur cette seule absence.
+        echo "WARNING $p: preuve de bail non applicable : prises de $HOTE_AGENTS fermées (retrait en cours) — aucun tour possible, venv prouvé (sans retour)"
       else
         echec_agent "$p" "bail absent, étranger ou expiré, ou preuve illisible"; echec=1
       fi

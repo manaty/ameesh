@@ -62,6 +62,15 @@ import time
 
 VERBS = ('quiesce', 'halt', 'halted', 'health', 'reconcile')
 WAIT = 75  # ameesh.host_release.ADAPTER_WAIT_CODE, EX_TEMPFAIL
+#: #9645: the previous-boot proof used to run after the slow doctor, inside
+#: the same 9 s, and was never launched (`left() <= 0` -> 'unstarted' ->
+#: transport -> WAIT). It owns this slice of the same total and runs before
+#: the checks; measured at 1.5 s by hand (bureau #241110).
+PREVIOUS_BOOT_BUDGET_S = 2.5
+#: #9645: a stage that keeps missing its slice is a named ko after this many
+#: returns, so a wait cannot repeat without end. Progress between attempts is
+#: durable (`Commande.progress`); a 255 or a pending receipt never counts.
+MAX_STAGE_TRIES = 3
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 OUTPUT = 65536
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
@@ -86,13 +95,13 @@ ANSWERED = ('Permission denied', 'Host key verification failed',
 #: #8072: the only words and values of the health line (`Commande.said`).
 REPORT = {'stage': ('control', 'admission', 'launched', 'receipt', 'checks',
                     'previous-boot', 'done'),
-          'answer': ('ok', 'transport', 'failed'),
+          'answer': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
           'verdict': ('ok', 'ko', 'pending'),
           'delivered': ('true', 'false', 'absent'),
           'acknowledged': ('true', 'false', 'absent'),
           'turn_ended': ('true', 'false', 'absent'),
-          'checks': ('ok', 'transport', 'failed'),
-          'previous_boot': ('ok', 'transport', 'failed')}
+          'checks': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
+          'previous_boot': ('ok', 'transport', 'failed', 'unstarted', 'timeout')}
 
 
 class Refus(ValueError):
@@ -245,11 +254,25 @@ class Commande:
     def __init__(self, cible, *, natif, runner=run, clock=time.monotonic):
         self.t, self.natif, self.runner, self.clock = cible, natif, runner, clock
         self.deadline = clock() + cible['budget_s']
+        self.stage_deadline = None
         self.state = Path(cible['state_dir'])
 
     # -- transport -----------------------------------------------------------
     def left(self):
-        return self.deadline - self.clock()
+        left = self.deadline - self.clock()
+        if self.stage_deadline is not None:
+            left = min(left, self.stage_deadline - self.clock())
+        return left
+
+    def stage_budget(self, seconds=None):
+        """Bound one stage inside the command's budget (None: no stage bound).
+
+        #9645: every stage of a return owns a slice of the same total, so a
+        slow stage cannot leave the next one unstarted. A stage that cannot
+        start or answer inside its slice is a named ko (see `ssh`), never an
+        endless transport wait.
+        """
+        self.stage_deadline = None if seconds is None else self.clock() + seconds
 
     def ssh(self, remote, *, capture=False, alive=False):
         s = self.t['ssh']
@@ -267,20 +290,55 @@ class Commande:
                 '--', s['destination'], shlex.join(remote)]
         if self.left() <= 0:
             return 'unstarted', b'', b''  # never read as a silent VM
-        return self.runner(argv, self.left(), capture=capture or alive)
+        code, out, err = self.runner(argv, self.left(), capture=capture or alive)
+        if code is None and self.stage_deadline is not None:
+            # #9645: the stage had its own slice and did not answer inside it.
+            # Retrying the same slice would wait forever, so name the ko.
+            return 'timeout', out, err
+        return code, out, err
 
     def checks(self, key):
         """Every remote argv of `key` answers 0, in order, within the budget."""
         return self.outcome(key) == 'ok'
 
     def outcome(self, key):
-        """'ok', 'transport' (no answer: bound reached, ssh not started, ssh's
-        own 255) or 'failed' (a remote command answered non-zero). Stops at
-        the first argv that is not 'ok'; `self.step` is its 1-based rank."""
+        """'ok', 'transport' (ssh's own 255), 'unstarted'/'timeout' (the
+        stage could not start or did not answer inside its slice) or 'failed'
+        (a remote command answered non-zero). Stops at the first argv that is
+        not 'ok'; `self.step` is its 1-based rank."""
         for rank, argv in enumerate(self.t['remote'][key], 1):
             self.step = rank
+            # #9645: each remote check owns the remaining budget, so a slow
+            # one is a named ko instead of starving the next behind a wait.
+            self.stage_budget(max(0.0, self.left()))
             verdict = transport(self.ssh(argv)[0])
+            self.stage_budget(None)
             if verdict != 'ok':
+                return verdict
+        return 'ok'
+
+    def health_checks(self, progress):
+        """Replay the whole health suite on each attempt, in order.
+
+        #9645: a check that passed on an earlier tick is not a proof for this
+        one — the guest may have changed while a later check was running (a
+        runner stopping during a slow doctor). The suite is replayed from
+        zero every tick, so the ready is backed by a single fresh pass; only
+        the receipt is durable. Each check owns the remaining budget.
+        """
+        checks = self.t['remote']['health']
+        for index, command in enumerate(checks, 1):
+            self.step = index
+            self.stage_budget(max(0.0, self.left()))
+            verdict = transport(self.ssh(command)[0])
+            self.stage_budget(None)
+            if verdict != 'ok':
+                if verdict in ('unstarted', 'timeout'):
+                    if progress['stage'] == 'check':
+                        progress['tries'] += 1
+                    else:
+                        progress.update(stage='check', tries=1)
+                    self.save('checks', progress)
                 return verdict
         return 'ok'
 
@@ -338,6 +396,24 @@ class Commande:
             os.fsync(directory)
         finally:
             os.close(directory)
+
+    def progress(self, launch):
+        """#9645: the durable progress of this very launch's return.
+
+        The return is retried tick after tick with the same probe. The receipt
+        is kept once proven (an immutable fact of the launch), and the misses
+        are counted so a wait is bounded; the health suite itself is replayed
+        every tick and never trusted from a previous one. A new launch (nonce,
+        generation, epoch) starts from zero; anything unreadable is also zero,
+        never trusted.
+        """
+        key = {k: launch[k] for k in FIELDS}
+        value = self.load('checks')
+        if (not isinstance(value, dict) or {k: value.get(k) for k in key} != key
+                or type(value.get('tries')) is not int or value['tries'] < 0
+                or type(value.get('receipt')) is not bool):
+            value = dict(key, stage=None, tries=0, receipt=False)
+        return value
 
     def exclusive(self):
         """The operator lock of this VM, held by the caller until it closes
@@ -433,39 +509,91 @@ class Commande:
             # lost answer or a crash never launches a second probe turn.
             launch = dict(key, nonce=secrets.token_hex(16), launched_at=self.natif.now())
             self.save('probe', launch)
+            self.drop('checks')  # a new launch starts its health checks from zero
             self.launch = launch
             self.note(stage='launched')
             self.ssh(self.substituted(self.t['remote']['probe_start'], launch))
             return WAIT
         self.launch = launch
+        progress = self.progress(launch)
         self.note(stage='receipt')
-        code, out, _err = self.ssh(self.substituted(self.t['remote']['probe_receipt'], launch),
-                                   capture=True)
-        self.note(answer=transport(code))
-        verdict = receipt(out, launch) if code == 0 else 'pending'
-        self.note(verdict=verdict, **(receipt_flags(out, launch) if code == 0 else {}))
-        if verdict != 'ok':
-            return WAIT if verdict == 'pending' else 1
-        # Transport unavailable is a wait (bounded by health_deadline_s), a
-        # remote check that answers non-zero is a real health failure.
-        self.note(stage='checks')
-        verdict = self.outcome('health')
-        self.note(checks=verdict, **({'step': self.step} if verdict != 'ok' else {}))
-        if verdict != 'ok':
-            return WAIT if verdict == 'transport' else 1
+        if not progress['receipt']:
+            # #9645: the receipt reserves the previous-boot slice, so a slow
+            # receipt cannot leave the one-time proof unstarted. Once this
+            # very launch's receipt is proven, the next tick skips the read:
+            # a receipt is durable for its nonce, and the budget goes to the
+            # stages that are not done yet.
+            self.stage_budget(max(1.0, self.t['budget_s'] - PREVIOUS_BOOT_BUDGET_S))
+            code, out, _err = self.ssh(self.substituted(self.t['remote']['probe_receipt'], launch),
+                                       capture=True)
+            self.stage_budget(None)
+            answer = transport(code)
+            self.note(answer=answer)
+            if answer in ('unstarted', 'timeout'):
+                if progress['stage'] == 'receipt':
+                    progress['tries'] += 1
+                else:
+                    progress.update(stage='receipt', tries=1)
+                self.save('checks', progress)
+                return 1 if progress['tries'] >= MAX_STAGE_TRIES else WAIT
+            if progress['stage'] == 'receipt':
+                progress.update(stage=None, tries=0)
+                self.save('checks', progress)
+            verdict = receipt(out, launch) if code == 0 else 'pending'
+            self.note(verdict=verdict, **(receipt_flags(out, launch) if code == 0 else {}))
+            if verdict != 'ok':
+                return WAIT if verdict == 'pending' else 1
+            progress.update(receipt=True, stage=None, tries=0)
+            self.save('checks', progress)
         if self.load('halt') is not None:
+            # #9645: the halt's previous-boot proof is a one-time, independent
+            # stage. It owns a slice of the budget, taken before the slow
+            # health checks; a slice that keeps expiring is a named ko after
+            # MAX_STAGE_TRIES, never an endless transport wait. Once it
+            # passes, the marker is dropped: a retry of the checks then gets
+            # the whole remaining budget and resumes where it stopped.
+            self.stage_budget(min(PREVIOUS_BOOT_BUDGET_S, self.t['budget_s']))
             self.note(stage='previous-boot')
             code, out, _err = self.ssh(self.t['remote']['previous_boot'], capture=True)
-            if transport(code) == 'transport':
+            self.stage_budget(None)
+            verdict = transport(code)
+            if verdict in ('unstarted', 'timeout'):
+                if progress['stage'] == 'previous-boot':
+                    progress['tries'] += 1
+                else:
+                    progress.update(stage='previous-boot', tries=1)
+                self.save('checks', progress)
+                self.note(previous_boot=verdict)
+                return 1 if progress['tries'] >= MAX_STAGE_TRIES else WAIT
+            if verdict == 'transport':
                 self.note(previous_boot='transport')
                 return WAIT
+            if verdict == 'failed':
+                self.note(previous_boot='failed')
+                return 1
             lines = [l for l in out.decode('utf-8', 'replace').splitlines() if l.strip()]
-            if (code != 0 or len(out) > OUTPUT or not lines
-                    or not re.fullmatch(self.t['previous_boot_end'], lines[-1].strip())):
+            if len(out) > OUTPUT or not lines \
+                    or not re.fullmatch(self.t['previous_boot_end'], lines[-1].strip()):
                 self.note(previous_boot='failed')
                 return 1
             self.note(previous_boot='ok')
             self.drop('halt')
+            progress.update(stage=None, tries=0)
+            self.save('checks', progress)
+        # #9645: ssh's own 255 is a wait (bounded by health_deadline_s), but a
+        # check that could not start or answer inside its slice is counted;
+        # after MAX_STAGE_TRIES it is a named ko. Progress already recorded
+        # for this launch is kept, so the next tick resumes there.
+        self.note(stage='checks')
+        verdict = self.health_checks(progress)
+        self.note(checks=verdict, **({'step': self.step} if verdict != 'ok' else {}))
+        if verdict == 'transport':
+            return WAIT
+        if verdict in ('unstarted', 'timeout'):
+            return 1 if progress['tries'] >= MAX_STAGE_TRIES else WAIT
+        if verdict != 'ok':
+            return 1
+        self.drop('checks')
         self.note(stage='done')
         return 0
 
@@ -477,11 +605,15 @@ class Commande:
 
 
 def transport(code):
-    """ssh's own 255, a bound reached (None) or no ssh at all ('unstarted')
-    say nothing about the guest; only a remote answer is a verdict."""
+    """The stage verdict: 'ok'; ssh's own 255 says nothing about the guest and
+    stays a wait ('transport'); 'unstarted' (no time to launch) and 'timeout'
+    (its slice expired) are local budget answers, named as such; a remote
+    non-zero is 'failed'."""
     if code == 0:
         return 'ok'
-    return 'transport' if code in (None, 'unstarted', 255) else 'failed'
+    if code in ('unstarted', 'timeout'):
+        return code
+    return 'transport' if code in (None, 255) else 'failed'
 
 
 def _receipt_of(raw, launch):
@@ -524,7 +656,7 @@ def receipt(raw, launch):
     return 'pending'
 
 
-def main(argv=None, *, natif=None, runner=run):
+def main(argv=None, *, natif=None, runner=run, clock=time.monotonic):
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 2 or args[0] not in VERBS:
         return 2
@@ -533,7 +665,7 @@ def main(argv=None, *, natif=None, runner=run):
     try:
         # A missing or unreadable operator file is a refusal, never a wait.
         cible = target(read_json(args[1]))
-        command = Commande(cible, natif=natif, runner=runner)
+        command = Commande(cible, natif=natif, runner=runner, clock=clock)
         command.preflight()
     except (Refus, OSError):
         return 1
