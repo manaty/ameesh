@@ -650,8 +650,6 @@ class SondeTest(unittest.TestCase):
         self.assertNotIn('PYTHONPATH', env)
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"),
-                     "production venv proof requires a root-owned interpreter home")
 def _empreinte_binaire(chemin):
     """Le SHA-256 du binaire résolu, ou None s'il est illisible."""
     try:
@@ -687,6 +685,8 @@ def _non_concluant_si_python_change(test):
     return enveloppe
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"),
+                     "production venv proof requires a root-owned interpreter home")
 class ProductionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
