@@ -134,9 +134,9 @@ class SelectionAdmissionTest(unittest.TestCase):
                                     json.dumps(data).encode()).status, 400)
 
 class SelectionConfigurationTest(unittest.TestCase):
-    def test_plan_availability_uses_relay_owned_profiles_and_fails_closed(self):
+    def test_plan_selector_uses_relay_profiles_and_account_limits(self):
         from ameesh.mediated_executor.server import configure_relay_selection
-        from ameesh import mediated_plan_auth
+        from ameesh.accounts import Profile
         app, cfg = mock.Mock(), mock.Mock()
         config = {'policies': {'mesh': {'ref': 'p', 'order': ['plan'],
                                         'allow_paid_fallback': False}},
@@ -145,14 +145,19 @@ class SelectionConfigurationTest(unittest.TestCase):
         with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(config))), \
              mock.patch('ameesh.mediated_relay_grants.finalizer_for_pool') as finalizer:
             configure_relay_selection(app, 'config', cfg=cfg)
-        available = finalizer.call_args.kwargs['plan_available']
-        with mock.patch('ameesh.accounts.profiles', return_value=['relay-profile']) as profiles, \
-             mock.patch('ameesh.mediated_plan_auth.credentials') as credentials:
-            self.assertTrue(available('human:alice', 'seat'))
-            profiles.assert_called_once_with(cfg, 'codex')
-            credentials.assert_called_once_with(['relay-profile'], 'human:alice', 'seat')
-            credentials.side_effect = mediated_plan_auth.PlanAuthError()
-            self.assertFalse(available('human:alice', 'seat'))
+        select = finalizer.call_args.kwargs['plan_selector']
+        alice = Profile('codex', 'alice', holder='human:alice')
+        bob = Profile('codex', 'bob', holder='human:bob')
+        choice = mock.Mock(profile=alice, auth_blocked=False)
+        with mock.patch('ameesh.accounts.profiles', return_value=[alice, bob]), \
+             mock.patch('ameesh.mediated_plan_auth.credentials') as credentials, \
+             mock.patch('ameesh.cost.CostBook'), \
+             mock.patch('ameesh.accounts.choose', return_value=choice) as choose:
+            self.assertEqual(select(mock.Mock(), 'human:alice', 'agent'), 'alice')
+            credentials.assert_called_once_with([alice], 'human:alice', 'alice')
+            self.assertEqual(choose.call_args.args[3], [alice])
+            choice.profile = None
+            self.assertIsNone(select(mock.Mock(), 'human:alice', 'agent'))
 
     def test_explicit_config_installs_callbacks_and_rejects_unsafe_urls(self):
         from ameesh.mediated_executor.server import configure_relay_selection
@@ -170,3 +175,17 @@ class SelectionConfigurationTest(unittest.TestCase):
         with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(config))):
             with self.assertRaises(ValueError):
                 configure_relay_selection(app, 'config')
+
+class PlanFallbackErrorTest(unittest.TestCase):
+    def test_only_plan_unavailable_is_a_fallback_signal(self):
+        from ameesh import db
+        from ameesh.mediated_executor import contract
+        for code, status, expected in (
+            ('plan_unavailable', 503, contract.PlanUnavailable),
+            ('token_invalid', 401, db.DbError),
+            ('forbidden_scope', 403, contract.Forbidden),
+        ):
+            with self.subTest(code=code):
+                exc = contract.client_exception(status, contract.error_body(code, ''))
+                self.assertIsInstance(exc, expected)
+                self.assertEqual(isinstance(exc, contract.PlanUnavailable), code == 'plan_unavailable')

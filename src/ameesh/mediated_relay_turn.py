@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 
-from .mediated_relay_policy import choose_local
+from .mediated_executor.contract import PlanUnavailable
 from .relay import check_upstream
 
 
@@ -40,22 +40,23 @@ def codex_provider(grant):
     return args, {'AMEESH_PLAN_RELAY_TOKEN': grant.turn_token}
 
 
-def prepare(transport, *, run_ref, profiles, choose_plan, has_deepseek_harness, available):
-    """Admit, select in server order, then register the result before launch.
-
-    ``profiles`` are local nonsecret account descriptors. The transport sends
-    only the selected account's identifier, never its path or native tokens.
-    No result means no available tier; errors fail the turn closed.
-    """
+def prepare(transport, *, run_ref, has_deepseek_harness, available):
+    """Ask the relay to select a seat, falling back only on explicit unavailability."""
     admission = transport.relay_admission()
-    tier, profile = choose_local(admission['policy'], responsible=admission['responsible'],
-                                 profiles=profiles, choose_plan=choose_plan,
-                                 has_deepseek_harness=has_deepseek_harness, available=available)
-    if tier is None:
-        return None
-    grant = transport.relay_selection(run_ref=run_ref, tier=tier,
-        account_name=profile.name if profile is not None else None,
-        responsible=admission['responsible'], policy_ref=admission['policy_ref'])
-    if grant.tier != tier or grant.policy_ref != admission['policy_ref']:
-        raise ValueError('relay grant does not match admission')
-    return PreparedTurn(tier, profile, grant)
+    for tier in admission['policy'].order:
+        if tier == 'deepseek' and not has_deepseek_harness:
+            continue
+        if tier != 'plan' and available(tier) is not True:
+            continue
+        try:
+            grant = transport.relay_selection(run_ref=run_ref, tier=tier,
+                account_name=None, responsible=admission['responsible'],
+                policy_ref=admission['policy_ref'])
+        except PlanUnavailable:
+            if tier != 'plan':
+                raise
+            continue
+        if grant.tier != tier or grant.policy_ref != admission['policy_ref']:
+            raise ValueError('relay grant does not match admission')
+        return PreparedTurn(tier, None, grant)
+    return None

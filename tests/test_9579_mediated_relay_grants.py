@@ -27,9 +27,9 @@ class RouteTierTest(TestCase):
             with self.assertRaises(AuthError):
                 grants.finalize(db, session_token='session', run_ref='turn',
                     policies={'ima': policy}, base_urls={'plan': 'https://relay.example/plan/v1'},
-                    tier='plan', account_name='seat', responsible='human:bob',
+                    tier='plan', account_name=None, responsible='human:bob',
                     policy_ref=policy.fingerprint(), has_deepseek_harness=False,
-                    plan_available=available)
+                    plan_selector=available)
         available.assert_not_called()
 
     def test_scoped_bearer_is_verified_for_the_route_tier(self):
@@ -84,15 +84,15 @@ class GrantsTest(PgTestCase):
         self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
         policy = Policy('server', ('plan', 'deepseek'))
         args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
-                    base_urls={'plan': 'https://relay.example/codex/v1'}, tier='plan', account_name='alice-codex',
+                    base_urls={'plan': 'https://relay.example/codex/v1'}, tier='plan', account_name=None,
                     responsible='human:alice', policy_ref=policy.fingerprint(),
                     has_deepseek_harness=False,
-                    plan_available=lambda holder, name: (holder, name) == ('human:alice', 'alice-codex'))
+                    plan_selector=lambda db, holder, agent: 'alice-codex' if holder == 'human:alice' else None)
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
             with self.assertRaises(AuthError):
-                grants.finalize(self.db, **dict(args, plan_available=None))
+                grants.finalize(self.db, **dict(args, plan_selector=None))
             with self.assertRaises(AuthError):
-                grants.finalize(self.db, **dict(args, plan_available=lambda holder, name: False))
+                grants.finalize(self.db, **dict(args, plan_selector=lambda db, holder, agent: None))
             grant = grants.finalize(self.db, **args)
             row = self.db.query('SELECT tier, responsible, account_name FROM mediated_relay_grants')[0]
             self.assertEqual((row['tier'], row['responsible'], row['account_name']),
@@ -107,7 +107,7 @@ class GrantsTest(PgTestCase):
             self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
             availability = mock.Mock(return_value=True)
             with self.assertRaises(AuthError):
-                grants.finalize(self.db, **dict(args, responsible='human:bob', plan_available=availability))
+                grants.finalize(self.db, **dict(args, responsible='human:bob', plan_selector=availability))
             availability.assert_not_called()
             with self.assertRaises(AuthError):
                 grants.finalize(self.db, **dict(args, policy_ref='sha256:stale'))

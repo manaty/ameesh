@@ -279,7 +279,7 @@ class HttpTransport(ExecTransport):
                 refreshed = True
                 self._token(source, refresh=True)
                 continue
-            transient = resp.status == 429 or resp.status >= 500
+            transient = (resp.status == 429 or resp.status >= 500) and not (code == "plan_unavailable" and resp.status == 503)
             if transient and attempt < self.retries:
                 self._sleep(self._retry_wait(attempt, resp))
                 attempt += 1
