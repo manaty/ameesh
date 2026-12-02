@@ -4,6 +4,11 @@
 #   docker build -t ameesh-runner:dev .
 #   docker run --rm ameesh-runner:dev ameesh --help
 #
+# Le contexte est restreint par .dockerignore aux sources de la roue et au
+# template du pourvoyeur (#9679). `scripts/garde-dockerfile.py` vérifie que
+# chaque COPY vient du contexte et que les data-files de pyproject.toml
+# arrivent dans l'étage roue ; la CI de release construit l'image sur le tag.
+#
 # Contenu : Python slim, ameesh installé depuis ce dépôt (avec psycopg), git et
 # ssh pour lire le canon, tini comme PID 1 (relaie SIGTERM à l'exécuteur et
 # récupère les processus orphelins des harnais). Utilisateur non root
@@ -37,6 +42,13 @@ FROM ${PYTHON_IMAGE} AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
+# #9679 : `[tool.setuptools.data-files]` de pyproject.toml liste des fichiers
+# sous ces trois répertoires ; sans eux, `pip wheel .` échoue sur un checkout
+# propre (« doesn't exist or not a regular file »). Seuls ces chemins-là sont
+# dé-exclus par .dockerignore, pas tout `deploy`.
+COPY deploy/mise-a-jour ./deploy/mise-a-jour
+COPY deploy/postgres ./deploy/postgres
+COPY deploy/sql ./deploy/sql
 RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
 # --- image d'exécution -------------------------------------------------------

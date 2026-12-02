@@ -230,7 +230,7 @@ def cmd_describe(cfg: Config, args: argparse.Namespace) -> int:
             print("  module class %s, canon class %s applies" % (row["module_class"],
                                                                  row["class"]))
         print("  %s" % row["description"])
-        print("  target: %s" % row["target"])
+        print("  target: %s" % action_schemas.target_text(row["target"]))
         print("  args: %s" % json.dumps(row["args_schema"], ensure_ascii=False,
                                          sort_keys=True))
     return 0

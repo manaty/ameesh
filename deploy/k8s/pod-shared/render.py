@@ -29,9 +29,11 @@ import copy
 import difflib
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 try:
@@ -62,6 +64,28 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
 #: même quand la sortie est ouverte aux fournisseurs de modèles (design §6.4).
 METADATA_CIDR = "169.254.0.0/16"
 
+#: #9676 : rôles de conteneur dont `host.yaml` peut régler les ressources.
+#: `canon-init` est le conteneur d'init nommé `canon` dans le StatefulSet.
+RESOURCE_ROLES = ("tenant", "supervisor", "canon-init", "canon-fetch")
+#: Valeurs d'avant le réglage (#9676) : sans bloc `resources`, le rendu ne
+#: change pas. `tenant` vient de `tenancy.POD_TENANT_RESOURCES` pour que le
+#: plan d'un tenant et le chart ne divergent pas.
+DEFAULT_RESOURCES = {
+    "tenant": tenancy.POD_TENANT_RESOURCES,
+    "supervisor": {
+        "requests": {"cpu": "100m", "memory": "256Mi"},
+        "limits": {"cpu": "500m", "memory": "512Mi"},
+    },
+    "canon-init": {
+        "requests": {"cpu": "50m", "memory": "64Mi"},
+        "limits": {"cpu": "250m", "memory": "256Mi"},
+    },
+    "canon-fetch": {
+        "requests": {"cpu": "10m", "memory": "32Mi"},
+        "limits": {"cpu": "100m", "memory": "128Mi"},
+    },
+}
+
 
 class RenderError(ValueError):
     """Configuration ou plan incohérent ; le rendu est refusé."""
@@ -72,36 +96,115 @@ def _slug(value: str) -> str:
     return slug or "tenant"
 
 
-def _memory_bytes(value) -> int:
-    """« 2Gi », « 512Mi », « 1000M », un entier : des octets."""
+#: Grammaire réduite d'une quantité CPU (cœurs), sans fraction ni séparateur
+#: exotique que `Fraction` accepterait mais pas Kubernetes.
+CPU_QUANTITY_RE = re.compile(
+    r"^\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+#: Millicœurs : Kubernetes n'écrit pas d'exposant devant le suffixe `m`
+#: (`1e3m` n'est pas une quantité valide) ; la partie numérique reste décimale.
+CPU_MILLI_QUANTITY_RE = re.compile(
+    r"^\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
+#: Suffixes mémoire Kubernetes (casse exacte), facteurs entiers en octets.
+#: `m` (milli) et `K` (majuscule) ne sont pas des suffixes Kubernetes : ils
+#: sont refusés plutôt que confondus avec `M`/`k`.
+MEMORY_FACTORS = {
+    "": 1, "k": 1000, "M": 1000 ** 2, "G": 1000 ** 3,
+    "T": 1000 ** 4, "P": 1000 ** 5, "E": 1000 ** 6,
+    "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3,
+    "Ti": 1024 ** 4, "Pi": 1024 ** 5, "Ei": 1024 ** 6,
+}
+#: Pas d'exposant ici : une quantité Kubernetes mêle rarement les deux, et
+#: le rendu garde la valeur brute (elle doit rester acceptée par l'API).
+MEMORY_QUANTITY_RE = re.compile(
+    r"^\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|[kMGTPE]|)$")
+
+
+def _ceil_fraction(value: Fraction) -> int:
+    """L'entier au-dessus, comme `Value()`/`MilliValue()` de Kubernetes.
+
+    L'API arrondit chaque quantité positive **loin de zéro** quand elle la
+    compte : 1.1m de CPU vaut 2m dans une ResourceQuota, 0.1Ki de mémoire vaut
+    103 octets (`Quantity.MilliValue()`/`Value()`). Les totaux du chart
+    utilisent donc des entiers, jamais des flottants.
+    """
+    return -(-value.numerator // value.denominator)
+
+
+def _cpu_fraction(value, where: str = "CPU") -> Fraction:
+    """Quantité CPU exacte en cœurs (les comparaisons Kubernetes sont exactes).
+
+    `m` est accepté, mais Kubernetes ne combine pas exposant et suffixe milli
+    (`1e3m` est refusé). Une fraction de millicœur n'est pas arrondie ici : le
+    rendu garde la valeur brute et les totaux passent par `_cpu_millicores`,
+    qui arrondit chaque quantité au millicœur supérieur comme l'API.
+    """
+    if isinstance(value, bool):
+        raise RenderError("%s : CPU illisible : %r" % (where, value))
     if isinstance(value, (int, float)):
-        return int(value)
-    text = str(value or "").strip()
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGTPE]i?|)", text, re.IGNORECASE)
-    if not match:
-        raise RenderError("mémoire illisible : %r" % (value,))
-    number = float(match.group(1))
-    suffix = match.group(2)
-    factors = {
-        "": 1, "K": 1000, "M": 1000 ** 2, "G": 1000 ** 3,
-        "T": 1000 ** 4, "P": 1000 ** 5, "E": 1000 ** 6,
-        "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3,
-        "Ti": 1024 ** 4, "Pi": 1024 ** 5, "Ei": 1024 ** 6,
-    }
-    return int(number * factors[suffix])
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RenderError("%s : CPU doit être un nombre fini > 0" % where)
+        text = str(value)
+    else:
+        text = str(value if value is not None else "").strip()
+    scale = Fraction(1)
+    quantity_re = CPU_QUANTITY_RE
+    if text.endswith("m"):
+        text, scale = text[:-1], Fraction(1, 1000)
+        quantity_re = CPU_MILLI_QUANTITY_RE
+    if not quantity_re.fullmatch(text):
+        raise RenderError("%s : CPU illisible : %r" % (where, value))
+    amount = Fraction(text) * scale
+    if amount <= 0:
+        raise RenderError("%s : CPU doit être > 0" % where)
+    return amount
+
+
+def _memory_fraction(value, where: str = "mémoire") -> Fraction:
+    """Quantité mémoire exacte en octets (avant l'arrondi de l'API)."""
+    if isinstance(value, bool):
+        raise RenderError("%s : mémoire illisible : %r" % (where, value))
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RenderError("%s : mémoire illisible : %r" % (where, value))
+        amount = Fraction(str(value))
+    else:
+        match = MEMORY_QUANTITY_RE.fullmatch(
+            str(value if value is not None else "").strip())
+        if not match:
+            raise RenderError("%s : mémoire illisible : %r" % (where, value))
+        amount = (Fraction(match.group(1))
+                  * MEMORY_FACTORS[match.group(2)])
+    if amount <= 0:
+        raise RenderError("%s : mémoire doit être > 0" % where)
+    return amount
+
+
+def _cpu_millicores(value, where: str = "CPU") -> int:
+    """Millicœurs comptés par Kubernetes : chaque quantité arrondie au-dessus."""
+    return _ceil_fraction(_cpu_fraction(value, where) * 1000)
+
+
+def _memory_accounted(value, where: str = "mémoire") -> int:
+    """Octets comptés par Kubernetes : chaque quantité arrondie au-dessus."""
+    return _ceil_fraction(_memory_fraction(value, where))
+
+
+def _memory_bytes(value) -> int:
+    """« 2Gi », « 512Mi », « 1000M », un entier : des octets (au-dessus)."""
+    return _memory_accounted(value)
 
 
 def _cpu_cores(value) -> float:
-    """« 2 », « 250m », « 1.5 » : des cœurs (au moins 0.001)."""
-    if isinstance(value, (int, float)):
-        return max(0.001, float(value))
-    text = str(value or "").strip()
-    try:
-        if text.endswith("m"):
-            return max(0.001, float(text[:-1]) / 1000.0)
-        return max(0.001, float(text))
-    except ValueError:
-        raise RenderError("CPU illisible : %r" % (value,))
+    """« 2 », « 250m », « 1.5 » : des cœurs (compatibilité d'affichage)."""
+    return float(_cpu_fraction(value))
+
+
+def _cores_text(millicores: int) -> str:
+    """Des millicœurs vers le nombre de cœurs lisible (« 1.5 », « 0.001 »)."""
+    whole, fraction = divmod(max(0, int(millicores)), 1000)
+    if not fraction:
+        return str(whole)
+    return ("%d.%03d" % (whole, fraction)).rstrip("0")
 
 
 def _quantity_bytes(value: int) -> str:
@@ -113,9 +216,39 @@ def _quantity_bytes(value: int) -> str:
     return str(value)
 
 
-def _quantity_cpu(cores: float) -> str:
+def _quantity_cpu(millicores: int) -> str:
     """Une quantité Kubernetes en millicores, jamais nulle."""
-    return "%dm" % max(1, int(round(float(cores) * 1000.0)))
+    return "%dm" % max(1, int(millicores))
+
+
+def _decimal_text(value: Fraction) -> str:
+    """Une fraction décimale exacte en texte, sans passer par un flottant."""
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+    whole, rest = divmod(value.numerator, value.denominator)
+    digits = []
+    while rest and len(digits) < 60:
+        rest *= 10
+        digit, rest = divmod(rest, value.denominator)
+        digits.append(str(digit))
+    text = str(whole)
+    if digits:
+        text += "." + "".join(digits).rstrip("0")
+    return sign + text
+
+
+def _quantity_cpu_exact(millicores: Fraction) -> str:
+    """Un plafond CPU exact en millicœurs (« 10m », « 2.1m »)."""
+    if millicores.denominator == 1:
+        return _quantity_cpu(int(millicores))
+    return _decimal_text(millicores) + "m"
+
+
+def _quantity_memory_exact(value: Fraction) -> str:
+    """Un plafond mémoire exact en octets (« 515 », « 514.5 octets »)."""
+    if value.denominator == 1:
+        return _quantity_bytes(int(value))
+    return _decimal_text(value) + " octets"
 
 
 def _object_name(base: str, suffix: str) -> str:
@@ -392,7 +525,195 @@ def _quota_settings(config) -> dict:
         raise RenderError("`quota.pods` doit être un entier")
     if pods < 1:
         raise RenderError("`quota.pods` doit être ≥ 1")
-    return {"pods": pods, "extra": extra}
+    return {"pods": pods, "extra": extra,
+            "namespace": _namespace_quota(config)}
+
+
+def _namespace_quota(config) -> dict:
+    """#9676 : plafonds déclarés de la quota du namespace.
+
+    Forme courte : `quota.namespace.cpu`/`memory` plafonnent à la fois la
+    somme des requests et celle des limits. Forme longue :
+    `quota.namespace.requests`/`limits` (mêmes clés `cpu`/`memory`) donnent un
+    plafond distinct par somme et priment sur la forme courte.
+
+    Rend `{(champ, ressource): fraction exacte}` (`champ` = requests ou
+    limits). Le plafond est comparé exactement, jamais arrondi.
+    """
+    quota = config.get("quota") or {}
+    if not isinstance(quota, dict):
+        raise RenderError("`quota` doit être un mapping")
+    declared = quota.get("namespace")
+    if declared is None:
+        return {}
+    if not isinstance(declared, dict):
+        raise RenderError("`quota.namespace` doit être un mapping")
+    unknown = sorted(str(key) for key in declared
+                     if key not in ("cpu", "memory", "requests", "limits"))
+    if unknown:
+        raise RenderError(
+            "`quota.namespace` : clé(s) inconnue(s) : %s (attendu : cpu, "
+            "memory, requests, limits)" % ", ".join(unknown))
+    ceilings = {}
+    for resource in ("cpu", "memory"):
+        if resource in declared:
+            for field in ("requests", "limits"):
+                ceilings[(field, resource)] = declared[resource]
+    for field in ("requests", "limits"):
+        block = declared.get(field)
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            raise RenderError("`quota.namespace.%s` doit être un mapping"
+                              % field)
+        unknown = sorted(str(key) for key in block
+                         if key not in ("cpu", "memory"))
+        if unknown:
+            raise RenderError(
+                "`quota.namespace.%s` : clé(s) inconnue(s) : %s (attendu : "
+                "cpu, memory)" % (field, ", ".join(unknown)))
+        for resource in ("cpu", "memory"):
+            if resource in block:
+                ceilings[(field, resource)] = block[resource]
+    checked = {}
+    for (field, resource), value in ceilings.items():
+        where = "quota.namespace.%s.%s" % (field, resource)
+        # Plafond exact, jamais arrondi : un plafond de 2.1m ne doit pas
+        # accepter 3m parce que 2.1m s'arrondirait à 3m.
+        checked[(field, resource)] = (
+            _cpu_fraction(value, where) if resource == "cpu"
+            else _memory_fraction(value, where))
+    return checked
+
+
+def _resource_settings(config) -> dict:
+    """#9676 : ressources effectives des conteneurs, rôle par rôle.
+
+    `resources` (facultatif) remplace les valeurs par défaut ; chaque champ
+    absent garde le défaut de `DEFAULT_RESOURCES`. Les quantités sont validées
+    ici une fois, pour le rendu comme pour le contrôle de `quota.namespace`.
+    """
+    overrides = config.get("resources")
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        raise RenderError("`resources` doit être un mapping")
+    unknown = sorted(str(key) for key in overrides if key not in RESOURCE_ROLES)
+    if unknown:
+        raise RenderError(
+            "`resources` : rôle(s) inconnu(s) : %s (rôles réglables : %s)"
+            % (", ".join(unknown), ", ".join(RESOURCE_ROLES)))
+    settings = {}
+    for role in RESOURCE_ROLES:
+        block = overrides.get(role)
+        if block is None:
+            block = {}
+        if not isinstance(block, dict):
+            raise RenderError("`resources.%s` doit être un mapping" % role)
+        unknown = sorted(str(key) for key in block
+                         if key not in ("requests", "limits"))
+        if unknown:
+            raise RenderError(
+                "`resources.%s` : clé(s) inconnue(s) : %s (attendu : "
+                "requests, limits)" % (role, ", ".join(unknown)))
+        effective = {}
+        for field in ("requests", "limits"):
+            values = block.get(field)
+            if values is None:
+                values = {}
+            if not isinstance(values, dict):
+                raise RenderError("`resources.%s.%s` doit être un mapping"
+                                  % (role, field))
+            unknown = sorted(str(key) for key in values
+                             if key not in ("cpu", "memory"))
+            if unknown:
+                raise RenderError(
+                    "`resources.%s.%s` : clé(s) inconnue(s) : %s (attendu : "
+                    "cpu, memory)" % (role, field, ", ".join(unknown)))
+            merged = dict(DEFAULT_RESOURCES[role][field])
+            merged.update(values)
+            effective[field] = merged
+        # Comparaison exacte (comme l'API : `Quantity.Cmp`), pas sur les
+        # valeurs arrondies au millicœur/à l'octet.
+        request_cpu = _cpu_fraction(
+            effective["requests"]["cpu"],
+            "resources.%s.requests.cpu" % role)
+        limit_cpu = _cpu_fraction(
+            effective["limits"]["cpu"], "resources.%s.limits.cpu" % role)
+        request_memory = _memory_fraction(
+            effective["requests"]["memory"],
+            "resources.%s.requests.memory" % role)
+        limit_memory = _memory_fraction(
+            effective["limits"]["memory"], "resources.%s.limits.memory" % role)
+        if request_cpu > limit_cpu:
+            raise RenderError(
+                "`resources.%s` : requests.cpu %s dépasse limits.cpu %s"
+                % (role, effective["requests"]["cpu"],
+                   effective["limits"]["cpu"]))
+        if request_memory > limit_memory:
+            raise RenderError(
+                "`resources.%s` : requests.memory %s dépasse limits.memory %s"
+                % (role, effective["requests"]["memory"],
+                   effective["limits"]["memory"]))
+        settings[role] = copy.deepcopy(effective)
+    return settings
+
+
+def _resource_sums(config, resources: dict) -> dict:
+    """Somme des ressources effectives, par champ et par ressource (#9676).
+
+    Les tenants viennent du plan rendu (même source que leur conteneur) ; les
+    autres rôles de `resources`. Les totaux sont des entiers : millicœurs et
+    octets comptés par Kubernetes (chaque quantité arrondie au-dessus), jamais
+    des flottants dont l'égalité de seuil dépendrait de l'arrondi binaire.
+    """
+    totals = {"requests": {"cpu": 0, "memory": 0},
+              "limits": {"cpu": 0, "memory": 0}}
+    for role in ("supervisor", "canon-init", "canon-fetch"):
+        for field in ("requests", "limits"):
+            totals[field]["cpu"] += _cpu_millicores(
+                resources[role][field]["cpu"])
+            totals[field]["memory"] += _memory_accounted(
+                resources[role][field]["memory"])
+    for entry in config["tenants"]:
+        amounts = entry["plan"]["container"]["resources"]
+        for field in ("requests", "limits"):
+            totals[field]["cpu"] += _cpu_millicores(amounts[field]["cpu"])
+            totals[field]["memory"] += _memory_accounted(
+                amounts[field]["memory"])
+    return totals
+
+
+def _check_namespace_quota(config, resources: dict) -> None:
+    """#9676 : refuse une somme au-dessus de la quota du namespace déclarée."""
+    ceilings = _namespace_quota(config)
+    if not ceilings:
+        return
+    totals = _resource_sums(config, resources)
+    over = []
+    for field, resource in sorted(ceilings):
+        ceiling = ceilings[(field, resource)]
+        total = totals[field][resource]
+        if resource == "cpu":
+            # Le total est en millicœurs ; le plafond déclaré est en cœurs.
+            ceiling_milli = ceiling * 1000
+            if total <= ceiling_milli:
+                continue
+            over.append("%s.cpu %s > %s (%s de trop)" % (
+                field, _quantity_cpu(total),
+                _quantity_cpu_exact(ceiling_milli),
+                _quantity_cpu_exact(Fraction(total) - ceiling_milli)))
+        else:
+            if total <= ceiling:
+                continue
+            over.append("%s.memory %s > %s (%s de trop)" % (
+                field, _quantity_bytes(total),
+                _quantity_memory_exact(ceiling),
+                _quantity_memory_exact(Fraction(total) - ceiling)))
+    if over:
+        raise RenderError(
+            "quota.namespace dépassée : %s — régler `resources` ou la quota "
+            "déclarée" % " ; ".join(over))
 
 
 def _pdb_settings(config) -> dict:
@@ -435,6 +756,7 @@ def load_config(path: Path) -> dict:
     _egress_rules(config)
     _quota_settings(config)
     _pdb_settings(config)
+    resources = _resource_settings(config)
     if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?",
                         str(config["host"])):
         raise RenderError("`host` n'est pas un nom d'hôte pod lisible")
@@ -452,7 +774,8 @@ def load_config(path: Path) -> dict:
             image=_image_reference(config),
             storage_size=str((entry.get("storage_size")
                               or (config.get("tenant_defaults") or {}).get("storage_size")
-                              or "20Gi")))
+                              or "20Gi")),
+            resources=resources["tenant"])
         slug = _slug(tenant.split(":", 1)[1])
         if slug in seen_slugs:
             raise RenderError("deux tenants partagent le nom court %r" % slug)
@@ -470,6 +793,9 @@ def load_config(path: Path) -> dict:
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?",
                         str(config["statefulset"])):
         raise RenderError("`statefulset` n'est pas un nom DNS-1123 lisible")
+    # #9676 : la somme (requests et limites) ne doit pas dépasser une quota de
+    # namespace déclarée. Après les plans : les tenants comptent leur plan.
+    _check_namespace_quota(config, resources)
     return config
 
 
@@ -638,8 +964,8 @@ def _canon_init(config) -> dict:
             {"name": "CANON_BRANCH", "valueFrom": {"configMapKeyRef": {
                 "name": "ameesh-pod-canon", "key": "branch"}}},
         ],
-        "resources": {"requests": {"cpu": "50m", "memory": "64Mi"},
-                      "limits": {"cpu": "250m", "memory": "256Mi"}},
+        "resources": copy.deepcopy(
+            _resource_settings(config)["canon-init"]),
         "securityContext": {
             "runAsUser": tenancy.POD_SUPERVISOR_UID,
             "runAsGroup": tenancy.POD_FS_GROUP,
@@ -682,8 +1008,8 @@ def _canon_fetch(config) -> dict:
             {"name": "CANON_FETCH_INTERVAL", "valueFrom": {"configMapKeyRef": {
                 "name": "ameesh-pod-canon", "key": "fetch-interval"}}},
         ],
-        "resources": {"requests": {"cpu": "10m", "memory": "32Mi"},
-                      "limits": {"cpu": "100m", "memory": "128Mi"}},
+        "resources": copy.deepcopy(
+            _resource_settings(config)["canon-fetch"]),
         "securityContext": _security_context(tenancy.POD_SUPERVISOR_UID),
         "volumeMounts": [
             {"name": "canon", "mountPath": CANON_PATH},
@@ -699,8 +1025,9 @@ def _supervisor(config) -> dict:
     poll = int(supervisor.get("poll", 5) or 5)
     limits = [(entry["plan"]["container"]["resources"]["limits"])
               for entry in config["tenants"]]
-    memory = sum(_memory_bytes(limit.get("memory")) for limit in limits)
-    cpu = sum(_cpu_cores(limit.get("cpu")) for limit in limits)
+    memory = sum(_memory_accounted(limit.get("memory")) for limit in limits)
+    cpu_millicores = sum(_cpu_millicores(limit.get("cpu"))
+                         for limit in limits)
     prestop = _prestop(config)
     supervisor = {
         "name": "supervisor",
@@ -718,13 +1045,13 @@ def _supervisor(config) -> dict:
             # des tenants, mise à jour avec le chart.
             {"name": "AMEESH_POD", "value": "1"},
             {"name": "AMEESH_POD_MEMORY_BYTES", "value": str(memory)},
-            {"name": "AMEESH_POD_CPU_CORES", "value": ("%g" % cpu)},
+            {"name": "AMEESH_POD_CPU_CORES", "value": _cores_text(cpu_millicores)},
             {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {
                 "name": "ameesh-db", "key": "password"}}},
         ],
         "readinessProbe": _readiness(),
-        "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
-                      "limits": {"cpu": "500m", "memory": "512Mi"}},
+        "resources": copy.deepcopy(
+            _resource_settings(config)["supervisor"]),
         "securityContext": _security_context(tenancy.POD_SUPERVISOR_UID),
         "volumeMounts": [
             {"name": "supervisor-home", "mountPath": "/home/ameesh"},
@@ -1020,28 +1347,20 @@ def _resourcequota(config) -> dict:
     """
     quota = _quota_settings(config)
     plans = [entry["plan"] for entry in config["tenants"]]
-    req_cpu = 0.100 + 0.050 + 0.010
-    req_mem = (_memory_bytes("256Mi") + _memory_bytes("64Mi")
-               + _memory_bytes("32Mi"))
-    lim_cpu = 0.500 + 0.250 + 0.100
-    lim_mem = (_memory_bytes("512Mi") + _memory_bytes("256Mi")
-               + _memory_bytes("128Mi"))
-    storage = 0
-    for plan in plans:
-        resources = plan["container"]["resources"]
-        req_cpu += _cpu_cores(resources["requests"]["cpu"])
-        req_mem += _memory_bytes(resources["requests"]["memory"])
-        lim_cpu += _cpu_cores(resources["limits"]["cpu"])
-        lim_mem += _memory_bytes(resources["limits"]["memory"])
-        storage += _memory_bytes(plan["volumes"]["home"]["size"])
+    # #9676 : les sommes suivent les ressources effectives (réglages de
+    # `resources`), pas des constantes ; c'est la même somme que le contrôle
+    # de `quota.namespace`.
+    totals = _resource_sums(config, _resource_settings(config))
+    storage = sum(_memory_bytes(plan["volumes"]["home"]["size"])
+                  for plan in plans)
     hard = {
         "pods": str(quota["pods"]),
         "persistentvolumeclaims": str(len(plans)),
         "requests.storage": _quantity_bytes(storage),
-        "requests.cpu": _quantity_cpu(req_cpu),
-        "requests.memory": _quantity_bytes(req_mem),
-        "limits.cpu": _quantity_cpu(lim_cpu),
-        "limits.memory": _quantity_bytes(lim_mem),
+        "requests.cpu": _quantity_cpu(totals["requests"]["cpu"]),
+        "requests.memory": _quantity_bytes(totals["requests"]["memory"]),
+        "limits.cpu": _quantity_cpu(totals["limits"]["cpu"]),
+        "limits.memory": _quantity_bytes(totals["limits"]["memory"]),
         # Le pod n'expose aucun Service et aucun Ingress (design §6.4) : la
         # quota le rend impossible, pas seulement déconseillé.
         "services": "0",

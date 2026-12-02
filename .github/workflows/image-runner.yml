@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Image du runner (#9679) : construit le `Dockerfile` racine à chaque release
+# publiée, pour que sa casse ne soit plus silencieuse (#6877).
+#
+# Le 1/12/2026, l'image du runner de la release v1.79.0 ne se construisait pas
+# sur un checkout propre : `.dockerignore` excluait le template du pourvoyeur
+# copié par l'étage d'exécution, et l'étage roue ne recevait pas les sources de
+# `[tool.setuptools.data-files]`. Aucune CI ne construisait cette image, donc
+# les deux défauts n'ont été vus qu'en production, par l'opérateur IMA.
+#
+# Ce workflow est la construction de référence du `Dockerfile` racine :
+#   - déclenché par la publication d'une release (`release: published`, le
+#     `[skip ci]` du commit de coupure n'a pas d'effet sur cet événement) et à
+#     la main sur main ou sur un tag `v*` ;
+#   - le checkout est celui du tag de la release, donc un arbre propre : c'est
+#     exactement le cas qui cassait ;
+#   - la garde statique tourne avant le build (elle échoue aussi en CI de lot
+#     par `tests/test_9679_dockerfile_runner.py`) ;
+#   - l'image n'est ni publiée ni déployée ici : aucune permission d'écriture,
+#     aucun secret. Le build et l'attestation (version installée, data-files,
+#     template du pourvoyeur) sont le seul résultat.
+name: image runner
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Une construction à la fois, sans annulation : un tag publié garde sa
+  # construction même si un dispatch arrive derrière.
+  group: image-runner-build
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: image runner
+    # Une fourche n'a pas accès à nos runners auto-hébergés : le job est
+    # ignoré, jamais exécuté sur un runner hébergé.
+    if: github.repository == 'manaty/ameesh'
+    runs-on: [self-hosted, linux, ameesh-ci]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Référence autorisée, checkout propre, version
+        id: meta
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            refs/heads/main) ;;
+            *)
+              echo "::error::ref $GITHUB_REF refusée : la construction part d'un tag de release ou de main"
+              exit 1
+              ;;
+          esac
+          sale="$(git status --porcelain)"
+          if [ -n "$sale" ]; then
+            echo "::error::checkout sale : la construction doit partir d'un arbre propre"
+            printf '%s\n' "$sale"
+            exit 1
+          fi
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
+          test -n "$version"
+          revision="$(git rev-parse HEAD)"
+          {
+            echo "version=$version"
+            echo "revision=$revision"
+          } >> "$GITHUB_OUTPUT"
+          echo "version $version, ref $GITHUB_REF, revision $revision"
+
+      - name: Garde du contexte (.dockerignore et data-files)
+        # Échoue avant les ~5 min de build si un COPY pointe un chemin exclu ou
+        # si les data-files de pyproject.toml n'arrivent pas dans l'étage roue.
+        run: python3 scripts/garde-dockerfile.py
+
+      - name: Build de l'image et attestation
+        run: |
+          set -euo pipefail
+          image="ameesh-runner:ci-${{ steps.meta.outputs.revision }}"
+          docker build --platform linux/amd64 -t "$image" .
+          docker image inspect --format 'image locale {{.Id}} {{.Os}}/{{.Architecture}} ({{.Size}} octets)' "$image"
+          docker run --rm --entrypoint test "$image" -s /etc/ameesh/pod-provisioner/template.yaml
+          docker run --rm --entrypoint python3 "$image" -c 'import importlib.metadata as m; print("ameesh " + m.version("ameesh"))'
+          docker run --rm --entrypoint python3 "$image" -c 'import pathlib, sysconfig; d = pathlib.Path(sysconfig.get_path("data")) / "share/ameesh"; assert d.is_dir(), d'
+          docker run --rm "$image" ameesh --help >/dev/null
+          taille="$(docker image inspect --format '{{.Size}}' "$image")"
+          {
+            echo "## image runner"
+            echo ""
+            echo "- ref : $GITHUB_REF"
+            echo "- version : ${{ steps.meta.outputs.version }}"
+            echo "- révision : ${{ steps.meta.outputs.revision }}"
+            echo "- image : $image ($taille octets)"
+            echo "- template du pourvoyeur, data-files et entrée ameesh : présents"
+          } >> "$GITHUB_STEP_SUMMARY"

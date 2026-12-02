@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.16, 2 December 2026**. Scope: an
+Contract revision: **1.17, 2 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -70,6 +70,14 @@ Revision 1.16 adds the optional module attribute `ACTION_SCHEMAS` (#9650, manaty
 one typed entry per action connector operation, read by
 `ameesh action describe` and the `ameesh mcp actions` server; it is additive to
 1.15.
+Revision 1.17 adds a computed target rule to `ACTION_SCHEMAS` (#9680, manaty/ameesh#6908):
+`target` may be `{pattern, join}`, whose placeholders join string or
+string-array args (lowercased, deduplicated, sorted when declared), so the
+proposed target is the one the connector's owner checks. It also fixes the
+`pattern` dialect: `$` is the end of the string, never before a trailing
+newline, as in JSON Schema, and comments or verbose mode refuse the module; a value that only matched through that newline is
+now refused before any proposal. A literal target pattern is unchanged; the
+revision is additive to 1.16.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -903,8 +911,8 @@ identifier syntax. An entry has exactly four keys:
 
 | Key | Contract |
 | --- | --- |
-| `args` | A JSON Schema of type `object` for the operation's args. Validated keywords: `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `minProperties`, `maxProperties`, `uniqueItems`. Annotations (`title`, `description`, `default`, `examples`, `$schema`, `$comment`, `format`) are carried, never enforced. Any other keyword refuses the module. |
-| `target` | The target pattern; `{name}` is replaced by the top-level argument `name`, which the schema must require as a string or an integer. |
+| `args` | A JSON Schema of type `object` for the operation's args. Validated keywords: `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `minProperties`, `maxProperties`, `uniqueItems`. Annotations (`title`, `description`, `default`, `examples`, `$schema`, `$comment`, `format`) are carried, never enforced. Any other keyword refuses the module. A `pattern` is a Python `re` search in which an unescaped `$` outside a character class is the end of the string, as in JSON Schema: a trailing newline never matches it; comments (`(?#...)`) and verbose mode (`x` flag) refuse the module (#9680). |
+| `target` | The target pattern; `{name}` is replaced by the top-level argument `name`, which the schema must require as a string or an integer. Or a computed rule `{"pattern": ..., "join": {name: rule}}` (#9680): a placeholder named in `join` is not an argument; its rule has `args` (1 to 8 argument names declared as a string or an array of strings; absent or null contributes nothing), `separator` (1 to 8 characters) and optional booleans `lowercase`, `unique`, `sort`, applied in that order before joining. An item that is empty or contains the separator, or no item at all, refuses the call before any proposal. Example: `{"pattern": "email:{recipients}", "join": {"recipients": {"args": ["to", "cc"], "separator": ",", "lowercase": true, "unique": true, "sort": true}}}`. |
 | `class` | The class the module recommends, one of `ACTION_CLASSES`. The canon's `action_classes` stays authoritative and may be higher. |
 | `description` | One line of 1 to 500 characters for the agent. |
 

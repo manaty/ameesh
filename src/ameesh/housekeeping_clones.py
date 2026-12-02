@@ -19,8 +19,8 @@ A clone is removed only when ALL of this is proved:
 * no activity in it for `CLONE_IDLE_S` (mtime/ctime at any depth, Git
   metadata included); the walk must be complete;
 * its saved work is proved by [`housekeeping._git_copy_work`]: clean,
-  ignored files only under the host's build artifacts, HEAD pushed or
-  integrated, no local ref commit outside remote branches, no stash, no
+  ignored files only under the host's build artifacts, HEAD pushed,
+  no local ref commit outside remote branches, no stash, no
   submodule, no other linked worktree, no remote stored inside it;
 * it contains no nested Git copy (a nested clone with its own work would
   go with it);
@@ -691,6 +691,10 @@ def reap(db, host: str, cfg, *, roots, agents: dict, protected, dry_run: bool,
             if alternates_doubt:
                 skipped.append("clones: %s; nothing removed" % alternates_doubt)
     inspected = 0
+    # Keep inventory metadata on every reported clone, including those that
+    # fail an early eligibility guard. It is descriptive, never an authority
+    # to delete or a substitute for the safety checks below.
+    from . import housekeeping_discovery
     for path in inventory:
         if inspected >= CLONE_LIMIT or time.monotonic() >= deadline:
             skipped.append("clones: inventory bounded (%d inspected), the rest waits"
@@ -705,6 +709,17 @@ def reap(db, host: str, cfg, *, roots, agents: dict, protected, dry_run: bool,
             continue
         if real in tracked:
             continue
+        try:
+            modified_ts = os.lstat(path).st_mtime
+        except OSError:
+            modified_ts = None
+        size, size_complete = housekeeping_discovery._directory_size(path)
+        git_data = housekeeping_discovery._git_inventory(path, deadline=deadline)
+        named_agent, _named_lots = hk.worktree_named_lots(path, agents)
+        git_data.update(modified_ts=modified_ts, size_complete=size_complete,
+                        agent_source="name" if named_agent else None)
+        base.update(agent=named_agent or None, bytes=size if size_complete else None,
+                    modified_ts=modified_ts, data=git_data)
         if name in checkout_names:
             plan.append(dict(base, action="garde",
                              detail="name of a registered agent checkout; never removed "
@@ -837,7 +852,7 @@ def reap(db, host: str, cfg, *, roots, agents: dict, protected, dry_run: bool,
                                  hk.fmt_idle(now - latest)))
         size = activity["bytes"]
         if dry_run:
-            plan.append(dict(base, action="retrait", bytes=size, detail=detail))
+            plan.append(dict(base, action="retrait", detail=detail) | {"bytes": size})
             continue
         outcome, freed, note = _remove(
             path, cfg=cfg, rules=rules, allow=allow, roots=roots, agents=agents,
@@ -846,8 +861,8 @@ def reap(db, host: str, cfg, *, roots, agents: dict, protected, dry_run: bool,
         if outcome in ("removed", "partial"):
             detail = "%s: %s" % (detail, "removed (logged trash)" if outcome == "removed"
                                 else "partly removed")
-            entries.append(dict(base, action=outcome, bytes=freed, detail=detail))
-            plan.append(dict(base, action="retrait", bytes=freed, detail=detail))
+            entries.append(dict(base, action=outcome, detail=detail) | {"bytes": freed})
+            plan.append(dict(base, action="retrait", detail=detail) | {"bytes": freed})
         else:
             detail = "%s; %s" % (detail, note)
             entries.append(dict(base, action="signaled", detail=detail))
