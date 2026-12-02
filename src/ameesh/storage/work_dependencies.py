@@ -64,6 +64,20 @@ class WorkDependencies(abc.ABC):
         """
 
     @abc.abstractmethod
+    def link_lots(self, *, project: str | None = None,
+                  closed_since_ts: float | None = None,
+                  ids: Sequence[int] = ()) -> list[dict]:
+        """#9678 : the lots a bulk `work links` read covers, `id` and
+        `state`, by increasing id, in one bounded read.
+
+        With `project`: its open lots (the open plan's set: same project
+        match, improvements excluded) plus, with `closed_since_ts`, its
+        merged/promoted/closed lots last updated at or after that instant.
+        With `ids` instead: those lots whatever their state; an unknown id
+        is absent from the result.
+        """
+
+    @abc.abstractmethod
     def undecided_conflicts(self) -> list[dict]:
         """`conflicts_with` links between two open lots with no decision,
         with both ends' assignee, project and title (rows of `links_for`

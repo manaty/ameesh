@@ -4472,7 +4472,44 @@ def cmd_models_discover(cfg, args) -> int:
 HIDDEN_COMMANDS = frozenset({"menage"})
 
 
-def build_parser(vocabulary=None) -> argparse.ArgumentParser:
+class _Skipped:
+    """#9678 : un sous-parseur que `build_parser(only=…)` ne construit pas.
+    Tout appel (`add_argument`, `add_subparsers`, `set_defaults`, groupes…)
+    rend le même objet inerte : le corps de `build_parser` s'exécute tel quel,
+    sans les ~1 100 `add_argument` des commandes que la ligne ne vise pas."""
+
+    def __getattr__(self, name):
+        return self._absorb
+
+    def _absorb(self, *args, **kwargs):
+        return self
+
+
+class _OnlySubparsers:
+    """#9678 : l'action de sous-commandes de `build_parser(only=NAME)` ; seul
+    le sous-parseur NAME (ou dont un alias est NAME) est réellement ajouté,
+    le reste passe à l'action réelle (`choices`, `metavar`)."""
+
+    def __init__(self, action, only):
+        object.__setattr__(self, "_action", action)
+        object.__setattr__(self, "_only", only)
+
+    def add_parser(self, name, **kwargs):
+        if self._only == name or self._only in kwargs.get("aliases", ()):
+            return self._action.add_parser(name, **kwargs)
+        return _Skipped()
+
+    def __getattr__(self, name):
+        return getattr(self._action, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._action, name, value)
+
+
+def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentParser:
+    """Le parseur d'`agent-mesh`. #9678 : `only=NAME` ne construit que la
+    sous-commande NAME (la ligne n'en lit pas d'autre) ; `main` y revient au
+    parseur complet si NAME n'est pas une sous-commande."""
     v = _vocabulary(vocabulary)
     parser = argparse.ArgumentParser(
         prog="agent-mesh", description=_doc(v),
@@ -4481,6 +4518,8 @@ def build_parser(vocabulary=None) -> argparse.ArgumentParser:
     # alias cachés (ancienne graphie d'une option) ne captent jamais une
     # abréviation visible ni n'apparaissent dans un message d'ambiguïté.
     sub = parser.add_subparsers(dest="command", parser_class=HiddenAliasParser)
+    if only is not None:
+        sub = _OnlySubparsers(sub, only)
 
     p_list = sub.add_parser("list", help="mesh list: all agents")
     p_list.add_argument("--json", action="store_true")
@@ -6291,12 +6330,23 @@ def _cost_l26(cfg: Config, db, what: str, args) -> int:
     return 1 if errors and args.record and not rows else 0
 
 
+def _parser_for(command: str) -> argparse.ArgumentParser:
+    """#9678 : le parseur de la seule sous-commande lue ; une option globale
+    (`--help`) ou une commande inconnue garde le parseur complet (aide et
+    message d'erreur inchangés)."""
+    if not command.startswith("-"):
+        parser = build_parser(only=command)
+        if command in parser._subparsers._group_actions[0].choices:
+            return parser
+    return build_parser()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    parser = build_parser()
     if not argv:
-        parser.print_help()
+        build_parser().print_help()
         return 0
+    parser = _parser_for(argv[0])
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
