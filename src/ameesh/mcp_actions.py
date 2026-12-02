@@ -73,7 +73,8 @@ class Gate:
             if schema is None:
                 text += " UNTYPED: the module declares no schema; give the target and the args."
             else:
-                text += " %s Target: %s." % (schema["description"], schema["target"])
+                text += " %s Target: %s." % (schema["description"],
+                                             action_schemas.target_text(schema["target"]))
             if row["class"] == "costly":
                 text += (" Spend: amount in minor units and currency are required%s."
                          % ("; the args go under `args`" if schema is not None else ""))
