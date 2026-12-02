@@ -6,23 +6,23 @@ Case: mac-ellietpk stayed silently dead for 14 days. Its `canon_state` was
 so `ameesh hosts` looked healthy, and its gate never let an admitted agent
 take a lease again. No pass said so.
 
-For each host with fresh readings and admitted agents (placed on the host,
-run by a runner, neither stopped, retired nor operator-paused), two alerts
-go to the responsible human of the host, and to the fleet operator when one
+For each host with admitted agents (placed on the host, run by a runner,
+neither stopped, retired nor operator-paused), two alerts go to the responsible human of the host, and to the fleet operator when one
 is configured:
 
 * `host_canon_invalid`: a canon these agents follow is not `ok` (`invalid`,
   `unreadable`, or refused by a module) for longer than the grace period
   (30 min by default), measured from `canon_state.status_since` (0628). The
   alert carries the reason code and the canon commit.
-* `host_gate_closed`: none of these agents has held a lease (lease expiry or
-  turn) for longer than N hours (24 h by default). It is left out for a host
+* `host_gate_closed`: the host publishes fresh readings, yet none of these
+  agents has held a lease (lease expiry or turn) for longer than N hours (24 h by default). It is left out for a host
   that already has `host_canon_invalid`: one cause, one mail.
 
 The pass writes nothing. An alert lasts as long as its cause: it is resolved
 once the canon is back `ok` and the host holds its leases again. Each host
-gives at most one alert per canon and per recipient, and the pass stops at
-`MAX_HOSTS` hosts.
+gives at most one alert per canon and per recipient. Every host is examined;
+at most `MAX_HOSTS` hosts are alerted one by one (oldest episodes first), and
+one overflow alert names the others.
 """
 from __future__ import annotations
 
@@ -52,11 +52,12 @@ def reason_code(state: dict) -> str:
     return match.group(0) if match else str(state.get("status") or "unknown")
 
 
-def admitted_agents(listing, host: str) -> list[dict]:
-    """The agents a runner of `host` should be holding leases for."""
+def admitted_agents(listing, host: str | None) -> list[dict]:
+    """The agents a runner of `host` (None: of any host) should be holding
+    leases for."""
     out = []
     for row in listing:
-        if (row.get("host") or "") != host:
+        if host is not None and (row.get("host") or "") != host:
             continue
         if (row.get("mode") or "execute") != "execute":
             continue                    # `externe`: no runner, no lease
@@ -101,60 +102,91 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
     by_host: dict[str, list] = {}
     for state in states or ():
         by_host.setdefault(str(state.get("host") or ""), []).append(state)
-    out = []
-    hosts = sorted(h for h, r in (readings or {}).items()
-                   if h and h not in excluded
-                   and resources.finite_float((r or {}).get("sampled_ts")) is not None
-                   and 0 <= now - float(r["sampled_ts"]) <= fresh_s)
-    for host in hosts[:MAX_HOSTS]:
-        agents = admitted_agents(listing, host)
-        if not agents:
-            continue
+    admitted: dict[str, list] = {}
+    for row in admitted_agents(listing, None):
+        admitted.setdefault(str(row.get("host")), []).append(row)
+    fresh = {h for h, r in (readings or {}).items()
+             if resources.finite_float((r or {}).get("sampled_ts")) is not None
+             and 0 <= now - float(r["sampled_ts"]) <= fresh_s}
+    # Every host with admitted agents is examined (in memory, no read): the
+    # bound applies to the alerts, never to the hosts looked at (B cx #9660).
+    # (since, host, kind, detail fields) per cause
+    causes = []
+    for host in sorted(h for h in admitted if h and h not in excluded):
+        agents = admitted[host]
         names = sorted(str(a.get("name")) for a in agents)
         keys = {str(a.get("canon") or "") for a in agents}
-        # (human, role): None lets notify route by the host (canon card,
-        # then the default human)
-        recipients = [(responsibles.get(host), "host")]
-        if operator and operator != responsibles.get(host):
-            recipients.append((operator, "operator"))
-        raised = []
+        raised = False
+        # (a) needs no fresh reading: a canon refused on a host whose runner
+        # went silent too is still a canon refused (B cx #9660)
         for state in by_host.get(host, ()):
             if state.get("status") == "ok" or str(state.get("canon") or "") not in keys:
                 continue
             since = resources.finite_float(state.get("status_since_ts"))
             if since is None or now - since < grace_s:
                 continue
-            code = reason_code(state)
-            commit = state.get("refused_commit") or state.get("last_good_commit") or None
-            canon = str(state.get("canon") or "")
-            detail = ("host %s: canon %s is %s for %s (%s; commit %s) while its runner "
-                      "publishes readings; its gate admits no turn for %s. Fix the "
-                      "cause on the host (diagnostic: %s), then check `ameesh hosts %s`"
-                      % (host, canon or "default", state.get("status"),
-                         _duration(now - since), code, (commit or "none")[:12],
-                         ", ".join(names), str(state.get("diagnostic") or "—")[:300],
-                         host))
-            raised.append(canon)
-            for human, role in recipients:
-                out.append(_alert(
-                    "host_canon_invalid", None, since, int(now - since), int(grace_s),
-                    detail, host=host, canon=canon, status=state.get("status"),
-                    reason=code, commit=commit, agents=names, responsible=human,
-                    recipient=role))
-        if raised:
+            raised = True
+            causes.append((since, host, "host_canon_invalid", names, state))
+        if raised or host not in fresh:
             continue
         last = last_lease(agents, now)
         if last is None or now - last < no_lease_s:
             continue
-        detail = ("host %s publishes readings but none of its admitted agents (%s) has "
-                  "held a lease for %s (threshold %s): its gate lets no turn through. "
-                  "Look at `ameesh hosts %s` and the runner's journal on the host"
-                  % (host, ", ".join(names), _duration(now - last), _duration(no_lease_s),
-                     host))
+        causes.append((last, host, "host_gate_closed", names, None))
+    # oldest episodes first: the order is stable while the causes last, so
+    # the cut does not make alerts come and go from one pass to the next
+    causes.sort(key=lambda c: (c[0], c[1], c[2]))
+    kept_hosts: list[str] = []
+    overflow: list[str] = []
+    out = []
+    for since, host, kind, names, state in causes:
+        if host not in kept_hosts:
+            if len(kept_hosts) >= MAX_HOSTS:
+                if host not in overflow:
+                    overflow.append(host)
+                continue
+            kept_hosts.append(host)
+        # (human, role): None lets notify route by the host (canon card,
+        # then the default human)
+        recipients = [(responsibles.get(host), "host")]
+        if operator and operator != responsibles.get(host):
+            recipients.append((operator, "operator"))
+        if kind == "host_canon_invalid":
+            code = reason_code(state)
+            commit = state.get("refused_commit") or state.get("last_good_commit") or None
+            canon = str(state.get("canon") or "")
+            detail = ("host %s: canon %s is %s for %s (%s; commit %s); its gate admits "
+                      "no turn for %s%s. Fix the cause on the host (diagnostic: %s), then "
+                      "check `ameesh hosts %s`"
+                      % (host, canon or "default", state.get("status"),
+                         _duration(now - since), code, (commit or "none")[:12],
+                         ", ".join(names),
+                         "" if host in fresh else " (and its runner publishes no fresh "
+                         "reading)",
+                         str(state.get("diagnostic") or "—")[:300], host))
+            extra = dict(canon=canon, status=state.get("status"), reason=code,
+                         commit=commit, threshold=int(grace_s))
+        else:
+            detail = ("host %s publishes readings but none of its admitted agents (%s) "
+                      "has held a lease for %s (threshold %s): its gate lets no turn "
+                      "through. Look at `ameesh hosts %s` and the runner's journal on "
+                      "the host" % (host, ", ".join(names), _duration(now - since),
+                                    _duration(no_lease_s), host))
+            extra = dict(threshold=int(no_lease_s))
+        threshold = extra.pop("threshold")
         for human, role in recipients:
-            out.append(_alert(
-                "host_gate_closed", None, last, int(now - last), int(no_lease_s), detail,
-                host=host, agents=names, responsible=human, recipient=role))
+            out.append(_alert(kind, None, since, int(now - since), threshold, detail,
+                              host=host, agents=names, responsible=human, recipient=role,
+                              **extra))
+    if overflow:
+        # one alert names every host beyond the bound: none goes unreported
+        out.append(_alert(
+            "host_canon_invalid", None, None, len(overflow), MAX_HOSTS,
+            "%d more host(s) with a canon refused or a closed gate, beyond the %d "
+            "alerted one by one: %s. See `ameesh hosts <host>`"
+            % (len(overflow), MAX_HOSTS, ", ".join(sorted(overflow))),
+            host=None, hosts=sorted(overflow), responsible=operator,
+            recipient="overflow"))
     return out
 
 
@@ -162,8 +194,9 @@ def alerts(cfg, db, listing, now: float, *, canons, readings, held_hosts=(),
            grace_s: float = DEFAULT_GRACE_S, no_lease_s: float = DEFAULT_NO_LEASE_S,
            operator: str | None = None) -> list:
     """Read the canon states and the lifecycle controls, then `project`."""
-    if (grace_s <= 0 and no_lease_s <= 0) or not readings:
+    if grace_s <= 0 and no_lease_s <= 0:
         return []
+    readings = readings or {}
     try:
         states = storage.of(db).canon.status_rows()
     except Exception:  # noqa: BLE001 - schema behind (0628): no grace, no alert
@@ -181,7 +214,7 @@ def alerts(cfg, db, listing, now: float, *, canons, readings, held_hosts=(),
         if row.get("mode") != "available" or not row.get("claims_open", True)}
     from . import canon as canon_mod
     responsibles = {}
-    for host in readings:
+    for host in {str(row.get("host")) for row in listing if row.get("host")}:
         fiche = canon_mod.find_host(canons or [], host)
         if fiche is not None and fiche.responsible:
             responsibles[host] = fiche.responsible

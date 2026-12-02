@@ -70,9 +70,15 @@ class ProjectTest(unittest.TestCase):
         alert, = self.alerts([state(refused_commit="b" * 40)])
         self.assertEqual((alert["reason"], alert["commit"]), ("refused", "b" * 40))
 
-    def test_stale_reading_held_or_drained_host_is_quiet(self):
-        self.assertEqual(self.alerts(readings={"mac": {"sampled_ts": NOW - 3600}}), [])
-        self.assertEqual(self.alerts(readings={}), [])
+    def test_canon_alert_needs_no_fresh_reading(self):
+        """B cx (#9660): a runner gone silent does not hide a refused canon."""
+        for readings in ({"mac": {"sampled_ts": NOW - 3600}}, {}):
+            with self.subTest(readings=readings):
+                alert, = self.alerts(readings=readings)
+                self.assertEqual(alert["type"], "host_canon_invalid")
+                self.assertIn("no fresh reading", alert["detail"])
+
+    def test_held_or_drained_host_is_quiet(self):
         self.assertEqual(self.alerts(excluded={"mac"}), [])
 
     def test_fleet_operator_gets_its_own_alert(self):
@@ -90,6 +96,9 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(alert["type"], "host_gate_closed")
         self.assertEqual(alert["since"], NOW - DAY - 60)
         self.assertEqual(alert["responsible"], "human:ellie")
+        # the gate case needs a living runner: a silent host is host_unsampled
+        self.assertEqual(self.alerts(states=[], agents=[silent],
+                                     readings={"mac": {"sampled_ts": NOW - 3600}}), [])
         recent = agent(lease_expires_ts=NOW - DAY + 60)
         self.assertEqual(self.alerts(states=[], agents=[silent, recent]), [])
         # a live lease (expiry in the future) is a lease held now
@@ -117,13 +126,36 @@ class ProjectTest(unittest.TestCase):
             self.assertIn(kind, notify.DEFAULT_TYPES)
             self.assertIn(kind, notify.TYPE_LABELS)
 
-    def test_bounded(self):
+    def test_hosts_after_the_bound_are_examined(self):
+        """B cx (#9660): hosts without agents, earlier by name, never hide a
+        later host."""
+        many = {"h%03d" % i: {"sampled_ts": NOW} for i in range(subject.MAX_HOSTS + 10)}
+        late = sorted(many)[-1]
+        alert, = self.alerts([state(host=late, canon="")],
+                             [agent(host=late, canon="")], many, responsibles={})
+        self.assertEqual(alert["host"], late)
+
+    def test_bounded_with_one_overflow_alert(self):
         many = {"h%03d" % i: {"sampled_ts": NOW} for i in range(subject.MAX_HOSTS + 10)}
         agents = [agent(name="a%03d" % i, host=h, canon="")
                   for i, h in enumerate(sorted(many))]
-        states = [state(host=h, canon="") for h in many]
-        self.assertEqual(len(self.alerts(states, agents, many, responsibles={})),
-                         subject.MAX_HOSTS)
+        # the last ten hosts have the oldest episodes: they are alerted first
+        states = [state(host=h, canon="", status_since_ts=NOW - 10 * DAY + i)
+                  for i, h in enumerate(sorted(many, reverse=True))]
+        out = self.alerts(states, agents, many, responsibles={},
+                          operator="human:smichea")
+        single = [a for a in out if a.get("host") and a["recipient"] == "host"]
+        self.assertEqual(len(single), subject.MAX_HOSTS)
+        self.assertIn(sorted(many)[-1], {a["host"] for a in single})
+        overflow, = [a for a in out if a["recipient"] == "overflow"]
+        self.assertEqual(len(overflow["hosts"]), 10)
+        self.assertEqual(overflow["responsible"], "human:smichea")
+        self.assertFalse(set(overflow["hosts"]) & {a["host"] for a in single})
+        # stable: the same causes give the same alerts at the next pass
+        again = self.alerts(states, agents, many, responsibles={},
+                            operator="human:smichea")
+        self.assertEqual([exploitation.alert_key(a) for a in out],
+                         [exploitation.alert_key(a) for a in again])
 
 
 class StatusSinceDbTest(PgTestCase):
