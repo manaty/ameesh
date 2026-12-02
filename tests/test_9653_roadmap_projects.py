@@ -36,6 +36,44 @@ class ProjectCanonTest(PgTestCase):
         fixtures.write(self.root, filename, content)
         return fixtures.commit_all(self.root)
 
+    def test_unrelated_canon_commit_keeps_applicable_project_revision(self):
+        self.put("projects/mobile.md", project())
+        self.sync()
+        key = "acme/mobile"
+        original = projects.get_definition(self.db, key)
+        history = projects.definition_history(self.db, key)
+        unrelated = self.put("notes/member-news.md", "Field team news")
+        self.assertFalse(original["revision"].endswith("@" + unrelated))
+        self.assertEqual(self.sync().authenticators.status, "synced")
+        self.assertEqual(projects.get_definition(self.db, key), original)
+        self.assertEqual(projects.definition_history(self.db, key), history)
+
+        changed = self.put("projects/mobile.md", project(outcome="Save and recover offline"))
+        self.sync()
+        revised = projects.get_definition(self.db, key)
+        self.assertTrue(revised["revision"].endswith("@" + changed))
+        self.assertEqual([h["revision"] for h in projects.definition_history(self.db, key)],
+                         [original["revision"], revised["revision"]])
+
+    def test_member_only_change_rechecks_project_and_reports_unresolved_owner(self):
+        self.put("projects/mobile.md", project(responsible="human:casey"))
+        report = self.sync().to_dict()
+        errors = [f for f in report["findings"] if f.get("roadmap_project") == "mobile"]
+        self.assertEqual([(f["code"], f["severity"], f["path"]) for f in errors],
+                         [("project-invalid", "error", "projects/mobile.md")])
+        self.assertIsNone(projects.get_definition(self.db, "acme/mobile"))
+
+        accepted = self.put("membres/casey.md", fixtures.member_fiche("casey"))
+        self.sync()
+        definition = projects.get_definition(self.db, "acme/mobile")
+        self.assertTrue(definition["revision"].endswith("@" + accepted))
+        self.assertEqual(definition["responsible"], "human:casey")
+        self.put("membres/casey.md", fixtures.fiche(type="Member", title="casey",
+                                                    local_accounts=["operator@field"]))
+        self.sync()
+        self.assertEqual(projects.get_definition(self.db, "acme/mobile"), definition)
+        self.assertEqual(len(projects.definition_history(self.db, "acme/mobile")), 1)
+
     def test_rename_retire_split_and_replay(self):
         first = self.put("projects/mobile.md", project())
         self.sync()
@@ -94,15 +132,21 @@ class ProjectCanonTest(PgTestCase):
             "  - id: acme\n    ref: main\n    bundle: .\n    workspace_path: acme\n"
             "  - id: team\n    ref: main\n    bundle: .\n    workspace_path: team\n"
             "extensions:\n  ameesh:\n    members:\n      team:\n        scope: ")
-        for scope in ("projects", "other", "projects"):
+        for index, scope in enumerate(("projects", "other", "projects", "other", "projects")):
+            if index == 3:
+                fixtures.write(team, "other/notes.md", "Updated notes")
+                fixtures.commit_all(team)
+                self.sync()
             self.put("federation.yaml", manifest + scope + "\n")
             report = self.sync()
             self.assertEqual(report.authenticators.status, "synced", report.authenticators)
             self.sync()
         history = projects.definition_history(self.db, "acme/mobile")
-        self.assertEqual([h["active"] for h in history], [True, False, True])
+        self.assertEqual([h["active"] for h in history], [True, False, True, False, True])
         self.assertEqual(history[0]["revision"], history[2]["revision"])
         self.assertIn("federation.yaml@", history[1]["revision"])
+        self.assertIn("federation.yaml@", history[3]["revision"])
+        self.assertTrue(history[4]["revision"].endswith("@" + fixtures.git(team, "rev-parse", "HEAD")))
 
     def test_execution_writer_cannot_replace_definition(self):
         self.put("projects/one.md", project())

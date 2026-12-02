@@ -41,5 +41,6 @@ the usual `ameesh canon sync` against the accepted remote branch. It applies
 the Project set in the transaction that verifies the canon, preserving the
 previous definitions on partial reads or invalid Project declarations. After
 removal the qualified ID and history remain available, and the active list
-excludes it. Project revisions record the canon reference of the synchronized
-snapshot, including the source commit. An identical sync reuses its entry.
+excludes it. The applicable revision identifies the accepted snapshot that
+introduced the current definition or reactivated the project. A commit that
+leaves both unchanged preserves the revision and its history entry.

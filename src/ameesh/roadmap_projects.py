@@ -147,7 +147,9 @@ def sync_accepted(tx, canon):
         key = definition["id"]
         seen.add(key)
         previous = old.get(key)
-        if not previous or not previous["active"] or previous["revision"] != card.ref:
+        # card.ref pins the whole member commit. Unrelated commits must leave
+        # the applicable Project revision usable by clients holding that revision.
+        if previous is None or not previous["active"] or previous["definition"] != definition:
             changes.append((key, card.ref, definition, True))
     sources = {s.member: s for s in canon.sources}
     for key, previous in old.items():
@@ -156,10 +158,13 @@ def sync_accepted(tx, canon):
         _, member, path, commit = cards.split_ref(previous["revision"])
         # A membership or scope change can remove a card at an unchanged member SHA.
         source = sources.get(member)
-        revision = (cards.make_ref(canon, member, path, source.commit)
-                    if source and source.commit != commit else
-                    cards.make_ref(canon, canon.sources[0].member, "federation.yaml",
-                                   canon.sources[0].commit))
+        prefix = source.prefix + "/" if source and source.prefix else ""
+        if (source and source.commit != commit and path.startswith(prefix)
+                and cards.in_scope(path[len(prefix):], canon.scopes.get(member))):
+            revision = cards.make_ref(canon, member, path, source.commit)
+        else:
+            root = canon.sources[0]
+            revision = cards.make_ref(canon, root.member, "federation.yaml", root.commit)
         changes.append((key, revision, previous["definition"], False))
     for key, revision, definition, active in changes:
         payload = json.dumps(definition, ensure_ascii=False)
