@@ -397,11 +397,9 @@ def _require_lease(tx, package: dict, package_id: int, composer: str,
     if not (composer and epoch):
         raise PacketLinkError(NO_LEASE % package_id)
     key = packet_composition.key(_text(package.get("app")), package_id)
-    rows = tx.query(
-        "SELECT owner, epoch FROM merge_locks WHERE target = %s AND owner IS NOT NULL"
-        " AND expires_at > clock_timestamp() FOR SHARE", (key,))
-    owner = _text(rows[0]["owner"]) if rows else ""
-    held = int(rows[0]["epoch"]) if rows else 0
+    row = storage.of(tx).work.land_holder_locked(key) or {}
+    owner = _text(row.get("owner"))
+    held = int(row.get("epoch") or 0)
     if owner != composer or held != int(epoch):
         raise PacketLinkError(
             "packet carrier #%d: composer %s (epoch %d) does not hold the "
