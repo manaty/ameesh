@@ -44,6 +44,10 @@ def _touch(top: str, moment: float) -> None:
 class _ArchiveRepo(_Repo):
     def setUp(self) -> None:
         super().setUp()
+        # The disposable origin is local; model a verified off-host HEAD.
+        proof = mock.patch.object(ha, "head_on_origin", return_value=True)
+        proof.start()
+        self.addCleanup(proof.stop)
         self.archives = os.path.join(self.base, "state", ".menage", ha.ARCHIVE_DIR)
 
     def row(self, path, lot="7"):

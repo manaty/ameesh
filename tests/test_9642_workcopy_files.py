@@ -201,6 +201,35 @@ class LooseFilesTest(unittest.TestCase):
             self.assertEqual(report["plan"][0]["data"]["notice_at"], 456)
 
 class CommitPreservationTest(unittest.TestCase):
+    def test_remote_proof_does_not_trust_deleted_tracking_ref(self):
+        from ameesh import housekeeping_archive as archive
+        with tempfile.TemporaryDirectory() as root:
+            remote = os.path.join(root, "remote.git")
+            tree = os.path.join(root, "tree")
+            subprocess.run(["git", "init", "--bare", "-q", remote], check=True)
+            subprocess.run(["git", "clone", "-q", remote, tree], check=True,
+                           capture_output=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", tree, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit",
+                "--allow-empty", "-qm", "initial")
+            git("push", "-q", "origin", "HEAD:refs/heads/saved")
+            head = git("rev-parse", "HEAD")
+            git("fetch", "-q", "origin", "+refs/heads/saved:refs/remotes/origin/saved")
+            self.assertFalse(archive.head_on_origin(tree, head))  # local is not off-host
+            real_git = archive._git
+            def simulated_github(path, *args, **kwargs):
+                if args == ("remote", "get-url", "origin"):
+                    return SimpleNamespace(stdout=b"https://github.com/org/repo.git\n")
+                return real_git(path, *args, **kwargs)
+            with mock.patch.object(archive, "_git", side_effect=simulated_github):
+                self.assertTrue(archive.head_on_origin(tree, head))
+                subprocess.run(["git", "--git-dir", remote, "update-ref", "-d",
+                                "refs/heads/saved"], check=True)
+                self.assertEqual(git("rev-parse", "refs/remotes/origin/saved"), head)
+                self.assertFalse(archive.head_on_origin(tree, head))
+
     def test_remote_archive_verifies_ref_and_reports_evidence(self):
         from ameesh import housekeeping_archive as archive
         head = "a" * 40

@@ -86,6 +86,41 @@ def require_offsite_commits(path: str, head: str) -> None:
     raise ArchiveRefused("off-host commit archive destination not configured")
 
 
+def head_on_origin(path: str, head: str, *, timeout: float = 10.0) -> bool:
+    """Prove HEAD is reachable from a live origin branch, not a stale local ref."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head or ""):
+        return False
+    deadline = time.monotonic() + max(0.0, timeout)
+    def read_git(*args):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ArchiveRefused("origin proof budget exhausted")
+        return _git(path, *args, timeout=min(3.0, left))
+    try:
+        url = read_git("remote", "get-url", "origin").stdout.decode("utf-8", "strict").strip()
+        if not re.fullmatch(r"(?:https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", url):
+            return False
+        raw = read_git("ls-remote", "--heads", "origin").stdout.decode("ascii", "strict")
+        refs = raw.splitlines()
+        if len(refs) > 5000:
+            return False
+        for line in refs:
+            parts = line.split("\t")
+            if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+                return False
+            remote_head = parts[0]
+            if remote_head == head:
+                return True
+            try:
+                read_git("merge-base", "--is-ancestor", head, remote_head)
+            except ArchiveRefused:
+                continue
+            return True
+    except (OSError, ValueError, UnicodeError, ArchiveRefused):
+        pass
+    return False
+
+
 def archive_private_origin(path: str, head: str, host: str, agent: str) -> dict:
     """Push and verify a commit archive on a positively identified private GitHub repo.
 

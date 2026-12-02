@@ -4821,7 +4821,9 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                     lot=base.get("lot"), state=state or "", branch=st.get("branch") or "",
                     head=st.get("head") or "", repo=repo or "", now=now,
                     retention_s=float(archive["retention"]), deadline=deadline))
-            if not st.get("pushed"):
+            proof_time = 10.0 if budget is None else min(10.0, budget.window(reserve_s).remaining())
+            if not st.get("pushed") or not housekeeping_archive.head_on_origin(
+                    path, st["head"], timeout=proof_time):
                 made["offsite"] = housekeeping_archive.archive_private_origin(
                     path, st.get("head") or "", host, base.get("agent") or "")
         except (housekeeping_archive.ArchiveRefused, OSError) as exc:
@@ -5179,6 +5181,10 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         target_ref, landed_head = _worktree_lot_evidence(db, idents, branch, path, window)
         st = worktree_state(path, budget=window, target=target_ref,
                             integrated_head=landed_head)
+        def verify_original_head():
+            current = _git(["rev-parse", "--verify", "HEAD"], path, budget=window)
+            return ("HEAD changed or unreadable; kept" if current is None or current.returncode
+                    or current.stdout.strip() != st.get("head") else "")
         if not st["exists"]:
             plan.append(dict(base, action="disparu", detail=why))
             if not dry_run:
@@ -5276,7 +5282,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                     archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                     allow=allow, lock_path=lock_path, journal_path=journal_path,
                     skip_roots=skip_roots, held="ignored files only",
-                    budget=budget, reserve_s=reserve_s)
+                    host=host, budget=budget, reserve_s=reserve_s)
                 entries += done["entries"]
                 plan.append(done["plan"])
                 if done["removed"]:
@@ -5292,14 +5298,21 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             if dry_run:
                 size, _whole = build_artifacts.size_of(
                     path, budget=_phase_budget(budget, reserve_s))
-                plan.append(dict(base, action="retrait", bytes=size, detail=why))
+                plan.append(dict(base, action="retrait", bytes=size,
+                                 detail=why + "; live origin proof required at removal"))
+                continue
+            from . import housekeeping_archive
+            if not housekeeping_archive.head_on_origin(
+                    path, st["head"], timeout=min(10.0, window.remaining()) if window else 10.0):
+                plan.append(dict(base, action="garde", detail="origin no longer proves HEAD; kept"))
                 continue
             outcome, freed, note, built = _remove_kept_worktree(
                 path, row.get("repo") or common_dir(path, budget=window), st["gitdir"],
                 artifacts=artifacts,
                 allow=allow,
                 lock_path=lock_path, journal_path=journal_path, skip_roots=skip_roots,
-                idle_before=idle_before, budget=budget, reserve_s=reserve_s)
+                idle_before=idle_before, verify=verify_original_head,
+                budget=budget, reserve_s=reserve_s)
             entries += [dict(base, kind="artifact", detail="%s; %s" % (why, b.pop("detail")),
                              **b) for b in built]
             if outcome in ("garde", "attend"):
@@ -5384,8 +5397,15 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # temps qui reste, réserve déduite — il ne parcourt pas l'arbre entier
         # sous host-pass.
         size = size_of(path, budget=_phase_budget(budget, reserve_s))
-        plan.append(dict(base, action="retrait", bytes=size, detail=why))
+        plan.append(dict(base, action="retrait", bytes=size,
+                         detail=why + ("; live origin proof required at removal" if dry_run else "")))
         if dry_run:
+            continue
+        from . import housekeeping_archive
+        if not housekeeping_archive.head_on_origin(
+                path, st["head"], timeout=min(10.0, window.remaining()) if window else 10.0) \
+                or verify_original_head():
+            plan[-1] = dict(base, action="garde", detail="origin no longer proves HEAD; kept")
             continue
         ok, error = remove_worktree(path, row.get("repo") or "", budget=window)
         if ok:

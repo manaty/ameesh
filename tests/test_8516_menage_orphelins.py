@@ -38,6 +38,10 @@ class OrphelinsArchiveTest(PgTestCase):
         os.makedirs(os.path.join(self.tmp, "system-tmp"), exist_ok=True)
         _pose_system_tmp(self, os.path.join(self.tmp, "system-tmp"))
         _sans_processus(self)
+        # The disposable origin is local; model a verified off-host HEAD.
+        proof = mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=True)
+        proof.start()
+        self.addCleanup(proof.stop)
         self.policy = menage.Policy(dirty_worktree_after=AFTER,
                                     dirty_archive_retention=RETENTION)
         self.archives = os.path.join(self.state, ".menage", "worktree-archives")
