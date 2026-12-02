@@ -5,10 +5,12 @@ The tier is chosen once, server-side; the Job only receives the route and the
 protocol. No Responses <-> Messages translation happens in the relay and no
 in-turn fallback exists (the next admission moves tier).
 """
+import dataclasses
 import hashlib
 import io
 import json
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -217,16 +219,24 @@ class SandboxMessagesTransportTest(unittest.TestCase):
         self.assertEqual(caught.exception.status, 403)
         instance._forward.assert_not_called()
 
-    def test_deepseek_availability_fails_closed_without_a_key_or_health(self):
-        instance = self.instance()
+    def test_deepseek_availability_fails_closed_on_model_key_health_or_quota(self):
+        instance, admission = self.instance(), self.admission()
         instance.secrets = SimpleNamespace(key=mock.Mock(side_effect=relay.SecretError('absent')))
-        self.assertFalse(instance._sandbox_deepseek_available())
+        self.assertFalse(instance._sandbox_deepseek_available(admission))
         instance.secrets = SimpleNamespace(key=lambda _: 'server-key')
         instance._check_credentials = mock.Mock(
             side_effect=relay.Refused(503, 'authentication_error', 'failing'))
-        self.assertFalse(instance._sandbox_deepseek_available())
+        self.assertFalse(instance._sandbox_deepseek_available(admission))
         instance._check_credentials = mock.Mock()
-        self.assertTrue(instance._sandbox_deepseek_available())
+        with mock.patch('ameesh.account_window.server_cooldown_until',
+                        return_value=0.0):
+            self.assertTrue(instance._sandbox_deepseek_available(admission))
+        instance.policy = relay.StaticPolicy({'agent': ['deepseek-*']})
+        self.assertFalse(instance._sandbox_deepseek_available(
+            SimpleNamespace(identity=admission.identity, model='gpt-5-codex')))
+        with mock.patch('ameesh.account_window.server_cooldown_until',
+                        return_value=time.time() + 60):
+            self.assertFalse(instance._sandbox_deepseek_available(admission))
 
 
 class DeepSeekTierPgTest(PgTestCase):
@@ -236,7 +246,8 @@ class DeepSeekTierPgTest(PgTestCase):
         super().setUp()
         for table in ('tranche_relay_requests', 'sandbox_results', 'sandbox_turns',
                       'tranche_events', 'tranche_reservations', 'tranche_limits',
-                      'account_reservations', 'account_budgets', 'turn_costs'):
+                      'account_reservations', 'account_budgets', 'turn_costs',
+                      'account_rate_events'):
             self.db.execute('delete from ' + table)
         storage.of(self.db).budgets.account_put('provider', 100, actor='human:t')
         turn_admission.tranche_create(self.db, 'migration', 'project', 50,
@@ -259,6 +270,92 @@ class DeepSeekTierPgTest(PgTestCase):
             billing_account='provider', responsible='human:alice',
             registry_canon=row['canon'], model='deepseek-chat')
         self.policy = Policy('c' * 40, ('plan', 'deepseek'), False)
+
+    def admit(self, admission, policy):
+        """Call the admission handler against the live turn and its database."""
+        instance = relay.Relay.__new__(relay.Relay)
+        instance.config = relay.RelayConfig()
+        instance.db, instance.cfg = self.db, mock.Mock()
+        instance._db_lock = threading.Lock()
+        instance.secrets = SimpleNamespace(key=lambda _: 'server-key')
+        instance._check_credentials = mock.Mock()
+        instance.policy = relay.StaticPolicy({'agent': ['deepseek-*']})
+        instance._openai_model_available = mock.Mock(return_value=True)
+        handler = mock.Mock()
+        handler.command, handler.path = 'POST', relay.PREFIX + 'sandbox/admit'
+        handler.headers = {'authorization': 'Bearer amsb1.' + 'x' * 43,
+                           'content-length': '2'}
+        handler.rfile, handler.wfile = io.BytesIO(b'{}'), io.BytesIO()
+        with mock.patch('ameesh.migrations.require_compatible_writer'), \
+             mock.patch('ameesh.sandbox_relay.Tokens') as tokens, \
+             mock.patch('ameesh.sandbox_relay.admitted_policy', return_value=policy), \
+             mock.patch('ameesh.mediated_plan_auth.usable_accounts', return_value=[]), \
+             mock.patch('ameesh.mediated_plan_auth.select_account', return_value=None), \
+             mock.patch('ameesh.sandbox_relay.api_key_for_admission',
+                        return_value='api-secret'):
+            tokens.return_value.verify_plan_admission.return_value = admission
+            instance._sandbox_admit(handler)
+        return json.loads(handler.wfile.getvalue()), instance
+
+    def test_admitted_codex_model_falls_back_to_the_api_tier(self):
+        policy = Policy('c' * 40, ('deepseek', 'api_key'), True)
+        body, instance = self.admit(
+            dataclasses.replace(self.admission, model='gpt-5-codex'), policy)
+        self.assertEqual(body, {'route': 'sandbox/v1', 'protocol': 'responses'})
+        self.assertEqual(self.db.query('select tier from sandbox_relay_selections')[0]['tier'],
+                         'api_key')
+
+    def test_a_shared_quota_cooldown_falls_back_to_the_api_tier(self):
+        from ameesh import account_window
+        account_window.record_server_refusal(
+            self.db, 'deepseek', relay.CREDENTIAL_ACCOUNT, 'host', 'agent', 'quota')
+        policy = Policy('c' * 40, ('deepseek', 'api_key'), True)
+        body, _instance = self.admit(self.admission, policy)
+        self.assertEqual(body, {'route': 'sandbox/v1', 'protocol': 'responses'})
+        self.assertEqual(self.db.query('select tier from sandbox_relay_selections')[0]['tier'],
+                         'api_key')
+
+    def test_a_deepseek_quota_refusal_cools_the_tier(self):
+        from ameesh import account_window
+        sandbox_relay.select_once(
+            self.db, self.admission, self.policy, select_plan=lambda *_: None,
+            api_available=lambda _: False, deepseek_available=lambda: True)
+        token, _ = sandbox_relay.issue(
+            self.db, agent='agent', owner='owner', epoch=7, turn_id='turn-key',
+            host=self.identity.host)
+        instance = relay.Relay.__new__(relay.Relay)
+        instance.config = relay.RelayConfig()
+        instance.db, instance.cfg = self.db, mock.Mock()
+        instance._db_lock = threading.Lock()
+        instance.policy = relay.StaticPolicy({'agent': ['deepseek-*']})
+        instance.limiter = mock.Mock()
+        instance.limiter.take.return_value = 0
+        instance.limiter.enter.return_value = True
+        instance._check_budget = mock.Mock()
+        instance._check_credentials = mock.Mock()
+        instance.secrets = SimpleNamespace(key=lambda _: 'server-key')
+        instance._forward = mock.Mock()
+        body = json.dumps({'model': 'deepseek-chat', 'max_tokens': 8}).encode()
+        handler = mock.Mock()
+        handler.command, handler.path = 'POST', relay.PREFIX + 'deepseek/v1/messages'
+        handler.headers = {'x-api-key': token, 'content-length': str(len(body))}
+        handler.rfile, handler.wfile = io.BytesIO(body), io.BytesIO()
+
+        def forward(_handler, _identity, _tier, _rest, _body, _key, _length, **options):
+            options['before_response'](options['relay_request_id'], 429,
+                                       b'{"error":{"message":"rate limit"}}')
+        instance._forward.side_effect = forward
+        with mock.patch('ameesh.migrations.require_compatible_writer'), \
+             mock.patch('ameesh.sandbox_relay.admitted_policy',
+                        return_value=self.policy):
+            instance._sandbox_messages(handler)
+        row = self.db.query('select * from account_rate_events')[0]
+        self.assertEqual((row['harness'], row['account'], row['agent']),
+                         ('deepseek', relay.CREDENTIAL_ACCOUNT, 'agent'))
+        self.assertIn('rate limit', row['detail'])
+        self.assertGreater(account_window.server_cooldown_until(
+            self.db, 'deepseek', relay.CREDENTIAL_ACCOUNT), time.time())
+        self.assertFalse(instance._sandbox_deepseek_available(self.admission))
 
     def test_selection_persists_deepseek_without_a_seat_and_is_reused(self):
         self.assertEqual(

@@ -461,6 +461,50 @@ def record_rate_limit(db, harness: str, account: str | None, host: str,
         _log("[%s] short-window 429 not recorded (%s)" % (agent, exc))
 
 
+def record_server_refusal(db, harness: str, account: str | None, host: str,
+                          agent: str, detail: str | None = None) -> None:
+    """Journalise un refus fournisseur d'une clé serveur sans compte d'agent.
+
+    #9659 : le palier DeepSeek d'un tour sandbox ne porte pas de compte de
+    forfait, mais son quota est partagé par tous les tours du relais. Même
+    journal et même escalade que `record_rate_limit`, sans la garde
+    `enabled(harness)` : le cooldown est relu par l'admission du palier.
+    Best-effort, comme le journal des comptes.
+    """
+    api = _api(db)
+    if api is None:
+        return
+    texte = " ".join(str(detail or "").split())[:DETAIL_MAX] or None
+    try:
+        api.record(harness, account or "", host or "", agent or "", RATE_LIMITED, texte)
+    except Exception as exc:  # noqa: BLE001 - le journal ne casse jamais un tour
+        _log("[%s] server %s refusal not recorded (%s)" % (agent, harness, exc))
+
+
+def server_cooldown_until(db, harness: str, account: str | None,
+                          now: float | None = None) -> float:
+    """Fin du cooldown partagé d'une clé serveur, 0 si aucun (#9659).
+
+    Lecture best-effort : un journal indisponible rend 0 (le palier reste
+    disponible) ; l'appelant garde ses autres gardes (clé, santé, modèle).
+    """
+    api = _api(db)
+    if api is None:
+        return 0.0
+    now = time.time() if now is None else float(now)
+    try:
+        recent = api.recent(harness, account or "", BURST_WINDOW_S) or {}
+        count = int(recent.get("count") or 0)
+        last = recent.get("last_at_ts")
+        if count <= 0 or last is None:
+            return 0.0
+        until = float(last) + cooldown_for(count)
+        return until if until > now else 0.0
+    except Exception as exc:  # noqa: BLE001 - lecture facultative, jamais fatale
+        _log("[%s] server %s cooldown unreadable (%s)" % (account, harness, exc))
+        return 0.0
+
+
 def record_start(db, harness: str, account: str | None, host: str,
                  agent: str) -> None:
     """Journalise le début d'un tour du compte logique (#3779).

@@ -986,7 +986,7 @@ class Relay:
         and calls the existing server relay with its amsb1. turn bearer. The
         selection is fixed at admission; an exhaustion here ends the turn.
         """
-        from . import migrations, sandbox_relay
+        from . import account_window, migrations, sandbox_relay
         from . import db as db_mod
         from .storage.postgres import turn_admission
         token = self._request_token(handler)
@@ -1042,7 +1042,23 @@ class Relay:
                 raise Refused(503, 'api_error', 'relais indisponible (clé du serveur)') from None
 
             def before_response(request_id, status, response_body):
+                detail = ''
+                if status in (402, 429) and response_body:
+                    try:
+                        document = json.loads(response_body)
+                        error = document.get('error') if isinstance(document, dict) else None
+                        detail = (error.get('message') if isinstance(error, dict)
+                                  else str(error or ''))
+                    except (ValueError, UnicodeError):
+                        detail = response_body[:500].decode('utf-8', 'replace')
                 with self._db_lock:
+                    if status in (402, 429):
+                        # A quota/rate refusal is shared by every turn of the
+                        # server key: the next admission must skip the tier,
+                        # not send another turn into the same wall.
+                        account_window.record_server_refusal(
+                            self.db, 'deepseek', CREDENTIAL_ACCOUNT, identity.host,
+                            identity.agent, detail)
                     sandbox_relay.mark_response_started(self.db, admission, 'deepseek', request_id)
 
             upstream_attempted = True
@@ -1095,7 +1111,7 @@ class Relay:
             # them (it would deadlock on the non-reentrant lock). A policy that
             # cannot select the tier pays no probe.
             deepseek = ('deepseek' in policy.order
-                        and self._sandbox_deepseek_available())
+                        and self._sandbox_deepseek_available(admission))
 
             class ApiProbeNeeded(Exception):
                 pass
@@ -1138,14 +1154,22 @@ class Relay:
         handler.end_headers()
         handler.wfile.write(payload)
 
-    def _sandbox_deepseek_available(self) -> bool:
+    def _sandbox_deepseek_available(self, admission) -> bool:
         """Fail closed: a sandbox turn never selects a tier it cannot serve.
 
-        The DeepSeek tier reuses the server's existing Messages relay and key;
-        a missing key or a credential recorded as failing skips the tier. The
-        per-model policy is still applied on the request itself.
+        The DeepSeek tier reuses the server's existing Messages relay and key.
+        It is skipped unless the admitted model is admitted by the server's
+        DeepSeek policy (a Codex model must reach `api_key`, not fail on the
+        wrong upstream), the key is present, its credential is not recorded
+        failing, and no shared 402/429 cooldown is open.
         """
+        from . import account_window
         from . import db as db_mod
+        try:
+            if self.policy.refusal(admission.identity, admission.model):
+                return False
+        except Exception:
+            return False
         try:
             self.secrets.key('deepseek')
         except SecretError:
@@ -1153,6 +1177,12 @@ class Relay:
         try:
             self._check_credentials('deepseek')
         except (Refused, db_mod.DbError):
+            return False
+        try:
+            if (account_window.server_cooldown_until(
+                    self.db, 'deepseek', CREDENTIAL_ACCOUNT) > time.time()):
+                return False
+        except Exception:
             return False
         return True
 
