@@ -54,6 +54,8 @@ _SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 #: Every fingerprint refusal starts with this prefix (#5665).
 FINGERPRINT_REFUSAL = "fingerprint: "
+#: #9685: a host interpreter change that cannot be rebuilt is named this way.
+INTERPRETER_REFUSAL = "interpreter: "
 #: #6761: every refusal of the sequence's own configuration starts here.
 SEQUENCE_REFUSAL = "sequence config: "
 #: #6761: the variables `config.load` reads as the DSN, in its priority order.
@@ -908,6 +910,8 @@ STANDBY_STATE = "standby-refresh.json"
 DEPLOYED_HISTORY = 100
 #: #7750: standby worktrees stay apart from the retained attempt trees.
 STANDBY_WORKTREE_PREFIX = "ameesh-staging-standby-"
+#: #9685: the worktree used to rebuild a live venv on a new host interpreter.
+INTERPRETER_WORKTREE_PREFIX = "ameesh-staging-interp-"
 
 
 def _venv_path(options) -> str:
@@ -920,19 +924,47 @@ def _venv_name(path: str) -> str:
     return name[len("venv-"):] if name.startswith("venv-") else ""
 
 
+def _venv_commit(name: str) -> str:
+    """#9685: the commit prefix of a version, without its build suffix.
+
+    A venv rebuilt on an updated host interpreter keeps the commit but adds
+    `-<interpreter7>` to its directory name (`venv-<sha7>-<interpreter7>`);
+    every reader that reasons about the deployed commit compares this prefix,
+    while the full name still names one concrete, immutable directory."""
+    return name.split("-", 1)[0] if isinstance(name, str) else ""
+
+
+def _live_build(options) -> str:
+    """#9685: the full version directory `venv-courant` names, or ""."""
+    try:
+        return _venv_name(os.readlink(os.path.join(
+            os.path.dirname(_venv_path(options)), BASCULE_CURRENT)))
+    except OSError:
+        return ""
+
+
+def _interpreter_digest(python: str) -> tuple:
+    """#9685: (resolved base interpreter, its SHA256) or ("", "") if unreadable."""
+    resolved = os.path.realpath(python)
+    try:
+        return resolved, _sha256(resolved)
+    except OSError:
+        return resolved, ""
+
+
 def executor_venv(options) -> dict:
     """#7164: the version this process runs and the one its venv now names.
 
     `running` is read from this interpreter (`sys.prefix`), `live` from the
-    `venv-courant` link that the next timer pass starts on. Evidence only:
-    an unreadable value is empty, never a refusal."""
-    running = _venv_name(str(Path(sys.prefix).resolve()))
-    try:
-        live = _venv_name(os.readlink(os.path.join(
-            os.path.dirname(_venv_path(options)), BASCULE_CURRENT)))
-    except OSError:
-        live = ""
-    return {"running": running, "live": live}
+    `venv-courant` link that the next timer pass starts on; both are commit
+    prefixes (#9685 strips a build suffix so the stale alert keeps comparing
+    the deployed commit). `build` is the full live directory name, the one
+    that identifies a concrete venv. Evidence only: an unreadable value is
+    empty, never a refusal."""
+    running_build = _venv_name(str(Path(sys.prefix).resolve()))
+    live_build = _live_build(options)
+    return {"running": _venv_commit(running_build),
+            "live": _venv_commit(live_build), "build": live_build}
 
 
 def deployed_commit(db, key: str) -> str:
@@ -1118,16 +1150,18 @@ def _venv_step(argv, *, cwd=None) -> str | None:
     return public_reason(lines[-1] if lines else "code %d" % proc.returncode, 200)
 
 
-def refresh_venv(options, repo: str, tree: str, sha: str) -> dict:
+def refresh_venv(options, repo: str, tree: str, sha: str, *,
+                 force: bool = False) -> dict:
     """#7164: `_refresh_venv`, whose surprises are a refusal, never raised."""
     try:
-        return _refresh_venv(options, repo, tree, sha)
+        return _refresh_venv(options, repo, tree, sha, force=force)
     except Exception as exc:  # noqa: BLE001 - the pass is already completed
         return {"state": "refused", "to": sha[:7],
                 "reason": "executor error: " + type(exc).__name__}
 
 
-def _refresh_venv(options, repo: str, tree: str, sha: str) -> dict:
+def _refresh_venv(options, repo: str, tree: str, sha: str, *,
+                  force: bool = False) -> dict:
     """#7164: bring the executor's own venv to the commit it just deployed.
 
     The sealed route of DEPLOIEMENT-HOTE-AGENTS (#5711), from this account's
@@ -1136,14 +1170,29 @@ def _refresh_venv(options, repo: str, tree: str, sha: str) -> dict:
     rebuilt), produce its sealed manifest, `bascule.py preparer` with the four
     locked options, `activer`, then a launch check on the new venv; a failed
     check is a `retour`. Forward only: a live version that is not an ancestor
-    of `sha` is left alone. Never raised: the record carries the outcome."""
+    of `sha` is left alone. Never raised: the record carries the outcome.
+
+    #9685: `force=True` rebuilds the same commit on the current host
+    interpreter, under the build-qualified version `<sha7>-<interpreter7>`,
+    even though `venv-courant` already names that commit. A patch upgrade of
+    `/usr/bin/python3.x` changes the bytes behind the venv's `bin/python`
+    symlink and invalidates the sealed manifest and the executor's
+    `expected_sha256` pins; the new directory keeps the running process on its
+    own concrete path (no in-place change) and `activer` repins the configs."""
     update = options.get("venv_update")
     if not update:
         return {"state": "unconfigured"}
     venv, work, python = update["venv"], update["work"], update["python"]
+    live_build = executor_venv(options).get("build") or ""
+    live = _venv_commit(live_build)
     version = sha[:7]
-    live = executor_venv(options)["live"]
-    if live and sha.startswith(live):
+    if force:
+        interpreter, digest = _interpreter_digest(python)
+        if not digest:
+            return {"state": "refused", "from": live, "to": version,
+                    "reason": "interpreter unreadable (%s)" % interpreter}
+        version = "%s-%s" % (sha[:7], digest[:7])
+    if not force and live and sha.startswith(live):
         return {"state": "current", "from": live}
     if not live:
         return {"state": "refused", "reason": "live venv unreadable (%s)"
@@ -1197,7 +1246,7 @@ def _refresh_venv(options, repo: str, tree: str, sha: str) -> dict:
             python, "-I", os.path.join(tools, "venv-staging.py"), "produire",
             "--clone", repo, "--sha", sha, "--lock", lock,
             "--wheelhouse", wheelhouse, "--python", python, "--scelle",
-            "--output", manifest]))
+            "--version", version, "--output", manifest]))
         failure = None
         for step, argv in steps:
             error = _venv_step(argv)
@@ -1213,7 +1262,7 @@ def _refresh_venv(options, repo: str, tree: str, sha: str) -> dict:
     # caller without one (older callers, tests) keeps the previous argv.
     activate = [python, "-I", os.path.join(tools, "bascule.py"),
                 "activer", "--venv", venv, "--version", version,
-                "--precedent", live]
+                "--precedent", live_build]
     if options.get("config_path"):
         activate += ["--staging-config", options["config_path"]]
     steps = [
@@ -1261,6 +1310,117 @@ def _refresh_venv(options, repo: str, tree: str, sha: str) -> dict:
         return {"state": "installed", "from": live, "to": version,
                 "note": "package link: " + (exc.strerror or type(exc).__name__)}
     return {"state": "installed", "from": live, "to": version}
+
+
+def interpreter_drift(options) -> dict:
+    """#9685: the live venv interpreter pins changed by a host upgrade.
+
+    A patch upgrade of `/usr/bin/python3.x` changes the bytes behind the live
+    venv's `bin/python` symlink; the sealed manifest and `expected_sha256`
+    then describe the old binary, although no byte of the venv moved. Returns
+    {} when there is nothing to rebuild, otherwise the live build, the current
+    base interpreter and the pinned paths that changed.
+
+    Closed on doubt: a mismatch is a drift only for a pin that names the live
+    (or stable) venv's `bin/python`, is still a symlink to the configured base
+    interpreter, and passes the same ownership guard as `fingerprints`. Any
+    other mismatch keeps the ordinary fingerprint refusal."""
+    update = options.get("venv_update")
+    if not isinstance(update, dict):
+        return {}
+    python = update.get("python")
+    expected = options.get("expected_sha256")
+    if not isinstance(python, str) or not isinstance(expected, dict) or not expected:
+        return {}
+    build = _live_build(options)
+    if not build:
+        return {}
+    base = os.path.dirname(_venv_path(options))
+    live_dir = os.path.realpath(os.path.join(base, "venv-" + build))
+    stable_dir = os.path.realpath(_venv_path(options))
+    interpreter, digest = _interpreter_digest(python)
+    if not digest:
+        return {}
+    changed = []
+    for path, previous in sorted(expected.items()):
+        if not isinstance(path, str) or os.path.basename(path) != "python":
+            continue
+        holder = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+        if os.path.realpath(holder) not in (live_dir, stable_dir):
+            continue
+        if (not os.path.islink(path)
+                or os.path.realpath(path) != interpreter
+                or previous == digest):
+            continue
+        problem = path_problem(path)
+        if problem:
+            return {}
+        changed.append((path, previous))
+    if not changed:
+        return {}
+    # The rebuild repins every entry of the live venv. Only an
+    # interpreter-only drift may reach it: a probe, package or script pin
+    # that also differs is a real surprise, left to the ordinary refusal.
+    changed_paths = {path for path, _ in changed}
+    for path, previous in sorted(expected.items()):
+        if path in changed_paths:
+            continue
+        try:
+            real = os.path.realpath(path)
+            actual = (_tree_sha256(real) if os.path.isdir(real)
+                      else _sha256(real))
+        except OSError:
+            return {}
+        if actual != previous:
+            return {}
+    return {"build": build, "interpreter": interpreter, "sha256": digest,
+            "previous": changed[0][1], "paths": [path for path, _ in changed]}
+
+
+def rebuild_interpreter(options, drift: dict) -> dict:
+    """#9685: rebuild the live commit's venv on the current base interpreter.
+
+    The same sealed route as #7164, forced under the build-qualified version
+    `venv-<sha7>-<interpreter7>`; the running process keeps its own concrete
+    directory, and `activer` repins the configuration. Never raised: the
+    outcome names the refused step."""
+    update = options.get("venv_update")
+    if not isinstance(update, dict):
+        return {"state": "refused", "reason": "venv_update is not configured"}
+    live = _venv_commit(drift.get("build") or "")
+    if not live:
+        return {"state": "refused", "reason": "live venv unreadable"}
+    repo = str(Path(options.get("repo") or "").resolve())
+    if not os.path.isdir(repo):
+        return {"state": "refused", "from": live,
+                "reason": "repo not found (%s)" % repo}
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--verify", "--quiet",
+             "--end-of-options", live + "^{commit}"],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"state": "refused", "from": live,
+                "reason": "git: " + type(exc).__name__}
+    sha = proc.stdout.strip()
+    if proc.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return {"state": "refused", "from": live,
+                "reason": "live commit not readable (%s)" % live}
+    from ameesh import release_cutoff
+    try:
+        folder, tree = release_cutoff._worktree(
+            repo, sha, prefix=INTERPRETER_WORKTREE_PREFIX)
+    except Exception as exc:  # noqa: BLE001 - a preparation never raises
+        return {"state": "refused", "from": live, "to": sha[:7],
+                "step": "worktree",
+                "reason": public_reason(type(exc).__name__ + ": " + str(exc))}
+    try:
+        return refresh_venv(options, repo, tree, sha, force=True)
+    finally:
+        try:
+            release_cutoff._drop_worktree(repo, folder, tree)
+        except Exception:  # noqa: BLE001 - the kept tree is not the outcome
+            pass
 
 
 def forge_runs(slug: str, sha: str) -> list:
@@ -1661,6 +1821,36 @@ def tick(db, cfg, options) -> dict:
             if request.get("blocked_reason") == reason:
                 return {"state": "blocked", "reason": reason}
             return blocked(reason)
+        # #9685: a patch upgrade of the host interpreter changes the bytes
+        # behind the live venv's bin/python symlink without touching the venv.
+        # Its sealed manifest and our expected_sha256 pins then describe the
+        # old binary, and every request would be refused as a fingerprint
+        # surprise. Rebuild the live commit's venv on the current interpreter
+        # (a new build-qualified directory, never an in-place change), re-read
+        # the repinned configuration, then fingerprint normally. A failed
+        # rebuild is a named refusal, urgent like any blocked request.
+        drift = interpreter_drift(options)
+        if drift:
+            if not options.get("config_path"):
+                return blocked(INTERPRETER_REFUSAL + "host interpreter "
+                               "changed; no config_path to repin it")
+            outcome = rebuild_interpreter(options, drift)
+            request = dict(request, interpreter_refresh=dict(
+                drift, result=outcome))
+            if outcome.get("state") != "installed":
+                reason = (INTERPRETER_REFUSAL + "host interpreter changed; "
+                          "rebuild %s: %s"
+                          % (outcome.get("step") or outcome.get("state") or "?",
+                             outcome.get("reason") or "unknown"))
+                if request.get("blocked_reason") == reason:
+                    return {"state": "blocked", "reason": reason}
+                return blocked(public_reason(reason, 400))
+            try:
+                options = settings(options["config_path"])
+            except (OSError, ValueError) as exc:
+                return blocked(INTERPRETER_REFUSAL + "rebuild installed but "
+                               "the repinned configuration is unreadable: "
+                               + type(exc).__name__)
         # #5665: the probe and its notifier, read and fingerprinted before
         # any host operation; recorded in the attempt.
         prints, problem = fingerprints(options, env)
