@@ -15,14 +15,6 @@ _DEFAULT_CANON = """
       FROM canon_state WHERE canon = ''
 """
 
-# Keep references under the caller's table, column and row permissions, even
-# when the journal itself is readable. No access through a privileged view.
-_VISIBLE_TARGET = """
-LEFT JOIN work_items w ON w.id = e.lot_id
-LEFT JOIN work_packages k ON k.id = e.package_id
-                         AND coalesce(k.canon, (SELECT id FROM default_canon))
-                             IS NOT DISTINCT FROM e.package_canon
-"""
 _EVENT_COLUMNS = """
 e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor,
 CASE WHEN e.lot_id IS NULL THEN 'package' ELSE 'lot' END AS target_kind,
@@ -47,12 +39,14 @@ def target(db, kind, ident):
 
 
 def history(db, project_id, request_id=None):
-    sql = ("WITH default_canon AS (" + _DEFAULT_CANON + ") SELECT " + _EVENT_COLUMNS + """
+    """Read receipts for visible targets, even after a package changes canon."""
+    sql = ("SELECT " + _EVENT_COLUMNS + """
            FROM roadmap_project_link_events e JOIN roadmap_projects p ON p.id = e.project_id
-           """ + _VISIBLE_TARGET + """
+           LEFT JOIN work_items w ON w.id = e.lot_id
+           LEFT JOIN work_packages k ON k.id = e.package_id
            WHERE e.project_id = %s AND (w.id IS NOT NULL OR k.id IS NOT NULL)
            """)
-    params = (db.cfg.host, project_id,)
+    params = (project_id,)
     if request_id is not None:
         sql += " AND e.request_id = %s"
         params += (request_id,)
@@ -64,16 +58,19 @@ def version(db, project_id):
                     " FROM roadmap_project_link_events WHERE project_id = %s", (project_id,))[0]["version"]
 
 
-def last_action(db, project_id, relation, lot_id, package_id, canon):
+def attached_canons(db, project_id, relation, lot_id, package_id):
+    """Return the canons with an open attachment for this target and relation."""
     rows = db.query("""
-        SELECT action FROM roadmap_project_link_events
-         WHERE project_id = %s AND relation = %s
-           AND lot_id IS NOT DISTINCT FROM %s::bigint
-           AND package_id IS NOT DISTINCT FROM %s::text
-           AND package_canon IS NOT DISTINCT FROM %s::text
-         ORDER BY version DESC LIMIT 1
-    """, (project_id, relation, lot_id, package_id, canon))
-    return rows[0]["action"] if rows else None
+        SELECT package_canon FROM (
+            SELECT DISTINCT ON (package_canon) package_canon, action
+              FROM roadmap_project_link_events
+             WHERE project_id = %s AND relation = %s
+               AND lot_id IS NOT DISTINCT FROM %s::bigint
+               AND package_id IS NOT DISTINCT FROM %s::text
+             ORDER BY package_canon, version DESC
+        ) latest WHERE action = 'attach'
+    """, (project_id, relation, lot_id, package_id))
+    return [row["package_canon"] for row in rows]
 
 
 def append(db, project_id, version, request_id, revision, action, relation,
@@ -114,7 +111,11 @@ def work_rows(db, project_ids, *, active_only, lot_id=None):
         ), links AS (
             SELECT e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation,
                    w.title, w.state, k.kind AS package_kind, k.canon AS anchor_canon
-              FROM latest e """ + _VISIBLE_TARGET + """
+              FROM latest e
+              LEFT JOIN work_items w ON w.id = e.lot_id
+              LEFT JOIN work_packages k ON k.id = e.package_id
+                    AND coalesce(k.canon, (SELECT id FROM default_canon))
+                        IS NOT DISTINCT FROM e.package_canon
              WHERE e.action = 'attach' AND (w.id IS NOT NULL OR k.present)
         ), packages(project_id, root_id, relation, canon, id, path) AS (
             SELECT project_id, package_id, relation, anchor_canon, package_id, ARRAY[package_id]
