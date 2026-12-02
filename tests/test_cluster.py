@@ -516,6 +516,11 @@ HORS_CONTRAT = {
         "expires_at", "consumed_at", "consumed_by", "unconsumed", "unexpired",
         "key_known", "key_live", "key_matches", "key_is_owner"},
     "host_release_operations": {"operation", "host", "manifest_digest", "created_at"},
+    # #9654 (0626) : les liens aux travaux et leurs décisions, comme
+    # work_item_links, restent internes et fermés aux deux rôles superviseur.
+    "roadmap_project_link_events": {
+        "project_id", "version", "request_id", "revision", "action", "relation",
+        "lot_id", "package_id", "package_canon", "actor", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",
                                     "completed_at"},
