@@ -1,4 +1,4 @@
-# Hôte pod partagé à N tenants — chart de référence (#7695 P2, #7699 P6)
+# Hôte pod partagé à N tenants — chart de référence (#7695 P2, #7699 P6, #9676)
 
 Chart d'un hôte pod ameesh **partagé** : un superviseur et N conteneurs de
 tenant dans le même pod, **un PVC par tenant**, un seul `fsGroup` neutre, et
@@ -122,6 +122,33 @@ network:
 - L'**application** dépend du CNI. `kind` accepte les objets mais ne prouve
   pas le filtrage ; Q-TPK le qualifie (voir le runbook).
 
+## Ressources des conteneurs (#9676)
+
+`host.exemple.yaml` règle les `requests` et `limits` de chaque conteneur du
+pod dans un bloc `resources` ; les valeurs du fichier sont celles d'avant le
+réglage, donc un fichier sans bloc rend exactement le même chart. Chaque rôle
+accepte `requests`/`limits` avec les clés `cpu` et `memory` ; un champ absent
+garde son défaut. `tenant` s'applique à chaque conteneur de tenant,
+`canon-init` est le conteneur d'init nommé `canon`, et `canon-fetch` le
+sidecar. Le conteneur de connexion de siège vit dans
+[`../pod-login/`](../pod-login/README.md), hors de ce chart : son rôle n'est
+pas accepté ici tant que le conteneur n'existe pas.
+
+```yaml
+resources:
+  tenant:
+    requests: {cpu: 200m, memory: 384Mi}
+    limits: {cpu: 750m, memory: 1Gi}
+  supervisor:
+    limits: {cpu: 300m, memory: 384Mi}   # requests gardent leur défaut
+```
+
+`render.py` refuse un rôle ou une clé inconnus, une quantité nulle,
+négative ou illisible, et des `requests` au-dessus des `limits`. Les sommes
+du `ResourceQuota/…-quota`, la capacité déclarée du superviseur
+(`AMEESH_POD_CPU_CORES`, `AMEESH_POD_MEMORY_BYTES`, somme des limites des
+tenants) et le plan du tenant suivent ces réglages, pas des constantes.
+
 ## Quota et PDB
 
 Le chart suppose **un namespace par pod partagé** (les ConfigMap
@@ -131,6 +158,20 @@ PVC), `requests.cpu/memory` et `limits.cpu/memory` (superviseur, init,
 sidecar, tenants), `services: 0`, `count/ingresses.networking.k8s.io: 0`,
 `count/statefulsets.apps: 1`. `quota.hard` ajoute des clés explicites (par
 exemple `secrets: "20"`). Un pod de débogage oublié est refusé : c'est voulu.
+
+Une quota de namespace imposée par la plateforme se déclare dans
+`quota.namespace` : le rendu est refusé quand la somme des requests ou celle
+des limites la dépasse, avec le dépassement nommé (conteneur, quantité et
+excédent). `quota.namespace.cpu`/`memory` plafonnent les deux sommes ;
+`quota.namespace.requests`/`limits` (mêmes clés `cpu`/`memory`) donnent un
+plafond distinct et priment sur la forme courte. Sans `quota.namespace`,
+aucun contrôle n'est fait.
+
+```yaml
+quota:
+  namespace: {cpu: "2", memory: 6Gi}          # requests ET limites
+  # ou : namespace: {requests: {cpu: "2"}, limits: {cpu: "3.6"}}
+```
 
 Le `PodDisruptionBudget` vaut `minAvailable: 1` sur une seule réplique :
 `disruptionsAllowed` est donc `0`. Un drain de nœud attend ; l'opérateur
@@ -348,7 +389,7 @@ tourne sur la tête gelée (canon §3/§11 bis), le pilote le lance à la main.
 ## Fichiers
 
 - `host.exemple.yaml` : source du chart (hôte, image et digest, réseau,
-  quota, PDB, canon, tenants) ;
+  ressources, quota, PDB, canon, tenants) ;
 - `render.py` : rendu déterministe, `--check`/`--write`/`--stdout`/`--kind` ;
 - `rendered/` : `configmaps.yaml`, `pvcs.yaml`, `statefulset.yaml`,
   `networkpolicy.yaml`, `resourcequota.yaml`, `pdb.yaml` générés ;
