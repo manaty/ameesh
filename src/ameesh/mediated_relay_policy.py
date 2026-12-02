@@ -32,6 +32,19 @@ def sandbox_tiers(profile, placement):
     return tuple(tier for tier in requested if allowed is None or tier in allowed)
 
 
+def sandbox_policy(profile, placement, *, ref):
+    """Compile an admitted canon policy into the relay's internal tier names.
+
+    Absence keeps the legacy route and an empty intersection denies all tiers;
+    neither should be turned into a default Policy.
+    """
+    tiers = sandbox_tiers(profile, placement)
+    if not tiers:
+        return tiers
+    order = tuple('api_key' if tier == 'api' else tier for tier in tiers)
+    return Policy(ref, order, allow_paid_fallback='api_key' in order)
+
+
 @dataclass(frozen=True)
 class Policy:
     ref: str

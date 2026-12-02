@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 
 from ameesh.canon import sandbox_relay_tiers_problem
-from ameesh.mediated_relay_policy import sandbox_tiers
+from ameesh.mediated_relay_policy import sandbox_policy, sandbox_tiers
 
 
 class SandboxTiersTest(unittest.TestCase):
@@ -24,6 +24,15 @@ class SandboxTiersTest(unittest.TestCase):
                 self.assertIsNotNone(sandbox_relay_tiers_problem(value, 'tiers'))
                 with self.assertRaises(ValueError):
                     self.resolve(value, None)
+
+    def test_compiles_canon_api_tier_without_enlarging_permissions(self):
+        profile = SimpleNamespace(relay_tiers=['plan', 'deepseek', 'api'])
+        host = SimpleNamespace(relay_tiers=['api', 'plan'])
+        policy = sandbox_policy(profile, host, ref='pinned')
+        self.assertEqual(policy.order, ('plan', 'api_key'))
+        self.assertTrue(policy.allow_paid_fallback)
+        self.assertIsNone(sandbox_policy(SimpleNamespace(relay_tiers=None), host, ref='pinned'))
+        self.assertEqual(sandbox_policy(profile, SimpleNamespace(relay_tiers=[]), ref='pinned'), ())
 
 from tests import test_sandbox_canon as fixture
 

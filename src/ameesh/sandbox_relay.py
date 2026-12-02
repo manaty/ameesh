@@ -85,7 +85,8 @@ class Tokens:
                                      row['lease_epoch'], row['host'])
                 if not admission:
                     return identity
-                facts = tx.query('select s.profile_ref,s.profile_digest,r.billing_account,'
+                facts = tx.query('select s.profile_ref,s.profile_digest,s.placement_ref,'
+                                 ' s.placement_digest,s.canon_ref,r.billing_account,'
                                  ' a.responsible from sandbox_turns s'
                                  ' join tranche_reservations r on r.spend_key = s.spend_key'
                                  ' and r.turn_id = s.turn_id and r.agent = s.agent'
@@ -94,7 +95,8 @@ class Tokens:
                                  ' join agent_registry a on a.name = s.agent'
                                  ' where s.turn_id = %s', (identity.turn,))
                 if len(facts) != 1 or not all(facts[0].get(k) for k in
-                        ('profile_ref', 'profile_digest', 'billing_account', 'responsible')):
+                        ('profile_ref', 'profile_digest', 'placement_ref', 'placement_digest',
+                         'canon_ref', 'billing_account', 'responsible')):
                     raise relay.TokenError('sandbox admission unavailable')
                 return PlanAdmission(identity=identity, **facts[0])
         except s1.Refusal as exc:
@@ -106,6 +108,9 @@ class PlanAdmission:
     identity: relay.Identity
     profile_ref: str
     profile_digest: str
+    placement_ref: str
+    placement_digest: str
+    canon_ref: str
     billing_account: str
     responsible: str
 

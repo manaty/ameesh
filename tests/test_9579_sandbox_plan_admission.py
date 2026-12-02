@@ -33,6 +33,8 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
         self.token = 'amsb1.' + 'a' * 43
         self.identity = relay.Identity('sandbox:turn', 'host', 'agent', 'owner', 2, turn='turn')
         self.facts = dict(profile_ref='profile', profile_digest='digest',
+                          placement_ref='placement', placement_digest='placement-digest',
+                          canon_ref='commit',
                           billing_account='billing', responsible='human:owner')
 
     def test_reads_facts_only_after_live_identity_verification(self):
@@ -41,6 +43,7 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
         self.assertEqual(admission.identity, self.identity)
         self.assertEqual(admission.billing_account, 'billing')
         self.assertEqual(admission.responsible, 'human:owner')
+        self.assertEqual(admission.canon_ref, 'commit')
         verify.assert_called_once()
 
     def test_missing_or_ambiguous_admission_is_refused(self):
