@@ -85,9 +85,9 @@ def admit_relay(material):
             if response.status != 200 or len(raw) > 4096:
                 raise ValueError('relay admission refused')
             result = json.loads(raw)
-            if result != {'route': 'sandbox', 'protocol': 'responses'}:
+            if result != {'route': 'sandbox/v1', 'protocol': 'responses'}:
                 raise ValueError('unexpected relay admission')
-            return material.base_url.rstrip('/') + '/sandbox'
+            return material.base_url.rstrip('/') + '/sandbox/v1'
         finally:
             connection.close()
     except (OSError, ValueError, UnicodeError, http.client.HTTPException):

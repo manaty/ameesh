@@ -76,6 +76,18 @@ are not: unique live index). A previously admitted sandbox agent refuses local
 fallback when its canon cannot be read; the admission trace survives a runner
 restart. These paths do not activate any sandbox card.
 
+When a sandbox profile declares relay tiers, the runner requests relay
+admission after the turn is durable and before starting the Job. The Job input
+then contains `relay_protocol: responses`, the relay's `relay_url` ending in
+`/sandbox/v1`, and the admitted `model`. The separate `relay_token` Secret is
+the turn bearer, not a plan login or API key. A Codex image configures its
+Responses provider with that URL and passes the bearer through an environment
+variable; the image must not select a tier or receive upstream credentials.
+The relay binds each request to the admitted model and the previously selected
+tier. An eligible plan failure before the first response byte can switch to
+the authorized API tier; the persisted switch and request marker fence
+concurrent requests. After a response starts the tier cannot change.
+
 A closed turn cannot authenticate its bearer any more: the stored digest is
 only a proof of issuance. The runner's daily housekeeping deletes the digests
 of turns closed for longer than `sandbox_token_retention_days` days (default

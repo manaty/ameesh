@@ -657,6 +657,10 @@ class Refused(Exception):
         self.retry_after = retry_after
 
 
+class _SandboxFallback(Exception):
+    """The plan failed before the relay exposed a response to the Job."""
+
+
 def check_upstream(url: str) -> None:
     """HTTPS exigé, sauf boucle locale (faux fournisseur des essais)."""
     parts = urllib.parse.urlsplit(url)
@@ -714,6 +718,10 @@ class Relay:
                     urllib.parse.urlsplit(handler.path).path == PREFIX + 'sandbox/admit'):
                 self._sandbox_admit(handler)
                 return
+            if (handler.command == 'POST' and
+                    urllib.parse.urlsplit(handler.path).path == PREFIX + 'sandbox/v1/responses'):
+                self._sandbox_responses(handler)
+                return
             provider, rest = self._route(handler)
             from . import migrations, db as db_mod
             try:
@@ -767,7 +775,7 @@ class Relay:
                 try:
                     key, account_id = mediated_plan_auth.credentials(
                         accounts.profiles(self.cfg, "codex"), grant.responsible, grant.account_name)
-                except mediated_plan_auth.PlanAuthError:
+                except (mediated_plan_auth.PlanAuthError, accounts.AccountError):
                     raise Refused(503, "api_error", "plan account unavailable") from None
             else:
                 try:
@@ -784,6 +792,124 @@ class Relay:
                 self.limiter.leave(identity.agent)
 
     # -- étapes -------------------------------------------------------------
+    def _sandbox_responses(self, handler):
+        from . import accounts, mediated_plan_auth, migrations, sandbox_relay
+        from . import db as db_mod
+        from .storage.postgres import turn_admission
+        auth = handler.headers.get('authorization') or ''
+        token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+        if not token.startswith(sandbox_relay.PREFIX):
+            raise Refused(401, 'authentication_error', 'sandbox token required')
+        try:
+            with self._db_lock:
+                migrations.require_compatible_writer(self.db)
+                admission = sandbox_relay.Tokens(self.db).verify_plan_admission(token)
+                policy = sandbox_relay.admitted_policy(self.cfg, admission)
+                tier, account = sandbox_relay.selected(self.db, admission, policy)
+        except TokenError:
+            raise Refused(403, 'permission_error', 'sandbox admission refused') from None
+        except db_mod.DbError:
+            raise Refused(503, 'api_error', 'sandbox admission unavailable') from None
+        identity = admission.identity
+        marker = None
+        slot = False
+        upstream_attempted = False
+        try:
+            with self._db_lock:
+                marker = turn_admission.relay_begin(self.db, identity)
+            if not marker:
+                raise TokenError('sandbox request marker unavailable')
+            raw = self._read_body(handler)
+            body = self._parse(raw)
+            if body.get('model') != admission.model:
+                raise Refused(403, 'permission_error', 'sandbox model differs from admission')
+            asked = body.get('max_output_tokens')
+            if asked is not None and (type(asked) is not int or asked <= 0 or asked > self.config.max_tokens):
+                raise Refused(400, 'invalid_request_error', 'invalid max_output_tokens')
+            wait = self.limiter.take(identity.agent)
+            if wait or not self.limiter.enter(identity.agent):
+                raise Refused(429, 'rate_limit_error', 'sandbox rate limit', wait or 1.0)
+            slot = True
+
+            def fallback(reason):
+                if (not policy.allow_paid_fallback or 'plan' not in policy.order
+                        or 'api_key' not in policy.order
+                        or policy.order.index('api_key') <= policy.order.index('plan')):
+                    raise TokenError('sandbox fallback not authorized')
+                key = sandbox_relay.api_key_for_admission(self.cfg, admission)
+                available = self._openai_model_available(admission.model, key)
+                with self._db_lock:
+                    sandbox_relay.fallback_to_api(self.db, admission, policy, marker, reason,
+                                                  api_available=lambda _: available)
+                return key
+
+            def before_response(request_id, status, response_body):
+                unavailable = False
+                if tier == 'plan' and response_body:
+                    try:
+                        document = json.loads(response_body)
+                        error = document.get('error') if isinstance(document, dict) else None
+                        unavailable = isinstance(error, dict) and error.get('code') == 'plan_unavailable'
+                    except (ValueError, UnicodeError):
+                        pass
+                if tier == 'plan' and (status == 429 or unavailable):
+                    if status == 429:
+                        from . import account_window
+                        with self._db_lock:
+                            account_window.record_rate_limit(self.db, 'codex', account,
+                                                             identity.host, identity.agent,
+                                                             'relay plan rate limit')
+                    raise _SandboxFallback('rate_limit' if status == 429 else 'plan_unavailable')
+                with self._db_lock:
+                    sandbox_relay.mark_response_started(self.db, admission, tier, request_id)
+
+            if tier == 'plan':
+                try:
+                    key, account_id = mediated_plan_auth.credentials(
+                        accounts.profiles(self.cfg, 'codex'), admission.responsible, account)
+                except (mediated_plan_auth.PlanAuthError, accounts.AccountError):
+                    key, account_id = fallback('plan_unavailable'), None
+                    tier, account = 'api_key', None
+            else:
+                key, account_id = sandbox_relay.api_key_for_admission(self.cfg, admission), None
+            if tier == 'api_key':
+                self._check_budget(identity, tier)
+            try:
+                upstream_attempted = True
+                self._forward(handler, identity, tier, 'v1/responses', body, key, len(raw),
+                              account_id=account_id, account_name=account,
+                              relay_request_id=marker, before_response=before_response)
+            except (_SandboxFallback, Refused) as exc:
+                if tier != 'plan' or (isinstance(exc, Refused) and exc.status != 502):
+                    raise
+                reason = str(exc) if isinstance(exc, _SandboxFallback) else 'connection'
+                key = fallback(reason)
+                tier, account = 'api_key', None
+                self._check_budget(identity, tier)
+                self._forward(handler, identity, tier, 'v1/responses', body, key, len(raw),
+                              relay_request_id=marker, before_response=before_response)
+        except (TokenError, db_mod.DbError, turn_admission.Refusal, Refused) as exc:
+            # An error response is also an exposed byte. If the selection can
+            # no longer be fenced, close silently instead of enabling a replay.
+            if marker is None:
+                handler.close_connection = True
+                return
+            try:
+                with self._db_lock:
+                    sandbox_relay.mark_response_started(self.db, admission, tier, marker)
+            except (TokenError, db_mod.DbError):
+                handler.close_connection = True
+                return
+            if not upstream_attempted:
+                self._record(identity, tier, Usage(model=admission.model), identity.turn, None,
+                             relay_request=marker, account_name=account)
+            if isinstance(exc, Refused):
+                raise
+            raise Refused(503, 'api_error', 'sandbox relay unavailable') from None
+        finally:
+            if slot:
+                self.limiter.leave(identity.agent)
+
     def _sandbox_admit(self, handler):
         """Select server-side from the live turn; disclose no account or tier."""
         from . import migrations, sandbox_relay, mediated_plan_auth
@@ -815,7 +941,7 @@ class Relay:
             raise Refused(403, 'permission_error', 'sandbox admission refused') from None
         except db_mod.DbError:
             raise Refused(503, 'api_error', 'sandbox admission unavailable') from None
-        payload = json.dumps({'route': 'sandbox', 'protocol': 'responses'}).encode()
+        payload = json.dumps({'route': 'sandbox/v1', 'protocol': 'responses'}).encode()
         handler.send_response(200)
         handler.send_header('Content-Type', 'application/json')
         handler.send_header('Content-Length', str(len(payload)))
@@ -935,7 +1061,8 @@ class Relay:
                 paid = tuple(self.paid_harnesses())
                 harness = PROVIDERS[provider]["harness"]
                 agent_limits = {a: dict(v) for a, v in limits.agents.items()}
-                daily = self.policy.daily_usd(identity)
+                daily_policy = self.plan_policy if harness == 'codex' else self.policy
+                daily = daily_policy.daily_usd(identity)
                 if daily and daily > 0:
                     mine = agent_limits.setdefault(identity.agent, {})
                     mine[86400] = min(mine.get(86400, daily), daily)
@@ -1039,7 +1166,8 @@ class Relay:
 
     def _forward(self, handler, identity: Identity, provider: str, rest: str, body: dict,
                  key: str, request_bytes: int, *, account_id: str | None = None,
-                 account_name: str | None = None) -> None:
+                 account_name: str | None = None, before_response=None,
+                 relay_request_id: str | None = None) -> None:
         base = self.config.upstreams[provider]
         target = urllib.parse.urlsplit(base)
         prefix = target.path.rstrip("/")
@@ -1069,8 +1197,8 @@ class Relay:
         turn = identity.turn or self._turn_header(handler)
         session = (handler.headers.get("x-deepseek-harness-session-id") or "").strip()
         session = session if _TURN_RE.match(session or "-") else ""
-        relay_request = None
-        if identity.turn:
+        relay_request = relay_request_id
+        if identity.turn and relay_request is None:
             from .storage.postgres.turn_admission import relay_begin, Refusal
             from . import db as db_mod
             try:
@@ -1097,6 +1225,8 @@ class Relay:
                 raw = response.read(MAX_BUFFERED_RESPONSE + 1)
                 if provider not in ("plan", "api_key") and (status == 401 or (status == 403 and upstream_auth_error(raw))):
                     self._auth_failed(provider, key, status)
+            if before_response is not None:
+                before_response(relay_request, status, raw)
             handler.send_response(status)
             handler.send_header("Content-Type", ctype)
             request_id = response.getheader("request-id")

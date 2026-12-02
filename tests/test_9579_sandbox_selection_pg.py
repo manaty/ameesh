@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Concurrent sandbox relay admissions serialize on the live turn."""
 from concurrent.futures import ThreadPoolExecutor
+import json
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Barrier, Lock
+from unittest import mock
 
 from ameesh import relay, sandbox_relay, storage
 from ameesh.mediated_relay_policy import Policy
@@ -56,6 +61,76 @@ class SandboxSelectionConcurrencyTest(PgTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(results, [('plan', 'seat-' + str(calls[0]))] * 2)
         self.assertEqual(len(self.db.query('select * from sandbox_relay_selections')), 1)
+
+    def test_http_plan_fallback_persists_and_uses_only_turn_bearer(self):
+        calls = []
+        class Upstream(BaseHTTPRequestHandler):
+            def do_POST(self):
+                calls.append((self.path, self.headers.get('Authorization')))
+                self.rfile.read(int(self.headers['Content-Length']))
+                code = 429 if self.path.startswith('/plan') else 200
+                data = (b'{"error":"quota"}' if code == 429 else
+                        b'{"model":"model","usage":{"input_tokens":1,"output_tokens":1}}')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            def log_message(self, *_):
+                pass
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        root = 'http://127.0.0.1:%s' % upstream.server_port
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        identity = self.admission.identity
+        token, _ = sandbox_relay.issue(self.db, agent=identity.agent, owner=identity.lease_owner,
+                                       epoch=identity.lease_epoch, turn_id=identity.turn, host=identity.host)
+        instance = relay.Relay(verifier=mock.Mock(), policy=relay.StaticPolicy({}), db=self.db,
+                               cfg=mock.Mock(), prices={'model': [1, 1, 1]}, config=relay.RelayConfig(
+                                   upstreams={'plan': root + '/plan', 'api_key': root + '/v1'}))
+        instance._check_budget = mock.Mock()
+        instance._openai_model_available = mock.Mock(return_value=True)
+        recorded = threading.Event()
+        real_record = instance._record
+        def record(*args, **kwargs):
+            try:
+                return real_record(*args, **kwargs)
+            finally:
+                recorded.set()
+        instance._record = record
+        server = relay.make_server(instance)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = 'http://127.0.0.1:%s%s' % (server.server_port, relay.PREFIX + 'sandbox/v1/responses')
+        request = urllib.request.Request(url, data=json.dumps({'model': 'model'}).encode(),
+                                         headers={'Authorization': 'Bearer ' + token}, method='POST')
+        admission_url = 'http://127.0.0.1:%s%s' % (server.server_port, relay.PREFIX + 'sandbox/admit')
+        admission_request = urllib.request.Request(admission_url, data=b'{}',
+                                                   headers={'Authorization': 'Bearer ' + token}, method='POST')
+        try:
+            with mock.patch('ameesh.migrations.require_compatible_writer'), \
+                 mock.patch('ameesh.sandbox_relay.admitted_policy', return_value=policy), \
+                 mock.patch('ameesh.accounts.profiles', return_value=[]), \
+                 mock.patch('ameesh.mediated_plan_auth.select_account', return_value='seat'), \
+                 mock.patch('ameesh.mediated_plan_auth.credentials', return_value=('plan-secret', 'id')), \
+                 mock.patch('ameesh.sandbox_relay.api_key_for_admission', return_value='api-secret'):
+                with urllib.request.urlopen(admission_request, timeout=10) as response:
+                    self.assertEqual(json.load(response), {'route': 'sandbox/v1', 'protocol': 'responses'})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    self.assertEqual(json.load(response)['model'], 'model')
+                self.assertTrue(recorded.wait(10))
+            self.assertEqual(calls, [('/plan/responses', 'Bearer plan-secret'),
+                                     ('/v1/responses', 'Bearer api-secret')])
+            row = self.db.query('select * from sandbox_relay_selections')[0]
+            self.assertEqual((row['tier'], row['fallback_reason']), ('api_key', 'rate_limit'))
+            self.assertIsNotNone(row['first_byte_at'])
+            self.assertEqual(self.db.query('select state from tranche_relay_requests')[0]['state'], 'recorded')
+            self.assertTrue(self.db.query("select 1 from account_rate_events where account = %s"
+                                          " and harness = %s and agent = %s", ('seat', 'codex', 'agent')))
+        finally:
+            server.shutdown()
+            server.server_close()
+            upstream.shutdown()
+            upstream.server_close()
 
     def test_sandbox_token_resolves_persisted_model(self):
         identity = self.admission.identity
