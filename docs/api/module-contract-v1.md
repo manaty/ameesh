@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.16, 2 December 2026**. Scope: an
+Contract revision: **1.17, 2 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -70,6 +70,14 @@ Revision 1.16 adds the optional module attribute `ACTION_SCHEMAS` (#9650, manaty
 one typed entry per action connector operation, read by
 `ameesh action describe` and the `ameesh mcp actions` server; it is additive to
 1.15.
+Revision 1.17 adds a computed target rule to `ACTION_SCHEMAS` (#9680, manaty/ameesh#6908):
+`target` may be `{pattern, join}`, whose placeholders join string or
+string-array args (lowercased, deduplicated, sorted when declared), so the
+proposed target is the one the connector's owner checks. It also fixes the
+`pattern` dialect: `$` is the end of the string, never before a trailing
+newline, as in JSON Schema, and comments or verbose mode refuse the module; a value that only matched through that newline is
+now refused before any proposal. A literal target pattern is unchanged; the
+revision is additive to 1.16.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
