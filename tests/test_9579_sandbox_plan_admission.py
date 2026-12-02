@@ -121,6 +121,8 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
             responsible = 'human:owner'
 
             def query(self, sql, args):
+                if 'pg_advisory_xact_lock' in sql:
+                    return []
                 if 'agent_registry' in sql:
                     return [dict(responsible=self.responsible, canon=None)]
                 if 'sandbox_relay_selections' in sql:

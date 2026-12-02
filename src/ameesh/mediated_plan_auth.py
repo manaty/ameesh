@@ -140,8 +140,23 @@ def select_account(db, cfg, responsible, agent):
     from . import accounts, cost
     from .mediated_relay_policy import eligible_plan_profiles
     profiles = eligible_plan_profiles(accounts.profiles(cfg, 'codex'), responsible)
+    # The caller holds the responsible's transaction advisory lock through the
+    # selection insert. Count only live leases and unexpired, nonterminal turns.
+    occupied = db.query("select r.account_name, count(*) as n "
+        "from sandbox_relay_selections r join sandbox_turns s on s.turn_id = r.turn_id "
+        "join agent_registry a on a.name = s.agent and a.lease_owner = s.owner "
+        "and a.lease_epoch = s.lease_epoch "
+        "where r.tier = 'plan' and a.responsible = %s "
+        "and a.lease_expires_at > clock_timestamp() "
+        "and s.deadline_ts > clock_timestamp() and s.state not in "
+        "('succeeded','failed','cancelled','expired','lost') "
+        "group by r.account_name", (responsible,))
+    counts = {row['account_name']: row['n'] for row in occupied}
     usable = []
     for profile in profiles:
+        limit = profile.max_concurrent if profile.max_concurrent is not None else 1
+        if limit and counts.get(profile.name, 0) >= limit:
+            continue
         try:
             credentials(profiles, responsible, profile.name)
         except (PlanAuthError, OSError, ValueError):

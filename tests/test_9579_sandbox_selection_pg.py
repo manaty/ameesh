@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
 import urllib.request
+from dataclasses import replace
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Barrier, Lock
 from unittest import mock
@@ -61,6 +63,44 @@ class SandboxSelectionConcurrencyTest(PgTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(results, [('plan', 'seat-' + str(calls[0]))] * 2)
         self.assertEqual(len(self.db.query('select * from sandbox_relay_selections')), 1)
+
+    def test_two_agents_share_one_seat_and_release_on_expiry(self):
+        from ameesh import mediated_plan_auth
+        snapshot = fixture.TurnAdmissionTest.snapshot(self, 'other')
+        snapshot['scope']['pr'] = 2
+        snapshot['limits'].update(model='model', model_source={
+            'profile_ref': snapshot['profile_ref'], 'canon_ref': snapshot['canon_ref']})
+        fixture.TurnAdmissionTest.admit(self, key='other', agent='other', sandbox=snapshot)
+        self.db.execute("update agent_registry set responsible = 'human:alice' where name = 'other'")
+        row = self.db.query("select host,canon from agent_registry where name = 'other'")[0]
+        identity = relay.Identity('sandbox:turn-other', row['host'], 'other', 'owner', 7, turn='turn-other')
+        other = replace(self.admission, identity=identity, registry_canon=row['canon'])
+        profile = SimpleNamespace(name='seat', harness='codex', kind='config_dir',
+                                  scope='personal', holder='human:alice', max_concurrent=None)
+        cfg = SimpleNamespace(host='host', state_dir='unused')
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        connections = [self.connect(), self.connect()]
+        barrier = Barrier(2)
+        def run(index):
+            barrier.wait(timeout=15)
+            return sandbox_relay.select_once(connections[index], [self.admission, other][index], policy,
+                select_plan=lambda tx, responsible, agent: mediated_plan_auth.select_account(tx, cfg, responsible, agent),
+                api_available=lambda _: True)
+        try:
+            with mock.patch('ameesh.accounts.profiles', return_value=[profile]), \
+                 mock.patch.object(mediated_plan_auth, 'credentials'), \
+                 mock.patch('ameesh.cost.CostBook'), \
+                 mock.patch('ameesh.accounts.choose', return_value=SimpleNamespace(profile=profile, auth_blocked=False)):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(run, range(2)))
+                self.assertEqual(sorted(tier for tier, _ in results), ['api_key', 'plan'])
+                winner = [self.admission, other][results.index(('plan', 'seat'))]
+                self.db.execute("update agent_registry set lease_expires_at = now() - interval '1 second' where name = %s", (winner.identity.agent,))
+                with self.db.transaction() as tx:
+                    self.assertEqual(mediated_plan_auth.select_account(tx, cfg, 'human:alice', 'other'), 'seat')
+        finally:
+            for connection in connections:
+                connection.close()
 
     def test_http_plan_fallback_persists_and_uses_only_turn_bearer(self):
         calls = []

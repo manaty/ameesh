@@ -198,6 +198,11 @@ def select_once(db, admission, policy, *, select_plan, api_available):
                 if row['policy_ref'] != fingerprint or row['tier'] not in policy.order:
                     raise relay.TokenError('sandbox selection mismatch')
                 return row['tier'], row['account_name']
+            # Serialize admissions for the same human until the selection insert commits.
+            tx.query("select pg_advisory_xact_lock(hashtextextended(%s, 9579))",
+                     (admission.responsible,))
+            _identity(tx, identity.turn, identity.agent, identity.lease_owner,
+                      identity.lease_epoch, identity.host)
             for tier in policy.order:
                 account = None
                 if tier == 'plan':

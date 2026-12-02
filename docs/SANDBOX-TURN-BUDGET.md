@@ -88,6 +88,12 @@ tier. An eligible plan failure before the first response byte can switch to
 the authorized API tier; the persisted switch and request marker fence
 concurrent requests. After a response starts the tier cannot change.
 
+Plan admissions serialize per responsible and count live selections per seat.
+The Account card `max_concurrent` sets the limit (default 1; 0 disables it);
+a terminal turn, expired turn deadline, expired or replaced agent lease, or
+fallback to API releases the seat. The Codex Job image and a real builder
+`codex exec` proof are delivered separately in #9666.
+
 A closed turn cannot authenticate its bearer any more: the stored digest is
 only a proof of issuance. The runner's daily housekeeping deletes the digests
 of turns closed for longer than `sandbox_token_retention_days` days (default
