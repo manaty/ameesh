@@ -805,6 +805,13 @@ class WorkItems(interface.WorkItems):
                 if duplicate:
                     raise DbError("reference %s is already carried by lot #%d"
                                   % (issue_ref, int(duplicate[0]["id"])))
+            # #9569 : une chute brutale de `work_items` est un incident, pas
+            # une file vide. La porte commune est relue dans la transaction
+            # d'écriture, sous `FOR SHARE` : une passe qui gèle (`FOR UPDATE`)
+            # attend ce commit, et cette création voit l'état gelé. Après les
+            # relectures d'idempotence : rendre un lot existant ne crée rien.
+            from ... import creation_gate
+            creation_gate.assert_clear(tx)
             behind = (WorkItems(tx)._pending(assignee, None)
                       if queued_note is not None and assignee and type != "follow-up" else None)
             if behind is not None:
@@ -2340,7 +2347,7 @@ class WorkItems(interface.WorkItems):
                     return
                 WorkItems(tx).note(item_id, rows[0]["state"], text, actor)
             return
-        self._event(int(item_id), state, text, actor)
+        self._event(int(item_id), state, text, actor, actual_state=True)
         self.db.execute("UPDATE work_items SET updated_at = now() WHERE id = %s",
                         (int(item_id),))
 
@@ -2368,7 +2375,8 @@ class WorkItems(interface.WorkItems):
                                  " WHERE work_item_id = %s AND note = %s LIMIT 1",
                                  (int(item_id), text)):
                 return
-            WorkItems(tx)._event(int(item_id), rows[0]["state"], text, actor)
+            WorkItems(tx)._event(int(item_id), rows[0]["state"], text, actor,
+                                 actual_state=True)
             # l'échéance est écrite avec la note : jamais une retenue dont
             # l'échéance s'est perdue.
             tx.execute(
@@ -3254,11 +3262,19 @@ class WorkItems(interface.WorkItems):
         names = sorted({str(name) for name in agents if name})
         if not names:
             return {}
+        # #9644 : lire la colonne `legacy_state` (et non le `to_jsonb` de la
+        # ligne entière, corps compris) ramène la lecture à l'index des
+        # assignés : 25,4 M appels à 11 ms.
+        legacy = legacy_state_column(self.db, "work_items")
         rows = self.db.query(
-            f"SELECT assignee, bool_or(coalesce(to_jsonb(work_items)->>'legacy_state', state) <> 'promoted') AS open,"
-            f"       bool_or(coalesce(to_jsonb(work_items)->>'legacy_state', state) = 'promoted') AS promoted"
+            f"SELECT assignee, bool_or(coalesce({legacy}, state) <> 'promoted') AS open,"
+            f"       bool_or(coalesce({legacy}, state) = 'promoted') AS promoted"
             "  FROM work_items"
-            f" WHERE assignee IN (%s) AND coalesce(to_jsonb(work_items)->>'legacy_state', state) NOT IN ('merged', 'closed')"
+            # `assignee IS NOT NULL` est redondant avec `IN`, mais un tableau
+            # passé en paramètre ne prouve pas la non-nullité au planificateur :
+            # sans lui, l'index partiel n'est pas reconnu.
+            f" WHERE assignee IS NOT NULL AND assignee IN (%s)"
+            f"   AND coalesce({legacy}, state) NOT IN ('merged', 'closed')"
             # #8191: a follow-up stays with its stopped agent (_release_agent); counting it would relock forever.
             "   AND type <> 'follow-up'"
             " GROUP BY assignee" % ", ".join(["%s"] * len(names)), tuple(names))
@@ -4272,17 +4288,17 @@ class WorkItems(interface.WorkItems):
             "   AND coalesce(tr.started_at, tc.started_at) IS NOT NULL"
             " ORDER BY start_ts, tc.id", (int(item_id),))
 
-    def _event(self, item_id, state, note, actor, *, evidence=None) -> None:
+    def _event(self, item_id, state, note, actor, *, evidence=None,
+               actual_state=False) -> None:
         # Historical journals and signed receipts retain their stage vocabulary.
-        # A note on a delivered core must not erase the merge/promotion phase
-        # from the previous-event checks used for merge annulment and SLOs.
+        # Free notes instead record the actual column, read in the INSERT.
         # #6365 : `evidence` n'est passé que par un écrivain système (la marque
         # de désignation) ; aucune écriture à texte libre ne le remplit.
         self.db.execute(
             "INSERT INTO work_item_events (work_item_id, state, note, actor, evidence) "
-            "SELECT id, CASE WHEN %s = 'delivered' THEN "
+            "SELECT id, CASE WHEN %s THEN work_items.state WHEN %s = 'delivered' THEN "
             "coalesce(to_jsonb(work_items)->>'legacy_state', state) ELSE %s END, %s, %s, "
             "%s::jsonb FROM work_items WHERE id = %s",
-            (state, state, note or "", actor or "",
+            (actual_state, state, state, note or "", actor or "",
              None if evidence is None else json.dumps(evidence), item_id),
         )

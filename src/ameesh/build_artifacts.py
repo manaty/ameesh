@@ -392,9 +392,11 @@ def survey(worktree: str, rules, *, skip_roots=(), skip_ids=(), limit: int = WAL
     return out
 
 
-def tracked(worktree: str, artifact: str, budget=None) -> str:
+def tracked(worktree: str, artifact: str, budget=None, *, report_tracked=False) -> str | None:
     """Why `artifact` is not regenerable as far as git knows ('' if it is):
-    a file tracked by git inside, or git unable to say.
+    a file tracked by git inside, or git unable to say. With
+    `report_tracked`, return None for tracked files so a caller can leave
+    the artifact untouched while separately checking the whole worktree.
 
     `budget` (#3802): a `PassBudget`/window; the git call takes only what is
     left, and is not started when there is nothing left."""
@@ -413,6 +415,8 @@ def tracked(worktree: str, artifact: str, budget=None) -> str:
         return "git ls-files failed: %s" % proc.stderr.decode("utf-8", "replace").strip()[:200]
     files = [f for f in proc.stdout.split(b"\0") if f]
     if files:
+        if report_tracked:
+            return None
         return "%d file(s) tracked by git inside (%s)" % (
             len(files), files[0].decode("utf-8", "replace"))
     return ""

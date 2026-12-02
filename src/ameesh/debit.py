@@ -1806,12 +1806,18 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 "reminder_due": bool(reminder_ts is not None and now >= reminder_ts),
                 "gesture": gesture,
             })
-        if terminal_ts is None:
+        # #9617 : un journal qui finit sur `merged` dit la fin du lot, même
+        # sans jalon terminal. Une note sur un lot `delivered` y inscrit sa
+        # phase (`legacy_state`, `_event`) : le 30/11, 23 lots livrés sont
+        # ressortis « qa · aucun relecteur ». Ni revue ni branche ouverte ;
+        # ses retenues et réveils restent lus (déploiement attendu).
+        finished = terminal_ts is not None or state in _TERMINAL_STATES
+        if not finished:
             branch = _branch_name(item.get("branch"))
             if branch:
                 open_branches.setdefault(
                     (str(item.get("app") or ""), branch), []).append(ident)
-        if freeze is not None and terminal_ts is None:
+        if freeze is not None and not finished:
             designation = designations(lot_milestones, lot_events,
                                        agent_families=agent_families)
             unreadable.extend("%s: %s" % (ident, text)
@@ -2860,6 +2866,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
              roadmap_notes: Iterable[Mapping[str, Any]] = (),
              roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
              window_waits: Iterable[Mapping[str, Any]] = (),
+             project_holds: Mapping[str, Mapping[str, Any]] | None = None,
              losses: Iterable[Mapping[str, Any]] = (),
              now: float, window_s: float,
              repos_part: float | None, repos_s: float | None,
@@ -3178,6 +3185,9 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         if window is not None:
             entry["decoupage"]["window"] = {
                 "due_ts": float(window["due_ts"]), "due": window.get("due")}
+        hold = (project_holds or {}).get(project)
+        if hold and entry["decoupage"] is not None:
+            entry["decoupage"]["hold"] = dict(hold)
         projects_out.append(entry)
         fresh = entry["decoupage"] is not None and (
             entry["decoupage"].get("quiet_s") or 0.0) < file_decoupage.FALLBACK_S
@@ -3199,6 +3209,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
                         and not entry["startable_lots"]
                         and entry.get("roadmap_exhausted") is None
                         and window is None
+                        and hold is None
                         and quiet is not None
                         and float(quiet) >= file_decoupage.FALLBACK_S)
         if (gating_ok and repos_part is not None and entry["wakeable"]
@@ -3257,13 +3268,19 @@ def _capacity_gesture(project: str, entry: Mapping[str, Any], *,
     head = "lots démarrables pour %d agent(s) de %s : " % (entry["idle"], project)
     if entry.get("startable_lots"):
         return head + "confier les lots démarrables (ameesh work assign)"
+    hold = (entry.get("decoupage") or {}).get("hold")
+    hold_text = ("tenu par le pilote (hold : %s)" % (hold.get("note") or "attente motivée")) if hold else ""
     if entry.get("footprint_lots"):
         gesture = head + _footprint_gesture(entry["footprint_lots"])
+        if hold_text:
+            gesture += " ; découpage " + hold_text
         if fallback and entry.get("decoupage"):
             gesture += (" ; le lot de découpage #%d est sans mouvement depuis plus "
                         "d'une heure : le repli de l'%s (niveau 1) est dû"
                         % (entry["decoupage"]["lot"], AUDITOR_ROLES[0]))
         return gesture
+    if hold_text:
+        return head + "le lot de découpage #%d est %s" % (entry["decoupage"]["lot"], hold_text)
     if entry.get("decoupage"):
         return head + ("le lot de découpage #%d est sans mouvement depuis plus d'une "
                        "heure, sans lot démarrable — l'%s crée les lots (niveau 1, "
@@ -4073,6 +4090,13 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
                 held[row["name"]] = reason
         return held
 
+    from . import creation_gate
+    split_projects = {_decoupage_project(lot) for lot in lots if _decoupage_project(lot)}
+    project_holds = attempt("project holds", lambda: {
+        project: hold for project in split_projects
+        if (hold := creation_gate.project_hold(db, project, cfg=cfg, now=now)) is not None
+    }, {})
+
     startable, footprint = (attempt("startable lots", startable_lots, ([], {}))
                             if lots else ([], {}))
     # la tenue de budget ne se lit que pour les agents au repos (comme
@@ -4106,6 +4130,7 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
                    footprint=footprint, open_lots=lots,
                    roadmap_notes=notes, roadmap_exhausted=roadmap_exhausted,
                    window_waits=list(window_waits or ()),
+                   project_holds=project_holds,
                    losses=losses, now=now,
                    window_s=int(hours) * 3600,
                    repos_part=rule.repos_part if rule else None,
@@ -4193,6 +4218,9 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
             if (decoupage.get("quiet_s") is not None
                     and decoupage.get("quiet_s") != decoupage.get("age_s")):
                 text += ", dernier mouvement il y a %s" % _duration(decoupage["quiet_s"])
+            hold = decoupage.get("hold") or {}
+            if hold:
+                text += ", tenu par le pilote (hold : %s)" % (hold.get("note") or "attente motivée")
             window = decoupage.get("window") or {}
             if window.get("due"):
                 # #8199 : le repli est tenu par une fenêtre datée, pas muet.

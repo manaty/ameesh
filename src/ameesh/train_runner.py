@@ -348,7 +348,9 @@ class Passage:
                   train_store.Ledger(db, self.project, target, self.owner,
                                      service=self.held_lease))
         authority = fires(self.cfg, ledger) if rules.merge_named_fire else fires(ledger, rules)
-        history = train_history.Recorded(db, clone.path, provider=self.provider, review_rules=rules)
+        # #9669: the main commits the packet syncs are not the member's.
+        history = train_history.Recorded(db, clone.path, provider=self.provider, review_rules=rules,
+                                         sync=lambda base: repository.main_sync(target, base))
         admissions = train_admissions.Admissions(db, self.project, history, policy=requirement)
         inventory = enrollment = None
         if self.candidate is not None:

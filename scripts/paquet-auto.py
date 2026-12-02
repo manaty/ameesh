@@ -3394,7 +3394,9 @@ def choose_offload_host(readings: dict, *, fresh_s: float = OFFLOAD_FRESH_S,
     `readings` : hôte → dernier relevé (`role_standings_pg.latest_reading`) ou
     None. Un hôte sans relevé frais est réputé arrêté (jamais réveillé pour
     rien), une porte autre qu'`available` refuse, une charge par cœur à
-    `max_load` ou plus le dit saturé."""
+    `max_load` ou plus le dit saturé. #8553 : la ligne `host_lifecycle` du
+    relevé refuse aussi un hôte `returning`/`draining` dont la porte se dit
+    encore ouverte, ou dont les prises sont fermées."""
     best, why = None, []
     for host, row in readings.items():
         if not row:
@@ -3413,6 +3415,13 @@ def choose_offload_host(readings: dict, *, fresh_s: float = OFFLOAD_FRESH_S,
         if gate not in (None, "", "available"):
             why.append("%s : porte %s" % (host, gate))
             continue
+        control = row.get("lifecycle")
+        if control is not None:
+            from ameesh import host_lifecycle
+            refusal = host_lifecycle.guest_refusal(control)
+            if refusal:
+                why.append("%s : cycle de vie %s" % (host, refusal))
+                continue
         if ratio >= max_load:
             why.append("%s : saturé (%.2f par cœur)" % (host, ratio))
             continue
@@ -3425,12 +3434,22 @@ def choose_offload_host(readings: dict, *, fresh_s: float = OFFLOAD_FRESH_S,
 
 def _offload_readings(hosts) -> dict:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from ameesh import config, db, role_standings_pg
+    from ameesh import config, db, role_standings_pg, storage
     conn = db.connect(config.load())
     if conn is None:
         raise RuntimeError("base absente")
     try:
-        return {host: role_standings_pg.latest_reading(conn, host) for host in hosts}
+        # #8553 : le cycle de vie voyage avec le relevé. Une lecture
+        # impossible fait échouer le choix entier, donc repli local.
+        controls = {str(row["host"]): row
+                    for row in storage.of(conn).host_lifecycle.listing()}
+        readings = {}
+        for host in hosts:
+            row = role_standings_pg.latest_reading(conn, host)
+            if row is not None and host in controls:
+                row["lifecycle"] = controls[host]
+            readings[host] = row
+        return readings
     finally:
         conn.close()
 
@@ -4926,9 +4945,35 @@ def _failure_matches(observed: str, failed: set[str]) -> bool:
     return False
 
 
+def _test_module_path(test: str) -> str:
+    """#9578 : le fichier du module de test nommé (`tests/test_x.py`), ou ""."""
+    found = TEST_MODULE_RE.search(str(test or ""))
+    if not found:
+        return ""
+    return "tests/%s.py" % found.group(1)
+
+
+def _present_tests(worktree: Path, tests: list[dict], head: Path) -> list[dict]:
+    """#9578 : les tests dont le module existe à ce préfixe.
+
+    Un test ajouté par une unité n'existe pas sur les préfixes antérieurs :
+    l'y rejouer rendrait une erreur d'import, pas un rouge du préfixe. Ces
+    tests restent à situer (ni verts ni rouges là). Un nom dont le module
+    n'est pas lisible, ou qui n'existe pas non plus sur la tête (banc,
+    identité opaque), reste rejoué : jamais écarté sur un doute.
+    """
+    present: list[dict] = []
+    for failure in tests:
+        module = _test_module_path(_failure_name(failure))
+        if not module or not (head / module).is_file() \
+                or (worktree / module).is_file():
+            present.append(failure)
+    return present
+
+
 def prefix_failures(worktree: Path, composition: Composition,
                     failures: list[dict], *, timeout: int, start: int = 1,
-                    replay=None, log=print, guard=None,
+                    base: str = "", replay=None, log=print, guard=None,
                     deadline: float | None = None,
                     ) -> tuple[dict[int, list[dict]], str, list[dict]]:
     """#4217 : la première unité où chaque test rouge apparaît.
@@ -4944,6 +4989,12 @@ def prefix_failures(worktree: Path, composition: Composition,
     `start` et ne rejoue pas celles qui précèdent ; les tests sont alors
     situés au premier rouge entre cette unité et la tête. Sert à confirmer un
     retrait #3801 sur le préfixe de l'unité désignée, sans rejouer avant elle.
+
+    #9578 : `start=0` part de la **base** du paquet (`base`, sinon le premier
+    parent du premier commit composé) et rejoue donc le préfixe qui précède
+    l'unité 1 ; un rouge à la base est rendu sous la clé 0. Un module de test
+    absent d'un préfixe n'y est pas rejoué (`_present_tests`) : ajouté par une
+    unité, il ne peut pas y être rouge avant elle.
 
     Rend `({lot: [échecs]}, "", [])`, ou `({}, "", [échecs])` quand des tests
     restent rouges sur la tête mais verts sur **tous** les préfixes : ce sont
@@ -4968,12 +5019,20 @@ def prefix_failures(worktree: Path, composition: Composition,
         return {}, "aucun nom de test à rejouer sur les préfixes", []
     if not composition.units:
         return {}, "composition sans unité à rejouer", []
-    start = max(1, min(int(start or 1), len(composition.units)))
+    start = max(0, min(int(start if start is not None else 1),
+                       len(composition.units)))
     replay = replay or run_tests
     parent = temporary_parent()
     path = Path(tempfile.mkdtemp(prefix="paquet-auto-prefixe-", dir=str(parent)))
     path.rmdir()
-    first = composition.units[start - 1].commit
+    if start == 0:
+        first = str(base or "").strip() or (
+            rev(worktree, composition.units[0].commit + "^") or "")
+        if not first:
+            shutil.rmtree(path, ignore_errors=True)
+            return {}, "base du paquet introuvable pour le préfixe précédent", []
+    else:
+        first = composition.units[start - 1].commit
     added = git(worktree, "worktree", "add", "--detach", str(path), first,
                 check=False)
     if added.returncode != 0:
@@ -4983,47 +5042,85 @@ def prefix_failures(worktree: Path, composition: Composition,
     try:
         unresolved = tests
         found: dict[int, list[dict]] = {}
-        for index, unit in enumerate(composition.units[start - 1:],
-                                     start=start):
-            if index > start and guard is not None:
+
+        def read(label: str, key: int, present: list[dict], run):
+            """Consigne les rouges d'un préfixe ; `(à suivre, erreur)`."""
+            if run.inconclusive:
+                if deadline is not None and series_timeout(timeout, deadline) is None:
+                    # #4463 : coupé par l'échéance totale, pas par le préfixe
+                    raise BudgetSpent("borne totale atteinte pendant le %s : %s"
+                                      % (label, run.motive()))
+                return None, "%s non concluant : %s" % (label, run.motive())
+            failed = {entry["test"]
+                      for entry in unittest_failures(run.output, _unusable(run))}
+            if not run.green and not failed:
+                return None, "%s rouge sans nom de test" % label
+            present_names = {_failure_name(failure) for failure in present}
+            still: list[dict] = []
+            situated = 0
+            for failure in unresolved:
+                if _failure_name(failure) in present_names \
+                        and _failure_matches(_failure_name(failure), failed):
+                    found.setdefault(key, []).append(failure)
+                    situated += 1
+                else:
+                    still.append(failure)
+            log("%s : %d test(s) situé(s), %d à suivre"
+                % (label, situated, len(still)))
+            return still, ""
+
+        if start == 0:
+            # #9578 : le préfixe qui précède l'unité désignée. Un test rouge
+            # ici n'est pas imputable à l'unité ; il est rendu sous la clé 0.
+            label = "préfixe précédent (base)"
+            limit = series_timeout(timeout, deadline)
+            if limit is None:
+                raise BudgetSpent("borne totale atteinte avant %s" % label)
+            present = _present_tests(path, unresolved, worktree)
+            if present:
+                run = replay(path, label,
+                             [_failure_name(failure) for failure in present],
+                             timeout=limit,
+                             **({"wall": limit} if deadline is not None else {}))
+                still, error = read(label, 0, present, run)
+                if error:
+                    return {}, error, []
+                unresolved = still
+                if not unresolved:
+                    return found, "", []
+            else:
+                log("%s : aucun module de test présent, %d à suivre"
+                    % (label, len(unresolved)))
+        first_unit = max(start, 1)
+        for index, unit in enumerate(composition.units[first_unit - 1:],
+                                     start=first_unit):
+            first_run = start >= 1 and index == start
+            if not first_run and guard is not None:
                 guard()
             limit = series_timeout(timeout, deadline)
             if limit is None:
                 raise BudgetSpent("borne totale atteinte avant le préfixe %d "
                                   "(#%d)" % (index, unit.lot))
-            if index > start:
+            if not first_run:
                 moved = git(path, "reset", "--hard", unit.commit, check=False)
                 if moved.returncode != 0:
                     return {}, ("préfixe %d (#%d) illisible : %s"
                                 % (index, unit.lot,
                                    _tail(_decode(moved.stderr), 3))), []
                 git(path, "clean", "-fdq", check=False)
-            run = replay(path, "préfixe %d (#%d)" % (index, unit.lot),
-                         [_failure_name(failure) for failure in unresolved],
+            label = "préfixe %d (#%d)" % (index, unit.lot)
+            present = _present_tests(path, unresolved, worktree)
+            if not present:
+                log("%s : aucun module de test présent, %d à suivre"
+                    % (label, len(unresolved)))
+                continue
+            run = replay(path, label,
+                         [_failure_name(failure) for failure in present],
                          timeout=limit,
                          **({"wall": limit} if deadline is not None else {}))
-            if run.inconclusive:
-                if deadline is not None and series_timeout(timeout, deadline) is None:
-                    # #4463 : coupé par l'échéance totale, pas par le préfixe
-                    raise BudgetSpent("borne totale atteinte pendant le préfixe "
-                                      "%d (#%d) : %s" % (index, unit.lot,
-                                                         run.motive()))
-                return {}, ("préfixe %d (#%d) non concluant : %s"
-                            % (index, unit.lot, run.motive())), []
-            failed = {entry["test"]
-                      for entry in unittest_failures(run.output, _unusable(run))}
-            if not run.green and not failed:
-                return {}, ("préfixe %d (#%d) rouge sans nom de test"
-                            % (index, unit.lot)), []
-            still = []
-            for failure in unresolved:
-                if _failure_matches(_failure_name(failure), failed):
-                    found.setdefault(unit.lot, []).append(failure)
-                else:
-                    still.append(failure)
-            log("préfixe %d/%d (#%d) : %d test(s) situé(s), %d à suivre"
-                % (index, len(composition.units), unit.lot,
-                   len(unresolved) - len(still), len(still)))
+            still, error = read(label, unit.lot, present, run)
+            if error:
+                return {}, error, []
             unresolved = still
             if not unresolved:
                 break
@@ -5168,19 +5265,23 @@ def designated_removals(attribution: dict, failures: list[dict], *,
 def designated_prefix(worktree: Path, composition: Composition,
                       removals: list[Removal], *, timeout: int,
                       prefix=None, log=print, guard=None,
-                      deadline: float | None = None,
+                      deadline: float | None = None, base: str = "",
                       ) -> tuple[list[Removal], list[dict], str]:
     """#7239 : la couverture #3801 seule ne retire plus une unité innocente.
 
     Paquet h-20261113-11 : #7066 (unité 1) était désignée par la couverture
     pour un contrat que seul #7108 (unité 2) cassait, et #7229 (unité 3) pour
     un test rouge sous charge qui passait au rejeu. Avant un retrait #3801,
-    les tests rouges sont rejoués sur le préfixe qui s'arrête à l'unité
-    désignée, puis sur les préfixes suivants (`prefix_failures(start=…)`,
-    injectable par `prefix`) :
+    les tests rouges sont rejoués sur le préfixe **précédent** l'unité
+    désignée (la base pour la première), puis sur le préfixe de l'unité et les
+    suivants (`prefix_failures(start=position - 1, base=…)`, injectable par
+    `prefix`) :
 
-    * rouge dès le préfixe de l'unité : le retrait est confirmé, gardé tel
-      quel (preuve #3801) ;
+    * vert au préfixe précédent et rouge dès le préfixe de l'unité : le
+      retrait est confirmé, gardé tel quel (preuve #3801) ;
+    * rouge dès le préfixe précédent : le test n'est pas imputable à l'unité
+      (#9578, h-20261130-02) ; son retrait est abandonné, aucun
+      `packet-unit-red` n'est posé et la ci-full tranche ;
     * vert au préfixe de l'unité et rouge plus loin : l'unité est innocente ;
       son retrait est abandonné et la première unité dont le préfixe le rend
       rouge est retirée à sa place (preuve `prefixes`, comme #4217) ;
@@ -5192,7 +5293,8 @@ def designated_prefix(worktree: Path, composition: Composition,
     non-concluant ne retient rien). L'unité reste dans la composition et la
     ci-full tranche ; le test est consigné non concluant. Les retraits d'une
     autre preuve passent inchangés. Rend `(retraits, tests instables,
-    pourquoi)` ; `pourquoi` non vide signale un rejeu non concluant dont le
+    pourquoi)` ; `pourquoi` non vide signale une désignation non confirmée
+    (rejeu non concluant ou rouge déjà présent avant l'unité), dont le
     retrait a été abandonné (l'appelant consigne les tests qu'il n'a pas
     confirmés).
     """
@@ -5242,22 +5344,22 @@ def designated_prefix(worktree: Path, composition: Composition,
             found, group_why, group_flaky = replay(
                 worktree, composition,
                 [{"test": name} for name in names], timeout=timeout,
-                start=position, log=log, **bounds)
+                start=position - 1, base=base, log=log, **bounds)
         except BudgetSpent as spent:
             why = str(spent)
-            log("tests ciblés : rejeu du préfixe de #%d NON CONCLUANT (%s) — "
-                "retrait #3801 NON appliqué (canon §3), l'unité reste"
+            log("tests ciblés : désignation #3801 de #%d non confirmée (%s) — "
+                "retrait NON appliqué (canon §3), l'unité reste"
                 % (group[0].lot, spent))
             continue
         if group_why:
             why = group_why
-            log("tests ciblés : rejeu du préfixe de #%d NON CONCLUANT (%s) — "
-                "retrait #3801 NON appliqué (canon §3), l'unité reste"
+            log("tests ciblés : désignation #3801 de #%d non confirmée (%s) — "
+                "retrait NON appliqué (canon §3), l'unité reste"
                 % (group[0].lot, group_why))
             continue
         # `found` est indexé par numéro de lot, pas par position (#7239 B) :
         # comparer les positions, garder les lots dans les retraits et les
-        # mentions.
+        # mentions. #9578 : la clé 0 est la base, avant toute unité.
         by_test = {_failure_name(failure): lot
                    for lot, failures in found.items() for failure in failures}
         flaky_names = {_failure_name(failure) for failure in group_flaky}
@@ -5266,8 +5368,18 @@ def designated_prefix(worktree: Path, composition: Composition,
             keep: list[str] = []
             for test in removal.tests:
                 lot = by_test.get(test)
-                at = positions.get(lot) if lot is not None else None
-                if at == position:
+                at = 0 if lot == 0 else (
+                    positions.get(lot) if lot is not None else None)
+                if at is not None and at < position:
+                    # #9578 : déjà rouge au préfixe précédent (base ou unité
+                    # antérieure) : aucune preuve que l'unité l'a cassé.
+                    why = why or ("test %s déjà rouge au préfixe précédent"
+                                  % test)
+                    log("tests ciblés : #%d désignée (#3801) mais %s déjà "
+                        "rouge au préfixe précédent — désignation non "
+                        "confirmée (canon §3), l'unité reste"
+                        % (removal.lot, test))
+                elif at == position:
                     keep.append(test)
                 elif at is not None and at > position:
                     later_by_lot.setdefault(lot, []).append(test)
@@ -5289,15 +5401,21 @@ def designated_prefix(worktree: Path, composition: Composition,
                     proof="3801"))
             for test in removal.tests:
                 lot = by_test.get(test)
-                at = positions.get(lot) if lot is not None else None
-                if at is not None and at > position:
+                at = 0 if lot == 0 else (
+                    positions.get(lot) if lot is not None else None)
+                if at is not None and at < position:
+                    log("tests ciblés : #%d désignée (#3801) mais %s déjà "
+                        "rouge au préfixe précédent — désignation non "
+                        "confirmée (canon §3), l'unité reste"
+                        % (removal.lot, test))
+                elif at is not None and at > position:
                     log("tests ciblés : #%d désignée (#3801) mais %s rouge au "
                         "préfixe de #%d, vert au sien — unité innocente, "
                         "retrait de #%d à sa place"
                         % (removal.lot, test, lot, lot))
                 elif test in flaky_names:
                     log("tests ciblés : #%d désignée (#3801) mais %s vert sur "
-                        "tous les préfixes depuis son unité (instable) — "
+                        "tous les préfixes depuis le précédent (instable) — "
                         "consigné non concluant, sans retrait"
                         % (removal.lot, test))
         designated_lot = composition.units[position - 1].lot
@@ -5310,8 +5428,8 @@ def designated_prefix(worktree: Path, composition: Composition,
         names = sorted({_failure_name(failure) for failure in flaky
                         if _failure_name(failure)})
         log("tests ciblés : %d test(s) rouge(s) sur la tête mais vert(s) au "
-            "rejeu des préfixes depuis l'unité (instable) : %s — consigné(s) "
-            "non concluant(s), le paquet continue"
+            "rejeu des préfixes depuis le précédent (instable) : %s — "
+            "consigné(s) non concluant(s), le paquet continue"
             % (len(names), ", ".join(names[:5])))
     return _merge_removals(untouched, confirmed, later), flaky, why
 
@@ -5596,12 +5714,15 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     `earlier`) : l'unité innocente n'est pas retirée avec la fautive.
 
     #7239 : avant un retrait #3801, ses tests rouges sont rejoués sur le
-    préfixe de l'unité puis au-delà (`designated_prefix`, injectable par
-    `confirm`). Préfixe vert = unité innocente (le premier préfixe rouge
-    suivant est retiré à sa place) ; vert partout = instable consigné
-    (#4221) ; rouge dès son préfixe = retrait confirmé. #7692 : un rejeu non
-    concluant ne confirme pas le retrait — il n'est pas appliqué (canon §3),
-    l'unité reste et le test est consigné non concluant ; la ci-full tranche.
+    préfixe **précédent** l'unité désignée, puis sur le sien et au-delà
+    (`designated_prefix`, injectable par `confirm`). Vert avant et rouge dès
+    son préfixe = retrait confirmé ; rouge dès le préfixe précédent = test
+    non imputable à l'unité (#9578), aucun `packet-unit-red` ; préfixe de
+    l'unité vert = unité innocente (le premier préfixe rouge suivant est
+    retiré à sa place) ; vert partout = instable consigné (#4221). #7692 :
+    un rejeu non concluant ne confirme pas le retrait — il n'est pas appliqué
+    (canon §3), l'unité reste et le test est consigné non concluant ; la
+    ci-full tranche.
 
     #4025 : la série d'une unité joue aussi ses modules voisins
     (`neighbor_modules`, injectable par `select`). Dans le geste antérieur,
@@ -6109,7 +6230,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                          if removal.proof == "3801"
                          for test in removal.tests]
     if any(removal.proof == "3801" for removal in removals):
-        # #7239 : le préfixe de l'unité désignée par la couverture tranche.
+        # #7239/#9578 : le préfixe précédent puis celui de l'unité désignée
+        # par la couverture tranchent.
         if guard is not None:
             guard()
         bounds = ({"guard": guard} if guard is not None else {}) | (
@@ -6118,7 +6240,7 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             removals, flaky_designated, designation_why = (
                 confirm or designated_prefix)(
                     worktree, composition, removals, timeout=timeout,
-                    log=log, **bounds)
+                    base=base_sha, log=log, **bounds)
         except BudgetSpent as spent:
             flaky_designated = []
             designation_why = str(spent)
@@ -6129,8 +6251,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                               for failure in flaky_designated
                               if _failure_name(failure)})
         if designation_why:
-            log("tests ciblés : rejeu du préfixe de l'unité NON CONCLUANT "
-                "(%s) — retrait #3801 NON appliqué (canon §3), l'unité reste"
+            log("tests ciblés : désignation #3801 non confirmée (%s) — "
+                "retrait NON appliqué (canon §3), l'unité reste"
                 % designation_why)
         # #7692 : quand le retrait #3801 tombe et qu'aucune autre preuve ne
         # reste, le repli du rouge propre (geste antérieur) s'applique encore :
@@ -6163,8 +6285,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             runs.append(TestRun(
                 label="préfixes (#3801 non confirmé)",
                 modules=list(unconfirmed), returncode=None,
-                output="rejeu du préfixe non concluant : %s ; retrait #3801 "
-                       "non appliqué (canon §3), l'unité reste ; la ci-full "
+                output="désignation #3801 non confirmée : %s ; retrait non "
+                       "appliqué (canon §3), l'unité reste ; la ci-full "
                        "tranche"
                        % (designation_why or "test ni confirmé ni situé"),
                 seconds=0.0, timed_out=True))

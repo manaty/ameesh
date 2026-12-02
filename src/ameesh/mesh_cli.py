@@ -570,6 +570,35 @@ def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
         db.close()
 
 
+def _print_host_gate(part: dict, now: float) -> None:
+    """#9660 : l'état du canon de l'hôte, depuis quand, et le dernier bail de
+    ses agents admis (un canon refusé ne se voit pas dans les relevés)."""
+    states = part.get("canon_states") or []
+    if states:
+        from . import host_canon_alerts
+        items = []
+        for row in states:
+            since = row.get("status_since_ts")
+            item = "%s %s%s" % (row.get("canon") or "default", row.get("status") or "?",
+                                " since %s" % _fmt_age(now - float(since))
+                                if since is not None else "")
+            if row.get("status") != "ok":
+                commit = row.get("refused_commit") or row.get("last_good_commit")
+                item += " (%s; commit %s)" % (host_canon_alerts.reason_code(row),
+                                              (commit or "none")[:12])
+            items.append(item)
+        print("  canon      %s" % "; ".join(items))
+    leases = part.get("leases")
+    if leases is not None:
+        if not leases["agents"]:
+            print("  leases     no admitted agent")
+        else:
+            last = leases.get("last_lease_ts")
+            print("  leases     last lease %s (%s)" % (
+                _fmt_age(now - float(last)) if last is not None else "never",
+                ", ".join(leases["agents"])))
+
+
 def _print_hold(hold: dict | None) -> None:
     if hold:
         print("  ON HOLD    until %s, by %s: %s (alerts about its agents muted; "
@@ -698,6 +727,26 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
         names |= {h.title for h in canon.hosts}
     if only:
         names = {only}
+    # #9660 : l'état du canon de chaque hôte et depuis quand (0628) ; un
+    # schéma en retard ne fait que taire ces lignes.
+    from . import host_canon_alerts
+    canon_states: dict[str, list] = {}
+    try:
+        for row in storage.of(db).canon.status_rows(only):
+            canon_states.setdefault(row["host"], []).append(row)
+    except Exception:  # noqa: BLE001
+        canon_states = {}
+    # #9660 : le dernier bail des agents admis — vue d'un seul hôte : la
+    # liste des agents n'est pas lue pour toute la flotte (#7327)
+    leases = None
+    if only:
+        try:
+            agents = host_canon_alerts.admitted_agents(
+                storage.of(db).operations.listing(), only)
+            leases = {"agents": sorted(str(a.get("name")) for a in agents),
+                      "last_lease_ts": host_canon_alerts.last_lease(agents, time.time())}
+        except Exception:  # noqa: BLE001
+            leases = None
     parts = []
     for name in sorted(names):
         # L43 (0031) : chaque canon décrit l'hôte par sa fiche Host ; les
@@ -726,6 +775,8 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
                                    measure_by_host.get(name), latest),
             # #254: the owner's hold on the host, if any
             "hold": holds.get(name),
+            "canon_states": canon_states.get(name, []),
+            "leases": leases if only else None,
         })
     return parts
 
@@ -771,6 +822,9 @@ def _host_json(part: dict) -> dict:
         "history": part["history"],
         "housekeeping": part["menage"],
         "hold": part["hold"],
+        # #9660: canon state per canon, and the admitted agents' last lease
+        "canon_states": part.get("canon_states") or [],
+        "leases": part.get("leases"),
     }
 
 
@@ -840,6 +894,7 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
             if latest is None:
                 print("%s — %s; no published measurement" % (name, resp))
                 _print_hold(part["hold"])
+                _print_host_gate(part, now)
                 _print_host_fiches(fiches, physical, admissions, many=many)
                 _print_host_menage(menage)
                 continue
@@ -849,6 +904,7 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
                 from . import host_idle
                 print("  " + host_idle.line(part["footprint"]))
             _print_hold(part["hold"])
+            _print_host_gate(part, now)
             _print_host_fiches(fiches, physical, admissions, many=many)
 
             def tag(key: str) -> str:
@@ -2092,7 +2148,8 @@ def work_rows(db, *, state: str | None = None, assignee: str | None = None,
 def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
                 target: str | None = None) -> dict | None:
     """The object of `ameesh work show --json` (also `GET /api/v1/lots/{id}`)."""
-    from . import canon as canon_mod, merge_queue, plan, stagnation
+    from . import canon as canon_mod, incident_references, merge_queue, plan, stagnation
+    intervals = incident_references.load(cfg)
 
     def lire(db):
         item = work.get(db, lot_id)
@@ -2100,7 +2157,8 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             return None
         # #4349 : le nom générique du cycle de vie, à côté de l'état v1.
         item["lifecycle"] = work_lifecycle.lifecycle_name(item["state"])
-        item["events"] = work.events(db, lot_id)
+        item["events"] = incident_references.attached_lot_events(
+            lot_id, work.events(db, lot_id), intervals)
         item["milestones"] = work.milestones(db, lot_id)
         # #2988 : la tête relue écrite à la création (`reviewed head:`), ou
         # `absent` pour un lot né d'une revue sans tête.
@@ -2115,7 +2173,8 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             # journal plus long que la fenêtre de `work show` : la création
             # seule porte la marque, on la relit sans tronquer
             try:
-                full = work.events(db, lot_id, limit=None)
+                full = incident_references.attached_lot_events(
+                    lot_id, work.events(db, lot_id, limit=None), intervals)
             except Exception:  # noqa: BLE001 - l'affichage ne casse pas le lot
                 full = []
             item["reviewed"] = intake_neighbors.reviewed_head_of(full)
@@ -3130,6 +3189,29 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                         row["label"], row.get("file")
                         or "<migrations>/%s_<name>.sql" % row["label"]))
             return 0
+        if args.work_command == "creation-gate":
+            from . import creation_gate
+            if args.action == "lift":
+                out = creation_gate.lift(db, actor=args.actor, reason=args.reason,
+                                         cfg=cfg)
+                if args.json:
+                    print(json.dumps(dict(out, schema="ameesh.work.creation-gate/1"),
+                                     ensure_ascii=False, indent=2))
+                elif out.get("changed"):
+                    print("creation gate lifted by %s: %d item(s), max id %d"
+                          % (out["lifted_by"], out["item_count"], out["max_id"]))
+                else:
+                    print("creation gate was already open; reading refreshed:"
+                          " %d item(s), max id %d"
+                          % (out["item_count"], out["max_id"]))
+                return 0
+            state = creation_gate.status(db)
+            if args.json:
+                print(json.dumps(dict(state, schema="ameesh.work.creation-gate/1"),
+                                 ensure_ascii=False, indent=2))
+            else:
+                print(creation_gate.describe(state))
+            return 0
         if args.work_command == "promote":
             item = work.promote(db, args.id, note=_note_arg(args.note), actor=args.actor)
             print("lot #%d → %s (%s)" % (item["id"], item["state"],
@@ -3896,6 +3978,11 @@ def cmd_migrate(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
+    if getattr(args, "after_restore", False) or getattr(args, "export_before", None):
+        # #9604 : contrôles d'après restauration, en lecture seule. Ils ne
+        # passent pas par le doctor ordinaire (autre base, autre verdict).
+        from . import after_restore
+        return after_restore.from_args(cfg, args)
     from . import cli
     return cli.cmd_doctor(cfg, notify_test=args.notify_test, probe=args.probe,
                           harness=getattr(args, "harness", False),
@@ -4868,6 +4955,20 @@ def build_parser(vocabulary=None) -> argparse.ArgumentParser:
     from . import migration_reservations
     migration_reservations.add_options(pw_mig)
     pw_mig.set_defaults(func=cmd_work)
+    pw_gate = work_sub.add_parser(
+        "creation-gate", help=("#9569: read the lot-creation gate (last sound "
+                              "reading of work_items, freeze on a brutal drop); "
+                              "`lift` is the pilot's explicit gesture that "
+                              "restores creation"))
+    pw_gate.add_argument("action", nargs="?", choices=("status", "lift"),
+                         default="status", help="default: status")
+    pw_gate.add_argument("--reason", default="",
+                         help=("lift: what proves the drop was intended or the "
+                               "queue restored (required)"))
+    pw_gate.add_argument("--actor", default="",
+                         help="lift: who lifts (default: the session's bound identity)")
+    pw_gate.add_argument("--json", action="store_true")
+    pw_gate.set_defaults(func=cmd_work)
     pw_promote = work_sub.add_parser("promote", help="record a development delivery promotion")
     pw_promote.add_argument("id", type=int)
     pw_promote.add_argument("--note", default="")
@@ -5534,6 +5635,8 @@ def build_parser(vocabulary=None) -> argparse.ArgumentParser:
                        help="#3345: runner profiles against the host config.json; "
                             "non-zero on a divergence of train, github or release "
                             "(database-free, for deployment checks)")
+    from . import after_restore
+    after_restore.add_arguments(p_doc)
     p_doc.set_defaults(func=cmd_doctor)
 
     from . import canon_cli

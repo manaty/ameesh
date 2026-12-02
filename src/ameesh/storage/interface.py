@@ -58,10 +58,14 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
    pending_spend   put set_model set_resident_usage get clear
                    (Postgres optional: put_get clear_if)
    turn_costs      last_reading insert spent ledger correct last_before first_after
-   mailbox         send unread unread_active unread_priority unread_urgent get
+   mailbox         send unread unread_active unread_priority unread_probe unread_urgent get
                    mark_delivered reserve deliver release unread_counts history
                    pending_recipients pending_recipients_sorted unread_total
                    dead_letters forward
+   host_lifecycle  get listing claims_open return_probe drain undrain
+                   begin_transition finish_transition wait_transition
+                   open_claims close_claims note_return_request reopen_return
+                   transition_journal claim_release_scan
    wakeups         subscribe notify
    keys            info register revoke registered
    approvals       create get recent candidates consume
@@ -395,6 +399,19 @@ class Agents(Domain):
         """#3961 : lève les pauses opérateur échues (toutes, ou celle de
         `name`), une fois chacune, avec un événement d'audit au nom de
         l'humain qui les avait posées ; rend les pauses levées."""
+
+    @abc.abstractmethod
+    def operator_pause_expire_due(self) -> list[dict]:
+        """#9643 : lève les pauses échues sans payer le balayage quand aucune
+        ne l'est.
+
+        Le mesh compte beaucoup d'exécuteurs sans travail : chacun appelait
+        `operator_pause_expire(None)` à chaque passe (37,8 M appels, diagnostic
+        #5764). Une sonde sur l'index partiel
+        `agent_registry_operator_pause_until_idx` sort avant l'appel quand rien
+        n'est échu ; quand une échéance est due, un verrou consultatif de mesh
+        n'en laisse qu'un exécuteur lever à la fois (les autres n'attendent
+        pas). Rend les pauses levées, comme `operator_pause_expire(None)`."""
 
     @abc.abstractmethod
     def retire(self, name: str, *, actor: str, reason: str) -> dict | None:
@@ -2122,6 +2139,28 @@ class Mailbox(Domain):
     def unread_urgent(self, recipient: str, limit: int) -> list[dict]:
         """Messages non remis marqués `payload.urgent`."""
 
+    @abc.abstractmethod
+    def unread_probe(self, recipient: str, limit: int, *,
+                     since: float) -> list[dict]:
+        """#8552 : les non-lus du courrier de sonde d'un retour prises fermées.
+
+        Le courrier de santé du retour porte `payload.vm_probe` (#6298) ;
+        pendant un retour `returning` prises fermées, c'est la seule nature
+        que la sonde nommée peut encore remettre, les autres messages
+        restant en attente jusqu'à la réouverture des prises.
+
+        Lecture EXACTE (`payload.vm_probe`), sans borne de page : un stock de
+        courriers actifs antérieurs ne peut pas masquer le nonce. Le pilote
+        Postgres la sert ainsi ; un exécuteur médié la lit par le contrat
+        1.19 (`mailbox.unread_probe`). Un serveur d'avant cette version la
+        refuse (`NotSupportedRemotely`) : l'appelant (`mail.unread_probe`)
+        retombe sur la page active admise, filtrée sur la même marque.
+
+        `since` (requis par le contrat, comme `unread_priority`) ne sert
+        qu'au repli de l'interface sur la page active : la lecture exacte
+        ne s'y borne délibérément pas, pour qu'un nonce plus ancien que le
+        début du jour ne puisse pas être masqué."""
+
     def review_notice_head(self, sender: str, recipient: str, lot: int) -> str:
         """#8118 : tête gelée dont la demande de relecture attend livraison.
 
@@ -2207,6 +2246,15 @@ class Mailbox(Domain):
         `turn_id` (#2894) : le tour de l'exécuteur qui réserve sa consigne,
         écrit dans `meta.consigne.turn` (additif) pour relier la remise au
         document `ameesh-turn-context/1` ; absent pour une réservation de hook.
+
+        #8552 : tant que le destinataire est la sonde nommée d'un retour
+        `returning` prises fermées (`host_lifecycle.return_probe`, mode
+        `returning`, `claims_open` faux), seuls les messages porteurs de
+        `payload.vm_probe` sont réservables. Le courrier ordinaire reste non
+        lu jusqu'à la réouverture des prises : la sonde ne tient aucun autre
+        tour avant l'accusé `VM-PROBE-ACK` de son retour. Le prédicat se
+        relit dans l'instruction même ; il disparaît dès que les prises
+        rouvrent.
         """
 
     @abc.abstractmethod
@@ -2663,6 +2711,13 @@ class ReservationContention(RuntimeError):
     (« reservation contention, retry »), jamais en DbError brute. Levée
     seulement quand `number` est absent : un numéro explicite déjà pris garde
     la DbError de l'index."""
+
+
+class GuestDrainDeferred(Exception):
+    """#8553 : un job invité (offload) tient encore un bail vivant sur l'hôte ;
+    le drain est différé et le marqueur « drain en attente » refuse toute
+    nouvelle admission. Ni une `DbError` ni une `RuntimeError` : une panne de
+    base reste une panne, un retrait différé est un refus temporaire."""
 
 
 class WorkItems(Domain):
@@ -4332,6 +4387,12 @@ class Canon(Domain):
         """Tous les états enregistrés pour l'hôte, un par canon (L42)."""
 
     @abc.abstractmethod
+    def status_rows(self, host: str | None = None) -> list[dict]:
+        """#9660 : statut, diagnostic, commits et `status_since_ts` (0628) de
+        chaque canon de chaque hôte (ou de `host`) ; lève si le schéma n'a
+        pas encore la colonne."""
+
+    @abc.abstractmethod
     def claim_commit(self, host: str, old: str, new: str, canon: str = "") -> bool:
         """#793 : avance le repère d'envoi `process_commit` de `old` à `new`,
         si aucune autre synchronisation ne l'a fait ; False sinon. NULL :
@@ -5018,12 +5079,21 @@ HOLD_NOTE_WHITESPACE = ("\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
 def _transitions(events) -> list[dict]:
     """Lignes où l'état d'un lot change (la première de chaque lot en fait
     partie), texte des notes écarté : la règle de `lot_transitions`, partagée
-    avec le repli de `lot_hold_events` (#1647, #1664)."""
+    avec le repli de `lot_hold_events` (#1647, #1664).
+
+    #9631 : une ligne `delivered` est une note, jamais une transition. Depuis
+    #9625 `work.note` écrit l'état réel de la colonne ; sur un lot livré
+    celle-ci vaut `delivered` (cœur générique), alors que la transition de
+    livraison s'écrit au journal sous son étape `merged`/`promoted`. La ligne
+    est donc ignorée AVANT de servir d'état précédent, comme le fait le pilote
+    PostgreSQL : une note ne déguise ni ne masque un changement d'état."""
     out: list[dict] = []
     previous: dict[int, str] = {}
     for ev in events or ():
-        lot = int(ev["work_item_id"])
         state = ev.get("state")
+        if state == lifecycle.DELIVERY_RECORDED:
+            continue
+        lot = int(ev["work_item_id"])
         if lot not in previous or previous[lot] != state:
             out.append({key: value for key, value in ev.items() if key != "note"})
         previous[lot] = state
@@ -5055,9 +5125,13 @@ class Progress(Domain):
     def lot_transitions(self, item_ids: Sequence[int]) -> list[dict]:
         """Transitions SEULES de ces lots (id, work_item_id, state, actor,
         created_ts), dans l'ordre d'écriture : les lignes qui répètent l'état
-        précédent (notes) sont écartées, et leur texte n'est jamais lu. C'est
-        ce que demandent les vues groupées (`work list`, `progress`,
-        `roadmap`) : le journal complet ne sert qu'au détail d'un lot.
+        précédent (notes) sont écartées, et leur texte n'est jamais lu. Une
+        ligne `delivered` est une note (#9625, #9631) : la transition de
+        livraison s'écrit sous son étape `merged`/`promoted`, jamais sous le
+        cœur générique, donc elle ne compte ni comme transition ni comme état
+        précédent. C'est ce que demandent les vues groupées (`work list`,
+        `progress`, `roadmap`) : le journal complet ne sert qu'au détail d'un
+        lot.
 
         Lecture DÉRIVÉE (pas une opération du contrat médié) : le stockage
         peut l'optimiser — agrégation SQL — sans changer ce que reçoit
@@ -5551,7 +5625,9 @@ class Operations(Domain):
         (`lease_live`, `lease_expires_ts`), tour en cours (`turn_started_ts`,
         `turn_label` du marqueur comptable), non-lus qui ouvriront un tour
         (`unread`, `oldest_unread_ts` ; L125 : hors courrier passif, compté à
-        part dans `passive_unread`), lot de session (`session_work_item`,
+        part dans `passive_unread`), orthographes connues (`aliases`, #9620 :
+        une unité d'exécuteur peut garder le nom d'avant un renommage),
+        lot de session (`session_work_item`,
         `session_lot_title`, `session_lot_state`, `session_lot_later` : son
         début prévu est après aujourd'hui ou son réveil est futur), lot assigné ouvert le plus
         récent (`assigned_lot_id`, `assigned_lot_title`, `assigned_lot_state`),
@@ -6056,10 +6132,52 @@ class HostLifecycle(Domain):
         it between turns to release its lease on a withdrawn host."""
 
     @abc.abstractmethod
+    def guest_admit(self, host: str, token: str, *, ttl_s: float) -> str:
+        """#8553: lease one guest (offload) job on `host`, "" when admitted.
+
+        Under the shared `host-guest:<host>` lock, refuses with the word that
+        refuses: `drain pending` while a drain waits, else
+        `host_lifecycle.guest_refusal` of the host row; otherwise records a
+        lease expiring after `ttl_s`."""
+
+    @abc.abstractmethod
+    def guest_renew(self, host: str, token: str, *, ttl_s: float) -> str:
+        """#8553: extend a live lease, "" when renewed; `lease lost` when it
+        expired or was revoked (forced drain), else the host row's refusal."""
+
+    @abc.abstractmethod
+    def guest_release(self, host: str, token: str) -> bool:
+        """#8553: hand a lease back at the end of the job."""
+
+    @abc.abstractmethod
+    def return_probe(self, host: str) -> str | None:
+        """#8552: the identity a closed return admits alone on `host`.
+
+        The VM adapter names its wake probe (`return_probe`, 0552) once the
+        host is `returning` with claims closed. The value is returned only
+        while that window is live (`mode='returning' AND NOT claims_open`);
+        an open or draining host returns None, so a stale name can never
+        restrict a runner. The probe's runner reads it to serve the health
+        mail alone until `VM-PROBE-ACK` (#8552). Served to a mediated runner
+        by contract 1.18 (`host_lifecycle.return_probe`, scope H, forced
+        host); an older executor server refuses it (`NotSupportedRemotely`),
+        and the server side reservation guard (`mailbox.reserve`) still holds
+        the ordinary mail there."""
+
+    @abc.abstractmethod
+    def guest_drain(self, host: str) -> dict | None:
+        """#9585: the live pending-drain marker of `host`, None when none.
+
+        `host`, `actor`, `reason`, `requested_ts`, `expires_ts`; only an
+        unexpired marker is returned. `ameesh host status` shows it beside
+        the lifecycle row, so a deferred return names its cause."""
+
+    @abc.abstractmethod
     def drain(self, host: str, *, actor: str, duration: int | None = None,
               critical: Sequence[str] = (), automatic: bool = False,
               close_claims: bool = False, force_short_reason: str | None = None,
-              force_reason: str | None = None) -> dict:
+              force_reason: str | None = None, guest_lending: bool = False,
+              guest_evidence_age_s: float | None = None) -> dict:
         """Close claims/enable atomically and retain agents' original host.
 
         #8384: `force_reason` is the operator's explicit override of the
@@ -6076,7 +6194,20 @@ class HostLifecycle(Domain):
         only when an external adapter must answer `busy` before a return; with
         no adapter the durable gate stays open, and the `draining` mode alone
         closes claims (an old binary needs that to bring agents back).
-        """
+
+        #8553 (B de cx2): a live guest lease defers the drain. When the host
+        may receive offloaded jobs, the lender's own fresh reading must also
+        prove that its installed guest shell enforces the lease and that no
+        guest job runs (old clients and old shells included): `guest_lending`
+        requires that proof even from a reading that predates the measure;
+        otherwise it is required only when the latest reading carries the
+        measure. `guest_evidence_age_s` bounds the reading's age (default: the
+        host staleness window). `force_reason` is the explicit override.
+
+        #9585: the proof of the shell is its exact digest or, from a
+        neighbouring release, a `SHELL_PROTOCOL` at least `LEASE_PROTOCOL`;
+        a deferred drain stores its reason in the pending marker and journals
+        `host.drain_deferred` when that reason changes."""
 
     @abc.abstractmethod
     def undrain(self, host: str, *, actor: str, claims_open: bool = True,

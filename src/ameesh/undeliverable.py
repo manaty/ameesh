@@ -21,12 +21,13 @@ Les parades, appelées par `ameesh mail send|forward`, `ameesh alerts` /
   (`stopped` : ni en pause, ni au repos) est refusé sauf `--queue`, avec
   depuis quand, la raison, le responsable et l'agent qui a repris son
   travail s'il est connu ; une identité d'expéditeur arrêtée est refusée,
-  avec l'identité liée à la session (`agent-mail whoami`) ; un courrier
-  adressé à l'identité d'ÉMISSION de la veille (`watch.SENDER`, « veille »)
-  est refusé : elle n'a pas de lecteur, les comptes rendus qu'on lui
-  envoyait s'y perdaient (#3342) ; un message ÉMIS par cette identité part
-  quand même, mais l'expéditeur est averti que les réponses ne sont pas
-  livrées (#7725) ;
+  avec l'identité liée à la session (`agent-mail whoami`) — sauf l'identité
+  d'ÉMISSION de la veille (`watch.SENDER`, « veille »), qui émet toujours,
+  arrêtée comme retirée (#3342, #3460, #9621) ; un courrier adressé à cette
+  identité est refusé : elle n'a pas de lecteur, les comptes rendus qu'on
+  lui envoyait s'y perdaient (#3342) ; un message ÉMIS par cette identité
+  part quand même, mais l'expéditeur est averti que les réponses ne sont
+  pas livrées (#7725) ;
 * `alerts` : `mail_undeliverable`, du courrier en attente depuis plus de
   15 min chez un agent arrêté ou inexistant, pour le responsable humain et,
   par courrier (`orchestrator_briefs`), les orchestrateurs de l'équipe ;
@@ -68,7 +69,7 @@ MAX_SUGGESTIONS = 5
 #: orchestrateurs déclarés (comme `ameesh alerts --orchestrators`)
 ORCHESTRATORS_ENV = "AMEESH_ALERT_ORCHESTRATORS"
 #: raisons de `mail_undeliverable` : destinataire arrêté, ou absent du registre
-REASONS = ("arrete", "inconnu")
+REASONS = ("arrete", "inconnu", "retire", "canon")
 
 
 class Refused(Exception):
@@ -360,6 +361,30 @@ def watch_sender_note(name: str) -> str:
             "orchestrator), never to %s" % (name, name))
 
 
+def declared_absent(cfg, name: str, *, canons=None, db=None) -> str | None:
+    """#9570 : le nom primaire de la fiche admise du canon qui déclare `name`,
+    absent du registre, sinon None. Jamais d'exception : un canon illisible
+    ne déclare rien (le nom reste inconnu). `canons` : les canons chargés, ou
+    un chargeur (cache de l'appelant), sinon lus ici."""
+    from . import canon_sync
+    try:
+        if canons is None:
+            canons = _canons_once(cfg)
+        loaded = canons() if callable(canons) else canons
+        return canon_sync.declared_identity(loaded, name, db)
+    except db_mod.SchemaMissing:
+        raise
+    except Exception:
+        return None
+
+
+def declared_text(dest: str, declared: str) -> str:
+    """#9570 : l'avertissement d'un envoi à une identité du canon non inscrite."""
+    return ("%s is declared in the canon%s but absent from the registry: message "
+            "queued, delivered once a canon sync of any mesh host registers it again "
+            "(ameesh canon sync)" % (dest, "" if declared == dest else " (%s)" % declared))
+
+
 def unknown_text(cfg, db, dest: str, rows: list | None = None, *, sender: str | None = None,
                  canons=None) -> str:
     """Le refus d'un destinataire absent du registre, avec les noms proches."""
@@ -550,27 +575,32 @@ def wake_note(cfg, db, name: str, row: dict, *, sender: str | None = None) -> li
 
 
 def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
-               explicit: bool = False, binding=None, now: float | None = None) -> list[str]:
+               explicit: bool = False, binding=None, now: float | None = None,
+               primary: list | None = None) -> list[str]:
     """Contrôle d'un envoi `agent-mail send`, AVANT tout dépôt (base seulement).
 
     Lève `Refused` (rien n'est déposé, aucun agent créé) : identité
-    d'expéditeur arrêtée ou retirée ; destinataire absent du registre ;
+    d'expéditeur arrêtée ou retirée, sauf l'identité d'ÉMISSION de la veille
+    (`veille`, #3342, #9621) ; destinataire absent du registre ;
     destinataire retiré, même avec `queue` (#3460) ; destinataire arrêté sans
     `queue` ; courrier adressé à l'identité d'émission de la veille
     (`veille`, qui ne lit aucune boîte — #3342). `veille` reste une identité
-    d'émission système, comme « ameesh » : retirée, elle émet encore les
-    veilles et les réveils (#3460). Rend les
+    d'émission système, comme « ameesh » : arrêtée ou retirée, elle émet
+    encore les veilles et les réveils (#3460, #9621). Rend les
     avertissements à dire (destinataire arrêté avec `queue` ; #858 :
     destinataire inscrit mais non réveillable à l'instant — le message part
     quand même, le réveil attend ; #7725 : l'expéditeur émet depuis une
     identité sans boîte lue — le message part, mais les réponses sont
     perdues). `explicit` : l'expéditeur vient de `--from` ; `binding` :
     l'identité déjà résolue de la session, s'il y en a une. « all » ne
-    contrôle que l'expéditeur (la diffusion écarte elle-même les arrêtés)."""
+    contrôle que l'expéditeur (la diffusion écarte elle-même les arrêtés).
+    `primary` (liste) reçoit le nom primaire d'une identité du canon absente
+    du registre (#9570), que l'appelant substitue au nom saisi."""
     names = [sender] if dest in ("all", sender) else [sender, dest]
     rows = registry_rows(db, names)
     row = rows.get(sender)
-    if row is not None and row.get("status") == "stopped":
+    if (row is not None and row.get("status") == "stopped"
+            and not watch_sender(sender)):
         raise Refused(stopped_sender_text(cfg, db, row, explicit=explicit, binding=binding,
                                           now=now))
     if row is not None and row.get("retired_ts") and not watch_sender(sender):
@@ -585,6 +615,19 @@ def check_send(cfg, db, *, sender: str, dest: str, queue: bool = False,
         raise Refused(watch_sender_text(dest))
     row = rows.get(dest)
     if row is None:
+        declared = declared_absent(cfg, dest, db=db)
+        if declared:
+            if primary is not None:
+                primary.append(declared)   # #9570 : le nom sous lequel tout s'écrit
+            # #9570 : identité du canon absente du registre à l'instant (poste
+            # de son hôte éteint après un vidage) : la synchro d'un hôte du
+            # mesh la réinscrit, le courrier attend sa boîte.
+            return notes + [declared_text(dest, declared)]
+        if storage.is_remote(db):
+            # #9570 : la session médiée n'a pas le canon du serveur ; c'est le
+            # serveur qui accepte une identité déclarée ou refuse le nom.
+            return notes + ["%s is not in the session directory: the server queues it "
+                            "only if the canon declares it, otherwise refuses it" % dest]
         raise Refused(unknown_text(cfg, db, dest, sender=sender))
     if row.get("retired_ts"):
         raise Refused(retired_text(row, sender=False))
@@ -651,6 +694,7 @@ def alerts(cfg, db, listing: list, now: float, *, threshold_s: float = DEFAULT_T
     known = known_orchestrators(cfg, db, listing, declared=tuple(orchestrators_declared or ()),
                                 canons=canons)
     bindings: list | None = None
+    declared_canons = canons if canons is not None else _canons_once(cfg)
     out = []
     for group in due:
         name = group["recipient"]
@@ -698,6 +742,16 @@ def alerts(cfg, db, listing: list, now: float, *, threshold_s: float = DEFAULT_T
                 detail += _retention_note(cfg)
                 extra.update(stop_reason=row.get("stop_reason") or None,
                              successor=heir_text or None, host=row.get("host") or None)
+        elif declared_absent(cfg, name, canons=declared_canons, db=db):
+            # #9570 : déclaré au canon, en attente de sa réinscription
+            teams = {team_of(r) for r in senders if r}
+            reason = "canon"
+            responsible = su._common_responsible([r for r in senders if r])
+            detail = ("%d message(s) pending for %s for \"%s\", declared in the canon but "
+                      "absent from the registry — from %s. Kept: delivered once a canon "
+                      "sync registers it again (ameesh canon sync on any mesh host)"
+                      % (group["count"], age, name, _senders(group)))
+            detail += _retention_note(cfg)
         else:
             teams = {team_of(r) for r in senders if r}
             reason = "inconnu"
@@ -745,6 +799,11 @@ def brief_text(alert: dict) -> str:
                 "were meant for you), then tell the senders the right name."
                 % (count, name, _span(alert.get("threshold") or 0), senders,
                    "Close names: %s. " % ", ".join(near) if near else "", shlex.quote(name)))
+    elif alert.get("reason") == "canon":
+        text = ("Undeliverable mail: %d message(s) addressed to %s, declared in the canon "
+                "but absent from the registry, waiting for more than %s, from %s. They are "
+                "kept and delivered once it is registered again: run ameesh canon sync on "
+                "any mesh host." % (count, name, _span(alert.get("threshold") or 0), senders))
     elif alert.get("reason") == "retire":
         # #8113 : jamais `ameesh resume` pour un retiré ; le geste inverse
         # rend la boîte (restore), ou le courrier part à un vivant (forward).

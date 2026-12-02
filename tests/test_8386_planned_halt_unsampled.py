@@ -116,7 +116,10 @@ class PlannedHaltTest(unittest.TestCase):
         self.assertEqual(self.types(controls=RuntimeError("db")), ["host_unsampled"])
 
     def test_no_proof_of_a_planned_halt_alerts(self):
-        for row in (control(release_state="draining"), control(return_ts=None),
+        # #9640 : un arrêt automatique sans retour daté n'est plus une absence
+        # de preuve (il est traité dans test_9640_auto_release_unsampled).
+        for row in (control(release_state="draining"),
+                    control(return_ts=None, return_requested_ts=NOW - 10000.0),
                     control(release_state="busy", hook_state="busy", claims_open=True,
                             released_ts=NOW - 3600.0),
                     control(mode="returning", claims_open=True, return_ts=None)):

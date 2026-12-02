@@ -85,18 +85,24 @@ class Progress(interface.Progress):
     def lot_transitions(self, item_ids) -> list[dict]:
         # Seules les lignes où l'état change sortent : le texte des notes
         # (des mégaoctets sur une liste de lots) n'est ni lu ni transféré.
+        # #9631 : une ligne `delivered` est une note (depuis #9625 elle porte
+        # l'état réel de la colonne) ; la transition de livraison s'écrit sous
+        # son étape `merged`/`promoted`. Ignorée AVANT le lag : une note n'est
+        # jamais l'état précédent d'une transition. L'état est une constante du
+        # cycle de vie, inlinée pour garder UN tableau lié par page (#5585).
+        sql = ("SELECT id, work_item_id, state, actor,"
+               "       extract(epoch from created_at)::float8 AS created_ts"
+               "  FROM (SELECT id, work_item_id, state, actor, created_at,"
+               "               lag(state) OVER (PARTITION BY work_item_id"
+               "                               ORDER BY id) AS prev"
+               "          FROM work_item_events"
+               "         WHERE work_item_id = ANY(%%s::bigint[])"
+               "           AND state <> '%s') marked"
+               " WHERE prev IS DISTINCT FROM state"
+               " ORDER BY id" % lifecycle.DELIVERY_RECORDED)
         rows: list[dict] = []
         for page in _id_pages(item_ids):
-            rows += self.db.query(
-                "SELECT id, work_item_id, state, actor,"
-                "       extract(epoch from created_at)::float8 AS created_ts"
-                "  FROM (SELECT id, work_item_id, state, actor, created_at,"
-                "               lag(state) OVER (PARTITION BY work_item_id"
-                "                               ORDER BY id) AS prev"
-                "          FROM work_item_events"
-                "         WHERE work_item_id = ANY(%s::bigint[])) marked"
-                " WHERE prev IS DISTINCT FROM state"
-                " ORDER BY id", (page,))
+            rows += self.db.query(sql, (page,))
         return sorted(rows, key=lambda row: int(row["id"]))
 
     def lot_event_last(self, item_ids) -> list[dict]:
@@ -151,18 +157,30 @@ class Progress(interface.Progress):
             # planned_waits, ARE) : le texte des notes ordinaires (des
             # mégaoctets sur une liste de lots) n'est ni lu ni transféré. La
             # ligne à note l'emporte sur la transition de même id.
+            # #9644 : la même clause que le prédicat de
+            # `work_item_events_hold_idx` rend l'index partiel utilisable ;
+            # elle est plus large que les motifs exacts (toute ponctuation
+            # initiale), qui filtrent toujours, et ne peut donc pas manquer
+            # une note retenue. Elle ne vaut QUE pour la famille hold : les
+            # autres appelants (porte prod, exceptions de paquet, unit-red)
+            # passent d'autres motifs, que ce préfiltre masquerait (B #49740).
+            from ...planned_waits import HOLD_NOTE_PATTERNS
+            hold_only = all(pattern in HOLD_NOTE_PATTERNS for pattern in wanted)
+            prefilter = ("   AND note ~* '^[^[:alnum:]]*(?:un)?hold'\n"
+                         if hold_only else "")
             where = " OR ".join(["btrim(note, %s) ~* %s"] * len(wanted))
             note_params = tuple(value for pattern in wanted
                                 for value in (interface.HOLD_NOTE_WHITESPACE, pattern))
+            sql = ("SELECT id, work_item_id, state, note, actor,"
+                   "       extract(epoch from created_at)::float8 AS created_ts"
+                   "  FROM work_item_events"
+                   " WHERE work_item_id = ANY(%%s::bigint[])"
+                   "   AND note IS NOT NULL"
+                   + prefilter +
+                   "   AND (%s)"
+                   " ORDER BY id") % where
             for page in _id_pages(item_ids):
-                for ev in self.db.query(
-                        "SELECT id, work_item_id, state, note, actor,"
-                        "       extract(epoch from created_at)::float8 AS created_ts"
-                        "  FROM work_item_events"
-                        " WHERE work_item_id = ANY(%%s::bigint[])"
-                        "   AND note IS NOT NULL AND (%s)"
-                        " ORDER BY id" % where,
-                        (page,) + note_params):
+                for ev in self.db.query(sql, (page,) + note_params):
                     merged[(int(ev["work_item_id"]), int(ev["id"]))] = ev
         return sorted(merged.values(), key=lambda e: int(e["id"]))
 

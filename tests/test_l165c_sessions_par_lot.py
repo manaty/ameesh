@@ -427,7 +427,8 @@ class StockageTest(_Base):
         work.note(self.db, par_l_assigne, "reprise", actor="a7")
         self.register("pilote7", "claude")
         par_un_agent = tenu("levé par un agent")
-        with mock.patch.dict(os.environ, {"AMEESH_ALERT_ORCHESTRATORS": "pilote7"}):
+        with mock.patch.dict(os.environ, {"AMEESH_ALERT_ORCHESTRATORS": "pilote7",
+                                          "AGENT_MAIL_NAME": "pilote7"}):
             work.note(self.db, par_un_agent, "unhold: à toi", actor="pilote7")
         par_l_owner = tenu("levé par l'owner")
         work.note(self.db, par_l_owner, "go", actor="human:owner")
@@ -524,7 +525,8 @@ class StockageTest(_Base):
         work.note(self.db, reposé, "relevé", actor="pilote8")
         levé = tenu("levée explicite d'un tiers")
         work.note(self.db, levé, "pour info", actor="pilote8")
-        with mock.patch.dict(os.environ, {"AMEESH_ALERT_ORCHESTRATORS": "pilote8"}):
+        with mock.patch.dict(os.environ, {"AMEESH_ALERT_ORCHESTRATORS": "pilote8",
+                                          "AGENT_MAIL_NAME": "pilote8"}):
             work.note(self.db, levé, "hold lifted: go", actor="pilote8")
         aller_retour = tenu("aller-retour d'état")
         work.move(self.db, aller_retour, "qa")
@@ -1525,6 +1527,7 @@ class BriefDeLotTest(_Base):
                 worker._lot_brief(str(a), "999", {"parked": None})
             consigne = brief.call_args.kwargs["consigne"]
             self.assertNotIn("is put aside and will be resumed", consigne)
+            self.assertIn("under $TMPDIR or inside the registered lot worktree", consigne)
             self.assertIn("no session of lot #999 was put aside", consigne)
             self.assertNotIn("it is finished or no longer assigned", consigne)
             with mock.patch.object(reprise, "lot_brief", return_value="brief") as brief:

@@ -177,7 +177,8 @@ class MultipleReviewersTest(PgTestCase):
         self.assertIn("reviewer : first, second", shown.stdout)
         self.assertIn("verdict by first, second", shown.stdout)
         proc = self.mesh("work", "reviewer", str(self.lot["id"]), "first", "--remove",
-                         "--actor", "chief", env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief"))
+                         "--actor", "chief", env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief",
+                                      AGENT_MAIL_NAME="chief"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(work.get(self.db, self.lot["id"])["reviewers"], ["second"])
         self.assertTrue(any("reviewer first removed" in e["note"]
@@ -226,7 +227,8 @@ class MultipleReviewersTest(PgTestCase):
                 self.designate("second")
                 proc = self.mesh("work", "reviewer", str(self.lot["id"]), flag,
                                  "--actor", "chief",
-                                 env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief"))
+                                 env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief",
+                                      AGENT_MAIL_NAME="chief"))
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 row = work.get(self.db, self.lot["id"])
                 self.assertEqual(row["reviewers"],
@@ -332,7 +334,8 @@ class MultipleReviewersTest(PgTestCase):
         updated = work.get(self.db, self.lot["id"])["updated_ts"]
         proc = self.mesh("work", "reviewer", str(self.lot["id"]), "ghost", "--remove",
                          "--actor", "chief",
-                         env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief"))
+                         env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief",
+                                      AGENT_MAIL_NAME="chief"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("was not designated: nothing removed", proc.stdout)
         self.assertEqual(self.notes(), before)
@@ -345,7 +348,8 @@ class MultipleReviewersTest(PgTestCase):
         updated = work.get(self.db, self.lot["id"])["updated_ts"]
         proc = self.mesh("work", "reviewer", str(self.lot["id"]), "--remove",
                          "--actor", "chief",
-                         env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief"))
+                         env=self.env(AMEESH_ALERT_ORCHESTRATORS="chief",
+                                      AGENT_MAIL_NAME="chief"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("no reviewer designation to remove", proc.stdout)
         self.assertEqual(self.notes(), before)

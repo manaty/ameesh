@@ -35,7 +35,10 @@ K8S = os.path.join(REPO, "deploy", "k8s")
 SIGNATURES = {
     # #5921: internal sizing telemetry; no supervisor grants changed.
     "turn_resources": {"memory_peak_bytes", "cpu_usage_usec"},
-    "host_resource_daily": {"host", "day", "host_metrics", "turn_metrics"},
+    # #9644: instant du dernier recalcul de l'agrégat ; aucune lecture
+    # superviseur ne le demande, il reste interne.
+    "host_resource_daily": {"host", "day", "host_metrics", "turn_metrics",
+                            "refreshed_at"},
     # #5925: operator queue and observations are internal, no grants added.
     "vm_adapter_requests": {"host", "generation", "release_epoch", "state", "status",
                             "created_at", "updated_at", "result"},
@@ -492,6 +495,18 @@ FERMEES = {
 #: L232b (0417) : l'état interne du contrôleur de release reste hors contrat,
 #: sauf `host_release_fences.host`, lu par `ameesh_host_gate_state` (l.314).
 HORS_CONTRAT = {
+    # #9653 (0624) : les définitions de projets et leur historique sont lus
+    # par le portefeuille ; le rôle de supervision n'en consomme aucune colonne.
+    "roadmap_projects": {"id", "canon", "local_id", "revision", "definition", "active"},
+    "roadmap_project_revisions": {"ordinal", "project_id", "revision", "definition",
+                                  "active", "recorded_at"},
+    # #8553 (0619) : baux des jobs invités et marqueur « drain en attente »,
+    # état interne du client offload et du drain ; aucun GRANT ajouté.
+    # #9585 (0620) : `reason` porte le motif du différé, lu par `host status`.
+    "guest_admissions": {"host", "token", "admitted_at", "renewed_at",
+                         "expires_at", "released_at"},
+    "guest_drain_requests": {"host", "actor", "requested_at", "expires_at",
+                             "reason"},
     # #8507 : état interne de couverture des releases, non exposé au superviseur.
     "release_progress": {"project", "role", "target", "target_head", "cutoff_head",
                          "published_head", "landing_sha", "unpublished", "observed_at",
@@ -499,6 +514,9 @@ HORS_CONTRAT = {
     # #7761 : curseurs et corrélations internes, fermés au superviseur.
     "pre_act_audit_cursors": {"project", "repo", "workflow", "activated_at", "scanned_through"},
     "pre_act_audit_runs": {"repo", "run_id", "attempt", "workflow", "pregeste_id", "reason"},
+    # #9657 (0625) : décisions et preuves de livraison conservées pour les clients du projet.
+    "roadmap_project_events": {"project_id", "version", "decision_id", "at", "decision",
+                               "before_value", "after_value"},
     # #7565 (0583): narrow bureau catch-up views, closed to both supervisor
     # roles. Decision proofs include signature material; no GRANT added.
     "ameesh_staging_attestations": {"id", "type", "object", "project", "data",
@@ -509,6 +527,11 @@ HORS_CONTRAT = {
         "expires_at", "consumed_at", "consumed_by", "unconsumed", "unexpired",
         "key_known", "key_live", "key_matches", "key_is_owner"},
     "host_release_operations": {"operation", "host", "manifest_digest", "created_at"},
+    # #9654 (0626) : les liens aux travaux et leurs décisions, comme
+    # work_item_links, restent internes et fermés aux deux rôles superviseur.
+    "roadmap_project_link_events": {
+        "project_id", "version", "request_id", "revision", "action", "relation",
+        "lot_id", "package_id", "package_canon", "actor", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",
                                     "completed_at"},
@@ -518,6 +541,14 @@ HORS_CONTRAT = {
     "integration_train_requalifications": {
         "id", "project", "pin", "gate", "reviews", "lot", "requester",
         "requested_at", "state", "resolved_at", "resolved_by", "error"},
+    # #9569 : dernier relevé sain de la file et gel de la création. État
+    # interne de la porte de création, lu par les passes de découpage, la
+    # veille GitHub et `ameesh work creation-gate` ; fermé aux deux rôles
+    # superviseur, aucun GRANT ajouté.
+    "work_creation_gate": {
+        "scope", "max_id", "item_count", "observed_at", "frozen_at",
+        "frozen_max_id", "frozen_count", "reason", "alerted_at", "lifted_at",
+        "lifted_by"},
     # #7694 (0597) : identité d'un hôte enfant porté par un pod (nom logique,
     # pod Kubernetes, template, parent, tenant, UID, TTL). État de
     # provisionnement écrit par le pourvoyeur (P4), jamais un contenu de

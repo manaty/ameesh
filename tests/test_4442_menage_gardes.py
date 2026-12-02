@@ -12,8 +12,9 @@ import os
 import subprocess
 import tarfile
 import time
+from unittest import mock
 
-from ameesh import exploitation, housekeeping as hk, menage, registry, storage, work
+from ameesh import exploitation, housekeeping as hk, housekeeping_archive, menage, registry, storage, work
 
 from .support import PgTestCase
 from .test_l230_build_artifacts import _write as _write_text
@@ -41,6 +42,15 @@ class GardesArchiveesTest(PgTestCase):
         self.archives = os.path.join(self.state, ".menage", "worktree-archives")
         registry.upsert(self.db, "a1", harness="claude", host="pc",
                         cwd=os.path.join(self.tmp, "a1"))
+
+    def _offsite_proven(self):
+        # Local Git remotes cannot provide the separately tested off-host proof.
+        offsite = mock.patch.object(housekeeping_archive, "archive_private_origin", return_value={})
+        offsite.start()
+        self.addCleanup(offsite.stop)
+        proof = mock.patch.object(housekeeping_archive, "head_on_origin", return_value=True)
+        proof.start()
+        self.addCleanup(proof.stop)
 
     def _lot(self, title: str = "lot") -> int:
         return int(work.add(self.db, title=title, app="ameesh")["id"])
@@ -78,6 +88,7 @@ class GardesArchiveesTest(PgTestCase):
         """#4442 : un worktree d'un lot fini gardé pour un commit non poussé
         est archivé (`HEAD.bundle`) puis retiré ; la branche reste et
         l'archive se restaure."""
+        self._offsite_proven()
         main = _repo(self.tmp)
         lot = self._lot("fini")
         work.assign(self.db, lot, "a1")
@@ -124,6 +135,7 @@ class GardesArchiveesTest(PgTestCase):
         """#2182/#4442 : la copie étrangère non poussée était gardée sans fin.
         Sans politique, elle reste gardée et signalée ; avec
         `dirty_worktree_after`, elle est archivée puis retirée."""
+        self._offsite_proven()
         main = _repo(self.tmp)
         registry.upsert(self.db, "a2", harness="claude", host="pc",
                         cwd=os.path.join(self.tmp, "a2"))
@@ -155,6 +167,7 @@ class GardesArchiveesTest(PgTestCase):
         """#4442 : la grâce de 24 h se fonde sur la raison normalisée — un
         commit de plus (SHA différent) ne réécrit pas le statut et ne remet
         pas le compteur à zéro ; 24 h après LA MÊME raison, retrait."""
+        self._offsite_proven()
         main = _repo(self.tmp)
         lot = self._lot("fini")
         work.assign(self.db, lot, "a1")

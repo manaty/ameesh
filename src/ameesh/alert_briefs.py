@@ -63,7 +63,10 @@ BRIEFED_TYPES = ("host_disk_soon_full", "host_unsampled", "staging_interrupted",
                  # #5727 : le pilote fait poser une copie du canon à jour
                  "staging_canon_stale",
                  # #7164 : le pilote fait poser le venv de l'exécuteur
-                 "staging_executor_stale",
+                 "staging_executor_stale", "vm_adapter_drift",
+                 # #9623 : copies root de l'adaptateur VM en retard sur le
+                 # commit deploye ; le pilote suit, le bureau pose
+                 "vm_checks_stale",
                  "host_idle_reserved", "baseline_oversized", "host_release_failed",
                  "host_release_overdue", "host_release_no_runs",
                  "host_release_canon_unreadable",
@@ -1846,6 +1849,17 @@ def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
                     "staging_executor_stale"):
             text = alert["detail"]
             teams = set()
+        elif kind == "vm_checks_stale":
+            # #9623 : le geste est au bureau ; les pilotes suivent et
+            # relancent le staging apres la pose root.
+            text = alert["detail"]
+            teams = set()
+            orchestras = list(orchestrator_names)
+        elif kind == "vm_adapter_drift":
+            text = alert["detail"]
+            teams = set()
+            orchestras = list(orchestrator_names)
+            extra.update(_fallback_avatar(by_name, text, desks))
         elif kind == "stale_lot":
             waiting = alert.get("waiting") or {}
             reviewer = waiting.get("who") if waiting.get("what") == "verdict" else None

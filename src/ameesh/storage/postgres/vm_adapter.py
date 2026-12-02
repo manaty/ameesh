@@ -176,10 +176,24 @@ class Queue:
             "FROM vm_adapter_observations WHERE host=%s", (host,))
         return rows[0]["seen_ts"] if rows else None
 
-    def provider_state(self, host):
-        """#6074: provider state of the last worker tick, or None."""
-        rows = self.db.query("SELECT provider_state FROM vm_adapter_observations "
-                             "WHERE host=%s", (host,))
+    def provider_state(self, host, *, max_age_s=None):
+        """#6074: provider state of the last worker tick, or None.
+
+        #9640: `max_age_s` borne la fraîcheur de cette lecture. Le worker VM
+        observe l'hôte à chaque tick du timer (30 s) tant qu'il est sous
+        release ; au-delà de la borne, la valeur conservée n'est plus une
+        lecture (worker arrêté, lecture fournisseur en échec) et None le dit,
+        comme une observation absente. Sans borne (défaut), le dernier état
+        reste rendu tel quel : les alertes de l'adaptateur le lisent ainsi."""
+        if max_age_s is None:
+            rows = self.db.query(
+                "SELECT provider_state FROM vm_adapter_observations WHERE host=%s",
+                (host,))
+        else:
+            rows = self.db.query(
+                "SELECT provider_state FROM vm_adapter_observations WHERE host=%s "
+                "AND updated_at >= clock_timestamp()-make_interval(secs=>%s)",
+                (host, float(max_age_s)))
         return rows[0]['provider_state'] if rows else None
 
     def finish(self, request, status, result):
@@ -245,27 +259,23 @@ class Queue:
                         "coalesce(standby_entered_at,clock_timestamp()) "
                         "WHERE host=%s", (host,))
 
-    def note_standby_exit_failed(self, host, replicas):
-        """One failed `sortir` of the episode: the first failing `host` owns it.
+    def note_standby_exit_failed(self, host):
+        """`host`'s own `sortir` failed: it keeps the debt and is replayed.
 
-        The entered marker is cleared on every replica because the failed
-        marker now carries the debt: one host replays `sortir`, so one alert
-        names one host. If another replica already carries the failure (the
-        debt outlived a new stop), this host does not add a second owner;
-        `coalesce` keeps the first failure as the alert's stable instant."""
-        self.db.execute("UPDATE host_lifecycle SET standby_entered_at=NULL "
-                        "WHERE host=ANY(%s)", (list(replicas),))
-        self.db.execute("UPDATE host_lifecycle SET standby_exit_failed_at="
-                        "coalesce(standby_exit_failed_at,clock_timestamp()) "
-                        "WHERE host=%s AND NOT EXISTS (SELECT 1 FROM host_lifecycle "
-                        "WHERE host=ANY(%s) AND standby_exit_failed_at IS NOT NULL)",
-                        (host, list(replicas),))
-
-    def note_standby_exit_ok(self, replicas):
-        """`sortir` succeeded: no replica owes an exit any more.
-
-        The synchronous list belongs to the hub, not to one VM: clearing every
-        replica's debt keeps a second target from replaying a no-op `sortir`."""
+        Per host (B de revue #8557) : a failed confirmation of one replica says
+        nothing about another replica's mark or debt. Only `host` moves from
+        the entered marker to the failed marker; the `coalesce` keeps the first
+        failure instant of that host as the alert's stable instant, so a replay
+        every 30 s does not move it."""
         self.db.execute("UPDATE host_lifecycle SET standby_entered_at=NULL,"
-                        "standby_exit_failed_at=NULL WHERE host=ANY(%s)",
-                        (list(replicas),))
+                        "standby_exit_failed_at=coalesce(standby_exit_failed_at,"
+                        "clock_timestamp()) WHERE host=%s", (host,))
+
+    def note_standby_exit_ok(self, host):
+        """`host`'s own `sortir` succeeded: only its debt is cleared.
+
+        The mark (mode-veille.partants) is per host: another replica may still
+        owe its own return confirmation, and clearing its debt here would
+        leave its mark with no replay (B de revue #8557)."""
+        self.db.execute("UPDATE host_lifecycle SET standby_entered_at=NULL,"
+                        "standby_exit_failed_at=NULL WHERE host=%s", (host,))

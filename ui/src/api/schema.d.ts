@@ -1041,7 +1041,7 @@ export interface components {
             project: string | null;
             ts: number;
             /** @enum {unknown} */
-            type: "lot.updated" | "turn.started" | "turn.ended" | "turn.stages" | "turn.context" | "agent.updated" | "agent.moved" | "agent.attach" | "agent.tools" | "agent.read" | "host.memory_unavailable" | "cost.recorded" | "thread.entry" | "decision.created" | "decision.closed" | "action.updated" | "receipt.attached" | "approval.recorded" | "alert.raised" | "alert.resolved" | "pilot.gesture" | "staging.attested" | "staging.sequence" | "staging.request" | "git.lock_removed" | "mail.export" | "packet.pause" | "auditor.pass" | "auditor.report" | "auditor.report_skipped" | "packet.client_types";
+            type: "incident.detached" | "lot.updated" | "turn.started" | "turn.ended" | "turn.stages" | "turn.context" | "vmadapter.worker" | "agent.updated" | "agent.moved" | "agent.attach" | "agent.tools" | "agent.read" | "host.memory_unavailable" | "cost.recorded" | "thread.entry" | "decision.created" | "decision.closed" | "action.updated" | "receipt.attached" | "approval.recorded" | "alert.raised" | "alert.resolved" | "pilot.gesture" | "staging.attested" | "staging.sequence" | "staging.request" | "git.lock_removed" | "mail.export" | "packet.pause" | "auditor.pass" | "auditor.report" | "auditor.report_skipped" | "packet.client_types";
         };
         "ameesh-host-1": {
             history: Record<string, never>[];
@@ -1257,9 +1257,11 @@ export interface components {
         "ameesh-thread-1": {
             entries: {
                 author: string;
+                historical_meta?: string;
                 id: string | null;
                 meta?: Record<string, never>;
                 recipient: string;
+                reference_status?: string;
                 text: string;
                 ts: number;
             }[];

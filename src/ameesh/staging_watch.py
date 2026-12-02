@@ -1218,6 +1218,166 @@ def executor_ticks(db) -> dict:
     return out
 
 
+def vm_adapter_descends(repos):
+    """Resolve worker venv commit prefixes in the same clone proving ancestry."""
+    from . import canon
+    def descends(ancestor, descendant):
+        import re
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12,64}", value)
+                   for value in (ancestor, descendant)):
+            return False
+        for repo in repos:
+            try:
+                a = canon.git_commit(repo, ancestor)
+                b = canon.git_commit(repo, descendant)
+                if a and b and canon.git_contains(repo, a, b):
+                    return True
+            except canon.GitError:
+                continue
+        return False
+    return descends
+
+
+def vm_adapter_status(tick, sha, canon_ref, *, now, descends=None):
+    """#8547: worker evidence, shared by the alert and every staging report.
+
+    Compare the running interpreter, not just the installation symlink. A
+    worker ahead of staging is accepted only with proven git ancestry.
+    Missing or stale evidence never claims a successful catch-up.
+    """
+    data = (tick or {}).get('data') or {}
+    live = str(data.get('running_venv') or '').removeprefix('venv-')
+    installed = str(data.get('venv') or '').removeprefix('venv-')
+    reasons = []
+    if not tick or now - float(tick.get('ts') or 0) > EXECUTOR_TICK_MAX_S:
+        reasons.append('preuve worker absente ou perimee')
+    if sha and not (live and (sha.startswith(live) or
+                            (descends and descends(sha, live)))):
+        reasons.append('runtime %s, staging %s' % (live or 'inconnu', sha[:12]))
+    if sha and not (installed and (sha.startswith(installed) or
+                                 (descends and descends(sha, installed)))):
+        reasons.append('venv installe %s, staging %s' %
+                       (installed or 'inconnu', sha[:12]))
+    if not sha:
+        reasons.append('staging atteste inconnu')
+    if not canon_ref:
+        reasons.append('canon scanner inconnu')
+    if canon_ref and data.get('canon_ref') != canon_ref:
+        reasons.append('canon worker %s, scanner %s' %
+                       (data.get('canon_ref') or 'inconnu', canon_ref))
+    if data.get('failure'):
+        reasons.append('worker indisponible: ' + str(data['failure']))
+    detail = '; '.join(reasons)
+    return dict(state='reporte' if reasons else 'rattrape', sha=sha,
+                running=live, installed=installed, version=data.get('version'),
+                canon_ref=data.get('canon_ref'), tick_id=(tick or {}).get('id'),
+                tick_ts=(tick or {}).get('ts'), detail=detail)
+
+
+def vm_adapter_report(db, *, cfg, sha, now):
+    from . import staging_executor, vm_adapter
+    ticks = storage.of(db).events.recent_type(
+        vm_adapter.WORKER_TICK_EVENT, 60, 1, object='vm-adapter:worker')
+    return vm_adapter_status(ticks[0] if ticks else None, sha,
+                             staging_executor.canon_commit(cfg), now=now,
+                             descends=vm_adapter_descends(ancestry_repos(cfg)))
+
+
+def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None):
+    newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
+    sha = str((newest.get('data') or {}).get('sha') or '')
+    status = vm_adapter_status(tick, sha, canon_ref, now=now, descends=descends)
+    if status['state'] == 'rattrape':
+        return []
+    return [dict(schema='ameesh-alert/1', type='vm_adapter_drift', agent=None,
+                 since=(tick or {}).get('ts'), value=None, threshold=None,
+                 host=((tick or {}).get('data') or {}).get('host'),
+                 reason='vm-adapter', sha=sha, urgent=False,
+                 detail=('VM adapter REPORTE: ' + status['detail'] +
+                         '. Pilote: suivre le rattrapage a chaque staging. '
+                         'Verifier le venv actif et sa version, puis '
+                         'rattraper runtime et canon par le mecanisme autorise; '
+                         'sans tag: en retard, attend tag. Jamais en dessous.'))]
+
+
+def vm_adapter_alerts(db, *, cfg, now):
+    from . import release_cutoff, staging_executor, vm_adapter
+    events = storage.of(db).events
+    ticks = events.recent_type(vm_adapter.WORKER_TICK_EVENT, 60, 1,
+                               object='vm-adapter:worker')
+    # No global alert on meshes that have never used this optional adapter.
+    if not ticks and not vm_adapter.Queue(db).observations():
+        return []
+    attested = events.latest_type(release_cutoff.STAGING_EVENT, 60, LIMIT)
+    return vm_adapter_findings(ticks[0] if ticks else None, attested,
+                               staging_executor.canon_commit(cfg), now=now,
+                               descends=vm_adapter_descends(ancestry_repos(cfg)))
+
+
+def vm_checks_findings(attested) -> list[dict]:
+    """#9623: root VM controls left behind by the deployed commit.
+
+    The staging sequence does not install `/opt/ameesh-vm-adapter`; it records
+    a `controles-vm` verdict per host in its attestation, with the lots whose
+    delivered change sits in the stale file (lot/host/file link).  A `retard`
+    there is a durable fact (a fix merged in `checks/health.py` stays inactive
+    until the office replays the root gesture), so it surfaces as an alert
+    until a newer attestation reports the copies caught up.  The alert names
+    those lots: they are not active, hence not done (canon §5), while host
+    activation itself is not withheld (canon §3).  `absent` (adapter never
+    installed) and a missing field (older launcher) raise nothing.
+    """
+    newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
+    data = newest.get('data') or {}
+    controles = data.get('controles_vm')
+    if not isinstance(controles, dict) or controles.get('verdict') != 'retard':
+        return []
+    hotes = controles.get('hotes')
+    if not isinstance(hotes, dict):
+        return []
+    en_retard = sorted(hote for hote, fiche in hotes.items()
+                       if isinstance(fiche, dict) and fiche.get('verdict') == 'retard')
+    if not en_retard:
+        return []
+    lots = set()
+    for hote in en_retard:
+        fiche = hotes[hote]
+        for lot in fiche.get('lots') or ():
+            if isinstance(lot, str) and lot.startswith('#'):
+                lots.add(lot)
+        fichiers = fiche.get('fichiers')
+        if isinstance(fichiers, dict):
+            for detail in fichiers.values():
+                if not isinstance(detail, dict) or detail.get('verdict') != 'retard':
+                    continue
+                for lot in detail.get('lots') or ():
+                    if isinstance(lot, str) and lot.startswith('#'):
+                        lots.add(lot)
+    lots = sorted(lots, key=lambda lot: int(lot[1:]) if lot[1:].isdigit() else 0)
+    details = '; '.join(
+        '%s: %s' % (hote, (hotes[hote].get('detail') or 'copie en retard'))
+        for hote in en_retard)
+    sha = str(data.get('sha') or '')
+    texte = ('VM root controls (/opt/ameesh-vm-adapter) are stale '
+             'at %s: %s. ' % (sha[:12] if sha else 'inconnu', details))
+    texte += ('No lot touching these files is active while the copy is stale '
+              '(do not declare one done, canon §5). ')
+    if lots:
+        texte += 'Lots named by the history: %s. ' % ', '.join(lots)
+    if not controles.get('lots_complets', True):
+        texte += ('The lot list is incomplete (an uninstalled fix names no lot '
+                  'or the history walk is bounded). ')
+    texte += ('Operator with root on the host: replay the root installation '
+              'from the deployed commit, then check the health receipt. '
+              'Staging host activation is not withheld (canon §3).')
+    inactifs = [entree for entree in (controles.get('lots_inactifs') or ())
+                if isinstance(entree, dict) and entree.get('lot')]
+    return [dict(schema='ameesh-alert/1', type='vm_checks_stale', agent=None,
+                 since=None, value=None, threshold=None, host=None,
+                 reason='vm-checks', sha=sha, urgent=False, hosts=en_retard,
+                 lots=lots, lots_inactifs=inactifs, detail=texte)]
+
+
 def executor_alerts(db, *, now: float, cfg) -> list[dict]:
     """#7164: `executor_version_findings` over the shared log."""
     from . import release_cutoff
@@ -1268,7 +1428,8 @@ def alerts(db, *, now: float, cfg=None) -> list[dict]:
     descends = git_descends(ancestry_repos(cfg))
     return (findings(rows, now=now, attested=attested, descends=descends)
             + request_findings(requests, now=now, attested=attested,
-                               sequences=rows, descends=descends))
+                               sequences=rows, descends=descends)
+            + vm_checks_findings(attested))
 
 
 def main(argv=None) -> int:

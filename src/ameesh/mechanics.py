@@ -136,7 +136,8 @@ _SHA = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
 
 _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "reviews",
                   "merge", "prevalidation", "backlog", "staging", "accounts",
-                  "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours")
+                  "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours",
+                  "post_incident_bounds")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
@@ -495,6 +496,7 @@ class Document:
     #: #4448 : seuil de rotation de session par harnais ; None = bloc absent
     session: Session | None = None
     auto_take: AutoTake | None = None
+    post_incident_bounds: object | None = None
     #: #6990 : délai minimal de reprise d'une famille en pause budget pour le
     #: repli de la porte ; 0 = aucun repli ouvert
     paused_family_min_hours: int = 0
@@ -605,6 +607,9 @@ class Document:
         if self.session is not None:
             # absent, la clé n'existe pas : un document sans bloc compile à l'identique
             payload["session"] = self.session.to_dict()
+        if self.post_incident_bounds is not None:
+            from .incident_references import as_dict
+            payload["post_incident_bounds"] = as_dict(self.post_incident_bounds)
         if self.auto_take is not None:
             payload["auto_take"] = self.auto_take.to_dict()
         return payload
@@ -665,6 +670,7 @@ class Mechanics:
     #: #4448 : seuil de rotation de session par harnais ; None = bloc absent
     session: Session | None = None
 
+    post_incident_bounds: object | None = None
     contract_selection: ContractSelection | None = None
     repair_policy: repair_policy.Policy | None = None
     #: #6990 : seuil de reprise d'une famille en pause pour le repli ; 0 = aucun
@@ -1400,7 +1406,10 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
     lot_min_value = (_backlog(parsed["backlog"], source + ".backlog")
                      if "backlog" in parsed else None)
     families = _families(reviews.get("families"), source + ".reviews.families")
+    from .incident_references import compile_bounds
     return Document(
+        post_incident_bounds=(compile_bounds(parsed["post_incident_bounds"], source + ".post_incident_bounds")
+                              if "post_incident_bounds" in parsed else None),
         prod_go_max_hours=(_positive_int(parsed["prod_go_max_hours"], source + ".prod_go_max_hours")
                            if "prod_go_max_hours" in parsed else None),
         schema=schema,
@@ -1824,6 +1833,7 @@ def load(repo: str, commit: str, project: str, *,
         staging=document.staging,
         paquet=document.paquet,
         session=document.session,
+        post_incident_bounds=document.post_incident_bounds,
         contract_selection=override.contract_selection if override else None,
         repair_policy=(replace(override.repair_policy, commit=commit)
                        if override and override.repair_policy is not None else None),

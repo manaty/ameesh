@@ -1223,11 +1223,14 @@ def _pip_check(venv):
 
 
 def _produire(depot, *, sha, tag, lock_path, wheelhouse, python, output,
-              travail=None, scelle=False):
+              travail=None, scelle=False, version=None):
     """Produire le manifeste ; ``travail`` (tests) est conservé tel quel.
 
     ``scelle`` décrit l'artefact posé par `bascule.py` (#5711) : marqueur,
     pip refusé et lecture seule AVANT la mesure, puis vérification du pip.
+    ``version`` nomme le venv versionné écrit dans le marqueur (#9685) ; par
+    défaut le sha court, comme avant. Une reconstruction sur un interpréteur
+    hôte mis à jour garde le même commit mais un nom de build distinct.
     """
     if os.geteuid() == 0:
         raise Erreur('la production doit se faire hors root')
@@ -1243,6 +1246,9 @@ def _produire(depot, *, sha, tag, lock_path, wheelhouse, python, output,
     if wheelhouse in output.parents:
         raise Erreur('la sortie ne peut pas entrer dans le wheelhouse')
     sha, epoch = _resoudre_commit(depot, sha=sha, tag=tag)
+    version = sha[:7] if version is None else version
+    if not isinstance(version, str) or VERSION.fullmatch(version) is None:
+        raise Erreur('version de venv invalide : %r' % (version,))
     lock = _lire_lock(lock_path)
     roues = _lire_wheelhouse(wheelhouse)
     par_nom = _apparier_lock_wheelhouse(lock, roues)
@@ -1291,7 +1297,7 @@ def _produire(depot, *, sha, tag, lock_path, wheelhouse, python, output,
              '--require-hashes', '--only-binary=:all:', '--no-compile',
              '--no-cache-dir', '-r', str(lock_path), env=env_pip)
         if scelle:
-            _ecrire_marqueur(venv, sha[:7], lock['digest'])
+            _ecrire_marqueur(venv, version, lock['digest'])
             sceller(venv)
         _pip(venv, 'check', env=env_pip)
         try:
@@ -1508,6 +1514,10 @@ def main(argv=None):
     produire.add_argument('--output', required=True)
     produire.add_argument('--scelle', action='store_true',
                           help='décrire le venv scellé posé par bascule.py (#5711)')
+    produire.add_argument(
+        '--version', default=None,
+        help='nom du venv versionné dans le marqueur (défaut : sha court ; '
+             '#9685 accepte <sha7>-<sha256 interpréteur[:7]>)')
     deriver = sous.add_parser(
         'deriver', help='dériver le paquet opérateur d\'un commit descendant (#7164)')
     deriver.add_argument('--clone', required=True)
@@ -1526,7 +1536,7 @@ def main(argv=None):
                 arguments.clone, sha=arguments.sha, tag=arguments.tag,
                 lock_path=arguments.lock, wheelhouse=arguments.wheelhouse,
                 python=arguments.python, output=arguments.output,
-                scelle=arguments.scelle)
+                scelle=arguments.scelle, version=arguments.version)
             print('manifeste: %s' % Path(arguments.output))
             print('sha: %s' % document['sha'])
             print('arbre installé: %s' % document['installed']['tree_sha256'])

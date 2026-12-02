@@ -39,8 +39,10 @@ columns, 0615). The enter intent is written before the external call, the
 first failed exit is journalled once and raises
 `host_release_standby_exit_failed` through `host_release.alerts`, and every
 idle tick replays `sortir` while the debt is recorded: a transient failure no
-longer waits for the next replica return or an operator. A successful exit
-clears the debt of every replica; `standby_timeout_s` stays strictly under
+longer waits for the next replica return or an operator. The exit debt is per
+host (B de revue #8557): `sortir --pour <nom>` confirms only that replica, and
+a successful exit clears only its debt — the other replica's mark and debt
+stay until its own confirmed exit. `standby_timeout_s` stays strictly under
 the tick transaction's 120 s idle timeout.
 """
 from __future__ import annotations
@@ -49,6 +51,7 @@ import argparse
 import json
 import math
 import os
+import sys
 from pathlib import Path
 import re
 import selectors
@@ -67,6 +70,26 @@ from .storage.postgres.vm_adapter import IDLE_IN_TRANSACTION_S, Queue
 
 class Refused(ValueError):
     pass
+
+
+WORKER_TICK_EVENT = 'vmadapter.worker'
+# Snapshot before an installation link can move while this tick is running.
+RUNNING_VENV = os.path.basename(os.path.realpath(sys.prefix))
+
+
+def publish_worker_tick(cfg, db, results, *, failure=None):
+    """Record what this worker actually runs and the outcome of each tick."""
+    from . import version, staging_executor
+    try:
+        venv = os.path.realpath('/opt/ameesh-vm-adapter/venv')
+        data = {'host': cfg.host, 'version': version(),
+                'venv': os.path.basename(venv),
+                'running_venv': RUNNING_VENV,
+                'canon_ref': staging_executor.canon_commit(cfg), 'results': results,
+                'failure': failure}
+        storage.of(db).events.record(WORKER_TICK_EVENT, 'vm-adapter:worker', None, data)
+    except Exception as exc:
+        print('VM adapter tick publication unavailable: ' + type(exc).__name__)
 
 
 # #6074: `vm_adapter_requests.result` markers of the idle-drained request, in
@@ -316,13 +339,13 @@ class Scaleway:
 HEALTH_REPORT = {
     'stage': ('control', 'admission', 'launched', 'receipt', 'checks',
               'previous-boot', 'done'),
-    'answer': ('ok', 'transport', 'failed'),
+    'answer': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
     'verdict': ('ok', 'ko', 'pending'),
     'delivered': ('true', 'false', 'absent'),
     'acknowledged': ('true', 'false', 'absent'),
     'turn_ended': ('true', 'false', 'absent'),
-    'checks': ('ok', 'transport', 'failed'),
-    'previous_boot': ('ok', 'transport', 'failed'),
+    'checks': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
+    'previous_boot': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
 }
 HEALTH_HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 HEALTH_NONCE = re.compile(r'[0-9a-f]{8}\Z')
@@ -572,8 +595,12 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
                         if row.get('host') == host else row for row in listing]
     fp = host_idle.snapshot(cfg, db, canons, {host: reading}, now=now,
                             listing=idle_listing, history_s=quiet_s).get(host)
-    if not fp or fp.get('capacity') != 'burst' or fp.get('unknown'):
-        raise Refused('idle burst evidence unavailable')
+    if not fp:
+        raise Refused('idle burst evidence unavailable: host projection missing')
+    if fp.get('capacity') != 'burst':
+        raise Refused('idle burst evidence unavailable: host is not burst')
+    if fp.get('unknown'):
+        raise Refused('idle burst evidence unavailable: ' + '; '.join(fp['unknown']))
     # Always read elections even when baseline declarations are complete.
     # #8421 (owner decision of 21/11): a `capacity: services` hub takes the
     # elected guard's place, so the roles may sleep there and be woken by the
@@ -610,7 +637,10 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
         # keeps the host up instead of an anonymous "no longer idle".
         raise Refused('host no longer idle: ' + reason)
     if fp.get('state') != 'idle':
-        raise Refused('host no longer idle')
+        raise Refused('host no longer idle: state=%s, active turns=%s, leases=%s, '
+                      'idle since=%s, idle threshold=%s s'
+                      % (fp.get('state'), fp.get('active_turns'), fp.get('leases'),
+                         fp.get('idle_since'), fp.get('idle_after_s')))
     return fp
 
 
@@ -869,8 +899,19 @@ def ci_start(cfg, db, policy, host, provider):
             or (fresh or {}).get('release_epoch')
             != (control or {}).get('release_epoch')):
         return 'CI control changed'
-    row = storage.of(db).host_lifecycle.drain(
-        host, actor='vm-adapter', automatic=True, close_claims=True)
+    try:
+        # #8553 (B de cx2): a CI target publishes no host reading and is not
+        # returned through an agent reconciliation: its rest proof is the CI
+        # queue, and a guest job killed by the stop is a lost job, not a
+        # return raced by its work. The gate still applies its lender proof
+        # when a reading of this host carries `guest_jobs`; the declared
+        # lending flag is left to the paths that do have that reading.
+        row = storage.of(db).host_lifecycle.drain(
+            host, actor='vm-adapter', automatic=True, close_claims=True)
+    except host_lifecycle.GuestDrainDeferred:
+        # #8553: a guest job holds the host; no new one is admitted until the
+        # next tick retries the drain.
+        return 'guest job running'
     if row is None:
         return 'drain refused'
     if row['mode'] != 'draining' or row['claims_open']:
@@ -906,37 +947,40 @@ def replicas_back(db, policy):
 
 
 def standby_exit(db, policy, host, probe, *, prefix='ready'):
-    """#8420/#8459: `mode-veille.sh sortir` once every replica is back, else wait.
+    """#8420/#8459: `mode-veille.sh sortir --pour <host>` once every replica is back.
 
     Idempotent on the hub (no standby mode: nothing to restore), so each
     completed replica return calls it, and #8459 replays it at every idle tick
     while the debt is recorded. A failure never undoes the return: it is
-    journalled once per episode and alerted
+    journalled once per host and episode and alerted
     (`host_release_standby_exit_failed`), and the list stays empty (safe,
-    degraded durability) until a later tick or an operator restores it. On
-    success every replica's debt is cleared: the standby list belongs to the
-    hub, not to one VM."""
+    degraded durability) until a later tick or an operator restores it.
+
+    The debt and the mark (mode-veille.partants) are **per host** (B de revue
+    #8557): the script confirms only `host` (in flux and caught up) and clears
+    only its mark; success clears only `host`'s debt. Another replica may still
+    owe its own return confirmation, and clearing its debt here would leave its
+    mark with no replay. The script also fails when it cannot remove `host`'s
+    mark: the debt is then kept and replayed, so a mark never outlives the debt
+    that carries its retry."""
     if not replicas_back(db, policy):
         return prefix + '; standby exit waits for the other replica'
-    replicas = [name for name, target in policy['targets'].items()
-                if target.get('replica')]
     if probe(policy['targets'][host]['standby_exit_argv'], policy['standby_timeout_s']):
         with db.transaction() as tx:
-            Queue(tx).note_standby_exit_ok(replicas)
+            Queue(tx).note_standby_exit_ok(host)
         return prefix + '; standby exited'
     with db.transaction() as tx:
         q = Queue(tx)
-        controls = {name: q.control(name) for name in replicas}
-        # One event per episode: a replay every 30 s must not fill the journal.
-        first = not any(control and control.get('standby_exit_failed_ts') is not None
-                        for control in controls.values())
-        control = controls.get(host) or {}
+        control = q.control(host) or {}
+        # One event per host and episode: a replay every 30 s must not fill the
+        # journal, and another replica's failure is its own episode.
+        first = control.get('standby_exit_failed_ts') is None
         if first:
             tx.execute("INSERT INTO ameesh_events(type,object,project,data) "
                        "VALUES ('vm.standby_exit_failed',%s,NULL,%s::jsonb)",
                        (host, json.dumps(dict(generation=control.get('generation'),
                                               release_epoch=control.get('release_epoch')))))
-        q.note_standby_exit_failed(host, replicas)
+        q.note_standby_exit_failed(host)
     return prefix + '; standby exit failed (synchronous list left empty)'
 
 
@@ -1336,6 +1380,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     db = None
     stage = 'config'
+    cfg = None
+    results = {}
+    failure = None
     try:
         cfg = config.load()
         stage = 'base'
@@ -1372,19 +1419,28 @@ def main(argv=None):
         credentials = credential_json(Path(os.environ['CREDENTIALS_DIRECTORY']) / 'scaleway.json')
         stage = 'provider'
         provider = Scaleway(credentials['secret_key'], timeout=policy['io_timeout_s'])
+        results = {}
         for host in policy['targets']:
             try:
                 result = tick_target(cfg, db, policy, host, provider)
+                results[host] = result
                 print(host + ': ' + result)
             except Exception as error:
-                print(host + ': adapter unavailable at tick: ' + failure_cause(error)
+                results[host] = 'adapter unavailable at tick: ' + failure_cause(error)
+                print(host + ': ' + results[host]
                       + '; claims remain closed')
         return 0
     except Exception as error:
+        failure = stage + ': ' + failure_cause(error)
         print('VM adapter unavailable at ' + stage + ': ' + failure_cause(error)
               + '; no acknowledgement')
         return 1
     finally:
+        if args.command == 'worker':
+            if db is not None:
+                publish_worker_tick(cfg, db, results, failure=failure)
+            else:
+                print('VM adapter tick publication unavailable: ' + (failure or stage))
         if db is not None:
             db.close()
 

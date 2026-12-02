@@ -35,6 +35,7 @@ class TargetTest(_Repo):
                         hk, 'ignored_leftovers', wraps=hk.ignored_leftovers))
                 with mock.patch.object(hk.storage, 'of', return_value=store), \
                         mock.patch.object(hk, 'worktree_holders', return_value=(False, '')), \
+                        mock.patch.object(ha, 'archive_private_origin', return_value={}), \
                         ignored_check:
                     entries, plan = hk._worktree_pass(None, 'pc', protected=set(), now=now,
                         dry_run=False, archive=None if mode == 'disabled' else archive,
@@ -93,7 +94,9 @@ class TargetTest(_Repo):
                                             branch_target='develop', frozen_sha=head, closed_ts=now - 2 * DAY)
         store.work.milestones = lambda ident, limit: [dict(kind='merged', sha='rewritten')]
         with mock.patch.object(hk.storage, 'of', return_value=store), \
-                mock.patch.object(hk, 'worktree_holders', return_value=(False, '')):
+                mock.patch.object(hk, 'worktree_holders', return_value=(False, '')), \
+                mock.patch.object(ha, 'head_on_origin', return_value=True), \
+                mock.patch.object(ha, 'archive_private_origin', return_value={}):
             entries, plan = hk._worktree_pass(None, 'pc', protected=set(), now=now, dry_run=False,
                 archive=dict(after=DAY, retention=RETENTION, root=os.path.join(self.base, 'archives')),
                 lock_path=os.path.join(self.base, 'state', 'lock'),

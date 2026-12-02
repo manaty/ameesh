@@ -19,6 +19,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,8 @@ import tempfile
 import unittest
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
+
+from ameesh import staging_watch
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / 'deploy/mise-a-jour'
@@ -77,9 +80,37 @@ def detail_sonde(hote, sha=SHA, verdict='ok', message=MESSAGE,
                        'sonde': sonde, 'pourquoi': pourquoi})
 
 
-def evenement(hote, etape, verdict='ok', detail=None, ts=TS, sha=SHA):
-    return {'ts': ts, 'hote': hote, 'etape': etape, 'verdict': verdict,
-            'sha': sha, 'precedent': None, 'detail': detail}
+def evenement(hote, etape, verdict='ok', detail=None, ts=TS, sha=SHA,
+              rapport=None):
+    ligne = {'ts': ts, 'hote': hote, 'etape': etape, 'verdict': verdict,
+             'sha': sha, 'precedent': None, 'detail': detail}
+    if rapport is not None:
+        ligne['rapport'] = rapport
+    return ligne
+
+
+def fichier_controles(lots, chemin='/opt/ameesh-vm-adapter/checks/health.py',
+                      complets=True):
+    """Fiche d'un fichier root en retard, avec les lots rattaches (canon §5)."""
+    return {chemin: {'source': 'deploy/vm-adapter/remote/checks/health.py',
+                     'attendu': 'd' * 64, 'installe': 'c' * 64,
+                     'verdict': 'retard', 'commit_installe': 'b' * 40,
+                     'lots': list(lots), 'lots_complets': complets}}
+
+
+def rapport_controles(hote, verdict='ok', fichiers=None, complets=None):
+    """Rapport JSON de controles-vm.py tel que staging.sh le journalise."""
+    fichiers = fichiers or {}
+    lots = sorted({lot for fiche in fichiers.values()
+                   for lot in fiche.get('lots') or ()})
+    if complets is None:
+        complets = all(fiche.get('lots_complets', True)
+                       for fiche in fichiers.values())
+    return {'schema': 'ameesh-controles-vm/1', 'hote': hote, 'sha': SHA,
+            'adapter': '/opt/ameesh-vm-adapter', 'verdict': verdict,
+            'detail': 'contrôles VM en retard: /opt/ameesh-vm-adapter/checks/health.py'
+                      if verdict == 'retard' else '',
+            'fichiers': fichiers, 'lots': lots, 'lots_complets': complets}
 
 
 def journal_complet():
@@ -87,6 +118,28 @@ def journal_complet():
     out = []
     for hote in HOTES:
         out.append(evenement(hote, 'installer', detail='installe %s' % SHA[:9]))
+        out.append(evenement(hote, 'redemarrer'))
+        out.append(evenement(hote, 'controler'))
+        out.append(evenement(hote, 'sante', detail=detail_sonde(hote)))
+    out.append(evenement(None, 'sequence'))
+    return out
+
+
+def journal_controles_vm(verdicts=None, fichiers=None):
+    """Sequence complete, avec la trace #9623 apres chaque installation.
+
+    `fichiers` associe un hote a la fiche de ses fichiers root en retard.
+    """
+    out = []
+    verdicts = verdicts or {}
+    fichiers = fichiers or {}
+    for hote in HOTES:
+        verdict = verdicts.get(hote, 'ok')
+        rapport = rapport_controles(hote, verdict,
+                                    fichiers.get(hote) if verdict == 'retard' else None)
+        out.append(evenement(hote, 'installer', detail='installe %s' % SHA[:9]))
+        out.append(evenement(hote, 'controles-vm', verdict=verdict,
+                             detail=rapport['detail'], rapport=rapport))
         out.append(evenement(hote, 'redemarrer'))
         out.append(evenement(hote, 'controler'))
         out.append(evenement(hote, 'sante', detail=detail_sonde(hote)))
@@ -199,6 +252,10 @@ class ActifTest(unittest.TestCase):
         self.etat = self.root / 'etat'
         self.journal = self.root / 'staging.jsonl'
         self.actif = charger_actif()
+        # #8547: a separate read-only worker probe has its own transport.
+        patcheur = mock.patch.object(self.actif, 'rapport_worker', return_value={
+            'state': 'reporte', 'detail': 'preuve worker fixture'})
+        self.worker = patcheur.start(); self.addCleanup(patcheur.stop)
         #: la reconciliation reelle, pour les temoins qui exercent la recherche
         self.deja_emis_reel = self.actif.deja_emis
         self.envois = []
@@ -338,6 +395,14 @@ class ActifTest(unittest.TestCase):
         self.assertEqual(len(self.envois), 1)
         self.assertEqual(len(self.attestations()), 1)
 
+    def test_worker_probe_is_in_the_report_without_gating_activation(self):
+        self.ecrire(journal_complet())
+        code, _, _ = self.lancer(*self.hotes(), '--rapporteur', 'docs01')
+        self.assertEqual(0, code)
+        self.worker.assert_called_once_with(SHA)
+        self.assertEqual('reporte', self.enregistre.call_args.args[0]['vm_adapter']['state'])
+        self.assertIn('en retard, attend tag', self.envois[0]['corps'])
+
     def test_attestation_est_aussi_partagee_dans_le_journal(self):
         """#3981 : la preuve locale part dans `ameesh_events` sous une forme
         compacte, lisible du poste qui fait la coupure sans ssh."""
@@ -353,6 +418,145 @@ class ActifTest(unittest.TestCase):
             self.assertNotIn('sante', evenement['hotes'][hote])
         self.assertNotIn('notifies', evenement)
         self.assertNotIn('emissions', evenement)
+
+    def test_controles_vm_retard_sans_retenir_l_attestation(self):
+        """#9623 : une copie root en retard est un fait dans la preuve, pas un
+        `ko` ; l'activation reste attestee et le courrier nomme le geste."""
+        self.ecrire(journal_controles_vm({'ameesh-agents-1': 'retard'}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '917',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        controles = attestation['controles_vm']
+        self.assertEqual(controles['verdict'], 'retard')
+        self.assertEqual(controles['hotes']['ameesh-agents-1']['verdict'],
+                         'retard')
+        self.assertEqual(controles['hotes']['ameesh-agents-2']['verdict'], 'ok')
+        # La trace reste une observation : l'hote est actif et atteste.
+        self.assertEqual(attestation['hotes']['ameesh-agents-1']['actif'], SHA)
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['controles_vm'], controles)
+        self.assertIn('Contrôles VM', self.envois[0]['corps'])
+        self.assertIn('retard', self.envois[0]['corps'])
+        self.assertIn('bureau', self.envois[0]['corps'])
+
+    def test_sans_trace_controles_vm_aucun_champ_nouveau(self):
+        self.ecrire(journal_complet())
+        self.lancer(*self.hotes(), '--rapporteur', 'docs01')
+        attestation = json.loads(self.attestations()[0].read_text())
+        self.assertNotIn('controles_vm', attestation)
+        self.assertNotIn('controles_vm', self.enregistre.call_args.args[0])
+        self.assertNotIn('Contrôles VM', self.envois[0]['corps'])
+
+    def test_controles_vm_rattache_chaque_lot_a_ses_hotes_et_fichiers(self):
+        """#9623 (3) : un lot dont le correctif est dans la copie ancienne n'est
+        pas actif ; la preuve porte le lien lot/hote/fichier et le courrier le
+        dit sans retenir l'activation de l'hote (canon §3, §5)."""
+        self.ecrire(journal_controles_vm(
+            {'ameesh-agents-1': 'retard', 'ameesh-agents-2': 'retard'},
+            {'ameesh-agents-1': fichier_controles(['#9577']),
+             'ameesh-agents-2': fichier_controles(['#9577', '#9600'])}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '9577',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        controles = attestation['controles_vm']
+        chemin = '/opt/ameesh-vm-adapter/checks/health.py'
+        self.assertEqual(controles['lots'], ['#9577', '#9600'])
+        self.assertEqual(controles['lots_inactifs'], [
+            {'lot': '#9577',
+             'hotes': ['ameesh-agents-1', 'ameesh-agents-2'],
+             'fichiers': [chemin]},
+            {'lot': '#9600', 'hotes': ['ameesh-agents-2'],
+             'fichiers': [chemin]},
+        ])
+        self.assertTrue(controles['lots_complets'])
+        # L'hote reste actif : c'est le lot qui n'est pas actif tant que la
+        # copie root n'est pas reposee ; la preuve par lot ne le porte donc
+        # pas, et `lots_inactifs` garde le lien avec la demande du staging.
+        self.assertEqual(attestation['hotes']['ameesh-agents-1']['actif'], SHA)
+        self.assertEqual(attestation['lots'], [])
+        self.assertEqual(attestation['lots_demandes'], ['9577'])
+        self.assertEqual(attestation['lots_inactifs'], ['9577'])
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['controles_vm'], controles)
+        self.assertEqual(partage['lots'], [])
+        self.assertEqual(partage['lots_demandes'], ['9577'])
+        self.assertEqual(partage['lots_inactifs'], ['9577'])
+        corps = self.envois[0]['corps']
+        self.assertIn('Lots NON actifs', corps)
+        self.assertIn('#9577', corps)
+        self.assertIn('#9600', corps)
+        self.assertIn(chemin, corps)
+        self.assertIn('ne pas les declarer faits', corps)
+        self.assertIn('Lots actifs : aucun', corps)
+        self.assertIn('Lots NON actifs (copie root ancienne ou liste '
+                      'incomplete) : #9577', corps)
+
+    def test_lot_actif_reste_dans_la_preuve_et_l_inactif_en_est_exclu(self):
+        """#9623 (3) : l'exclusion est par lot ; un lot sans correctif dans la
+        copie ancienne reste dans la preuve du staging."""
+        self.ecrire(journal_controles_vm(
+            {'ameesh-agents-1': 'retard'},
+            {'ameesh-agents-1': fichier_controles(['#9577'])}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '9600',
+                                      '--lot', '9577', '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        self.assertEqual(attestation['lots'], ['9600'])
+        self.assertEqual(attestation['lots_demandes'], ['9577', '9600'])
+        self.assertEqual(attestation['lots_inactifs'], ['9577'])
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['lots'], ['9600'])
+        self.assertEqual(partage['lots_inactifs'], ['9577'])
+        corps = self.envois[0]['corps']
+        self.assertIn('Lots actifs : #9600', corps)
+        self.assertIn('Lots NON actifs (copie root ancienne ou liste '
+                      'incomplete) : #9577', corps)
+
+    def test_liste_incomplete_exclut_tous_les_lots_demandes(self):
+        """#9623 (3) : un correctif non attribue peut toucher n'importe quel
+        lot ; une liste incomplete ne permet donc d'exonerer aucun lot."""
+        self.ecrire(journal_controles_vm(
+            {'ameesh-agents-1': 'retard'},
+            {'ameesh-agents-1': fichier_controles(['#9577'], complets=False)}))
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '9600',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        controles = attestation['controles_vm']
+        self.assertFalse(controles['lots_complets'])
+        self.assertEqual(attestation['lots'], [])
+        self.assertEqual(attestation['lots_demandes'], ['9600'])
+        self.assertEqual(attestation['lots_inactifs'], ['9600'])
+        partage = self.enregistre.call_args.args[0]
+        self.assertEqual(partage['lots'], [])
+        self.assertEqual(partage['lots_inactifs'], ['9600'])
+        corps = self.envois[0]['corps']
+        self.assertIn('liste incomplete', corps)
+        self.assertIn('Lots actifs : aucun', corps)
+        self.assertIn('#9600', corps)
+
+    def test_controles_vm_agrege_les_verdicts_et_borne_aux_hotes_prouves(self):
+        self.assertIsNone(self.actif.controles_vm([]))
+        evenements = [
+            evenement('a', 'controles-vm', rapport=rapport_controles('a', 'retard')),
+            evenement('b', 'controles-vm', rapport=rapport_controles('b', 'absent')),
+            evenement('c', 'controles-vm', rapport=None),
+            evenement('hors', 'controles-vm', rapport=rapport_controles('hors')),
+        ]
+        agregat = self.actif.controles_vm(evenements, {'a', 'b', 'c'})
+        self.assertEqual(sorted(agregat['hotes']), ['a', 'b', 'c'])
+        self.assertEqual(agregat['verdict'], 'retard')
+        self.assertEqual(agregat['lots'], [])
+        self.assertEqual(agregat['lots_inactifs'], [])
+        self.assertEqual(agregat['hotes']['c']['verdict'], 'non-concluant')
+        self.assertEqual(self.actif.controles_vm(evenements, {'b'})['verdict'],
+                         'absent')
+        self.assertEqual(self.actif.controles_vm(
+            [evenement('b', 'controles-vm',
+                       rapport=rapport_controles('b', 'absent'))],
+            {'b'})['verdict'], 'absent')
 
     def test_sans_retour_porte_la_mention_retour_automatique_desactive(self):
         """#4616 : attestation, preuve partagee et courrier le disent ; sans
@@ -1401,6 +1605,15 @@ class StagingSignalTest(unittest.TestCase):
         self.assertIn('--mode pc-smichea=poste', ligne)
         self.assertNotIn('--sans-sonde', ligne)
 
+    def test_actif_local_lit_le_src_du_depot_pas_le_venv(self):
+        """#9622 : le venv peut etre N-1 ; le signal lit `$DEPOT/src`, le
+        depot deploye, et non le paquet installe du venv."""
+        self.creer_poste_installe()
+        p = self.run_staging('--rapporteurs', 'docs01')
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        ligne = self.actifs()[0]
+        self.assertIn('PYTHONPATH=%s/src' % self.repo, ligne)
+
     def test_journal_porte_la_preuve_de_sonde_en_json(self):
         """B2 : le detail de `sante` est le rapport structure, lie au commit."""
         self.creer_poste_installe()
@@ -1583,7 +1796,8 @@ case "${1:-}" in
   -) printf 'venv-python notification %s\n' "$*" >> "$state/calls.log"; exit 0 ;;
 esac
 if [ "$(basename "${1:-}")" = actif.py ]; then
-  printf 'actif %s\n' "$*" >> "$state/calls.log"
+  # #9622 : le PYTHONPATH dit d'ou actif.py lit `ameesh` (depot, pas venv).
+  printf 'actif PYTHONPATH=%s | %s\n' "${PYTHONPATH:-}" "$*" >> "$state/calls.log"
   # arguments exacts (une raison contient des espaces) pour rejouer le vrai
   # controle des preuves sur le journal reel (#3853)
   printf '%s\0' "$@" > "$state/actif.args"
@@ -1680,6 +1894,82 @@ while index < len(args):
         break
 raise SystemExit(subprocess.run(args[index:], cwd=cwd, env=env).returncode)
 '''
+
+
+#: #9622 : temoin « venv N-1, depot N ». Charge actif.py comme le vrai
+#: lancement, mais remplace la seule lecture de base par un rapport fixe ;
+#: imprime le module `staging_watch` reellement importe.
+TEMOIN_WORKER = r'''
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location('actif_9622', sys.argv[1])
+actif = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(actif)
+from ameesh import staging_watch
+if not hasattr(staging_watch, 'vm_adapter_report'):
+    print(json.dumps({'state': 'n-1',
+                      'module': getattr(staging_watch, '__file__', '')}))
+    raise SystemExit(0)
+staging_watch.vm_adapter_report = lambda *a, **k: {
+    'state': 'temoin', 'module': staging_watch.__file__}
+actif.config.load = lambda: object()
+class Conn:
+    def close(self):
+        pass
+actif.db_mod.connect = lambda cfg: Conn()
+print(json.dumps(actif.rapport_worker(sys.argv[2])))
+'''
+
+
+class RapportWorkerTest(unittest.TestCase):
+    """#9622 : le rapport worker vient du depot deploye et dit son erreur."""
+
+    def setUp(self):
+        self.actif = charger_actif()
+
+    def test_detail_porte_le_type_et_le_message_de_l_exception(self):
+        conn = mock.Mock()
+        with mock.patch.object(staging_watch, 'vm_adapter_report',
+                               side_effect=AttributeError('module staging_watch incomplet')), \
+                mock.patch.object(self.actif.config, 'load', return_value=mock.Mock()), \
+                mock.patch.object(self.actif.db_mod, 'connect', return_value=conn):
+            rapport = self.actif.rapport_worker(SHA)
+        self.assertEqual('reporte', rapport['state'])
+        self.assertIn('AttributeError', rapport['detail'])
+        self.assertIn('module staging_watch incomplet', rapport['detail'])
+        conn.close.assert_called_once_with()
+
+    def test_temoin_venv_n_moins_1_et_depot_n(self):
+        """Un venv N-1 (sans `vm_adapter_report`) et un depot N : le rapport
+        worker vient du `src` du depot, pas du paquet installe."""
+        with tempfile.TemporaryDirectory(prefix='ameesh-9622-') as tmp:
+            tmp = Path(tmp)
+            vieux = tmp / 'site-venv'
+            shutil.copytree(ROOT / 'src/ameesh', vieux / 'ameesh',
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            module = vieux / 'ameesh/staging_watch.py'
+            texte = module.read_text(encoding='utf-8')
+            self.assertIn('def vm_adapter_report(', texte)
+            module.write_text(texte.replace(
+                'def vm_adapter_report(',
+                'def vm_adapter_report_n_moins_1('), encoding='utf-8')
+            travail = tmp / 'travail'
+            travail.mkdir()
+            env = dict(env_isole(), PYTHONPATH=os.pathsep.join(
+                [str(ROOT / 'src'), str(vieux)]))
+            env['AMEESH_CONFIG'] = os.environ.get('AMEESH_CONFIG', '')
+            env['AGENT_MESH_CONFIG'] = env['AMEESH_CONFIG']
+            p = subprocess.run(
+                [sys.executable, '-c', TEMOIN_WORKER,
+                 str(DEPLOY / 'actif.py'), SHA],
+                cwd=travail, env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            rapport = json.loads(p.stdout)
+            self.assertEqual('temoin', rapport['state'], rapport)
+            self.assertEqual((ROOT / 'src/ameesh/staging_watch.py').resolve(),
+                             Path(rapport['module']).resolve())
 
 
 class HotesPartagesTest(unittest.TestCase):

@@ -6,7 +6,9 @@ base is the test schema, and the worker is the real `vm_adapter.tick_host`."""
 from __future__ import annotations
 
 from dataclasses import replace
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -38,6 +41,14 @@ def example():
     return json.loads((ADAPTER / 'commandes' / 'cible.example.json').read_text())
 
 
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
 class FakeVM:
     """One guest behind ssh, and its provider state."""
 
@@ -46,14 +57,21 @@ class FakeVM:
         self.calls, self.launches, self.receipt = [], [], None
         self.failing, self.unreachable = set(), {}
         self.on_halt = self.on_start = None
+        self.clock, self.delays = None, {}
 
     def run(self, argv, timeout, *, capture=False):
         assert argv[0] == '/usr/bin/ssh' and argv[-3] == '--' and timeout <= 9.5
         remote = shlex.split(argv[-1])
         self.calls.append(remote)
+        name = remote[0].rsplit('/', 1)[-1]
+        if self.clock is not None:
+            delay = self.delays.get(name, 0.0)
+            if delay > timeout:
+                self.clock.now += timeout
+                return None, b'', b''
+            self.clock.now += delay
         if not self.up:
             return 255, b'', b'ssh: connect to host 192.0.2.10 port 22: Connection timed out\n'
-        name = remote[0].rsplit('/', 1)[-1]
         if name in self.unreachable:  # the transport, not the guest
             return self.unreachable[name], b'', b''
         if name in self.failing:
@@ -305,12 +323,14 @@ class CloudCycleTest(Files, PgTestCase):
                 '/opt/ameesh-vm-adapter/venv/bin/python', '-I',
                 '/opt/ameesh-vm-adapter/commandes/vm-commande.py', verb, str(self.path)]
         self.verbs = []
+        self.probe_clock = None
 
     def probe(self, argv, timeout, *, pending=False):
         """`run_probe` for the enrolled argv, with the fake guest behind ssh."""
         self.assertEqual(timeout, 10)
         self.verbs.append(argv[-2])
-        code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db), runner=self.vm.run)
+        code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db), runner=self.vm.run,
+                        clock=self.probe_clock or time.monotonic)
         if pending and code == cmd.WAIT:
             return 'pending'
         return code == 0
@@ -430,22 +450,128 @@ class CloudCycleTest(Files, PgTestCase):
         self.assertEqual(len(self.vm.launches), 1)
 
     def test_transport_cut_after_the_receipt_is_a_wait(self):
-        # #6252 B (impl-03): no answer from ssh says nothing about the guest.
+        # #6252 B (impl-03): ssh's own 255 says nothing about the guest.
+        # #9645: only that transport answer is a wait; a stage that cannot
+        # start or answer inside its own slice is a named ko (next test).
         self.returning()
         self.cible_marker()
         with FRESH:
             self.assertEqual(self.tick(), 'probe admitted')
             self.assertEqual(self.tick(), 'health pending')
             self.complete()
-            for cut in (None, 255, 'unstarted'):
-                self.vm.unreachable = {'runners': cut}
-                self.assertEqual(self.tick(), 'health pending')
-                self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
-            self.vm.unreachable = {'journalctl': None}
+            self.vm.unreachable = {'journalctl': 255}
             self.assertEqual(self.tick(), 'health pending')
+            self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
             self.assertTrue(self.marker('halt').exists())
+            # The proof passes, then the first health check is cut: a wait,
+            # with the marker already dropped.
+            self.vm.unreachable = {'runners': 255}
+            self.assertEqual(self.tick(), 'health pending')
+            self.assertFalse(self.marker('halt').exists())
             self.vm.unreachable = {}
             self.assertEqual(self.tick(), 'ready')
+        self.assertEqual(len(self.vm.launches), 1)
+
+    def test_a_previous_boot_slice_that_does_not_answer_is_a_named_ko(self):
+        # #9645: a 2,5 s slice that expires (timeout) or a stage that cannot
+        # start (unstarted) is named in the line, waits twice at most, then
+        # becomes a ko; the marker stays for the next attempt throughout.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            argv = self.policy['targets']['burst']['health_argv']
+            for cut, named in ((None, 'timeout'), ('unstarted', 'unstarted')):
+                self.vm.unreachable = {'journalctl': cut}
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
+                                    runner=self.vm.run)
+                self.assertEqual(code, cmd.WAIT)  # bounded progress, no premature failure
+                self.assertIn('previous_boot=' + named, out.getvalue())
+                self.assertTrue(self.marker('halt').exists())
+            self.vm.unreachable = {'journalctl': None}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cmd.main(argv[-2:], natif=cmd.Natif.of(self.db),
+                                runner=self.vm.run)
+            self.assertEqual(code, 1)  # third miss: named ko
+            self.assertIn('previous_boot=timeout', out.getvalue())
+            self.assertTrue(self.marker('halt').exists())
+
+    def test_slow_doctor_returns_within_the_same_return(self):
+        # #9645: the real worker cycle, not two direct calls. The doctor does
+        # not fit after previous-boot on the first tick; the halt proof is
+        # dropped, the worker stays on the same probe, and the next tick
+        # replays the whole suite with the full budget: the VM returns without
+        # a premature failure, a stale pass or a new probe.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            clock = Clock()
+            self.vm.clock = clock
+            self.probe_clock = clock
+            self.vm.delays = {'journalctl': 1.5, 'version-mode': 0.1,
+                              'runners': 0.1, 'doctor': 7.4}
+            self.assertEqual(self.tick(), 'health pending')
+            self.assertFalse(self.marker('halt').exists())
+            self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
+            self.assertEqual(self.tick(), 'ready')
+            self.assertEqual(self.request('busy')['status'], 'done')
+        self.assertEqual(len(self.vm.launches), 1)
+        self.assertTrue(any(call[0].endswith('/journalctl') for call in self.vm.calls))
+
+    def test_a_check_that_passed_before_is_rechecked_before_ready(self):
+        # #9645 (review #241177): runners passes on the first tick, then stops
+        # while doctor misses its slice. The stored pass must not be trusted:
+        # the next tick replays runners and fails, instead of opening the
+        # claims after doctor alone.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            clock = Clock()
+            self.vm.clock = clock
+            self.probe_clock = clock
+            self.vm.delays = {'journalctl': 1.5, 'version-mode': 0.1,
+                              'runners': 0.1, 'doctor': 7.4}
+            self.assertEqual(self.tick(), 'health pending')  # doctor misses
+            self.assertEqual(self.control(), ('returning', False, 'burst-probe'))
+            self.vm.failing.add('runners')  # stopped during the doctor miss
+            self.assertEqual(self.tick(), 'health failed')
+        self.assertEqual(self.control(), ('draining', False, None))
+        self.assertFalse(self.q.control('burst')['claims_open'])
+        self.assertEqual(len(self.vm.launches), 1)
+        self.assertGreaterEqual(sum(call[0].endswith('/runners') for call in self.vm.calls), 2)
+
+    def test_a_check_that_never_fits_is_a_named_ko_after_three_tries(self):
+        # #9645: the same check may miss its slice twice (wait, same probe);
+        # the third miss is a named ko, so the wait is bounded.
+        self.returning()
+        self.cible_marker()
+        with FRESH:
+            self.assertEqual(self.tick(), 'probe admitted')
+            self.assertEqual(self.tick(), 'health pending')
+            self.complete()
+            clock = Clock()
+            self.vm.clock = clock
+            self.probe_clock = clock
+            self.vm.delays = {'journalctl': 1.5, 'doctor': 20.0}
+            self.assertEqual(self.tick(), 'health pending')
+            self.assertEqual(self.tick(), 'health pending')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.tick(), 'health failed')
+            self.assertIn('checks=timeout', out.getvalue())
+            self.assertIn('step=3', out.getvalue())
+        self.assertEqual(self.control(), ('draining', False, None))
         self.assertEqual(len(self.vm.launches), 1)
 
     def test_unclean_previous_boot_fails_health(self):

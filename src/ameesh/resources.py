@@ -21,6 +21,7 @@ minute. `min_mem_available`, `min_disk_free`, `min_btrfs_unallocated` et
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -1113,6 +1114,19 @@ def guest_memory(cgroups: list[str] | None = None) -> int | None:
 GUEST_SHELL = "ameesh-offload-shell"
 GUEST_SHELL_BYTES = GUEST_SHELL.encode("ascii")
 
+#: #8553 (B de cx2) : la coquille installée sur le prêteur par
+#: `deploy/guest/install.sh` (ou `deploy/mise-a-jour/guest-runtime.py`).
+#: Le relevé en publie l'empreinte et le protocole (#9585) ; le drain compare
+#: le protocole à celui du bail pour exiger une preuve de mise à jour du
+#: prêteur. Un chemin de production fixe ; les bancs le remplacent par une
+#: copie.
+GUEST_SHELL_PATH = "/usr/local/lib/ameesh-guest/ameesh-offload-shell"
+
+#: #9585 : le protocole que la coquille déclare (`SHELL_PROTOCOL = 2`), lu
+#: dans le fichier installé. Absent d'une coquille d'avant le bail.
+GUEST_SHELL_PROTOCOL_RE = re.compile(
+    rb"^SHELL_PROTOCOL[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#.*)?$", re.MULTILINE)
+
 #: #7687: an offloaded job owns a transient slice
 #: `ameesh.slice/ameesh-job.slice/ameesh-job-<id>.slice` in the job's user
 #: manager (`platform.offload_shell.unit_names`) once its first phase starts;
@@ -1145,7 +1159,11 @@ def _guest_shells(proc_root: str) -> int | None:
     without PID 1 (`hidepid`, a container's own namespace), or an entry that
     cannot be read, may hide a shell: with no shell found it is None, never a
     zero; a positive count is kept because it already proves the runs
-    non-zero."""
+    non-zero. An entry gone between the listing and its read (ENOENT, ESRCH)
+    is a process that exited, not one hidden (#8563: the processes a finished
+    job leaves made the reading unknown on ameesh-agents-3, so the automatic
+    drain never saw its zero); a shell that exited is no longer a live job,
+    and its orphan slice stays counted by [`_populated_job_slices`]."""
     try:
         entries = os.listdir(proc_root)
     except OSError:
@@ -1159,6 +1177,8 @@ def _guest_shells(proc_root: str) -> int | None:
         try:
             with open(os.path.join(proc_root, pid, "cmdline"), "rb") as fh:
                 line = fh.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # #8563: exited since the listing
         except OSError:
             unreadable = True
             continue
@@ -1247,6 +1267,64 @@ def _host_guest_shells() -> int | None:
     if platform.in_container():
         return None
     return _guest_shells(platform.PROC)
+
+
+def _guest_shell_bytes(path: str | None) -> bytes | None:
+    """Les octets de la coquille installée, `b""` si elle est absente, `None`
+    si elle ne peut pas être lue (conteneur, lecture refusée)."""
+    if path is None:
+        if platform.in_container():
+            return None
+        path = GUEST_SHELL_PATH
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return b""
+    except OSError:
+        return None
+
+
+def guest_shell_measure(path: str | None = None) -> tuple[str | None, int | None]:
+    """#9585 : (empreinte, protocole) de la coquille installée, lus ensemble.
+
+    Une seule lecture du fichier : `install.sh` peut remplacer la coquille
+    entre deux lectures, et une empreinte d'avant avec le protocole d'après
+    ferait accepter au drain une coquille qui n'enforce pas le bail. `""`
+    (aucune coquille) et `None` (illisible) sont rendus tels quels, protocole
+    `None` : le drain ne les confond jamais avec un zéro."""
+    data = _guest_shell_bytes(path)
+    if data is None:
+        return None, None
+    if data == b"":
+        return "", None
+    match = GUEST_SHELL_PROTOCOL_RE.search(data)
+    try:
+        protocol = int(match.group(1)) if match else None
+    except (TypeError, ValueError):
+        protocol = None
+    return hashlib.sha256(data).hexdigest(), protocol
+
+
+def guest_shell_digest(path: str | None = None) -> str | None:
+    """#8553 (B de cx2) : l'empreinte de la coquille invitée installée.
+
+    `""` quand aucune coquille n'est installée (l'hôte ne reçoit pas de job
+    invité), l'empreinte SHA-256 quand elle est lisible, `None` quand elle ne
+    peut pas être prouvée (conteneur qui ne voit pas le disque de l'hôte,
+    lecture refusée). `None` n'est jamais un zéro : le drain refuse alors de
+    retirer l'hôte sans preuve.
+
+    #9585 : le drain tolère une coquille d'une release voisine quand le
+    protocole publié (`guest_shell_protocol`) est celui du bail ; l'empreinte
+    reste l'identité exacte de la release, lue par la même mesure."""
+    return guest_shell_measure(path)[0]
+
+
+def guest_shell_protocol(path: str | None = None) -> int | None:
+    """#9585 : le `SHELL_PROTOCOL` de la coquille installée, `None` quand elle
+    est absente, illisible ou d'avant le protocole."""
+    return guest_shell_measure(path)[1]
 
 
 #: #2022 (0455): the process counts of a reading
@@ -1497,6 +1575,21 @@ def sample(host: str, *, path: str | None = None, now: float | None = None,
     out.update(psi())
     cgroups = guest_cgroups()
     out["guest_mem_bytes"] = guest_memory(cgroups)
+    # #8553 (B de cx2 sur 9dec45c6) : la coquille AVANT le compte. Le drain
+    # exige du même relevé zéro job et une coquille qui parle le bail ; dans
+    # l'ordre inverse, un job d'ancien shell lancé entre les deux lectures
+    # puis une installation de coquille donnaient « zéro job + nouvelle
+    # coquille ». Ici, toute coquille née avant la lecture de l'empreinte
+    # est vue par le compte qui suit ; une coquille lancée après lit le
+    # fichier déjà remplacé (la nouvelle, qui refuse l'ancien client), et
+    # une installation entre les deux ne peut que produire l'ancienne
+    # empreinte avec un zéro plus récent — donc différer, jamais prouver.
+    # #9585 : l'empreinte et le protocole sortent de la MÊME lecture du
+    # fichier, pour qu'une installation entre deux lectures ne puisse pas
+    # accoupler l'empreinte d'avant au protocole d'après.
+    shell_digest, shell_protocol = guest_shell_measure()
+    out["guest_shell"] = shell_digest
+    out["guest_shell_protocol"] = shell_protocol
     # #7687: the live offloaded jobs of a lending host, for `runs_interface`
     out["guest_jobs"] = guest_jobs()
     out.update(_CPU_METER.read(cgroups=cgroups))
@@ -1555,6 +1648,8 @@ def sample_pod(host: str, *, now: float | None = None,
         "disk_path": None,
         "guest_mem_bytes": None,
         "guest_jobs": None,
+        "guest_shell": None,
+        "guest_shell_protocol": None,
         "cgroup": cgroup,
         "pod_runtime": True,
     }

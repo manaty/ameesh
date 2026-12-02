@@ -334,13 +334,13 @@ class Paquet:
         return (contextlib.nullcontext() if self.verifie_root
                 else _accepter_le_proprietaire_du_banc())
 
-    def produire(self, nom, travail):
+    def produire(self, nom, travail, *, version=None, scelle=False):
         with self.garde():
             return module._produire(
                 self.depot, sha=self.sha, tag=None, lock_path=self.lock,
                 wheelhouse=self.wheelhouse, python=self.python,
                 output=self.sortie / (nom + '.json'),
-                travail=self.root / travail)
+                travail=self.root / travail, version=version, scelle=scelle)
 
 
 def _patches(ameesh):
@@ -666,6 +666,12 @@ class ProductionTest(unittest.TestCase):
         with patch_preparer, patch_construire:
             cls.document1 = cls.paquet.produire('m1', 'travail1')
             cls.document2 = cls.paquet.produire('m2', 'travail2')
+            # #9685 : version qualifiée du build, même commit, marqueur écrit
+            # avec ce nom (le suffixe est l'empreinte de l'interpréteur).
+            cls.version_qualifiee = (cls.paquet.sha[:7] + '-'
+                                     + cls.document1['python']['sha256'][:7])
+            cls.document3 = cls.paquet.produire(
+                'm3', 'travail3', version=cls.version_qualifiee, scelle=True)
         cls.manifeste1 = (cls.paquet.sortie / 'm1.json').read_bytes()
         cls.manifeste2 = (cls.paquet.sortie / 'm2.json').read_bytes()
         cls.venv = cls.root / 'travail1' / 'venv'
@@ -700,6 +706,17 @@ class ProductionTest(unittest.TestCase):
                           'pip' + self.paquet.version_courte])
         self.assertTrue((self.venv / 'share/ameesh/mise-a-jour/helper.py').is_file())
         self.assertEqual(len(document['wheels']), 3)
+
+    def test_version_qualifiee_ecrit_le_marqueur_et_se_verifie(self):
+        # #9685 : le nom du venv reconstruit pour le même commit sur un
+        # interpréteur mis à jour entre dans le marqueur scellé ; le
+        # manifeste produit avec ce nom se vérifie tel quel.
+        self.assertEqual(self.document3['sha'], self.paquet.sha)
+        venv = self.root / 'travail3' / 'venv'
+        marqueur = json.loads((venv / module.MARQUEUR).read_text())
+        self.assertEqual(marqueur['version'], self.version_qualifiee)
+        self.assertEqual(module.FORMAT_SCELLE, self.document3['format'])
+        module._verifier(self.paquet.sortie / 'm3.json', venv)
 
     def test_verification_reussie_et_lien_de_venv(self):
         module._verifier(self.paquet.sortie / 'm1.json', self.venv)

@@ -22,7 +22,7 @@ from tests.support import PgTestCase, registry_absent
 
 class StoreTest(PgTestCase):
     def setUp(self):
-        self.db.execute("TRUNCATE work_items CASCADE")
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
         self.a, self.b, self.c = [work.add(self.db, title=title)["id"] for title in ("a", "b", "c")]
         self.store = storage.of(self.db).work_dependencies
 
@@ -559,7 +559,7 @@ class LandingTest(PgTestCase):
     """#1945 : geste `ameesh work landing`, refus et journal, avant toute écriture."""
 
     def setUp(self):
-        self.db.execute("TRUNCATE work_items CASCADE")
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
         self.waiting = work.add(self.db, title="waiting", app="acme")["id"]
         self.vehicle = work.add(self.db, title="vehicle", app="acme")["id"]
         # #2171 N3 : le lot parké est en revue (qa), gelé, verdict ok acquis.

@@ -100,8 +100,10 @@ CURRENT = "venv-courant"         # lien : version vivante
 #: ses empreintes `expected_sha256` suivent le venv que la bascule change.
 STAGING_CONFIG = os.path.join(".config", "ameesh", "staging-executor.json")
 #: #7212 : un chemin épinglé peut nommer un venv versionné, le venv stable ou
-#: le lien vivant ; seuls ceux du venv changé sont réécrits.
-_VENV_PIN = re.compile(r"^venv(?:-[0-9a-z.]+)?$")
+#: le lien vivant ; seuls ceux du venv changé sont réécrits. #9685 : un venv
+#: reconstruit pour le même commit sur un interpréteur hôte mis à jour porte
+#: un suffixe de build (`venv-<sha7>-<sha256 interpréteur[:7]>`).
+_VENV_PIN = re.compile(r"^venv(?:-[0-9a-z.-]+)?$")
 REPORT = "venv.precedent"        # fichier : version précédente enregistrée
 LAUNCHERS = ".bascule-lanceurs"  # marqueur : <venv> porte les lanceurs
 SHEBANG_MAX_LINE = 8192          # borne en octets, même pour un script malformé
@@ -539,8 +541,16 @@ def _valider_arguments_verrouilles(verrou, version, python):
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         _die("manifeste : SHA invalide")
     if sha[:7] != version:
-        _die("manifeste %s ne correspond pas à --version %s"
-             % (sha[:7], version))
+        # #9685 : même commit, venv reconstruit sur un interpréteur hôte mis
+        # à jour. Le suffixe de build est l'empreinte de l'interpréteur que le
+        # manifeste a mesurée, pas un nom libre : un manifeste qui ne la porte
+        # pas ne peut pas se faire passer pour cette reconstruction.
+        empreinte = (document.get("python") or {}).get("sha256")
+        suffixe = (empreinte[:7] if isinstance(empreinte, str)
+                   and re.fullmatch(r"[0-9a-f]{64}", empreinte) else None)
+        if suffixe is None or version != "%s-%s" % (sha[:7], suffixe):
+            _die("manifeste %s ne correspond pas à --version %s"
+                 % (sha[:7], version))
     lock = document.get("lock")
     if not isinstance(lock, dict) \
             or lock.get("sha256") != hashlib.sha256(lock_bytes).hexdigest():

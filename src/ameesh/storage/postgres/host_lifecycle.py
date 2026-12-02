@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """L232e: withdrawal writes serialize with claims and enable publication."""
+import hashlib
 import json
 
 from .. import interface
@@ -86,6 +87,234 @@ def _release_elected(tx, host):
         "WHERE host = %s AND mode = 'execute' AND releve IN ('election', 'preference') "
         "AND lease_owner IS NOT NULL "
         "RETURNING name", (host,))
+
+
+_LIVE_LEASE = ("host=%s AND released_at IS NULL "
+               "AND expires_at > clock_timestamp()")
+
+
+class _GuestLockBusy(Exception):
+    """#8553 N: the exclusive guest lock was not obtained in time.
+
+    Only a drain raises it: a shared admission keeps the historical DbError
+    (the client reads it as unproven and falls back locally). It names the
+    mixed-rollout case — an older client holds the shared lock for its whole
+    job — so the drain can be deferred with a readable cause instead of
+    surfacing a raw `lock_timeout` SQL error."""
+
+
+def _guest_lock(tx, host, *, shared):
+    """#8553: the `host-guest:<host>` advisory lock, for this transaction.
+
+    Admissions take it shared, a drain exclusive; both hold it for one short
+    transaction only, so the wait is bounded by `GUEST_LOCK_TIMEOUT` and a
+    lock timeout surfaces as an error (never a pass). A drain that cannot
+    take it because an older client holds it for its whole job (mixed
+    rollout) raises [`_GuestLockBusy`] instead (#8553 N)."""
+    from ...host_lifecycle import GUEST_LOCK_TIMEOUT, guest_lock_key
+
+    previous = tx.query("SELECT current_setting('lock_timeout') AS value")[0]["value"]
+    tx.query("SELECT set_config('lock_timeout', %s, true)", (GUEST_LOCK_TIMEOUT,))
+    try:
+        tx.query("SELECT 1 AS ok FROM (SELECT %s(hashtextextended(%%s,0))) AS l"
+                 % ("pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"),
+                 (guest_lock_key(host),))
+    except Exception as exc:
+        if not shared and getattr(exc, "sqlstate", None) == "55P03":
+            raise _GuestLockBusy(host) from exc
+        raise
+    tx.query("SELECT set_config('lock_timeout', %s, true)", (previous,))
+
+
+def _guest_gate(tx, host, *, actor, force, lending=False, evidence_age_s=None):
+    """#8553: may this drain withdraw `host` now? None when it may, else the
+    reason it is deferred (the drain is then retried; the pending marker
+    already closes new admissions).
+
+    A drain never runs under a guest job: while a lease is live, the drain
+    records (or refreshes) its pending marker in this transaction and is
+    deferred; every new admission reads the marker and refuses the host, so
+    overlapping guest jobs cannot starve the drain. A forced drain
+    (`force_reason`) does not wait: it revokes the live leases, and each
+    client cancels its job on the VM at its next renewal. A host already
+    draining or lost stays idempotent (no admission since).
+
+    An expired lease no longer holds the host because the lender stops the
+    job itself before the expiry (#8553 B of cx2): the guest shell enforces a
+    shorter watchdog renewed on the run's session (the client's
+    `GUEST_WATCHDOG_S`), so a suspended client — which cannot renew nor
+    cancel — leaves no running job. An old shell refuses the run instead of
+    starting an unsupervised one.
+
+    During the N-1 deployment (B of cx2 on f9829ad5), an old client and an
+    old shell still launch jobs with no admission and no lease: the database
+    sees nothing. The lender's own reading is therefore required as well —
+    the *same* fresh reading must count no live guest shell or job
+    (`guest_jobs`) and prove that the installed shell enforces the lease: its
+    exact digest (`guest_shell`) or, since #9585, a protocol at least
+    [`LEASE_PROTOCOL`] (`guest_shell_protocol`), so a neighbouring release's
+    shell does not block every drain during a staggered deployment. An old
+    shell's job keeps the count non-zero; a shell from before the lease keeps
+    no such protocol; a reading too old or too old a runner proves neither and
+    defers. `lending=True` (the host is declared as receiving guest jobs)
+    requires the proof even when the reading predates the measure; otherwise
+    it is required only when the latest reading carries `guest_jobs` (a
+    runner new enough to report it).
+
+    A deferral stores its reason in the pending marker and journals
+    `host.drain_deferred` when that reason changes (#9585), so a repeated
+    retry with the same cause does not flood the event log."""
+    from ...host_lifecycle import GUEST_DRAIN_PENDING_S
+
+    old = tx.query("SELECT mode FROM host_lifecycle WHERE host=%s", (host,))
+    if old and old[0]["mode"] in ("draining", "lost"):
+        return None
+    _guest_lock(tx, host, shared=False)
+    if force:
+        tx.execute("UPDATE guest_admissions SET expires_at=greatest("
+                   "clock_timestamp(), admitted_at + interval '1 microsecond') "
+                   "WHERE " + _LIVE_LEASE, (host,))
+        tx.execute("DELETE FROM guest_drain_requests WHERE host=%s", (host,))
+        return None
+    live = int(tx.query("SELECT count(*) AS n FROM guest_admissions WHERE "
+                        + _LIVE_LEASE, (host,))[0]["n"])
+    reason = ""
+    if live:
+        reason = ("%d guest job(s) hold %s; no new guest job is admitted"
+                  " until the drain proceeds (--force revokes them)"
+                  % (live, host))
+    else:
+        reason = _guest_evidence(tx, host, lending=lending,
+                                age_s=evidence_age_s)
+    if reason:
+        # #9585: the marker carries the cause for `ameesh host status`; the
+        # event is written only when the cause appears or changes, so a retry
+        # every minute does not flood the journal.
+        previous = tx.query(
+            "SELECT reason, expires_at > clock_timestamp() AS live"
+            " FROM guest_drain_requests WHERE host=%s", (host,))
+        stored = reason[:500]
+        tx.execute("INSERT INTO guest_drain_requests(host, actor, expires_at,"
+                   " reason) VALUES (%s, %s,"
+                   " clock_timestamp()+make_interval(secs=>%s), %s) "
+                   "ON CONFLICT (host) DO UPDATE SET actor=excluded.actor, "
+                   "expires_at=excluded.expires_at, reason=excluded.reason",
+                   (host, actor, float(GUEST_DRAIN_PENDING_S), stored))
+        if not previous or not previous[0].get("live") \
+                or (previous[0].get("reason") or "") != stored:
+            tx.execute(
+                "INSERT INTO ameesh_events(type,object,project,data) "
+                "VALUES ('host.drain_deferred',%s,NULL,%s::jsonb)",
+                ('host:' + host, json.dumps({'actor': actor,
+                                             'reason': stored})))
+        return reason
+    tx.execute("DELETE FROM guest_drain_requests WHERE host=%s", (host,))
+    return None
+
+
+def _release_guest_shell_digest():
+    """#8553 (B de cx2): the guest shell this code ships, by content.
+
+    `deploy/guest/install.sh` and `deploy/mise-a-jour/guest-runtime.py` copy
+    `platform/offload_shell.py` byte for byte: a lender whose reading carries
+    this digest runs the shell of this release. None when the file cannot be
+    read; #9585 then only the lender's published protocol can prove that its
+    shell enforces the lease."""
+    from ...platform import offload_shell
+
+    try:
+        with open(offload_shell.__file__, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except (OSError, TypeError):
+        return None
+
+
+def _guest_evidence(tx, host, *, lending, age_s):
+    """#8553 (B de cx2), #9585: why the lender does not prove its guest state.
+
+    `guest_jobs`, `guest_shell` and `guest_shell_protocol` come from the same
+    reading, written by the host's own runner (not by the offload client).
+    Only a fresh reading of a runner new enough to report them can prove that
+    no old shell or job is alive; anything else defers. The runner reads the
+    shell (digest and protocol together) *before* counting the jobs, so a
+    mixed reading across an install can only pair the old shell with a later
+    zero (a deferral), never a new shell with a zero that missed an old shell
+    started in between (B de cx2 sur 9dec45c6).
+
+    #9585: the exact digest is not required. A shell from a neighbouring
+    release that speaks at least [`LEASE_PROTOCOL`] still stops an
+    unsupervised job, so a layered deployment no longer blocks the return of
+    a lender with no guest job; a shell from before the lease (protocol
+    absent or lower) still defers."""
+    from ...host_lifecycle import staleness_s
+    from ...platform.offload_shell import LEASE_PROTOCOL
+
+    limit = float(age_s) if age_s is not None else staleness_s(0)
+    rows = tx.query(
+        "SELECT extract(epoch from clock_timestamp() - sampled_at)::float8 "
+        "AS age_s, guest_jobs, guest_shell, guest_shell_protocol"
+        " FROM host_resources "
+        "WHERE host=%s ORDER BY sampled_at DESC, id DESC LIMIT 1", (host,))
+    if not rows:
+        if not lending:
+            return ""
+        return ("no host reading on %s: the lender cannot prove its guest"
+                " shell and jobs (wait for a reading, or --force)" % host)
+    row = rows[0]
+    jobs = row.get("guest_jobs")
+    age = row.get("age_s")
+    stale = not isinstance(age, (int, float)) or age < -5 or age > limit
+    if jobs is None and not lending:
+        # A reading from a runner that cannot count guest jobs proves nothing
+        # when this host is not declared as lending: leave the historical
+        # path alone rather than refuse every drain during the rollout.
+        return ""
+    if jobs is None:
+        if stale:
+            return ("the last reading of %s is too old to prove its guest shell"
+                    " and jobs (limit %.0f s, or --force)" % (host, limit))
+        return ("the last reading of %s does not count guest jobs (runner too"
+                " old): update it, or --force" % host)
+    if stale:
+        return ("the host reading of %s is too old to prove its guest shell and"
+                " jobs (limit %.0f s, or --force)" % (host, limit))
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 0:
+        return ("the last reading of %s has an unreadable guest job count:"
+                " update the host's runner, or --force" % host)
+    if jobs:
+        return ("the lender counts %d live guest job(s) on %s: an old client or"
+                " shell may still run there (wait for it to end, or --force)"
+                % (jobs, host))
+    shell = row.get("guest_shell")
+    if shell is None:
+        return ("the last reading of %s does not say which guest shell is"
+                " installed (runner too old): update it, or --force" % host)
+    if shell == "":
+        return ""                      # no guest shell installed: no guest job
+    expected = _release_guest_shell_digest()
+    if shell == expected:
+        return ""                      # exactly this release's shell
+    protocol = row.get("guest_shell_protocol")
+    if protocol is not None and not isinstance(protocol, bool) \
+            and isinstance(protocol, int):
+        if protocol >= LEASE_PROTOCOL:
+            # #9585: a neighbouring release's shell that enforces the lease;
+            # a staggered deployment must not hold the drain until every
+            # lender has been reinstalled with this release's byte.
+            return ""
+        return ("the guest shell installed on %s speaks protocol %d, older"
+                " than the lease protocol %d: run deploy/guest/install.sh"
+                " there, or --force" % (host, protocol, LEASE_PROTOCOL))
+    if protocol is not None:
+        return ("the last reading of %s has an unreadable guest shell"
+                " protocol: update the host's runner, or --force" % host)
+    if expected is None:
+        return ("cannot read this release's guest shell: the lender's update"
+                " cannot be proven (--force to withdraw anyway)")
+    return ("the guest shell installed on %s is not this release's and its"
+            " protocol is unknown (reading from a runner too old): update"
+            " the host's runner, or --force" % host)
+
 
 
 class HostLifecycle(interface.HostLifecycle):
@@ -232,92 +461,218 @@ class HostLifecycle(interface.HostLifecycle):
             (host, agent))
         return bool(rows and rows[0]["claims_open"])
 
+    def guest_admit(self, host, token, *, ttl_s):
+        from ...host_lifecycle import guest_refusal
+
+        ttl_s = _positive_seconds(ttl_s, "ttl_s", minimum=1.0)
+        with self.db.transaction() as tx:
+            _guest_lock(tx, host, shared=True)
+            if tx.query("SELECT 1 AS pending FROM guest_drain_requests "
+                        "WHERE host=%s AND expires_at > clock_timestamp()", (host,)):
+                return "drain pending"
+            refusal = guest_refusal(HostLifecycle(tx).get(host))
+            if refusal:
+                return refusal
+            tx.execute("INSERT INTO guest_admissions(host, token, expires_at) "
+                       "VALUES (%s, %s, clock_timestamp()+make_interval(secs=>%s))",
+                       (host, token, ttl_s))
+        return ""
+
+    def guest_renew(self, host, token, *, ttl_s):
+        from ...host_lifecycle import guest_refusal
+
+        ttl_s = _positive_seconds(ttl_s, "ttl_s", minimum=1.0)
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                "UPDATE guest_admissions SET renewed_at=clock_timestamp(), "
+                "expires_at=clock_timestamp()+make_interval(secs=>%s) "
+                "WHERE token=%s AND " + _LIVE_LEASE + " RETURNING token",
+                (ttl_s, token, host))
+            if not rows:
+                return "lease lost"
+            # A forced drain revokes the lease; a loss or a closed claim gate
+            # reached by another path is caught by the row itself.
+            return guest_refusal(HostLifecycle(tx).get(host))
+
+    def guest_release(self, host, token):
+        rows = self.db.query(
+            "UPDATE guest_admissions SET released_at=clock_timestamp() "
+            "WHERE host=%s AND token=%s AND released_at IS NULL RETURNING token",
+            (host, token))
+        return bool(rows)
+
+    def return_probe(self, host):
+        """#8552 : la sonde admise seule par un retour prises fermées.
+
+        La colonne n'est servie que tant que la fenêtre est vivante : le
+        trigger 0552 la vide dès que le mode quitte `returning` ou que les
+        prises rouvrent, et la condition ici ne rend jamais un nom périmé."""
+        rows = self.db.query(
+            "SELECT return_probe FROM host_lifecycle WHERE host=%s "
+            "AND mode='returning' AND NOT claims_open", (host,))
+        return rows[0]["return_probe"] if rows else None
+
+    def guest_drain(self, host):
+        """#9585: the live pending-drain marker of `host`, or None.
+
+        The marker is written by a deferred drain and expires on its own; only
+        a live one is returned, so `ameesh host status` never shows a stale
+        cause as the reason a return is still waiting."""
+        rows = self.db.query(
+            "SELECT host, actor, reason,"
+            " extract(epoch from requested_at)::float8 AS requested_ts,"
+            " extract(epoch from expires_at)::float8 AS expires_ts"
+            " FROM guest_drain_requests"
+            " WHERE host=%s AND expires_at > clock_timestamp()", (host,))
+        return rows[0] if rows else None
+
     def drain(self, host, *, actor, duration=None, critical=(), automatic=False,
-              close_claims=False, force_short_reason=None, force_reason=None):
+              close_claims=False, force_short_reason=None, force_reason=None,
+              guest_lending=False, guest_evidence_age_s=None):
         if not isinstance(automatic, bool):
             raise ValueError("automatic: a boolean expected")
         if not isinstance(close_claims, bool):
             raise ValueError("close_claims: a boolean expected")
+        if not isinstance(guest_lending, bool):
+            raise ValueError("guest_lending: a boolean expected")
+        if guest_evidence_age_s is not None and (
+                isinstance(guest_evidence_age_s, bool)
+                or not isinstance(guest_evidence_age_s, (int, float))
+                or not guest_evidence_age_s >= 1):
+            raise ValueError("guest_evidence_age_s: a number of seconds >= 1"
+                             " expected")
         if force_reason is not None and (
                 not isinstance(force_reason, str) or not force_reason.strip()
                 or len(force_reason.strip()) > 500):
             raise ValueError("force_reason: a non-empty reason of at most 500"
                              " characters expected")
-        with self.db.transaction() as tx:
-            Hosts._lock_gate(tx, host)
-            # A claim or turn that wins this lock finishes before withdrawal;
-            # a waiter reevaluates the volatile claim predicate afterwards.
-            # L165 (EP1) : un rôle élu n'entre pas dans le journal de L232e
-            # (rien à déplacer), mais sa ligne est verrouillée ici pour que le
-            # drain rende son bail sans course avec un renew ou une
-            # réclamation (#3029).
-            agents = tx.query("SELECT name, releve FROM agent_registry WHERE host=%s "
-                              "AND mode='execute' ORDER BY name FOR UPDATE", (host,))
-            old = HostLifecycle(tx).get(host)
-            if old and old["mode"] in ("draining", "lost"):
-                # Un drain déjà posé reste idempotent ; s'il est toujours
-                # planifié, un bail élu réapparu entre-temps est rendu lui
-                # aussi. Un hôte perdu garde la règle du TTL.
-                if old["mode"] == "draining":
-                    _release_elected(tx, host)
-                return old
-            rows = tx.query(
-                "INSERT INTO host_lifecycle(host,mode,actor,return_at,release_state,"
-                "release_generation,claims_open,automatic,release_epoch) "
-                "VALUES (%s,'draining',%s,CASE WHEN %s::int IS NULL THEN NULL "
-                "ELSE clock_timestamp()+make_interval(secs=>%s) END,"
-                "'draining',1,%s,%s,1) "
-                "ON CONFLICT(host) DO UPDATE SET mode='draining',actor=excluded.actor, "
-                "generation=host_lifecycle.generation+1,requested_at=clock_timestamp(), "
-                "return_at=excluded.return_at, "
-                "release_epoch=host_lifecycle.release_epoch+1, "
-                # #4148: a new withdrawal closes claims before any adapter
-                # transition; the acknowledged hook state is kept (busy after a
-                # return, idle-drained if the host was released without a busy
-                # acknowledgement, which the release scanner restores first).
-                "release_state='draining',claims_open=excluded.claims_open, "
-                "release_generation=host_lifecycle.generation+1, "
-                "automatic=excluded.automatic,released_at=NULL, "
-                "return_requested_at=NULL,return_requested_by=NULL, "
-                "release_error=NULL,release_error_state=NULL,release_error_at=NULL, "
-                "release_error_since=NULL, "
-                # #5932: a wait belongs to the wave that queued it. A new
-                # generation/epoch supersedes it; unlike an in-flight attempt,
-                # a wait has no external call left to protect.
-                "hook_wait_at=NULL,hook_wait_state=NULL,"
-                "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
-                # #4148: NEVER clear an in-flight adapter attempt here. A new
-                # drain from `returning` can start while an idle-drained hook
-                # of the previous wave is still running; erasing its marker
-                # would let a fresh `busy` reopen claims before that external
-                # release finishes. The stale attempt is cleared by its own
-                # finish (stale branch) or by the stale_after bound.
-                "updated_at=clock_timestamp() RETURNING " + _ROW,
-                (host, actor, duration, duration, not close_claims, automatic))
-            row = rows[0]
-            for agent in agents:
-                if agent["releve"] in ("election", "preference"):
-                    continue
-                tx.execute("INSERT INTO host_lifecycle_agents(host,generation,agent,critical) "
-                           "VALUES (%s,%s,%s,%s)",
-                           (host, row["generation"], agent["name"], agent["name"] in critical))
-            _release_elected(tx, host)
-            if force_short_reason is not None:
-                tx.execute("INSERT INTO ameesh_events(type,object,project,data) "
-                           "VALUES ('host.drain_short_forced',%s,NULL,%s::jsonb)",
-                           ('host:' + host, json.dumps({'actor': actor, 'reason': force_short_reason,
-                                                       'generation': row['generation'],
-                                                       'duration_s': duration})))
-            if force_reason is not None:
-                # #8384: the release-check guard was overridden on purpose;
-                # the reason stays with the drain that opened the window.
-                tx.execute("INSERT INTO ameesh_events(type,object,project,data) "
-                           "VALUES ('host.drain_forced',%s,NULL,%s::jsonb)",
-                           ('host:' + host, json.dumps({'actor': actor,
-                                                       'reason': force_reason.strip(),
-                                                       'generation': row['generation'],
-                                                       'duration_s': duration})))
-            return row
+        deferred = None
+        try:
+            with self.db.transaction() as tx:
+                deferred = _guest_gate(tx, host, actor=actor,
+                                       force=force_reason is not None,
+                                       lending=guest_lending,
+                                       evidence_age_s=guest_evidence_age_s)
+                if deferred is None:
+                    row = self._drain_locked(
+                        tx, host, actor=actor, duration=duration, critical=critical,
+                        automatic=automatic, close_claims=close_claims,
+                        force_short_reason=force_short_reason,
+                        force_reason=force_reason)
+        except _GuestLockBusy:
+            # #8553 N: mixed rollout — an older client holds the shared guest
+            # lock for its whole job, so the exclusive request times out. The
+            # drain is deferred with a readable cause, never a raw lock error;
+            # the next pass retries as soon as that job ends.
+            reason = ("guest lock busy on %s: an old client holds it for its"
+                      " whole job (mixed rollout); the drain is retried when"
+                      " that job ends" % host)
+            self._mark_guest_drain_pending(host, actor=actor)
+            raise interface.GuestDrainDeferred(
+                "drain deferred: %s (#8553)" % reason) from None
+        if deferred is not None:
+            # The marker is committed with this transaction: from now on no
+            # new guest job is admitted, and the running ones finish.
+            raise interface.GuestDrainDeferred(
+                "drain deferred: %s (#8553)" % deferred)
+        return row
+
+    def _mark_guest_drain_pending(self, host, *, actor):
+        """#8553 N: keep new guest jobs out while a busy lock defers the drain.
+
+        A separate short transaction, because the gate's own transaction was
+        rolled back by the lock timeout; best effort, the readable refusal is
+        raised even if the marker cannot be written and the next pass retries
+        both."""
+        from ...host_lifecycle import GUEST_DRAIN_PENDING_S
+
+        try:
+            with self.db.transaction() as tx:
+                tx.execute(
+                    "INSERT INTO guest_drain_requests(host, actor, expires_at) "
+                    "VALUES (%s, %s, clock_timestamp()+make_interval(secs=>%s)) "
+                    "ON CONFLICT (host) DO UPDATE SET actor=excluded.actor, "
+                    "expires_at=excluded.expires_at",
+                    (host, actor, float(GUEST_DRAIN_PENDING_S)))
+        except Exception:  # noqa: BLE001 - the refusal is the contract
+            pass
+
+    def _drain_locked(self, tx, host, *, actor, duration, critical, automatic,
+                      close_claims, force_short_reason, force_reason):
+        Hosts._lock_gate(tx, host)
+        # A claim or turn that wins this lock finishes before withdrawal;
+        # a waiter reevaluates the volatile claim predicate afterwards.
+        # L165 (EP1) : un rôle élu n'entre pas dans le journal de L232e
+        # (rien à déplacer), mais sa ligne est verrouillée ici pour que le
+        # drain rende son bail sans course avec un renew ou une
+        # réclamation (#3029).
+        agents = tx.query("SELECT name, releve FROM agent_registry WHERE host=%s "
+                          "AND mode='execute' ORDER BY name FOR UPDATE", (host,))
+        old = HostLifecycle(tx).get(host)
+        if old and old["mode"] in ("draining", "lost"):
+            # Un drain déjà posé reste idempotent ; s'il est toujours
+            # planifié, un bail élu réapparu entre-temps est rendu lui
+            # aussi. Un hôte perdu garde la règle du TTL.
+            if old["mode"] == "draining":
+                _release_elected(tx, host)
+            return old
+        rows = tx.query(
+            "INSERT INTO host_lifecycle(host,mode,actor,return_at,release_state,"
+            "release_generation,claims_open,automatic,release_epoch) "
+            "VALUES (%s,'draining',%s,CASE WHEN %s::int IS NULL THEN NULL "
+            "ELSE clock_timestamp()+make_interval(secs=>%s) END,"
+            "'draining',1,%s,%s,1) "
+            "ON CONFLICT(host) DO UPDATE SET mode='draining',actor=excluded.actor, "
+            "generation=host_lifecycle.generation+1,requested_at=clock_timestamp(), "
+            "return_at=excluded.return_at, "
+            "release_epoch=host_lifecycle.release_epoch+1, "
+            # #4148: a new withdrawal closes claims before any adapter
+            # transition; the acknowledged hook state is kept (busy after a
+            # return, idle-drained if the host was released without a busy
+            # acknowledgement, which the release scanner restores first).
+            "release_state='draining',claims_open=excluded.claims_open, "
+            "release_generation=host_lifecycle.generation+1, "
+            "automatic=excluded.automatic,released_at=NULL, "
+            "return_requested_at=NULL,return_requested_by=NULL, "
+            "release_error=NULL,release_error_state=NULL,release_error_at=NULL, "
+            "release_error_since=NULL, "
+            # #5932: a wait belongs to the wave that queued it. A new
+            # generation/epoch supersedes it; unlike an in-flight attempt,
+            # a wait has no external call left to protect.
+            "hook_wait_at=NULL,hook_wait_state=NULL,"
+            "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
+            # #4148: NEVER clear an in-flight adapter attempt here. A new
+            # drain from `returning` can start while an idle-drained hook
+            # of the previous wave is still running; erasing its marker
+            # would let a fresh `busy` reopen claims before that external
+            # release finishes. The stale attempt is cleared by its own
+            # finish (stale branch) or by the stale_after bound.
+            "updated_at=clock_timestamp() RETURNING " + _ROW,
+            (host, actor, duration, duration, not close_claims, automatic))
+        row = rows[0]
+        for agent in agents:
+            if agent["releve"] in ("election", "preference"):
+                continue
+            tx.execute("INSERT INTO host_lifecycle_agents(host,generation,agent,critical) "
+                       "VALUES (%s,%s,%s,%s)",
+                       (host, row["generation"], agent["name"], agent["name"] in critical))
+        _release_elected(tx, host)
+        if force_short_reason is not None:
+            tx.execute("INSERT INTO ameesh_events(type,object,project,data) "
+                       "VALUES ('host.drain_short_forced',%s,NULL,%s::jsonb)",
+                       ('host:' + host, json.dumps({'actor': actor, 'reason': force_short_reason,
+                                                   'generation': row['generation'],
+                                                   'duration_s': duration})))
+        if force_reason is not None:
+            # #8384: the release-check guard was overridden on purpose;
+            # the reason stays with the drain that opened the window.
+            tx.execute("INSERT INTO ameesh_events(type,object,project,data) "
+                       "VALUES ('host.drain_forced',%s,NULL,%s::jsonb)",
+                       ('host:' + host, json.dumps({'actor': actor,
+                                                   'reason': force_reason.strip(),
+                                                   'generation': row['generation'],
+                                                   'duration_s': duration})))
+        return row
 
     def undrain(self, host, *, actor, claims_open=True, generation=None,
                 release_epoch=None, attempt_stale_after=None):

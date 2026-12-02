@@ -47,6 +47,10 @@ READING_COLUMNS = (
     "app_cpu, guest_cpu, cpu_window_s, guest_mem_bytes, "
     # #7687 (0589): live offloaded jobs of a lending host (`guest` runs)
     "guest_jobs, "
+    # #8553 (0619): sha256 of the installed guest shell ("" none, NULL unknown)
+    "guest_shell, "
+    # #9585 (0620): protocol the installed shell speaks (NULL none/unknown)
+    "guest_shell_protocol, "
     "lendable_cpu, lendable_memory_bytes, lendable_disk_bytes, "
     # #246 (0067): btrfs allocation
     "btrfs_unallocated_bytes, btrfs_metadata_headroom_bytes, "
@@ -66,6 +70,7 @@ READING_COLUMNS = (
 MEASURE_COLUMNS = (
     "mem_total_bytes", "psi_cpu_some", "psi_mem_some", "psi_mem_full", "psi_io_some",
     "app_cpu", "guest_cpu", "cpu_window_s", "guest_mem_bytes", "guest_jobs",
+    "guest_shell", "guest_shell_protocol",
     "lendable_cpu", "lendable_memory_bytes", "lendable_disk_bytes",
     "btrfs_unallocated_bytes", "btrfs_metadata_headroom_bytes",
     "gate_state", "gate_seq", "gate_reason",
@@ -264,14 +269,19 @@ class Hosts(interface.HostResources):
         from . import sizing_history
         from datetime import datetime, timezone
         day = datetime.fromtimestamp(sampled_ts, timezone.utc).date().isoformat()
-        sizing_history.refresh_host(self.db, reading.get("host") or "", day)
-        sizing_history.prune(self.db)
+        # #9644 : l'agrégat de la journée est recalculé au plus une fois par
+        # période (10 min), et la purge des journées n'a lieu qu'au premier
+        # relevé d'un nouveau jour — plus à chaque relevé.
+        if sizing_history.refresh_host(self.db, reading.get("host") or "", day):
+            sizing_history.prune(self.db)
         # Historique court : au-delà de sept jours, la ligne n'a plus d'usage
         # et la table ne doit pas grandir sans fin. Les tranches suivent la
-        # même rétention.
+        # même rétention. La borne est partagée avec `sizing_history`, qui
+        # refuse de recalculer un agrégat sur un reliquat partiel (#9644).
         self.db.execute(
             "DELETE FROM host_resources"
-            " WHERE sampled_at < now() - interval '7 days'", ())
+            " WHERE sampled_at < now() - make_interval(days => %s)",
+            (sizing_history.HOST_RAW_RETENTION_DAYS,))
         self.db.execute(
             "DELETE FROM host_resource_slots"
             " WHERE slot_start < now() - interval '7 days'", ())
@@ -524,8 +534,8 @@ class TurnResources(interface.TurnResources):
                        "coalesce(%s::bigint, memory_peak_bytes), cpu_usage_usec = "
                        "coalesce(%s::bigint, cpu_usage_usec) WHERE turn_id = %s",
                        (memory_peak_bytes, cpu_usage_usec, turn_id))
-            sizing_history.refresh_turns(tx, host, day)
-            sizing_history.prune(tx)
+            if sizing_history.refresh_turns(tx, host, day):
+                sizing_history.prune(tx)
 
     def close_turn(self, turn_id, *, orphan, containers=None) -> None:
         self.db.query(

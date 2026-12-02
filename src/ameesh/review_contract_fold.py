@@ -161,6 +161,14 @@ SURFACE_REL = "docs/api/module-contract-v1.surface.json"
 VERSION_REL = "src/ameesh/public/__init__.py"
 CONTRACT_DIR_REL = "docs/api/module-contract-v1.d"
 CONTRACT_FILE_RELS = frozenset({CONTRACT_REL, SURFACE_REL, VERSION_REL})
+
+#: Clé réservée du tableau de pliage : les lignes des fragments entièrement
+#: retirés par le commit de pliage. Un fragment supprimé est replié, pas omis ;
+#: ses lignes sont donc exemptées pour **toute** entrée de composition qui le
+#: touche, et pas seulement pour le lot qui possède le fichier (#9662 : deux
+#: lots empilés modifient le même fragment, le second étant hors de la ligne
+#: « Révisions attribuées »). Les lots sont des identifiants positifs.
+FOLDED_PATHS_KEY = 0
 CONTRACT_HEADER_LINE_RE = re.compile(
     r"^Contract revision: \*\*(\d+\.\d+), ")
 CONTRACT_HEADER_ONLY_RE = re.compile(r"^Contract revision: \*\*\d+\.\d+, ")
@@ -704,6 +712,15 @@ def contract_fold_paths(repo: Path, head: str, text: str
         if fragment in changed:
             entry[fragment] = set(removed.get(fragment) or [])
         table[lot] = entry
+    # #9662 : un fragment est supprimé en entier par le pliage vérifié ; ses
+    # lignes ne peuvent plus être exigées telles quelles à la tête, même pour
+    # un lot empilé qui a modifié le fragment d'un autre lot sans figurer à la
+    # ligne « Révisions attribuées ». Les lignes communes (contrat, surface,
+    # version) restent, elles, attribuées aux lots cités : elles sont présentes
+    # à la tête et leur contenu reste vérifiable ligne à ligne.
+    table[FOLDED_PATHS_KEY] = {
+        path: set(removed.get(path) or [])
+        for path in sorted(changed & fragments)}
     return table, []
 
 
@@ -711,10 +728,15 @@ def entry_exemptions(table: dict[int, dict[str, set[str]]], lots
                      ) -> dict[str, set[str]]:
     """Les lignes repliées qui couvrent une entrée de composition (ses lots)."""
     merged: dict[str, set[str]] = {}
-    for lot in lots:
+    for lot in (FOLDED_PATHS_KEY, *lots):
         for path, lines in (table.get(lot) or {}).items():
             merged.setdefault(path, set()).update(lines)
     return merged
+
+
+def folded_paths(table: dict[int, dict[str, set[str]]]) -> set[str]:
+    """Les fragments entièrement retirés par le pliage vérifié (#9662)."""
+    return set((table.get(FOLDED_PATHS_KEY) or {}).keys())
 
 
 def verified_fold_commit(repo: Path, head: str, text: str

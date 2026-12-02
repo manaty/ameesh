@@ -1244,6 +1244,23 @@ heures sans résultat. Le résultat va dans un second enregistrement :
 (`running`, la version de ce processus, et `live`, celle du lien). Chaque
 passe porte aussi `executor_venv` dès sa prise.
 
+**Interpréteur hôte mis à jour (#9685).** Une mise à jour de sécurité de
+`python3.x` change les octets derrière le lien `bin/python` du venv vivant sans
+toucher un seul fichier du venv : le manifeste scellé et les `expected_sha256`
+décrivent l'ancien binaire, et toute demande était refusée en empreinte. Avant
+les empreintes, chaque tick compare le `bin/python` du venv vivant (et du venv
+stable) au `python` configuré ; quand c'est le **seul** écart, l'exécutant
+reconstruit le venv du **même commit** sous
+`venv-<commit7>-<sha256(interpréteur)[:7]>`, depuis un worktree du commit
+vivant et par la voie scellée ci-dessus, puis `activer` réépingle la
+configuration et la passe reprend sur les empreintes relues. Le processus en
+cours garde son chemin concret ; `bascule.py` n'accepte ce suffixe que s'il
+égale l'empreinte de l'interpréteur mesurée dans le manifeste, jamais un nom
+libre. Tout autre écart reste le refus d'empreinte ordinaire ; une
+reconstruction impossible bloque la demande avec `interpreter: …` (alerte
+urgente). La politique hôte (exclure `python3*` d'`unattended-upgrades` ou
+fenêtrer ces mises à jour) reste une proposition, non appliquée.
+
 **Un candidat au repos se prépare aussi (#7750).** La mise à jour ci-dessus
 ne suivait qu'une passe `completed` : un candidat qui ne détenait jamais le
 rôle n'en faisait aucune et restait sur la version posée par l'opérateur ;

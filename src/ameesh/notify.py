@@ -2,6 +2,7 @@
 """Alerts pushed to the responsible human (lot L38, decision 0030 point 4).
 
   ameesh notify [--once] [--dry-run] [--json] [--interval S]
+                [--hold-file PATH | --probe]
                 [--only alerts|take|issues|github-watch|ci|fingerprints|coherence]
                 [--skip issues|github-watch|ci|alerts] [--long-turn S]
                 [--idle-mail S] [--dead-grace S]
@@ -85,6 +86,16 @@ resolves and comes back, and even after `ameesh notify` restarts;
 `slo_breach` is never pushed to the owner (canon §9, owner decision 18/10),
 including from an old persisted summary bucket.
 
+Maintenance hold (#9677): `--hold-file PATH` (else `AMEESH_NOTIFY_HOLD_FILE`)
+names a file whose presence suspends every pass — the local console pass
+included, since it opens secondary database connections — before any schema
+access: nothing is written to the database, the process stays alive and the
+long-running service keeps its own liveness proof fresh, and one log line
+marks the set and one the lift. A JSON file with `{"frozen": true|false}` (an
+external writer-freeze format) is honoured; an unreadable or invalid file
+holds (fail closed). `--probe` reads that liveness proof, without the database,
+and answers `running`, `held` or `dead`; a `--once` pass never writes it.
+
 Channels: `desktop`, `ntfy`, `slack`, `app`, and the kinds a built-in module
 declares (the `nexlink` module provides `nexlink`; #7793). L66 — the `desktop`
 channel follows the OS through `ameesh.platform.notify`: `notify-send` on
@@ -115,6 +126,7 @@ import http.client
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -166,7 +178,8 @@ SKIPPABLE_PASSES = ("issues", "github-watch", "ci", "alerts")
 DEFAULT_TYPES = ("stopped_with_mail", "avatar_failover", "orphan_lot",
                  # #8204 : l'humain apprend que la session de son avatar est perdue
                  "attached_session_forgotten",
-                 "dead_runner", "idle_with_mail",
+                 "dead_runner", "runner_no_worker", "runner_row_missing",
+                 "idle_with_mail",
                  "delegation_expired", "engagement_overdue", "plan_underused",
                  # #8196 : un suivi que plus aucun réveil ne suit — à l'humain
                  # seulement une heure après le brief de l'assigné (`human_due`)
@@ -190,6 +203,8 @@ DEFAULT_TYPES = ("stopped_with_mail", "avatar_failover", "orphan_lot",
                  # #313 : un autre mesh de l'hôte déclare le même identifiant de
                  # compte — quota et sessions partagés, contraire à 0033
                  "account_shared",
+                 # #9660 : canon refusé, ou porte fermée, sur un hôte vivant
+                 "host_canon_invalid", "host_gate_closed",
                  "host_not_ready", "host_power_low",
                  "host_unavailable", "host_drain_overdue", "lease_not_taken", "backlog_empty", "mail_undeliverable",
                  # #3256 A : feuille de route épuisée (une alerte à l'owner)
@@ -384,6 +399,8 @@ TYPE_LABELS = {
     "mesh_backup_unseen": "mesh database backup not seen",
     "migration_pending_non_additive": "non-additive migration waiting",
     "staging_canon_stale": "staging executor canon behind the agents' canon",
+    "vm_adapter_drift": "VM adapter runtime or canon behind staging",
+    "vm_checks_stale": "VM root controls (/opt/ameesh-vm-adapter) behind the deployed commit",
     "staging_executor_stale": "staging executor venv behind the staging it deploys",
     # #6649: routine GitHub polls deferred to keep the gate/merge reserve
     "github_quota_low": "GitHub API quota reserve reached",
@@ -398,6 +415,10 @@ TYPE_LABELS = {
     "avatar_failover": "avatar failed over after its runner stopped",
     "orphan_lot": "orphan {work}",
     "dead_runner": "dead runner",
+    # #9620 : l'exécuteur bat encore, mais aucun worker ne sert d'agent
+    "runner_no_worker": "runner alive, no worker served",
+    # #9620 : l'unité de l'agent est vivante, sa ligne de registre a disparu
+    "runner_row_missing": "runner alive, registry row missing",
     "idle_with_mail": "agent idle with mail",
     # #7933 : la minuterie de veille d'un agent n'a plus rien déposé
     "watch_silent": "watch silent",
@@ -445,6 +466,8 @@ TYPE_LABELS = {
     "provider_credits_exhausted": "provider credits exhausted",
     "provider_credits_low": "provider credits low",
     "host_not_ready": "host not ready",
+    "host_canon_invalid": "host canon invalid or refused",
+    "host_gate_closed": "host gate admits no lease",
     "auth_blocked": "authentication failing",
     "credential_failing": "credential failing",
     "credential_expiring": "credential expiring soon",
@@ -1831,6 +1854,105 @@ def state_path(cfg: Config) -> str:
     return os.path.join(cfg.state_dir, "notify", "state.json")
 
 
+def liveness_path(cfg: Config) -> str:
+    """#9677 : la preuve de vie du SEUL processus de service (pas l'état de
+    livraison, que les passages `--once` écrivent aussi)."""
+    return os.path.join(cfg.state_dir, "notify", "liveness.json")
+
+
+# --------------------------------------------------------------------------
+# #9677 : hold de maintenance — aucune écriture au schéma tant qu'il est posé
+# --------------------------------------------------------------------------
+
+#: #9677 : chemin du hold de maintenance, par `--hold-file` ou cet environnement.
+HOLD_ENV = "AMEESH_NOTIFY_HOLD_FILE"
+#: un hold plus gros qu'un document de configuration n'est pas lu : tenu.
+_HOLD_MAX_BYTES = 64 * 1024
+
+
+def hold_path(args=None) -> str | None:
+    """Le chemin du hold : l'option prime, sinon `AMEESH_NOTIFY_HOLD_FILE`.
+
+    Une valeur vide (option explicite ou environnement) désactive le hold.
+    """
+    raw = getattr(args, "hold_file", None) if args is not None else None
+    if raw is None:
+        raw = os.environ.get(HOLD_ENV)
+    raw = str(raw or "").strip()
+    return raw or None
+
+
+def _hold_detail(data: dict) -> str:
+    """Le motif lisible d'un hold JSON, sur une ligne et borné."""
+    parts = []
+    for key in ("reason", "actor"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append("%s: %s" % (key, _clean(value, 120)))
+    return "; ".join(parts)
+
+
+def read_hold(path: str | None) -> tuple[bool, str]:
+    """Le hold est-il posé ? (tenu, motif lisible).
+
+    Fichier absent = pas de hold (le geste de levée est de le retirer). Fichier
+    vide, texte, JSON avec `frozen: true` = tenu. Un JSON `{"frozen": false}`,
+    le format d'un gel d'écriture externe, lève le hold sans retirer le fichier.
+    Fichier illisible, trop gros ou invalide = tenu : un gel d'écriture échoue
+    fermé, jamais ouvert par une lecture ratée. Le motif ne contient ni secret
+    ni contenu brut : seuls `reason` et `actor` d'un objet JSON sont repris.
+    """
+    if not path:
+        return False, ""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return False, ""
+    except OSError as exc:
+        return True, "unreadable hold file (%s)" % type(exc).__name__
+    # Un FIFO ou un périphérique au chemin ferait bloquer ou lire à l'infini :
+    # seul un fichier ordinaire porte un hold. Un lien vers un fichier
+    # ordinaire (montage ConfigMap) est suivi par `stat`.
+    if not stat.S_ISREG(info.st_mode):
+        return True, "hold path is not a regular file"
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(_HOLD_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return False, ""
+    except OSError as exc:
+        return True, "unreadable hold file (%s)" % type(exc).__name__
+    if len(raw) > _HOLD_MAX_BYTES:
+        return True, "hold file too large"
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        return True, ""
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return True, "invalid hold file (held, fail closed)"
+        if not isinstance(data, dict):
+            return True, "invalid hold file (held, fail closed)"
+        frozen = data.get("frozen")
+        if not isinstance(frozen, bool):
+            return True, "hold file without a boolean `frozen` (held, fail closed)"
+        return frozen, _hold_detail(data) if frozen else ""
+    return True, _clean(text.splitlines()[0], 160)
+
+
+def hold_log(verb: str, path: str, detail: str = "") -> str:
+    """La ligne de journal d'une transition de hold (posé, levé)."""
+    line = "maintenance hold %s (%s)" % (verb, path)
+    if detail:
+        line += ": " + detail
+    if verb == "set":
+        line += " — no schema write until it is lifted"
+    else:
+        line += " — delivery resumes"
+    return line
+
+
 def empty_state() -> dict:
     return {"schema": STATE_SCHEMA, "active": {}, "resolved": {}, "rate": {},
             "summary": {}, "last_summary": {}, "briefs": {}, "notified": {},
@@ -1916,16 +2038,21 @@ def load_state(path: str, log=None, *, move_aside: bool = True) -> dict:
     return state
 
 
-def save_state(path: str, state: dict) -> None:
+def _write_json(path: str, data: dict) -> None:
+    """Écrit un document JSON en 0600, atomiquement (tmp + replace)."""
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False, sort_keys=True)
+        json.dump(data, fh, ensure_ascii=False, sort_keys=True)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def save_state(path: str, state: dict) -> None:
+    _write_json(path, state)
 
 
 #: Un jeton par processus : un PID recyclé après un redémarrage ne reprend
@@ -1941,6 +2068,53 @@ def state_owner(cfg: Config) -> str:
     """
     host = str(getattr(cfg, "host", None) or "?").strip() or "?"
     return "%s:%d:%s" % (host, os.getpid(), _STATE_RUN)
+
+
+def read_liveness(cfg: Config) -> dict | None:
+    """#9677 : le document de vivacité du service, None s'il manque/invalide.
+
+    Ce document est distinct de `state.json` : l'état de livraison est écrit
+    aussi par les passages `--once`, il ne prouve donc pas qu'un service
+    tourne.
+    """
+    try:
+        with open(liveness_path(cfg), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != PROBE_SCHEMA:
+        return None
+    if data.get("state") not in ("running", "held"):
+        return None
+    return data
+
+
+def write_liveness(cfg: Config, state: str, *, hold_file: str | None = None,
+                   hold_reason: str = "", since: float | None = None,
+                   now: float | None = None, log=None) -> bool:
+    """#9677 : la preuve de vie du SEUL service de longue durée.
+
+    Un `--once` ne l'écrit pas : un passage récent ne doit pas faire croire
+    qu'un service tourne. Elle porte le PID, l'hôte et le jeton de run, pour
+    que la sonde distingue un service vivant d'un processus mort laissé
+    frais. Best-effort : un état illisible est journalisé, jamais fatal au
+    passage (le service a d'autres preuves à produire).
+    """
+    now = time.time() if now is None else float(now)
+    doc = {"schema": PROBE_SCHEMA, "state": state,
+           "pid": os.getpid(),
+           "host": str(getattr(cfg, "host", None) or ""),
+           "run": _STATE_RUN,
+           "since": float(now if since is None else since),
+           "updated_at": now,
+           "hold": hold_file, "hold_reason": hold_reason}
+    try:
+        _write_json(liveness_path(cfg), doc)
+    except OSError as exc:
+        if log:
+            log("liveness state unwritable (%s): the probe may report dead" % exc)
+        return False
+    return True
 
 
 def load_shared_state(db) -> dict | None:
@@ -2160,6 +2334,90 @@ def _pid_alive(pid: int) -> bool:
     except (OSError, OverflowError):
         return True
     return True
+
+
+#: #9677 : au-delà, la sonde locale dit « mort ». Même seuil que
+#: `notify_gap.ALIVE_S` : vingt passages manqués au rythme de 30 s.
+PROBE_STALE_S = 600.0
+PROBE_SCHEMA = "ameesh-notify-liveness/1"
+
+
+def probe(cfg: Config, *, now: float | None = None,
+          stale_s: float = PROBE_STALE_S) -> dict:
+    """#9677 : l'état de la sonde de vivacité, sans base ni écriture.
+
+    La sonde lit la preuve de vie du service (`liveness.json`), pas l'état de
+    livraison : elle porte le PID, l'hôte et le jeton de run, et un fichier
+    frais dont le PID est mort vaut `dead`. `running` (le service passe),
+    `held` (il est tenu par un hold) et `dead` (aucune preuve fraîche, ou
+    processus disparu) sont donc distincts ; un `--once` récent ne fait pas
+    croire qu'un service tourne.
+    """
+    now = time.time() if now is None else float(now)
+    path = liveness_path(cfg)
+    try:
+        age = max(0.0, now - os.stat(path).st_mtime)
+    except OSError:
+        age = None
+    doc = read_liveness(cfg)
+    state = "dead"
+    if doc is not None and age is not None and age <= float(stale_s):
+        pid = doc.get("pid")
+        host = str(doc.get("host") or "")
+        own_host = str(getattr(cfg, "host", None) or "")
+        # Le PID n'est jugeable que sur son hôte : un état partagé lu d'un
+        # autre hôte garde la preuve par fraîcheur seule.
+        alive = (True if host and own_host and host != own_host
+                 else type(pid) is int and _pid_alive(pid))
+        if alive:
+            state = doc["state"]
+    return {"schema": PROBE_SCHEMA, "state": state,
+            "age_s": None if age is None else round(age, 3),
+            "stale_s": float(stale_s),
+            "path": path,
+            "pid": None if doc is None else doc.get("pid"),
+            "host": None if doc is None else doc.get("host"),
+            "hold": None if doc is None else doc.get("hold"),
+            "hold_reason": "" if doc is None else str(doc.get("hold_reason") or "")}
+
+
+def probe_interval(cfg: Config, args) -> float:
+    """#9677 : l'intervalle effectif du service, pour borner la sonde.
+
+    Même précédence que `_interval` : l'option, puis `notify.interval`, puis
+    `AMEESH_NOTIFY_INTERVAL`, puis le défaut. Une valeur invalide ne rend pas
+    la sonde muette : elle retombe sur le défaut.
+    """
+    raw = getattr(args, "interval", None)
+    if raw is None:
+        notify_cfg = getattr(cfg, "notify", None)
+        if isinstance(notify_cfg, dict):
+            raw = notify_cfg.get("interval")
+    if raw is None:
+        raw = os.environ.get("AMEESH_NOTIFY_INTERVAL")
+    try:
+        return max(0.05, float(raw))
+    except (TypeError, ValueError):
+        return max(0.05, float(DEFAULT_INTERVAL_S))
+
+
+def cmd_probe(cfg: Config, args) -> int:
+    """#9677 : `ameesh notify --probe` — lecture seule, code 0 si vivant."""
+    interval = probe_interval(cfg, args)
+    result = probe(cfg, stale_s=max(PROBE_STALE_S, 4.0 * interval))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    else:
+        line = result["state"]
+        if result["age_s"] is None:
+            line += " (no liveness state at %s)" % result["path"]
+        else:
+            line += " (last pass %ds ago" % int(result["age_s"])
+            if result["state"] == "held" and result.get("hold_reason"):
+                line += "; %s" % result["hold_reason"]
+            line += ")"
+        print(line)
+    return 0 if result["state"] != "dead" else 1
 
 
 def reclaim_dead_local_state(db, cfg: Config, *, log=None) -> dict | None:
@@ -2893,7 +3151,11 @@ class Notifier:
                 # preuve de résolution.
                 continue
             observer = entry["alert"].get("observation_host")
-            if (entry["alert"].get("type") == "staging_interrupted"
+            if (entry["alert"].get("type") == "vm_adapter_drift"
+                    and "vmadapter.worker" in unreadable):
+                continue
+            if (entry["alert"].get("type") in ("staging_interrupted",
+                                               "vm_checks_stale")
                     and "staging.sequence" in unreadable):
                 continue
             if (entry["alert"].get("type") == app_alerts.ALERT_TYPE
@@ -3978,7 +4240,10 @@ class Notifier:
         for key in list(sent):
             if key not in alive:
                 entry = sent[key]
-                if entry.get("type") == "staging_interrupted" and "staging.sequence" in unreadable:
+                if entry.get("type") == "vm_adapter_drift" and "vmadapter.worker" in unreadable:
+                    continue
+                if (entry.get("type") in ("staging_interrupted", "vm_checks_stale")
+                        and "staging.sequence" in unreadable):
                     continue
                 if entry.get("type") in ("review_family_paused",
                                          "critical_budget_pause") and (
@@ -5495,6 +5760,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="print what would be sent; send nothing, write no state")
     parser.add_argument("--json", action="store_true",
                         help="one JSON object per send (schema ameesh-notify/1)")
+    parser.add_argument("--hold-file", metavar="PATH",
+                        default=os.environ.get(HOLD_ENV) or None,
+                        help="#9677: maintenance hold file; while it is set, no "
+                             "pass runs and nothing is written to the database, "
+                             "the process stays alive and its liveness state is "
+                             "refreshed (default: $%s)" % HOLD_ENV)
+    parser.add_argument("--probe", action="store_true",
+                        help="#9677: read-only liveness state (`running`, "
+                             "`held` or `dead`); exit 0 when alive, 1 when dead")
     parser.add_argument("--interval", type=float, default=None,
                         help="seconds between two passes (default: notify.interval, "
                              "AMEESH_NOTIFY_INTERVAL, else 30)")
@@ -5733,10 +6007,59 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                         wip=wip_settings(args), only=only, skip=skip)
     seuils = exploitation.thresholds(args)
     interval = _interval(args, ncfg)
+    hold_file = hold_path(args)
+    holding = False
     db = None
     lease = None
+    # #9677 : la preuve de vie porte l'origine du service, pas du passage.
+    liveness_since = time.time()
+
+    def publish_liveness(state, hold_detail=""):
+        # Seul le service de longue durée prouve sa vie : un `--once` récent
+        # ne doit pas faire croire qu'un service tourne, et `--dry-run`
+        # n'écrit rien.
+        if args.once or args.dry_run:
+            return
+        write_liveness(cfg, state, hold_file=hold_file,
+                       hold_reason=hold_detail, since=liveness_since,
+                       log=_stderr_log)
+
     try:
         while True:
+            # #9677 : le hold se lit AVANT toute passe, la console locale
+            # comprise : celle-ci ouvre les connexions secondaires de
+            # `migration_alerts`/`pgbouncer` et peut livrer. Tenu, le service
+            # ne touche ni la base ni l'état de livraison ; il reste vivant et
+            # sa preuve de vie le dit, ce qui distingue « tenu » de « mort ».
+            # Un bail encore détenu (passage interrompu) est rendu proprement.
+            held, hold_detail = read_hold(hold_file)
+            if held:
+                if not holding:
+                    _stderr_log(hold_log("set", hold_file or "", hold_detail))
+                    holding = True
+                publish_liveness("held", hold_detail)
+                if lease is not None:
+                    notifier.lease = None
+                    release_shared_state(db, lease, cfg=cfg, log=_stderr_log)
+                    lease = None
+                if db is not None:
+                    # Rien ne sera lu ni écrit avant la levée : rendre la
+                    # connexion, le premier passage après la levée en rouvrira
+                    # une. Une base redémarrée pendant le hold ne laisse donc
+                    # pas une connexion morte à réutiliser.
+                    try:
+                        db.close()
+                    except Exception:  # noqa: BLE001 — fermer ne fait pas le hold
+                        pass
+                    db = None
+                if args.once:
+                    return 0
+                time.sleep(interval)
+                continue
+            if holding:
+                _stderr_log(hold_log("lifted", hold_file or ""))
+                holding = False
+            publish_liveness("running")
             # #532 : la console du pool local se lit depuis `cfg` seule, avant
             # la base — c'est ce qui fait survivre l'alerte au refus qu'elle
             # signale, puisque la base passe par ce même pool.
@@ -5823,6 +6146,14 @@ def main(argv: list | None = None) -> int:
         # aucune livraison ici : la passe `alerts` du notificateur les pousse.
         return app_alerts.main(argv)
     args = build_parser().parse_args(argv)
+    if args.probe:
+        # #9677 : la sonde est une lecture locale (preuve de vie du service),
+        # sans base ni secret de canal ; elle ne durcit pas le processus du
+        # service.
+        if args.test:
+            print("ameesh notify: --probe and --test are exclusive", file=sys.stderr)
+            return 2
+        return cmd_probe(config_mod.load(), args)
     if not args.once and not args.test:
         from .platform.child_environment import harden
         if not harden():

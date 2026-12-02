@@ -385,6 +385,21 @@ LIVE_REVIEW_START_SLACK_S = 300.0
 #: délibérés tourne à chaque passe — on espace cette lecture d'une fenêtre,
 #: l'auditeur nommé (`auditeur`) restant résolu sans canon.
 MEASURE_CANONS_TTL_S = 300.0
+#: #9643 : la levée des pauses opérateur est un travail de MESH, pas de runner.
+#: Tant que chaque passe de chaque exécuteur balayait toutes les pauses
+#: (`ameesh_operator_pause_expire` sans nom), 45 runners faisaient 37,8 M
+#: appels à 15 ms (558 ks de PostgreSQL, diagnostic #5764). Un contrôle par
+#: fenêtre et par exécuteur, avec une sonde d'index qui sort avant l'appel
+#: quand rien n'est échu, garde la levée dans la minute (#3961) sans coût
+#: proportionnel au nombre d'agents.
+OPERATOR_PAUSE_EVERY_S = 15.0
+#: #9643 : même règle pour le dessaisissement des arrêts délibérés : la liste
+#: des agents arrêtés change rarement, et la relire à chaque passe coûtait
+#: l'agrégat `bool_or(to_jsonb(work_items))` par assigné (25,4 M appels à
+#: 11 ms, 279 ks). Un lot assigné à un agent arrêté entre deux fenêtres est
+#: rendu à la suivante ; la transaction revérifie toujours l'agent et le lot
+#: (`stopped_with`, #753).
+STOPPED_LOTS_EVERY_S = 10.0
 #: L85 : rétention du journal d'événements, au plus une fois par heure
 EVENTS_PRUNE_EVERY_S = 3600.0
 #: CTX-02b (#4870) : la qualité d'une session reprise par un worker neuf se
@@ -953,11 +968,19 @@ class AgentWorker(threading.Thread):
         #: après la réponse de la base (prise ou renouvellement + ttl) : jamais
         #: avant l'échéance de la base, quel que soit l'écart des horloges
         self.lease_held_until = self._held_until()
+        #: #9620 : la ligne de registre de l'agent a disparu (TRUNCATE,
+        #: restauration, réconciliation). Le worker se gare au lieu de mourir :
+        #: le processus `ameesh run` reste vivant, la réclamation est retentée
+        #: et le service reprend dès que la ligne revient. L'état vit en défauts
+        #: de classe (`_row_missing*`), pour les workers construits sans
+        #: `__init__` par les tests.
         #: L159f4 r2 : le fil de renouvellement du worker (son renouvellement en
         #: cours peut encore prolonger `lease_held_until` après la fin du tour)
         self.heartbeat_thread: threading.Thread | None = None
         self._heartbeat_done: threading.Event | None = None
-        self._renew_lock = threading.Lock()
+        #: #9620 : réentrant — le garage d'une ligne absente peut être posé
+        #: depuis le battement, qui tient déjà ce verrou pour renouveler.
+        self._renew_lock = threading.RLock()
         self._preparation_phase: tuple[str, float] | None = None
         #: #8166 : au repos (`_idle_sleep`), le battement groupé renouvelle
         self._resting = False
@@ -1353,6 +1376,12 @@ class AgentWorker(threading.Thread):
         et mémoire du worker. Le tour résident (L80a) comme le tour par
         événement passent par ici : le premier ne voit sa session que dans son
         `TurnResult`, jamais dans un événement du flux brut (Codex)."""
+        if getattr(self, "_probe_sessionless", False):
+            # #8552 : le tour de sonde a été servi SANS la session de la
+            # persona pour ne pas consommer la bascule en attente ; sa session
+            # éphémère ne remplace ni le fichier local, ni le registre, ni le
+            # harnais noté de la session (la rotation reste due).
+            return
         self.write_session_file(session_new)
         if resume:
             # #389 r2 : le résumé a ouvert une session connue
@@ -1494,6 +1523,139 @@ class AgentWorker(threading.Thread):
             return False, None, None
         return True, result.get("expires"), result.get("error")
 
+    #: #9620 : ligne absente — pas de tour, mais pas d'arrêt du worker. Le
+    #: processus reste vivant (`Restart=on-failure` ne voit pas un worker qui
+    #: s'arrête proprement) et réessaie la réclamation à ce pas.
+    ROW_MISSING_RETRY_S = 5.0
+    ROW_MISSING_LOG_S = 300.0
+    #: #9620 : état du garage, en défauts de classe pour qu'un worker construit
+    #: sans `__init__` (tests) le lise comme « ligne présente ». `__init__` ne
+    #: le repose pas : seuls `_park_row_missing` et `_retry_missing_row` le
+    #: changent.
+    _row_missing = False
+    _row_missing_since: float | None = None
+    _row_missing_log_at = 0.0
+
+    def _park_row_missing(self, cause: str) -> None:
+        """#9620 : garer un worker dont la ligne de registre a disparu.
+
+        L'échéance locale est neutralisée : sans ligne, le battement n'a rien à
+        renouveler et le veilleur ne doit pas déclarer un bail perdu. Le worker
+        reste dans la boucle du runner ; `_retry_missing_row` reprend le bail
+        dès que la ligne revient (restauration d'un dump, réconciliation).
+        """
+        with getattr(self, "_renew_lock", nullcontext()):
+            # Revue B (cx2, impl-12) : `_row_missing` peut déjà être publié par
+            # l'appelant avant `lease_lost` (course du renouvellement) ; la
+            # première entrée dans le garage se reconnaît donc à l'absence de
+            # date de début, pas à l'état déjà posé.
+            premier = getattr(self, "_row_missing_since", None) is None
+            maintenant = time.monotonic()
+            self._row_missing = True
+            self.lease_deadline = 0.0
+            self.lease_held_until = 0.0
+            if premier:
+                self._row_missing_since = maintenant
+            if (premier or maintenant - getattr(self, "_row_missing_log_at", 0.0)
+                    >= self.ROW_MISSING_LOG_S):
+                log("[%s] registry row missing (%s): worker parked, retrying the "
+                    "claim every %ds — the runner process stays alive"
+                    % (self.name, cause, int(self.ROW_MISSING_RETRY_S)))
+                self._row_missing_log_at = maintenant
+        # L76 : aucun harnais ne survit au bail, pas même un résident entre
+        # deux tours. Fermé ici plutôt qu'au `finally` du worker, qui ne vient
+        # plus : le worker est garé, pas arrêté.
+        if getattr(self, "proc", None) is None:
+            try:
+                self._close_resident("registry row missing")
+            except Exception as exc:  # noqa: BLE001 — le garage ne casse jamais
+                log_async("[%s] resident close failed while parking (%s)"
+                          % (self.name, exc))
+
+    def _note_row_missing(self, ou: str, detail: str = "") -> None:
+        """Diagnostic borné du worker garé : jamais une ligne par réessai."""
+        maintenant = time.monotonic()
+        if (maintenant - getattr(self, "_row_missing_log_at", 0.0)
+                < self.ROW_MISSING_LOG_S):
+            return
+        suffixe = (": " + detail) if detail else ""
+        duree = maintenant - (getattr(self, "_row_missing_since", None) or maintenant)
+        log_async("[%s] registry row still missing (%s)%s: parked for %ds, "
+                  "retrying the claim"
+                  % (self.name, ou, suffixe, int(duree)))
+        self._row_missing_log_at = maintenant
+
+    def _retry_missing_row(self, ou: str) -> bool:
+        """#9620 : tenter de reprendre le service après une ligne disparue.
+
+        Vrai : le worker détient de nouveau un bail et sert. Faux : toujours
+        garé (ligne absente, ou pas encore réclamable) ; le worker ne meurt
+        pas. Une ligne revenue en `stopped` est un arrêt délibéré : le worker
+        s'arrête normalement, comme avant.
+        """
+        with getattr(self, "_renew_lock", nullcontext()):
+            return self._retry_missing_row_locked(ou)
+
+    def _retry_missing_row_locked(self, ou: str) -> bool:
+        if not getattr(self, "_row_missing", False):
+            return True
+        if getattr(self, "proc", None) is not None or getattr(self, "_turn_live", False):
+            # Un tour est encore en train de se solder (son harnais peut même
+            # être déjà tué) : ne pas réclamer un second bail sous ses pieds.
+            self._note_row_missing(ou, "turn still closing")
+            return False
+        runner = getattr(self, "runner", None)
+        stop = getattr(runner, "stop", None) if runner is not None else None
+        draining = getattr(runner, "draining", None) if runner is not None else None
+        gate_holds = getattr(runner, "gate_holds", None) if runner is not None else None
+        if ((stop is not None and stop.is_set())
+                or (draining is not None and draining.is_set())
+                or (gate_holds is not None and gate_holds())
+                or getattr(self, "host_yield", None) is not None):
+            # Le garage ne court-circuite pas les gardes de l'hôte : la ligne
+            # peut revenir pendant une porte fermée, un drainage ou un arrêt.
+            self._note_row_missing(ou, "host gate or stop: claim deferred")
+            return False
+        try:
+            row = registry.get(self.db, self.name)
+            if row is None:
+                self._note_row_missing(ou)
+                return False
+            if row.get("status") == "stopped":
+                log("[%s] registry row is back but stopped (%s): worker stops"
+                    % (self.name, row.get("status_text") or "no reason"))
+                self.stopping.set()
+                return False
+            lease = registry.claim(
+                self.db, self.name, self.runner.runner_id,
+                max(1.0, float(self.lease_ttl or 0.0)),
+                host=self.runner.host)
+        except db_mod.DbError as exc:
+            self._note_row_missing(ou, "registry unreadable (%s)" % db_mod.explain(exc))
+            return False
+        if not lease:
+            # Ligne présente mais bail non réclamable (bail d'un autre
+            # exécuteur encore vivant, tour marqué `running`, admission) :
+            # on garde le worker garé et on réessaie ; `claim` ne prendra
+            # jamais un bail vivant, donc aucun chevauchement.
+            self._note_row_missing(ou, "row is back, lease not claimable yet")
+            return False
+        self.agent = row
+        self.epoch = int(lease["lease_epoch"])
+        self.lease_deadline = float(lease.get("lease_expires_ts") or 0.0)
+        self.lease_held_until = self._held_until()
+        self._row_missing = False
+        self._row_missing_since = None
+        self.lease_lost.clear()
+        # Le garage a pu armer le latch d'arrêt d'un harnais pas encore publié
+        # (`stop_group_now` sans `proc`) : il ne doit pas tuer le premier tour
+        # de la reprise.
+        self.stop_requested.clear()
+        self._stop_reason = ""
+        log("[%s] registry row is back (%s): lease re-acquired (epoch %d), "
+            "serving again" % (self.name, ou, self.epoch))
+        return True
+
     def renew(self) -> bool:
         """Prolonge le bail. Une panne de base ne laisse pas le harnais tourner
         sans bail : après quelques échecs ou à l'échéance connue, on l'arrête.
@@ -1509,6 +1671,10 @@ class AgentWorker(threading.Thread):
             return AgentWorker._renew_serialized(self)
 
     def _renew_serialized(self) -> bool:
+        if getattr(self, "_row_missing", False):
+            # #9620 : ligne absente, aucun bail à renouveler. Le battement
+            # réessaie la réclamation ; il ne pose pas « bail perdu ».
+            return self._retry_missing_row_locked("heartbeat")
         if self.lease_lost.is_set():
             return False
         if self.deadline_passed():
@@ -1557,6 +1723,31 @@ class AgentWorker(threading.Thread):
             log_async(echec)
             return False
         if expires is None:
+            # #9620 : une ligne disparue n'est pas un bail perdu. On arrête le
+            # harnais (il n'a plus de bail démontrable) mais le worker se gare
+            # et reprendra si la ligne revient ; un vrai changement d'époque,
+            # lui, termine le worker comme avant.
+            try:
+                ligne = registry.get(self.db, self.name)
+            except db_mod.DbError:
+                ligne = object()  # lecture impossible : traiter comme bail perdu
+            if ligne is None:
+                # Revues B (cx2, impl-12) : publier l'état « ligne absente »
+                # AVANT `lease_lost` (écriture mémoire, sans E/S), sinon les
+                # lecteurs `lease_lost and not _row_missing` — veilleur,
+                # battement, boucle du worker — peuvent sortir pendant
+                # `stop_group_now` et perdre le garage. Puis le signal
+                # immédiatement (SIGKILL, ou latch si le harnais n'est pas
+                # publié), et seulement ensuite le garage, dont le journal et
+                # la fermeture du résident sont bloquants.
+                self._row_missing = True
+                self.lease_lost.set()
+                self.stop_group_now("lease lost (registry row missing)",
+                                    grace=0, hard=True)
+                self._park_row_missing("vanished on renewal")
+                log_async("[%s] registry row missing: harness stopped, worker "
+                          "parked (the runner process stays alive)" % self.name)
+                return False
             self.lease_lost.set()
             self.stop_group_now("lease lost (epoch %d)" % self.epoch, grace=0, hard=True)
             return False
@@ -2048,7 +2239,8 @@ class AgentWorker(threading.Thread):
         (sonde codex3 B5a-S). Seuls le relâchement du bail (`watchdog_stop`,
         posé par `release_lease`) ou la perte déjà consommée l'arrêtent.
         """
-        while not self.watchdog_stop.is_set() and not self.lease_lost.is_set():
+        while not self.watchdog_stop.is_set() and not (
+                self.lease_lost.is_set() and not getattr(self, "_row_missing", False)):
             deadline = self.lease_deadline
             if deadline <= 0:
                 self.watchdog_stop.wait(self.WATCHDOG_TICK)
@@ -2161,7 +2353,9 @@ class AgentWorker(threading.Thread):
         attente = self.renew_wait(interval)
         while not stop_event.wait(self.wait_timeout(attente)):
             phase = getattr(self, "_preparation_phase", None)
-            if self.watchdog_stop.is_set() or self.lease_lost.is_set():
+            if self.watchdog_stop.is_set():
+                return
+            if self.lease_lost.is_set() and not getattr(self, "_row_missing", False):
                 return
             couvert = self._group_beat_margin()
             if couvert is not None:
@@ -2182,6 +2376,11 @@ class AgentWorker(threading.Thread):
                     log_async("[%s] preparation waiting: %s (%.1fs elapsed)"
                               % (self.name, phase[0], elapsed))
             if not self.renew():
+                if getattr(self, "_row_missing", False) and not stop_event.is_set():
+                    # #9620 : garé sur une ligne absente — le battement est le
+                    # réessai périodique, il ne meurt pas avec le worker.
+                    attente = min(interval, self.ROW_MISSING_RETRY_S)
+                    continue
                 return
             if self.renew_failures:
                 attente = reprise.echec()
@@ -2324,6 +2523,109 @@ class AgentWorker(threading.Thread):
                 log_async("[%s] host claims read unavailable (%s): old executor "
                           "server, lease kept between turns" % (self.name, exc))
             return False
+
+    def probe_return_window(self) -> bool:
+        """#8552 : cette identité est-elle la sonde d'un retour prises fermées ?
+
+        Même état que l'admission de la sonde (#6017/#7874) : `returning`,
+        `claims_open` faux, `return_probe` = cet agent. Pendant cette fenêtre,
+        le tour de santé est le SEUL que l'agent peut tenir : le courrier
+        ordinaire, un message humain, une suite et une consigne restent en
+        attente jusqu'à la réouverture des prises, et aucun autre tour ne se
+        tient avant l'accusé `VM-PROBE-ACK` (relevé du 29/11 : une relance
+        arrivée avant le nonce ouvrait un long tour, le nonce n'était plus
+        remis avant `health_deadline`).
+
+        Un exécuteur médié lit la même fenêtre par le contrat 1.18
+        (`host_lifecycle.return_probe`, portée H, hôte forcé). Un serveur
+        d'avant cette version refuse la lecture (`NotSupportedRemotely`) :
+        le runner ne conclut pas ici, la garde de réservation du serveur
+        (#8552, `mailbox.reserve`) retient le courrier ordinaire, et le cas
+        est journalisé une fois. Une lecture impossible lève
+        (`db_mod.Unavailable`) : la boucle de l'exécuteur la traite en panne
+        de base, comme `host_claims_closed`.
+
+        Un runner sans hôte (doublure de test, exécuteur d'un autre âge) ne
+        conclut pas non plus : sans ligne d'hôte, aucune fenêtre ne peut le
+        restreindre."""
+        from .mediated_executor.contract import NotSupportedRemotely
+        host = getattr(self.runner, "host", None)
+        if not host:
+            return False
+        try:
+            probe = storage.of(self.db).host_lifecycle.return_probe(host)
+        except (NotSupportedRemotely, NotImplementedError) as exc:
+            if not getattr(self, "_probe_read_unavailable", False):
+                self._probe_read_unavailable = True
+                log_async("[%s] return probe read unavailable (%s): old executor "
+                          "server, probe-only gate not applied" % (self.name, exc))
+            return False
+        return probe == self.name
+
+    def _probe_turn_keeps_session(self, spec: dict, harness: str, compte) -> bool:
+        """#8552 : ce tour de sonde doit-il laisser la session de la persona ?
+
+        Une bascule de compte non portable ou de harnais en attente ferait
+        partir le tour de sonde sous le nouveau dossier : la session n'y est
+        pas connue (L224), `_ecarte_session_inconnue` l'effacerait, et la
+        rotation avec son résumé n'aurait plus rien à résumer. Le tour de
+        sonde part alors SANS session (aucun `--resume`, aucun enregistrement)
+        et la bascule reste due : `continuity` la fait après `VM-PROBE-ACK`.
+
+        Seul le tour marqué par `_pick` pendant la fenêtre est concerné : un
+        tour déjà choisi avant l'ouverture de la fenêtre garde son cours. Le
+        marqueur fait foi (#9572) : la fenêtre n'est pas relue ici, car un
+        accusé ou une réouverture des prises entre `_pick` et le tour ferait
+        reprendre la session sous le nouveau compte, que L224 écarterait
+        avec le résumé de la rotation.
+        """
+        if not spec.get("probe_window") or self.runner.dry_run:
+            return False
+        if not self.current_session():
+            return False
+        if account_turn.session_harness(self) != harness:
+            return True
+        if compte is None or compte is account_turn.INVALID:
+            return False
+        return not account_turn.session_on(self, compte)
+
+    #: #9572 : la mesure de la session de la persona, que le tour de sonde
+    #: sans session ne doit ni compter ni remplacer (rotation, plafond de
+    #: contexte, base ``R_session``).
+    _PROBE_SESSION_MEASURES = (
+        "session_turns", "session_tokens", "last_turn_seconds",
+        "last_turn_context", "last_turn_context_session",
+        "last_turn_reread", "last_turn_reread_session",
+        "last_turn_main_reread", "last_turn_subagent_reread",
+        "_context_session_id", "_context_session_reread",
+        "_context_session_quality", "_context_session_reasons",
+        "_context_session_lost")
+
+    def _probe_session_set_aside(self) -> None:
+        """#9572 : met de côté la mesure de la session avant le tour de sonde
+        sans session ; le tour éphémère n'est pas un tour de cette session."""
+        self._probe_sessionless = True
+        # La mesure gardée par un exécuteur relancé, lue avant d'être mise de
+        # côté : sinon sa restauration effacerait `LAST_CONTEXT_STATE`.
+        self._restore_last_context()
+        self._probe_session_measures = {
+            nom: getattr(self, nom, None) for nom in self._PROBE_SESSION_MEASURES}
+
+    def _probe_session_restore(self) -> None:
+        """#9572 : rend la mesure mise de côté par `_probe_session_set_aside`,
+        et la garde de rotation de l'exécuteur (`LAST_CONTEXT_STATE`)."""
+        self._probe_sessionless = False
+        mesures = getattr(self, "_probe_session_measures", None)
+        self._probe_session_measures = None
+        if not mesures:
+            return
+        for nom, valeur in mesures.items():
+            setattr(self, nom, valeur)
+        try:
+            self._keep_last_context()
+        except Exception as exc:  # noqa: BLE001 — mesure seulement
+            log_async("[%s] context measure not kept after the probe turn (%s)"
+                      % (self.name, " ".join(str(exc).split())[:160]))
 
     def peek(self) -> bool:
         agent = registry.get(self.db, self.name)
@@ -4804,6 +5106,8 @@ class AgentWorker(threading.Thread):
                             "turn's instruction follows this brief."
                             % (lot, " (branch %s)" % branche if branche else "",
                                constat, lot))
+            consigne += (" Put scratch files and directories under $TMPDIR or inside "
+                         "the registered lot worktree, not alongside worktrees.")
             return reprise.lot_brief(
                 self.cfg, self.db, self.agent, lot,
                 reason="new session dedicated to lot #%s" % lot,
@@ -7288,7 +7592,12 @@ class AgentWorker(threading.Thread):
         return True
 
     def _pick(self) -> dict | None:
-        if self._turn_selection_quiet():
+        if getattr(self, "_row_missing", False):
+            # #9620 : garé sur une ligne absente — le réessai passe avant le
+            # saut de sélection au repos (qui pourrait différer 15 min).
+            if not self._retry_missing_row("picking the turn"):
+                return None
+        elif self._turn_selection_quiet():
             return None
         #: #8326 : une sélection complète a eu lieu — borne du filet et base
         #: de l'empreinte pour les sauts suivants. La première lecture de
@@ -7302,9 +7611,20 @@ class AgentWorker(threading.Thread):
         if not keep_sig:
             self._quiet_sig = None
         agent = registry.get(self.db, self.name)
-        if agent is None or agent.get("status") == "stopped":
-            if agent is not None:
-                log("[%s] stopped in the registry" % self.name)
+        if agent is None:
+            if getattr(self, "lease_deadline", None) is None:
+                # Worker sans bail (jamais initialisé par `__init__`) : rien à
+                # garer, il s'arrête comme avant.
+                log("[%s] absent from the registry" % self.name)
+                self.stopping.set()
+                return None
+            # #9620 : la ligne a disparu (TRUNCATE, restauration). Ce n'est pas
+            # un arrêt délibéré : le worker se gare, le processus reste vivant
+            # et la réclamation reprend quand la ligne revient.
+            self._park_row_missing("row absent at turn selection")
+            return None
+        if agent.get("status") == "stopped":
+            log("[%s] stopped in the registry" % self.name)
             self.stopping.set()
             return None
         self.agent = agent
@@ -7364,6 +7684,28 @@ class AgentWorker(threading.Thread):
         # sonde bornée ; reprise d'elle-même quand le compte repasse `ok`.
         if not self.credits_ready():
             return None
+        # #8552 : sonde d'un retour prises fermées — seul son courrier de
+        # sonde ouvre un tour. Les autres messages restent non lus jusqu'à la
+        # réouverture des prises, et aucun tour (courrier ordinaire, humain,
+        # suite ou consigne) ne se tient avant l'accusé `VM-PROBE-ACK`. Sans
+        # cette garde, un courrier actif déposé avant le nonce de santé
+        # ouvrait un long tour et le retour expirait (« health deadline
+        # passed ») alors que l'hôte et le runner étaient sains.
+        # La fenêtre se lit AVANT `continuity` : une bascule de compte due
+        # lancerait sinon le résumé de rotation sous l'ancien compte dans la
+        # fenêtre, avant le nonce — le même défaut qu'un courrier ordinaire.
+        if self.probe_return_window():
+            probes = self._live_mail(mail.unread_probe(self.db, self.name))
+            if not probes:
+                return None
+            self.nudged = False
+            self._reprise_attach = False
+            spec = self._courrier_spec("mail", probes)
+            # #8552 : un tour de sonde ne consomme pas une bascule de compte
+            # ou de harnais en attente ; `_run_turn_sous_battement` le sert
+            # alors sans session, et la rotation se fait après l'accusé.
+            spec["probe_window"] = True
+            return spec
         # L30 : session ouverte sous un autre compte et non reprenable → résumé
         # sous l'ancien compte, avant de consommer quoi que ce soit (jamais en
         # plein tour).
@@ -10306,6 +10648,7 @@ class AgentWorker(threading.Thread):
                     ok = self._run_turn_sous_battement(spec)
                     return ok
             finally:
+                self._probe_session_restore()
                 self._finish_move_turn(ok)
                 # Le document ne survit à aucun retour du tour (#2894).
                 self._purge_turn_context()
@@ -10400,6 +10743,14 @@ class AgentWorker(threading.Thread):
                   % (self.name, first.move_id, first.move["source_host"]))
 
     def _run_turn_sous_battement(self, spec: dict) -> bool:
+        #: #8552 : faux par défaut ; posé par le tour de sonde qui doit
+        #: laisser intacte la session d'une bascule en attente. Remis ici
+        #: pour un appel direct au banc, sans le `finally` de `_run_turn` ;
+        #: une mesure encore de côté n'est rendue que si elle existe (un
+        #: worker partiel du banc n'en a pas, #9572).
+        if getattr(self, "_probe_session_measures", None):
+            self._probe_session_restore()
+        self._probe_sessionless = False
         if spec.get("lot_switch_failed"):
             registry.restore_prompt(self.db, self.name, self.runner.runner_id, self.epoch)
             return False
@@ -10471,6 +10822,19 @@ class AgentWorker(threading.Thread):
             # #7050 : la consigne désigne le segment, jamais son texte (argv)
             spec = dict(spec, prompt=self._move_turn.prompt_note() + spec["prompt"])
         session = self.current_session()
+        if self._probe_turn_keeps_session(spec, harness, compte):
+            # #8552 : la fenêtre de sonde ouvre un tour court ; elle ne doit
+            # ni reprendre la session sous le nouveau compte/harnais (elle y
+            # est inconnue, L224 l'écarterait), ni l'oublier. Tour sans
+            # session : le fichier et le registre restent ceux de la persona,
+            # et `continuity` fera la rotation avec son résumé après l'accusé.
+            self._probe_session_set_aside()
+            # Le marqueur du tour de sonde nommera le nouveau compte : figer
+            # d'abord le compte de la session, sinon `_session_account` le
+            # relirait du flux et la rotation suivante partirait du mauvais
+            # profil (surtout au changement de harnais).
+            account_turn._session_account(self)
+            session = None
         connue = (self._session_connue(harness, compte, adapter)
                   if session and not self.runner.dry_run else None)
         if connue is not None and not connue(session):
@@ -12879,7 +13243,9 @@ class AgentWorker(threading.Thread):
                     break
                 # #5849 : le battement renouvelle déjà au pas TTL/3, même au
                 # repos. Une écriture par passe doublait inutilement sa charge.
-                if self.lease_lost.is_set():
+                # #9620 : un bail consommé parce que la ligne a disparu ne
+                # termine pas le worker — il se gare et réessaie.
+                if self.lease_lost.is_set() and not getattr(self, "_row_missing", False):
                     break
                 if self.deadline_passed():
                     self.renew()  # arrêt immédiat, sans appel de base
@@ -12976,6 +13342,13 @@ class AgentWorker(threading.Thread):
                     continue
                 self._base_retablie()
                 if spec is None:
+                    if getattr(self, "_row_missing", False):
+                        # #9620 : pas de tour, mais réessai court (le sommeil
+                        # au repos peut durer 15 min) ; le processus vit.
+                        self.wake.wait(timeout=self.wait_timeout(
+                            self.ROW_MISSING_RETRY_S))
+                        self.wake.clear()
+                        continue
                     self._deferral_over()  # #1914 : plus rien à prendre
                     self._resident_between_turns()  # L76 : mort, sommeil
                     admission_lock.reset()  # #4602 : la passe prioritaire est finie
@@ -13017,6 +13390,11 @@ class AgentWorker(threading.Thread):
                     self._host_reason, self._host_delay = "", 0.0  # L106
                     continue
                 if self.lease_lost.is_set():
+                    if getattr(self, "_row_missing", False) and self.proc is None:
+                        # #9620 : le harnais du tour est arrêté et la ligne a
+                        # disparu ; le worker se gare au lieu de sortir.
+                        self.lease_lost.clear()
+                        continue
                     break
                 if self.host_yield is not None or self.runner.gate_holds():
                     continue  # L112 : retrait de l'hôte, pas un échec de tour
@@ -14334,11 +14712,21 @@ class Runner:
         SKIP LOCKED). La levée a son événement d'audit (`operator_pause_events`)
         et une note dans le fil du projet de l'agent ; le déclencheur de 0441
         réveille l'exécuteur qui le tient. Une erreur de base est journalisée
-        une fois, jamais fatale à la passe."""
+        une fois, jamais fatale à la passe.
+
+        #9643 : au plus un contrôle par `OPERATOR_PAUSE_EVERY_S`, et
+        `agent_pause.expire` sonde l'index partiel avant d'appeler la fonction
+        SQL : au repos, aucun appel `ameesh_operator_pause_expire` ne part.
+        Un verrou consultatif de mesh, pris par `expire` seulement quand une
+        échéance est due, n'en laisse qu'un exécuteur lever à la fois."""
         from . import agent_pause
 
         if getattr(self, "mediated", False) or self.dry_run:
             return []
+        now = time.monotonic()
+        if now < getattr(self, "_operator_pause_next", 0.0):
+            return []
+        self._operator_pause_next = now + OPERATOR_PAUSE_EVERY_S
         try:
             done = agent_pause.expire(self.db)
         except db_mod.DbError as exc:
@@ -14582,11 +14970,23 @@ class Runner:
         Claude, B1). La transaction de `release_agent` revérifie elle-même
         l'état du registre (`stopped_with`, N3). Ne dépend d'aucun agent : tout
         exécuteur vivant le fait ; idempotent. Une erreur de base n'est pas
-        fatale à la passe ; `--dry-run` dit ce qui serait fait sans écrire."""
+        fatale à la passe ; `--dry-run` dit ce qui serait fait sans écrire.
+
+        #9643 : au repos (aucun agent arrêté, ou aucun d'eux ne tient de lot),
+        la liste n'est relue qu'une fois par `STOPPED_LOTS_EVERY_S` et par
+        exécuteur. Les agents arrêtés d'un mesh (11 sur le hub au diagnostic)
+        ne changent qu'à l'arrêt d'un agent : relire à chaque passe de chaque
+        exécuteur la liste puis l'agrégat `bool_or` de leurs lots coûtait
+        25,4 M appels à 11 ms. Un lot assigné à un agent arrêté entre deux
+        fenêtres est rendu à la suivante ; dès qu'un arrêté tient un lot, la
+        passe reprend à chaque fois (le dessaisissement n'attend pas)."""
         from . import work as work_mod
 
         if getattr(self, "mediated", False):
             return []  # L109 : le registre est tenu par le serveur
+        mono = time.monotonic()
+        if mono < getattr(self, "_stopped_lots_next", 0.0):
+            return []
         # #3907 : le balayage tourne à chaque passe de chaque exécuteur, et une
         # passe suit chaque NOTIFY du mesh. `overview()` y coûtait 0,4 à 1,2 s
         # et saturait la base commune (27/10, charge 44 sur 4 vCPU) : le filtre
@@ -14608,6 +15008,8 @@ class Runner:
         # chaque passe.
         stopped = [{"name": name} for name in names]
         if not stopped:
+            # #9643 : rien à dessaisir — la fenêtre court avant la relecture.
+            self._stopped_lots_next = mono + STOPPED_LOTS_EVERY_S
             return []
         # #2877 : ce que ces agents tiennent encore, en UNE lecture sans verrou.
         # `release_lots` verrouille la ligne du registre de l'agent le temps de
@@ -14626,6 +15028,10 @@ class Runner:
             return []
         stopped = [a for a in stopped if a["name"] in held]
         if not stopped:
+            # #9643 : des agents arrêtés, mais plus rien de tenu — le cas au
+            # repos du hub (11 agents `manuel` sans lot) : une lecture par
+            # fenêtre et par exécuteur, pas une par passe.
+            self._stopped_lots_next = mono + STOPPED_LOTS_EVERY_S
             return []
         cache = getattr(self, "_measure_canons_cache", None)
         now = time.time()

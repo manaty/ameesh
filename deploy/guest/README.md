@@ -20,6 +20,27 @@ Postgres suites, builds) run on a VM through `ameesh offload run`. Design:
 | `profiles/*.json` | what a job gets before its command: dependency cache, variables, hooks (`/etc/ameesh-guest/profiles/`) |
 | `ci-runners.sh`, `ameesh-guest-ci@.service`, `ci-runner-gate.py` | lot #1256: GitHub Actions runners of the guest, for a temporary loan of CI capacity from another project's VM; `--prepare` installs `ci-runner-gate.py` as the unit's `ExecStart`, so the runner obeys the guard's gate; plan and gates in [`PILOT-ci-nexlink.md`](PILOT-ci-nexlink.md) |
 
+> #8553: the client and the guest shell roll out independently. The client
+> now requires the lender-enforced guest lease (`run --lease-ttl`, renewed on
+> the SSH session); an old shell refuses the run and the client falls back
+> locally, so no unsupervised guest job starts. Re-run `install.sh` on a
+> lending host (it replaces `/usr/local/lib/ameesh-guest/ameesh-offload-shell`)
+> before its next offload to get the guest capacity back.
+>
+> A drain also reads the lender's own reading: the same fresh sample must
+> count no live guest shell or job (`guest_jobs`) and prove that the installed
+> shell enforces the lease — its exact digest (`guest_shell`) or a
+> `SHELL_PROTOCOL` at least `LEASE_PROTOCOL` (`guest_shell_protocol`). A shell
+> from a neighbouring release that still speaks the lease protocol is
+> therefore tolerated: a staggered deployment no longer holds the return of a
+> lender with no guest job until every host is reinstalled byte for byte. A
+> shell from before the lease (protocol absent or lower), a live job or an
+> unprovable reading still defers the drain (no new guest job is admitted
+> meanwhile), or needs the operator's explicit `--force REASON`. The deferral
+> reason is stored in the pending marker (`ameesh host status`) and journaled
+> as `host.drain_deferred` when it changes. The host's runner must be recent
+> enough to report the reading; an old runner proves nothing.
+
 ## Owner's steps
 
 1. Attach a dedicated volume and mount it on `/srv/ameesh-guest` (study

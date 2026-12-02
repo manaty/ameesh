@@ -64,10 +64,37 @@ network:
         - protocol: TCP
           port: 443
 
+# Ressources des conteneurs du pod (#9676). Chaque rôle accepte `requests` et
+# `limits` (clés `cpu`, `memory`) ; un champ absent garde le défaut du chart,
+# qui est la valeur écrite ici. `tenant` s'applique à chaque conteneur de
+# tenant ; `canon-init` est le conteneur d'init nommé `canon`. Le conteneur de
+# connexion de siège vit dans `deploy/k8s/pod-login/` : il n'est pas réglé ici.
+resources:
+  tenant:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: "2", memory: 2Gi}
+  supervisor:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+  canon-init:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+  canon-fetch:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {cpu: 100m, memory: 128Mi}
+
 # Quota du namespace (un namespace par pod partagé). `hard` ajoute des clés
 # au besoin (ex. `secrets: "20"`) ; les valeurs du chart sont toujours posées.
+# `namespace` déclare la quota imposée par la plateforme (#9676) : le rendu
+# est refusé si la somme des requests ou celle des limites la dépasse. Forme
+# courte ci-dessous : `cpu`/`memory` plafonnent les deux sommes ; la forme
+# longue `requests: {cpu, memory}` / `limits: {cpu, memory}` donne un plafond
+# distinct à chacune. Facultative : sans elle, aucun contrôle n'est fait.
 quota:
   pods: 1
+  # namespace:
+  #   cpu: "2"
+  #   memory: 6Gi
   hard: {}
 
 # Une seule réplique : `min_available: 1` bloque une éviction volontaire

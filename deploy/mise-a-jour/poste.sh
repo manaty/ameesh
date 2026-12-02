@@ -45,7 +45,8 @@
 #                refusé depuis une unité ameesh-* (risque de tuer le script) ;
 #                un agent en pause budget ou opérateur lisible au registre ne
 #                reprend aucun bail : unité rechargée, « non vérifiée : pause … »
-#                sans échec (#7717)
+#                sans échec (#7717) ; le sommeil automatique du découpage
+#                (#3256 §2.3, #9573) est un état sain, sans non-vérification
 #   timers       pose les minuteries mécaniques EP5 (veille GitHub, CI,
 #                projection) sur cet hôte s'il est candidat du rôle élu ;
 #                refuse explicitement les passes dont la clé `github` manque
@@ -889,15 +890,11 @@ print(json.dumps(r))' <<<"$sortie" 2>/dev/null && return 0
 # agent dans cet état ne peut commencer aucun tour : son bail n'a pas à être
 # repris, et le redémarrage ne doit pas échouer pour cela (le venv reste
 # prouvé par `controler`).
-pause_de_json() {  # stdin : show JSON → « budget », « opérateur » ou vide
-  python3 -c 'import json,sys
-r = json.loads(sys.stdin.read() or "{}")
-budget = (r.get("paused_on_budget")
-          or (r.get("status") == "blocked"
-              and (r.get("status_text") or "").startswith("budget : ")))
-if budget: print("budget")
-elif r.get("operator_paused"): print("opérateur")
-else: print("")'
+# #9573 : le sommeil automatique du découpage (#3256 §2.3) est distingué
+# d'une vraie pause opérateur — c'est un état sain, pas une non-vérification.
+# Même classification que vm.sh (`pause-type.py`).
+pause_de_json() {  # stdin : show JSON → « budget », « sommeil », « opérateur » ou vide
+  python3 "$ICI/pause-type.py"
 }
 # base … → the clock of that base's database, epoch seconds, read through
 # ameesh's own connection, as `ameesh show` is: no DSN nor password in argv
@@ -1101,9 +1098,14 @@ redemarrer_liste() {
     # #7717 : l'unité tourne sur le code installé ; la pause interdit tout
     # tour, donc le bail n'est ni repris ni exigé (le venv est prouvé par
     # `controler`). Non concluant, jamais un échec de redémarrage.
+    # #9573 : le sommeil automatique du découpage est un état sain, pas une
+    # pause opérateur : il ne rend pas l'hôte « non vérifié ».
     if [ "$pause" = budget ]; then
       pauses_budget+=("$p")
       echo "$p : redémarré (était $st) — non vérifiée : pause budget (aucun tour, aucun bail à reprendre)"
+      continue
+    elif [ "$pause" = sommeil ]; then
+      echo "$p : redémarré (était $st) — sommeil automatique (feuille de route épuisée), aucun tour à reprendre"
       continue
     elif [ "$pause" = opérateur ]; then
       pauses_operateur+=("$p")

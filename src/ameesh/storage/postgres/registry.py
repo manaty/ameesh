@@ -575,6 +575,34 @@ class Agents(interface.Agents):
     def operator_pause_expire(self, name=None) -> list[dict]:
         return self.db.query("SELECT * FROM ameesh_operator_pause_expire(%s)", (name,))
 
+    #: #9643 : la sonde d'échéance est portée au mot près par l'index partiel
+    #: `agent_registry_operator_pause_until_idx` (0499) : aucune ligne ne sort
+    #: du parcours d'index quand rien n'est échu.
+    PAUSE_DUE_SQL = (
+        "SELECT 1 AS due FROM agent_registry"
+        " WHERE operator_paused AND operator_pause_until IS NOT NULL"
+        "   AND operator_pause_until <= clock_timestamp()"
+        " LIMIT 1")
+    #: une seule levée de mesh à la fois : les autres exécuteurs qui voient la
+    #: même échéance sautent cette fenêtre au lieu d'attendre puis de balayer
+    #: pour rien.
+    PAUSE_EXPIRE_LOCK_SQL = (
+        "SELECT pg_try_advisory_xact_lock(hashtextextended("
+        "current_schema() || ':operator-pause-expire', 0)) AS ok")
+
+    def operator_pause_expire_due(self) -> list[dict]:
+        """#9643 : sonde d'index, verrou de mesh, puis la levée seulement due."""
+        with self.db.transaction() as tx:
+            if not tx.query(self.PAUSE_DUE_SQL):
+                return []
+            if not tx.query(self.PAUSE_EXPIRE_LOCK_SQL)[0]["ok"]:
+                return []  # un pair lève déjà cette échéance
+            # un pair a pu lever et committer entre la sonde et le verrou : on
+            # relit sous le verrou avant de payer le balayage.
+            if not tx.query(self.PAUSE_DUE_SQL):
+                return []
+            return tx.query("SELECT * FROM ameesh_operator_pause_expire(NULL)")
+
     def retire(self, name, *, actor, reason) -> dict | None:
         with self.db.transaction() as tx:
             rows = tx.query(

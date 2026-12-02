@@ -547,6 +547,11 @@ version.
 - **v1.78.0** (2026-11-28): Migrations 0614, 0615; +21 internal lots.
 - **v1.79.0** (2026-11-29): Migrations 0616, 0617; +33 internal lots.
 - **v1.79.1** (2026-11-29): +1 internal lots.
+- **v1.80.0** (2026-11-30): +9 internal lots.
+- **v1.81.0** (2026-11-30): Migrations 0618, 0619, 0620; Commands creation-gate; +12 internal lots.
+- **v1.82.0** (2026-12-01): Migrations 0621; +11 internal lots.
+- **v1.82.1** (2026-12-01): +3 internal lots.
+- **v1.83.0** (2026-12-02): Migrations 0623, 0624, 0626, 0628; +13 internal lots.
 <!-- generated releases: end -->
 
 ## In progress

@@ -53,7 +53,8 @@ from datetime import datetime
 
 from . import (config as config_mod, mechanics, merge_queue, packet_reservation,
                plan_git, radar, resolutions, review_provenance, train,
-               train_canon, train_contracts, train_initial, train_policy,
+               train_admissions, train_candidates, train_canon, train_contracts,
+               train_git, train_history, train_initial, train_policy,
                train_reservation, train_runner, train_shadow)
 from .config import NAME_RE
 
@@ -747,3 +748,66 @@ def _canon_commit(spec: ProjectConfig, where):
             raise ConfigurationError("`%s.canon_commit`: regular %s required at %s"
                                      % (where, name, spec.canon_commit))
     return spec.canon_commit
+
+
+def enroll_lot(cfg, db, project, lot, *, clone, actor=""):
+    """#9600 : inscrire un lot validé au train, comme candidat de paquet.
+
+    `ameesh work queue add` est le geste d'inscription ; sur une cible servie
+    par un train actif, il ne fabrique pas une ligne de fusion directe (§11
+    bis) mais passe par la qualification et l'allocation de
+    :class:`train_candidates.Enrollment` : gel déclaré, auteurs et avis,
+    hold de pilote, appartenance à un paquet ouvert, base exacte de la cible,
+    puis reçu de paquet (`packet enrollment`). Aucune fusion, aucun bail de
+    cible : la CI complète du paquet reste due et le train compose lui-même.
+    """
+    where = "train.projects.%s" % project.name
+    spec = project_of(cfg, project.name, host_check=False)
+    settings = Settings.parse(getattr(cfg, "train", None) or {})
+    if settings.mode != "active":
+        raise ConfigurationError("`%s`: active train mode required for enrollment" % where)
+    if not spec.candidate:
+        raise ConfigurationError("`%s.candidate`: true required for enrollment" % where)
+    if merge_queue._remote_branch(spec.target) != merge_queue._remote_branch(project.target):
+        raise ConfigurationError("`%s.target`: %s expected, this project is %s"
+                                 % (where, spec.target, project.target))
+    commit = _canon_commit(spec, where)
+    try:
+        rules = mechanics.load(spec.canon, commit, spec.name)
+    except mechanics.MechanicsError as exc:
+        raise ConfigurationError("`%s`: compiled canon refused: %s" % (where, exc)) from exc
+    if (rules.commit, rules.project) != (commit, spec.name):
+        raise ConfigurationError("`%s`: compiled canon belongs to another commit or project"
+                                 % where)
+    if rules.ci_packet != "full":
+        raise ConfigurationError("`%s`: the train requires full packet CI in the compiled canon"
+                                 % where)
+    try:
+        train_policy.Versioned(spec.canon, commit, spec.name)
+    except train.TrainError as exc:
+        raise ConfigurationError("`%s`: versioned review policy refused: %s"
+                                 % (where, exc)) from exc
+    policy = train_policy.Compiled(rules)
+    repository = train_git.Repository(project, clone)
+    history = train_history.Recorded(db, clone.path, provider=PROVENANCE[spec.provenance],
+                                     review_rules=rules,
+                                     sync=lambda base: repository.main_sync(
+                                         project.target, base))
+    admissions = train_admissions.Admissions(db, project, history, policy=policy)
+    preparation = train_candidates.Preparation(db, project, repository=repository,
+                                               history=history, policy=policy)
+    initial = (INITIAL_HISTORY["activation-boundary"](spec.initial_since)
+               if spec.candidate else None)
+    enrollment = train_candidates.Enrollment(preparation, admissions, initial=initial)
+    inventory = train_candidates.Inventory(
+        db, project, candidate=partial(plan_git.freeze_candidate, repo=project.repo,
+                                       target=project.target))
+    candidates = inventory.read()["candidates"]
+    candidate = next((row for row in candidates
+                      if int(row["work_item_id"]) == int(lot)), None)
+    if candidate is None:
+        raise train.TrainError("lot #%d is not a candidate of project %s" % (lot, spec.name))
+    # The exact current target base; `Preparation` rechecks it before the
+    # allocation, so a target moved meanwhile refuses rather than enrolling.
+    base = repository.target(project.target)
+    return enrollment.enroll(candidate, base, actor=actor)
