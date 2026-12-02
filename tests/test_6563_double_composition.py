@@ -22,9 +22,13 @@ bail expiré puis repris est refusé.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from ameesh import packet_composition, work
@@ -234,6 +238,38 @@ class CarrierLeaseTest(PgTestCase):
             claim.stop()
         self.assertIsNone(packet_composition.holder(
             self.db, "ameesh", carrier=carrier_id))
+
+    def test_claim_exporte_son_proprietaire_a_paquet_compose(self):
+        """#9689 (N dev3) : le détenteur transmet son propriétaire aux enfants
+        (`paquet-compose --record-package` → `packet record`), et le retire."""
+        env_name = paquet_auto.COMPOSER_ENV
+        self.assertEqual(env_name, "AMEESH_COMPOSITION_OWNER")
+        carrier_id = self._carrier()
+        claim = self._claim(carrier_id).start()
+        try:
+            self.assertEqual(os.environ.get(env_name), claim.owner)
+            self.assertEqual(os.environ.get(paquet_auto.COMPOSER_EPOCH_ENV),
+                             str(claim.epoch))
+            seen = {}
+
+            def run(cmd, **kwargs):
+                seen["cmd"], seen["env"] = cmd, kwargs.get("env") or {}
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            candidate = paquet_auto.Candidate(lot=7, source="a" * 40)
+            worktree = Path(tempfile.mkdtemp(prefix="t9689-"))
+            self.addCleanup(shutil.rmtree, worktree, True)
+            with mock.patch.object(paquet_auto, "run_command", side_effect=run), \
+                    mock.patch.object(paquet_auto, "project_python",
+                                      return_value=sys.executable):
+                paquet_auto._compose(worktree, candidate, carrier_id,
+                                     Path("paquet-compose.py"), True)
+            self.assertIn("--record-package", seen["cmd"])
+            self.assertEqual(seen["env"].get(env_name), claim.owner)
+        finally:
+            claim.stop()
+        self.assertNotIn(env_name, os.environ)
+        self.assertNotIn(paquet_auto.COMPOSER_EPOCH_ENV, os.environ)
 
     def test_preuve_fraiche_refuse_bail_repris_malgre_enfant_vivant(self):
         carrier_id = self._carrier()

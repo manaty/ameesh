@@ -3071,6 +3071,13 @@ class WorkItems(Domain):
         never a guard; server-only, like `land_lock`/`land_unlock`."""
 
     @abc.abstractmethod
+    def land_holder_locked(self, key: str) -> dict | None:
+        """#9689: the live holder of the lease of `key`, `{owner, epoch}` or
+        None, read FOR SHARE inside the caller's transaction: unlike
+        `land_holder`, a guard — the lease cannot change hands before the
+        transaction ends (`packet record` under its composer's lease)."""
+
+    @abc.abstractmethod
     def train_read(self, key: str) -> dict | None:
         """#1467: durable train document and its revision, or None."""
 

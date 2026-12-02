@@ -1078,6 +1078,14 @@ class DevWork(DevDomain):
             " FROM merge_locks WHERE target = %s AND owner IS NOT NULL"
             "   AND expires_at > clock_timestamp()", (key,))
         return dict(rows[0]) if rows else None
+    def land_holder_locked(self, key) -> dict | None:
+        """#9689 : le détenteur vivant, relu FOR SHARE dans la transaction de
+        l'appelant (garde, contrairement à `land_holder`)."""
+        rows = self.db.query(
+            "SELECT owner, epoch FROM merge_locks WHERE target = %s"
+            " AND owner IS NOT NULL AND expires_at > clock_timestamp() FOR SHARE",
+            (key,))
+        return dict(rows[0]) if rows else None
     def train_read(self, key) -> dict | None:
         rows = self.db.query(
             "SELECT revision, document FROM integration_trains WHERE target_key = %s", (key,))

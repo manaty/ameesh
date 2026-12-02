@@ -15,7 +15,8 @@ import time
 import unittest
 from unittest import mock
 
-from ameesh import (db as db_mod, packet_head, packet_link, plan_git, registry,
+from ameesh import (db as db_mod, packet_composition, packet_head, packet_link,
+                    plan_git, registry,
                     storage, work)
 
 from .support import PgTestCase
@@ -25,6 +26,8 @@ from .test_canon import _TmpMixin, _git_env, git
 class PacketLinkTest(_TmpMixin, PgTestCase):
     def setUp(self) -> None:
         super().setUp()
+        # #9689 : un enregistrement sans bail prend le bail du porteur
+        self.db.execute("DELETE FROM merge_locks WHERE target LIKE 'packet-compose:%%'")
         self.repo = os.path.join(self.make_tmp(), "depot")
         os.makedirs(self.repo)
         git(self.repo, "init", "-q", "-b", "main")
@@ -78,6 +81,25 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                         branch=branch, branch_target=target, actor="pilote",
                         source="composition")
 
+    def record(self, package_id: int, **kwargs) -> dict:
+        """#9689 : un enregistrement sous un bail de composition unique,
+        pris avant et rendu après (sauf bail ou essai à blanc fournis)."""
+        if kwargs.get("composition_owner") or kwargs.get("dry_run") \
+                or kwargs.get("composer"):
+            return packet_link.record(self.db, package_id, **kwargs)
+        from ameesh import packet_composition
+        import uuid
+        package = work.get(self.db, package_id) or {}
+        key = packet_composition.key(package.get("app") or "", package_id)
+        owner = "test-composition:%s" % uuid.uuid4().hex[:12]
+        epoch = storage.of(self.db).work.land_lock(key, owner, 300)
+        try:
+            return packet_link.record(self.db, package_id, composer=owner,
+                                      composer_epoch=int(epoch or 0), **kwargs)
+        finally:
+            if epoch:
+                storage.of(self.db).work.land_unlock(key, owner, epoch)
+
     def membership(self, lot: int) -> list[dict]:
         return packet_link.for_item(self.db, lot)
 
@@ -103,7 +125,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                 kwargs = dict(repo=self.repo, base=self.base, head=head, target=target,
                     actor="pilote", cfg=self.cfg, composition_owner="composer",
                     composition_epoch=epoch)
-                report = packet_link.record(self.db, carrier["id"], **kwargs)
+                report = self.record(carrier["id"], **kwargs)
                 receipt = packet_snapshot.exact(self.db, repository="acme/web",
                     target=target, package_id=carrier["id"], branch=branch, head=head)
                 self.assertEqual(report["units"], receipt["payload"]["units"])
@@ -120,12 +142,12 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                 from ameesh.storage.postgres.work import WorkItems
                 with mock.patch.object(WorkItems, "record_packet", side_effect=db_mod.DbError("injected")):
                     with self.assertRaises(packet_link.PacketLinkError):
-                        packet_link.record(self.db, carrier["id"], **dict(kwargs, head=next_head))
+                        self.record(carrier["id"], **dict(kwargs, head=next_head))
                 self.assertIsNone(packet_snapshot.exact(self.db, repository="acme/web",
                     target=target, package_id=carrier["id"], branch=branch, head=next_head))
                 storage.of(self.db).work.land_unlock(key, "composer", epoch)
                 with self.assertRaises(packet_link.PacketLinkError):
-                    packet_link.record(self.db, carrier["id"], **kwargs)
+                    self.record(carrier["id"], **kwargs)
                 self.assertEqual(head, self.membership(unit["id"])[0]["head_sha"])
 
     def test_no_manifest_composition_freeze_prevalidation_and_closure(self):
@@ -164,7 +186,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                     str(path), rendering, name=name, units=1, discarded=0))
                 key = packet_composition.key(carrier.get("app") or "", carrier["id"])
                 epoch = storage.of(self.db).work.land_lock(key, "composer", 300)
-                report = packet_link.record(self.db, carrier["id"], repo=self.repo,
+                report = self.record(carrier["id"], repo=self.repo,
                     base=self.base, head=head, target=target, cfg=self.cfg,
                     composition_owner="composer", composition_epoch=epoch,
                     composition_text=path.read_text())
@@ -217,7 +239,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(two, second)
         head = self.compose("integration/paquet-1", [(one["id"], first), (two["id"], second)])
         porteur = self.carrier()
-        report = packet_link.record(self.db, porteur["id"], repo=self.repo,
+        report = self.record(porteur["id"], repo=self.repo,
                                     base=self.base, head=head, actor="pilote",
                                     cfg=self.cfg)
         self.assertTrue(report["recorded"])
@@ -235,13 +257,64 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         notes = [e["note"] for e in work.events(self.db, porteur["id"])]
         self.assertTrue(any("packet composition recorded" in n for n in notes), notes)
 
+    def test_record_requires_the_composers_own_live_lease(self):
+        """#9689 : témoin h-20261202-06 (#9687) — le tic tenait le bail du
+        porteur pendant ses contrats ; une composition à la main a été
+        enregistrée sans bail puis poussée sur la même branche, et la ci-full
+        du tic a été refusée. Toute écriture exige le bail vivant de SA
+        composition (propriétaire et époque), relu dans la transaction ; deux
+        composeurs distincts, même acteur et même hôte, ne passent pas tous
+        les deux."""
+        sha = self.unit_branch("lot/neuf", "src/neuf.py", "neuf\n", "neuf")
+        item = self.lot("neuf")
+        self.freeze(item, sha)
+        head = self.compose("integration/paquet-1", [(item["id"], sha)])
+        porteur = self.carrier()
+        kwargs = dict(repo=self.repo, base=self.base, head=head, actor="pilote",
+                      cfg=self.cfg)
+        # sans bail : refus, rien d'écrit ; l'essai à blanc reste permis
+        with self.assertRaisesRegex(packet_link.PacketLinkError, "no composition lease"):
+            packet_link.record(self.db, porteur["id"], **kwargs)
+        self.assertFalse(packet_link.record(self.db, porteur["id"], dry_run=True,
+                                            **kwargs)["recorded"])
+        self.assertEqual(self.membership(item["id"]), [])
+        project = str(work.get(self.db, porteur["id"]).get("app") or "")
+        first = packet_composition.Lease(self.db, project, owner="composition:A",
+                                         ttl_s=60, carrier=porteur["id"])
+        self.assertTrue(first.acquire())
+        self.addCleanup(first.release)
+        # un second composeur (même acteur) ne prend pas le bail et n'écrit pas
+        second = packet_composition.Lease(self.db, project, owner="composition:B",
+                                          ttl_s=60, carrier=porteur["id"])
+        self.assertFalse(second.acquire())
+        with self.assertRaisesRegex(packet_link.PacketLinkError,
+                                    "composer composition:B .* does not hold"):
+            packet_link.record(self.db, porteur["id"], composer="composition:B",
+                               composer_epoch=first.epoch, **kwargs)
+        # le détenteur, à la mauvaise époque, non plus
+        with self.assertRaisesRegex(packet_link.PacketLinkError, "does not hold"):
+            packet_link.record(self.db, porteur["id"], composer="composition:A",
+                               composer_epoch=first.epoch + 1, **kwargs)
+        self.assertEqual(self.membership(item["id"]), [])
+        report = packet_link.record(self.db, porteur["id"], composer="composition:A",
+                                    composer_epoch=first.epoch, **kwargs)
+        self.assertTrue(report["recorded"])
+        self.assertEqual(report["lease"], {"owner": "composition:A",
+                                           "epoch": first.epoch})
+        epoch = first.epoch
+        self.assertTrue(first.release())
+        # bail rendu (ou échu) : son ancien détenteur n'écrit plus
+        with self.assertRaisesRegex(packet_link.PacketLinkError, "lease not held"):
+            packet_link.record(self.db, porteur["id"], composer="composition:A",
+                               composer_epoch=epoch, **kwargs)
+
     def test_work_show_and_packet_show_read_the_link(self):
         sha = self.unit_branch("lot/sept", "src/trois.py", "trois\n", "trois")
         item = self.lot("trois")
         self.freeze(item, sha)
         head = self.compose("integration/paquet-1", [(item["id"], sha)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo, base=self.base,
+        self.record(porteur["id"], repo=self.repo, base=self.base,
                            head=head, actor="pilote", cfg=self.cfg)
         out = self.mesh("work", "show", str(item["id"]))
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -266,8 +339,22 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("[dry run]", out.stdout)
         self.assertEqual(self.membership(item["id"]), [])
+        # #9689 : sans bail, refus ; sous le bail exporté par son détenteur, écrit
         out = self.mesh("work", "packet", "record", str(porteur["id"]),
                         "--repo", self.repo, "--base", self.base, "--head", head)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("no composition lease", out.stderr)
+        self.assertEqual(self.membership(item["id"]), [])
+        lease = packet_composition.Lease(
+            self.db, str(work.get(self.db, porteur["id"]).get("app") or ""),
+            owner="composition:cli", ttl_s=60, carrier=porteur["id"])
+        self.assertTrue(lease.acquire())
+        self.addCleanup(lease.release)
+        env = dict(self.env(), AMEESH_COMPOSITION_OWNER="composition:cli",
+                   AMEESH_COMPOSITION_EPOCH=str(lease.epoch))
+        out = self.mesh("work", "packet", "record", str(porteur["id"]),
+                        "--repo", self.repo, "--base", self.base, "--head", head,
+                        env=env)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("packet composition recorded", out.stdout)
         self.assertEqual(self.membership(item["id"])[0]["package_id"], porteur["id"])
@@ -285,11 +372,11 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(item, sha)
         head = self.compose("integration/paquet-1", [(item["id"], sha)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo,
+        self.record(porteur["id"], repo=self.repo,
                            base=self.base, head=head, actor="pilote", cfg=self.cfg)
         work.milestone(self.db, porteur["id"], "frozen", sha=head, actor="pilote")
         # la même tête poussée se réenregistre sans cérémonie (pilote, rejeu)
-        again = packet_link.record(self.db, porteur["id"], repo=self.repo,
+        again = self.record(porteur["id"], repo=self.repo,
                                    base=self.base, head=head, actor="pilote",
                                    cfg=self.cfg)
         self.assertTrue(again["recorded"])
@@ -300,7 +387,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
             % (item["id"], sha[:12], item["id"]), sha)
         other = self.commit("manifeste.md", "# second\n", "manifeste du second")
         with self.assertRaises(packet_link.PacketLinkError) as caught:
-            packet_link.record(self.db, porteur["id"], repo=self.repo,
+            self.record(porteur["id"], repo=self.repo,
                                base=self.base, head=other, actor="second",
                                cfg=self.cfg)
         self.assertIn("already has the pushed head", str(caught.exception))
@@ -311,13 +398,13 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         # un second composeur qui croit encore la tête distante ancienne ne
         # passe pas non plus : `expect_pushed` ne vaut pas la tête gelée.
         with self.assertRaises(packet_link.PacketLinkError) as stale:
-            packet_link.record(self.db, porteur["id"], repo=self.repo,
+            self.record(porteur["id"], repo=self.repo,
                                base=self.base, head=other,
                                expect_pushed=self.base, actor="second",
                                cfg=self.cfg)
         self.assertIn("already has the pushed head", str(stale.exception))
         # le composeur qui détient la tête poussée peut la remplacer
-        report = packet_link.record(self.db, porteur["id"], repo=self.repo,
+        report = self.record(porteur["id"], repo=self.repo,
                                     base=self.base, head=other,
                                     expect_pushed=head, actor="premier",
                                     cfg=self.cfg)
@@ -340,7 +427,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(item, sha)
         head = self.compose("integration/paquet-1", [(item["id"], sha)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo,
+        self.record(porteur["id"], repo=self.repo,
                            base=self.base, head=head, actor="pilote", cfg=self.cfg)
         work.milestone(self.db, porteur["id"], "frozen", sha=head, actor="pilote")
         # une poussée plus récente est vue par le veilleur, pas encore gelée
@@ -354,7 +441,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
             % (item["id"], sha[:12], item["id"]), sha)
         other = self.commit("manifeste.md", "# second\n", "manifeste du second")
         with self.assertRaises(packet_link.PacketLinkError) as caught:
-            packet_link.record(self.db, porteur["id"], repo=self.repo,
+            self.record(porteur["id"], repo=self.repo,
                                base=self.base, head=other,
                                expect_pushed=head, actor="second", cfg=self.cfg)
         self.assertIn("already has the pushed head %s" % pushed[:12],
@@ -395,7 +482,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         pushed = self.compose("integration/paquet-1", [(item["id"], sha)])
         porteur = self.carrier()
         work.assign(self.db, porteur["id"], "dev1", actor="pilote")
-        packet_link.record(self.db, porteur["id"], repo=self.repo,
+        self.record(porteur["id"], repo=self.repo,
                            base=self.base, head=pushed, actor="pilote",
                            cfg=self.cfg)
         git(self.repo, "push", "-q", "forge", "integration/paquet-1")
@@ -426,7 +513,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         # avec le bail de la tête réellement poussée : plus de refus #4501.
         final = self.commit("reviews/integration-paquet-1.md",
                             "# paquet\n", "paquet : manifeste final")
-        recorded = packet_link.record(self.db, porteur["id"], repo=self.repo,
+        recorded = self.record(porteur["id"], repo=self.repo,
                                       base=self.base, head=final,
                                       expect_pushed=pushed, actor="pilote",
                                       cfg=self.cfg)
@@ -455,7 +542,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(item, sha)
         head = self.compose("integration/paquet-1", [(item["id"], sha)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo,
+        self.record(porteur["id"], repo=self.repo,
                            base=self.base, head=head, actor="pilote", cfg=self.cfg)
         work.milestone(self.db, porteur["id"], "frozen", sha=head, actor="pilote")
         # la tête poussée/gelée pendant la course
@@ -478,7 +565,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         with mock.patch.object(packet_link, "_protected_pushed_head",
                                side_effect=racing):
             with self.assertRaises(packet_link.PacketLinkError) as caught:
-                packet_link.record(self.db, porteur["id"], repo=self.repo,
+                self.record(porteur["id"], repo=self.repo,
                                    base=self.base, head=other,
                                    expect_pushed=head, actor="second", cfg=self.cfg)
         self.assertIn("already has the pushed head %s" % raced[:12],
@@ -556,7 +643,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(one, first)
         head = self.compose("integration/paquet-1", [(one["id"], first)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo,
+        self.record(porteur["id"], repo=self.repo,
                            base=self.base, head=head, actor="pilote", cfg=self.cfg)
         # la cible avance, puis le paquet la fusionne (commit sans trailer)
         git(self.repo, "checkout", "-q", "main")
@@ -571,7 +658,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
             "vehicule : #%d %s\n\nameesh-work: %d" % (two["id"], second[:12], two["id"]),
             second)
         new_head = git(self.repo, "rev-parse", "HEAD")
-        report = packet_link.record(self.db, porteur["id"], repo=self.repo,
+        report = self.record(porteur["id"], repo=self.repo,
                                     head=new_head, actor="pilote", cfg=self.cfg)
         self.assertEqual(report["base"], self.base)
         self.assertEqual({u["work_item_id"] for u in report["units"]},
@@ -588,7 +675,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(one, first)
         head = self.compose("integration/paquet-1", [(one["id"], first)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo,
+        self.record(porteur["id"], repo=self.repo,
                            base=self.base, head=head, actor="pilote", cfg=self.cfg)
         # un AUTRE paquet entre dans la cible, avec son trailer
         other_sha = self.unit_branch("lot/autre", "src/autre.py", "autre\n", "autre")
@@ -603,7 +690,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         git(self.repo, "merge", "-q", "--no-ff", "-m",
             "vehicule : #%d\n\nameesh-work: %d" % (one["id"], one["id"]), first)
         new_head = git(self.repo, "rev-parse", "HEAD")
-        report = packet_link.record(self.db, porteur["id"], repo=self.repo,
+        report = self.record(porteur["id"], repo=self.repo,
                                     head=new_head, actor="pilote", cfg=self.cfg)
         self.assertEqual(report["base"], new_base)
         self.assertEqual({u["work_item_id"] for u in report["units"]}, {one["id"]})
@@ -618,7 +705,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         porteur = work.add(self.db, title="paquet", issue_ref="acme/web#1",
                            actor="pilote", source="composition")
         with self.assertRaises(packet_link.PacketLinkError) as ctx:
-            packet_link.record(self.db, porteur["id"], repo=self.repo,
+            self.record(porteur["id"], repo=self.repo,
                                base=self.base, head=head,
                                branch="integration/paquet-1", actor="pilote",
                                cfg=self.cfg)
@@ -628,7 +715,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         # la branche posée, la même composition s'enregistre
         work.set_branch(self.db, porteur["id"], "integration/paquet-1", "main",
                         actor="pilote")
-        report = packet_link.record(self.db, porteur["id"], repo=self.repo,
+        report = self.record(porteur["id"], repo=self.repo,
                                     base=self.base, head=head, actor="pilote",
                                     cfg=self.cfg)
         self.assertTrue(report["recorded"])
@@ -643,7 +730,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         head = git(self.repo, "rev-parse", "HEAD")
         porteur = self.carrier()
         with self.assertRaises(packet_link.PacketLinkError) as ctx:
-            packet_link.record(self.db, porteur["id"], repo=self.repo,
+            self.record(porteur["id"], repo=self.repo,
                                base=self.base, head=head, actor="pilote", cfg=self.cfg)
         self.assertIn("does not exist", str(ctx.exception))
         self.assertEqual(packet_link.memberships(self.db, package_ids=[porteur["id"]]), [])
@@ -653,7 +740,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         git(foreign, "init", "-q", "-b", "main")
         git(foreign, "remote", "add", "origin", "https://github.com/autre/depot")
         with self.assertRaises(packet_link.PacketLinkError) as ctx:
-            packet_link.record(self.db, porteur["id"], repo=foreign,
+            self.record(porteur["id"], repo=foreign,
                                base=self.base, head=head, actor="pilote", cfg=self.cfg)
         self.assertIn("not of acme/web", str(ctx.exception))
 
@@ -669,7 +756,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                             [(with_verdict["id"], verdict_sha),
                              (without_freeze["id"], plain_sha)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo, base=self.base,
+        self.record(porteur["id"], repo=self.repo, base=self.base,
                            head=head, actor="pilote", cfg=self.cfg)
         # le gel d'origine verdict est bien celui enregistré, sans jalon frozen
         rows = self.membership(with_verdict["id"])
@@ -700,7 +787,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(item, frozen)
         head = self.compose("integration/paquet-1", [(item["id"], source)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo, base=self.base,
+        self.record(porteur["id"], repo=self.repo, base=self.base,
                            head=head, actor="pilote", cfg=self.cfg)
         git(self.repo, "checkout", "-q", "main")
         git(self.repo, "merge", "-q", "--no-ff", "-m", "fusion paquet",
@@ -718,7 +805,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(item, new)
         head = self.compose("integration/paquet-1", [(item["id"], old)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo, base=self.base,
+        self.record(porteur["id"], repo=self.repo, base=self.base,
                            head=head, actor="pilote", cfg=self.cfg)
         self.assertEqual(self.membership(item["id"])[0]["frozen_sha"], new)
         git(self.repo, "checkout", "-q", "main")
@@ -738,7 +825,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(item, frozen)
         head = self.compose("integration/paquet-1", [(item["id"], frozen)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo, base=self.base,
+        self.record(porteur["id"], repo=self.repo, base=self.base,
                            head=head, actor="pilote", cfg=self.cfg)
         work.move(self.db, item["id"], "blocked", note="passe réelle due")
         git(self.repo, "checkout", "-q", "main")
@@ -766,7 +853,7 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         self.freeze(item, composed_sha)
         head = self.compose("integration/paquet-1", [(item["id"], composed_sha)])
         porteur = self.carrier()
-        packet_link.record(self.db, porteur["id"], repo=self.repo, base=self.base,
+        self.record(porteur["id"], repo=self.repo, base=self.base,
                            head=head, actor="pilote", cfg=self.cfg)
         work.milestone(self.db, item["id"], "frozen", sha=newer_sha, actor="relecteur")
         git(self.repo, "checkout", "-q", "main")

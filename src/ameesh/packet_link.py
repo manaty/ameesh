@@ -169,7 +169,8 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
            head: str = "HEAD", branch: str | None = None, target: str | None = None,
            expect_pushed: str | None = None,
            composition_owner: str = "", composition_epoch: int = 0,
-           composition_text: str | None = None,
+           composition_text: str | None = None, composer: str = "",
+           composer_epoch: int = 0,
            actor: str = "", dry_run: bool = False, cfg=None) -> dict:
     """Enregistre la composition du paquet `package_id` ; rend le compte rendu.
 
@@ -184,6 +185,13 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
     `H != F` que si `expect_pushed` vaut `F` — le composeur qui détient cette
     tête le dit explicitement ; un second composeur, dont la lecture de la
     branche précède la poussée du premier, est refusé avant toute écriture.
+
+    #9689 : toute écriture se fait sous un bail vivant du porteur (#6563),
+    prouvé dans sa transaction : `composition_owner`/`composition_epoch`
+    (instantané), ou `composer`/`composer_epoch`, le bail dont l'appelant est
+    l'enfant (`AMEESH_COMPOSITION_OWNER`/`AMEESH_COMPOSITION_EPOCH`, exportés
+    par `paquet-auto` ou par l'agent qui tient `ameesh work packet hold`).
+    Voir `_require_lease`.
     """
     if bool(composition_owner) != bool(composition_epoch):
         raise PacketLinkError("packet snapshot requires both composer owner and epoch")
@@ -219,6 +227,10 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
     from . import pilot_gesture
     fence = pilot_gesture.gate(cfg, db, "packet", "packet record #%d" % int(package_id),
                                project=(package.get("app") or None))
+    # #9689 : refus rapide sans bail, après la clôture élue (L165), avant les
+    # lectures du dépôt ; la preuve qui fait foi est relue dans la transaction.
+    if not composition_owner and not dry_run and not (composer and composer_epoch):
+        raise PacketLinkError(NO_LEASE % package_id)
     try:
         slug = work.lot_repository(package, cfg)
     except work.WorkError as exc:
@@ -343,6 +355,12 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
                 int(package_id), branch=package_branch, base_sha=base_sha,
                 head_sha=head_sha, units=known, note=note, actor=actor,
                 expect_pushed=expected or None)
+            if not composition_owner:
+                # #9689 : le bail du porteur est prouvé dans la transaction
+                # même de l'écriture, jamais lu avant elle ; après
+                # `record_packet`, dont les refus (#4501) gardent la main.
+                report["lease"] = _require_lease(
+                    tx, package, int(package_id), _text(composer), int(composer_epoch))
             # Check the composer lease after acquiring the carrier row lock:
             # a blocked membership write must not outlive its lease.
             if snapshot is not None:
@@ -351,6 +369,44 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
         raise PacketLinkError("packet composition not recorded: %s" % exc) from exc
     report["recorded"] = True
     return report
+
+
+#: #9689 : refus d'un enregistrement sans bail ; le geste à faire.
+NO_LEASE = (
+    "packet carrier #%d: no composition lease: nothing written. Compose under a "
+    "lease of your own (#6563, #9689): `ameesh work packet hold <carrier> --owner "
+    "<unique>` kept open until the push, with AMEESH_COMPOSITION_OWNER and "
+    "AMEESH_COMPOSITION_EPOCH exported to `paquet-compose`; or recompose "
+    "through `paquet-auto`")
+
+
+def _require_lease(tx, package: dict, package_id: int, composer: str,
+                   epoch: int) -> dict:
+    """#9689 : l'écriture n'a lieu que sous le bail vivant du composeur.
+
+    Témoin h-20261202-06 (#9687) : le tic tenait le bail pendant ses contrats
+    (7c408eda7577) ; une composition à la main a été enregistrée sans bail
+    puis poussée (36b9a992c87c), et la ci-full du tic a été refusée (« the
+    ref moved »). Le bail est relu `FOR SHARE` dans la transaction : même
+    propriétaire, même époque, non échu ; sinon rien n'est écrit. Le
+    propriétaire est celui d'une composition (unique), jamais un nom
+    d'acteur ou d'hôte partagé ; c'est le détenteur qui le garde jusqu'à la
+    poussée.
+    """
+    from . import packet_composition
+    if not (composer and epoch):
+        raise PacketLinkError(NO_LEASE % package_id)
+    key = packet_composition.key(_text(package.get("app")), package_id)
+    row = storage.of(tx).work.land_holder_locked(key) or {}
+    owner = _text(row.get("owner"))
+    held = int(row.get("epoch") or 0)
+    if owner != composer or held != int(epoch):
+        raise PacketLinkError(
+            "packet carrier #%d: composer %s (epoch %d) does not hold the "
+            "composition lease (%s): nothing written"
+            % (package_id, composer, int(epoch),
+               "%s, epoch %d" % (owner, held) if owner else "lease not held"))
+    return {"owner": owner, "epoch": held}
 
 
 def memberships(db, *, item_ids=None, package_ids=None) -> list[dict]:
