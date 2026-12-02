@@ -101,6 +101,7 @@ test_8339_migrate_dry_run_json  # stockage : dry-run JSON des migrations (attent
 test_8347_budget_lignee  # stockage : lignée lue en une requête récursive, fenêtres de dépense agrégées par lignée (#8347)
 test_811_lot_workdirs  # stockage : dossiers de projets par lot, reprise de session et prise secondaire (L243-4)
 test_753_stop_returns_lots  # stockage : retour transactionnel des lots, journal et réattribution des promus (#753)
+test_9653_roadmap_projects  # canon : définitions de projets, écriture réservée, révisions et retrait (#9653)
 test_catalog_store  # stockage : le catalogue en base, opérations du domaine (paramètres en liste)
 test_events_attach  # notifications : le listener psql persistant (le test force AMEESH_DRIVER=psql)
 test_l108_executor_server  # storage: scoped operations, fencing, idempotency and executor audit

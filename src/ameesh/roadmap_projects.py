@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Accepted roadmap Project definitions and their revision history."""
+from __future__ import annotations
+
+import json
+from collections import Counter
+
+from . import canon as cards
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value.strip()
+
+
+def _project_key(canon, name):
+    if not _text(name):
+        raise ValueError("expected a project identifier")
+    origin, sep, local = name.partition("/")
+    if not sep:
+        origin, local = canon.id, name
+    if not cards.CANON_ID_RE.fullmatch(origin) or not cards.PACKAGE_ID_RE.fullmatch(local):
+        raise ValueError("invalid project identifier %r" % name)
+    return origin + "/" + local
+
+
+def _previous_card(canon, key, revision):
+    """Resolve a removed predecessor at an explicitly pinned, accepted ancestor."""
+    parsed = cards.split_ref(_text(revision))
+    if not parsed or canon.member_of(revision) is None:
+        return False
+    _, member, path, commit = parsed
+    source = next((s for s in canon.sources if s.member == member), None)
+    if not source or source.mode != "git":
+        return False
+    prefix = source.prefix + "/" if source.prefix else ""
+    if not path.startswith(prefix):
+        return False
+    relative = path[len(prefix):]
+    if not cards._interesting(relative) or not cards.in_scope(relative, canon.scopes.get(member)):
+        return False
+    if not cards.git_contains(source.repo, commit, source.commit):
+        return False
+    blob = cards.git_read(source.repo, commit, path)
+    if blob is None:
+        return False
+    try:
+        block = cards.split_frontmatter(blob[:cards.FRONTMATTER_MAX].decode("utf-8"))
+        data = cards.load_yaml(block) if block else None
+    except (UnicodeDecodeError, cards.YamlError):
+        return False
+    return isinstance(data, dict) and data.get("type") == "Project" and (
+        canon.id + "/" + str(data.get("id")) == key)
+
+
+def _definition(canon, card, counts):
+    raw = card.data
+    local = _text(raw.get("id"))
+    if not local or not cards.PACKAGE_ID_RE.fullmatch(local):
+        raise ValueError("id must be an explicit local identifier (letters, digits, ., _, -)")
+    if counts[local] != 1:
+        raise ValueError("duplicate Project id %r" % local)
+    key = _project_key(canon, local)
+    result = {"id": key}
+    for field in ("title", "outcome", "acceptance_criterion"):
+        value = _text(raw.get(field))
+        if not value:
+            raise ValueError("%s must be a nonempty string" % field)
+        result[field] = value
+    beneficiaries = raw.get("beneficiaries")
+    if not isinstance(beneficiaries, list) or not beneficiaries or not all(
+            _text(person) for person in beneficiaries):
+        raise ValueError("beneficiaries must be a nonempty list of strings")
+    result["beneficiaries"] = [person.strip() for person in beneficiaries]
+    responsible = canon.resolve_human(_text(raw.get("responsible")))
+    if not responsible:
+        raise ValueError("responsible must resolve to a unique human Member in this canon")
+    result["responsible"] = responsible
+    for field in ("products", "documents"):
+        refs = raw.get(field, [])
+        if not isinstance(refs, list):
+            raise ValueError("%s must be a list of typed references" % field)
+        result[field] = []
+        for item in refs:
+            if not isinstance(item, dict) or set(item) - {"type", "ref", "revision"} or (
+                    not _text(item.get("type")) or not _text(item.get("ref"))
+                    or ("revision" in item and not _text(item["revision"]))):
+                raise ValueError("%s expects {type, ref, revision?}" % field)
+            result[field].append({name: value.strip() for name, value in item.items()})
+    for field in ("related_projects", "predecessors"):
+        refs = raw.get(field, [])
+        if not isinstance(refs, list):
+            raise ValueError("%s must be a list of project identifiers" % field)
+        result[field] = []
+        for item in refs:
+            pinned = field == "predecessors" and isinstance(item, dict)
+            if pinned and set(item) != {"id", "revision"}:
+                raise ValueError("a pinned predecessor needs id and revision")
+            target = _project_key(canon, item["id"] if pinned else item)
+            if target == key:
+                raise ValueError("%s contains this Project's own identifier" % field)
+            if pinned:
+                if not _previous_card(canon, target, item["revision"]):
+                    raise ValueError("invalid predecessor revision for %s" % target)
+            elif target.startswith(canon.id + "/") and counts[target.split("/", 1)[1]] != 1:
+                raise ValueError("%s: unresolved local Project %s" % (field, target))
+            result[field].append({"id": target, "revision": item["revision"]} if pinned else target)
+    return result
+
+
+def _compile(canon):
+    counts = Counter(_text(p.data.get("id")) for p in canon.roadmap_projects)
+    definitions, findings = [], []
+    for card in canon.roadmap_projects:
+        try:
+            definition = _definition(canon, card, counts)
+        except ValueError as exc:
+            findings.append(cards.Finding(
+                "project-invalid", cards.ERROR, str(exc), path=card.path, member=card.member,
+                roadmap_project=_text(card.data.get("id")) or card.path,
+                untrusted=card.untrusted))
+        else:
+            definitions.append((card, definition))
+    return definitions, findings
+
+
+def validate(canon):
+    return _compile(canon)[1]
+
+
+def sync_accepted(tx, canon):
+    """The caller holds the canon registry lock and has verified the complete snapshot."""
+    definitions, findings = _compile(canon)
+    if findings or canon.untrusted or not canon.sources:
+        return
+    old = {row["id"]: row for row in tx.query(
+        "SELECT id, revision, definition, active FROM roadmap_projects WHERE canon=%s",
+        (canon.id,))}
+    seen = set()
+    changes = []
+    for card, definition in definitions:
+        key = definition["id"]
+        seen.add(key)
+        previous = old.get(key)
+        if not previous or not previous["active"] or previous["revision"] != card.ref:
+            changes.append((key, card.ref, definition, True))
+    sources = {s.member: s for s in canon.sources}
+    for key, previous in old.items():
+        if not previous["active"] or key in seen:
+            continue
+        _, member, path, _ = cards.split_ref(previous["revision"])
+        # If a federation member was removed, the root manifest attests the removal.
+        source = sources.get(member)
+        revision = (cards.make_ref(canon, member, path, source.commit) if source else
+                    cards.make_ref(canon, canon.sources[0].member, "federation.yaml",
+                                   canon.sources[0].commit))
+        changes.append((key, revision, previous["definition"], False))
+    for key, revision, definition, active in changes:
+        payload = json.dumps(definition, ensure_ascii=False)
+        tx.execute(
+            "INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active)"
+            " VALUES (%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT (id) DO UPDATE SET"
+            " revision=EXCLUDED.revision, definition=EXCLUDED.definition, active=EXCLUDED.active",
+            (key, canon.id, key.split("/", 1)[1], revision, payload, active))
+        tx.execute(
+            "INSERT INTO roadmap_project_revisions (project_id, revision, definition, active)"
+            " VALUES (%s,%s,%s::jsonb,%s)", (key, revision, payload, active))
+
+
+_COLUMNS = "id, canon, local_id, revision, definition, active"
+
+
+def _flatten(row):
+    return {**row["definition"], **{k: v for k, v in row.items() if k != "definition"}}
+
+
+def get_definition(db, project_id):
+    rows = db.query(f"SELECT {_COLUMNS} FROM roadmap_projects WHERE id=%s", (project_id,))
+    return _flatten(rows[0]) if rows else None
+
+
+def list_definitions(db, project_ids=None):
+    sql = f"SELECT {_COLUMNS} FROM roadmap_projects WHERE active"
+    params = ()
+    if project_ids is not None:
+        sql += " AND id IN (SELECT jsonb_array_elements_text(%s::jsonb))"
+        params = (json.dumps(list(project_ids)),)
+    return [_flatten(row) for row in db.query(sql + " ORDER BY id", params)]
+
+
+def definition_history(db, project_id):
+    return [_flatten(row) for row in db.query(
+        "SELECT revision, definition, active, recorded_at::text AS recorded_at"
+        " FROM roadmap_project_revisions WHERE project_id=%s ORDER BY ordinal", (project_id,))]

@@ -77,7 +77,7 @@ except Exception:  # pragma: no cover - dépend de l'environnement
 #: `Application` (#7866) declares an application's incident responders
 #: (`applications/*.md`), read by `ameesh responder`.
 PROFILE_TYPES = ("Agent", "Persona", "Host", "Placement", "Member", "WorkPackage",
-                 "Process", "Pipeline", "Application")
+                 "Process", "Pipeline", "Application", "Project")
 #: #7866 : une fiche Application (`applications/*.md`) porte le bloc
 #: `incident:` (répondants ordonnés, sévérités, escalade).
 APPLICATION_TYPE = "Application"
@@ -906,6 +906,8 @@ class Finding:
     pipeline: str = ""      # carte Pipeline concernée (ne bloque aucun agent)
     application: str = ""   # #7866 : fiche Application concernée (ne bloque aucun agent)
 
+    roadmap_project: str = ""
+
     def to_dict(self) -> dict:
         out = {"code": self.code, "severity": self.severity, "member": self.member,
                "path": self.path, "message": self.message}
@@ -921,6 +923,8 @@ class Finding:
             out["process"] = self.process
         if self.pipeline:
             out["pipeline"] = self.pipeline
+        if self.roadmap_project:
+            out["roadmap_project"] = self.roadmap_project
         if self.application:
             out["application"] = self.application
         if self.untrusted:
@@ -1692,6 +1696,8 @@ class Canon:
     #: récupérer (codex r3, #452).
     rev: str = ""
 
+    roadmap_projects: list[Fiche] = field(default_factory=list)
+
     # -- accès ---------------------------------------------------------------
     @property
     def state_key(self) -> str:
@@ -1901,6 +1907,8 @@ class Canon:
                                 hosts=p.hosts, host_tags=p.host_tags,
                                 credential_mode=p.credential_mode, cwd=p.cwd, **fiche(p.fiche))
                            for p in self.placements],
+            "roadmap_projects": [dict(id=p.data.get("id"), title=p.title, **fiche(p))
+                                 for p in self.roadmap_projects],
             "packages": [dict(id=w.id, title=w.title, kind=w.kind, parent=w.parent,
                               responsible=w.responsible, team=w.team, scope=w.scope,
                               status=w.status, **fiche(w.fiche))
@@ -4616,9 +4624,10 @@ class _Loader:
             text = head.decode("utf-8")
         except UnicodeDecodeError:
             text = head.decode("utf-8", "replace")
-            typed = bool(_TYPED_RE.search(text))
+            typed = _TYPED_RE.search(text)
             self.add("frontmatter-invalid", ERROR if typed else WARNING,
-                     "file is not UTF-8", **where)
+                     "file is not UTF-8", **where,
+                     **({"roadmap_project": path} if typed and typed.group(1) == "Project" else {}))
             return
         try:
             block = split_frontmatter(text)
@@ -4630,6 +4639,8 @@ class _Loader:
             # une fiche du plan illisible ne bloque aucun agent (L29)
             subject = ({"package": _package_stem(path)}
                        if typed and typed.group(1) == "WorkPackage" else {})
+            if typed and typed.group(1) == "Project":
+                subject = {"roadmap_project": path}
             if typed and typed.group(1) == PIPELINE_TYPE:
                 # L103 (#4395) : une carte Pipeline illisible ne bloque aucun agent
                 subject = {"pipeline": path}
@@ -4653,6 +4664,9 @@ class _Loader:
         fiche = Fiche(type=kind, title=title or "", member=source.member, path=path,
                       ref=make_ref(self.canon, source.member, path, version), data=data,
                       untrusted=source.mode != "git", bundle_path=bundle_path or path)
+        if kind == "Project":
+            self.canon.roadmap_projects.append(fiche)
+            return
         if not title and kind != "Placement":
             subject = {"package": _package_stem(path)} if kind == "WorkPackage" else {}
             if kind == PROCESS_TYPE:
@@ -6842,6 +6856,8 @@ def validate(canon: Canon, known_projects: Iterable[str] | None = None) -> list[
 
     # -- plan de travail (L29) ----------------------------------------------------------
     _validate_packages(canon, add)
+    from . import roadmap_projects
+    findings.extend(roadmap_projects.validate(canon))
 
     # -- règles de travail (#538) -------------------------------------------------------
     _validate_processes(canon, add)
@@ -7219,7 +7235,7 @@ def blocking(findings: Iterable[Finding]) -> Blocking:
     result = Blocking([], defaultdict(list), defaultdict(list), defaultdict(list))
     for finding in errors(findings):
         if finding.package or finding.process or finding.pipeline \
-                or finding.application:
+                or finding.application or finding.roadmap_project:
             continue
         if finding.candidate and finding.host:
             result.by_candidate[(finding.candidate, finding.host)].append(finding)
