@@ -3179,6 +3179,9 @@ class WorkItems(interface.WorkItems):
                 ou texte (psql)."""
         return self._dev.land_holder(key)
 
+    def land_holder_locked(self, key):
+        return self._dev.land_holder_locked(key)
+
     def train_read(self, key):
         return self._dev.train_read(key)
 

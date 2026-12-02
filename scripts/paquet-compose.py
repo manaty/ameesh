@@ -46,6 +46,12 @@ ce seul métadonné).
 le commit (#2443, `ameesh work packet record`) : `work show` et
 `sync-merges` retrouvent alors le paquet sans lire le manifeste. Un échec de
 la liaison ne défait pas le commit ; le message donne la commande à relancer.
+
+#9689 : la liaison n'est écrite que sous le bail vivant de la composition
+(#6563), lu dans l'environnement (`AMEESH_COMPOSITION_OWNER`,
+`AMEESH_COMPOSITION_EPOCH`) : `paquet-auto` les exporte ; à la main, tenir
+`ameesh work packet hold <porteur> --owner <unique>` ouvert jusqu'à la
+poussée et exporter ce qu'il rend.
 """
 
 from __future__ import annotations
@@ -367,7 +373,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="paragraphe de corps (répétable)")
     parser.add_argument("--record-package", type=int, default=None, metavar="LOT",
                         help="après le commit, enregistrer la liaison au lot "
-                             "porteur en base (#2443 : ameesh work packet record LOT)")
+                             "porteur en base (#2443 : ameesh work packet record LOT ; "
+                             "sous bail, #9689)")
     parser.add_argument("--expect-pushed", default=None, metavar="SHA",
                         help="#4501 : la tête poussée que cette composition remplace "
                              "(bail du composeur), refusée à un autre composeur")
