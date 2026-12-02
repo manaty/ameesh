@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import date as calendar_date
 import re
 
+from . import agent_names
 from .storage.postgres import roadmap_project_lifecycle as store
 
 
@@ -264,6 +265,13 @@ def _changes(view, operation, data, revision, definition, reason):
     raise LifecycleError("unknown project operation %s" % operation)
 
 
+def _same_agent(db, recorded, actor):
+    """#9655 : the journal keeps the spelling of its time; a rename keeps the author."""
+    return recorded == actor or (
+        agent_names.resolve(recorded, db=db, operation="roadmap.project.replay")
+        == agent_names.resolve(actor, db=db, operation="roadmap.project.replay"))
+
+
 def apply(db, project_id, *, actor, revision, expected_version, decision_id, operation, data,
           source, reason=None):
     """Append one decision, or return the original receipt on identical retry."""
@@ -285,7 +293,9 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         events = store.history(tx, project_id)
         for event in events:
             if event["decision_id"] == decision_id:
-                if any(event[key] != value for key, value in decision.items()):
+                if (not _same_agent(tx, event["actor"], actor)
+                        or any(event[key] != value for key, value in decision.items()
+                               if key != "actor")):
                     raise LifecycleError("decision ID already used for a different request")
                 return event
         if not project["active"] or revision != project["revision"]:
