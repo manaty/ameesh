@@ -61,6 +61,23 @@ class ProjectLinksTest(PgTestCase):
         self.assertEqual(self.db.query("SELECT team, state, assignee FROM work_items WHERE id = %s", (child,)),
                          [{"team": "field", "state": "intake", "assignee": None}])
 
+    def test_epic_and_child_package_preserve_paths_and_independent_roles(self):
+        self.package("routes", "epic")
+        self.package("solver", "lot", "routes")
+        child = self.lot("Compute tours", "solver")
+        self.change("package", "routes", 0, "epic")
+        self.change("package", "solver", 1, "child")
+        self.change("lot", child, 2, "access", relation="prerequisite")
+        view = links.project_work(self.db, "acme/routing")
+        self.assertEqual([lot["id"] for lot in view["lots"]], [child])
+        self.assertCountEqual([path["packages"] for path in view["lots"][0]["paths"]],
+                              [["routes", "solver"], ["solver"]])
+        self.assertEqual([lot["id"] for lot in view["prerequisites"]], [child])
+        self.change("lot", child, 3, "remove-access", action="detach", relation="prerequisite")
+        after = links.project_work(self.db, "acme/routing")
+        self.assertEqual(after["lots"], view["lots"])
+        self.assertEqual(after["prerequisites"], [])
+
     def test_receipts_conflicts_and_rollback(self):
         lot = self.lot("First")
         first = self.change("lot", lot, 0, "attach-1")
@@ -81,7 +98,7 @@ class ProjectLinksTest(PgTestCase):
 
     def test_empty_package_and_reassignment_to_another_canon(self):
         self.package("routes", "epic")
-        self.change("package", "routes", 0, "a")
+        receipt = self.change("package", "routes", 0, "a")
         before = links.project_work(self.db, "acme/routing")
         self.assertEqual(len(before["links"]), 1)
         self.assertEqual(before["lots"], [])
@@ -90,6 +107,32 @@ class ProjectLinksTest(PgTestCase):
         lot = self.lot("Unrelated", "routes")
         self.assertEqual(links.project_work(self.db, "acme/routing")["lots"], [])
         self.assertEqual(links.affected_projects(self.db, lot), [])
+        self.assertEqual(links.link_history(self.db, "acme/routing"), [receipt])
+        self.assertEqual(self.change("package", "routes", 0, "a"), receipt)
+        detached = self.change("package", "routes", 1, "d", action="detach")
+        self.assertEqual(links.link_history(self.db, "acme/routing"), [receipt, detached])
+        self.assertEqual(self.change("package", "routes", 1, "d", action="detach"), detached)
+        storage.of(self.db).packages.retire(["routes"])
+        self.package("routes", "epic")
+        self.assertEqual(links.project_work(self.db, "acme/routing")["links"], [])
+
+    def test_detach_distinguishes_open_attachments_after_reassignment(self):
+        self.package("routes", "epic")
+        self.change("package", "routes", 0, "attach-acme")
+        storage.of(self.db).packages.retire(["routes"])
+        self.package("routes", "epic", canon="other")
+        self.change("package", "routes", 1, "attach-other")
+        storage.of(self.db).packages.retire(["routes"])
+        self.package("routes", "epic", canon="third")
+        with self.assertRaisesRegex(links.LinkError, "ambiguous"):
+            self.change("package", "routes", 2, "detach", action="detach")
+        storage.of(self.db).packages.retire(["routes"])
+        self.package("routes", "epic", canon="other")
+        self.change("package", "routes", 2, "detach", action="detach")
+        self.assertEqual(links.project_work(self.db, "acme/routing")["links"], [])
+        storage.of(self.db).packages.retire(["routes"])
+        self.package("routes", "epic")
+        self.assertEqual(len(links.project_work(self.db, "acme/routing")["links"]), 1)
 
     def test_reordering_default_canon_preserves_the_attachment(self):
         self.db.execute("INSERT INTO canon_state (host, canon, canon_id, status)"
@@ -128,6 +171,10 @@ class ProjectLinksTest(PgTestCase):
         self.change("lot", seen, 0, "public")
         self.change("lot", hidden, 1, "private")
         self.change("lot", seen, 0, "other-project", project_id="acme/inspection")
+        self.package("private-epic", "epic")
+        self.change("package", "private-epic", 2, "hidden-package")
+        storage.of(self.db).packages.retire(["private-epic"])
+        self.package("private-epic", "epic", canon="other")
         # PostgreSQL roles are cluster-wide: create the disposable reader in
         # the same transaction as its policies and roll back the entire fixture.
         role = self.schema + "_reader"
@@ -142,6 +189,8 @@ class ProjectLinksTest(PgTestCase):
             tx.execute("CREATE POLICY visible_projects ON roadmap_projects USING (local_id='routing')")
             tx.execute("ALTER TABLE work_items ENABLE ROW LEVEL SECURITY")
             tx.execute("CREATE POLICY visible_lots ON work_items USING (title='Visible')")
+            tx.execute("ALTER TABLE work_packages ENABLE ROW LEVEL SECURITY")
+            tx.execute("CREATE POLICY visible_packages ON work_packages USING (canon='acme')")
             tx.execute(f'SET LOCAL ROLE "{role}"')
             self.assertEqual([r["project_id"] for r in links.affected_projects(tx, seen)], ["acme/routing"])
             self.assertEqual(links.affected_projects(tx, hidden), [])
