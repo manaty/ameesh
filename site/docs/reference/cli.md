@@ -444,8 +444,8 @@ ameesh service install|uninstall|status [--agent A]… [--no-runner] [--no-notif
 | `notify --take-idle` | auto-take from the improvement backlog: wakeable agent idle without a lot for S seconds (default 1800; 0 disables; L119) |
 | `notify --take-max-per-hour` | auto-takes per sliding hour, whole mesh (default 2) |
 | `notify --test` | a test message on each channel of that human (exit 0 if all pass, 1 otherwise, 2 without a channel) |
-| `notify --hold-file` | maintenance hold file (else `AMEESH_NOTIFY_HOLD_FILE`): while it is set, no pass touches the database, the process stays alive and its local liveness state stays fresh; `{"frozen": false}` lifts it (#9677) |
-| `notify --probe` | read-only local liveness state: `delivering`, `held` or `dead`; exit 0 when alive, 1 when dead (#9677) |
+| `notify --hold-file` | maintenance hold file (else `AMEESH_NOTIFY_HOLD_FILE`): while it is set, no pass (local console included) touches the database, the long-running service stays alive and keeps its dedicated liveness proof fresh; `--once`/`--dry-run` never write it; `{"frozen": false}` lifts it (#9677) |
+| `notify --probe` | read-only liveness proof of the long-running service: `running`, `held` or `dead`; exit 0 when alive, 1 when dead (#9677) |
 | `restart --wait` | wait up to S seconds for the runner to apply the request |
 | `adopt --account` | look for the session file under this declared account only |
 | `adopt --force` | adopt even if a process still holds the session (warning in stderr and in the thread) |
