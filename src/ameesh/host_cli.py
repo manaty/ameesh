@@ -233,7 +233,7 @@ def cmd_list(cfg: Config, db, args) -> int:
 
 
 def cmd_release_check(cfg: Config, db, args) -> int:
-    """#7874 : aucun lot ouvert assigné à un agent placé sur l'hôte cible."""
+    """#7874 : aucun lot d'agent placé sur l'hôte cible ne doit de geste à son auteur (#9696)."""
     from . import host_release, storage
     store = storage.of(db)
     result = host_release.release_check(
