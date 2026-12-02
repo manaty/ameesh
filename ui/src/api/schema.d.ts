@@ -657,6 +657,14 @@ export interface components {
                     receipt: {
                         epoch: number;
                         job: Record<string, never>;
+                        relay: {
+                            /** @enum {unknown} */
+                            harness: "codex" | "deepseek";
+                            /** @enum {unknown} */
+                            protocol: "messages" | "responses";
+                            /** @enum {unknown} */
+                            tier: "plan" | "deepseek" | "api_key";
+                        } | null;
                         replayed: boolean;
                         result_id: string;
                         result_sha256: string;
@@ -810,6 +818,14 @@ export interface components {
                     receipt: {
                         epoch: number;
                         job: Record<string, never>;
+                        relay: {
+                            /** @enum {unknown} */
+                            harness: "codex" | "deepseek";
+                            /** @enum {unknown} */
+                            protocol: "messages" | "responses";
+                            /** @enum {unknown} */
+                            tier: "plan" | "deepseek" | "api_key";
+                        } | null;
                         replayed: boolean;
                         result_id: string;
                         result_sha256: string;
@@ -916,6 +932,14 @@ export interface components {
                     receipt: {
                         epoch: number;
                         job: Record<string, never>;
+                        relay: {
+                            /** @enum {unknown} */
+                            harness: "codex" | "deepseek";
+                            /** @enum {unknown} */
+                            protocol: "messages" | "responses";
+                            /** @enum {unknown} */
+                            tier: "plan" | "deepseek" | "api_key";
+                        } | null;
                         replayed: boolean;
                         result_id: string;
                         result_sha256: string;
@@ -1164,6 +1188,14 @@ export interface components {
             receipt: {
                 epoch: number;
                 job: Record<string, never>;
+                relay: {
+                    /** @enum {unknown} */
+                    harness: "codex" | "deepseek";
+                    /** @enum {unknown} */
+                    protocol: "messages" | "responses";
+                    /** @enum {unknown} */
+                    tier: "plan" | "deepseek" | "api_key";
+                } | null;
                 replayed: boolean;
                 result_id: string;
                 result_sha256: string;
@@ -1222,6 +1254,14 @@ export interface components {
                 receipt: {
                     epoch: number;
                     job: Record<string, never>;
+                    relay: {
+                        /** @enum {unknown} */
+                        harness: "codex" | "deepseek";
+                        /** @enum {unknown} */
+                        protocol: "messages" | "responses";
+                        /** @enum {unknown} */
+                        tier: "plan" | "deepseek" | "api_key";
+                    } | null;
                     replayed: boolean;
                     result_id: string;
                     result_sha256: string;
@@ -1387,6 +1427,14 @@ export interface components {
                 receipt: {
                     epoch: number;
                     job: Record<string, never>;
+                    relay: {
+                        /** @enum {unknown} */
+                        harness: "codex" | "deepseek";
+                        /** @enum {unknown} */
+                        protocol: "messages" | "responses";
+                        /** @enum {unknown} */
+                        tier: "plan" | "deepseek" | "api_key";
+                    } | null;
                     replayed: boolean;
                     result_id: string;
                     result_sha256: string;
