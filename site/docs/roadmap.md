@@ -552,6 +552,7 @@ version.
 - **v1.82.0** (2026-12-01): Migrations 0621; +11 internal lots.
 - **v1.82.1** (2026-12-01): +3 internal lots.
 - **v1.83.0** (2026-12-02): Migrations 0623, 0624, 0626, 0628; +13 internal lots.
+- **v1.84.0** (2026-12-02): Migrations 0622, 0625, 0627, 0629; +16 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
