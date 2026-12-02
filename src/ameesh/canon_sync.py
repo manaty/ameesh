@@ -1387,6 +1387,8 @@ def _sync_locked(lock: receipts.RegistryLock, canon: Canon, trusted_ref: str,
         source_commits={s.member: s.commit for s in canon.sources}, canon=key)
     if not partial:
         project_modules.sync(tx, canon)
+        from . import roadmap_projects
+        roadmap_projects.sync_accepted(tx, canon)
     _record(tx, last, canon, branch, trust, host, result, key)
     return AuthenticatorSync(AUTH_SYNCED, "", result, partial, trust=trust, branch=branch,
                              notes=notes, canon=key)
