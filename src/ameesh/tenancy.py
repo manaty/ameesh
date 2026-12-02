@@ -28,6 +28,7 @@ configuration ; l'isolation SQL par rôle est un travail distinct (0033/L155).
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -61,6 +62,14 @@ POD_UID_SPAN = 1000
 #: dépôt cloné par l'init du superviseur, lu par le tenant sous SON UID.
 POD_CANON = "/var/lib/ameesh/canon"
 POD_CANON_REPO = POD_CANON + "/repo"
+#: #9676 : ressources par défaut du conteneur d'un tenant dans un pod partagé
+#: (les valeurs d'avant le réglage). Le chart peut les remplacer par
+#: `resources.tenant` dans `host.yaml` ; `pod_plan()` garde ces valeurs quand
+#: aucun réglage n'est fourni.
+POD_TENANT_RESOURCES = {
+    "requests": {"cpu": "250m", "memory": "512Mi"},
+    "limits": {"cpu": "2", "memory": "2Gi"},
+}
 #: #7697 : plage d'UID des enfants portés par un pod (jamais l'UID du parent) ;
 #: un enfant a un UID neuf, stable pour la vie de son pod.
 POD_CHILD_UID_BASE = 30000
@@ -169,7 +178,8 @@ def _pod_slug(tenant: str) -> str:
 
 def pod_plan(host: str, tenant: str, *, uid: int | None = None,
              image: str = "ameesh-runner",
-             storage_size: str = "20Gi") -> dict:
+             storage_size: str = "20Gi",
+             resources: Mapping | None = None) -> dict:
     """#7694 (design 7633 §3.1, §6.2) : fragment de chart d'un tenant de pod.
 
     Rend un plan de **données** — conteneur, volume, ConfigMap `passwd`/`group`,
@@ -180,8 +190,18 @@ def pod_plan(host: str, tenant: str, *, uid: int | None = None,
     Le GID est **le même pour tous les tenants** (`POD_FS_GROUP`, mode A) : un
     `fsGroup` par tenant est refusé par construction (N de #7659), et le plan
     ne monte jamais le volume d'un autre tenant.
+
+    `resources` (#9676) remplace les `requests`/`limits` du conteneur ; le
+    chart les règle par `resources.tenant` dans `host.yaml`. Sans réglage,
+    `POD_TENANT_RESOURCES` garde les valeurs d'origine.
     """
     tenant = check_tenant(tenant)
+    if resources is None:
+        resources = POD_TENANT_RESOURCES
+    elif not isinstance(resources, Mapping):
+        raise TenancyError("tenant-resources-invalid",
+                           "resources must be a mapping")
+    resources = copy.deepcopy(dict(resources))
     host = (host or "").strip()
     if not host:
         raise TenancyError("tenant-host-missing", "a pod host name is required")
@@ -278,10 +298,7 @@ def pod_plan(host: str, tenant: str, *, uid: int | None = None,
                 "capabilities": {"drop": ["ALL"]},
                 "seccompProfile": {"type": "RuntimeDefault"},
             },
-            "resources": {
-                "requests": {"cpu": "250m", "memory": "512Mi"},
-                "limits": {"cpu": "2", "memory": "2Gi"},
-            },
+            "resources": resources,
         },
         "volumes": {
             "home": {

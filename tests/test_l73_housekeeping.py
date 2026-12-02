@@ -861,6 +861,11 @@ class MenageDbTest(PgTestCase):
         self.addCleanup(patcher.stop)
         self.cfgl = _Cfg(self.state)
         self.cfgl.host = self.cfg.host
+        # These fixtures use local bare repositories, not GitHub origins.
+        # Individual origin-proof tests override this witness where needed.
+        patcher = mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _lot(self, title="lot") -> int:
         return int(work.add(self.db, title=title, app="ameesh")["id"])
@@ -2170,7 +2175,14 @@ class MenageDbTest(PgTestCase):
         self.assertIn("pushed but not merged", rows[0]["detail"])
         _git("merge", "-q", "--ff-only", "jeune", cwd=main)
         _git("push", "-q", "origin", "main", cwd=main)
-        menage.run_pass(self.cfgl, self.db, pol, host="pc", actor="t", now=plus_tard)
+        with mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=False):
+            refused = menage.run_pass(self.cfgl, self.db, pol, host="pc", actor="t", now=plus_tard)
+        self.assertTrue(os.path.exists(jeune))
+        self.assertTrue(any("origin no longer proves HEAD" in row.get("detail", "")
+                            for row in refused["plan"] if row.get("path") == jeune))
+        # This fixture uses a local origin; model an off-host proof.
+        with mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=True):
+            menage.run_pass(self.cfgl, self.db, pol, host="pc", actor="t", now=plus_tard)
         self.assertFalse(os.path.exists(jeune))
         # le dossier de travail d'un agent (ou un dossier qui le contient) : gardé
         parent = self._suivi(main, "parent", fini)

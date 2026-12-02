@@ -6427,7 +6427,9 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     #3513 : `admitted_heads` sont les gels des membres déjà admis par la
     porte du même véhicule. Leurs commits sont écartés de la plage courante
     et des gels antérieurs, comme ceux de la cible ; aucun autre tiers
-    ne bénéficie de cette exclusion. #4478 : les têtes gelées des parents
+    ne bénéficie de cette exclusion, sauf #9669 : le `main` que le paquet du
+    train synchronise mécaniquement (#2727), publié et déjà relu sous ses
+    propres lots ou sa release. #4478 : les têtes gelées des parents
     d'empilement (`stacked_parent_heads`) sont la même borne pour un lot
     empilé. Une lecture Git impossible ne retire rien.
     Une portée est un gel (texte) ou la portée de `provenance_scope` (dict,
@@ -6971,13 +6973,16 @@ def authors(db, item: Mapping, milestone: Optional[Mapping],
             reference_families: Optional[Mapping] = None, provider=None,
             strict: bool = False, trace: bool = False,
             base: str = "", head: str = "", target: str = "",
-            recover=None) -> tuple[list, list]:
-    """`(auteurs, inconnus)` — la lecture partagée, sans les correcteurs."""
+            recover=None, admitted_heads=()) -> tuple[list, list]:
+    """`(auteurs, inconnus)` — la lecture partagée, sans les correcteurs.
+
+    #9669 : `admitted_heads` est transmis à `reading` (le train y passe le
+    `main` que son paquet synchronise mécaniquement)."""
     authors_, unknown, _correctors = reading(
         db, item, milestone, commits, repo, families, reference=reference,
         reference_families=reference_families, provider=provider,
         strict=strict, trace=trace, base=base, head=head, target=target,
-        recover=recover)
+        recover=recover, admitted_heads=admitted_heads)
     return authors_, unknown
 
 

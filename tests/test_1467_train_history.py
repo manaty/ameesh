@@ -366,6 +366,78 @@ class RecordedHistoryTest(HistoryFixture, PgTestCase):
         self.assertIn(third[:12], unknown)
         self.assertNotIn("third", {row["name"] for row in authors})
 
+    def released_companion(self):
+        """#9669 : un lot compagnon basé sur une release fraîche de `main`.
+
+        `main` porte un commit du robot de release (sans reçu ni agent) que la
+        cible du train n'a pas encore ; le lot écrit ses notes par-dessus."""
+        self.git("checkout", "-q", "-B", "mainline", self.base)
+        release = self.commit("release cutoff", actor="ameesh-release",
+                              path="release.txt")
+        notes = self.commit("release notes", actor="author", path="notes.md")
+        self.receipt_commit(notes, "author", "deepseek")
+        frozen = self.freeze(notes)
+        self.verdict(notes, "r1", "claude")
+        self.verdict(notes, "r2", "codex")
+        self.git("checkout", "-q", "-B", "fixture", self.head)
+        entry = dict(self.entry, frozen_id=frozen["id"], frozen_sha=notes)
+        return release, entry
+
+    def synced_history(self, sync):
+        return train_history.Recorded(
+            self.db, self.repo, provider=review_provenance,
+            review_rules=types.SimpleNamespace(
+                families=("claude", "codex", "deepseek")),
+            sync=sync)
+
+    def test_main_sync_commits_are_not_the_companion_lot_authors(self):
+        """#9669 : sans la synchro `main` du paquet, le commit de release est un
+        tiers inconnu et le lot reste différé à chaque créneau ; avec elle, il
+        n'est plus lu comme un auteur du lot (il entre par la synchro #2727)."""
+        release, entry = self.released_companion()
+        with self.assertRaisesRegex(train.TrainError,
+                                    "unknown historical author for commit %s"
+                                    % release[:12]):
+            self.qualify(entry=entry)
+        bases = []
+
+        def sync(base):
+            bases.append(base)
+            return {"ref": "main", "sha": release}
+        self.history = self.synced_history(sync)
+        proof = self.qualify(entry=entry)
+        self.assertEqual(bases, [self.base])
+        self.assertTrue(proof["reviews"]["gate"]["ok"], proof["reviews"]["gate"])
+        self.assertEqual({row["name"] for row in proof["reviews"]["authors"]},
+                         {"author"})
+
+    def test_main_sync_excuses_only_main_commits(self):
+        """#9669 : un tiers sans reçu hors de `main` reste refusé."""
+        release, entry = self.released_companion()
+        self.git("checkout", "-q", "-B", "mainline", entry["frozen_sha"])
+        third = self.commit("third party work", actor="third")
+        frozen = self.freeze(third)
+        self.git("checkout", "-q", "-B", "fixture", self.head)
+        self.history = self.synced_history(lambda base: {"ref": "main", "sha": release})
+        with self.assertRaisesRegex(train.TrainError,
+                                    "unknown historical author for commit %s"
+                                    % third[:12]):
+            self.qualify(entry=dict(entry, frozen_id=frozen["id"], frozen_sha=third))
+
+    def test_no_main_sync_keeps_the_target_reading(self):
+        _release, entry = self.released_companion()
+        self.history = self.synced_history(lambda base: None)
+        with self.assertRaisesRegex(train.TrainError, "unknown historical author"):
+            self.qualify(entry=entry)
+
+    def test_an_unreadable_main_sync_is_a_named_refusal(self):
+        _release, entry = self.released_companion()
+        for sync in ({"ref": "develop", "sha": self.base}, {"ref": "main", "sha": "abc"},
+                     {"ref": "main", "sha": "0" * 40}):
+            self.history = self.synced_history(lambda base, sync=sync: sync)
+            with self.assertRaisesRegex(train.TrainError, "main sync"):
+                self.qualify(entry=entry)
+
     def test_new_freeze_same_head_invalidates_old_queue_generation(self):
         self.freeze(self.head)
         with self.assertRaisesRegex(train.TrainError, "latest exact freeze"):

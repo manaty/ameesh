@@ -1527,6 +1527,7 @@ class BriefDeLotTest(_Base):
                 worker._lot_brief(str(a), "999", {"parked": None})
             consigne = brief.call_args.kwargs["consigne"]
             self.assertNotIn("is put aside and will be resumed", consigne)
+            self.assertIn("under $TMPDIR or inside the registered lot worktree", consigne)
             self.assertIn("no session of lot #999 was put aside", consigne)
             self.assertNotIn("it is finished or no longer assigned", consigne)
             with mock.patch.object(reprise, "lot_brief", return_value="brief") as brief:

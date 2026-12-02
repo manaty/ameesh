@@ -771,7 +771,8 @@ class OrphanGuardsTest(unittest.TestCase):
                     store = SimpleNamespace(work=SimpleNamespace(get=lookup),
                         housekeeping=SimpleNamespace(worktrees=mock.Mock(return_value=[row])))
                     git = dict(exists=True, clean=True, pushed=True, integrated=False,
-                               locked=False, submodules="", gitdir="", reason="not integrated")
+                               locked=False, submodules="", gitdir="", reason="not integrated",
+                               head="a" * 40)
                     if label == "other-unpushed-equivalent":
                         # git cherry / a squash can prove equivalent content
                         # on main while the original HEAD is still unpushed.
@@ -795,14 +796,11 @@ class OrphanGuardsTest(unittest.TestCase):
                     self.assertIsNone(store.housekeeping.worktrees.call_args.kwargs["limit"])
                     # #2174: another agent's ENDED lot follows the orphan
                     # rule; its open, unknown or unreadable lot proves nothing.
-                    # #4442: a foreign copy whose content is already on main
-                    # (`integrated`, even with a local HEAD not pushed) is no
-                    # longer pinned by the early foreign guard — the direct
-                    # removal applies like for an own copy.
+                    # An equivalent but unpushed HEAD still needs an off-host
+                    # archive: equivalent content does not preserve commits.
                     self.assertEqual(plan[0]["action"] == "retrait",
                                      label in ("orphan", "own-closed", "other-closed",
-                                               "other-closed-candidates", "other-merged-kept",
-                                               "other-unpushed-equivalent"), plan)
+                                               "other-closed-candidates", "other-merged-kept"), plan)
                     if recent:
                         outcome, freed, reason, built = menage._remove_kept_worktree(
                             path, root, "", artifacts=None, allow=(),
@@ -832,6 +830,36 @@ class _Store:
 
 
 class MergedKeptTest(_Repo):
+    def test_tracked_build_output_stays_until_worktree_checks_pass(self):
+        for scenario in ("dirty", "clean", "archive-refused", "git-unreadable"):
+            with self.subTest(scenario=scenario):
+                wt = self.add_worktree("tracked-%s" % scenario)
+                artifact = os.path.join(wt, "node_modules", "tracked.js")
+                _write(artifact, text="committed\n")
+                _git("add", "-f", "node_modules/tracked.js", cwd=wt)
+                _git("commit", "-q", "-m", "tracked artifact", cwd=wt)
+                _git("push", "-q", "origin", "HEAD", cwd=wt)
+                if scenario == "dirty":
+                    _write(artifact, text="unsaved change\n")
+                state = menage.worktree_state(wt)
+                real_tracked = ba.tracked
+                with mock.patch.object(ba, "tracked", side_effect=(
+                        lambda *a, **kw: "git ls-files failed" if scenario == "git-unreadable"
+                        else real_tracked(*a, **kw))):
+                    outcome, _, _, built = menage._remove_kept_worktree(
+                        wt, self.main, state["gitdir"], artifacts=None, allow=(),
+                        lock_path=os.path.join(self.base, "state", "artifacts.lock"),
+                        journal_path=self.journal_path,
+                        archive=(lambda: "archive refused") if scenario == "archive-refused" else None)
+                self.assertEqual(outcome, "removed" if scenario == "clean" else "garde")
+                self.assertEqual(built, [])
+                if scenario != "clean":
+                    with open(artifact) as source:
+                        self.assertEqual(source.read(), "unsaved change\n" if scenario == "dirty"
+                                         else "committed\n")
+                else:
+                    self.assertFalse(os.path.exists(wt))
+
     def row(self, path, *, checked_ago, detail=None, lot="7"):
         st = menage.worktree_state(path)
         # #2180: `repo` porte le common dir du dépôt (comme les lignes écrites
@@ -846,10 +874,12 @@ class MergedKeptTest(_Repo):
                 menage.kept_detail("lot #%s merged" % lot, st)}
 
     def run_pass(self, rows, lots, *, dry_run=False, allow=()):
+        from ameesh import housekeeping_archive
         store = _Store(rows, lots)
         _age(rows[0]["path"], 2 * 3600)
         with mock.patch.object(menage.storage, "of", return_value=store), \
-                mock.patch.object(menage, "worktree_holders", return_value=(False, "")):
+                mock.patch.object(menage, "worktree_holders", return_value=(False, "")), \
+                mock.patch.object(housekeeping_archive, "head_on_origin", return_value=True):
             entries, plan = menage._worktree_pass(
                 None, "pc", dry_run=dry_run, protected=set(),
                 now=time.time(), allow=allow,
