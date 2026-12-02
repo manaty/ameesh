@@ -492,6 +492,11 @@ FERMEES = {
 #: L232b (0417) : l'état interne du contrôleur de release reste hors contrat,
 #: sauf `host_release_fences.host`, lu par `ameesh_host_gate_state` (l.314).
 HORS_CONTRAT = {
+    # #9653 (0624) : les définitions de projets et leur historique sont lus
+    # par le portefeuille ; le rôle de supervision n'en consomme aucune colonne.
+    "roadmap_projects": {"id", "canon", "local_id", "revision", "definition", "active"},
+    "roadmap_project_revisions": {"ordinal", "project_id", "revision", "definition",
+                                  "active", "recorded_at"},
     # #8553 (0619) : baux des jobs invités et marqueur « drain en attente »,
     # état interne du client offload et du drain ; aucun GRANT ajouté.
     # #9585 (0620) : `reason` porte le motif du différé, lu par `host status`.
@@ -506,6 +511,9 @@ HORS_CONTRAT = {
     # #7761 : curseurs et corrélations internes, fermés au superviseur.
     "pre_act_audit_cursors": {"project", "repo", "workflow", "activated_at", "scanned_through"},
     "pre_act_audit_runs": {"repo", "run_id", "attempt", "workflow", "pregeste_id", "reason"},
+    # #9657 (0625) : décisions et preuves de livraison conservées pour les clients du projet.
+    "roadmap_project_events": {"project_id", "version", "decision_id", "at", "decision",
+                               "before_value", "after_value"},
     # #7565 (0583): narrow bureau catch-up views, closed to both supervisor
     # roles. Decision proofs include signature material; no GRANT added.
     "ameesh_staging_attestations": {"id", "type", "object", "project", "data",
@@ -516,6 +524,11 @@ HORS_CONTRAT = {
         "expires_at", "consumed_at", "consumed_by", "unconsumed", "unexpired",
         "key_known", "key_live", "key_matches", "key_is_owner"},
     "host_release_operations": {"operation", "host", "manifest_digest", "created_at"},
+    # #9654 (0626) : les liens aux travaux et leurs décisions, comme
+    # work_item_links, restent internes et fermés aux deux rôles superviseur.
+    "roadmap_project_link_events": {
+        "project_id", "version", "request_id", "revision", "action", "relation",
+        "lot_id", "package_id", "package_canon", "actor", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",
                                     "completed_at"},
@@ -525,6 +538,12 @@ HORS_CONTRAT = {
     "integration_train_requalifications": {
         "id", "project", "pin", "gate", "reviews", "lot", "requester",
         "requested_at", "state", "resolved_at", "resolved_by", "error"},
+    # #9655 (0627) : la sélection, les droits de lecture et d'édition et le
+    # journal de l'ordre partagé sont propres aux membres de chaque portefeuille.
+    "roadmap_portfolios": {"name", "project_ids", "readers", "editors", "version",
+                           "created_by", "created_at"},
+    "roadmap_portfolio_moves": {"name", "version", "decision_id", "actor", "project",
+                                "before_project", "recorded_at"},
     # #9569 : dernier relevé sain de la file et gel de la création. État
     # interne de la porte de création, lu par les passes de découpage, la
     # veille GitHub et `ameesh work creation-gate` ; fermé aux deux rôles
