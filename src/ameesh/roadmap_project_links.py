@@ -65,9 +65,15 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         if not targets or (action == "attach" and not targets[0]["present"]):
             raise LinkError("target unavailable")
         canon = targets[0]["canon"]
-        attached = store.last_action(tx, project_id, relation, lot_id, package_id, canon) == "attach"
-        if (action == "attach") == attached:
-            raise LinkError("link already attached" if attached else "link is absent")
+        attached = store.attached_canons(tx, project_id, relation, lot_id, package_id)
+        if action == "attach" and canon in attached:
+            raise LinkError("link already attached")
+        if action == "detach" and canon not in attached:
+            if not attached:
+                raise LinkError("link is absent")
+            if len(attached) > 1:
+                raise LinkError("ambiguous attachment across former package canons")
+            canon = attached[0]
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor)
 
@@ -80,7 +86,11 @@ def _path(row):
 
 
 def project_work(db, project_id):
-    """List each execution lot once per role, preserving every attachment path."""
+    """List a lot once in each role it holds, preserving every attachment path.
+
+    A lot can contribute to the project and also be an explicit prerequisite.
+    Detaching one relation leaves the other in place.
+    """
     rows = store.work_rows(db, [project_id], active_only=False)
     if not rows:
         raise LinkError("project unavailable")
