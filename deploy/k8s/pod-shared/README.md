@@ -149,6 +149,11 @@ du `ResourceQuota/…-quota`, la capacité déclarée du superviseur
 (`AMEESH_POD_CPU_CORES`, `AMEESH_POD_MEMORY_BYTES`, somme des limites des
 tenants) et le plan du tenant suivent ces réglages, pas des constantes.
 
+Les totaux comptent chaque quantité **arrondie au-dessus**, comme Kubernetes :
+CPU au millicœur (`1.1m` compte `2m`), mémoire à l'octet (`0.1Ki` compte
+`103`). Une somme juste égale à la quota passe, et un rendu accepté ne sera
+pas refusé par l'API pour un arrondi de quota.
+
 ## Quota et PDB
 
 Le chart suppose **un namespace par pod partagé** (les ConfigMap
@@ -161,8 +166,8 @@ exemple `secrets: "20"`). Un pod de débogage oublié est refusé : c'est voulu.
 
 Une quota de namespace imposée par la plateforme se déclare dans
 `quota.namespace` : le rendu est refusé quand la somme des requests ou celle
-des limites la dépasse, avec le dépassement nommé (conteneur, quantité et
-excédent). `quota.namespace.cpu`/`memory` plafonnent les deux sommes ;
+des limites la dépasse, avec le dépassement nommé (champ `requests`/`limits`,
+quantité et excédent). `quota.namespace.cpu`/`memory` plafonnent les deux sommes ;
 `quota.namespace.requests`/`limits` (mêmes clés `cpu`/`memory`) donnent un
 plafond distinct et priment sur la forme courte. Sans `quota.namespace`,
 aucun contrôle n'est fait.

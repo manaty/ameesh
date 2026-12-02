@@ -184,6 +184,97 @@ class PodResourcesTest(unittest.TestCase):
         self.assertEqual(quota["limits.cpu"], "3350m")
         self.assertEqual(quota["limits.memory"], "3968Mi")
 
+    def test_millicores_fractionnaires_comptes_comme_kubernetes(self):
+        """1.1m vaut 2m pour l'API : quatre rôles et deux tenants = 10m."""
+        overrides = {
+            role: {"requests": {"cpu": "0.5m"},
+                   "limits": {"cpu": "1.1m"}}
+            for role in ("tenant", "supervisor", "canon-init", "canon-fetch")
+        }
+
+        def refused(config):
+            config["resources"] = copy.deepcopy(overrides)
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"cpu": "6m"}}}
+
+        with self.assertRaises(self.render.RenderError) as caught:
+            self.load_variant(refused)
+        self.assertIn("limits.cpu 10m > 6m", str(caught.exception))
+
+        def accepted(config):
+            config["resources"] = copy.deepcopy(overrides)
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"cpu": "10m"}}}
+
+        config = self.load_variant(accepted)
+        docs = self.render.render_all(config)
+        self.assertEqual(self.quota(config)["limits.cpu"], "10m")
+        env = {item["name"]: item.get("value")
+               for item in self.container("supervisor", docs)["env"]}
+        # Deux tenants à 1.1m = 2 × 2m, pas 2.2m.
+        self.assertEqual(env["AMEESH_POD_CPU_CORES"], "0.004")
+
+    def test_egalite_au_plafond_sans_flottants(self):
+        """1.1 + 2.197 + 3 × 0.001 = 3.3000000000000003 en flottant.
+
+        La somme exacte vaut 3300m et doit passer l'égalité au plafond ;
+        l'ancien calcul flottant la refusait.
+        """
+
+        def mutate(config):
+            config["resources"] = {
+                "supervisor": {"requests": {"cpu": "0.001"},
+                               "limits": {"cpu": "1.1"}},
+                "canon-init": {"requests": {"cpu": "0.001"},
+                               "limits": {"cpu": "2.197"}},
+                "canon-fetch": {"requests": {"cpu": "0.001"},
+                                "limits": {"cpu": "0.001"}},
+                "tenant": {"requests": {"cpu": "0.001"},
+                           "limits": {"cpu": "0.001"}},
+            }
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"cpu": "3.3"}}}
+
+        config = self.load_variant(mutate)
+        self.assertEqual(self.quota(config)["limits.cpu"], "3300m")
+
+    def test_memoire_fractionnaire_comptee_en_octets(self):
+        """0.1Ki vaut 103 octets pour l'API (102.4 arrondi au-dessus)."""
+        overrides = {
+            role: {"requests": {"memory": "0.1Ki"},
+                   "limits": {"memory": "0.1Ki"}}
+            for role in ("tenant", "supervisor", "canon-init", "canon-fetch")
+        }
+
+        def refused(config):
+            config["resources"] = copy.deepcopy(overrides)
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"memory": "514"}}}
+
+        with self.assertRaises(self.render.RenderError) as caught:
+            self.load_variant(refused)
+        self.assertIn("limits.memory 515 > 514", str(caught.exception))
+
+        def accepted(config):
+            config["resources"] = copy.deepcopy(overrides)
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"memory": "515"}}}
+
+        config = self.load_variant(accepted)
+        quota = self.quota(config)
+        # Cinq conteneurs (superviseur, init, sidecar, deux tenants).
+        self.assertEqual(quota["requests.memory"], "515")
+        self.assertEqual(quota["limits.memory"], "515")
+
+    def test_arrondis_k8s_des_quantites(self):
+        self.assertEqual(self.render._cpu_millicores("1.1m"), 2)
+        self.assertEqual(self.render._cpu_millicores("1m"), 1)
+        self.assertEqual(self.render._cpu_millicores("0.0001"), 1)
+        self.assertEqual(self.render._memory_accounted("0.1Ki"), 103)
+        self.assertEqual(self.render._memory_accounted("0.0001Mi"), 105)
+        with self.assertRaises(self.render.RenderError):
+            self.render._cpu_fraction("1/2")
+
     # -- quota du namespace ---------------------------------------------
     def test_quota_namespace_forme_courte_refuse_et_nomme_le_depassement(self):
         def mutate(config):
@@ -258,9 +349,22 @@ class PodResourcesTest(unittest.TestCase):
             "mémoire requests au-dessus": {
                 "tenant": {"requests": {"memory": "4Gi"}}},
             "quantité illisible": {"supervisor": {"limits": {"cpu": "vite"}}},
+            "fraction non Kubernetes": {"tenant": {"limits": {"cpu": "1/2"}}},
+            # Suffixes valides seulement dans leur casse Kubernetes.
+            "mémoire milli": {"tenant": {"limits": {"memory": "500m"}}},
+            "mémoire K majuscule": {"tenant": {"limits": {"memory": "1K"}}},
+            "mémoire ki minuscule": {"tenant": {"limits": {"memory": "1ki"}}},
             "cpu infinie": {"tenant": {"limits": {"cpu": float("inf")}}},
             "mémoire infinie": {
                 "tenant": {"limits": {"memory": float("inf")}}},
+            # Exactement au-dessus, alors que l'arrondi K8s donne le même
+            # millicœur / le même octet : la comparaison doit rester exacte.
+            "millicœur requests au-dessus": {
+                "tenant": {"requests": {"cpu": "1.0m"},
+                           "limits": {"cpu": "0.9m"}}},
+            "octet requests au-dessus": {
+                "tenant": {"requests": {"memory": "1.4"},
+                           "limits": {"memory": "1.3"}}},
         }
         for label, resources in cases.items():
             with self.subTest(case=label):

@@ -33,6 +33,7 @@ import math
 import os
 import re
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 try:
@@ -95,36 +96,108 @@ def _slug(value: str) -> str:
     return slug or "tenant"
 
 
-def _memory_bytes(value) -> int:
-    """« 2Gi », « 512Mi », « 1000M », un entier : des octets."""
+#: Grammaire réduite d'une quantité CPU (cœurs ou millicœurs), sans fraction
+#: ni séparateur exotique que `Fraction` accepterait mais pas Kubernetes.
+CPU_QUANTITY_RE = re.compile(
+    r"^\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+#: Suffixes mémoire Kubernetes (casse exacte), facteurs entiers en octets.
+#: `m` (milli) et `K` (majuscule) ne sont pas des suffixes Kubernetes : ils
+#: sont refusés plutôt que confondus avec `M`/`k`.
+MEMORY_FACTORS = {
+    "": 1, "k": 1000, "M": 1000 ** 2, "G": 1000 ** 3,
+    "T": 1000 ** 4, "P": 1000 ** 5, "E": 1000 ** 6,
+    "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3,
+    "Ti": 1024 ** 4, "Pi": 1024 ** 5, "Ei": 1024 ** 6,
+}
+#: Pas d'exposant ici : une quantité Kubernetes mêle rarement les deux, et
+#: le rendu garde la valeur brute (elle doit rester acceptée par l'API).
+MEMORY_QUANTITY_RE = re.compile(
+    r"^\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|[kMGTPE]|)$")
+
+
+def _ceil_fraction(value: Fraction) -> int:
+    """L'entier au-dessus, comme `Value()`/`MilliValue()` de Kubernetes.
+
+    L'API arrondit chaque quantité positive **loin de zéro** quand elle la
+    compte : 1.1m de CPU vaut 2m dans une ResourceQuota, 0.1Ki de mémoire vaut
+    103 octets (`Quantity.MilliValue()`/`Value()`). Les totaux du chart
+    utilisent donc des entiers, jamais des flottants.
+    """
+    return -(-value.numerator // value.denominator)
+
+
+def _cpu_fraction(value, where: str = "CPU") -> Fraction:
+    """Quantité CPU exacte en cœurs (les comparaisons Kubernetes sont exactes).
+
+    `m` est accepté ; une fraction de millicœur n'est pas arrondie ici : le
+    rendu garde la valeur brute et les totaux passent par `_cpu_millicores`,
+    qui arrondit chaque quantité au millicœur supérieur comme l'API.
+    """
+    if isinstance(value, bool):
+        raise RenderError("%s : CPU illisible : %r" % (where, value))
     if isinstance(value, (int, float)):
-        return int(value)
-    text = str(value or "").strip()
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGTPE]i?|)", text, re.IGNORECASE)
-    if not match:
-        raise RenderError("mémoire illisible : %r" % (value,))
-    number = float(match.group(1))
-    suffix = match.group(2)
-    factors = {
-        "": 1, "K": 1000, "M": 1000 ** 2, "G": 1000 ** 3,
-        "T": 1000 ** 4, "P": 1000 ** 5, "E": 1000 ** 6,
-        "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3,
-        "Ti": 1024 ** 4, "Pi": 1024 ** 5, "Ei": 1024 ** 6,
-    }
-    return int(number * factors[suffix])
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RenderError("%s : CPU doit être un nombre fini > 0" % where)
+        text = str(value)
+    else:
+        text = str(value if value is not None else "").strip()
+    scale = Fraction(1)
+    if text.endswith("m"):
+        text, scale = text[:-1], Fraction(1, 1000)
+    if not CPU_QUANTITY_RE.fullmatch(text):
+        raise RenderError("%s : CPU illisible : %r" % (where, value))
+    amount = Fraction(text) * scale
+    if amount <= 0:
+        raise RenderError("%s : CPU doit être > 0" % where)
+    return amount
+
+
+def _memory_fraction(value, where: str = "mémoire") -> Fraction:
+    """Quantité mémoire exacte en octets (avant l'arrondi de l'API)."""
+    if isinstance(value, bool):
+        raise RenderError("%s : mémoire illisible : %r" % (where, value))
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RenderError("%s : mémoire illisible : %r" % (where, value))
+        amount = Fraction(str(value))
+    else:
+        match = MEMORY_QUANTITY_RE.fullmatch(
+            str(value if value is not None else "").strip())
+        if not match:
+            raise RenderError("%s : mémoire illisible : %r" % (where, value))
+        amount = (Fraction(match.group(1))
+                  * MEMORY_FACTORS[match.group(2)])
+    if amount <= 0:
+        raise RenderError("%s : mémoire doit être > 0" % where)
+    return amount
+
+
+def _cpu_millicores(value, where: str = "CPU") -> int:
+    """Millicœurs comptés par Kubernetes : chaque quantité arrondie au-dessus."""
+    return _ceil_fraction(_cpu_fraction(value, where) * 1000)
+
+
+def _memory_accounted(value, where: str = "mémoire") -> int:
+    """Octets comptés par Kubernetes : chaque quantité arrondie au-dessus."""
+    return _ceil_fraction(_memory_fraction(value, where))
+
+
+def _memory_bytes(value) -> int:
+    """« 2Gi », « 512Mi », « 1000M », un entier : des octets (au-dessus)."""
+    return _memory_accounted(value)
 
 
 def _cpu_cores(value) -> float:
-    """« 2 », « 250m », « 1.5 » : des cœurs (au moins 0.001)."""
-    if isinstance(value, (int, float)):
-        return max(0.001, float(value))
-    text = str(value or "").strip()
-    try:
-        if text.endswith("m"):
-            return max(0.001, float(text[:-1]) / 1000.0)
-        return max(0.001, float(text))
-    except ValueError:
-        raise RenderError("CPU illisible : %r" % (value,))
+    """« 2 », « 250m », « 1.5 » : des cœurs (compatibilité d'affichage)."""
+    return float(_cpu_fraction(value))
+
+
+def _cores_text(millicores: int) -> str:
+    """Des millicœurs vers le nombre de cœurs lisible (« 1.5 », « 0.001 »)."""
+    whole, fraction = divmod(max(0, int(millicores)), 1000)
+    if not fraction:
+        return str(whole)
+    return ("%d.%03d" % (whole, fraction)).rstrip("0")
 
 
 def _quantity_bytes(value: int) -> str:
@@ -136,37 +209,9 @@ def _quantity_bytes(value: int) -> str:
     return str(value)
 
 
-def _quantity_cpu(cores: float) -> str:
+def _quantity_cpu(millicores: int) -> str:
     """Une quantité Kubernetes en millicores, jamais nulle."""
-    return "%dm" % max(1, int(round(float(cores) * 1000.0)))
-
-
-def _resource_cpu(value, where: str) -> float:
-    """Une quantité CPU stricte d'un réglage `resources` (#9676)."""
-    if isinstance(value, bool):
-        raise RenderError("%s : CPU illisible : %r" % (where, value))
-    text = str(value if value is not None else "").strip()
-    try:
-        cores = (float(text[:-1]) / 1000.0 if text.endswith("m")
-                 else float(text))
-    except ValueError:
-        raise RenderError("%s : CPU illisible : %r" % (where, value)) from None
-    if not math.isfinite(cores) or cores <= 0:
-        raise RenderError("%s : CPU doit être un nombre fini > 0" % where)
-    return cores
-
-
-def _resource_memory(value, where: str) -> int:
-    """Une quantité mémoire stricte d'un réglage `resources` (#9676)."""
-    if isinstance(value, bool):
-        raise RenderError("%s : mémoire illisible : %r" % (where, value))
-    try:
-        amount = _memory_bytes(value)
-    except (RenderError, OverflowError, ValueError) as exc:
-        raise RenderError("%s : %s" % (where, exc)) from exc
-    if amount <= 0:
-        raise RenderError("%s : mémoire doit être > 0" % where)
-    return amount
+    return "%dm" % max(1, int(millicores))
 
 
 def _object_name(base: str, suffix: str) -> str:
@@ -496,8 +541,8 @@ def _namespace_quota(config) -> dict:
     for (field, resource), value in ceilings.items():
         where = "quota.namespace.%s.%s" % (field, resource)
         checked[(field, resource)] = (
-            _resource_cpu(value, where) if resource == "cpu"
-            else _resource_memory(value, where))
+            _cpu_millicores(value, where) if resource == "cpu"
+            else _memory_accounted(value, where))
     return checked
 
 
@@ -548,15 +593,17 @@ def _resource_settings(config) -> dict:
             merged = dict(DEFAULT_RESOURCES[role][field])
             merged.update(values)
             effective[field] = merged
-        request_cpu = _resource_cpu(
+        # Comparaison exacte (comme l'API : `Quantity.Cmp`), pas sur les
+        # valeurs arrondies au millicœur/à l'octet.
+        request_cpu = _cpu_fraction(
             effective["requests"]["cpu"],
             "resources.%s.requests.cpu" % role)
-        limit_cpu = _resource_cpu(
+        limit_cpu = _cpu_fraction(
             effective["limits"]["cpu"], "resources.%s.limits.cpu" % role)
-        request_memory = _resource_memory(
+        request_memory = _memory_fraction(
             effective["requests"]["memory"],
             "resources.%s.requests.memory" % role)
-        limit_memory = _resource_memory(
+        limit_memory = _memory_fraction(
             effective["limits"]["memory"], "resources.%s.limits.memory" % role)
         if request_cpu > limit_cpu:
             raise RenderError(
@@ -576,22 +623,23 @@ def _resource_sums(config, resources: dict) -> dict:
     """Somme des ressources effectives, par champ et par ressource (#9676).
 
     Les tenants viennent du plan rendu (même source que leur conteneur) ; les
-    autres rôles de `resources`. L'ordre d'addition est fixe : le rendu et le
-    contrôle de quota calculent le même total.
+    autres rôles de `resources`. Les totaux sont des entiers : millicœurs et
+    octets comptés par Kubernetes (chaque quantité arrondie au-dessus), jamais
+    des flottants dont l'égalité de seuil dépendrait de l'arrondi binaire.
     """
-    totals = {"requests": {"cpu": 0.0, "memory": 0},
-              "limits": {"cpu": 0.0, "memory": 0}}
+    totals = {"requests": {"cpu": 0, "memory": 0},
+              "limits": {"cpu": 0, "memory": 0}}
     for role in ("supervisor", "canon-init", "canon-fetch"):
         for field in ("requests", "limits"):
-            totals[field]["cpu"] += _cpu_cores(
+            totals[field]["cpu"] += _cpu_millicores(
                 resources[role][field]["cpu"])
-            totals[field]["memory"] += _memory_bytes(
+            totals[field]["memory"] += _memory_accounted(
                 resources[role][field]["memory"])
     for entry in config["tenants"]:
         amounts = entry["plan"]["container"]["resources"]
         for field in ("requests", "limits"):
-            totals[field]["cpu"] += _cpu_cores(amounts[field]["cpu"])
-            totals[field]["memory"] += _memory_bytes(
+            totals[field]["cpu"] += _cpu_millicores(amounts[field]["cpu"])
+            totals[field]["memory"] += _memory_accounted(
                 amounts[field]["memory"])
     return totals
 
@@ -931,8 +979,9 @@ def _supervisor(config) -> dict:
     poll = int(supervisor.get("poll", 5) or 5)
     limits = [(entry["plan"]["container"]["resources"]["limits"])
               for entry in config["tenants"]]
-    memory = sum(_memory_bytes(limit.get("memory")) for limit in limits)
-    cpu = sum(_cpu_cores(limit.get("cpu")) for limit in limits)
+    memory = sum(_memory_accounted(limit.get("memory")) for limit in limits)
+    cpu_millicores = sum(_cpu_millicores(limit.get("cpu"))
+                         for limit in limits)
     prestop = _prestop(config)
     supervisor = {
         "name": "supervisor",
@@ -950,7 +999,7 @@ def _supervisor(config) -> dict:
             # des tenants, mise à jour avec le chart.
             {"name": "AMEESH_POD", "value": "1"},
             {"name": "AMEESH_POD_MEMORY_BYTES", "value": str(memory)},
-            {"name": "AMEESH_POD_CPU_CORES", "value": ("%g" % cpu)},
+            {"name": "AMEESH_POD_CPU_CORES", "value": _cores_text(cpu_millicores)},
             {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {
                 "name": "ameesh-db", "key": "password"}}},
         ],
