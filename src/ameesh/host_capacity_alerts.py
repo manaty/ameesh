@@ -18,6 +18,11 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
     idle = {}
     for host, fp in sorted(footprints.items()):
         since = resources.finite_float(fp.get('idle_since'))
+        runs = fp.get('runs')
+        if isinstance(runs, int) and not isinstance(runs, bool) and runs > 0:
+            # #9694: a declared run (a guest job of a lending host) is work:
+            # the release refuses the host, so it is not idle capacity.
+            continue
         if (host in excluded or fp.get('state') != 'idle' or fp.get('unknown')
                 or fp.get('capacity') not in host_idle.CAPACITY_CLASSES
                 or since is None or not idle_after_s <= now - since):

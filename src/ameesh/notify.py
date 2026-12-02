@@ -4289,6 +4289,14 @@ class Notifier:
                     # #2602: brief gaps in available capacity are not a fresh
                     # reason to wake the pilots every few minutes.
                     continue
+                if entry.get("type") in ("host_idle_reserved", "baseline_oversized") \
+                        and now - _last_brief_ts(entry) < alert_briefs.REMIND_AFTER_S:
+                    # #9694 : la réserve inoccupée d'un hôte quitte une passe
+                    # (relevé périmé, tour d'une minute, mesure invitée
+                    # manquante) puis revient ; AG3 refaisait un brief par
+                    # minute (02/12 21:03-21:08Z). C'est le même épisode, déjà
+                    # briefé : pas de courrier par retour avant la relance.
+                    continue
                 if entry.get("type") == "plan_underused" \
                         and now - _last_brief_ts(entry) < alert_briefs.REMIND_AFTER_S:
                     # #3236 : la perte projetée d'une jauge oscille autour du
