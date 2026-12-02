@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Explicit project links to execution lots and canonical WorkPackages."""
+from __future__ import annotations
+
+from .storage.postgres import roadmap_project_links as store
+
+
+class LinkError(ValueError):
+    """The requested attachment is invalid or has changed since the caller read it."""
+
+
+def _lot_id(value):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise LinkError("expected a positive lot ID")
+    digits = str(value)
+    if not digits.isascii() or not digits.isdigit() or len(digits) > 19:
+        raise LinkError("expected a positive lot ID")
+    value = int(digits)
+    if not 0 < value < 2**63:
+        raise LinkError("expected a positive lot ID")
+    return value
+
+
+def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
+                expected_revision, expected_version, request_id):
+    """Record one change and return its receipt. Retries return the original receipt.
+
+    The caller supplies the bound actor, current canon revision and link_version
+    from its read. A request ID is unique within the project's link journal.
+    """
+    if action not in ("attach", "detach") or relation not in ("contribution", "prerequisite"):
+        raise LinkError("expected attach/detach and contribution/prerequisite")
+    if target_kind not in ("lot", "package"):
+        raise LinkError("expected a lot or package")
+    if not all(isinstance(s, str) and s.strip()
+               for s in (project_id, request_id, expected_revision, actor)):
+        raise LinkError("project, actor, request ID and project revision are required")
+    if type(expected_version) is not int or expected_version < 0:
+        raise LinkError("expected a nonnegative integer link version")
+    lot_id = package_id = None
+    if target_kind == "lot":
+        target_id = lot_id = _lot_id(target_id)
+    elif isinstance(target_id, str) and target_id.strip():
+        package_id = target_id
+    else:
+        raise LinkError("expected a WorkPackage ID")
+
+    with db.transaction() as tx:
+        project = store.lock_project(tx, project_id)
+        if not project:
+            raise LinkError("project unavailable")
+        previous = store.history(tx, project_id, request_id)
+        if previous:
+            receipt = previous[0]
+            command = (expected_revision, expected_version + 1, actor, action, relation, target_kind, target_id)
+            if command != tuple(receipt[k] for k in ("revision", "version", "actor", "action",
+                                                     "relation", "target_kind", "target_id")):
+                raise LinkError("request ID already used for a different change")
+            return receipt
+        if not project["active"] or project["revision"] != expected_revision:
+            raise LinkError("project withdrawn or revision changed")
+        if store.version(tx, project_id) != expected_version:
+            raise LinkError("project links changed since the last read")
+        targets = store.target(tx, target_kind, target_id)
+        if not targets or (action == "attach" and not targets[0]["present"]):
+            raise LinkError("target unavailable")
+        canon = targets[0]["canon"]
+        attached = store.last_action(tx, project_id, relation, lot_id, package_id, canon) == "attach"
+        if (action == "attach") == attached:
+            raise LinkError("link already attached" if attached else "link is absent")
+        return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
+                            action, relation, lot_id, package_id, canon, actor)
+
+
+def _path(row):
+    is_package = row["package_id"] is not None
+    return {"target_kind": "package" if is_package else "lot",
+            "target_id": row["package_id"] if is_package else row["direct_id"],
+            "relation": row["relation"], "packages": row["path"]}
+
+
+def project_work(db, project_id):
+    """List each execution lot once per role, preserving every attachment path."""
+    rows = store.work_rows(db, [project_id], active_only=False)
+    if not rows:
+        raise LinkError("project unavailable")
+    groups = {"contribution": {}, "prerequisite": {}}
+    links = []
+    for row in rows:
+        if row["relation"] is None:
+            continue
+        path = _path(row)
+        if not path["packages"]:
+            link = {key: path[key] for key in ("target_kind", "target_id", "relation")}
+            if row["package_kind"]:
+                link["package_kind"] = row["package_kind"]
+            links.append(link)
+        lot = row["lot_id"]
+        if lot is not None:
+            lots = groups[row["relation"]]
+            item = lots.setdefault(lot, {"id": lot, "title": row["title"], "state": row["state"], "paths": []})
+            item["paths"].append(path)
+    return {"link_version": rows[0]["version"], "links": links,
+            "lots": list(groups["contribution"].values()),
+            "prerequisites": list(groups["prerequisite"].values())}
+
+
+def affected_projects(db, lot_id, *, project_ids=None):
+    """Read the active projects and explicit/derived paths affected by a visible lot."""
+    rows = store.work_rows(db, project_ids, active_only=True, lot_id=_lot_id(lot_id))
+    projects = {}
+    for row in rows:
+        project = projects.setdefault(row["project_id"], {"project_id": row["project_id"],
+                                                          "relations": [], "paths": []})
+        if row["relation"] not in project["relations"]:
+            project["relations"].append(row["relation"])
+        project["paths"].append(_path(row))
+    return list(projects.values())
+
+
+def portfolio_work(db, project_ids):
+    """Execution identities for counts across the selected projects, separated by role."""
+    rows = store.work_rows(db, project_ids, active_only=True)
+    ids = {"contribution": set(), "prerequisite": set()}
+    for row in rows:
+        if row["lot_id"] is not None:
+            ids[row["relation"]].add(row["lot_id"])
+    return {"lots": sorted(ids["contribution"]), "prerequisites": sorted(ids["prerequisite"])}
+
+
+def link_history(db, project_id):
+    """Ordered accepted changes with the canon revision, bound actor and UTC instant."""
+    return store.history(db, project_id)

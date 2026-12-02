@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Explicit project membership across teams, concurrency and reader permissions."""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from ameesh import roadmap_project_links as links
+from ameesh import storage
+from .support import PgTestCase
+
+
+class ProjectLinksTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE roadmap_projects CASCADE")
+        self.db.execute("""
+            INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active)
+            SELECT 'acme/' || id, 'acme', id, 'main@abc', '{}'::jsonb, true
+              FROM (VALUES ('routing'), ('inspection')) AS v(id)
+        """)
+
+    def lot(self, title, package_id=None):
+        return self.db.query(
+            "INSERT INTO work_items (title, team, app, package_id)"
+            " VALUES (%s, 'field', 'acme/routing', %s) RETURNING id",
+            (title, package_id))[0]["id"]
+
+    def package(self, ident, kind, parent=None, canon="acme"):
+        storage.of(self.db).packages.upsert(dict(id=ident, kind=kind, title=ident,
+            parent=parent, canon=canon, canon_ref="acme:work.md@abc"))
+
+    def change(self, kind, target, version, request, *, db=None, **overrides):
+        params = dict(target_kind=kind, target_id=target, expected_version=version,
+                      expected_revision="main@abc", request_id=request,
+                      actor="human:alex", action="attach", relation="contribution")
+        return links.change_link(db or self.db, overrides.pop("project_id", "acme/routing"),
+                                 **(params | overrides))
+
+    def test_epic_direct_cross_team_and_shared_prerequisite(self):
+        self.package("routes", "epic")
+        self.package("solver", "lot", "routes")
+        child = self.lot("Compute tours", "solver")
+        direct = self.lot("Field acceptance")
+        shared = self.lot("Access")
+        self.lot("Same project label and repository")
+        self.change("package", "routes", 0, "epic")
+        self.change("lot", child, 1, "also-direct")
+        self.change("lot", direct, 2, "field")
+        self.change("lot", shared, 3, "access", relation="prerequisite")
+        self.change("lot", shared, 0, "access", relation="prerequisite", project_id="acme/inspection")
+        self.change("lot", direct, 1, "field", project_id="acme/inspection")
+        view = links.project_work(self.db, "acme/routing")
+        self.assertEqual([lot["id"] for lot in view["lots"]], [child, direct])
+        self.assertEqual([p["packages"] for p in view["lots"][0]["paths"]], [[], ["routes", "solver"]])
+        self.assertEqual([lot["id"] for lot in view["prerequisites"]], [shared])
+        self.assertEqual(len(view["links"]), 4)
+        self.assertEqual(links.portfolio_work(self.db, ["acme/inspection", "acme/routing", "acme/routing"]),
+                         {"lots": [child, direct], "prerequisites": [shared]})
+        reverse = links.affected_projects(self.db, shared)
+        self.assertEqual([(r["project_id"], r["relations"]) for r in reverse],
+                         [("acme/inspection", ["prerequisite"]), ("acme/routing", ["prerequisite"])])
+        self.assertEqual(self.db.query("SELECT team, state, assignee FROM work_items WHERE id = %s", (child,)),
+                         [{"team": "field", "state": "intake", "assignee": None}])
+
+    def test_receipts_conflicts_and_rollback(self):
+        lot = self.lot("First")
+        first = self.change("lot", lot, 0, "attach-1")
+        self.assertEqual(first["revision"], "main@abc")
+        self.assertTrue(first["recorded_at"].endswith("Z"))
+        self.assertEqual(links.link_history(self.db, "acme/routing"), [first])
+        with self.assertRaises(links.LinkError):
+            self.change("lot", lot, 0, "attach-1", actor="other")
+        with self.assertRaises(links.LinkError):
+            self.change("lot", lot, 1, "new", expected_revision="old", action="detach")
+        with self.assertRaises(links.LinkError):
+            self.change("package", "does-not-exist", 1, "new")
+        second = self.change("lot", lot, 1, "detach-1", action="detach")
+        self.assertEqual(self.change("lot", lot, 0, "attach-1"), first)
+        self.assertEqual(links.project_work(self.db, "acme/routing")["links"], [])
+        self.assertEqual(links.affected_projects(self.db, lot), [])
+        self.assertEqual(links.link_history(self.db, "acme/routing"), [first, second])
+
+    def test_empty_package_and_reassignment_to_another_canon(self):
+        self.package("routes", "epic")
+        self.change("package", "routes", 0, "a")
+        before = links.project_work(self.db, "acme/routing")
+        self.assertEqual(len(before["links"]), 1)
+        self.assertEqual(before["lots"], [])
+        storage.of(self.db).packages.retire(["routes"])
+        self.package("routes", "epic", canon="other")
+        lot = self.lot("Unrelated", "routes")
+        self.assertEqual(links.project_work(self.db, "acme/routing")["lots"], [])
+        self.assertEqual(links.affected_projects(self.db, lot), [])
+
+    def test_reordering_default_canon_preserves_the_attachment(self):
+        self.db.execute("INSERT INTO canon_state (host, canon, canon_id, status)"
+                        " VALUES (%s, '', 'acme', 'ok')", (self.cfg.host,))
+        self.package("routes", "epic", canon=None)
+        lot = self.lot("Tours", "routes")
+        self.change("package", "routes", 0, "a")
+        with self.db.transaction() as tx:
+            st = storage.of(tx).canon
+            st.rebase_default(self.cfg.host, "acme", "other")
+            st.set_default_id(self.cfg.host, "other")
+        self.assertEqual([entry["project_id"] for entry in links.affected_projects(self.db, lot)],
+                         ["acme/routing"])
+        self.assertEqual(len(links.link_history(self.db, "acme/routing")), 1)
+
+    def test_two_clients_cannot_overwrite_the_same_revision(self):
+        lots = [self.lot("One"), self.lot("Two")]
+        start = Barrier(2, timeout=10)
+        def attempt(ident):
+            db = self.connect()
+            try:
+                start.wait()
+                self.change("lot", ident, 0, str(ident), db=db)
+                return True
+            except links.LinkError:
+                return False
+            finally:
+                db.close()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(attempt, lots), [True, False])
+        self.assertEqual(links.project_work(self.db, "acme/routing")["link_version"], 1)
+
+    def test_row_permissions_hide_project_lot_and_history(self):
+        seen = self.lot("Visible")
+        hidden = self.lot("Confidential")
+        self.change("lot", seen, 0, "public")
+        self.change("lot", hidden, 1, "private")
+        self.change("lot", seen, 0, "other-project", project_id="acme/inspection")
+        # PostgreSQL roles are cluster-wide: create the disposable reader in
+        # the same transaction as its policies and roll back the entire fixture.
+        role = self.schema + "_reader"
+        class EndFixture(Exception):
+            pass
+        with self.assertRaises(EndFixture), self.db.transaction() as tx:
+            tx.execute(f'CREATE ROLE "{role}"')
+            tx.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO "{role}"')
+            tx.execute(f'GRANT SELECT ON roadmap_projects, roadmap_project_link_events,'
+                       f' work_packages, work_items, canon_state TO "{role}"')
+            tx.execute("ALTER TABLE roadmap_projects ENABLE ROW LEVEL SECURITY")
+            tx.execute("CREATE POLICY visible_projects ON roadmap_projects USING (local_id='routing')")
+            tx.execute("ALTER TABLE work_items ENABLE ROW LEVEL SECURITY")
+            tx.execute("CREATE POLICY visible_lots ON work_items USING (title='Visible')")
+            tx.execute(f'SET LOCAL ROLE "{role}"')
+            self.assertEqual([r["project_id"] for r in links.affected_projects(tx, seen)], ["acme/routing"])
+            self.assertEqual(links.affected_projects(tx, hidden), [])
+            view = links.project_work(tx, "acme/routing")
+            self.assertEqual([r["id"] for r in view["lots"]], [seen])
+            self.assertEqual([r["request_id"] for r in links.link_history(tx, "acme/routing")], ["public"])
+            raise EndFixture()

@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Postgres operations for the roadmap project attachment journal."""
+from __future__ import annotations
+
+import json
+
+
+# A NULL WorkPackage.canon is the host's current default. Resolve it when
+# recording and reading the FK so reordering configured canons keeps the
+# original attachment. A client on an unsynchronised host may use the default
+# only when all recorded hosts agree.
+_DEFAULT_CANON = """
+    SELECT coalesce(max(canon_id) FILTER (WHERE host = %s),
+                    CASE WHEN min(canon_id) = max(canon_id) THEN min(canon_id) END) AS id
+      FROM canon_state WHERE canon = ''
+"""
+
+# Keep references under the caller's table, column and row permissions, even
+# when the journal itself is readable. No access through a privileged view.
+_VISIBLE_TARGET = """
+LEFT JOIN work_items w ON w.id = e.lot_id
+LEFT JOIN work_packages k ON k.id = e.package_id
+                         AND coalesce(k.canon, (SELECT id FROM default_canon))
+                             IS NOT DISTINCT FROM e.package_canon
+"""
+_EVENT_COLUMNS = """
+e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor,
+CASE WHEN e.lot_id IS NULL THEN 'package' ELSE 'lot' END AS target_kind,
+coalesce(to_jsonb(e.lot_id), to_jsonb(e.package_id)) AS target_id,
+to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS recorded_at
+"""
+
+
+def lock_project(db, project_id):
+    rows = db.query("SELECT active, revision FROM roadmap_projects WHERE id = %s FOR UPDATE",
+                    (project_id,))
+    return rows[0] if rows else None
+
+
+def target(db, kind, ident):
+    if kind == "lot":
+        return db.query("SELECT id, NULL::text AS canon, true AS present"
+                        " FROM work_items WHERE id = %s", (ident,))
+    return db.query("WITH default_canon AS (" + _DEFAULT_CANON + ")"
+                    " SELECT id, coalesce(canon, (SELECT id FROM default_canon)) AS canon, present"
+                    " FROM work_packages WHERE id = %s FOR SHARE", (db.cfg.host, ident))
+
+
+def history(db, project_id, request_id=None):
+    sql = ("WITH default_canon AS (" + _DEFAULT_CANON + ") SELECT " + _EVENT_COLUMNS + """
+           FROM roadmap_project_link_events e JOIN roadmap_projects p ON p.id = e.project_id
+           """ + _VISIBLE_TARGET + """
+           WHERE e.project_id = %s AND (w.id IS NOT NULL OR k.id IS NOT NULL)
+           """)
+    params = (db.cfg.host, project_id,)
+    if request_id is not None:
+        sql += " AND e.request_id = %s"
+        params += (request_id,)
+    return db.query(sql + " ORDER BY e.version", params)
+
+
+def version(db, project_id):
+    return db.query("SELECT coalesce(max(version), 0) AS version"
+                    " FROM roadmap_project_link_events WHERE project_id = %s", (project_id,))[0]["version"]
+
+
+def last_action(db, project_id, relation, lot_id, package_id, canon):
+    rows = db.query("""
+        SELECT action FROM roadmap_project_link_events
+         WHERE project_id = %s AND relation = %s
+           AND lot_id IS NOT DISTINCT FROM %s::bigint
+           AND package_id IS NOT DISTINCT FROM %s::text
+           AND package_canon IS NOT DISTINCT FROM %s::text
+         ORDER BY version DESC LIMIT 1
+    """, (project_id, relation, lot_id, package_id, canon))
+    return rows[0]["action"] if rows else None
+
+
+def append(db, project_id, version, request_id, revision, action, relation,
+           lot_id, package_id, canon, actor):
+    return db.query("""
+        INSERT INTO roadmap_project_link_events AS e
+               (project_id, version, request_id, revision, action, relation,
+                lot_id, package_id, package_canon, actor)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING """ + _EVENT_COLUMNS,
+        (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor))[0]
+
+
+def work_rows(db, project_ids, *, active_only, lot_id=None):
+    """Explicit links and each matching path, including packages with zero lots.
+
+    Resolve in one snapshot. Starting at the explicitly attached packages keeps
+    unlinked parts of the mesh out of the recursive walk. Remember the declaring
+    canon because canon sync may release and reassign a WorkPackage ID.
+    """
+    select_projects = "WHERE active" if active_only else "WHERE true"
+    params = (db.cfg.host,)
+    if project_ids is not None:
+        select_projects += " AND id IN (SELECT jsonb_array_elements_text(%s::jsonb))"
+        params += (json.dumps(list(project_ids)),)
+    select_lot = ""
+    if lot_id is not None:
+        select_lot = " WHERE result.lot_id = %s"
+        params += (lot_id,)
+    return db.query("""
+        WITH RECURSIVE default_canon AS (""" + _DEFAULT_CANON + """), projects AS (
+            SELECT id FROM roadmap_projects """ + select_projects + """
+        ), latest AS (
+            SELECT DISTINCT ON (e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation)
+                   e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.action
+              FROM roadmap_project_link_events e JOIN projects p ON p.id = e.project_id
+             ORDER BY e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.version DESC
+        ), links AS (
+            SELECT e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation,
+                   w.title, w.state, k.kind AS package_kind, k.canon AS anchor_canon
+              FROM latest e """ + _VISIBLE_TARGET + """
+             WHERE e.action = 'attach' AND (w.id IS NOT NULL OR k.present)
+        ), packages(project_id, root_id, relation, canon, id, path) AS (
+            SELECT project_id, package_id, relation, anchor_canon, package_id, ARRAY[package_id]
+              FROM links WHERE package_id IS NOT NULL
+            UNION ALL
+            SELECT a.project_id, a.root_id, a.relation, a.canon, k.id, a.path || k.id
+              FROM packages a JOIN work_packages k ON k.parent = a.id
+               AND k.canon IS NOT DISTINCT FROM a.canon AND k.present
+             WHERE NOT k.id = ANY(a.path)
+        ), result AS (
+            SELECT project_id, relation, lot_id AS direct_id, package_id, package_kind,
+                   lot_id, title, state, '[]'::jsonb AS path FROM links
+            UNION ALL
+            SELECT a.project_id, a.relation, NULL::bigint, a.root_id, NULL::text,
+                   w.id, w.title, w.state, to_jsonb(a.path)
+              FROM packages a JOIN work_items w ON w.package_id = a.id
+        ), versions AS (
+            SELECT e.project_id, max(e.version) AS version
+              FROM roadmap_project_link_events e JOIN projects p ON p.id = e.project_id
+             GROUP BY e.project_id
+        )
+        SELECT p.id AS project_id, coalesce(v.version, 0) AS version,
+               result.relation, result.direct_id, result.package_id, result.package_kind,
+               result.lot_id, result.title, result.state, result.path
+          FROM projects p LEFT JOIN versions v ON v.project_id = p.id
+          LEFT JOIN result ON result.project_id = p.id
+        """ + select_lot + """
+         ORDER BY p.id, result.lot_id NULLS FIRST, result.package_id NULLS FIRST,
+                  result.relation, result.path
+    """, params)
