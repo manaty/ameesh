@@ -61,6 +61,45 @@ proposed ──receipt──► approved ──written before the call──► 
 | `shell-noop` | writes a file, idempotent by key (tests and demonstration) | guaranteed |
 | `git-merge` | merges a GitHub pull request with `gh`; reconciles from the pull request's state | none |
 
+## Typed operations and the MCP front door
+
+Since v1.83 a module can type the operations of its action connectors. Next to
+`ACTION_CONNECTORS`, it declares one `ACTION_SCHEMAS` entry per connector and
+operation. Each entry has a JSON Schema for the args, a target pattern
+(`mailbox:{to}`, or a declarative join of several args), the class the module
+recommends and a one-line description. The canon's `action_classes` stays
+authoritative: an operation is *admitted* for a project only when the canon
+gives it a class, and the canon class wins over the module's. A schema that uses
+a JSON Schema keyword outside the supported subset refuses the module at
+discovery, so validation is never silently weaker than what the module wrote.
+
+`ameesh action describe [<connector> [<operation>]] [--project P] [--json]`
+lists the admitted operations of a project: canon and module class, the MCP tool
+name, the description, the target pattern and the args schema. An untyped
+operation is listed as such (explicit `--target`, free-form `--args`), and a
+`costly` one says that an amount and a currency are required.
+
+`ameesh mcp actions [--project P]` is a stdio MCP server with one tool per
+admitted operation, named `<connector>__<operation>` (`example-mail` + `send` →
+`example_mail__send`; a name that would not be reversible or would exceed 64
+characters becomes a hashed one). An agent card declares it as
+`mcp:ameesh-actions`; it is built in, so no `.mcp.json` entry is needed, and
+the tools are allowed by exact name. A tool call never goes around the gate. It
+does what `action propose`, `action approve --standing` and `action execute` do,
+in that order:
+
+1. validate the input; an invalid call is refused before anything is recorded;
+2. derive the target from the args (typed) or take it from the call (untyped);
+3. propose the action as the calling agent;
+4. look for a covering standing approval; without one the tool returns
+   `needs_ok` with the action id and the action stays `proposed` until a human
+   signs a receipt;
+5. execute it: `confirmed`, `failed` or `unknown`, as with `action execute`.
+
+A `costly` tool requires `amount` (minor units) and `currency`; for a typed
+operation the module's args move under `args`, so its schema stays exactly as
+declared.
+
 ## Commands
 
 ```bash
