@@ -204,6 +204,7 @@
         child-pod provisioner: heartbeat the frozen template, start one
         requested child, delete expired pods and hosts (#7697, system actor;
         requires the Kubernetes ServiceAccount of deploy/k8s/pod-provisioner);
+  ameesh portfolio list|get|affected|apply    roadmap projects, decisions and portfolio (JSON);
   ameesh prices [--json]      #8338 : barème effectif (défauts ou fichier local),
         par modèle et majorant d'un modèle inconnu par harnais (lecture seule) ;
   ameesh process check <page.md> [--ref REF] [--version N] [--json]
@@ -599,6 +600,9 @@ def _dispatch(argv: list[str] | None) -> int:
         # EP7 P3 (#3433) : `role canary`, le geste sans effet de l'exercice
         from . import role
         return role.main(rest)
+    if command == "portfolio":
+        from . import roadmap_portfolio
+        return roadmap_portfolio.main(rest)
     if command == "plan":
         # L96 : feuille de route (engagements, propositions, Gantt)
         from . import roadmap

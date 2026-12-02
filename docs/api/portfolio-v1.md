@@ -1,0 +1,77 @@
+# Roadmap project portfolio v1
+
+A roadmap project is identified by `<canon>/<local-id>`. Its definition comes from the accepted Git canon. The portfolio records decisions and observations against the exact synchronized revision. All four commands write one UTF-8 JSON object to stdout on success. On failure the CLI exits nonzero and reports the error on stderr.
+
+| Command | Result in `ameesh-portfolio/1` |
+|---|---|
+| `ameesh portfolio list [--id ID ...]` | `projects` contains one row per readable active project. Repeat `--id` for each ID. With no selection it lists all active projects. Missing IDs are omitted. `counts.lots` and `counts.prerequisites` count distinct execution lot IDs within each role across the selection. |
+| `ameesh portfolio get ID` | `definition`, `definition_history`, `lifecycle`, `work`, `link_history`. A retired card remains available by ID. An unavailable ID yields an error. |
+| `ameesh portfolio affected LOT` | `lot` is the execution lot number. Each entry of `projects` gives the active project's `project_id`, its `relations` and the matching `paths`. |
+| `ameesh portfolio apply ID FILE [--actor human:ID]` | `project` and `event` identify the project and its durable receipt. Supply `-` to read the decision from stdin. |
+
+Summary fields are `id`, `title`, `outcome`, `responsible`, `revision`, `state`, `initial_delivery_target`, `delivery_forecast`, `next_milestone` and `last_verified`. Delivery dates refer to the explicitly designated delivery milestone. The next milestone is a milestone object. An absent fact is `null`. A deliberately unknown date has precision `unknown`. Undated projects remain selectable.
+
+The detail includes the canon's beneficiaries and acceptance criterion. Its `lifecycle` contains the current state, `version`, milestones, milestone designations, dated delivery evidence, product versions and ordered event history. Each milestone has an ID, title, kind, optional scope, initial target, forecast and actual observation. `versions.targeted`, `distributed` and `accepted` contain the latest records per product and platform. The history preserves previous values. `work` contains the explicit links, `link_version`, contributive `lots` and `prerequisites`. Each lot includes all of its attachment paths. The three histories retain their respective ordering and identify the canon revision in force.
+
+## Decision envelope
+
+```json
+{
+  "schema": "ameesh-project-decision/1",
+  "decision_id": "field-review-72",
+  "revision": "canon:projects/collect.md@0123456789abcdef0123456789abcdef01234567",
+  "expected_version": 3,
+  "operation": "observe",
+  "source": {"kind": "document", "ref": "field-review", "revision": "72"},
+  "data": {
+    "milestone": "field-trial",
+    "date": "2027-02-09",
+    "proof": {"kind": "evidence", "ref": "accepted-trial-72"},
+    "outcome": "passed"
+  }
+}
+```
+
+Copy the opaque `definition.revision` returned by `get`. For `attach` and `detach`, use `work.link_version`. For all other operations, use `lifecycle.version`. A stale version or canonical revision rejects the change. Replay the same document and actor to retrieve the original receipt after losing a response. Reusing its ID for different contents within the same project's journal fails. A decision and its history entry commit together.
+
+For a lifecycle operation, `source` is required. Both `source` and `proof` accept `{"kind":"document|issue|decision|evidence","ref":"opaque identifier"}` with an optional string `revision`. References are returned as recorded. The CLI uses the caller's configured database connection and fetches no external evidence. A client that opens an external reference uses that source's own credentials and permissions. Link changes record actor, timestamp and canon revision in the link journal.
+
+| Operation | Members of `data` |
+|---|---|
+| `engage`, `suspend`, `resume`, `abandon`, `reopen` | Empty object. `abandon` and `reopen` require a top-level `reason`. Supply a reason for suspending or resuming an engagement. |
+| `milestone` | `id`, `title`, `kind`, and optional text `scope`. |
+| `designate` | `next_milestone` and/or `delivery_milestone`, each an existing ID or null. Supply a reason to change an existing designation. |
+| `propose-target` | `milestone`, `date`. A proposal enters history only. |
+| `accept-target`, `revise-forecast` | `milestone` and exactly one of `date` or `proposal` (the ID of a proposal for this milestone and canon revision). A forecast revision needs a top-level `reason`. |
+| `observe` | `milestone`, calendar `date`, `proof`, optional text `outcome`. |
+| `target-version` | `product`, `version`, optional `platform`. Supply a reason to replace an existing target. |
+| `distribute` | `product`, `version`, `platform`, calendar `date` and `proof`. |
+| `deliver` | Calendar `date` and `proof` for the acceptance criterion. If applicable, include both `product` and `version`, and optionally `platform`. |
+| `attach`, `detach` | `target_kind` (`lot` or `package`), `target_id` (lot number or WorkPackage ID), and `relation` (`contribution` or `prerequisite`). An epic uses `package`. Omit `source` and `reason`. |
+
+A calendar date is `YYYY-MM-DD`. A target or forecast uses one of these objects.
+
+```json
+[{"precision":"day","value":"2027-02-09"},
+ {"precision":"month","value":"2027-02"},
+ {"precision":"window","start":"2027-02-08","end":"2027-02-12"},
+ {"precision":"unknown"}]
+```
+
+A bound session writes as its agent. An unbound human terminal names the human with `--actor human:ID`. A delivery, commitment or change of state requires the responsible human recorded in the applicable canon revision and a connection authorized to record accepted decisions. The shipped SQL guard reserves accepted decisions for the storage owner. Executor connections can record agent proposals, observations and distributions under their existing privileges. Clients retain their own read permissions for definitions, histories and lots. The response to a failed read contains no partial portfolio.
+
+## Example
+
+Run this from the responsible human's terminal for a synchronized, proposed project. The example uses `jq` and records its first engagement. Keep the generated file to retry that same decision.
+
+```sh
+project=acme/collect
+ameesh portfolio get "$project" > project.json
+jq '{
+  schema:"ameesh-project-decision/1", decision_id:"kickoff-01",
+  revision:.definition.revision, expected_version:.lifecycle.version,
+  operation:"engage", data:{}, source:{kind:"decision",ref:"kickoff-minutes"}
+}' project.json > engage.json
+ameesh portfolio apply "$project" engage.json --actor "$(jq -r .definition.responsible project.json)"
+ameesh portfolio list --id "$project"
+```

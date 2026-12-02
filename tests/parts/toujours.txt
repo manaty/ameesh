@@ -57,6 +57,7 @@ test_7986_rejeu_roles  # #7986: rejeu des contrats de rôle après migration (r�
 test_8511_undefined_names  # #8511: undefined names in src and scripts on every lot
 test_9653_roadmap_projects  # canon : définitions de projets, écriture réservée, révisions et retrait (#9653)
 test_9654_roadmap_project_links  # liens de projet : concurrence, rôles, déduplication des lots et journal (#9654)
+test_9655_roadmap_portfolio  # public CLI and caller-scoped project reads (#9655)
 test_9657_roadmap_project_lifecycle  # stockage : décisions de projet, droits, jalons et concurrence (#9657)
 test_987_relance_hosted  # workflow retry and runner loss (#6264 h-03-16)
 test_cluster  # roles created on the cluster (supervisor, approve), grants checked against every column
