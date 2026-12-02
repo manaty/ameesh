@@ -5524,7 +5524,11 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
             for artifact in found["artifacts"]:
                 inside = [r for r in roots if _under(r, _real(artifact))]
                 refusal = ("contains a managed root (%s)" % inside[0]) if inside else \
-                    build_artifacts.tracked(path, artifact, budget=window)
+                    build_artifacts.tracked(path, artifact, budget=window, report_tracked=True)
+                if refusal is None:
+                    # Preserve tracked files until the whole worktree passes
+                    # its normal clean-state or archive checks below.
+                    continue
                 if not refusal:
                     try:
                         done = build_artifacts.remove_artifact(
