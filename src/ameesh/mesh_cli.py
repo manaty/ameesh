@@ -570,6 +570,35 @@ def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
         db.close()
 
 
+def _print_host_gate(part: dict, now: float) -> None:
+    """#9660 : l'état du canon de l'hôte, depuis quand, et le dernier bail de
+    ses agents admis (un canon refusé ne se voit pas dans les relevés)."""
+    states = part.get("canon_states") or []
+    if states:
+        from . import host_canon_alerts
+        items = []
+        for row in states:
+            since = row.get("status_since_ts")
+            item = "%s %s%s" % (row.get("canon") or "default", row.get("status") or "?",
+                                " since %s" % _fmt_age(now - float(since))
+                                if since is not None else "")
+            if row.get("status") != "ok":
+                commit = row.get("refused_commit") or row.get("last_good_commit")
+                item += " (%s; commit %s)" % (host_canon_alerts.reason_code(row),
+                                              (commit or "none")[:12])
+            items.append(item)
+        print("  canon      %s" % "; ".join(items))
+    leases = part.get("leases")
+    if leases is not None:
+        if not leases["agents"]:
+            print("  leases     no admitted agent")
+        else:
+            last = leases.get("last_lease_ts")
+            print("  leases     last lease %s (%s)" % (
+                _fmt_age(now - float(last)) if last is not None else "never",
+                ", ".join(leases["agents"])))
+
+
 def _print_hold(hold: dict | None) -> None:
     if hold:
         print("  ON HOLD    until %s, by %s: %s (alerts about its agents muted; "
@@ -698,6 +727,26 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
         names |= {h.title for h in canon.hosts}
     if only:
         names = {only}
+    # #9660 : l'état du canon de chaque hôte et depuis quand (0628) ; un
+    # schéma en retard ne fait que taire ces lignes.
+    from . import host_canon_alerts
+    canon_states: dict[str, list] = {}
+    try:
+        for row in storage.of(db).canon.status_rows(only):
+            canon_states.setdefault(row["host"], []).append(row)
+    except Exception:  # noqa: BLE001
+        canon_states = {}
+    # #9660 : le dernier bail des agents admis — vue d'un seul hôte : la
+    # liste des agents n'est pas lue pour toute la flotte (#7327)
+    leases = None
+    if only:
+        try:
+            agents = host_canon_alerts.admitted_agents(
+                storage.of(db).operations.listing(), only)
+            leases = {"agents": sorted(str(a.get("name")) for a in agents),
+                      "last_lease_ts": host_canon_alerts.last_lease(agents, time.time())}
+        except Exception:  # noqa: BLE001
+            leases = None
     parts = []
     for name in sorted(names):
         # L43 (0031) : chaque canon décrit l'hôte par sa fiche Host ; les
@@ -726,6 +775,8 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
                                    measure_by_host.get(name), latest),
             # #254: the owner's hold on the host, if any
             "hold": holds.get(name),
+            "canon_states": canon_states.get(name, []),
+            "leases": leases if only else None,
         })
     return parts
 
@@ -771,6 +822,9 @@ def _host_json(part: dict) -> dict:
         "history": part["history"],
         "housekeeping": part["menage"],
         "hold": part["hold"],
+        # #9660: canon state per canon, and the admitted agents' last lease
+        "canon_states": part.get("canon_states") or [],
+        "leases": part.get("leases"),
     }
 
 
@@ -840,6 +894,7 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
             if latest is None:
                 print("%s — %s; no published measurement" % (name, resp))
                 _print_hold(part["hold"])
+                _print_host_gate(part, now)
                 _print_host_fiches(fiches, physical, admissions, many=many)
                 _print_host_menage(menage)
                 continue
@@ -849,6 +904,7 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
                 from . import host_idle
                 print("  " + host_idle.line(part["footprint"]))
             _print_hold(part["hold"])
+            _print_host_gate(part, now)
             _print_host_fiches(fiches, physical, admissions, many=many)
 
             def tag(key: str) -> str:

@@ -223,6 +223,8 @@ class Operations(interface.Operations):
                    extract(epoch from r.status_reason_since)::float8 AS status_reason_since_ts,
                    extract(epoch from r.last_turn_at)::float8     AS last_turn_ts,
                    extract(epoch from r.updated_at)::float8       AS updated_ts,
+                   -- #9660 : repli du dernier bail d'un agent jamais loué
+                   extract(epoch from r.created_at)::float8       AS created_ts,
                    extract(epoch from r.restart_requested_at)::float8 AS restart_requested_ts,
                    extract(epoch from p.created_at)::float8       AS turn_started_ts,
                    p.turn AS turn_label,
