@@ -1866,6 +1866,9 @@ def alerts(cfg, db, listing: list, now: float | None = None, *,
            balance_min_usd: float = DEFAULT_BALANCE_MIN_USD,
            balance_window_s: float = DEFAULT_BALANCE_WINDOW_S,
            backlog_empty_s: float = DEFAULT_IDLE_CAPACITY_S,
+           host_canon_grace_s: float | None = None,
+           host_canon_no_lease_s: float | None = None,
+           host_canon_operator: str | None = None,
            idle_mail_s: float = 300.0, held=(), held_hosts=()) -> list:
     """Les alertes de sous-utilisation en cours (non triées). `held` (#254) :
     les agents d'un hôte en pause voulue."""
@@ -1914,6 +1917,20 @@ def alerts(cfg, db, listing: list, now: float | None = None, *,
         cfg, db, listing, now, canons=canons,
         readings={host: reading for host, (reading, _verdict) in verdicts.items()},
         held_hosts=held_hosts, orchestrators=orchestras)
+    # #9660 : un canon refusé ou une porte fermée sur un hôte dont l'exécuteur
+    # publie encore (mac-ellietpk, 14 jours sans bruit), sur les mêmes relevés
+    from . import host_canon_alerts
+    try:
+        out += host_canon_alerts.alerts(
+            cfg, db, listing, now, canons=canons,
+            readings={host: reading for host, (reading, _verdict) in verdicts.items()},
+            held_hosts=held_hosts, operator=host_canon_operator,
+            grace_s=(host_canon_alerts.DEFAULT_GRACE_S if host_canon_grace_s is None
+                     else host_canon_grace_s),
+            no_lease_s=(host_canon_alerts.DEFAULT_NO_LEASE_S if host_canon_no_lease_s is None
+                        else host_canon_no_lease_s))
+    except Exception:  # noqa: BLE001 - this family never drops the other alerts
+        pass
     out += balance_low(db, listing, now, hours=balance_hours, min_usd=balance_min_usd,
                        window_s=balance_window_s, cfg=cfg)
     out += backlog_empty(db, listing, now, idle_s=backlog_empty_s,

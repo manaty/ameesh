@@ -108,6 +108,7 @@ test_9655_roadmap_portfolio  # public CLI and caller-scoped project reads (#9655
 test_9655_roadmap_portfolio_order  # shared portfolio ACLs, moves, receipts and conflict handling (#9655)
 test_9656_project_acceptance  # recette CLI des projets de roadmap et de leur portefeuille partagé (#9656)
 test_9657_roadmap_project_lifecycle  # stockage : décisions de projet, droits, jalons et concurrence (#9657)
+test_9654_roadmap_project_links  # liens de projet : concurrence, rôles, déduplication des lots et journal (#9654)
 test_catalog_store  # stockage : le catalogue en base, opérations du domaine (paramètres en liste)
 test_events_attach  # notifications : le listener psql persistant (le test force AMEESH_DRIVER=psql)
 test_l108_executor_server  # storage: scoped operations, fencing, idempotency and executor audit

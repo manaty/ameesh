@@ -8,7 +8,10 @@ import json
 # A NULL WorkPackage.canon is the host's current default. Resolve it when
 # recording and reading the FK so reordering configured canons keeps the
 # original attachment. A client on an unsynchronised host may use the default
-# only when all recorded hosts agree.
+# only when all recorded hosts agree. When no host records a default canon id
+# (a canon identified from its directory), NULL is the value every reader
+# resolves and stays valid; only a NULL that hides known, diverging ids is
+# refused by `change_link`.
 _DEFAULT_CANON = """
     SELECT coalesce(max(canon_id) FILTER (WHERE host = %s),
                     CASE WHEN min(canon_id) = max(canon_id) THEN min(canon_id) END) AS id
@@ -31,11 +34,15 @@ def lock_project(db, project_id):
 
 def target(db, kind, ident):
     if kind == "lot":
-        return db.query("SELECT id, NULL::text AS canon, true AS present"
-                        " FROM work_items WHERE id = %s", (ident,))
-    return db.query("WITH default_canon AS (" + _DEFAULT_CANON + ")"
-                    " SELECT id, coalesce(canon, (SELECT id FROM default_canon)) AS canon, present"
-                    " FROM work_packages WHERE id = %s FOR SHARE", (db.cfg.host, ident))
+        return db.query("SELECT id, NULL::text AS canon, true AS present,"
+                        " false AS canon_ambiguous FROM work_items WHERE id = %s", (ident,))
+    return db.query(
+        "WITH default_canon AS (" + _DEFAULT_CANON + ")"
+        " SELECT id, coalesce(canon, (SELECT id FROM default_canon)) AS canon, present,"
+        "        coalesce(canon, (SELECT id FROM default_canon)) IS NULL"
+        "        AND EXISTS (SELECT 1 FROM canon_state"
+        "                     WHERE canon = '' AND canon_id IS NOT NULL) AS canon_ambiguous"
+        " FROM work_packages WHERE id = %s FOR SHARE", (db.cfg.host, ident))
 
 
 def history(db, project_id, request_id=None):

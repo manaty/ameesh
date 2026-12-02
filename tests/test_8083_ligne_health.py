@@ -33,7 +33,11 @@ class HealthVocabularyTest(unittest.TestCase):
                 'health host=ameesh-agents-3 nonce=abb7d867 stage=checks answer=ok '
                 'verdict=ok delivered=true acknowledged=true turn_ended=true '
                 'checks=failed step=3',
+                'health host=ameesh-agents-3 nonce=abb7d867 stage=checks answer=ok '
+                'verdict=ok delivered=true acknowledged=true turn_ended=true '
+                'checks=unstarted step=4',
                 'health host=burst nonce=abb7d867 stage=previous-boot previous_boot=ok',
+                'health host=burst nonce=abb7d867 stage=previous-boot previous_boot=timeout',
                 'health host=burst stage=done'):
             with self.subTest(line=line):
                 self.assertEqual(vm.health_line(line.encode()), line)

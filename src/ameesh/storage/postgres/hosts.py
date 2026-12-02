@@ -269,14 +269,19 @@ class Hosts(interface.HostResources):
         from . import sizing_history
         from datetime import datetime, timezone
         day = datetime.fromtimestamp(sampled_ts, timezone.utc).date().isoformat()
-        sizing_history.refresh_host(self.db, reading.get("host") or "", day)
-        sizing_history.prune(self.db)
+        # #9644 : l'agrégat de la journée est recalculé au plus une fois par
+        # période (10 min), et la purge des journées n'a lieu qu'au premier
+        # relevé d'un nouveau jour — plus à chaque relevé.
+        if sizing_history.refresh_host(self.db, reading.get("host") or "", day):
+            sizing_history.prune(self.db)
         # Historique court : au-delà de sept jours, la ligne n'a plus d'usage
         # et la table ne doit pas grandir sans fin. Les tranches suivent la
-        # même rétention.
+        # même rétention. La borne est partagée avec `sizing_history`, qui
+        # refuse de recalculer un agrégat sur un reliquat partiel (#9644).
         self.db.execute(
             "DELETE FROM host_resources"
-            " WHERE sampled_at < now() - interval '7 days'", ())
+            " WHERE sampled_at < now() - make_interval(days => %s)",
+            (sizing_history.HOST_RAW_RETENTION_DAYS,))
         self.db.execute(
             "DELETE FROM host_resource_slots"
             " WHERE slot_start < now() - interval '7 days'", ())
@@ -529,8 +534,8 @@ class TurnResources(interface.TurnResources):
                        "coalesce(%s::bigint, memory_peak_bytes), cpu_usage_usec = "
                        "coalesce(%s::bigint, cpu_usage_usec) WHERE turn_id = %s",
                        (memory_peak_bytes, cpu_usage_usec, turn_id))
-            sizing_history.refresh_turns(tx, host, day)
-            sizing_history.prune(tx)
+            if sizing_history.refresh_turns(tx, host, day):
+                sizing_history.prune(tx)
 
     def close_turn(self, turn_id, *, orphan, containers=None) -> None:
         self.db.query(

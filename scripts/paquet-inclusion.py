@@ -87,8 +87,8 @@ from pathlib import Path
 # (``packet_reviews``) ; il vit dans ``src`` et se lit d'ici.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ameesh.review_contract_fold import (  # noqa: E402
-    GitError, blob_lines, contract_fold_paths, entry_exemptions, git,
-    parse_added, parse_name_status, rev_parse)
+    GitError, blob_lines, contract_fold_paths, entry_exemptions, folded_paths,
+    git, parse_added, parse_name_status, rev_parse)
 
 SCHEMA = "ameesh-paquet-inclusion/1"
 
@@ -400,7 +400,8 @@ class PathCheck:
 
 
 def check_entry(repo: Path, entry: Entry, head: str, line_cache: dict,
-                exempt: dict[str, set[str]] | None = None) -> dict:
+                exempt: dict[str, set[str]] | None = None,
+                folded_removed: set[str] | None = None) -> dict:
     """Vérifie qu'une entrée de composition est encore dans l'arbre de tête.
 
     #8395 : ``exempt`` porte, par chemin, les lignes que le commit de pliage
@@ -411,8 +412,15 @@ def check_entry(repo: Path, entry: Entry, head: str, line_cache: dict,
     une perte dans ``public/__init__.py`` ou une section du contrat). Un
     chemin dont toutes les lignes sont repliées est lu « replié », ce qui
     n'est ni une omission ni un retrait.
+
+    #9662 : ``folded_removed`` nomme les fragments que le pliage vérifié a
+    entièrement supprimés. Leur absence à la tête est le résultat attendu du
+    pliage, pas une omission ; les lignes qu'on n'y retrouve pas sont lues
+    « partiel » (à lire), jamais « absent » (bloquant). Les autres chemins,
+    y compris le contrat et sa surface, gardent la vérification ligne à ligne.
     """
     exempt = dict(exempt or {})
+    folded_removed = set(folded_removed or ())
     result: dict = {
         "row": entry.row,
         "line": entry.line_no,
@@ -542,6 +550,27 @@ def check_entry(repo: Path, entry: Entry, head: str, line_cache: dict,
             notes.append(f"{len(excused)} ligne(s) repliée(s) par le commit "
                          "de composition du contrat")
         note = " ; ".join(notes)
+        if path in folded_removed and blob_id(repo, head, path) is None:
+            # #9662 : le pliage a supprimé le fragment entier. Son absence est
+            # le résultat attendu, pas une omission : les lignes non couvertes
+            # par le pliage (réécrites par une unité ultérieure) restent un
+            # signal « partiel » à lire, jamais un « absent » bloquant.
+            missing = list(required)
+            detail = "fichier retiré par le pliage du contrat"
+            if missing:
+                detail += (" ; %d ligne(s) du lot non retrouvée(s) dans la "
+                           "version pliée (réécrite(s) avant le pliage)"
+                           % len(missing))
+            checks.append(
+                PathCheck(
+                    path=path, status=status, added=len(significant),
+                    present=len(significant) - len(missing),
+                    verdict="replié" if not missing else "partiel",
+                    missing_sample=[line.strip()[:80] for line in missing[:3]],
+                    note=" ; ".join(part for part in (note, detail) if part),
+                )
+            )
+            continue
         if not required and excused:
             # #8395 : toutes les lignes ajoutées par le lot ont été retirées
             # par le pliage (fragment supprimé, en-tête remplacé) : le chemin
@@ -663,6 +692,8 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
     # #8395 : le commit de pliage du contrat, cité au manifeste, explique les
     # chemins du contrat que le composeur a réécrits pour les lots composés.
     fold_exempt, fold_errors = contract_fold_paths(repo, head, manifest_text)
+    # #9662 : les fragments que ce pliage vérifié a entièrement supprimés.
+    fold_removed = folded_paths(fold_exempt)
 
     expected = collect_ids(args.expected, args.expected_file)
     if not expected and manifest.admissions:
@@ -712,7 +743,8 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
     entry_results = [
         check_entry(
             repo, entry, head, line_cache,
-            exempt=entry_exemptions(fold_exempt, entry.lots))
+            exempt=entry_exemptions(fold_exempt, entry.lots),
+            folded_removed=fold_removed)
         for entry in manifest.entries
     ]
 

@@ -91,6 +91,26 @@ class PretAuCreneauTest(_SloBase):
         later = dict(alert, lots=alert["lots"][:1], since=alert["since"] + 1)
         self.assertEqual(exploitation.alert_key(alert), exploitation.alert_key(later))
 
+    def test_train_refusal_is_reported_for_matching_project_and_lot(self):
+        checked = self.first + 60
+        documents = [
+            ({"target_key": "ameesh:main"}, {"enrollment_deferred": [
+                {"lot": self.lot["id"], "reason": "qualification failed",
+                 "checked_ts": checked}]}),
+            ({"target_key": "other:main"}, {"enrollment_deferred": [
+                {"lot": self.other["id"], "reason": "wrong project",
+                 "checked_ts": checked}]}),
+        ]
+        with mock.patch.object(exploitation, "_train_documents", return_value=documents):
+            alert = self.of(self.all_alerts(self.first + HEURE + 50 * 60),
+                            "packet_ready_waiting")[0]
+        self.assertIn("Train enrollment deferred for #%d" % self.lot["id"], alert["detail"])
+        self.assertIn("qualification failed", alert["detail"])
+        self.assertNotIn("wrong project", alert["detail"])
+        lot = next(row for row in alert["lots"] if row["lot"] == self.lot["id"])
+        self.assertEqual(lot["enrollment_deferred"]["checked_ts"], checked)
+        self.assertIn("qualification failed", self.briefs(alert)["orch"])
+
     def test_paquet_en_vol_tait_l_alerte_groupee(self):
         work.add(self.db, title="porteur", body="unités : #999999 @ cafebabe",
                  branch="integration/paquet-7759", app="ameesh", actor="test")

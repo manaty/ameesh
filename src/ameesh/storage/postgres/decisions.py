@@ -19,8 +19,11 @@ from .. import interface
 from .mailbox import PROJECT_SQL
 from .registry import NAME_LOCK_CTE, name_lock_key
 
-#: une ligne de `agent_mailbox` qui porte une demande de décision
-_IS_DECISION = "kind = 'request' AND (payload -> 'decision') IS NOT NULL"
+#: une ligne de `agent_mailbox` qui porte une demande de décision. L'objet
+#: est la seule forme valide : une référence entière (`payload.decision` = id,
+#: #9667) n'est pas une décision et reste hors de la file et de l'historique.
+_IS_DECISION = ("kind = 'request' AND (payload -> 'decision') IS NOT NULL"
+                " AND jsonb_typeof(payload -> 'decision') = 'object'")
 
 _COLUMNS = """
     id, sender, recipient, body, payload, work_item_id, status, host,

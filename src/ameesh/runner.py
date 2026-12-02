@@ -5106,6 +5106,8 @@ class AgentWorker(threading.Thread):
                             "turn's instruction follows this brief."
                             % (lot, " (branch %s)" % branche if branche else "",
                                constat, lot))
+            consigne += (" Put scratch files and directories under $TMPDIR or inside "
+                         "the registered lot worktree, not alongside worktrees.")
             return reprise.lot_brief(
                 self.cfg, self.db, self.agent, lot,
                 reason="new session dedicated to lot #%s" % lot,

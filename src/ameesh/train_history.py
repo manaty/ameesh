@@ -72,10 +72,19 @@ def admitted_ts(freeze: dict, gate: dict) -> float:
 
 
 class Recorded:
-    def __init__(self, db, path, *, provider, review_rules=None):
+    def __init__(self, db, path, *, provider, review_rules=None, sync=None):
         if provider is None:
             raise TrainError("trusted exact provenance provider required")
+        if sync is not None and not callable(sync):
+            raise TrainError("main sync reader must be callable")
         self.db, self.path, self.provider = db, path, provider
+        #: #9669: `sync(base)` is the packet's mechanical main sync (#2727),
+        #: `{"ref": "main", "sha": ...}` or None. Its commits enter every
+        #: packet of a non-main target without a member, so they are not
+        #: authored by the member whose frozen range happens to contain them
+        #: (a companion lot based on a fresh release on main). None keeps the
+        #: historical reading (target base only).
+        self.sync = sync
         self.review_rules = review_rules
         if review_rules is not None:
             self.families = tuple(getattr(review_rules, "families", ()) or ())
@@ -90,6 +99,29 @@ class Recorded:
         if proc.returncode:
             raise TrainError("cannot read complete train history: %s" % " ".join(args))
         return resolutions._text(proc)
+
+    def _synced(self, base):
+        """#9669: the exact main commit the packet syncs over ``base``, or None.
+
+        Read fresh, like the composition (`Repository.main_sync`): a later
+        main is a superset of a persisted plan's sync, and main only moves
+        through reviewed releases. A sync that cannot be read is a refusal,
+        never a silent fallback that would hide the cause again.
+        """
+        if self.sync is None:
+            return None
+        sync = self.sync(base)
+        if sync is None:
+            return None
+        sha = sync.get("sha") if isinstance(sync, dict) else None
+        if not isinstance(sync, dict) or sync.get("ref") != "main" \
+                or not isinstance(sha, str) or not train_review.SHA.fullmatch(sha):
+            raise TrainError("main sync requires ref=main and an exact full commit")
+        proc = resolutions._run(self.path, "rev-parse", "--verify", "--quiet",
+                                sha + "^{commit}")
+        if proc.returncode or resolutions._text(proc).strip() != sha:
+            raise TrainError("main sync commit %s missing from train history" % sha)
+        return sha
 
     def qualify(self, row, base, *, required, klass=None):
         proof = self.qualify_subject(row, base, required=required, klass=klass)
@@ -117,6 +149,7 @@ class Recorded:
                             base + ".." + head).splitlines()
         if not commits:
             raise TrainError("exact full base and frozen head required")
+        synced = self._synced(base)
         # No LIMIT 100: an older blocked vote must survive newer OKs by
         # other actors and repeated freezes. SQL LIMIT NULL is unbounded.
         marks = storage.of(self.db).work.milestones(row["work_item_id"], None)
@@ -145,7 +178,8 @@ class Recorded:
                 self.db, item, freeze, commits, self.path, self.families,
                 reference=reference, reference_families=reference_families,
                 provider=self.provider, strict=True,
-                base=base, head=head, target=base)
+                base=base, head=head, target=base,
+                admitted_heads=(synced,) if synced else ())
             if unknown:
                 raise TrainError("unknown historical author for commit %s" % unknown[0])
             # #3584 : un auteur prouvé sous plusieurs familles n'est pas sans
