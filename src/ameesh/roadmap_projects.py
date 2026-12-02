@@ -153,10 +153,11 @@ def sync_accepted(tx, canon):
     for key, previous in old.items():
         if not previous["active"] or key in seen:
             continue
-        _, member, path, _ = cards.split_ref(previous["revision"])
-        # If a federation member was removed, the root manifest attests the removal.
+        _, member, path, commit = cards.split_ref(previous["revision"])
+        # A membership or scope change can remove a card at an unchanged member SHA.
         source = sources.get(member)
-        revision = (cards.make_ref(canon, member, path, source.commit) if source else
+        revision = (cards.make_ref(canon, member, path, source.commit)
+                    if source and source.commit != commit else
                     cards.make_ref(canon, canon.sources[0].member, "federation.yaml",
                                    canon.sources[0].commit))
         changes.append((key, revision, previous["definition"], False))
