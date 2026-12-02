@@ -21,8 +21,9 @@ is configured:
 The pass writes nothing. An alert lasts as long as its cause: it is resolved
 once the canon is back `ok` and the host holds its leases again. Each host
 gives at most one alert per canon and per recipient. Every host is examined;
-at most `MAX_HOSTS` hosts are alerted one by one (oldest episodes first), and
-one overflow alert names the others.
+at most `MAX_HOSTS` hosts are alerted one by one (oldest episodes first); the
+others go in one overflow alert per responsible human (and one for the
+operator), each cause with its reason and commit.
 """
 from __future__ import annotations
 
@@ -137,13 +138,13 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
     # the cut does not make alerts come and go from one pass to the next
     causes.sort(key=lambda c: (c[0], c[1], c[2]))
     kept_hosts: list[str] = []
-    overflow: list[str] = []
+    #: causes beyond the bound, grouped by recipient below
+    overflow: list[tuple] = []
     out = []
     for since, host, kind, names, state in causes:
         if host not in kept_hosts:
             if len(kept_hosts) >= MAX_HOSTS:
-                if host not in overflow:
-                    overflow.append(host)
+                overflow.append((since, host, kind, state))
                 continue
             kept_hosts.append(host)
         # (human, role): None lets notify route by the host (canon card,
@@ -179,14 +180,42 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
                               host=host, agents=names, responsible=human, recipient=role,
                               **extra))
     if overflow:
-        # one alert names every host beyond the bound: none goes unreported
-        out.append(_alert(
-            "host_canon_invalid", None, None, len(overflow), MAX_HOSTS,
-            "%d more host(s) with a canon refused or a closed gate, beyond the %d "
-            "alerted one by one: %s. See `ameesh hosts <host>`"
-            % (len(overflow), MAX_HOSTS, ", ".join(sorted(overflow))),
-            host=None, hosts=sorted(overflow), responsible=operator,
-            recipient="overflow"))
+        # B cx/ds (#9660): beyond the bound, each responsible human still gets
+        # its own hosts, with reason and commit — one alert per human (and one
+        # for the operator, who sees all). The host set is in the key: a host
+        # entering the overflow makes a new mail.
+        groups: dict = {}
+        for since, host, kind, state in overflow:
+            human = responsibles.get(host)
+            groups.setdefault((human, "overflow"), []).append((since, host, kind, state))
+            if operator and operator != human:
+                groups.setdefault((operator, "overflow-operator"), []).append(
+                    (since, host, kind, state))
+        for (human, role), items in sorted(groups.items(),
+                                           key=lambda kv: (kv[0][0] or "", kv[0][1])):
+            lines = []
+            for since, host, kind, state in items:
+                if kind == "host_canon_invalid":
+                    commit = (state.get("refused_commit") or state.get("last_good_commit")
+                              or "none")
+                    lines.append("%s: canon %s %s for %s (%s; commit %s)" % (
+                        host, state.get("canon") or "default", state.get("status"),
+                        _duration(now - since), reason_code(state), commit[:12]))
+                else:
+                    lines.append("%s: no lease for %s" % (host, _duration(now - since)))
+            hosts = sorted({host for _s, host, _k, _st in items})
+            out.append(_alert(
+                "host_canon_invalid", None, min(i[0] for i in items), len(hosts),
+                MAX_HOSTS,
+                "%d host(s) with a canon refused or a closed gate, beyond the %d alerted "
+                "one by one: %s. See `ameesh hosts <host>`"
+                % (len(hosts), MAX_HOSTS, "; ".join(lines)),
+                host=None, hosts=hosts, responsible=human, recipient=role,
+                causes=[{"host": host, "type": kind,
+                         "reason": reason_code(state) if state else None,
+                         "commit": (state.get("refused_commit")
+                                    or state.get("last_good_commit")) if state else None}
+                        for _s, host, kind, state in items]))
     return out
 
 

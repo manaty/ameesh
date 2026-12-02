@@ -135,27 +135,80 @@ class ProjectTest(unittest.TestCase):
                              [agent(host=late, canon="")], many, responsibles={})
         self.assertEqual(alert["host"], late)
 
-    def test_bounded_with_one_overflow_alert(self):
-        many = {"h%03d" % i: {"sampled_ts": NOW} for i in range(subject.MAX_HOSTS + 10)}
+    def fleet(self, extra=10):
+        many = {"h%03d" % i: {"sampled_ts": NOW} for i in range(subject.MAX_HOSTS + extra)}
         agents = [agent(name="a%03d" % i, host=h, canon="")
                   for i, h in enumerate(sorted(many))]
-        # the last ten hosts have the oldest episodes: they are alerted first
+        # later names have the oldest episodes: they are alerted one by one
         states = [state(host=h, canon="", status_since_ts=NOW - 10 * DAY + i)
                   for i, h in enumerate(sorted(many, reverse=True))]
-        out = self.alerts(states, agents, many, responsibles={},
+        # two responsible humans share the fleet
+        responsibles = {h: "human:resp-%d" % (i % 2) for i, h in enumerate(sorted(many))}
+        return many, agents, states, responsibles
+
+    def test_overflow_reaches_each_responsible_with_reason_and_commit(self):
+        """B cx/ds (#9660): beyond the bound, every responsible human gets its
+        hosts, each with its reason and commit; the operator gets them all."""
+        many, agents, states, responsibles = self.fleet()
+        out = self.alerts(states, agents, many, responsibles=responsibles,
                           operator="human:smichea")
         single = [a for a in out if a.get("host") and a["recipient"] == "host"]
         self.assertEqual(len(single), subject.MAX_HOSTS)
         self.assertIn(sorted(many)[-1], {a["host"] for a in single})
-        overflow, = [a for a in out if a["recipient"] == "overflow"]
-        self.assertEqual(len(overflow["hosts"]), 10)
-        self.assertEqual(overflow["responsible"], "human:smichea")
-        self.assertFalse(set(overflow["hosts"]) & {a["host"] for a in single})
+        overflow = [a for a in out if a["recipient"] == "overflow"]
+        self.assertEqual({a["responsible"] for a in overflow},
+                         {"human:resp-0", "human:resp-1"})
+        beyond = set(sorted(many)[:10])
+        for alert in overflow:
+            self.assertEqual(set(alert["hosts"]),
+                             {h for h in beyond if responsibles[h] == alert["responsible"]})
+            for cause in alert["causes"]:
+                self.assertEqual((cause["reason"], cause["commit"]),
+                                 ("project-modules-invalid", "a" * 40))
+            self.assertIn("project-modules-invalid", alert["detail"])
+        operator, = [a for a in out if a["recipient"] == "overflow-operator"]
+        self.assertEqual(set(operator["hosts"]), beyond)
+        self.assertFalse(beyond & {a["host"] for a in single})
         # stable: the same causes give the same alerts at the next pass
-        again = self.alerts(states, agents, many, responsibles={},
+        again = self.alerts(states, agents, many, responsibles=responsibles,
                             operator="human:smichea")
         self.assertEqual([exploitation.alert_key(a) for a in out],
                          [exploitation.alert_key(a) for a in again])
+
+    def test_a_host_entering_the_overflow_makes_a_new_mail(self):
+        many, agents, states, responsibles = self.fleet(extra=0)
+        before = {exploitation.alert_key(a) for a in self.alerts(
+            states, agents, many, responsibles=responsibles, operator="human:smichea")}
+        self.assertEqual(len(before), subject.MAX_HOSTS * 2)
+        many["h999"] = {"sampled_ts": NOW}
+        agents.append(agent(name="a999", host="h999", canon=""))
+        states.append(state(host="h999", canon="", status_since_ts=NOW - DAY))
+        responsibles["h999"] = "human:resp-0"
+        after = self.alerts(states, agents, many, responsibles=responsibles,
+                            operator="human:smichea")
+        new = [a for a in after if exploitation.alert_key(a) not in before]
+        self.assertEqual({(a["recipient"], a["responsible"]) for a in new},
+                         {("overflow", "human:resp-0"),
+                          ("overflow-operator", "human:smichea")})
+        for alert in new:
+            self.assertEqual(alert["hosts"], ["h999"])
+        # one more host in an already sent overflow changes its key too
+        many["h998"] = {"sampled_ts": NOW}
+        agents.append(agent(name="a998", host="h998", canon=""))
+        states.append(state(host="h998", canon="", status_since_ts=NOW - DAY + 1))
+        responsibles["h998"] = "human:resp-0"
+        keys = {exploitation.alert_key(a) for a in after}
+        later = self.alerts(states, agents, many, responsibles=responsibles)
+        grown, = [a for a in later if a["recipient"] == "overflow"]
+        self.assertEqual(grown["hosts"], ["h998", "h999"])
+        self.assertNotIn(exploitation.alert_key(grown), keys)
+
+    def test_never_leased_agent_falls_back_on_its_creation(self):
+        """B ds (#9660): an admitted agent that never held a lease nor ran a
+        turn is dated by its creation, so the closed gate is seen."""
+        fresh = agent(lease_expires_ts=None, last_turn_ts=None, created_ts=NOW - 2 * DAY)
+        alert, = self.alerts(states=[], agents=[fresh])
+        self.assertEqual((alert["type"], alert["since"]), ("host_gate_closed", NOW - 2 * DAY))
 
 
 class StatusSinceDbTest(PgTestCase):
@@ -208,12 +261,22 @@ class StatusSinceDbTest(PgTestCase):
         self.assertEqual(subject.alerts(self.cfg, self.db, listing, now, canons=[],
                                         readings={"mac": {"sampled_ts": now - 10}}), [])
 
+    def test_listing_carries_the_creation(self):
+        self.db.execute("INSERT INTO agent_registry (name, host, status) VALUES "
+                        "('tpk-new-9660', 'mac', 'idle') ON CONFLICT (name) DO NOTHING")
+        self.addCleanup(self.db.execute,
+                        "DELETE FROM agent_registry WHERE name = 'tpk-new-9660'")
+        row, = [r for r in storage.of(self.db).operations.listing()
+                if r["name"] == "tpk-new-9660"]
+        self.assertIsNotNone(row["created_ts"])
+
     def test_hosts_shows_canon_state_and_last_lease(self):
         self.record("invalid")
         self.db.execute(
             "INSERT INTO agent_registry (name, host, canon, status, lease_owner, "
-            " lease_expires_at) VALUES ('tpk-dev-9660', 'mac', 'tpk', 'idle', 'r', "
-            " now() - interval '3 hours') ON CONFLICT (name) DO NOTHING")
+            " lease_expires_at, created_at) VALUES ('tpk-dev-9660', 'mac', 'tpk', 'idle', "
+            " 'r', now() - interval '3 hours', now() - interval '5 days') "
+            "ON CONFLICT (name) DO NOTHING")
         self.addCleanup(self.db.execute,
                         "DELETE FROM agent_registry WHERE name = 'tpk-dev-9660'")
         text = self.mesh("hosts", "mac")
