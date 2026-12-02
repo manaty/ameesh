@@ -147,10 +147,29 @@ def archive_private_origin(path: str, head: str, host: str, agent: str) -> dict:
         current = output("rev-parse", "--verify", "HEAD")
         if current != head:
             raise ArchiveRefused("HEAD changed before archive")
-        # A linked worktree shares refs with its repository. Conservatively
-        # refuse if any locally referenced unpushed commit is outside HEAD;
-        # pushing just HEAD cannot preserve that other history.
-        commits = output("rev-list", "--all", "--not", "--remotes").splitlines()
+        # Shared branch refs survive removal of a linked worktree. Only its
+        # private refs disappear with it; a standalone repository loses all
+        # refs and therefore requires the stronger whole-repository check.
+        gitdir = output("rev-parse", "--path-format=absolute", "--git-dir")
+        common = output("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if os.path.realpath(gitdir) == os.path.realpath(common):
+            commits = output("rev-list", "--all", "--not", "--remotes").splitlines()
+        else:
+            commits = []
+            for namespace in ("worktree", "bisect", "rewritten"):
+                directory = os.path.join(gitdir, "refs", namespace)
+                if os.path.islink(directory):
+                    raise ArchiveRefused("private ref directory is a symlink")
+                if not os.path.lexists(directory):
+                    continue
+                def onerror(exc):
+                    raise ArchiveRefused("private refs unreadable") from exc
+                for root, dirs, files in os.walk(directory, onerror=onerror):
+                    if any(os.path.islink(os.path.join(root, name)) for name in dirs + files):
+                        raise ArchiveRefused("private ref is a symlink")
+                    for name in files:
+                        ref = os.path.relpath(os.path.join(root, name), gitdir)
+                        commits.append(output("rev-parse", "--verify", ref + "^{commit}"))
         for commit in commits:
             _git(path, "merge-base", "--is-ancestor", commit, head)
         date = datetime.now(timezone.utc).strftime("%Y%m%d")

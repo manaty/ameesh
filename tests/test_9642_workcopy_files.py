@@ -230,6 +230,52 @@ class CommitPreservationTest(unittest.TestCase):
                 self.assertEqual(git("rev-parse", "refs/remotes/origin/saved"), head)
                 self.assertFalse(archive.head_on_origin(tree, head))
 
+    def test_linked_worktree_archives_head_without_blocking_on_sibling(self):
+        from ameesh import housekeeping_archive as archive
+        with tempfile.TemporaryDirectory() as root:
+            repo = os.path.join(root, "repo")
+            os.mkdir(repo)
+            def git(where, *args):
+                return subprocess.run(["git", "-C", where, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git(repo, "init", "-q")
+            git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com",
+                "commit", "--allow-empty", "-qm", "base")
+            a, b = os.path.join(root, "a"), os.path.join(root, "b")
+            git(repo, "worktree", "add", "-qb", "a", a)
+            git(repo, "worktree", "add", "-qb", "b", b)
+            for tree in (a, b):
+                git(tree, "-c", "user.name=T", "-c", "user.email=t@example.com",
+                    "commit", "--allow-empty", "-qm", os.path.basename(tree))
+            head, sibling = git(a, "rev-parse", "HEAD"), git(b, "rev-parse", "HEAD")
+            real_git, real_run = archive._git, subprocess.run
+            refs = {}
+            def fake_git(path, *args, **kwargs):
+                if args[:2] == ("remote", "get-url"):
+                    return SimpleNamespace(stdout=b"https://github.com/acme/repo.git\n")
+                if args[0] == "push":
+                    sha, ref = args[-1].split(":", 1)
+                    refs[ref] = sha
+                    return SimpleNamespace(stdout=b"")
+                if args[0] == "ls-remote":
+                    ref = args[-1]
+                    return SimpleNamespace(stdout=(refs[ref] + "\t" + ref + "\n").encode()
+                                           if ref in refs else b"")
+                return real_git(path, *args, **kwargs)
+            def fake_run(args, **kwargs):
+                if args[0] == "gh":
+                    return SimpleNamespace(returncode=0, stdout=b'{"private":true}')
+                return real_run(args, **kwargs)
+            with mock.patch.object(archive, "_git", side_effect=fake_git), \
+                 mock.patch.object(archive.subprocess, "run", side_effect=fake_run):
+                result = archive.archive_private_origin(a, head, "host", "agent")
+                self.assertEqual(refs[result["ref"]], head)
+                git(a, "update-ref", "refs/worktree/private", sibling)
+                with self.assertRaises(archive.ArchiveRefused):
+                    archive.archive_private_origin(a, head, "host", "agent")
+            git(repo, "worktree", "remove", a)
+            self.assertEqual(git(repo, "rev-parse", "refs/heads/b"), sibling)
+
     def test_remote_archive_verifies_ref_and_reports_evidence(self):
         from ameesh import housekeeping_archive as archive
         head = "a" * 40
