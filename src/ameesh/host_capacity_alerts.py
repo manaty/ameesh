@@ -6,8 +6,14 @@ TYPES = ('host_idle_reserved', 'baseline_oversized')
 
 
 def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
-            held_hosts=(), draining_hosts=(), orchestrators=(), provider_running=()):
+            held_hosts=(), draining_hosts=(), orchestrators=(), provider_running=(),
+            drain_refused=None):
     """Alert projection over A2 evidence; no host lifecycle effects.
+
+    `drain_refused` (#9694) maps a host to the open lots for which
+    `ameesh host drain` refuses it (`host_release.release_check`): a lot
+    waiting for review or a human is not actionable, so the host reads idle,
+    yet the drain this alert proposes is refused. No drain proposal then.
 
     A host whose `capacity` is `none` admits no agent (#7727): it is outside
     both the reserved-idle alert and the oversized-baseline count, even when
@@ -31,6 +37,8 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
     out = []
     for host, fp in idle.items():
         if fp.get('capacity') != 'burst' and host not in provider_running:
+            continue
+        if fp.get('capacity') == 'burst' and host in (drain_refused or {}):
             continue
         agents = sorted(a['name'] for a in listing if a.get('host') == host)
         if fp.get('capacity') != 'burst':
@@ -126,7 +134,33 @@ def alerts(cfg, db, listing, now, *, canons, readings, held_hosts=(), orchestrat
     return project(footprints, listing, now=now, idle_after_s=cfg.idle_after_s,
                    baseline_hosts=cfg.baseline_hosts, held_hosts=held_hosts,
                    draining_hosts=excluded, orchestrators=orchestrators,
-                   provider_running=running)
+                   provider_running=running,
+                   drain_refused=_drain_refused(db, footprints, listing, controls))
+
+
+def _drain_refused(db, footprints, listing, controls):
+    """#9694: the idle burst hosts `ameesh host drain` would refuse.
+
+    The drain replays `release_check` (#8384) and refuses a host while an
+    agent placed there has an open lot. The open lots are read only when a
+    burst host reads idle (rare); an unreadable list keeps the alert."""
+    idle = [host for host, fp in footprints.items()
+            if fp.get('state') == 'idle' and fp.get('capacity') == 'burst']
+    if not idle:
+        return {}
+    from . import host_release
+    try:
+        lots = storage.of(db).operations.open_lots_activity(None)
+    except Exception:
+        return {}
+    by_host = {row['host']: row for row in controls}
+    out = {}
+    for host in idle:
+        check = host_release.release_check(host, listing, lots,
+                                           controls=by_host, holds={})
+        if not check['ok']:
+            out[host] = [lot['id'] for lot in check['blockers']]
+    return out
 
 
 def _episode(alert):

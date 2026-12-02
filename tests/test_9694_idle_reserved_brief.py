@@ -5,13 +5,18 @@
 chaque retour refaisait un brief neuf (#242023 → #242039, 02/12 21:03-21:08Z,
 un par minute, CPU 1,15 → 1,81). Même garde que #3236/#5203/#6556 : un brief
 par épisode, une relance à 6 h. Un run déclaré (travail invité d'un hôte
-prêteur) n'est pas une réserve inoccupée : la libération le refuse.
+prêteur) n'est pas une réserve inoccupée : la libération le refuse. Un lot
+ouvert d'un agent placé (en relecture, en attente) laisse l'hôte « idle »
+mais `ameesh host drain` le refuse (`release_check`, #8384) : aucune
+proposition de vidange tant que ce refus dure, même quand le run est fini.
 """
 from __future__ import annotations
 
 import unittest
 
-from ameesh import alert_briefs, host_capacity_alerts
+from unittest import mock
+
+from ameesh import alert_briefs, config, host_capacity_alerts, host_idle, storage
 
 from . import test_5203_pause_host_brief as base
 
@@ -73,6 +78,53 @@ class DeclaredRunTest(unittest.TestCase):
                'b': self.footprint(capacity='baseline'),
                'c': self.footprint(capacity='baseline', runs=2)}
         self.assertEqual(self.project(fps, baseline_hosts=2), [])
+
+
+
+class DrainRefusedTest(unittest.TestCase):
+    """La passe d'alerte suit le refus effectif de `ameesh host drain`."""
+    HOST = 'ameesh-agents-3'
+
+    def footprint(self, runs):
+        return DeclaredRunTest.footprint(self, runs=runs)
+
+    def pass_(self, runs, lots):
+        store = mock.MagicMock()
+        store.host_lifecycle.listing.return_value = [dict(
+            host=self.HOST, mode='available', release_state='busy',
+            hook_state='busy', claims_open=True)]
+        store.operations.open_lots_activity.return_value = lots
+        listing = [dict(name='dev', host=self.HOST, mode='execute')]
+        reading = dict(sampled_ts=NOW, turns_in_progress=0,
+                       cgroup={'limits_readable': True})
+        with mock.patch.object(storage, 'of', return_value=store), \
+                mock.patch.object(host_idle, 'snapshot',
+                                  return_value={self.HOST: self.footprint(runs)}):
+            out = host_capacity_alerts.alerts(config.Config(), 'db', listing, NOW,
+                                              canons=[], readings={self.HOST: reading})
+        store.host_lifecycle.drain.assert_not_called()
+        return [a['type'] for a in out]
+
+    def test_run_fini_mais_vidange_toujours_refusee_reste_muet(self):
+        waiting = [dict(id=9694, state='qa', assignee='dev', title='relecture')]
+        self.assertEqual(self.pass_(1, waiting), [])        # run invité déclaré
+        self.assertEqual(self.pass_(0, waiting), [])        # run fini, refus persistant
+        self.assertEqual(self.pass_(0, []), ['host_idle_reserved'])  # refus levé
+
+    def test_un_lot_clos_ne_refuse_pas(self):
+        done = [dict(id=1, state='closed', assignee='dev', title='fait')]
+        self.assertEqual(self.pass_(0, done), ['host_idle_reserved'])
+
+    def test_un_lot_d_un_autre_hote_ne_refuse_pas(self):
+        other = [dict(id=2, state='qa', assignee='ailleurs', title='autre')]
+        self.assertEqual(self.pass_(0, other), ['host_idle_reserved'])
+
+    def test_liste_des_lots_illisible_garde_l_alerte(self):
+        store = mock.MagicMock()
+        store.operations.open_lots_activity.side_effect = RuntimeError('db')
+        with mock.patch.object(storage, 'of', return_value=store):
+            self.assertEqual(host_capacity_alerts._drain_refused(
+                'db', {self.HOST: self.footprint(0)}, [], []), {})
 
 
 if __name__ == "__main__":
