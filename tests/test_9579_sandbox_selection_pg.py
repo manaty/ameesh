@@ -65,3 +65,28 @@ class SandboxSelectionConcurrencyTest(PgTestCase):
         self.assertEqual(admission.model, 'model')
         self.assertEqual(admission.responsible, 'human:alice')
         self.assertEqual(admission.billing_account, 'provider')
+
+    def test_api_selection_is_reused_and_cannot_change_policy(self):
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        models = []
+        result = sandbox_relay.select_once(
+            self.db, self.admission, policy, select_plan=lambda *_: None,
+            api_available=lambda model: models.append(model) or True)
+        self.assertEqual(result, ('api_key', None))
+        self.assertEqual(models, ['model'])
+        self.assertEqual(sandbox_relay.select_once(
+            self.db, self.admission, policy,
+            select_plan=lambda *_: self.fail('selection was repeated'),
+            api_available=lambda _: self.fail('API was probed again')), result)
+        with self.assertRaises(relay.TokenError):
+            sandbox_relay.select_once(
+                self.db, self.admission, Policy('c'*40, ('plan',), False),
+                select_plan=lambda *_: 'seat', api_available=lambda _: True)
+
+    def test_api_model_probe_failure_does_not_persist_selection(self):
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        with self.assertRaises(relay.TokenError):
+            sandbox_relay.select_once(
+                self.db, self.admission, policy, select_plan=lambda *_: None,
+                api_available=lambda _: False)
+        self.assertEqual(self.db.query('select * from sandbox_relay_selections'), [])
