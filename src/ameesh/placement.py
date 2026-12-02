@@ -618,6 +618,9 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
         "capabilities": dict(profile.capabilities),
         "session": profile.session,
     }
+    if profile.relay_tiers is not None:
+        # The relay resolves the pinned policy; the Job receives no tier order.
+        verdict.limits['relay_admission'] = True
     verdict.image_digest = block.image_digest
     verdict.image = block.image
     verdict.provider = block.provider

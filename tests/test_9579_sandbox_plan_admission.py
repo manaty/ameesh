@@ -30,6 +30,23 @@ class Database:
 
 
 class SandboxPlanAdmissionTest(unittest.TestCase):
+    def test_api_credential_must_match_the_admitted_billing_account(self):
+        admission = SimpleNamespace(billing_account='billing')
+        selected = SimpleNamespace(kind='api_key_env', billing_account='billing', env='KEY')
+        other = SimpleNamespace(kind='api_key_env', billing_account='other', env='KEY')
+        def fill(env, profile):
+            self.assertIs(profile, selected)
+            env['KEY'] = 'server-secret'
+        with patch('ameesh.accounts.profiles', return_value=[selected, other]), \
+             patch('ameesh.accounts.apply_env', side_effect=fill):
+            self.assertEqual(sandbox_relay.api_key_for_admission(None, admission), 'server-secret')
+        with patch('ameesh.accounts.profiles', return_value=[selected, selected]):
+            with self.assertRaises(relay.TokenError):
+                sandbox_relay.api_key_for_admission(None, admission)
+        with patch('ameesh.accounts.profiles', return_value=[other]):
+            with self.assertRaises(relay.TokenError):
+                sandbox_relay.api_key_for_admission(None, admission)
+
     def setUp(self):
         self.token = 'amsb1.' + 'a' * 43
         self.identity = relay.Identity('sandbox:turn', 'host', 'agent', 'owner', 2, turn='turn')

@@ -90,3 +90,85 @@ class SandboxSelectionConcurrencyTest(PgTestCase):
                 self.db, self.admission, policy, select_plan=lambda *_: None,
                 api_available=lambda _: False)
         self.assertEqual(self.db.query('select * from sandbox_relay_selections'), [])
+
+    def test_request_can_only_read_an_existing_selection(self):
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        with self.assertRaises(relay.TokenError):
+            sandbox_relay.selected(self.db, self.admission, policy)
+        sandbox_relay.select_once(self.db, self.admission, policy,
+                                  select_plan=lambda *_: 'seat', api_available=lambda _: True)
+        self.assertEqual(sandbox_relay.selected(self.db, self.admission, policy), ('plan', 'seat'))
+
+    def test_fallback_is_recorded_and_fences_old_requests(self):
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        sandbox_relay.select_once(self.db, self.admission, policy,
+                                  select_plan=lambda *_: 'seat', api_available=lambda _: True)
+        request = turn_admission.relay_begin(self.db, self.admission.identity)
+        with self.assertRaises(relay.TokenError):
+            sandbox_relay.fallback_to_api(self.db, self.admission, policy, request,
+                                          'connection', api_available=lambda _: False)
+        self.assertEqual(self.db.query('select tier from sandbox_relay_selections')[0]['tier'], 'plan')
+        sandbox_relay.fallback_to_api(self.db, self.admission, policy, request, 'connection', api_available=lambda _: True)
+        row = self.db.query('select * from sandbox_relay_selections')[0]
+        self.assertEqual((row['tier'], row['account_name'], row['fallback_reason'],
+                          row['fallback_request']), ('api_key', None, 'connection', request))
+        self.assertIsNotNone(row['fallback_at'])
+        with self.assertRaises(relay.TokenError):
+            sandbox_relay.mark_response_started(self.db, self.admission, 'plan', request)
+        sandbox_relay.mark_response_started(self.db, self.admission, 'api_key', request)
+
+    def test_response_started_prevents_fallback(self):
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        sandbox_relay.select_once(self.db, self.admission, policy,
+                                  select_plan=lambda *_: 'seat', api_available=lambda _: True)
+        request = turn_admission.relay_begin(self.db, self.admission.identity)
+        sandbox_relay.mark_response_started(self.db, self.admission, 'plan', request)
+        with self.assertRaises(relay.TokenError):
+            sandbox_relay.fallback_to_api(self.db, self.admission, policy, request, 'rate_limit', api_available=lambda _: True)
+        row = self.db.query('select * from sandbox_relay_selections')[0]
+        self.assertEqual(row['tier'], 'plan')
+        self.assertIsNotNone(row['first_byte_at'])
+        self.assertIsNone(row['fallback_at'])
+
+    def test_fallback_requires_the_same_policy_and_a_live_request_marker(self):
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        sandbox_relay.select_once(self.db, self.admission, policy,
+                                  select_plan=lambda *_: 'seat', api_available=lambda _: True)
+        request = turn_admission.relay_begin(self.db, self.admission.identity)
+        different = Policy('c'*40, ('plan', 'deepseek', 'api_key'), True)
+        for selected_policy, marker in ((different, request), (policy, 'missing')):
+            with self.assertRaises(relay.TokenError):
+                sandbox_relay.fallback_to_api(self.db, self.admission, selected_policy, marker,
+                                              'connection', api_available=lambda _: True)
+        self.assertEqual(self.db.query('select tier from sandbox_relay_selections')[0]['tier'], 'plan')
+
+    def test_delivery_and_fallback_cannot_both_win(self):
+        policy = Policy('c'*40, ('plan', 'api_key'), True)
+        sandbox_relay.select_once(self.db, self.admission, policy,
+                                  select_plan=lambda *_: 'seat', api_available=lambda _: True)
+        request = turn_admission.relay_begin(self.db, self.admission.identity)
+        connections = [self.connect(), self.connect()]
+        barrier = Barrier(2)
+
+        def race(index):
+            barrier.wait(timeout=15)
+            try:
+                if index == 0:
+                    sandbox_relay.mark_response_started(connections[index], self.admission,
+                                                        'plan', request)
+                else:
+                    sandbox_relay.fallback_to_api(connections[index], self.admission,
+                                                  policy, request, 'connection', api_available=lambda _: True)
+                return True
+            except relay.TokenError:
+                return False
+
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(race, range(2)))
+        finally:
+            for connection in connections:
+                connection.close()
+        self.assertEqual(sum(results), 1)
+        row = self.db.query('select * from sandbox_relay_selections')[0]
+        self.assertEqual(row['tier'], 'plan' if results[0] else 'api_key')

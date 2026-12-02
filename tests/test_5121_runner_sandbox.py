@@ -267,6 +267,16 @@ class RunnerSandboxTest(PgTestCase):
         self.assertFalse(children)
         self.assert_cancelled_and_prompt_restored()
 
+    def test_failed_relay_admission_closes_intent_before_job(self):
+        self.pending_prompt()
+        self.admitted.limits['relay_admission'] = True
+        with mock.patch.object(runtime, 'admit_relay', side_effect=s1.Refusal('profile-refused')) as admit:
+            result, children = self.run_sandbox()
+        admit.assert_called_once()
+        self.assertFalse(result)
+        self.assertFalse(children)
+        self.assert_cancelled_and_prompt_restored()
+
     def test_context_rewrite_failure_after_admission_closes_intent(self):
         self.pending_prompt()
         original = runtime.turn_context.write

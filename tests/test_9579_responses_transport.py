@@ -5,10 +5,73 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from ameesh import relay
+from ameesh import relay, runner_sandbox
+from ameesh.storage.postgres import sandbox as sandbox_storage
 
 
 class ResponsesTransportTest(unittest.TestCase):
+    def test_plan_usage_is_attributed_to_seat_without_api_dollars(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        instance._write = mock.Mock(return_value=True)
+        instance._unrecorded = []
+        instance.prices = {}
+        identity = relay.Identity('exec', 'host', 'agent', 'owner', 1)
+        usage = relay.Usage(model='model', input_tokens=8, output_tokens=2)
+        instance._record(identity, 'plan', usage, 'turn', None, account_name='seat')
+        row = instance._write.call_args.args[0]
+        self.assertEqual((row['account'], row['usd'], row['input_tokens'], row['output_tokens']),
+                         ('seat', 0.0, 8, 2))
+
+    def test_runner_admission_does_not_follow_redirect_or_accept_foreign_route(self):
+        material = runner_sandbox.SandboxCredentials('https://relay.example/api/exec/v1/llm',
+                                                    'amsb1.token', mock.Mock())
+        connection, response = mock.Mock(), mock.Mock()
+        connection.getresponse.return_value = response
+        response.status = 200
+        response.read.return_value = b'{"route":"sandbox","protocol":"responses"}'
+        with mock.patch('http.client.HTTPSConnection', return_value=connection):
+            self.assertEqual(runner_sandbox.admit_relay(material),
+                             'https://relay.example/api/exec/v1/llm/sandbox')
+            self.assertEqual(connection.request.call_args.args[1], '/api/exec/v1/llm/sandbox/admit')
+            response.status = 302
+            with self.assertRaises(sandbox_storage.Refusal):
+                runner_sandbox.admit_relay(material)
+            response.status = 200
+            response.read.return_value = b'{"route":"https://evil.test","protocol":"responses"}'
+            with self.assertRaises(sandbox_storage.Refusal):
+                runner_sandbox.admit_relay(material)
+
+    def test_sandbox_admission_discloses_only_route_and_protocol(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        instance.config = relay.RelayConfig()
+        instance.db, instance.cfg = mock.Mock(), mock.Mock()
+        instance._db_lock = threading.Lock()
+        handler = mock.Mock()
+        handler.command, handler.path = 'POST', relay.PREFIX + 'sandbox/admit'
+        handler.headers = {'authorization': 'Bearer amsb1.' + 'x' * 43,
+                           'content-length': '2'}
+        handler.rfile, handler.wfile = io.BytesIO(b'{}'), io.BytesIO()
+        admission = mock.Mock()
+        with mock.patch('ameesh.migrations.require_compatible_writer'), \
+             mock.patch('ameesh.sandbox_relay.Tokens') as tokens, \
+             mock.patch('ameesh.sandbox_relay.admitted_policy', return_value=object()), \
+             mock.patch('ameesh.sandbox_relay.select_once', return_value=('plan', 'private-seat')):
+            tokens.return_value.verify_plan_admission.return_value = admission
+            instance.handle(handler)
+        self.assertEqual(json.loads(handler.wfile.getvalue()),
+                         {'route': 'sandbox', 'protocol': 'responses'})
+        handler.send_response.assert_called_once_with(200)
+        tokens.return_value.verify_plan_admission.assert_called_once_with('amsb1.' + 'x' * 43)
+
+    def test_sandbox_admission_refuses_non_sandbox_bearer(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        handler = mock.Mock()
+        handler.command, handler.path = 'POST', relay.PREFIX + 'sandbox/admit'
+        handler.headers = {'authorization': 'Bearer ordinary-session'}
+        handler.wfile = io.BytesIO()
+        instance.handle(handler)
+        handler.send_response.assert_called_once_with(401)
+
     def test_interrupted_responses_stream_reports_error_without_replay(self):
         instance = relay.Relay.__new__(relay.Relay)
         instance.config = relay.RelayConfig()

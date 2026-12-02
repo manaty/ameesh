@@ -710,6 +710,10 @@ class Relay:
         identity = None
         slot = False
         try:
+            if (handler.command == 'POST' and
+                    urllib.parse.urlsplit(handler.path).path == PREFIX + 'sandbox/admit'):
+                self._sandbox_admit(handler)
+                return
             provider, rest = self._route(handler)
             from . import migrations, db as db_mod
             try:
@@ -771,7 +775,8 @@ class Relay:
                 except SecretError as exc:
                     log.error("relais : %s", exc)
                     raise Refused(503, "api_error", "relais indisponible (clé du serveur)") from None
-            self._forward(handler, identity, provider, rest, body, key, len(raw), account_id=account_id)
+            self._forward(handler, identity, provider, rest, body, key, len(raw),
+                          account_id=account_id, account_name=grant.account_name if grant else None)
         except Refused as exc:
             self._error(handler, exc)
         finally:
@@ -779,6 +784,45 @@ class Relay:
                 self.limiter.leave(identity.agent)
 
     # -- étapes -------------------------------------------------------------
+    def _sandbox_admit(self, handler):
+        """Select server-side from the live turn; disclose no account or tier."""
+        from . import migrations, sandbox_relay, mediated_plan_auth
+        from . import db as db_mod
+        auth = handler.headers.get('authorization') or ''
+        token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+        if not token.startswith(sandbox_relay.PREFIX):
+            raise Refused(401, 'authentication_error', 'sandbox token required')
+        if self._parse(self._read_body(handler)) != {}:
+            raise Refused(400, 'invalid_request_error', 'empty admission object required')
+        try:
+            with self._db_lock:
+                migrations.require_compatible_writer(self.db)
+                admission = sandbox_relay.Tokens(self.db).verify_plan_admission(token)
+                policy = sandbox_relay.admitted_policy(self.cfg, admission)
+
+                def available(model):
+                    try:
+                        key = sandbox_relay.api_key_for_admission(self.cfg, admission)
+                    except TokenError:
+                        return False
+                    return self._openai_model_available(model, key)
+
+                sandbox_relay.select_once(
+                    self.db, admission, policy,
+                    select_plan=lambda tx, responsible, agent: mediated_plan_auth.select_account(
+                        tx, self.cfg, responsible, agent), api_available=available)
+        except TokenError:
+            raise Refused(403, 'permission_error', 'sandbox admission refused') from None
+        except db_mod.DbError:
+            raise Refused(503, 'api_error', 'sandbox admission unavailable') from None
+        payload = json.dumps({'route': 'sandbox', 'protocol': 'responses'}).encode()
+        handler.send_response(200)
+        handler.send_header('Content-Type', 'application/json')
+        handler.send_header('Content-Length', str(len(payload)))
+        handler.send_header('Cache-Control', 'no-store')
+        handler.end_headers()
+        handler.wfile.write(payload)
+
     def _check_credentials(self, provider: str) -> None:
         from . import db as db_mod
         try:
@@ -994,7 +1038,8 @@ class Relay:
             conn.close()
 
     def _forward(self, handler, identity: Identity, provider: str, rest: str, body: dict,
-                 key: str, request_bytes: int, *, account_id: str | None = None) -> None:
+                 key: str, request_bytes: int, *, account_id: str | None = None,
+                 account_name: str | None = None) -> None:
         base = self.config.upstreams[provider]
         target = urllib.parse.urlsplit(base)
         prefix = target.path.rstrip("/")
@@ -1081,7 +1126,7 @@ class Relay:
                 field = "max_output_tokens" if provider in ("plan", "api_key") else "max_tokens"
                 billed = settle(meter.usage, request_bytes, int(body.get(field) or self.config.max_tokens))
                 self._record(identity, provider, billed, turn, session or None,
-                             started=started, relay_request=relay_request)
+                             started=started, relay_request=relay_request, account_name=account_name)
 
     def _pipe_stream(self, handler, response, meter: UsageMeter) -> None:
         sent = 0
@@ -1128,12 +1173,13 @@ class Relay:
     # -- grand livre --------------------------------------------------------
     def _record(self, identity: Identity, provider: str, usage: Usage, turn: str | None,
                 session: str | None, started: float | None = None,
-                relay_request: str | None = None) -> None:
+                relay_request: str | None = None, account_name: str | None = None) -> None:
         harness = PROVIDERS[provider]["harness"]
         row = {"agent": identity.agent, "harness": harness, "turn": turn,
                "model": usage.model or None, "session": session,
-               "usd": round(price_usage(usage, harness, self.prices, started,
-                                        time.time()), 6),
+               "usd": (0.0 if provider == 'plan' else
+                       round(price_usage(usage, harness, self.prices, started, time.time()), 6)),
+               "account": account_name,
                "input_tokens": usage.billed_input,
                "cached_input_tokens": usage.cache_read_tokens,
                "output_tokens": usage.output_tokens,
@@ -1165,6 +1211,7 @@ class Relay:
                         cached_input_tokens=row["cached_input_tokens"],
                         output_tokens=row["output_tokens"], cum_usd=None, cum_input_tokens=None,
                         cum_cached_input_tokens=None, cum_output_tokens=None,
+                        account=row.get("account"),
                         source="relay", executor=row["executor"],
                         lease_owner=row["lease_owner"], lease_epoch=row["lease_epoch"],
                         turn_id=row.get("turn_id"), relay_call_id=row.get("relay_request"))
