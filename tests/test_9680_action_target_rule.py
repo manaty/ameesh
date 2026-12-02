@@ -54,6 +54,18 @@ class ComputedTargetTest(unittest.TestCase):
                 action_schemas.validate(send_entry(), args)
             self.assertIn('args.cc[0]', ctx.exception.errors[0])
 
+    def test_the_separator_is_checked_after_lowercasing(self):
+        # review B ameesh-cx2: "BaC" and ["B", "C"] both joined as "bac"
+        entry = send_entry()
+        entry['target']['join']['recipients'].update(args=['cc'], separator='a')
+        self.assertEqual(action_schemas.validate(entry, dict(base.SEND, cc=['B', 'C']))[1],
+                         'email:bac')
+        with self.assertRaises(action_schemas.InvalidArgs) as ctx:
+            action_schemas.validate(entry, dict(base.SEND, cc=['BaC']))
+        self.assertIn('args.cc[0]', ctx.exception.errors[0])
+        with self.assertRaises(action_schemas.InvalidArgs):
+            action_schemas.validate(entry, dict(base.SEND, cc=['BAC']))
+
     def test_operations_without_a_rule_keep_the_literal_pattern(self):
         entry = base.typed_module().ACTION_SCHEMAS['typed-mail']['send']
         self.assertEqual(action_schemas.validate(entry, dict(base.SEND, cc=['b@x.org']))[1],

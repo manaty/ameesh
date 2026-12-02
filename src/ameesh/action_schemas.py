@@ -451,7 +451,8 @@ def errors(schema, value, path="args"):
 
 def _joined(name, rule, args):
     """The value of a computed placeholder (#9680), as the target's owner
-    computes it: no item may contain the separator, nor be empty."""
+    computes it: no item may be empty nor contain the separator once
+    normalized, so two distinct sets of values never join to one target."""
     separator, items = rule["separator"], []
     for source in rule["args"]:
         value = args.get(source)
@@ -460,10 +461,13 @@ def _joined(name, rule, args):
         listed = isinstance(value, list)
         for index, item in enumerate(value if listed else [value]):
             where = "args.%s%s" % (source, "[%d]" % index if listed else "")
+            if isinstance(item, str) and rule.get("lowercase"):
+                item = item.lower()
+            # checked after lowercasing: "BaC" must not join as "b" + "c" (review B cx2)
             if not isinstance(item, str) or not item or separator in item:
                 raise InvalidArgs(["%s: the target needs a non-empty string without %r"
                                    % (where, separator)])
-            items.append(item.lower() if rule.get("lowercase") else item)
+            items.append(item)
     if rule.get("unique"):
         items = list(dict.fromkeys(items))
     if rule.get("sort"):
