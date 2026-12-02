@@ -212,6 +212,9 @@ class RunnerSandboxTest(PgTestCase):
         self.admitted.image = 'registry/reviewer@sha256:' + 'a'*64
         self.admitted.image_digest = self.admitted.image.split('@')[1]
         self.admitted.profile = 'profile'
+        self.admitted.model = 'canon-model'
+        self.admitted.limits.update(model=self.admitted.model, model_source={
+            'profile_ref': self.admitted.profile_ref, 'canon_ref': self.admitted.canon_ref})
         self.admitted.tranche = 'migration'
         self.admitted.active_deadline_seconds = 120
         self.admitted.ttl_seconds_after_finished = 3600
@@ -347,6 +350,10 @@ class RunnerSandboxTest(PgTestCase):
         self.assertEqual(len(children), 1)
         self.assertIsNotNone(children[0].returncode)
         self.assertEqual(self.db.query('select state from sandbox_turns')[0]['state'], 'succeeded')
+        limits = self.db.query('select limits from sandbox_turns')[0]['limits']
+        self.assertEqual(limits['model'], 'canon-model')
+        self.assertEqual(limits['model_source'], {'profile_ref': self.admitted.profile_ref,
+                                                  'canon_ref': self.admitted.canon_ref})
         self.assertEqual(len(self.db.query('select * from sandbox_results')), 1)
         self.assertEqual(self.db.query("select turns from agent_registry where name='agent'")[0]['turns'], 1)
         self.assertFalse(self.db.query('select * from spend_pending'))

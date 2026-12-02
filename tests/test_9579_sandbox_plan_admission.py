@@ -37,6 +37,8 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
                           placement_ref='placement', placement_digest='placement-digest',
                           canon_ref='commit',
                           billing_account='billing', responsible='human:owner')
+        self.facts['limits'] = dict(model='codex-model', model_source=dict(
+            profile_ref='profile', canon_ref='commit'))
 
     def test_reads_facts_only_after_live_identity_verification(self):
         with patch.object(sandbox_relay, '_identity', return_value=self.identity) as verify:
@@ -57,9 +59,18 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
         with self.assertRaises(relay.TokenError):
             sandbox_relay.Tokens(Database([self.facts])).verify_plan_admission('invalid')
 
+    def test_missing_or_unbound_model_is_refused(self):
+        for limits in ({}, {'model': 'codex-model', 'model_source': {'canon_ref': 'other'}}):
+            facts = dict(self.facts, limits=limits)
+            with self.subTest(limits=limits), patch.object(sandbox_relay, '_identity', return_value=self.identity):
+                with self.assertRaises(relay.TokenError):
+                    sandbox_relay.Tokens(Database([facts])).verify_plan_admission(self.token)
+
     def test_policy_is_loaded_at_admitted_commit_and_checks_both_cards(self):
-        admission = sandbox_relay.PlanAdmission(identity=self.identity, **self.facts)
-        agent = SimpleNamespace(fiche=SimpleNamespace(ref='profile', digest='digest'),
+        facts = dict(self.facts)
+        facts.pop('limits')
+        admission = sandbox_relay.PlanAdmission(identity=self.identity, model='codex-model', **facts)
+        agent = SimpleNamespace(fiche=SimpleNamespace(ref='profile', digest='digest'), model='codex-model',
                                 sandbox=SimpleNamespace(relay_tiers=['plan', 'api']))
         host = SimpleNamespace(fiche=SimpleNamespace(ref='placement', digest='placement-digest'),
                                policy=SimpleNamespace(sandbox=SimpleNamespace(relay_tiers=['api'])))
@@ -73,13 +84,19 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
             policy = sandbox_relay.admitted_policy(None, admission)
             self.assertEqual(policy.order, ('api_key',))
             load.assert_called_once_with('root', ref='commit', default=True)
+            agent.model = 'other-model'
+            with self.assertRaises(relay.TokenError):
+                sandbox_relay.admitted_policy(None, admission)
+            agent.model = 'codex-model'
             host.fiche.digest = 'changed'
             with self.assertRaises(relay.TokenError):
                 sandbox_relay.admitted_policy(None, admission)
 
     def test_selection_reuses_first_choice_and_refuses_changed_owner(self):
         from ameesh.mediated_relay_policy import Policy
-        admission = sandbox_relay.PlanAdmission(identity=self.identity, **self.facts)
+        facts = dict(self.facts)
+        facts.pop('limits')
+        admission = sandbox_relay.PlanAdmission(identity=self.identity, model='codex-model', **facts)
         policy = Policy('commit', ('plan', 'api_key'), True)
 
         class SelectionTx:
@@ -115,10 +132,11 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
             tx.responsible = 'human:owner'
             tx.selection = []
             self.assertEqual(sandbox_relay.select_once(database, admission, policy,
-                             select_plan=lambda *_: None, api_available=lambda: True),
+                             select_plan=lambda *_: None, api_available=api),
                              ('api_key', None))
+            api.assert_called_once_with('codex-model')
             tx.selection = []
             with self.assertRaises(relay.TokenError):
                 sandbox_relay.select_once(database, admission, policy,
                                           select_plan=lambda *_: None,
-                                          api_available=lambda: False)
+                                          api_available=lambda _: False)

@@ -274,7 +274,7 @@ def run(worker, spec, selected):
         if not claim.begun and not registry.begin_turn(
                 worker.db, worker.name, worker.runner.runner_id, worker.epoch, 'sandbox turn'):
             return False
-        if not worker._compta_marque(0, 'sandbox', worker.agent.get('model'),
+        if not worker._compta_marque(0, 'sandbox', admitted.model,
                                      work_item_id=spec.get('lot'), turn_id=turn_id):
             raise s1.Refusal('missing')
         marker = worker._compta_travail
@@ -284,7 +284,7 @@ def run(worker, spec, selected):
             kind=spec.get('kind') or 'mail', started_ts=time.time(), session=None,
             work_item_id=spec.get('lot'), lease_owner=worker.runner.runner_id,
             lease_epoch=worker.epoch, lease_expires_ts=worker.lease_deadline,
-            requests=requests, harness=worker.agent['harness'], model=worker.agent.get('model'),
+            requests=requests, harness=worker.agent['harness'], model=admitted.model,
             budget_usd=worker.agent.get('budget_usd'), spent_usd=worker.agent.get('spent_usd'),
             spend_key=spend_key, marker=marker, reservation=None)
         turn_context.write(worker.state_dir, document, secrets=turn_context.environment_secrets())
@@ -307,11 +307,13 @@ def run(worker, spec, selected):
         document['accounting']['reservation'] = turn_context._reservation(reservation)
         turn_context.write(worker.state_dir, document, secrets=turn_context.environment_secrets())
         material = credentials(worker, row)
+        persisted = adapter.snapshot()
         job_input = dict(schema='ameesh-sandbox-job/1', turn_id=turn_id, epoch=worker.epoch,
                          owner=worker.runner.runner_id, deadline_ts=_deadline(row['deadline_ts']),
                          image_digest=admitted.image_digest,
                          scope=row['scope'], scope_digest=row['scope_digest'], limits=admitted.limits,
-                         source=executable_source, prompt=spec['prompt'], relay_url=material.base_url)
+                         source=executable_source, prompt=spec['prompt'], relay_url=material.base_url,
+                         model=persisted['limits']['model'])
         job = JobSpec(JobIdentity(turn_id, worker.name, worker.epoch, host.title,
                                   admitted.profile, admitted.namespace), admitted.image,
                       admitted.active_deadline_seconds, admitted.ttl_seconds_after_finished)

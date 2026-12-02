@@ -47,6 +47,11 @@ retry-family attempt and both reservations together. The S4 supervisor must use
 this boundary before creating a Job. This tranche implementation does not
 activate the supervisor or create Jobs.
 
+The sandbox model comes from the Agent card at the admitted canon revision and
+is stored with its source in the immutable S2 snapshot. A missing model refuses
+admission. Registry overrides such as `ameesh set model=` do not change sandbox
+turns; update the Agent card and synchronize canon instead.
+
 S1 completion/cancellation receives `turn_admission.sandbox_settle` as its
 `(tx, admission, outcome)` callback. It commits the receipt, turn close and both
 settlements in the caller's transaction. A sandbox result's reported cost is

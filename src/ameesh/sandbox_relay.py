@@ -87,7 +87,7 @@ class Tokens:
                     return identity
                 facts = tx.query('select s.profile_ref,s.profile_digest,s.placement_ref,'
                                  ' s.placement_digest,s.canon_ref,r.billing_account,'
-                                 ' a.responsible,a.canon as registry_canon from sandbox_turns s'
+                                 ' a.responsible,a.canon as registry_canon,s.limits from sandbox_turns s'
                                  ' join tranche_reservations r on r.spend_key = s.spend_key'
                                  ' and r.turn_id = s.turn_id and r.agent = s.agent'
                                  ' join account_reservations ar on ar.spend_key = s.spend_key'
@@ -98,7 +98,14 @@ class Tokens:
                         ('profile_ref', 'profile_digest', 'placement_ref', 'placement_digest',
                          'canon_ref', 'billing_account', 'responsible')):
                     raise relay.TokenError('sandbox admission unavailable')
-                return PlanAdmission(identity=identity, **facts[0])
+                values = dict(facts[0])
+                limits = values.pop('limits')
+                if (not isinstance(limits, dict) or not isinstance(limits.get('model'), str)
+                        or not limits['model'].strip()
+                        or limits.get('model_source') != {
+                            'profile_ref': values['profile_ref'], 'canon_ref': values['canon_ref']}):
+                    raise relay.TokenError('sandbox model unavailable')
+                return PlanAdmission(identity=identity, model=limits['model'], **values)
         except s1.Refusal as exc:
             raise relay.TokenError(exc.code) from None
 
@@ -113,6 +120,7 @@ class PlanAdmission:
     canon_ref: str
     billing_account: str
     responsible: str
+    model: str
     registry_canon: str | None = None
 
 
@@ -134,7 +142,8 @@ def admitted_policy(cfg, admission):
                 or agent.fiche.ref != admission.profile_ref
                 or host.fiche.ref != admission.placement_ref
                 or canon.card_digest(agent.fiche) != admission.profile_digest
-                or canon.card_digest(host.fiche) != admission.placement_digest):
+                or canon.card_digest(host.fiche) != admission.placement_digest
+                or agent.model != admission.model):
             raise ValueError('admitted cards differ')
         return mediated_relay_policy.sandbox_policy(
             agent.sandbox, host.policy.sandbox, ref=admission.canon_ref)
@@ -180,7 +189,9 @@ def select_once(db, admission, policy, *, select_plan, api_available):
                     if not isinstance(account, str) or not NAME_RE.fullmatch(account):
                         raise relay.TokenError('invalid sandbox account selection')
                 elif tier == 'api_key':
-                    if api_available() is not True:
+                    # Check the model bound to this admission, never an
+                    # arbitrary request model or a substituted default.
+                    if api_available(admission.model) is not True:
                         continue
                 else:
                     # DeepSeek's JobSpec and protocol belong to lot #9659.

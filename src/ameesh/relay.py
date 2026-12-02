@@ -99,6 +99,9 @@ PROVIDERS = {
                  "upstream_env": "AMEESH_RELAY_DEEPSEEK_UPSTREAM",
                  "key_env": "DEEPSEEK_API_KEY",
                  "key_file_env": "AMEESH_RELAY_DEEPSEEK_KEY_FILE"},
+    "api_key": {"harness": "codex", "upstream": "https://api.openai.com/v1",
+                "upstream_env": "AMEESH_RELAY_OPENAI_UPSTREAM",
+                "key_env": "OPENAI_API_KEY", "key_file_env": "AMEESH_RELAY_OPENAI_KEY_FILE"},
 }
 
 #: côté appareil : variables du harnais qui portent l'URL du relais et le jeton
@@ -800,6 +803,8 @@ class Relay:
         provider, _, rest = path[len(PREFIX):].partition("/")
         if provider not in PROVIDERS:
             raise Refused(404, "not_found_error", "fournisseur inconnu")
+        if provider == "api_key":
+            raise Refused(404, "not_found_error", "route inconnue")
         rest = rest.rstrip("/")
         if provider == "plan" and handler.command == "POST" and rest == "v1/responses":
             return provider, rest
@@ -956,13 +961,37 @@ class Relay:
         kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         return kind(parts.hostname, parts.port, timeout=self.config.upstream_timeout)
 
+    def _openai_model_available(self, model: str, key: str) -> bool:
+        """Check this credential can see the exact model; failures deny fallback."""
+        if not isinstance(model, str) or not model.strip():
+            return False
+        base = self.config.upstreams['api_key']
+        prefix = urllib.parse.urlsplit(base).path.rstrip('/')
+        path = prefix + '/models/' + urllib.parse.quote(model, safe='')
+        conn = self._connection(base)
+        try:
+            conn.request('GET', path, headers={'Authorization': 'Bearer ' + key,
+                                               'Accept': 'application/json'})
+            response = conn.getresponse()
+            if response.status != 200:
+                return False
+            data = response.read(65537)
+            if len(data) > 65536:
+                return False
+            document = json.loads(data)
+            return isinstance(document, dict) and document.get('id') == model
+        except (OSError, http.client.HTTPException, ValueError, UnicodeError):
+            return False
+        finally:
+            conn.close()
+
     def _forward(self, handler, identity: Identity, provider: str, rest: str, body: dict,
                  key: str, request_bytes: int, *, account_id: str | None = None) -> None:
         base = self.config.upstreams[provider]
         target = urllib.parse.urlsplit(base)
         prefix = target.path.rstrip("/")
         # même règle que dsh : un `/v1` final de la base est réutilisé
-        path = (prefix + "/responses" if provider == "plan" else
+        path = (prefix + "/responses" if provider in ("plan", "api_key") else
                 (prefix[:-3] if prefix.endswith("/v1") else prefix) + "/" + rest)
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json",
@@ -974,14 +1003,15 @@ class Relay:
             value = handler.headers.get(name)
             if value:
                 headers[name] = value
-        if provider == "plan":
+        if provider in ("plan", "api_key"):
             headers.pop("x-api-key")
             headers.pop("anthropic-version")
             for name in FORWARD_HEADERS:
                 headers.pop(name, None)
             headers["Authorization"] = "Bearer " + key
-            headers["ChatGPT-Account-Id"] = account_id
-        meter = (ResponsesUsageMeter if provider == "plan" else UsageMeter)(str(body.get("model") or ""))
+            if provider == "plan":
+                headers["ChatGPT-Account-Id"] = account_id
+        meter = (ResponsesUsageMeter if provider in ("plan", "api_key") else UsageMeter)(str(body.get("model") or ""))
         started = time.time()
         turn = identity.turn or self._turn_header(handler)
         session = (handler.headers.get("x-deepseek-harness-session-id") or "").strip()
@@ -1012,7 +1042,7 @@ class Relay:
             raw = None
             if not streaming:
                 raw = response.read(MAX_BUFFERED_RESPONSE + 1)
-                if provider != "plan" and (status == 401 or (status == 403 and upstream_auth_error(raw))):
+                if provider not in ("plan", "api_key") and (status == 401 or (status == 403 and upstream_auth_error(raw))):
                     self._auth_failed(provider, key, status)
             handler.send_response(status)
             handler.send_header("Content-Type", ctype)

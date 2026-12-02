@@ -9,6 +9,23 @@ from ameesh import relay
 
 
 class ResponsesTransportTest(unittest.TestCase):
+    def test_api_model_probe_requires_exact_model_and_success(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        instance.config = relay.RelayConfig(upstreams={'api_key': 'https://api.example/v1'})
+        response = mock.Mock(status=200)
+        response.read.return_value = b'{"id":"model-a"}'
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
+        instance._connection = mock.Mock(return_value=connection)
+        self.assertTrue(instance._openai_model_available('model-a', 'secret'))
+        connection.request.assert_called_once_with('GET', '/v1/models/model-a',
+                                                   headers={'Authorization': 'Bearer secret',
+                                                            'Accept': 'application/json'})
+        self.assertFalse(instance._openai_model_available('model-b', 'secret'))
+        response.status = 404
+        self.assertFalse(instance._openai_model_available('model-a', 'secret'))
+        connection.close.assert_called()
+
     def test_codex_and_deepseek_use_their_own_canon_policy(self):
         cfg = mock.Mock()
         canonical = relay.CanonPolicy(lambda: object())
@@ -58,6 +75,15 @@ class ResponsesTransportTest(unittest.TestCase):
             self.assertNotIn(b'native-secret', handler.wfile.getvalue())
             usage = instance._record.call_args.args[2]
             self.assertEqual((usage.input_tokens, usage.cache_read_tokens, usage.output_tokens), (7, 3, 2))
+            instance.config.upstreams['api_key'] = 'http://127.0.0.1:%d/v1' % server.server_port
+            instance._forward(handler, identity, 'api_key', 'v1/responses',
+                              {'model': 'model', 'stream': False}, 'api-secret', 60)
+            path, headers, body = seen[1]
+            self.assertEqual(path, '/v1/responses')
+            self.assertEqual(headers['Authorization'], 'Bearer api-secret')
+            self.assertNotIn('ChatGPT-Account-Id', headers)
+            self.assertNotIn('x-api-key', headers)
+            self.assertNotIn(b'api-secret', handler.wfile.getvalue())
         finally:
             server.shutdown()
             server.server_close()
@@ -72,3 +98,9 @@ class ResponsesTransportTest(unittest.TestCase):
         with self.assertRaises(relay.Refused):
             instance._plan_grant(handler)
         instance.verifier.verify_token.assert_not_called()
+
+    def test_api_tier_is_not_a_caller_selected_route(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        handler = mock.Mock(path=relay.PREFIX + 'api_key/v1/messages', command='POST')
+        with self.assertRaises(relay.Refused):
+            instance._route(handler)
