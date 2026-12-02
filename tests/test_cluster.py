@@ -495,6 +495,11 @@ FERMEES = {
 #: L232b (0417) : l'état interne du contrôleur de release reste hors contrat,
 #: sauf `host_release_fences.host`, lu par `ameesh_host_gate_state` (l.314).
 HORS_CONTRAT = {
+    # #9653 (0624) : les définitions de projets et leur historique sont lus
+    # par le portefeuille ; le rôle de supervision n'en consomme aucune colonne.
+    "roadmap_projects": {"id", "canon", "local_id", "revision", "definition", "active"},
+    "roadmap_project_revisions": {"ordinal", "project_id", "revision", "definition",
+                                  "active", "recorded_at"},
     # #8553 (0619) : baux des jobs invités et marqueur « drain en attente »,
     # état interne du client offload et du drain ; aucun GRANT ajouté.
     # #9585 (0620) : `reason` porte le motif du différé, lu par `host status`.
