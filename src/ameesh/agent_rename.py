@@ -98,6 +98,9 @@ CASCADED = (
 # Evidence, authority and unrelated names: never rewritten. Executor
 # allowlists (jsonb) are granted authority, read through the alias.
 KEPT = (
+    # #9579: grants bind the original lease identity; a rename must not
+    # transfer their bearer authority to the new spelling.
+    "mediated_relay_grants.agent",
     # #7518 (0581): historical statement author and request attribution.
     # Admission/settlement use account + attempt_id, never this spelling.
     "credit_cycles.actor", "credit_requests.agent",

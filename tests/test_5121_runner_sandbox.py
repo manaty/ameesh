@@ -212,6 +212,9 @@ class RunnerSandboxTest(PgTestCase):
         self.admitted.image = 'registry/reviewer@sha256:' + 'a'*64
         self.admitted.image_digest = self.admitted.image.split('@')[1]
         self.admitted.profile = 'profile'
+        self.admitted.model = 'canon-model'
+        self.admitted.limits.update(model=self.admitted.model, model_source={
+            'profile_ref': self.admitted.profile_ref, 'canon_ref': self.admitted.canon_ref})
         self.admitted.tranche = 'migration'
         self.admitted.active_deadline_seconds = 120
         self.admitted.ttl_seconds_after_finished = 3600
@@ -260,6 +263,16 @@ class RunnerSandboxTest(PgTestCase):
     def test_invalid_issued_claims_close_admitted_intent_without_a_job(self):
         self.pending_prompt()
         result, children = self.run_sandbox(credential_epoch=999)
+        self.assertFalse(result)
+        self.assertFalse(children)
+        self.assert_cancelled_and_prompt_restored()
+
+    def test_failed_relay_admission_closes_intent_before_job(self):
+        self.pending_prompt()
+        self.admitted.limits['relay_admission'] = True
+        with mock.patch.object(runtime, 'admit_relay', side_effect=s1.Refusal('profile-refused')) as admit:
+            result, children = self.run_sandbox()
+        admit.assert_called_once()
         self.assertFalse(result)
         self.assertFalse(children)
         self.assert_cancelled_and_prompt_restored()
@@ -347,6 +360,10 @@ class RunnerSandboxTest(PgTestCase):
         self.assertEqual(len(children), 1)
         self.assertIsNotNone(children[0].returncode)
         self.assertEqual(self.db.query('select state from sandbox_turns')[0]['state'], 'succeeded')
+        limits = self.db.query('select limits from sandbox_turns')[0]['limits']
+        self.assertEqual(limits['model'], 'canon-model')
+        self.assertEqual(limits['model_source'], {'profile_ref': self.admitted.profile_ref,
+                                                  'canon_ref': self.admitted.canon_ref})
         self.assertEqual(len(self.db.query('select * from sandbox_results')), 1)
         self.assertEqual(self.db.query("select turns from agent_registry where name='agent'")[0]['turns'], 1)
         self.assertFalse(self.db.query('select * from spend_pending'))

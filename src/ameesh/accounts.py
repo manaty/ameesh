@@ -356,6 +356,7 @@ class Profile:
     overage: str = "auto"
     overage_cap: float = OVERAGE_CAP
     scope: str = "personal"  #: explicit owner classification, never inferred from the name
+    holder: str = ""  #: explicit human owner; required for mediated plan use
     short_window_cap: float | None = None
     #: #1075: multiplies the elapsed share of the pace cap (1.0 = nominal
     #: pace). #3647: compiled from the canon (`accounts.pace_multipliers` of
@@ -706,6 +707,10 @@ def parse(raw) -> dict[str, list[Profile]]:
             if overage not in OVERAGE_MODES:
                 raise AccountError("account %s/%s: overage must be one of %s"
                                    % (harness, name, ", ".join(OVERAGE_MODES)))
+            holder = item.get("holder", "")
+            if not isinstance(holder, str) or (holder and not re.fullmatch(
+                    r"human:[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}", holder)):
+                raise AccountError("account %s/%s: invalid holder" % (harness, name))
             scope = str(item.get("scope") or "personal")
             if scope not in ACCOUNT_SCOPES or (scope == "organization" and kind != "config_dir"):
                 raise AccountError("account %s/%s: scope must be personal or organization "
@@ -754,7 +759,7 @@ def parse(raw) -> dict[str, list[Profile]]:
                 hourly_usd=hourly, min_balance=min_balance, adopts_unnamed=adopts,
                 public_names=public_names,
                 check_credentials=bool(item.get("check_credentials", True)),
-                priority=priority, overage=overage, scope=scope, **caps,
+                priority=priority, overage=overage, scope=scope, holder=holder, **caps,
                 pace_multiplier=pace_multiplier, pace_local=pace_local, declared=True,
                 billing_account=billing, reserve_usd=reserve,
                 max_concurrent=max_concurrent, min_start_gap_s=min_start_gap_s,

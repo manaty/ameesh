@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+from dataclasses import dataclass
 
 from . import relay
 from .storage.postgres import sandbox as s1
@@ -60,6 +61,13 @@ class Tokens:
         self.db = db
 
     def verify_token(self, token):
+        return self._verify(token, admission=False)
+
+    def verify_plan_admission(self, token):
+        """Resolve plan inputs from the live sandbox admission, never the Job."""
+        return self._verify(token, admission=True)
+
+    def _verify(self, token, *, admission):
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             raise relay.TokenError('sandbox turn token required')
         try:
@@ -73,10 +81,248 @@ class Tokens:
                 if not rows:
                     raise relay.TokenError('unknown sandbox turn token')
                 row = rows[0]
-                return _identity(tx, row['turn_id'], row['agent'], row['owner'],
-                                 row['lease_epoch'], row['host'])
+                identity = _identity(tx, row['turn_id'], row['agent'], row['owner'],
+                                     row['lease_epoch'], row['host'])
+                if not admission:
+                    return identity
+                facts = tx.query('select s.profile_ref,s.profile_digest,s.placement_ref,'
+                                 ' s.placement_digest,s.canon_ref,r.billing_account,'
+                                 ' a.responsible,a.canon as registry_canon,s.limits from sandbox_turns s'
+                                 ' join tranche_reservations r on r.spend_key = s.spend_key'
+                                 ' and r.turn_id = s.turn_id and r.agent = s.agent'
+                                 ' join account_reservations ar on ar.spend_key = s.spend_key'
+                                 ' and ar.billing_account = r.billing_account and ar.agent = s.agent'
+                                 ' join agent_registry a on a.name = s.agent'
+                                 ' where s.turn_id = %s', (identity.turn,))
+                if len(facts) != 1 or not all(facts[0].get(k) for k in
+                        ('profile_ref', 'profile_digest', 'placement_ref', 'placement_digest',
+                         'canon_ref', 'billing_account', 'responsible')):
+                    raise relay.TokenError('sandbox admission unavailable')
+                values = dict(facts[0])
+                limits = values.pop('limits')
+                if (not isinstance(limits, dict) or not isinstance(limits.get('model'), str)
+                        or not limits['model'].strip()
+                        or limits.get('model_source') != {
+                            'profile_ref': values['profile_ref'], 'canon_ref': values['canon_ref']}):
+                    raise relay.TokenError('sandbox model unavailable')
+                return PlanAdmission(identity=identity, model=limits['model'], **values)
         except s1.Refusal as exc:
             raise relay.TokenError(exc.code) from None
+
+
+@dataclass(frozen=True)
+class PlanAdmission:
+    identity: relay.Identity
+    profile_ref: str
+    profile_digest: str
+    placement_ref: str
+    placement_digest: str
+    canon_ref: str
+    billing_account: str
+    responsible: str
+    model: str
+    registry_canon: str | None = None
+
+
+def admitted_policy(cfg, admission):
+    """Read tier permissions from the exact cards used to admit this turn."""
+    from . import canon, mediated_relay_policy
+    try:
+        matches = [c for c in canon.load_configured(cfg) if c.owns(admission.registry_canon)]
+        if len(matches) != 1:
+            raise ValueError('ambiguous canon')
+        source = matches[0]
+        loaded = canon.load(source.root, ref=admission.canon_ref, default=source.is_default)
+        if (not loaded.readable or loaded.untrusted or not loaded.sources
+                or loaded.sources[0].commit != admission.canon_ref):
+            raise ValueError('untrusted admission revision')
+        agent = loaded.agent(admission.identity.agent)
+        host = loaded.host(admission.identity.host)
+        if (agent is None or host is None or agent.sandbox is None or host.policy.sandbox is None
+                or agent.fiche.ref != admission.profile_ref
+                or host.fiche.ref != admission.placement_ref
+                or canon.card_digest(agent.fiche) != admission.profile_digest
+                or canon.card_digest(host.fiche) != admission.placement_digest
+                or agent.model != admission.model):
+            raise ValueError('admitted cards differ')
+        return mediated_relay_policy.sandbox_policy(
+            agent.sandbox, host.policy.sandbox, ref=admission.canon_ref)
+    except Exception:
+        raise relay.TokenError('sandbox admission policy unavailable') from None
+
+
+def api_key_for_admission(cfg, admission):
+    """Use only the server-side API profile bound to the turn's billing account."""
+    from . import accounts
+    try:
+        profiles = [profile for profile in accounts.profiles(cfg, 'codex')
+                    if profile.kind == 'api_key_env'
+                    and profile.billing_account == admission.billing_account]
+        if len(profiles) != 1:
+            raise ValueError('missing or ambiguous API profile')
+        env = {}
+        accounts.apply_env(env, profiles[0])
+        key = env.get(profiles[0].env)
+        if not isinstance(key, str) or not key:
+            raise ValueError('API credential unavailable')
+        return key
+    except (accounts.AccountError, OSError, ValueError):
+        raise relay.TokenError('sandbox API credential unavailable') from None
+
+
+def select_once(db, admission, policy, *, select_plan, api_available):
+    """Bind one eligible tier to a live turn, serializing concurrent callers.
+
+    Callers must verify the bearer and load its admitted policy first. The
+    sandbox and lease are rechecked under lock before credentials are probed.
+    The stored choice is reused on every subsequent call, including retries.
+    """
+    from .mediated_relay_policy import Policy
+    if not isinstance(policy, Policy) or policy.ref != admission.canon_ref:
+        raise relay.TokenError('sandbox policy unavailable')
+    identity = admission.identity
+    try:
+        with db.transaction() as tx:
+            _identity(tx, identity.turn, identity.agent, identity.lease_owner,
+                      identity.lease_epoch, identity.host)
+            current = tx.query('select responsible,canon from agent_registry where name = %s',
+                               (identity.agent,))
+            if (len(current) != 1 or current[0]['responsible'] != admission.responsible
+                    or current[0]['canon'] != admission.registry_canon):
+                raise relay.TokenError('sandbox admission changed')
+            rows = tx.query('select tier,account_name,policy_ref from sandbox_relay_selections'
+                            ' where turn_id = %s', (identity.turn,))
+            fingerprint = policy.fingerprint()
+            if rows:
+                row = rows[0]
+                if row['policy_ref'] != fingerprint or row['tier'] not in policy.order:
+                    raise relay.TokenError('sandbox selection mismatch')
+                return row['tier'], row['account_name']
+            # Serialize admissions for the same human until the selection insert commits.
+            tx.query("select pg_advisory_xact_lock(hashtextextended(%s, 9579))",
+                     (admission.responsible,))
+            _identity(tx, identity.turn, identity.agent, identity.lease_owner,
+                      identity.lease_epoch, identity.host)
+            current = tx.query('select responsible,canon from agent_registry where name = %s',
+                               (identity.agent,))
+            if (len(current) != 1 or current[0]['responsible'] != admission.responsible
+                    or current[0]['canon'] != admission.registry_canon):
+                raise relay.TokenError('sandbox admission changed')
+            rows = tx.query('select tier,account_name,policy_ref from sandbox_relay_selections'
+                            ' where turn_id = %s', (identity.turn,))
+            if rows:
+                row = rows[0]
+                if row['policy_ref'] != fingerprint or row['tier'] not in policy.order:
+                    raise relay.TokenError('sandbox selection mismatch')
+                return row['tier'], row['account_name']
+            for tier in policy.order:
+                account = None
+                if tier == 'plan':
+                    account = select_plan(tx, admission.responsible, identity.agent)
+                    if not account:
+                        continue
+                    from .accounts import NAME_RE
+                    if not isinstance(account, str) or not NAME_RE.fullmatch(account):
+                        raise relay.TokenError('invalid sandbox account selection')
+                elif tier == 'api_key':
+                    # Check the model bound to this admission, never an
+                    # arbitrary request model or a substituted default.
+                    if api_available(admission.model) is not True:
+                        continue
+                else:
+                    # DeepSeek's JobSpec and protocol belong to lot #9659.
+                    continue
+                tx.execute('insert into sandbox_relay_selections'
+                           ' (turn_id,tier,account_name,policy_ref) values (%s,%s,%s,%s)',
+                           (identity.turn, tier, account, fingerprint))
+                return tier, account
+            raise relay.TokenError('sandbox relay unavailable')
+    except s1.Refusal:
+        raise relay.TokenError('sandbox turn unavailable') from None
+
+
+def selected(db, admission, policy):
+    """Read an existing choice; a model request cannot select its own tier."""
+    from .mediated_relay_policy import Policy
+    if not isinstance(policy, Policy) or policy.ref != admission.canon_ref:
+        raise relay.TokenError('sandbox policy unavailable')
+    identity = admission.identity
+    try:
+        with db.transaction() as tx:
+            _identity(tx, identity.turn, identity.agent, identity.lease_owner,
+                      identity.lease_epoch, identity.host)
+            current = tx.query('select responsible,canon from agent_registry where name = %s',
+                               (identity.agent,))
+            if (len(current) != 1 or current[0]['responsible'] != admission.responsible
+                    or current[0]['canon'] != admission.registry_canon):
+                raise relay.TokenError('sandbox admission changed')
+            rows = tx.query('select tier,account_name,policy_ref from sandbox_relay_selections'
+                            ' where turn_id = %s', (identity.turn,))
+            if (len(rows) != 1 or rows[0]['policy_ref'] != policy.fingerprint()
+                    or rows[0]['tier'] not in policy.order):
+                raise relay.TokenError('sandbox selection unavailable')
+            return rows[0]['tier'], rows[0]['account_name']
+    except s1.Refusal:
+        raise relay.TokenError('sandbox turn unavailable') from None
+
+
+def _selection_transition(db, admission, expected_tier, request_id, *, fallback_reason=None,
+                          policy_ref=None):
+    """Fence delivery or an eligible fallback against every other request.
+
+    The request marker must already exist for this turn. Marking delivery
+    immediately before writing is conservative: a failed client write still
+    closes the fallback window. No network operation runs under this lock.
+    """
+    identity = admission.identity
+    if expected_tier not in ('plan', 'api_key') or not isinstance(request_id, str) or not request_id:
+        raise relay.TokenError('invalid sandbox request')
+    if fallback_reason is not None and (expected_tier != 'plan' or fallback_reason not in
+                                       ('plan_unavailable', 'rate_limit', 'connection')):
+        raise relay.TokenError('invalid sandbox fallback')
+    try:
+        with db.transaction() as tx:
+            _identity(tx, identity.turn, identity.agent, identity.lease_owner,
+                      identity.lease_epoch, identity.host)
+            marker = tx.query("select id from tranche_relay_requests where id = %s"
+                              " and turn_id = %s and state = 'open' for update", (request_id, identity.turn))
+            if not marker:
+                raise relay.TokenError('sandbox request marker unavailable')
+            rows = tx.query('select tier,first_byte_at,policy_ref from sandbox_relay_selections'
+                            ' where turn_id = %s for update', (identity.turn,))
+            if len(rows) != 1 or rows[0]['tier'] != expected_tier:
+                raise relay.TokenError('sandbox tier changed')
+            if fallback_reason is not None:
+                if rows[0]['policy_ref'] != policy_ref:
+                    raise relay.TokenError('sandbox selection mismatch')
+                if rows[0]['first_byte_at'] is not None:
+                    raise relay.TokenError('sandbox response already started')
+                tx.execute('update sandbox_relay_selections set tier = %s, account_name = null,'
+                           ' fallback_at = clock_timestamp(), fallback_reason = %s,'
+                           ' fallback_request = %s where turn_id = %s',
+                           ('api_key', fallback_reason, request_id, identity.turn))
+            else:
+                tx.execute('update sandbox_relay_selections set first_byte_at ='
+                           ' coalesce(first_byte_at, clock_timestamp()) where turn_id = %s',
+                           (identity.turn,))
+    except s1.Refusal:
+        raise relay.TokenError('sandbox turn unavailable') from None
+
+
+def mark_response_started(db, admission, tier, request_id):
+    _selection_transition(db, admission, tier, request_id)
+
+
+def fallback_to_api(db, admission, policy, request_id, reason, *, api_available):
+    if (getattr(policy, 'ref', None) != admission.canon_ref
+            or not getattr(policy, 'allow_paid_fallback', False)
+            or 'plan' not in policy.order or 'api_key' not in policy.order
+            or policy.order.index('api_key') <= policy.order.index('plan')):
+        raise relay.TokenError('sandbox fallback not authorized')
+    if api_available(admission.model) is not True:
+        raise relay.TokenError('sandbox API model unavailable')
+    _selection_transition(db, admission, 'plan', request_id, fallback_reason=reason,
+                          policy_ref=policy.fingerprint())
 
 
 class RelayTokens:

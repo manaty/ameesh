@@ -447,6 +447,7 @@ class SandboxAdmission:
     placement_ref: str = ""
     placement_digest: str = ""
     canon_ref: str = ""
+    model: str = ""
     admitted_ref: str = ""
     host_admitted_ref: str = ""
     tranche: str | None = None
@@ -473,7 +474,7 @@ class SandboxAdmission:
                 "profile_digest": self.profile_digest,
                 "placement_ref": self.placement_ref,
                 "placement_digest": self.placement_digest,
-                "canon_ref": self.canon_ref, "admitted_ref": self.admitted_ref,
+                "canon_ref": self.canon_ref, "model": self.model, "admitted_ref": self.admitted_ref,
                 "host_admitted_ref": self.host_admitted_ref,
                 "tranche": self.tranche, "limits": dict(self.limits),
                 "image_digest": self.image_digest, "image": self.image,
@@ -532,6 +533,9 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
     profile = card.sandbox
     if profile is None:
         return refuse("agent %s has no `sandbox` block" % name)
+    if not isinstance(card.model, str) or not card.model.strip():
+        return refuse("agent %s has no sandbox model in its canon card" % name)
+    verdict.model = card.model
     verdict.profile = profile.profile
     verdict.admitted_ref = profile.admitted_ref
     verdict.tranche = profile.tranche
@@ -597,6 +601,8 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
     verdict.placement_ref = host_card.fiche.ref
     verdict.canon_ref = pinned
     verdict.limits = {
+        "model": verdict.model,
+        "model_source": {"profile_ref": verdict.profile_ref, "canon_ref": pinned},
         "turns": profile.limits.turns,
         "max_attempts": profile.limits.max_attempts,
         "tool_calls": profile.limits.tool_calls,
@@ -612,6 +618,9 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
         "capabilities": dict(profile.capabilities),
         "session": profile.session,
     }
+    if profile.relay_tiers is not None:
+        # The relay resolves the pinned policy; the Job receives no tier order.
+        verdict.limits['relay_admission'] = True
     verdict.image_digest = block.image_digest
     verdict.image = block.image
     verdict.provider = block.provider
@@ -687,8 +696,15 @@ def sandbox_recheck(canon: Canon, admitted: SandboxAdmission, *,
     if (current.profile_digest == admitted.profile_digest
             and current.placement_digest == admitted.placement_digest):
         return SandboxDrift("same", "", admission=current)
+    def grant_value(admission, name):
+        value = getattr(admission, name)
+        if name == 'limits':
+            # The source commit changes even for a cosmetic canon edit.
+            return {key: item for key, item in value.items() if key != 'model_source'}
+        return value
+
     changed = [name for name in SANDBOX_GRANT_FIELDS
-               if getattr(current, name) != getattr(admitted, name)]
+               if grant_value(current, name) != grant_value(admitted, name)]
     if not changed:
         return SandboxDrift("cosmetic",
                             "the card digest changed without touching the grant",

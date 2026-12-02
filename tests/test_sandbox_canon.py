@@ -536,6 +536,9 @@ class SandboxAdmissionTest(SandboxCase):
         self.assertEqual(admission.profile_ref, agent.fiche.ref)
         self.assertEqual(admission.placement_ref, host.fiche.ref)
         self.assertEqual(admission.canon_ref, loaded.sources[0].commit)
+        self.assertEqual(admission.limits['model'], agent.model)
+        self.assertEqual(admission.limits['model_source'],
+                         {'profile_ref': agent.fiche.ref, 'canon_ref': admission.canon_ref})
         self.assertEqual(admission.profile_digest, canon.card_digest(agent.fiche))
         self.assertEqual(admission.placement_digest, canon.card_digest(host.fiche))
         self.assertEqual(admission.admitted_ref, "thepackengers/home#239")
@@ -557,6 +560,14 @@ class SandboxAdmissionTest(SandboxCase):
         self.assertEqual(admission.limits["max_attempts"], 2)
         self.assertEqual(admission.limits["job_seconds"], 1200)
         self.assertEqual(admission.limits["session"], "none")
+
+    def test_modele_absent_refuse(self):
+        self.write("agents/tpk-reviewer.md", agent_card().replace("model: gpt-6.1-sol\n", ""))
+        self.commit("model missing")
+        loaded, _ = self.load(trusted=True)
+        admission = placement.sandbox_admission(loaded, "tpk-reviewer", "tpk-stg-reviewers")
+        self.assertFalse(admission.ok)
+        self.assertIn("sandbox model", admission.diagnostic)
 
     def test_canon_non_approuve_refuse(self):
         loaded, _ = self.load()

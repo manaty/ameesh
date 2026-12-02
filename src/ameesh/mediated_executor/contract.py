@@ -74,6 +74,9 @@ ROUTES = {
     "op": ("POST", "/op"),
     "session_token": ("POST", "/session-token"),
     "session_op": ("POST", "/session/op"),
+    "relay_grant": ("POST", "/relay-grant"),
+    "relay_admission": ("POST", "/relay-admission"),
+    "relay_selection": ("POST", "/relay-selection"),
     "events": ("GET", "/events"),
     "bundle_in": ("GET", "/work/{agent}/bundle"),
     "bundle_out": ("POST", "/work/{agent}/bundle"),
@@ -164,6 +167,7 @@ ERRORS: dict[str, ErrorSpec] = {e.code: e for e in (
     ErrorSpec("too_large", 413, "DbError", "corps trop gros"),
     ErrorSpec("rate_limited", 429, "Unavailable", "trop de requêtes ; Retry-After donné"),
     ErrorSpec("internal", 500, "Unavailable", "erreur du serveur"),
+    ErrorSpec("plan_unavailable", 503, "PlanUnavailable", "aucun siège plan disponible"),
     ErrorSpec("unavailable", 503, "Unavailable", "base ou serveur indisponible ; Retry-After facultatif"),
 )}
 
@@ -176,6 +180,10 @@ def error_body(code: str, message: str, *, retry_after: float | None = None) -> 
     if retry_after is not None:
         body["retry_after"] = retry_after
     return body
+
+
+class PlanUnavailable(DbError):
+    """The relay has no eligible plan seat; the caller may try the next tier."""
 
 
 def client_exception(status: int, body: Mapping | None) -> DbError:
@@ -191,6 +199,8 @@ def client_exception(status: int, body: Mapping | None) -> DbError:
     text = "%s (%s) : %s" % (code or "http", status, message)
     if spec is None:
         return Unavailable(text) if status >= 500 or status == 0 else DbError(text)
+    if spec.client == "PlanUnavailable" and status == spec.status:
+        return PlanUnavailable(text)
     if spec.client == "Forbidden":
         return Forbidden(text, spec.code)
     if spec.client == "ExecutorRevoked":
