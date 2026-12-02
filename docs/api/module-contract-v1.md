@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.17, 2 December 2026**. Scope: an
+Contract revision: **1.18, 2 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -78,6 +78,8 @@ proposed target is the one the connector's owner checks. It also fixes the
 newline, as in JSON Schema, and comments or verbose mode refuse the module; a value that only matched through that newline is
 now refused before any proposal. A literal target pattern is unchanged; the
 revision is additive to 1.16.
+Revision 1.18 adds the `ameesh portfolio` CLI for canon-defined roadmap projects, versioned
+decisions and portfolio reads (#9655). It is additive to 1.17.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -937,6 +939,13 @@ spend description (`args.spend`) is checked against the canon's caps, or refused
 without a readable canon. A declaration holding a value JSON cannot carry (an
 object, a tuple, a non-finite number, a non-string key), or a string UTF-8
 cannot write (an isolated surrogate), refuses the module.
+
+## Roadmap project portfolio
+
+Use `ameesh portfolio list|get|affected|apply|create|order|move-before` for the `ameesh-portfolio/1`
+and `ameesh-project-decision/1` contracts. The reference covers the operation
+payloads, named portfolio access, shared ordering, optimistic version checks and retry receipts.
+[Roadmap portfolio v1](portfolio-v1.md)
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor

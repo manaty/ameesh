@@ -2,7 +2,9 @@
 """Explicit project membership across teams, concurrency and reader permissions."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest import mock
 
+from ameesh import agent_rename, registry, work
 from ameesh import roadmap_project_links as links
 from ameesh import storage
 from .support import PgTestCase
@@ -234,3 +236,29 @@ class ProjectLinksTest(PgTestCase):
             self.assertEqual([r["id"] for r in view["lots"]], [seen])
             self.assertEqual([r["request_id"] for r in links.link_history(tx, "acme/routing")], ["public"])
             raise EndFixture()
+
+    # -- #9655 : the replay follows `ameesh agent rename` -------------------
+
+    def test_replay_after_agent_rename_returns_the_original_receipt(self):
+        for name in ("p9654-alpha", "p9654-gamma"):
+            registry.upsert(self.db, name, host=self.cfg.host, harness="codex")
+        spellings = "{p9654-alpha,p9654-beta,p9654-gamma}"
+        self.addCleanup(self.db.execute,
+                        "DELETE FROM agent_registry WHERE name = ANY(%s::text[])"
+                        " OR aliases && %s::text[]", (spellings, spellings))
+        lot = self.lot("Renamed author")
+        attached = self.change("lot", lot, 0, "attach", actor="p9654-alpha")
+        detached = self.change("lot", lot, 1, "detach", actor="p9654-alpha", action="detach")
+        with mock.patch.object(work, "corrector", return_value="human:owner"):
+            agent_rename.rename(self.cfg, self.db, "p9654-alpha", "p9654-beta", reason="test #9655")
+        for receipt, version, request, action in ((attached, 0, "attach", "attach"),
+                                                  (detached, 1, "detach", "detach")):
+            with self.subTest(action=action):
+                self.assertEqual(receipt["actor"], "p9654-alpha")
+                for actor in ("p9654-beta", "p9654-alpha"):
+                    self.assertEqual(self.change("lot", lot, version, request, actor=actor,
+                                                 action=action), receipt)
+                with self.assertRaisesRegex(links.LinkError, "already used"):
+                    self.change("lot", lot, version, request, actor="p9654-gamma", action=action)
+        self.assertEqual([row["actor"] for row in links.link_history(self.db, "acme/routing")],
+                         ["p9654-alpha", "p9654-alpha"])

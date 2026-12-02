@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Public portfolio protocol, input validation and caller-scoped reads."""
+import argparse
+import json
+import unittest
+import uuid
+
+from ameesh import db as db_mod, roadmap_portfolio as portfolio
+from .support import PgTestCase
+
+
+class DecisionContract(unittest.TestCase):
+    def test_only_versioned_explicit_decisions_are_accepted(self):
+        base = dict(schema=portfolio.DECISION_SCHEMA, decision_id="a", revision="r",
+                    expected_version=0, operation="engage", source={"kind": "decision", "ref": "a"},
+                    data={})
+        self.assertEqual(portfolio.parse_decision(json.dumps(base)), base)
+        for invalid in (dict(base, schema="ameesh-plan/1"), dict(base, expected_version=True),
+                        dict(base, expected_version=-1), dict(base, actor="human:alice"),
+                        dict(base, operation="attach"), dict(base, operation=None),
+                        dict(base, data=[]), {k: v for k, v in base.items() if k != "source"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                portfolio.parse_decision(json.dumps(invalid))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            portfolio.parse_decision(json.dumps(base).replace('"data": {}', '"data": {}, "data": {}'))
+
+    def test_summary_uses_only_designated_milestones(self):
+        milestone = dict(id="due", title="Contract due", kind="contract", scope=None,
+                         initial_target={"precision": "day", "value": "2027-03-11"}, forecast=None)
+        project = dict(id="acme/move", title="Move", outcome="Migrated", responsible="human:alice",
+                       revision="r1")
+        status = dict(state="proposed", milestones=[milestone], next_milestone="due",
+                      delivery_milestone=None, last_verified=None)
+        row = portfolio._summary(project, status)
+        self.assertIsNone(row["initial_delivery_target"])
+        self.assertEqual(row["next_milestone"]["id"], "due")
+        self.assertIsNone(row["last_verified"])
+
+
+class PortfolioAccess(PgTestCase):
+    def test_project_visibility_applies_to_selection_and_detail(self):
+        # A transaction-scoped role with row-level access to precisely one card.
+        # Even the source history of an invisible project must be unreachable.
+        role = "t_portfolio_" + uuid.uuid4().hex
+        schema = db_mod.quote_ident(self.schema)
+        for name in ("visible", "private"):
+            definition = dict(id="acme/" + name, title=name, outcome=name, responsible="human:alice")
+            self.db.execute(
+                "INSERT INTO roadmap_projects(id,canon,local_id,revision,definition,active) "
+                "VALUES (%s,'acme',%s,'r1',%s::jsonb,true)",
+                (definition["id"], name, json.dumps(definition)))
+        # Roll back policy, membership and grants with the test transaction.
+        with self.assertRaisesRegex(RuntimeError, "rollback fixture"):
+            with self.db.transaction() as tx:
+                tx.execute("CREATE ROLE " + role)
+                tx.execute(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+                tx.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}")
+                tx.execute("ALTER TABLE roadmap_projects ENABLE ROW LEVEL SECURITY")
+                tx.execute(f"CREATE POLICY visible_project ON roadmap_projects FOR SELECT TO {role} "
+                           "USING (local_id = 'visible')")
+                tx.execute("SET LOCAL ROLE " + role)
+                with self.assertRaisesRegex(ValueError, "unavailable"):
+                    portfolio.read(tx, argparse.Namespace(command="get", project="acme/private"))
+                args = argparse.Namespace(command="list", id=["acme/private", "acme/visible"])
+                self.assertEqual([r["id"] for r in portfolio.read(tx, args)["projects"]], ["acme/visible"])
+                raise RuntimeError("rollback fixture")

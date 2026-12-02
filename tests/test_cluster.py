@@ -541,6 +541,12 @@ HORS_CONTRAT = {
     "integration_train_requalifications": {
         "id", "project", "pin", "gate", "reviews", "lot", "requester",
         "requested_at", "state", "resolved_at", "resolved_by", "error"},
+    # #9655 (0627) : la sélection, les droits de lecture et d'édition et le
+    # journal de l'ordre partagé sont propres aux membres de chaque portefeuille.
+    "roadmap_portfolios": {"name", "project_ids", "readers", "editors", "version",
+                           "created_by", "created_at"},
+    "roadmap_portfolio_moves": {"name", "version", "decision_id", "actor", "project",
+                                "before_project", "recorded_at"},
     # #9569 : dernier relevé sain de la file et gel de la création. État
     # interne de la porte de création, lu par les passes de découpage, la
     # veille GitHub et `ameesh work creation-gate` ; fermé aux deux rôles

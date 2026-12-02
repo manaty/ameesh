@@ -9,6 +9,9 @@
 # défaut : la publication ne peut donc commencer qu'après la fusion, avec le
 # feu du pilote (même règle que l'image approve, #953).
 #
+# La garde statique du contexte (#9681) tourne avant le build : un data-file
+# absent de l'étage roue échoue là, sans réseau ni tag publié.
+#
 # Toute la publication (lecture du registre, push du tag sha-<12>, contrôle du
 # manifeste linux/amd64, digest) vit dans deploy/executor-image/publish.sh.
 # Une absence de tag ne se conclut que sur un 404 ; le jeton du dépôt porte
@@ -64,6 +67,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "version $version, revision $revision (tag sha-$sha12)"
 
+      - name: Garde du contexte (.dockerignore et data-files)
+        # #9681 : échoue avant le build si l'étage roue du Containerfile ne
+        # reçoit pas les sources de [tool.setuptools.data-files] (pip wheel
+        # échouerait sur un checkout propre). La garde couvre aussi le
+        # Dockerfile du runner (#9679).
+        run: python3 scripts/garde-dockerfile.py
+
       - name: Build de l'image linux/amd64
         # L'image locale est la source du tag sha-<12> ; l'architecture est
         # vérifiée par publish.sh avant tout réseau. Le manifeste publié doit
@@ -79,6 +89,12 @@ jobs:
             .
           docker image inspect --format 'image locale {{.Os}}/{{.Architecture}} {{.Id}} ({{.Size}} octets)' \
             "$IMAGE:sha-${{ steps.meta.outputs.sha12 }}"
+          # #9681 : la roue installée porte bien les data-files ; sans ce
+          # contrôle, un wheel amputé s'installerait et l'image sortirait
+          # incomplète.
+          docker run --rm --entrypoint python3 \
+            "$IMAGE:sha-${{ steps.meta.outputs.sha12 }}" -c \
+            'import pathlib, sysconfig; d = pathlib.Path(sysconfig.get_path("data")) / "share/ameesh"; manquants = sorted(n for n in ("mise-a-jour", "postgres", "sql") if not (d / n).is_dir()); assert not manquants, (d, manquants); print("data-files présents :", d)'
 
       - name: Publication (tag immuable, digest pour la signature O4)
         id: publish

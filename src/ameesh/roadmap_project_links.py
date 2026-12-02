@@ -2,6 +2,7 @@
 """Explicit project links to execution lots and canonical WorkPackages."""
 from __future__ import annotations
 
+from . import agent_names
 from .storage.postgres import roadmap_project_links as store
 
 
@@ -19,6 +20,13 @@ def _lot_id(value):
     if not 0 < value < 2**63:
         raise LinkError("expected a positive lot ID")
     return value
+
+
+def _same_agent(db, recorded, actor):
+    """#9655 : the journal keeps the spelling of its time; a rename keeps the author."""
+    return recorded == actor or (
+        agent_names.resolve(recorded, db=db, operation="roadmap.project.link.replay")
+        == agent_names.resolve(actor, db=db, operation="roadmap.project.link.replay"))
 
 
 def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
@@ -52,9 +60,10 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         previous = store.history(tx, project_id, request_id)
         if previous:
             receipt = previous[0]
-            command = (expected_revision, expected_version + 1, actor, action, relation, target_kind, target_id)
-            if command != tuple(receipt[k] for k in ("revision", "version", "actor", "action",
-                                                     "relation", "target_kind", "target_id")):
+            command = (expected_revision, expected_version + 1, action, relation, target_kind, target_id)
+            if (not _same_agent(tx, receipt["actor"], actor)
+                    or command != tuple(receipt[k] for k in ("revision", "version", "action",
+                                                             "relation", "target_kind", "target_id"))):
                 raise LinkError("request ID already used for a different change")
             return receipt
         if not project["active"] or project["revision"] != expected_revision:
