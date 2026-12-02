@@ -211,6 +211,15 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
                 "one by one: %s. See `ameesh hosts <host>`"
                 % (len(hosts), MAX_HOSTS, "; ".join(lines)),
                 host=None, hosts=hosts, responsible=human, recipient=role,
+                # one identity per cause: a cause added, replaced, or whose
+                # refused commit changes is a new mail; unchanged causes keep
+                # the key from one pass to the next (B cx #9660)
+                episodes=sorted(
+                    [host, kind, str(state.get("canon") or "") if state else None,
+                     round(float(since)),
+                     (state.get("refused_commit") or state.get("last_good_commit"))
+                     if state else None]
+                    for since, host, kind, state in items),
                 causes=[{"host": host, "type": kind,
                          "reason": reason_code(state) if state else None,
                          "commit": (state.get("refused_commit")

@@ -203,6 +203,39 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(grown["hosts"], ["h998", "h999"])
         self.assertNotIn(exploitation.alert_key(grown), keys)
 
+    def test_overflow_key_follows_each_cause(self):
+        """B cx (#9660): a second canon refused on a host already in the
+        overflow, or a refused commit that changes, is a new mail; unchanged
+        causes keep their key."""
+        many, agents, states, responsibles = self.fleet(extra=1)
+        late = sorted(many)[0]                  # newest episode: in the overflow
+        agents.append(agent(name="b-late", host=late, canon="other"))
+
+        def overflow(states):
+            out = self.alerts(states, agents, many, responsibles=responsibles,
+                              operator="human:smichea")
+            return {a["recipient"]: exploitation.alert_key(a) for a in out
+                    if a["recipient"].startswith("overflow")}
+
+        first = overflow(states)
+        self.assertEqual(set(first), {"overflow", "overflow-operator"})
+        self.assertEqual(overflow(list(states)), first)          # unchanged: same key
+        second = states + [state(host=late, canon="other",
+                                 status_since_ts=NOW - 2 * DAY)]
+        added = overflow(second)
+        for role in first:
+            self.assertNotEqual(added[role], first[role])
+        refused = [dict(s, refused_commit="c" * 40) if s["host"] == late
+                   and s["canon"] == "other" else s for s in second]
+        changed = overflow(refused)
+        for role in first:
+            self.assertNotEqual(changed[role], added[role])
+
+    def test_refused_commit_change_is_a_new_mail(self):
+        first, = self.alerts([state(refused_commit="b" * 40)])
+        second, = self.alerts([state(refused_commit="c" * 40)])
+        self.assertNotEqual(exploitation.alert_key(first), exploitation.alert_key(second))
+
     def test_never_leased_agent_falls_back_on_its_creation(self):
         """B ds (#9660): an admitted agent that never held a lease nor ran a
         turn is dated by its creation, so the closed gate is seen."""
