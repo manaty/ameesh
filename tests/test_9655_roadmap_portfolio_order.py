@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Named order, actor scope, exact-decision replay and the storage trust boundary."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Barrier
 from pathlib import Path
 
@@ -18,8 +19,8 @@ class NamedPortfolioTest(PgTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        item = next(r for r in droits_roles.REPLAYS if r.role_script == "role-roadmap-portfolio.sql")
-        code, verdict = droits_roles.replay(cls.cfg, Path(REPO) / "deploy/sql", item)
+        cls.role_contract = next(r for r in droits_roles.REPLAYS if r.role_script == "role-roadmap-portfolio.sql")
+        code, verdict = droits_roles.replay(cls.cfg, Path(REPO) / "deploy/sql", cls.role_contract)
         if code:
             raise AssertionError(verdict)
 
@@ -145,3 +146,20 @@ class NamedPortfolioTest(PgTestCase):
                     order.create(tx, "Unprotected", [A], [], [], OWNER)
         with self.assertRaises(order.Unavailable):
             order.get(self.db, "Unprotected", OWNER)
+
+    def test_replay_skips_older_schema_and_rejects_partial_installation(self):
+        old = self.schema + "_old"
+        self.create_schema(old)
+        cfg = replace(self.cfg, schema=old)
+        def replay():
+            return droits_roles.replay(cfg, Path(REPO) / "deploy/sql", self.role_contract)
+        code, message = replay()
+        self.assertEqual(code, 0, message)
+        self.assertIn("rejeu saute", message)
+        self.db.execute(f'CREATE TABLE "{old}".roadmap_portfolios (id integer)')
+        code, message = replay()
+        self.assertEqual(code, 1, message)
+        self.assertIn("roadmap_portfolio_moves", message)
+        self.assertFalse(self.db.query("SELECT relrowsecurity AS active FROM pg_class"
+                                      " WHERE oid = to_regclass(%s)",
+                                      (old + ".roadmap_portfolios",))[0]["active"])
