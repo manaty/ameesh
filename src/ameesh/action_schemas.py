@@ -23,10 +23,25 @@ entry per connector and operation::
   below is accepted; an unknown keyword refuses the module at discovery, so a
   validation is never silently weaker than what the module wrote.
 * ``target``: the target pattern; ``{name}`` is replaced by the top-level
-  argument ``name``, which the schema must require (string or integer).
+  argument ``name``, which the schema must require (string or integer). Or
+  (#9680, manaty/ameesh#6908) a computed rule ``{"pattern": ..., "join":
+  {name: rule}}``: a placeholder named in ``join`` is the values of the listed
+  args (string or array of strings, absent or null skipped), lowercased,
+  deduplicated and sorted when asked, joined by ``separator``::
+
+      "target": {"pattern": "email:{recipients}",
+                 "join": {"recipients": {"args": ["to", "cc"], "separator": ",",
+                                         "lowercase": True, "unique": True,
+                                         "sort": True}}}
+
+  Declarative and bounded: no code of the module runs to compute a target.
 * ``class``: the class the module recommends. The canon's ``action_classes``
   stays authoritative; ``describe`` shows both.
 * ``description``: one short line for the agent.
+
+A ``pattern`` keyword is a Python ``re`` search, except that ``$`` outside a
+character class means the end of the string, as in JSON Schema (ECMA-262):
+Python's ``$`` would also accept a trailing newline (#9680).
 
 Nothing here admits an operation: only the canon's ``action_classes`` does.
 ``admitted(db, project)`` lists the operations with a canon class in the
@@ -34,6 +49,7 @@ project, typed when the serving module declares a schema, untyped otherwise.
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
 import string
@@ -43,6 +59,11 @@ ATTRIBUTE = "ACTION_SCHEMAS"
 ENTRY_KEYS = frozenset(("args", "target", "class", "description"))
 DESCRIPTION_MAX = 500
 TOOL_NAME_MAX = 64
+#: a computed target rule (#9680): its keys, and its bounds
+JOIN_KEYS = frozenset(("args", "separator", "lowercase", "unique", "sort"))
+JOIN_ARGS_MAX = 8
+SEPARATOR_MAX = 8
+TARGET_MAX = 1024
 
 _TYPES = ("object", "array", "string", "integer", "number", "boolean", "null")
 #: validated keywords; everything else is refused but these annotations
@@ -66,6 +87,35 @@ UNTYPED_INPUT = {
     "required": ["target", "args"],
     "additionalProperties": False,
 }
+
+
+@functools.lru_cache(maxsize=256)
+def compile_pattern(pattern):
+    """A schema ``pattern`` compiled with JSON Schema's end anchor (#9680).
+
+    Each ``$`` outside a character class and not escaped becomes ``\\Z``:
+    the end of the string only, never before a trailing newline."""
+    out, index, member = [], 0, None  # member: index of a class's first member
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            out.append(pattern[index:index + 2])
+            index += 2
+            continue
+        if member is not None:
+            # `]` as the first member of a class is literal
+            if char == "]" and index != member:
+                member = None
+        elif char == "[":
+            member = index + (2 if pattern.startswith("[^", index) else 1)
+            out.append(pattern[index:member])
+            index = member
+            continue
+        elif char == "$":
+            char = "\\Z"
+        out.append(char)
+        index += 1
+    return re.compile("".join(out))
 
 
 class SchemaError(ValueError):
@@ -129,7 +179,7 @@ def _check_schema(schema, where):
                 raise SchemaError("%s: enum must be a non-empty list" % where)
         elif key == "pattern":
             try:
-                re.compile(value)
+                compile_pattern(value)
             except (re.error, TypeError, ValueError, OverflowError):
                 raise SchemaError("%s: invalid pattern %r" % (where, value)) from None
         elif key == "uniqueItems":
@@ -215,18 +265,69 @@ def _check_entry(entry, where):
             or len(description) > DESCRIPTION_MAX):
         raise SchemaError("%s: description of 1 to %d characters expected"
                           % (where, DESCRIPTION_MAX))
-    pattern = entry["target"]
-    if not isinstance(pattern, str) or not 1 <= len(pattern) <= 1024:
-        raise SchemaError("%s: target pattern of 1 to 1024 characters expected" % where)
+    _check_target(entry["target"], schema, where)
+    return entry
+
+
+def _kinds(schema):
+    kinds = (schema or {}).get("type") if isinstance(schema, dict) else None
+    return set(kinds if isinstance(kinds, list) else [kinds])
+
+
+def _check_join(name, rule, properties, where):
+    where = "%s: target join {%s}" % (where, name)
+    if not isinstance(rule, dict) or not {"args", "separator"} <= set(rule) <= JOIN_KEYS:
+        raise SchemaError("%s: keys args and separator expected, among %s"
+                          % (where, ", ".join(sorted(JOIN_KEYS))))
+    sources = rule["args"]
+    if (not isinstance(sources, list) or not 1 <= len(sources) <= JOIN_ARGS_MAX
+            or any(not isinstance(source, str) for source in sources)
+            or len(set(sources)) != len(sources)):
+        raise SchemaError("%s: args must list 1 to %d unique argument names"
+                          % (where, JOIN_ARGS_MAX))
+    for source in sources:
+        kinds = _kinds(properties.get(source))
+        if "array" in kinds and _kinds(properties[source].get("items")) != {"string"}:
+            kinds = set()
+        if not kinds & {"string", "array"} or not kinds <= {"string", "array", "null"}:
+            raise SchemaError("%s: argument %r must be declared as a string or an "
+                              "array of strings" % (where, source))
+    separator = rule["separator"]
+    if not isinstance(separator, str) or not 1 <= len(separator) <= SEPARATOR_MAX:
+        raise SchemaError("%s: separator of 1 to %d characters expected"
+                          % (where, SEPARATOR_MAX))
+    for key in ("lowercase", "unique", "sort"):
+        if not isinstance(rule.get(key, False), bool):
+            raise SchemaError("%s: %s must be a boolean" % (where, key))
+
+
+def _check_target(target, schema, where):
+    """A target pattern, or a computed rule ``{pattern, join}`` (#9680)."""
+    joins = {}
+    if isinstance(target, dict):
+        if set(target) != {"pattern", "join"} or not isinstance(target["join"], dict) \
+                or not target["join"]:
+            raise SchemaError("%s: a computed target is {pattern, join} with at least "
+                              "one join" % where)
+        target, joins = target["pattern"], target["join"]
+    if not isinstance(target, str) or not 1 <= len(target) <= TARGET_MAX:
+        raise SchemaError("%s: target pattern of 1 to %d characters expected"
+                          % (where, TARGET_MAX))
     required = set(schema.get("required") or ())
     properties = schema.get("properties") or {}
-    for name in _placeholders(pattern):
-        kinds = (properties.get(name) or {}).get("type")
-        kinds = kinds if isinstance(kinds, list) else [kinds]
-        if name not in required or not kinds or not set(kinds) <= {"string", "integer"}:
+    names = _placeholders(target)
+    for name, rule in joins.items():
+        if name not in names or name in properties:
+            raise SchemaError("%s: target join {%s} must be a placeholder of the "
+                              "pattern and not an argument name" % (where, name))
+        _check_join(name, rule, properties, where)
+    for name in names:
+        if name in joins:
+            continue
+        kinds = _kinds(properties.get(name))
+        if name not in required or not kinds <= {"string", "integer"}:
             raise SchemaError("%s: target placeholder {%s} must be a required string "
                               "or integer argument" % (where, name))
-    return entry
 
 
 def declared(provider, module):
@@ -303,7 +404,7 @@ def errors(schema, value, path="args"):
             found.append("%s: at least %d characters" % (path, schema["minLength"]))
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             found.append("%s: at most %d characters" % (path, schema["maxLength"]))
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not compile_pattern(schema["pattern"]).search(value):
             found.append("%s: does not match %s" % (path, schema["pattern"]))
     if not isinstance(value, bool) and isinstance(value, (int, float)):
         for key, test, word in (("minimum", lambda a, b: a < b, ">="),
@@ -348,19 +449,64 @@ def errors(schema, value, path="args"):
     return found
 
 
-def derive_target(pattern, args):
-    """The action target, from the pattern and validated args."""
+def _joined(name, rule, args):
+    """The value of a computed placeholder (#9680), as the target's owner
+    computes it: no item may contain the separator, nor be empty."""
+    separator, items = rule["separator"], []
+    for source in rule["args"]:
+        value = args.get(source)
+        if value is None:
+            continue
+        listed = isinstance(value, list)
+        for index, item in enumerate(value if listed else [value]):
+            where = "args.%s%s" % (source, "[%d]" % index if listed else "")
+            if not isinstance(item, str) or not item or separator in item:
+                raise InvalidArgs(["%s: the target needs a non-empty string without %r"
+                                   % (where, separator)])
+            items.append(item.lower() if rule.get("lowercase") else item)
+    if rule.get("unique"):
+        items = list(dict.fromkeys(items))
+    if rule.get("sort"):
+        items.sort()
+    if not items:
+        raise InvalidArgs(["target {%s}: no value in args %s"
+                           % (name, ", ".join(rule["args"]))])
+    return separator.join(items)
+
+
+def derive_target(target, args):
+    """The action target, from the pattern (or computed rule) and validated args."""
+    joins = {}
+    if isinstance(target, dict):
+        target, joins = target["pattern"], target["join"]
     values = {}
-    for name in _placeholders(pattern):
+    for name in _placeholders(target):
+        if name in joins:
+            values[name] = _joined(name, joins[name], args)
+            continue
         value = args.get(name)
         if isinstance(value, bool) or not isinstance(value, (str, int)) or value == "":
             raise InvalidArgs(["args.%s: the target needs a non-empty string or integer"
                                % name])
         values[name] = str(value)
-    target = pattern.format(**values)
-    if not 1 <= len(target) <= 1024:
-        raise InvalidArgs(["target %r: 1 to 1024 characters expected" % target[:80]])
+    target = target.format(**values)
+    if not 1 <= len(target) <= TARGET_MAX:
+        raise InvalidArgs(["target %r: 1 to %d characters expected"
+                           % (target[:80], TARGET_MAX)])
     return target
+
+
+def target_text(target):
+    """One line describing a target pattern or computed rule, for the agent."""
+    if isinstance(target, str):
+        return target
+    parts = []
+    for name, rule in sorted(target["join"].items()):
+        steps = [key for key in ("lowercase", "unique", "sort") if rule.get(key)]
+        parts.append("{%s} = %s%s, joined by %r" % (
+            name, " + ".join(rule["args"]),
+            " (%s)" % ", ".join(steps) if steps else "", rule["separator"]))
+    return "%s, computed: %s" % (target["pattern"], "; ".join(parts))
 
 
 def validate(entry, args):
