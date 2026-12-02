@@ -146,9 +146,9 @@ class ReleaseCheckTest(unittest.TestCase):
         out = host_release.release_check(AG3, self.listing, self.lots,
                                          controls=self.controls, holds={})
         self.assertFalse(out['ok'])
-        # #9696: the validated #7871 waits on its packet, it no longer holds.
-        self.assertEqual([l['id'] for l in out['blockers']], [7873, 7860])
-        self.assertEqual([l['id'] for l in out['waiting']], [7871])
+        # #9696: without the per-lot reading (`due`), every open lot holds.
+        self.assertEqual([l['id'] for l in out['blockers']], [7873, 7860, 7871])
+        self.assertEqual(out['waiting'], [])
         # impl-13 can run on AG1: it would not wake AG3 (relocation path).
         self.assertEqual(out['return_targets'], ['impl-12', 'impl-15'])
 

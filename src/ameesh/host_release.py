@@ -927,46 +927,50 @@ def ci_runner_activity(db, host, *, now, fresh_s=CI_WAKE_FRESH_S, after=None):
             "busy": busy, "last_busy_ts": last_busy}
 
 
-#: #9696: states whose next gesture belongs to someone else (packet, merge,
-#: human, bureau, another lot): an assignee owes nothing there, so the lot
-#: does not hold a drain. `qa` is apart: the author may owe a freeze or a fix.
-_WAITING_ON_OTHERS = frozenset(lifecycle.WAITING_ON_OTHERS) - {lifecycle.QA}
-
-
 def _author_busy(row):
-    """#9696: a turn or a live lease of the agent, whatever its lot."""
-    return bool(row.get("lease_live") or row.get("turn_started_ts") is not None)
+    """#9696: the agent is working now, whatever its lot: a turn, a running
+    status, or a lease on a lot that still asks work from its holder. Same
+    rule as `host_idle.snapshot` (#8536): a runner's lease lives between
+    turns, and a lease on a `qa`/`validated`/`blocked`/`waiting_human` lot
+    reserves nothing."""
+    return bool(row.get("turn_started_ts")
+                or row.get("status") in ("running", "working")
+                or (row.get("lease_live")
+                    and row.get("session_lot_state") in lifecycle.ACTIVE))
 
 
-def _author_due(lot, row):
-    """#9696: True when `lot` still owes a gesture of its placed assignee.
+def author_due_lots(store, listing, host):
+    """#9696: per placed agent of `host`, the ids of the lots that still owe
+    it a gesture, read by `lot_sessions.actionable` (the runner's own resume
+    queue: `intake`/`build`, or `qa` with a freeze or a fix due; neither
+    dated later, waiting on a decision, an open blocking lot, a `hold:` note
+    nor a future wake). An agent whose reading fails maps to None: doubt,
+    all its open lots hold the drain."""
+    out = {}
+    for row in listing or ():
+        name = row.get("name")
+        if row.get("host") != host or not name:
+            continue
+        try:
+            out[name] = {int(lot["id"]) for lot in store.lot_sessions.actionable(name)
+                         if lot.get("id") is not None}
+        except Exception:  # noqa: BLE001 - doubt, never a crash
+            out[name] = None
+    return out
 
-    `build`/`intake` always do. A `qa` lot does unless the agent's listing says
-    it owes nothing (`actionable_lots` counts the missing freeze and the fix
-    due, `owed_by_assignee`); an absent count is doubt, so the lot holds. A
-    lot waiting on others (`validated`, `waiting_human`, `blocked`) holds only
-    while its agent is in a turn or a lease. The packet and the merge are
-    deterministic (§11 bis); a blocking verdict after them wakes the agent by
-    `return_targets`/`wake_due`, unchanged."""
-    if _author_busy(row):
-        return True
-    state = lot.get("state")
-    if state in _WAITING_ON_OTHERS:
-        return False
-    if state == lifecycle.QA:
-        return "actionable_lots" not in row or bool(row.get("actionable_lots"))
-    return True
 
-
-def release_check(host, listing, lots, *, controls, holds):
+def release_check(host, listing, lots, *, controls, holds, due=None):
     """#7874: the R1 entry guard of deploy/vm-adapter, read before a drain.
 
     `blockers` are the open lots assigned to an agent placed on `host` (its
     registry row, elected roles excepted) that still owe a gesture of that
-    agent (#9696, `_author_due`): each one must be finished or moved first,
-    or the adapter's `wake_due` asks for the return at its first pass.
-    `waiting` names the other open lots of placed agents, which wait on
-    someone else and do not hold the drain.
+    agent: each one must be finished or moved first, or the adapter's
+    `wake_due` asks for the return at its first pass. #9696: `due` maps a
+    placed agent to the ids of its lots with author work due
+    (`author_due_lots`); a lot outside it (`validated` waiting for its
+    packet, an external wait, a dependency) is listed in `waiting` and does
+    not hold the drain, unless its agent is working now (`_author_busy`).
+    Without `due`, or for an agent mapped to None, every open lot holds.
     `return_targets` names the placed agents whose pending work would wake the
     host right away, read as if `host` were already draining (the branch that
     decided the R1 return of 19/11). Read only; the adapter is unchanged."""
@@ -978,7 +982,10 @@ def release_check(host, listing, lots, *, controls, holds):
         row = placed.get(lot.get("assignee"))
         if row is None or lot.get("state") in host_idle.DONE:
             continue
-        (blockers if _author_due(lot, row) else waiting).append(
+        owed = None if due is None else due.get(lot.get("assignee"))
+        holds_drain = (owed is None or _author_busy(row)
+                       or (lot.get("id") is not None and int(lot["id"]) in owed))
+        (blockers if holds_drain else waiting).append(
             {"id": lot.get("id"), "state": lot.get("state"),
              "assignee": lot.get("assignee"), "title": lot.get("title") or ""})
     order = lambda lot: (str(lot["assignee"]), lot["id"] or 0)  # noqa: E731

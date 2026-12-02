@@ -747,7 +747,7 @@ resté sur l'ancien canon garde `lend` après la fenêtre, ou le hook après R2.
      vérifier le processus réellement lancé, pas seulement le chemin prévu ;
    - #297 et #298 gelées et relues ;
    - aucun lot d'agent placé sur AG3 qui doive un geste à son auteur
-     (#7874 ; #9696 : `validated`, `waiting_human`, `blocked` ne comptent pas) :
+     (#7874 ; #9696 : un lot `validated` ou en attente externe ne compte pas) :
      `ameesh host release-check ameesh-agents-3` rend 0. Sinon, chaque lot
      nommé est fini ou déplacé (réassigné, ou son agent déplacé) avant
      l'étape 4, puis la commande est relancée et sa sortie consignée.
