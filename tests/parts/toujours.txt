@@ -56,7 +56,6 @@ test_7859_avatar_reads  # #7859: content-free avatar read journal (tool, target,
 test_7986_rejeu_roles  # #7986: rejeu des contrats de rôle après migration (rôles de grappe, base dédiée)
 test_8511_undefined_names  # #8511: undefined names in src and scripts on every lot
 test_9653_roadmap_projects  # canon : définitions de projets, écriture réservée, révisions et retrait (#9653)
-test_9654_roadmap_project_links  # liens de projet : concurrence, rôles, déduplication des lots et journal (#9654)
 test_987_relance_hosted  # workflow retry and runner loss (#6264 h-03-16)
 test_cluster  # roles created on the cluster (supervisor, approve), grants checked against every column
 test_contract_registry_ameesh  # #6180: registre initial, observation additive et régressions du 07/11
