@@ -41,7 +41,8 @@ entry per connector and operation::
 
 A ``pattern`` keyword is a Python ``re`` search, except that ``$`` outside a
 character class means the end of the string, as in JSON Schema (ECMA-262):
-Python's ``$`` would also accept a trailing newline (#9680).
+Python's ``$`` would also accept a trailing newline (#9680). Comments and
+verbose mode are refused.
 
 Nothing here admits an operation: only the canon's ``action_classes`` does.
 ``admitted(db, project)`` lists the operations with a canon class in the
@@ -53,6 +54,11 @@ import functools
 import math
 import re
 import string
+
+try:  # Python >= 3.11
+    import re._parser as _sre_parser
+except ImportError:  # pragma: no cover
+    import sre_parse as _sre_parser
 
 #: module attribute naming the declaration (sibling of ``ACTION_CONNECTORS``)
 ATTRIBUTE = "ACTION_SCHEMAS"
@@ -89,12 +95,30 @@ UNTYPED_INPUT = {
 }
 
 
+#: an inline flag group turning on verbose mode: `(?x)`, `(?ix:`…
+_VERBOSE_FLAGS = re.compile(r"\(\?[aiLmsu]*x[aiLmsux]*(?:-[imsx]+)?[):]")
+
+
+def _ends(node):
+    """Whether a parsed pattern still holds Python's `$` (before a final newline)."""
+    if isinstance(node, tuple) and len(node) == 2 and node[0] == _sre_parser.AT:
+        return node[1] == _sre_parser.AT_END
+    if isinstance(node, _sre_parser.SubPattern):
+        node = node.data
+    if isinstance(node, (list, tuple)):
+        return any(_ends(item) for item in node)
+    return False
+
+
 @functools.lru_cache(maxsize=256)
 def compile_pattern(pattern):
     """A schema ``pattern`` compiled with JSON Schema's end anchor (#9680).
 
     Each ``$`` outside a character class and not escaped becomes ``\\Z``:
-    the end of the string only, never before a trailing newline."""
+    the end of the string only, never before a trailing newline. Comments
+    (``(?#...)``, verbose ``(?x)``) are refused: the scan cannot see them
+    (review B mty-amh-docs-01). The result is parsed again and any ``$``
+    left refuses the pattern, so a scan gap never weakens a validation."""
     out, index, member = [], 0, None  # member: index of a class's first member
     while index < len(pattern):
         char = pattern[index]
@@ -111,11 +135,17 @@ def compile_pattern(pattern):
             out.append(pattern[index:member])
             index = member
             continue
+        elif char == "(" and (pattern.startswith("(?#", index)
+                              or _VERBOSE_FLAGS.match(pattern, index)):
+            raise re.error("comments and verbose mode are not supported", pattern, index)
         elif char == "$":
             char = "\\Z"
         out.append(char)
         index += 1
-    return re.compile("".join(out))
+    rewritten = "".join(out)
+    if _ends(_sre_parser.parse(rewritten)):
+        raise re.error("a $ the end-of-string rewrite cannot reach", pattern)
+    return re.compile(rewritten)
 
 
 class SchemaError(ValueError):

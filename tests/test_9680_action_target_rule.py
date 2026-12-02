@@ -4,6 +4,7 @@
 patterns whose `$` never accepts a trailing newline."""
 import copy
 import os
+import re
 import unittest
 from unittest import mock
 
@@ -134,6 +135,30 @@ class PatternAnchorTest(unittest.TestCase):
             with self.subTest(pattern=pattern, value=value):
                 self.assertIs(bool(action_schemas.compile_pattern(pattern).search(value)),
                               matches)
+
+    def test_comments_and_verbose_mode_are_refused(self):
+        # review B mty-amh-docs-01: a `[` in a comment hid the `$` from the scan
+        for pattern in ('(?x) # [\n ^a$', '(?# [ )^a$', '(?ix)^a$', '(?x:a)$'):
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(re.error):
+                    action_schemas.compile_pattern(pattern)
+                schema = {'type': 'object',
+                          'properties': {'to': {'type': 'string', 'pattern': pattern}}}
+                with self.assertRaisesRegex(action_schemas.SchemaError, 'invalid pattern'):
+                    action_schemas.check_entry(
+                        {'args': schema, 'target': 'x', 'class': 'reversible',
+                         'description': 'd'}, 'm')
+        self.assertTrue(action_schemas.compile_pattern('(?i)^A$').search('a'))
+        self.assertTrue(action_schemas.compile_pattern('(?-x:a)$').search('a'))
+
+    def test_a_dollar_the_scan_misses_refuses_the_pattern(self):
+        with mock.patch.object(action_schemas, '_VERBOSE_FLAGS', re.compile('(?!)')):
+            action_schemas.compile_pattern.cache_clear()
+            try:
+                with self.assertRaisesRegex(re.error, 'end-of-string rewrite'):
+                    action_schemas.compile_pattern('(?x) # [\n ^a$')
+            finally:
+                action_schemas.compile_pattern.cache_clear()
 
 
 class ComputedTargetGateTest(base.GateBase):
