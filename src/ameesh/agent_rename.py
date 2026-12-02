@@ -180,10 +180,16 @@ KEPT = (
     "spend_ledger.approver", "spend_ledger.confirmed_by",
     "spend_ledger.stop_requested_by", "spend_ledger.stopped_by",
     "spend_review_confirmations.confirmed_by",
+    # #9655 (0627) : l'auteur de la création du portefeuille et celui de chaque
+    # déplacement restent les auteurs enregistrés au moment de ces décisions.
+    "roadmap_portfolios.created_by", "roadmap_portfolio_moves.actor",
     "spend_marker_events.actor",  # Human resolution / runner audit evidence.
     "sandbox_turns.owner",  # Runner lease owner, never an agent identity.
     "standing_approvals.approver", "standing_approvals.registered_by",
     "standing_approvals.revoked_by", "turn_cost_corrections.actor",
+    # #9654 (0626) : le journal append-only conserve l'auteur de la décision
+    # de rattachement à sa date, y compris après un renommage de l'agent.
+    "roadmap_project_link_events.actor",
     "work_module_milestones.actor",
     # #9569 (0618): who lifted the creation freeze, validated by
     # `work.corrector` at the time of the gesture — dated audit evidence like
@@ -225,6 +231,8 @@ IGNORED = {
     # (`0001_init`), never an agent; a rename never moves it.
     "module_schema_migrations.name",
     "module_schema_non_additive_migrations.name",
+    # #9655 (0627) : clé du portefeuille et référence à cette clé dans son journal.
+    "roadmap_portfolios.name", "roadmap_portfolio_moves.name",
 }
 
 #: Colonnes dont la valeur est préfixée par le type d'acteur ; seul `agent:`
