@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#9679 : garde statique du contexte de construction de l'image du runner.
+"""#9679 : garde statique du contexte de construction des images ameesh.
 
 `docker build .` ne voit que les fichiers du contexte de construction, donc
 ceux que `.dockerignore` n'exclut pas. Un `COPY` qui pointe un chemin exclu
 échoue (« not found ») ; un fichier de `[tool.setuptools.data-files]` absent de
 l'étage qui construit la roue fait échouer `pip wheel .`. Les deux sont déjà
-arrivés sur un checkout propre d'un tag de release (#6877).
+arrivés sur un checkout propre d'un tag de release (#6877), et le second
+menaçait aussi l'image exécuteur (#9681).
 
-Cette garde lit le Dockerfile, `.dockerignore` et `pyproject.toml`, puis :
+Cette garde lit un fichier de construction, `.dockerignore` et
+`pyproject.toml`, puis :
 
 * vérifie que chaque source de `COPY`/`ADD` prise dans le contexte existe et
   n'est pas exclue par `.dockerignore` (une exception `!` la réintègre) ;
@@ -16,7 +18,10 @@ Cette garde lit le Dockerfile, `.dockerignore` et `pyproject.toml`, puis :
   réellement, et exige que chaque fichier de `[tool.setuptools.data-files]`
   soit présent, au même chemin relatif, dans cet étage.
 
-Aucune dépendance hors bibliothèque standard (Python 3.9 comme la roue).
+Sans `--dockerfile`, elle vérifie les fichiers de construction publiés :
+`Dockerfile` (image du runner) et `deploy/executor-image/Containerfile`
+(image exécuteur). Aucune dépendance hors bibliothèque standard (Python 3.9
+comme la roue).
 
     python3 scripts/garde-dockerfile.py [--repo RACINE] [--dockerfile FICHIER]
 
@@ -42,6 +47,14 @@ HORS_CONTEXTE = frozenset({".git"})
 
 #: Verbes dont les sources viennent du contexte (hors `--from`).
 COPIER = frozenset({"COPY", "ADD"})
+
+#: Fichiers de construction publiés, vérifiés quand `--dockerfile` est absent.
+#: L'image du runner et celle de l'exécuteur construisent toutes deux la roue :
+#: un data-file absent de leur étage build casse la publication (#9679, #9681).
+FICHIERS_CONSTRUCTION = (
+    "Dockerfile",
+    "deploy/executor-image/Containerfile",
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -403,20 +416,37 @@ def verifier(repo: Path, dockerfile: Path) -> list:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Garde du contexte de construction de l'image (#9679)")
+        description="Garde du contexte de construction des images (#9679, #9681)")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent,
                         help="racine du dépôt (défaut : le dépôt de ce script)")
     parser.add_argument("--dockerfile", type=Path, default=None,
-                        help="Dockerfile à vérifier (défaut : <repo>/Dockerfile)")
+                        help="fichier de construction à vérifier (défaut : les "
+                             "fichiers publiés de FICHIERS_CONSTRUCTION présents)")
     arguments = parser.parse_args(argv)
     depot = arguments.repo.resolve()
-    dockerfile = (arguments.dockerfile or depot / "Dockerfile").resolve()
-    erreurs = verifier(depot, dockerfile)
-    for erreur in erreurs:
-        print("garde Dockerfile : %s" % erreur, file=sys.stderr)
+    if arguments.dockerfile is not None:
+        fichiers = [arguments.dockerfile.resolve()]
+    else:
+        fichiers = [(depot / nom).resolve() for nom in FICHIERS_CONSTRUCTION
+                    if (depot / nom).is_file()]
+    if not fichiers:
+        print("garde Dockerfile : aucun fichier de construction parmi %s"
+              % ", ".join(FICHIERS_CONSTRUCTION), file=sys.stderr)
+        return 1
+    erreurs = []
+    for dockerfile in fichiers:
+        try:
+            etiquette = dockerfile.relative_to(depot).as_posix()
+        except ValueError:
+            etiquette = str(dockerfile)
+        for erreur in verifier(depot, dockerfile):
+            erreurs.append((etiquette, erreur))
+    for etiquette, erreur in erreurs:
+        print("garde %s : %s" % (etiquette, erreur), file=sys.stderr)
     if erreurs:
         return 1
-    print("garde Dockerfile : contexte et data-files cohérents (%s)" % dockerfile)
+    print("garde Dockerfile : contexte et data-files cohérents (%s)"
+          % ", ".join(str(fichier) for fichier in fichiers))
     return 0
 
 
