@@ -675,6 +675,37 @@ class ProductionTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
+    def _python_hote_change(self):
+        """Le binaire de l'interpréteur a changé depuis setUpClass (#9673).
+
+        Le Python root du runner peut être mis à jour par l'hôte en cours de
+        run (mise à jour système, autre runner) : le manifeste ne vaut plus
+        pour ce binaire, sans que le code éprouvé soit en cause.
+        """
+        python = self.document1['python']
+        try:
+            digest = hashlib.sha256(
+                Path(python['executable']).read_bytes()).hexdigest()
+        except OSError:
+            return True
+        return digest != python['sha256']
+
+    def _non_concluant_si_python_hote_change(self):
+        if self._python_hote_change():
+            self.skipTest('Python hôte changé en cours de run (%s) : '
+                          'non concluant (#9673)'
+                          % self.document1['python']['executable'])
+
+    def setUp(self):
+        self._non_concluant_si_python_hote_change()
+
+    def _verifier(self, manifeste, venv):
+        try:
+            module._verifier(manifeste, venv)
+        except module.Ecart:
+            self._non_concluant_si_python_hote_change()
+            raise
+
     def test_deux_productions_donnent_le_meme_manifeste(self):
         self.assertEqual(self.manifeste1, self.manifeste2)
         document = json.loads(self.manifeste1)
@@ -682,8 +713,8 @@ class ProductionTest(unittest.TestCase):
         module._valider_manifeste(document)
         # Le manifeste ne dépend pas du chemin du venv : le second venv, créé
         # dans un autre répertoire, se vérifie avec le même manifeste.
-        module._verifier(self.paquet.sortie / 'm2.json',
-                         self.root / 'travail2' / 'venv')
+        self._verifier(self.paquet.sortie / 'm2.json',
+                       self.root / 'travail2' / 'venv')
 
     def test_manifeste_contient_les_attendus(self):
         document = self.document1
@@ -702,10 +733,10 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(len(document['wheels']), 3)
 
     def test_verification_reussie_et_lien_de_venv(self):
-        module._verifier(self.paquet.sortie / 'm1.json', self.venv)
+        self._verifier(self.paquet.sortie / 'm1.json', self.venv)
         lien = self.root / 'venv-courant'
         lien.symlink_to(self.venv, target_is_directory=True)
-        module._verifier(self.paquet.sortie / 'm1.json', lien)
+        self._verifier(self.paquet.sortie / 'm1.json', lien)
 
     def test_ecart_fichier_ajoute_modifie_ou_supprime(self):
         site = self.site
@@ -742,7 +773,7 @@ class ProductionTest(unittest.TestCase):
         finally:
             cible.write_bytes(original)
             cible.chmod(0o644)
-        module._verifier(self.paquet.sortie / 'm1.json', self.venv)
+        self._verifier(self.paquet.sortie / 'm1.json', self.venv)
 
     def test_ecart_mode_entree_et_pyvenv(self):
         script = self.venv / 'bin' / 'ameesh'
@@ -770,7 +801,7 @@ class ProductionTest(unittest.TestCase):
         finally:
             cfg.write_bytes(original)
             cfg.chmod(0o644)
-        module._verifier(self.paquet.sortie / 'm1.json', self.venv)
+        self._verifier(self.paquet.sortie / 'm1.json', self.venv)
 
     def test_pyvenv_reecrit_vers_un_autre_interpreteur(self):
         version = self.document1['python']['version']
@@ -800,7 +831,7 @@ class ProductionTest(unittest.TestCase):
             if lien.is_symlink() or lien.exists():
                 lien.unlink()
             lien.symlink_to(original_lien)
-        module._verifier(self.paquet.sortie / 'm1.json', self.venv)
+        self._verifier(self.paquet.sortie / 'm1.json', self.venv)
 
     def test_sha_interpreteur_compare_avant_execution(self):
         document = json.loads(self.manifeste1)
