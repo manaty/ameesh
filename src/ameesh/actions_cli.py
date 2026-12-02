@@ -220,7 +220,9 @@ def cmd_describe(cfg: Config, args: argparse.Namespace) -> int:
         return 0 if args.connector is None else 1
     for row in described:
         print("%s %s  class %s  tool %s" % (row["connector"], row["operation"],
-                                           row["class"], row["tool"]))
+                                           row["class"], row["tool"] or "—"))
+        if row.get("note"):
+            print("  %s" % row["note"])
         if not row["typed"]:
             print("  untyped: --target and free-form --args")
             continue

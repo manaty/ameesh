@@ -118,8 +118,8 @@ def _check_schema(schema, where):
             for name, sub in value.items():
                 _check_schema(sub, "%s.%s" % (where, name))
         elif key == "required":
-            if (not isinstance(value, list) or len(set(value)) != len(value)
-                    or any(not isinstance(name, str) for name in value)):
+            if (not isinstance(value, list) or any(not isinstance(name, str) for name in value)
+                    or len(set(value)) != len(value)):
                 raise SchemaError("%s: required must list unique names" % where)
         elif key in ("additionalProperties", "items"):
             if not isinstance(value, bool):
@@ -143,8 +143,39 @@ def _check_schema(schema, where):
                 raise SchemaError("%s: %s must be an integer >= 0" % (where, key))
 
 
+def _plain_json(value, where):
+    """Refuse what JSON cannot carry as is: the entry is printed by
+    `describe --json` and sent as an MCP input schema."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise SchemaError("%s: key %r is not a string" % (where, key))
+            _plain_json(item, "%s.%s" % (where, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _plain_json(item, "%s[%d]" % (where, index))
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise SchemaError("%s: %r is not a JSON number" % (where, value))
+    elif value is not None and not isinstance(value, (str, int, bool)):
+        raise SchemaError("%s: %s is not a JSON value" % (where, type(value).__name__))
+
+
 def check_entry(entry, where):
-    """Refuse a malformed operation entry; return it unchanged."""
+    """Refuse a malformed operation entry; return it unchanged.
+
+    Total: any malformed value is a `SchemaError` (a refused module), never
+    another exception that would stop the discovery of every module."""
+    try:
+        _plain_json(entry, where)
+        return _check_entry(entry, where)
+    except RecursionError:
+        raise SchemaError("%s: schema nested too deeply" % where) from None
+    except (TypeError, AttributeError, KeyError) as exc:
+        raise SchemaError("%s: malformed declaration (%s)" % (where, exc)) from None
+
+
+def _check_entry(entry, where):
     from .connectors import ACTION_CLASSES
     if not isinstance(entry, dict):
         raise SchemaError("%s: an object {args, target, class, description} is expected"
@@ -392,12 +423,26 @@ def admitted(db, project):
     return found
 
 
+#: classes the MCP never exposes: a spend needs an amount and a currency the
+#: typed input does not carry, and a grant would cover it at amount 0
+MCP_EXCLUDED_CLASSES = frozenset(("costly",))
+
+
+def exposed(row):
+    """Whether an admitted operation gets an MCP tool."""
+    return row["class"] not in MCP_EXCLUDED_CLASSES
+
+
 def describe_row(row):
     """The public description of one admitted operation (``describe --json``)."""
     schema = row["schema"]
     result = {"connector": row["connector"], "operation": row["operation"],
-              "module": row["provider"], "class": row["class"], "tool": row["tool"],
+              "module": row["provider"], "class": row["class"],
+              "tool": row["tool"] if exposed(row) else None,
               "typed": schema is not None}
+    if not exposed(row):
+        result["note"] = ("class costly: no MCP tool, the typed path carries no amount; "
+                          "use ameesh action propose --amount --currency")
     if schema is None:
         result.update(input_schema=UNTYPED_INPUT,
                       description="untyped: free-form args and explicit target")

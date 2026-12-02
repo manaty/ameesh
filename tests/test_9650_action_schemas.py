@@ -84,6 +84,25 @@ class SchemaContractTest(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.refused_with(mutate, reason)
 
+    def test_any_malformed_value_refuses_the_module_without_crashing_discovery(self):
+        # review B ameesh-dev5: a TypeError or a non-JSON value escaped the refusal
+        props = lambda s: s['send']['args']['properties']
+        cases = (
+            (lambda s: s['send']['args'].update(required=[['to']]), 'required must list'),
+            (lambda s: props(s)['to'].update(default=object()), 'not a JSON value'),
+            (lambda s: props(s)['to'].update(enum=[object()]), 'not a JSON value'),
+            (lambda s: props(s)['to'].update(const=object()), 'not a JSON value'),
+            (lambda s: props(s)['to'].update(description=object()), 'not a JSON value'),
+            (lambda s: props(s)['to'].update(maxLength=float('nan')), 'not a JSON number'),
+            (lambda s: props(s).update({1: {'type': 'string'}}), 'is not a string'),
+            (lambda s: props(s)['to'].update(enum=('a', 'b')), 'not a JSON value'),
+            (lambda s: s['send']['args'].update(type=[['object']]), 'invalid type'),
+            (lambda s: props(s)['to'].update(pattern=3), 'invalid pattern'),
+        )
+        for mutate, reason in cases:
+            with self.subTest(reason=reason):
+                self.refused_with(mutate, reason)
+
     def test_a_schema_must_name_a_connector_of_the_module(self):
         module = typed_module()
         module.ACTION_SCHEMAS = {'other-mail': module.ACTION_SCHEMAS['typed-mail']}
@@ -198,11 +217,12 @@ class GateBase(ActionsBase):
         self.activate()
         self.gate = mcp_actions.Gate(self.db, 'demo', AGENT, policy=POLICY)
 
-    def activate(self):
+    def activate(self, **extra):
         raw = federation(projects={'demo': {'modules': {
             # `send` is raised to irreversible by the canon; `archive` is
             # declared by the module but has no canon class: not admitted.
-            'typed-actions': {'action_classes': {'typed-mail': {'send': 'irreversible'}}},
+            'typed-actions': {'action_classes': {'typed-mail': {'send': 'irreversible',
+                                                                **extra}}},
             'bench-actions': {'action_classes': {'bench-journal': {'publish': 'reversible'}}},
         }}})
         ModuleStore(self.db).replace('', modules.declarations(raw, canon_with(federation_=raw)))
@@ -213,7 +233,7 @@ class GateBase(ActionsBase):
         receipt = self.alice.receipt(make_request(ALICE, standing=value))
         verdict, grant = receipts.register_standing(
             self.db, receipt, POLICY, registered_by='porte',
-            limits=standing_limits(connectors=(connector,)))
+            limits=standing_limits(connectors=(connector,), operations=tuple(operations)))
         self.assertTrue(verdict.ok, verdict.reason)
         return grant
 
@@ -287,6 +307,35 @@ class McpGateTest(GateBase):
         self.assertEqual(len(listed), 3, listed)
         self.assertIn('foo_bar__baz', listed)
         self.assertIn('foo__bar_baz', listed)
+
+    def test_a_costly_operation_is_described_but_never_a_tool(self):
+        # review B ameesh-dev5: the typed input has no amount, a grant would
+        # cover the spend at 0 and never consume its cap
+        self.activate(archive='costly')
+        self.grant('typed-mail', ['archive'], 'costly')
+        archive = [row for row in action_schemas.admitted(self.db, 'demo')
+                   if row['operation'] == 'archive']
+        self.assertEqual([row['class'] for row in archive], ['costly'])
+        described = action_schemas.describe_row(archive[0])
+        self.assertIsNone(described['tool'])
+        self.assertIn('ameesh action propose --amount', described['note'])
+        self.assertNotIn('typed_mail__archive', [tool['name'] for tool in self.gate.tools()])
+        answer = self.call('typed_mail__archive', {'message': 1})
+        self.assertEqual((answer['status'], answer['code']), ('refused', 'unknown_tool'))
+        self.assertEqual(actions.list_actions(self.db), [])
+        self.assertFalse(os.path.exists(self.outbox))
+
+    def test_an_unserializable_answer_does_not_stop_the_server(self):
+        broken = mock.Mock(tools=mock.Mock(return_value=[object()]))
+        reader = io.StringIO(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
+                             + '\n' + json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'ping'})
+                             + '\n' + '[1]\n')
+        writer = io.StringIO()
+        mcp_actions.serve(broken, reader, writer)
+        replies = [json.loads(line) for line in writer.getvalue().splitlines()]
+        self.assertEqual(replies[0]['error']['code'], -32603)
+        self.assertEqual(replies[1], {'jsonrpc': '2.0', 'id': 2, 'result': {}})
+        self.assertEqual(replies[2]['error']['code'], -32600)
 
     def test_an_operation_without_canon_class_is_not_a_tool(self):
         answer = self.call('typed_mail__archive', {'message': 1})

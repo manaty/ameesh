@@ -55,6 +55,8 @@ class Gate:
         rather than hiding an operation)."""
         tools = {}
         for row in action_schemas.admitted(self.db, self.project):
+            if not action_schemas.exposed(row):
+                continue  # costly: `action propose` with an amount, never a tool
             other = tools.setdefault(row["tool"], row)
             if other is not row:
                 raise ValueError("tool name %s serves %s/%s and %s/%s" % (
@@ -173,24 +175,35 @@ def handle(gate, message):
             "error": {"code": -32601, "message": "method not found: %s" % (method,)}}
 
 
+def respond(gate, line):
+    """The serialized answer to one input line, or None (notification).
+
+    One bad message never stops the server: whatever fails while handling or
+    serializing it becomes a JSON-RPC internal error for that message."""
+    try:
+        message = json.loads(line)
+    except ValueError:
+        return json.dumps({"jsonrpc": "2.0", "id": None,
+                           "error": {"code": -32700, "message": "parse error"}})
+    try:
+        response = handle(gate, message)
+        return None if response is None else json.dumps(response, ensure_ascii=False,
+                                                         allow_nan=False)
+    except Exception as exc:  # noqa: BLE001
+        ident = message.get("id") if isinstance(message, dict) else None
+        return json.dumps({"jsonrpc": "2.0", "id": ident,
+                           "error": {"code": -32603,
+                                     "message": "%s: %s" % (type(exc).__name__, exc)}},
+                          ensure_ascii=False, default=str)
+
+
 def serve(gate, reader, writer):
     for line in reader:
         if not line.strip():
             continue
-        try:
-            message = json.loads(line)
-        except ValueError:
-            response = {"jsonrpc": "2.0", "id": None,
-                        "error": {"code": -32700, "message": "parse error"}}
-        else:
-            try:
-                response = handle(gate, message)
-            except (db_mod.DbError, actions.ActionError, connectors.ConnectorError,
-                    ValueError, OSError) as exc:
-                response = {"jsonrpc": "2.0", "id": message.get("id"),
-                            "error": {"code": -32603, "message": str(exc)}}
-        if response is not None:
-            writer.write(json.dumps(response, ensure_ascii=False) + "\n")
+        text = respond(gate, line)
+        if text is not None:
+            writer.write(text + "\n")
             writer.flush()
 
 
