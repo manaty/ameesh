@@ -143,6 +143,17 @@ def _check_schema(schema, where):
                 raise SchemaError("%s: %s must be an integer >= 0" % (where, key))
 
 
+def _plain_string(value, where):
+    """Refuse a string UTF-8 cannot write: an isolated surrogate would kill
+    `describe --json` and the MCP `tools/list` while they write their output,
+    instead of refusing the module that declared it."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SchemaError("%s: string is not valid UTF-8 (position %d)"
+                          % (where, exc.start)) from None
+
+
 def _plain_json(value, where):
     """Refuse what JSON cannot carry as is: the entry is printed by
     `describe --json` and sent as an MCP input schema."""
@@ -150,10 +161,13 @@ def _plain_json(value, where):
         for key, item in value.items():
             if not isinstance(key, str):
                 raise SchemaError("%s: key %r is not a string" % (where, key))
+            _plain_string(key, "%s: key" % where)
             _plain_json(item, "%s.%s" % (where, key))
     elif isinstance(value, list):
         for index, item in enumerate(value):
             _plain_json(item, "%s[%d]" % (where, index))
+    elif isinstance(value, str):
+        _plain_string(value, where)
     elif isinstance(value, float):
         if not math.isfinite(value):
             raise SchemaError("%s: %r is not a JSON number" % (where, value))

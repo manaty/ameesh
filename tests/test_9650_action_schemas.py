@@ -100,10 +100,24 @@ class SchemaContractTest(unittest.TestCase):
             (lambda s: props(s)['to'].update(pattern=3), 'invalid pattern'),
             # review B ameesh-dev5: OverflowError from re.compile
             (lambda s: props(s)['to'].update(pattern='a{4294967296}'), 'invalid pattern'),
+            # review N ameesh-dev5 (#9658): an isolated surrogate is not UTF-8,
+            # so it must refuse the module instead of killing the output
+            (lambda s: s['send'].update(description='x\ud800'), 'not valid UTF-8'),
+            (lambda s: props(s)['to'].update(enum=['ok', 'x\ud800']), 'not valid UTF-8'),
+            (lambda s: props(s).update({'x\ud800': {'type': 'string'}}), 'not valid UTF-8'),
         )
         for mutate, reason in cases:
             with self.subTest(reason=reason):
                 self.refused_with(mutate, reason)
+
+    def test_valid_unicode_is_still_accepted(self):
+        module = typed_module()
+        module.ACTION_SCHEMAS['typed-mail']['send']['description'] = 'envoi — éàü 日本'
+        with external_points(FakeEntryPoint(module, 'typed-actions')):
+            found = registry.discover()
+            self.assertFalse(found.refused, found.refused)
+            self.assertEqual(found.get('typed-actions').as_dict()['action_schemas'],
+                             {'typed-mail': ['archive', 'send']})
 
     def test_a_schema_must_name_a_connector_of_the_module(self):
         module = typed_module()
