@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+from dataclasses import dataclass
 
 from . import relay
 from .storage.postgres import sandbox as s1
@@ -60,6 +61,13 @@ class Tokens:
         self.db = db
 
     def verify_token(self, token):
+        return self._verify(token, admission=False)
+
+    def verify_plan_admission(self, token):
+        """Resolve plan inputs from the live sandbox admission, never the Job."""
+        return self._verify(token, admission=True)
+
+    def _verify(self, token, *, admission):
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             raise relay.TokenError('sandbox turn token required')
         try:
@@ -73,10 +81,33 @@ class Tokens:
                 if not rows:
                     raise relay.TokenError('unknown sandbox turn token')
                 row = rows[0]
-                return _identity(tx, row['turn_id'], row['agent'], row['owner'],
-                                 row['lease_epoch'], row['host'])
+                identity = _identity(tx, row['turn_id'], row['agent'], row['owner'],
+                                     row['lease_epoch'], row['host'])
+                if not admission:
+                    return identity
+                facts = tx.query('select s.profile_ref,s.profile_digest,r.billing_account,'
+                                 ' a.responsible from sandbox_turns s'
+                                 ' join tranche_reservations r on r.spend_key = s.spend_key'
+                                 ' and r.turn_id = s.turn_id and r.agent = s.agent'
+                                 ' join account_reservations ar on ar.spend_key = s.spend_key'
+                                 ' and ar.billing_account = r.billing_account and ar.agent = s.agent'
+                                 ' join agent_registry a on a.name = s.agent'
+                                 ' where s.turn_id = %s', (identity.turn,))
+                if len(facts) != 1 or not all(facts[0].get(k) for k in
+                        ('profile_ref', 'profile_digest', 'billing_account', 'responsible')):
+                    raise relay.TokenError('sandbox admission unavailable')
+                return PlanAdmission(identity=identity, **facts[0])
         except s1.Refusal as exc:
             raise relay.TokenError(exc.code) from None
+
+
+@dataclass(frozen=True)
+class PlanAdmission:
+    identity: relay.Identity
+    profile_ref: str
+    profile_digest: str
+    billing_account: str
+    responsible: str
 
 
 class RelayTokens:
