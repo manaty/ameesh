@@ -4,7 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
 from pathlib import Path
+from unittest import mock
 
+from ameesh import agent_rename, registry, work
 from ameesh import db as database
 from ameesh import droits_roles
 from ameesh import roadmap_portfolio_order as order
@@ -104,6 +106,8 @@ class NamedPortfolioTest(PgTestCase):
             tx.execute(f'GRANT SELECT, INSERT ON roadmap_portfolios, roadmap_portfolio_moves TO "{role}"')
             tx.execute(f'GRANT UPDATE (project_ids, version) ON roadmap_portfolios TO "{role}"')
             tx.execute(f'GRANT SELECT ON roadmap_projects TO "{role}"')
+            # #9655 : its identity read, for the alias resolution of the ACL.
+            tx.execute(f'GRANT SELECT ON agent_registry TO "{role}"')
             tx.execute("ALTER TABLE roadmap_projects ENABLE ROW LEVEL SECURITY")
             tx.execute("CREATE POLICY visible_projects ON roadmap_projects USING (local_id <> 'south')")
             tx.execute(f'SET LOCAL ROLE "{role}"')
@@ -116,6 +120,74 @@ class NamedPortfolioTest(PgTestCase):
             order.move_before(tx, "Delivery", C, A, 1, "visible-move", OWNER)
             self.assertEqual(order.get(tx, "Delivery", EDITOR)["project_ids"], [C, A])
             raise RollbackFixture()
+
+    # -- #9655 : the ACL follows `ameesh agent rename` ----------------------
+
+    def rename(self, old, new):
+        with mock.patch.object(work, "corrector", return_value="human:owner"):
+            return agent_rename.rename(self.cfg, self.db, old, new, reason="test #9655")
+
+    def register(self, *names):
+        for name in names:
+            registry.upsert(self.db, name, host=self.cfg.host, harness="codex")
+        spellings = "{%s}" % ",".join(names + ("p9655-beta",))
+        self.addCleanup(self.db.execute,
+                        "DELETE FROM agent_registry WHERE name = ANY(%s::text[])"
+                        " OR aliases && %s::text[]", (spellings, spellings))
+
+    def test_renamed_editor_reads_and_moves_under_the_new_primary(self):
+        self.register("p9655-alpha", "p9655-gamma")
+        order.create(self.db, "Renamed", [A, B, C], [], ["p9655-alpha"], OWNER)
+        self.rename("p9655-alpha", "p9655-beta")
+        view = order.get(self.db, "Renamed", "p9655-beta")
+        self.assertTrue(view["can_edit"])
+        moved = order.move_before(self.db, "Renamed", C, A, 0, "after-rename", "p9655-beta")
+        self.assertEqual((moved["version"], moved["actor"]), (1, "p9655-beta"))
+        self.assertEqual(order.get(self.db, "Renamed", "p9655-beta")["project_ids"], [C, A, B])
+
+    def test_renaming_the_creator_keeps_the_check_and_its_rights(self):
+        self.register("p9655-alpha")
+        order.create(self.db, "Created", [A, B], [], [], "p9655-alpha")
+        result = self.rename("p9655-alpha", "p9655-beta")
+        self.assertEqual(result["new"], "p9655-beta")
+        row = self.db.query("SELECT created_by, editors FROM roadmap_portfolios"
+                            " WHERE name = 'Created'")[0]
+        self.assertEqual((row["created_by"], row["editors"]), ("p9655-alpha", ["p9655-alpha"]))
+        self.assertTrue(order.get(self.db, "Created", "p9655-beta")["can_edit"])
+        order.move_before(self.db, "Created", B, A, 0, "creator-move", "p9655-beta")
+
+    def test_identical_replay_after_rename_returns_the_original_receipt(self):
+        self.register("p9655-alpha", "p9655-gamma")
+        order.create(self.db, "Replayed", [A, B, C], [], ["p9655-alpha"], OWNER)
+        first = order.move_before(self.db, "Replayed", C, A, 0, "move-1", "p9655-alpha")
+        self.rename("p9655-alpha", "p9655-beta")
+        self.assertEqual(order.move_before(self.db, "Replayed", C, A, 0, "move-1", "p9655-beta"),
+                         first)
+        self.assertEqual(order.move_before(self.db, "Replayed", C, A, 0, "move-1", "p9655-alpha"),
+                         first)
+        with self.assertRaises(order.Conflict):
+            order.move_before(self.db, "Replayed", C, A, 0, "move-1", OWNER)
+        self.assertEqual(order.get(self.db, "Replayed", "p9655-beta")["history"], [first])
+
+    def test_another_agent_never_gains_access_through_an_alias(self):
+        self.register("p9655-alpha", "p9655-gamma")
+        order.create(self.db, "Private", [A, B, C], ["p9655-alpha"], ["p9655-alpha"], OWNER)
+        order.create(self.db, "Shared", [A, B], ["p9655-gamma"], ["p9655-alpha"], OWNER)
+        first = order.move_before(self.db, "Private", C, A, 0, "move-1", "p9655-alpha")
+        for phase in ("before", "after"):
+            with self.subTest(phase=phase):
+                with self.assertRaises(order.Unavailable):
+                    order.get(self.db, "Private", "p9655-gamma")
+                with self.assertRaises(order.Unavailable):
+                    order.move_before(self.db, "Private", A, None, 1, "gamma", "p9655-gamma")
+                with self.assertRaises(order.Unavailable):
+                    order.move_before(self.db, "Private", C, A, 0, "move-1", "p9655-gamma")
+                self.assertFalse(order.get(self.db, "Shared", "p9655-gamma")["can_edit"])
+                with self.assertRaises(order.Forbidden):
+                    order.move_before(self.db, "Shared", B, A, 0, "gamma", "p9655-gamma")
+            if phase == "before":
+                self.rename("p9655-alpha", "p9655-beta")
+        self.assertEqual(order.get(self.db, "Private", "p9655-beta")["history"], [first])
 
     def test_default_crud_grants_do_not_let_an_executor_impersonate_the_service(self):
         order.move_before(self.db, "Delivery", A, None, 0, "private-move", OWNER)
