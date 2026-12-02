@@ -33,7 +33,7 @@ import json
 import os
 import sys
 
-from . import action_schemas, actions, connectors, config as config_mod, db as db_mod
+from . import action_schemas, actions, connectors, config as config_mod, db as db_mod, receipts
 
 SERVER = "ameesh-actions"
 PROTOCOL = "2025-06-18"
@@ -42,8 +42,10 @@ PROTOCOL = "2025-06-18"
 class Gate:
     """The project, caller and database the tools act for."""
 
-    def __init__(self, db, project, proposer, *, connector=None, policy=None):
+    def __init__(self, db, project, proposer, *, connector=None, policy=None, limits=None):
         self.db = db
+        #: callable → the canon's standing policy (spend caps), or None
+        self.limits = limits
         self.project = project
         self.proposer = proposer
         self.connector = connector or (lambda name: connectors.get(name))
@@ -55,8 +57,6 @@ class Gate:
         rather than hiding an operation)."""
         tools = {}
         for row in action_schemas.admitted(self.db, self.project):
-            if not action_schemas.exposed(row):
-                continue  # costly: `action propose` with an amount, never a tool
             other = tools.setdefault(row["tool"], row)
             if other is not row:
                 raise ValueError("tool name %s serves %s/%s and %s/%s" % (
@@ -68,18 +68,17 @@ class Gate:
         listed = []
         for name, row in sorted(self.operations().items()):
             schema = row["schema"]
-            head = "%s %s (class %s, project %s)" % (row["connector"], row["operation"],
-                                                    row["class"], self.project)
+            text = "%s %s (class %s, project %s)." % (row["connector"], row["operation"],
+                                                     row["class"], self.project)
             if schema is None:
-                listed.append({"name": name,
-                               "description": "%s. UNTYPED: the module declares no schema; "
-                                              "give the target and the args." % head,
-                               "inputSchema": action_schemas.UNTYPED_INPUT})
+                text += " UNTYPED: the module declares no schema; give the target and the args."
             else:
-                listed.append({"name": name,
-                               "description": "%s. %s Target: %s." % (
-                                   head, schema["description"], schema["target"]),
-                               "inputSchema": schema["args"]})
+                text += " %s Target: %s." % (schema["description"], schema["target"])
+            if row["class"] == "costly":
+                text += (" Spend: amount in minor units and currency are required%s."
+                         % ("; the args go under `args`" if schema is not None else ""))
+            listed.append({"name": name, "description": text,
+                           "inputSchema": action_schemas.tool_input(row)})
         return listed
 
     def call(self, name, arguments):
@@ -91,20 +90,24 @@ class Gate:
         if arguments is None:
             arguments = {}
         try:
-            if not isinstance(arguments, dict):
-                raise action_schemas.InvalidArgs(["input: object expected"])
-            if row["schema"] is None:
-                args, target = action_schemas.validate_untyped(arguments)
-            else:
-                args, target = action_schemas.validate(row["schema"], arguments)
+            args, target, amount, currency = action_schemas.parse_input(row, arguments)
         except action_schemas.InvalidArgs as exc:
             return {"status": "refused", "code": actions.INVALID, "errors": exc.errors,
                     "reason": "invalid args, nothing recorded"}
+        limits = None
+        if isinstance(args, dict) and "spend" in args:
+            # #7865: a spend description is checked against the canon's caps,
+            # as `action propose` does; without a readable canon it is refused.
+            limits = self.limits() if self.limits else None
+            if limits is None:
+                return {"status": "refused", "code": receipts.CANON,
+                        "reason": "no readable canon for a spend description"}
         try:
             connector = self.connector(row["connector"])
             action = actions.propose(self.db, connector, project=self.project,
                                      operation=row["operation"], args=args, target=target,
-                                     proposed_by=self.proposer)
+                                     proposed_by=self.proposer, amount=amount,
+                                     currency=currency, limits=limits)
         except actions.ActionError as exc:
             return {"status": "refused", "code": exc.code, "reason": exc.reason}
         except connectors.ConnectorError as exc:
@@ -243,7 +246,12 @@ def main(argv):
             print("ameesh mcp actions: no project (--project or AMEESH_PROJECT)",
                   file=sys.stderr)
             return 2
-        serve(Gate(db, project, "agent:%s" % name), sys.stdin, sys.stdout)
+        def limits():
+            from . import actions_cli
+            canon = actions_cli._canon(cfg, None)
+            return canon.standing_policy() if canon is not None else None
+
+        serve(Gate(db, project, "agent:%s" % name, limits=limits), sys.stdin, sys.stdout)
     finally:
         db.close()
     return 0

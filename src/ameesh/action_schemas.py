@@ -130,7 +130,7 @@ def _check_schema(schema, where):
         elif key == "pattern":
             try:
                 re.compile(value)
-            except (re.error, TypeError):
+            except (re.error, TypeError, ValueError, OverflowError):
                 raise SchemaError("%s: invalid pattern %r" % (where, value)) from None
         elif key == "uniqueItems":
             if not isinstance(value, bool):
@@ -169,10 +169,13 @@ def check_entry(entry, where):
     try:
         _plain_json(entry, where)
         return _check_entry(entry, where)
+    except SchemaError:
+        raise
     except RecursionError:
         raise SchemaError("%s: schema nested too deeply" % where) from None
-    except (TypeError, AttributeError, KeyError) as exc:
-        raise SchemaError("%s: malformed declaration (%s)" % (where, exc)) from None
+    except Exception as exc:  # noqa: BLE001 - OverflowError, TypeError…: a refusal
+        raise SchemaError("%s: malformed declaration (%s: %s)"
+                          % (where, type(exc).__name__, exc)) from None
 
 
 def _check_entry(entry, where):
@@ -362,6 +365,57 @@ def validate_untyped(arguments):
     return arguments["args"], arguments["target"]
 
 
+#: a `costly` call carries its spend: amount in minor units (>= 1, so a grant
+#: is always consumed) and currency; the gate checks both against the grant
+SPEND_PROPERTIES = {
+    "amount": {"type": "integer", "minimum": 1, "maximum": 2 ** 53 - 1,
+               "description": "amount in minor units (cents)"},
+    "currency": {"type": "string", "pattern": "^[A-Z]{3}$",
+                 "description": "ISO 4217 code"},
+}
+
+
+def tool_input(row):
+    """The MCP input schema of an admitted operation.
+
+    Typed: the module's args schema; untyped: ``{target, args}``. A `costly`
+    operation adds the required ``amount`` and ``currency``; typed, its args
+    move under ``args`` so the module's schema stays exactly as declared."""
+    schema = row["schema"]
+    if row["class"] != "costly":
+        return UNTYPED_INPUT if schema is None else schema["args"]
+    if schema is None:
+        properties = dict(UNTYPED_INPUT["properties"], **SPEND_PROPERTIES)
+        required = [*UNTYPED_INPUT["required"], "amount", "currency"]
+    else:
+        properties = dict(args=schema["args"], **SPEND_PROPERTIES)
+        required = ["args", "amount", "currency"]
+    return {"type": "object", "properties": properties, "required": required,
+            "additionalProperties": False}
+
+
+def parse_input(row, arguments):
+    """``(args, target, amount, currency)`` of a tool call, or ``InvalidArgs``.
+
+    Nothing is recorded before this returns: the gate then receives the
+    amount and currency exactly as `action propose --amount --currency`."""
+    if not isinstance(arguments, dict):
+        raise InvalidArgs(["input: object expected"])
+    if row["class"] != "costly":
+        if row["schema"] is None:
+            return (*validate_untyped(arguments), None, None)
+        return (*validate(row["schema"], arguments), None, None)
+    problems = errors(tool_input(row), arguments, "input")
+    if problems:
+        raise InvalidArgs(problems)
+    if row["schema"] is None:
+        args, target = arguments["args"], arguments["target"]
+    else:
+        args = arguments["args"]
+        target = derive_target(row["schema"]["target"], args)
+    return args, target, arguments["amount"], arguments["currency"]
+
+
 # --------------------------------------------------------------------------
 # admitted operations of a project
 # --------------------------------------------------------------------------
@@ -423,29 +477,16 @@ def admitted(db, project):
     return found
 
 
-#: classes the MCP never exposes: a spend needs an amount and a currency the
-#: typed input does not carry, and a grant would cover it at amount 0
-MCP_EXCLUDED_CLASSES = frozenset(("costly",))
-
-
-def exposed(row):
-    """Whether an admitted operation gets an MCP tool."""
-    return row["class"] not in MCP_EXCLUDED_CLASSES
-
-
 def describe_row(row):
     """The public description of one admitted operation (``describe --json``)."""
     schema = row["schema"]
     result = {"connector": row["connector"], "operation": row["operation"],
-              "module": row["provider"], "class": row["class"],
-              "tool": row["tool"] if exposed(row) else None,
-              "typed": schema is not None}
-    if not exposed(row):
-        result["note"] = ("class costly: no MCP tool, the typed path carries no amount; "
-                          "use ameesh action propose --amount --currency")
+              "module": row["provider"], "class": row["class"], "tool": row["tool"],
+              "typed": schema is not None, "input_schema": tool_input(row)}
+    if row["class"] == "costly":
+        result["spend"] = "amount (minor units) and currency required"
     if schema is None:
-        result.update(input_schema=UNTYPED_INPUT,
-                      description="untyped: free-form args and explicit target")
+        result["description"] = "untyped: free-form args and explicit target"
     else:
         result.update(args_schema=schema["args"], target=schema["target"],
                       module_class=schema["class"], description=schema["description"])

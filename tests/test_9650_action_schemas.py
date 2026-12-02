@@ -98,6 +98,8 @@ class SchemaContractTest(unittest.TestCase):
             (lambda s: props(s)['to'].update(enum=('a', 'b')), 'not a JSON value'),
             (lambda s: s['send']['args'].update(type=[['object']]), 'invalid type'),
             (lambda s: props(s)['to'].update(pattern=3), 'invalid pattern'),
+            # review B ameesh-dev5: OverflowError from re.compile
+            (lambda s: props(s)['to'].update(pattern='a{4294967296}'), 'invalid pattern'),
         )
         for mutate, reason in cases:
             with self.subTest(reason=reason):
@@ -227,9 +229,10 @@ class GateBase(ActionsBase):
         }}})
         ModuleStore(self.db).replace('', modules.declarations(raw, canon_with(federation_=raw)))
 
-    def grant(self, connector, operations, action_class):
+    def grant(self, connector, operations, action_class, max_amount=0):
         value = {'connector': connector, 'operations': operations, 'class': action_class,
-                 'max_amount': 0, 'currency': 'EUR', 'until': int(time.time()) + 3600}
+                 'max_amount': max_amount, 'currency': 'EUR',
+                 'until': int(time.time()) + 3600}
         receipt = self.alice.receipt(make_request(ALICE, standing=value))
         verdict, grant = receipts.register_standing(
             self.db, receipt, POLICY, registered_by='porte',
@@ -308,22 +311,62 @@ class McpGateTest(GateBase):
         self.assertIn('foo_bar__baz', listed)
         self.assertIn('foo__bar_baz', listed)
 
-    def test_a_costly_operation_is_described_but_never_a_tool(self):
-        # review B ameesh-dev5: the typed input has no amount, a grant would
-        # cover the spend at 0 and never consume its cap
+    def test_a_costly_operation_carries_its_spend_through_the_gate(self):
+        # review B ameesh-dev5 then ameesh-cx2: a costly tool exists and the
+        # amount and currency reach the gate, which consumes the grant's cap
         self.activate(archive='costly')
-        self.grant('typed-mail', ['archive'], 'costly')
+        grant = self.grant('typed-mail', ['archive'], 'costly', max_amount=100)
+        tool = {t['name']: t for t in self.gate.tools()}['typed_mail__archive']
+        self.assertEqual(tool['inputSchema']['required'], ['args', 'amount', 'currency'])
+        self.assertEqual(tool['inputSchema']['properties']['args'],
+                         typed_module().ACTION_SCHEMAS['typed-mail']['archive']['args'])
         archive = [row for row in action_schemas.admitted(self.db, 'demo')
-                   if row['operation'] == 'archive']
-        self.assertEqual([row['class'] for row in archive], ['costly'])
-        described = action_schemas.describe_row(archive[0])
-        self.assertIsNone(described['tool'])
-        self.assertIn('ameesh action propose --amount', described['note'])
-        self.assertNotIn('typed_mail__archive', [tool['name'] for tool in self.gate.tools()])
-        answer = self.call('typed_mail__archive', {'message': 1})
-        self.assertEqual((answer['status'], answer['code']), ('refused', 'unknown_tool'))
+                   if row['operation'] == 'archive'][0]
+        self.assertEqual(action_schemas.describe_row(archive)['tool'], 'typed_mail__archive')
+
+        covered = self.call('typed_mail__archive',
+                            {'args': {'message': 1}, 'amount': 60, 'currency': 'EUR'})
+        self.assertEqual(covered['status'], 'confirmed', covered)
+        action = actions.get(self.db, covered['action_id'])
+        self.assertEqual((action['amount'], action['currency'], action['target'],
+                          action['auth_grant_id']), (60, 'EUR', 'message:1', grant))
+        self.assertEqual(self.grant_consumed(grant), 60)
+
+        over = self.call('typed_mail__archive',
+                         {'args': {'message': 2}, 'amount': 50, 'currency': 'EUR'})
+        self.assertEqual(over['status'], 'needs_ok', over)
+        self.assertEqual(actions.get(self.db, over['action_id'])['state'], 'proposed')
+        other = self.call('typed_mail__archive',
+                          {'args': {'message': 3}, 'amount': 10, 'currency': 'USD'})
+        self.assertEqual(other['status'], 'needs_ok', other)
+        self.assertEqual(self.grant_consumed(grant), 60)
+
+    def test_a_costly_call_without_a_valid_spend_is_refused_before_recording(self):
+        self.activate(archive='costly')
+        self.grant('typed-mail', ['archive'], 'costly', max_amount=100)
+        for arguments in ({'message': 1},
+                          {'args': {'message': 1}},
+                          {'args': {'message': 1}, 'amount': 0, 'currency': 'EUR'},
+                          {'args': {'message': 1}, 'amount': 5, 'currency': 'eur'},
+                          {'args': {'message': 1}, 'amount': True, 'currency': 'EUR'},
+                          {'args': {'message': 0}, 'amount': 5, 'currency': 'EUR'}):
+            with self.subTest(arguments=arguments):
+                answer = self.call('typed_mail__archive', arguments)
+                self.assertEqual((answer['status'], answer['code']),
+                                 ('refused', actions.INVALID), answer)
         self.assertEqual(actions.list_actions(self.db), [])
-        self.assertFalse(os.path.exists(self.outbox))
+
+    def test_a_spend_description_needs_the_canon_caps(self):
+        self.activate()
+        raw = federation(projects={'demo': {'modules': {
+            'bench-actions': {'action_classes': {'bench-journal': {'publish': 'costly'}}}}}})
+        ModuleStore(self.db).replace('', modules.declarations(raw, canon_with(federation_=raw)))
+        answer = self.call('bench_journal__publish', {
+            'target': 'journal', 'amount': 5, 'currency': 'EUR',
+            'args': {'directory': self.journal,
+                     'spend': {'recurrence': 'once', 'provider': 'x', 'purpose': 'y'}}})
+        self.assertEqual((answer['status'], answer['code']), ('refused', receipts.CANON))
+        self.assertEqual(actions.list_actions(self.db), [])
 
     def test_an_unserializable_answer_does_not_stop_the_server(self):
         broken = mock.Mock(tools=mock.Mock(return_value=[object()]))
