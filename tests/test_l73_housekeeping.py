@@ -861,6 +861,11 @@ class MenageDbTest(PgTestCase):
         self.addCleanup(patcher.stop)
         self.cfgl = _Cfg(self.state)
         self.cfgl.host = self.cfg.host
+        # These fixtures use local bare repositories, not GitHub origins.
+        # Individual origin-proof tests override this witness where needed.
+        patcher = mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _lot(self, title="lot") -> int:
         return int(work.add(self.db, title=title, app="ameesh")["id"])

@@ -771,7 +771,8 @@ class OrphanGuardsTest(unittest.TestCase):
                     store = SimpleNamespace(work=SimpleNamespace(get=lookup),
                         housekeeping=SimpleNamespace(worktrees=mock.Mock(return_value=[row])))
                     git = dict(exists=True, clean=True, pushed=True, integrated=False,
-                               locked=False, submodules="", gitdir="", reason="not integrated")
+                               locked=False, submodules="", gitdir="", reason="not integrated",
+                               head="a" * 40)
                     if label == "other-unpushed-equivalent":
                         # git cherry / a squash can prove equivalent content
                         # on main while the original HEAD is still unpushed.
@@ -795,14 +796,11 @@ class OrphanGuardsTest(unittest.TestCase):
                     self.assertIsNone(store.housekeeping.worktrees.call_args.kwargs["limit"])
                     # #2174: another agent's ENDED lot follows the orphan
                     # rule; its open, unknown or unreadable lot proves nothing.
-                    # #4442: a foreign copy whose content is already on main
-                    # (`integrated`, even with a local HEAD not pushed) is no
-                    # longer pinned by the early foreign guard — the direct
-                    # removal applies like for an own copy.
+                    # An equivalent but unpushed HEAD still needs an off-host
+                    # archive: equivalent content does not preserve commits.
                     self.assertEqual(plan[0]["action"] == "retrait",
                                      label in ("orphan", "own-closed", "other-closed",
-                                               "other-closed-candidates", "other-merged-kept",
-                                               "other-unpushed-equivalent"), plan)
+                                               "other-closed-candidates", "other-merged-kept"), plan)
                     if recent:
                         outcome, freed, reason, built = menage._remove_kept_worktree(
                             path, root, "", artifacts=None, allow=(),
