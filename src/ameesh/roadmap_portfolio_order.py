@@ -7,6 +7,7 @@ roles have no visibility or write policy on the two portfolio tables.
 """
 from __future__ import annotations
 
+from . import agent_names
 from .storage.postgres import roadmap_portfolio_order as store
 
 
@@ -35,6 +36,13 @@ def _identities(values, what):
     if len(set(values)) != len(values):
         raise ValueError(f"{what} must contain distinct IDs")
     return list(values)
+
+
+def _same_agent(db, recorded, actor):
+    """#9655 : a receipt recorded before a rename still belongs to its author."""
+    return recorded == actor or (
+        agent_names.resolve(recorded, db=db, operation="roadmap.portfolio.replay")
+        == agent_names.resolve(actor, db=db, operation="roadmap.portfolio.replay"))
 
 
 def get(db, name, actor):
@@ -81,8 +89,9 @@ def move_before(db, name, project, before, expected_version, decision_id, actor)
             raise Forbidden("portfolio editor required")
         prior = store.receipt(tx, name, decision_id)
         if prior is not None:
-            if (prior["actor"], prior["project"], prior["before"], prior["version"]) != (
-                    actor, project, before, expected_version + 1):
+            if (not _same_agent(tx, prior["actor"], actor)
+                    or (prior["project"], prior["before"], prior["version"])
+                    != (project, before, expected_version + 1)):
                 raise Conflict("decision ID already used for a different move")
             return prior
         if store.used_key(tx, name, decision_id):

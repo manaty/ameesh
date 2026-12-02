@@ -19,17 +19,35 @@ _VISIBLE_MOVES = """
 """
 
 
+# #9655 : the ACL compares identities, not spellings. After `ameesh agent
+# rename`, `editors`/`readers` keep the old spelling (agent_rename KEPT), now
+# an alias. The caller and every member resolve to their primary through
+# `ameesh_resolve_agent_name`; only equal primaries grant access, so an alias
+# never opens the portfolio to another agent. Unknown names (`human:` ids)
+# resolve to themselves and compare as before.
+# A derived table, not a CTE: the psql driver reads `WITH … UPDATE` as DML.
+_CALLER = "(SELECT ameesh_resolve_agent_name(%s, %s) AS name) c"
+
+
+def _members(column, operation):
+    return ("ARRAY(SELECT ameesh_resolve_agent_name(member, '%s') FROM unnest(%s) member)"
+            % (operation, column))
+
+
 def read(db, name, actor):
+    op = "roadmap.portfolio.read"
     rows = db.query("""
-        SELECT p.name, p.version, %s = ANY(p.editors) AS can_edit,
+        SELECT p.name, p.version, c.name = ANY(""" + _members("p.editors", op) + """) AS can_edit,
                ARRAY(SELECT project.id FROM unnest(p.project_ids) WITH ORDINALITY item(id, position)
                      JOIN roadmap_projects project ON project.id = item.id AND project.active
                      ORDER BY item.position) AS project_ids,
                (SELECT coalesce(jsonb_agg(to_jsonb(receipt) ORDER BY receipt.version), '[]'::jsonb)
                   FROM (SELECT """ + _RECEIPT + _VISIBLE_MOVES + """
                          AND m.name = p.name) receipt) AS history
-          FROM roadmap_portfolios p WHERE p.name = %s AND (%s = ANY(p.editors) OR %s = ANY(p.readers))
-    """, (actor, name, actor, actor))
+          FROM roadmap_portfolios p, """ + _CALLER + """
+         WHERE p.name = %s AND (c.name = ANY(""" + _members("p.editors", op) + """)
+                                OR c.name = ANY(""" + _members("p.readers", op) + """))
+    """, (actor, op, name))
     return rows[0] if rows else None
 
 
@@ -50,12 +68,14 @@ def create(db, name, project_ids, readers, editors, actor):
 
 
 def lock(db, name, actor):
+    op = "roadmap.portfolio.lock"
     rows = db.query("""
-        SELECT version, %s = ANY(editors) AS can_edit
-          FROM roadmap_portfolios
-         WHERE name = %s AND (%s = ANY(editors) OR %s = ANY(readers))
-         FOR UPDATE
-    """, (actor, name, actor, actor))
+        SELECT p.version, c.name = ANY(""" + _members("p.editors", op) + """) AS can_edit
+          FROM roadmap_portfolios p, """ + _CALLER + """
+         WHERE p.name = %s AND (c.name = ANY(""" + _members("p.editors", op) + """)
+                                OR c.name = ANY(""" + _members("p.readers", op) + """))
+         FOR UPDATE OF p
+    """, (actor, op, name))
     return rows[0] if rows else None
 
 
