@@ -1077,8 +1077,9 @@ class Relay:
                 handler.close_connection = True
                 return
             if not upstream_attempted:
-                self._record(identity, 'deepseek', Usage(model=model), identity.turn, None,
-                             relay_request=marker, account_name=None)
+                self._record(identity, 'deepseek', Usage(model=admission.model),
+                             identity.turn, None, relay_request=marker,
+                             account_name=None)
             if isinstance(exc, Refused):
                 raise
             raise Refused(503, 'api_error', 'sandbox relay unavailable') from None
@@ -1163,8 +1164,15 @@ class Relay:
         wrong upstream), the key is present, its credential is not recorded
         failing, and no shared 402/429 cooldown is open.
         """
-        from . import account_window
+        from . import account_window, cost as cost_mod
         from . import db as db_mod
+        # A model admitted for the agent/host is not necessarily served by
+        # DeepSeek: the family check is distinct from the server policy, so a
+        # GPT model authorized by the general policy still reaches api_key.
+        model = str(admission.model or "").strip().lower()
+        if (not model or not any(model.startswith(prefix)
+                                 for prefix in cost_mod.PRICE_FAMILY['deepseek'])):
+            return False
         try:
             if self.policy.refusal(admission.identity, admission.model):
                 return False
@@ -1179,12 +1187,14 @@ class Relay:
         except (Refused, db_mod.DbError):
             return False
         try:
-            if (account_window.server_cooldown_until(
-                    self.db, 'deepseek', CREDENTIAL_ACCOUNT) > time.time()):
-                return False
+            # One shared connection: this read must serialize with every
+            # other user, or it can run inside select_once's transaction.
+            with self._db_lock:
+                until = account_window.server_cooldown_until(
+                    self.db, 'deepseek', CREDENTIAL_ACCOUNT)
         except Exception:
             return False
-        return True
+        return until <= time.time()
 
     def _check_credentials(self, provider: str) -> None:
         from . import db as db_mod

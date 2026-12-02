@@ -93,10 +93,11 @@ tier. An eligible plan failure before the first response byte can switch to
 the authorized API tier; the persisted switch and request marker fence
 concurrent requests. A DeepSeek selection has no in-turn fallback: an
 exhaustion ends the turn and the next admission moves tier. That tier is
-skipped when the admitted model is not admitted by the server's DeepSeek
-policy, when the server key is absent or its credential is failing, or while
-the key's shared 402/429 cooldown is open; a quota or rate refusal records
-that cooldown. After a response starts the tier cannot change.
+skipped when the admitted model does not belong to the DeepSeek family or is
+not admitted by the server's DeepSeek policy, when the server key is absent
+or its credential is failing, or while the key's shared 402/429 cooldown is
+open; a quota or rate refusal records that cooldown. After a response starts
+the tier cannot change.
 
 Plan admissions serialize per responsible and count live selections per seat.
 The Account card `max_concurrent` sets the limit (default 1; 0 disables it);

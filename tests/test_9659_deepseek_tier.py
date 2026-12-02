@@ -231,12 +231,30 @@ class SandboxMessagesTransportTest(unittest.TestCase):
         with mock.patch('ameesh.account_window.server_cooldown_until',
                         return_value=0.0):
             self.assertTrue(instance._sandbox_deepseek_available(admission))
+        instance.policy = relay.StaticPolicy({'agent': ['*']})
+        self.assertFalse(instance._sandbox_deepseek_available(
+            SimpleNamespace(identity=admission.identity, model='gpt-5-codex')))
+        self.assertFalse(instance._sandbox_deepseek_available(
+            SimpleNamespace(identity=admission.identity, model='')))
         instance.policy = relay.StaticPolicy({'agent': ['deepseek-*']})
         self.assertFalse(instance._sandbox_deepseek_available(
             SimpleNamespace(identity=admission.identity, model='gpt-5-codex')))
         with mock.patch('ameesh.account_window.server_cooldown_until',
                         return_value=time.time() + 60):
             self.assertFalse(instance._sandbox_deepseek_available(admission))
+
+
+    def test_availability_reads_the_cooldown_under_the_shared_connection_lock(self):
+        instance, admission = self.instance(), self.admission()
+        instance.secrets = SimpleNamespace(key=lambda _: 'server-key')
+        instance._check_credentials = mock.Mock()
+
+        def read(*_args, **_kwargs):
+            self.assertFalse(instance._db_lock.acquire(blocking=False))
+            return 0.0
+        with mock.patch('ameesh.account_window.server_cooldown_until',
+                        side_effect=read):
+            self.assertTrue(instance._sandbox_deepseek_available(admission))
 
 
 class DeepSeekTierPgTest(PgTestCase):
@@ -271,7 +289,7 @@ class DeepSeekTierPgTest(PgTestCase):
             registry_canon=row['canon'], model='deepseek-chat')
         self.policy = Policy('c' * 40, ('plan', 'deepseek'), False)
 
-    def admit(self, admission, policy):
+    def admit(self, admission, policy, *, admitted_models=('deepseek-*',)):
         """Call the admission handler against the live turn and its database."""
         instance = relay.Relay.__new__(relay.Relay)
         instance.config = relay.RelayConfig()
@@ -279,7 +297,7 @@ class DeepSeekTierPgTest(PgTestCase):
         instance._db_lock = threading.Lock()
         instance.secrets = SimpleNamespace(key=lambda _: 'server-key')
         instance._check_credentials = mock.Mock()
-        instance.policy = relay.StaticPolicy({'agent': ['deepseek-*']})
+        instance.policy = relay.StaticPolicy({'agent': list(admitted_models)})
         instance._openai_model_available = mock.Mock(return_value=True)
         handler = mock.Mock()
         handler.command, handler.path = 'POST', relay.PREFIX + 'sandbox/admit'
@@ -300,7 +318,8 @@ class DeepSeekTierPgTest(PgTestCase):
     def test_admitted_codex_model_falls_back_to_the_api_tier(self):
         policy = Policy('c' * 40, ('deepseek', 'api_key'), True)
         body, instance = self.admit(
-            dataclasses.replace(self.admission, model='gpt-5-codex'), policy)
+            dataclasses.replace(self.admission, model='gpt-5-codex'), policy,
+            admitted_models=('*',))
         self.assertEqual(body, {'route': 'sandbox/v1', 'protocol': 'responses'})
         self.assertEqual(self.db.query('select tier from sandbox_relay_selections')[0]['tier'],
                          'api_key')
