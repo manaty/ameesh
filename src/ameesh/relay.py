@@ -481,11 +481,19 @@ class UsageMeter:
 class ResponsesUsageMeter(UsageMeter):
     """Measure the final Responses event without changing its streamed bytes."""
 
+    def __init__(self, model: str):
+        super().__init__(model)
+        self.terminal_seen = False
+
     def event(self, data: dict) -> None:
         if not isinstance(data, dict):
             return
+        if data.get('type') == 'error':
+            self.terminal_seen = True
+            return
         if data.get('type') not in ('response.completed', 'response.incomplete', 'response.failed'):
             return
+        self.terminal_seen = True
         response = data.get('response')
         if not isinstance(response, dict):
             return
@@ -1077,6 +1085,7 @@ class Relay:
 
     def _pipe_stream(self, handler, response, meter: UsageMeter) -> None:
         sent = 0
+        disconnected = False
         while True:
             try:
                 line = response.readline(1024 * 1024 + 1)
@@ -1084,11 +1093,11 @@ class Relay:
                 break
             if not line:
                 break
-            meter.sse_line(line)
             sent += len(line)
             if sent > self.config.max_stream:
                 log.warning("relais : flux tronqué au plafond (%d octets)", self.config.max_stream)
                 break
+            meter.sse_line(line)
             try:
                 handler.wfile.write(line)
                 if line in (b"\n", b"\r\n"):
@@ -1096,7 +1105,16 @@ class Relay:
             except OSError:
                 # l'appareil a coupé : on arrête l'amont ; l'usage vu est
                 # facturé par excès (`settle`)
+                disconnected = True
                 break
+        if isinstance(meter, ResponsesUsageMeter) and not meter.terminal_seen and not disconnected:
+            try:
+                # Close any incomplete upstream event before emitting our own.
+                handler.wfile.write(b'\n\nevent: error\ndata: {"type":"error",'
+                                    b'"code":"stream_interrupted",'
+                                    b'"message":"Upstream stream interrupted"}\n\n')
+            except OSError:
+                pass
         try:
             handler.wfile.flush()
         except OSError:

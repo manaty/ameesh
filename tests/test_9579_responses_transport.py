@@ -9,6 +9,21 @@ from ameesh import relay
 
 
 class ResponsesTransportTest(unittest.TestCase):
+    def test_interrupted_responses_stream_reports_error_without_replay(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        instance.config = relay.RelayConfig()
+        handler = mock.Mock(wfile=io.BytesIO())
+        upstream = io.BytesIO(b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n')
+        instance._pipe_stream(handler, upstream, relay.ResponsesUsageMeter('model'))
+        result = handler.wfile.getvalue()
+        self.assertIn(b'hello', result)
+        self.assertIn(b'"code":"stream_interrupted"', result)
+
+        handler.wfile = io.BytesIO()
+        upstream = io.BytesIO(b'data: {"type":"response.completed","response":{}}\n\n')
+        instance._pipe_stream(handler, upstream, relay.ResponsesUsageMeter('model'))
+        self.assertNotIn(b'stream_interrupted', handler.wfile.getvalue())
+
     def test_api_model_probe_requires_exact_model_and_success(self):
         instance = relay.Relay.__new__(relay.Relay)
         instance.config = relay.RelayConfig(upstreams={'api_key': 'https://api.example/v1'})
