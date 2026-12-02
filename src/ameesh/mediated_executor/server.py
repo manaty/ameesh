@@ -844,26 +844,8 @@ def configure_relay_selection(app, path, *, cfg=None):
             if tier not in urls:
                 raise ValueError("missing relay tier URL")
     def plan_selector(db, responsible, agent):
-        if cfg is None:
-            return None
-        from .. import accounts, cost, mediated_plan_auth
-        from ..mediated_relay_policy import eligible_plan_profiles
-        profiles = eligible_plan_profiles(accounts.profiles(cfg, "codex"), responsible)
-        usable = []
-        for profile in profiles:
-            try:
-                mediated_plan_auth.credentials(profiles, responsible, profile.name)
-            except (mediated_plan_auth.PlanAuthError, OSError, ValueError):
-                continue
-            usable.append(profile)
-        if not usable:
-            return None
-        book = cost.CostBook(state_dir=cfg.state_dir, db=db, tools={agent: "codex"})
-        choice = accounts.choose(db, cfg.host, "codex", usable, book,
-                                 agent=agent, cfg=cfg, simulate=True)
-        if choice.profile not in usable or choice.auth_blocked:
-            return None
-        return choice.profile.name
+        from .. import mediated_plan_auth
+        return mediated_plan_auth.select_account(db, cfg, responsible, agent)
 
     app.relay_admission = grants.admission_for_pool(app.pool, policies=compiled)
     app.relay_finalize = grants.finalizer_for_pool(app.pool, policies=compiled,

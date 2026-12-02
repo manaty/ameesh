@@ -87,7 +87,7 @@ class Tokens:
                     return identity
                 facts = tx.query('select s.profile_ref,s.profile_digest,s.placement_ref,'
                                  ' s.placement_digest,s.canon_ref,r.billing_account,'
-                                 ' a.responsible from sandbox_turns s'
+                                 ' a.responsible,a.canon as registry_canon from sandbox_turns s'
                                  ' join tranche_reservations r on r.spend_key = s.spend_key'
                                  ' and r.turn_id = s.turn_id and r.agent = s.agent'
                                  ' join account_reservations ar on ar.spend_key = s.spend_key'
@@ -113,6 +113,33 @@ class PlanAdmission:
     canon_ref: str
     billing_account: str
     responsible: str
+    registry_canon: str | None = None
+
+
+def admitted_policy(cfg, admission):
+    """Read tier permissions from the exact cards used to admit this turn."""
+    from . import canon, mediated_relay_policy
+    try:
+        matches = [c for c in canon.load_configured(cfg) if c.owns(admission.registry_canon)]
+        if len(matches) != 1:
+            raise ValueError('ambiguous canon')
+        source = matches[0]
+        loaded = canon.load(source.root, ref=admission.canon_ref, default=source.is_default)
+        if (not loaded.readable or loaded.untrusted or not loaded.sources
+                or loaded.sources[0].commit != admission.canon_ref):
+            raise ValueError('untrusted admission revision')
+        agent = loaded.agent(admission.identity.agent)
+        host = loaded.host(admission.identity.host)
+        if (agent is None or host is None or agent.sandbox is None or host.policy.sandbox is None
+                or agent.fiche.ref != admission.profile_ref
+                or host.fiche.ref != admission.placement_ref
+                or canon.card_digest(agent.fiche) != admission.profile_digest
+                or canon.card_digest(host.fiche) != admission.placement_digest):
+            raise ValueError('admitted cards differ')
+        return mediated_relay_policy.sandbox_policy(
+            agent.sandbox, host.policy.sandbox, ref=admission.canon_ref)
+    except Exception:
+        raise relay.TokenError('sandbox admission policy unavailable') from None
 
 
 class RelayTokens:

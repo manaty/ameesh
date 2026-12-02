@@ -131,3 +131,27 @@ def credentials(profiles, responsible, account_name, *, now=None, endpoint=TOKEN
             return tokens['access_token'], tokens['account_id']
     except OSError:
         raise PlanAuthError('native plan login unavailable') from None
+
+
+def select_account(db, cfg, responsible, agent):
+    """Select a usable seat on this relay host under normal account limits."""
+    if cfg is None:
+        return None
+    from . import accounts, cost
+    from .mediated_relay_policy import eligible_plan_profiles
+    profiles = eligible_plan_profiles(accounts.profiles(cfg, 'codex'), responsible)
+    usable = []
+    for profile in profiles:
+        try:
+            credentials(profiles, responsible, profile.name)
+        except (PlanAuthError, OSError, ValueError):
+            continue
+        usable.append(profile)
+    if not usable:
+        return None
+    book = cost.CostBook(state_dir=cfg.state_dir, db=db, tools={agent: 'codex'})
+    choice = accounts.choose(db, cfg.host, 'codex', usable, book,
+                             agent=agent, cfg=cfg, simulate=True)
+    if choice.profile not in usable or choice.auth_blocked:
+        return None
+    return choice.profile.name

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import contextlib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ameesh import relay, sandbox_relay
@@ -55,3 +56,23 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
     def test_bad_token_never_queries_admission(self):
         with self.assertRaises(relay.TokenError):
             sandbox_relay.Tokens(Database([self.facts])).verify_plan_admission('invalid')
+
+    def test_policy_is_loaded_at_admitted_commit_and_checks_both_cards(self):
+        admission = sandbox_relay.PlanAdmission(identity=self.identity, **self.facts)
+        agent = SimpleNamespace(fiche=SimpleNamespace(ref='profile', digest='digest'),
+                                sandbox=SimpleNamespace(relay_tiers=['plan', 'api']))
+        host = SimpleNamespace(fiche=SimpleNamespace(ref='placement', digest='placement-digest'),
+                               policy=SimpleNamespace(sandbox=SimpleNamespace(relay_tiers=['api'])))
+        configured = SimpleNamespace(owns=lambda _: True, root='root', is_default=True)
+        loaded = SimpleNamespace(readable=True, untrusted=False,
+                                 sources=[SimpleNamespace(commit='commit')],
+                                 agent=lambda _: agent, host=lambda _: host)
+        with patch('ameesh.canon.load_configured', return_value=[configured]), \
+             patch('ameesh.canon.load', return_value=loaded) as load, \
+             patch('ameesh.canon.card_digest', side_effect=lambda fiche: fiche.digest):
+            policy = sandbox_relay.admitted_policy(None, admission)
+            self.assertEqual(policy.order, ('api_key',))
+            load.assert_called_once_with('root', ref='commit', default=True)
+            host.fiche.digest = 'changed'
+            with self.assertRaises(relay.TokenError):
+                sandbox_relay.admitted_policy(None, admission)
