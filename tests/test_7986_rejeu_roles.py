@@ -42,6 +42,7 @@ ROLE_SCRIPTS = {
     "role-module-writers.sql",
     "role-pod-provisioner.sql",
     "role-release-controller.sql",
+    "role-roadmap-portfolio.sql",
     "role-superviseur-contenus.sql",
     "role-superviseur.sql",
     "role-vm-probe.sql",

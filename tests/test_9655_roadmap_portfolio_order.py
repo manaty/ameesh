@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Named order, actor scope, exact-decision replay and the storage trust boundary."""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from pathlib import Path
+
+from ameesh import db as database
+from ameesh import droits_roles
+from ameesh import roadmap_portfolio_order as order
+from .support import PgTestCase, REPO
+
+
+A, B, C = ["acme/" + name for name in ("north", "south", "west")]
+OWNER, EDITOR, READER = "human:owner", "human:editor", "human:reader"
+
+
+class NamedPortfolioTest(PgTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        item = next(r for r in droits_roles.REPLAYS if r.role_script == "role-roadmap-portfolio.sql")
+        code, verdict = droits_roles.replay(cls.cfg, Path(REPO) / "deploy/sql", item)
+        if code:
+            raise AssertionError(verdict)
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE roadmap_projects, roadmap_portfolios CASCADE")
+        self.db.execute("""
+            INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active)
+            SELECT 'acme/' || id, 'acme', id, 'canon@1234', '{}'::jsonb, true
+              FROM (VALUES ('north'), ('south'), ('west')) AS p(id)
+        """)
+        order.create(self.db, "Delivery", [A, B, C], [READER], [EDITOR], OWNER)
+
+    def test_acl_is_local_to_a_name_and_creator_is_an_editor(self):
+        order.create(self.db, "Operations", [C, A], [EDITOR], [READER], OWNER)
+        self.assertTrue(order.get(self.db, "Delivery", OWNER)["can_edit"])
+        self.assertFalse(order.get(self.db, "Operations", EDITOR)["can_edit"])
+        self.assertFalse(order.get(self.db, "Delivery", READER)["can_edit"])
+        with self.assertRaises(order.Forbidden):
+            order.move_before(self.db, "Delivery", C, A, 0, "reader", READER)
+        with self.assertRaises(order.Unavailable):
+            order.get(self.db, "Delivery", "stranger")
+        with self.assertRaises(order.Unavailable):
+            order.move_before(self.db, "Delivery", A, None, 0, "unknown", "stranger")
+        with self.assertRaises(order.Unavailable):
+            order.create(self.db, "Delivery", [], [], [], "stranger")
+        with self.assertRaises(order.Unavailable):
+            order.create(self.db, "Partial", [A, "acme/missing"], [], [], OWNER)
+        with self.assertRaises(order.Unavailable):
+            order.get(self.db, "Partial", OWNER)
+        with self.assertRaises(ValueError):
+            order.create(self.db, "Duplicates", [A, A], [], [], OWNER)
+        self.assertEqual(order.get(self.db, "Delivery", READER)["version"], 0)
+
+    def test_moves_replay_exactly_and_do_not_change_other_orders(self):
+        order.create(self.db, "Season", [A, C], [READER], [], OWNER)
+        first = order.move_before(self.db, "Delivery", C, A, 0, "move-1", EDITOR)
+        view = order.get(self.db, "Delivery", READER)
+        self.assertEqual((view["project_ids"], view["version"], view["history"]), ([C, A, B], 1, [first]))
+        self.assertEqual((first["project"], first["before"], first["actor"]), (C, A, EDITOR))
+        second = order.move_before(self.db, "Delivery", C, None, 1, "move-2", OWNER)
+        self.assertEqual(order.move_before(self.db, "Delivery", C, A, 0, "move-1", EDITOR), first)
+        for args in [(A, B, 0, "move-1", EDITOR), (C, A, 0, "move-1", OWNER),
+                     (A, B, 0, "new-stale", OWNER)]:
+            with self.assertRaises(order.Conflict):
+                order.move_before(self.db, "Delivery", *args)
+        with self.assertRaises(order.Unavailable):
+            order.move_before(self.db, "Delivery", "acme/missing", A, 2, "absent", OWNER)
+        view = order.get(self.db, "Delivery", READER)
+        self.assertEqual(view["project_ids"], [A, B, C])
+        self.assertEqual(view["history"], [first, second])
+        self.assertEqual(order.get(self.db, "Season", OWNER)["version"], 0)
+
+    def test_concurrent_moves_have_one_winner(self):
+        start = Barrier(2, timeout=15)
+        def attempt(project):
+            db = self.connect()
+            try:
+                start.wait()
+                return order.move_before(db, "Delivery", project, None, 0, project, EDITOR)["version"]
+            except order.Conflict:
+                return "conflict"
+            finally:
+                db.close()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertCountEqual(workers.map(attempt, [A, B]), [1, "conflict"])
+        self.assertEqual(len(order.get(self.db, "Delivery", READER)["history"]), 1)
+
+    def test_missing_project_rights_filter_order_history_and_edits(self):
+        # Real service login with restricted SELECT on the Project table.
+        order.move_before(self.db, "Delivery", C, B, 0, "before-hidden", OWNER)
+        role = self.schema + "_portfolio_service"
+        class RollbackFixture(Exception):
+            pass
+        with self.assertRaises(RollbackFixture), self.db.transaction() as tx:
+            tx.execute("SELECT pg_advisory_xact_lock(hashtext('ameesh-test-portfolio-service-role'))")
+            if not tx.query("SELECT oid FROM pg_roles WHERE rolname='ameesh_roadmap_portfolio'"):
+                tx.execute("CREATE ROLE ameesh_roadmap_portfolio NOLOGIN")
+            tx.execute(f'CREATE ROLE "{role}" IN ROLE ameesh_roadmap_portfolio')
+            tx.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO "{role}"')
+            tx.execute(f'GRANT SELECT, INSERT ON roadmap_portfolios, roadmap_portfolio_moves TO "{role}"')
+            tx.execute(f'GRANT UPDATE (project_ids, version) ON roadmap_portfolios TO "{role}"')
+            tx.execute(f'GRANT SELECT ON roadmap_projects TO "{role}"')
+            tx.execute("ALTER TABLE roadmap_projects ENABLE ROW LEVEL SECURITY")
+            tx.execute("CREATE POLICY visible_projects ON roadmap_projects USING (local_id <> 'south')")
+            tx.execute(f'SET LOCAL ROLE "{role}"')
+            view = order.get(tx, "Delivery", EDITOR)
+            self.assertEqual((view["project_ids"], view["history"]), ([A, C], []))
+            with self.assertRaises(order.Unavailable):
+                order.move_before(tx, "Delivery", B, A, 1, "hidden-move", OWNER)
+            with self.assertRaises(order.Unavailable):
+                order.create(tx, "Hidden", [B], [], [], OWNER)
+            order.move_before(tx, "Delivery", C, A, 1, "visible-move", OWNER)
+            self.assertEqual(order.get(tx, "Delivery", EDITOR)["project_ids"], [C, A])
+            raise RollbackFixture()
+
+    def test_default_crud_grants_do_not_let_an_executor_impersonate_the_service(self):
+        order.move_before(self.db, "Delivery", A, None, 0, "private-move", OWNER)
+        role = self.schema + "_ordinary"
+        # Creating the role and grants in this transaction leaves no cluster
+        # object once the refused INSERT aborts and the context rolls it back.
+        with self.assertRaises(database.DbError), self.db.transaction() as tx:
+            tx.execute(f'CREATE ROLE "{role}"')
+            tx.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO "{role}"')
+            tx.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON roadmap_portfolios,'
+                       f' roadmap_portfolio_moves TO "{role}"')
+            tx.execute(f'GRANT SELECT ON roadmap_projects TO "{role}"')
+            tx.execute(f'SET LOCAL ROLE "{role}"')
+            self.assertEqual(tx.query("SELECT * FROM roadmap_portfolios"), [])
+            self.assertEqual(tx.query("SELECT * FROM roadmap_portfolio_moves"), [])
+            self.assertEqual(tx.query("UPDATE roadmap_portfolios SET editors=ARRAY['stranger']"
+                                      " RETURNING name"), [])
+            with self.assertRaises(order.Unavailable):
+                order.get(tx, "Delivery", OWNER)
+            tx.execute("INSERT INTO roadmap_portfolios (name, project_ids, readers, editors, created_by)"
+                       " VALUES ('injected', '{}', '{}', '{stranger}', 'stranger')")
+
+    def test_first_write_requires_both_policies_even_as_owner(self):
+        for table in ("roadmap_portfolios", "roadmap_portfolio_moves"):
+            with self.subTest(table=table), self.assertRaisesRegex(database.DbError, "role-roadmap-portfolio.sql"):
+                with self.db.transaction() as tx:
+                    tx.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")
+                    order.create(tx, "Unprotected", [A], [], [], OWNER)
+        with self.assertRaises(order.Unavailable):
+            order.get(self.db, "Unprotected", OWNER)
