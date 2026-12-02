@@ -217,6 +217,13 @@ def supported(harness: str, tools: Iterable[str], mcp: Iterable[str]) -> Support
     return block
 
 
+#: #9650: MCP servers served by ameesh itself, declarable in a card as
+#: `mcp:<name>` without a project `.mcp.json` entry (stdio, no credential).
+BUILTIN_SERVERS = {
+    "ameesh-actions": {"type": "stdio", "command": "ameesh", "args": ["mcp", "actions"]},
+}
+
+
 def mcp_servers(cwd: str | None, source: str | None,
                 names: Iterable[str]) -> dict:
     """The allowed servers, read from the project's MCP file, filtered.
@@ -251,6 +258,11 @@ def mcp_servers(cwd: str | None, source: str | None,
                               "MCP config %s: `mcpServers` must be an object" % path)
     out = {}
     for value in names:
+        if value not in servers and value in BUILTIN_SERVERS:
+            # #9650: ameesh's own servers resolve without a project entry; a
+            # project `.mcp.json` that defines the name keeps precedence.
+            out[value] = dict(BUILTIN_SERVERS[value])
+            continue
         if value not in servers:
             raise SpawnToolsError(
                 "spawn-mcp-not-found",
