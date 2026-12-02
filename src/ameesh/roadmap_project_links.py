@@ -68,6 +68,12 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         attached = store.attached_canons(tx, project_id, relation, lot_id, package_id)
         if action == "attach" and canon in attached:
             raise LinkError("link already attached")
+        if action == "attach" and target_kind == "package" and canon is None:
+            # The package's NULL canon means its declaring host's default.
+            # Without one resolved on this host, recording NULL would make the
+            # attachment invisible wherever the default resolves to a canon.
+            raise LinkError("default canon unresolved for WorkPackage %s: "
+                            "synchronise this host's default canon before attaching" % package_id)
         if action == "detach" and canon not in attached:
             if not attached:
                 raise LinkError("link is absent")

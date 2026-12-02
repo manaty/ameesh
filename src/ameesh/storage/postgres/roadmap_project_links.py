@@ -8,7 +8,8 @@ import json
 # A NULL WorkPackage.canon is the host's current default. Resolve it when
 # recording and reading the FK so reordering configured canons keeps the
 # original attachment. A client on an unsynchronised host may use the default
-# only when all recorded hosts agree.
+# only when all recorded hosts agree; an unresolved default is refused by
+# `change_link` rather than recorded as NULL, which no reader could attribute.
 _DEFAULT_CANON = """
     SELECT coalesce(max(canon_id) FILTER (WHERE host = %s),
                     CASE WHEN min(canon_id) = max(canon_id) THEN min(canon_id) END) AS id

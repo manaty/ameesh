@@ -148,6 +148,28 @@ class ProjectLinksTest(PgTestCase):
                          ["acme/routing"])
         self.assertEqual(len(links.link_history(self.db, "acme/routing")), 1)
 
+    def test_attach_keeps_the_shared_default_when_hosts_agree(self):
+        self.db.execute("INSERT INTO canon_state (host, canon, canon_id, status) VALUES"
+                        " ('canon-a', '', 'acme', 'ok'), ('canon-b', '', 'acme', 'ok')")
+        self.addCleanup(self.db.execute, "DELETE FROM canon_state"
+                        " WHERE host IN ('canon-a', 'canon-b')")
+        self.package("routes", "epic", canon=None)
+        self.change("package", "routes", 0, "a")
+        self.assertEqual(self.db.query(
+            "SELECT package_canon FROM roadmap_project_link_events")[0]["package_canon"], "acme")
+        self.assertEqual(len(links.project_work(self.db, "acme/routing")["links"]), 1)
+
+    def test_attach_refuses_an_unresolved_default_canon(self):
+        self.db.execute("INSERT INTO canon_state (host, canon, canon_id, status) VALUES"
+                        " ('canon-a', '', 'acme', 'ok'), ('canon-b', '', 'other', 'ok')")
+        self.addCleanup(self.db.execute, "DELETE FROM canon_state"
+                        " WHERE host IN ('canon-a', 'canon-b')")
+        self.package("routes", "epic", canon=None)
+        with self.assertRaisesRegex(links.LinkError, "default canon unresolved"):
+            self.change("package", "routes", 0, "a")
+        self.assertEqual(links.link_history(self.db, "acme/routing"), [])
+        self.assertEqual(links.project_work(self.db, "acme/routing")["links"], [])
+
     def test_two_clients_cannot_overwrite_the_same_revision(self):
         lots = [self.lot("One"), self.lot("Two")]
         start = Barrier(2, timeout=10)
