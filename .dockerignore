@@ -1,13 +1,12 @@
 # Contexte de construction de l'image : seuls pyproject.toml, README.md,
-# LICENSE et src/ sont copiés ; le reste est exclu, et surtout tout ce qui
-# pourrait porter un secret ou un état local.
+# LICENSE, src/ et les sources des data-files (deploy/mise-a-jour,
+# deploy/postgres, deploy/sql) sont copiés dans l'étage roue ; l'étage
+# d'exécution ne reçoit que la roue et le template du pourvoyeur. Le reste est
+# exclu, et surtout tout ce qui pourrait porter un secret ou un état local.
 .git
 .github
 .venv
 .claude
-**/__pycache__
-**/*.pyc
-**/*.egg-info
 build
 dist
 tests
@@ -17,13 +16,6 @@ scripts
 deploy
 bin
 *.v0.*
-**/.env
-**/.env.*
-**/*.pem
-**/*.key
-**/id_*
-**/.pgpass
-**/config.json
 # exceptions : le point d'entrée de l'image (L114), le manifeste et le
 # verrou npm de dsh (arbre figé par version et intégrité), et l'essai de bout
 # en bout (L115, faux harnais)
@@ -31,3 +23,24 @@ bin
 !deploy/executor-image/package.json
 !deploy/executor-image/package-lock.json
 !tests/fakebin/dsh
+# #9679 : le template copié par l'étage d'exécution et les sources des
+# `data-files` de pyproject.toml. Sans ces exceptions, `docker build .` échoue
+# sur un checkout propre : le COPY du template est introuvable, et pip wheel ne
+# peut pas copier deploy/mise-a-jour, deploy/postgres ni deploy/sql.
+!deploy/k8s/pod-provisioner/template.yaml
+!deploy/mise-a-jour
+!deploy/postgres
+!deploy/sql
+# Ces motifs viennent après les exceptions : réintégrer un répertoire ne doit
+# jamais réintroduire un secret, une clé ni un état de la machine. Le dernier
+# motif qui correspond gagne, comme dans Docker.
+**/__pycache__
+**/*.pyc
+**/*.egg-info
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/id_*
+**/.pgpass
+**/config.json
