@@ -266,14 +266,63 @@ class PodResourcesTest(unittest.TestCase):
         self.assertEqual(quota["requests.memory"], "515")
         self.assertEqual(quota["limits.memory"], "515")
 
+    def test_plafond_cpu_fractionnaire_compare_exactement(self):
+        """Un plafond 4.9m ne doit pas accepter 5m (arrondi du plafond interdit)."""
+        overrides = {
+            role: {"requests": {"cpu": "0.5m"},
+                   "limits": {"cpu": "1m"}}
+            for role in ("tenant", "supervisor", "canon-init", "canon-fetch")
+        }
+
+        def refused(config):
+            config["resources"] = copy.deepcopy(overrides)
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"cpu": "4.9m"}}}
+
+        with self.assertRaises(self.render.RenderError) as caught:
+            self.load_variant(refused)
+        self.assertIn("limits.cpu 5m > 4.9m", str(caught.exception))
+
+        def accepted(config):
+            config["resources"] = copy.deepcopy(overrides)
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"cpu": "5m"}}}
+
+        config = self.load_variant(accepted)
+        self.assertEqual(self.quota(config)["limits.cpu"], "5m")
+
+    def test_plafond_memoire_fractionnaire_compare_exactement(self):
+        """Un plafond 514.5 octets ne doit pas accepter 515 octets."""
+        overrides = {
+            role: {"requests": {"memory": "0.1Ki"},
+                   "limits": {"memory": "0.1Ki"}}
+            for role in ("tenant", "supervisor", "canon-init", "canon-fetch")
+        }
+
+        def refused(config):
+            config["resources"] = copy.deepcopy(overrides)
+            config["quota"] = {"pods": 1,
+                               "namespace": {"limits": {"memory": "514.5"}}}
+
+        with self.assertRaises(self.render.RenderError) as caught:
+            self.load_variant(refused)
+        self.assertIn("limits.memory 515 > 514.5 octets", str(caught.exception))
+
     def test_arrondis_k8s_des_quantites(self):
         self.assertEqual(self.render._cpu_millicores("1.1m"), 2)
         self.assertEqual(self.render._cpu_millicores("1m"), 1)
         self.assertEqual(self.render._cpu_millicores("0.0001"), 1)
+        self.assertEqual(self.render._cpu_millicores("1e3"), 1000000)
+        self.assertEqual(self.render._cpu_millicores("1.5e-3"), 2)
         self.assertEqual(self.render._memory_accounted("0.1Ki"), 103)
         self.assertEqual(self.render._memory_accounted("0.0001Mi"), 105)
         with self.assertRaises(self.render.RenderError):
             self.render._cpu_fraction("1/2")
+        # Kubernetes ne combine pas exposant et suffixe milli.
+        with self.assertRaises(self.render.RenderError):
+            self.render._cpu_fraction("1e3m")
+        with self.assertRaises(self.render.RenderError):
+            self.render._cpu_fraction("1E+3m")
 
     # -- quota du namespace ---------------------------------------------
     def test_quota_namespace_forme_courte_refuse_et_nomme_le_depassement(self):
@@ -350,6 +399,8 @@ class PodResourcesTest(unittest.TestCase):
                 "tenant": {"requests": {"memory": "4Gi"}}},
             "quantité illisible": {"supervisor": {"limits": {"cpu": "vite"}}},
             "fraction non Kubernetes": {"tenant": {"limits": {"cpu": "1/2"}}},
+            # Kubernetes ne combine pas exposant et suffixe milli.
+            "exposant avec m": {"tenant": {"limits": {"cpu": "1e3m"}}},
             # Suffixes valides seulement dans leur casse Kubernetes.
             "mémoire milli": {"tenant": {"limits": {"memory": "500m"}}},
             "mémoire K majuscule": {"tenant": {"limits": {"memory": "1K"}}},

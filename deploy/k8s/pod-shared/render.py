@@ -96,10 +96,14 @@ def _slug(value: str) -> str:
     return slug or "tenant"
 
 
-#: Grammaire réduite d'une quantité CPU (cœurs ou millicœurs), sans fraction
-#: ni séparateur exotique que `Fraction` accepterait mais pas Kubernetes.
+#: Grammaire réduite d'une quantité CPU (cœurs), sans fraction ni séparateur
+#: exotique que `Fraction` accepterait mais pas Kubernetes.
 CPU_QUANTITY_RE = re.compile(
     r"^\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+#: Millicœurs : Kubernetes n'écrit pas d'exposant devant le suffixe `m`
+#: (`1e3m` n'est pas une quantité valide) ; la partie numérique reste décimale.
+CPU_MILLI_QUANTITY_RE = re.compile(
+    r"^\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 #: Suffixes mémoire Kubernetes (casse exacte), facteurs entiers en octets.
 #: `m` (milli) et `K` (majuscule) ne sont pas des suffixes Kubernetes : ils
 #: sont refusés plutôt que confondus avec `M`/`k`.
@@ -129,7 +133,8 @@ def _ceil_fraction(value: Fraction) -> int:
 def _cpu_fraction(value, where: str = "CPU") -> Fraction:
     """Quantité CPU exacte en cœurs (les comparaisons Kubernetes sont exactes).
 
-    `m` est accepté ; une fraction de millicœur n'est pas arrondie ici : le
+    `m` est accepté, mais Kubernetes ne combine pas exposant et suffixe milli
+    (`1e3m` est refusé). Une fraction de millicœur n'est pas arrondie ici : le
     rendu garde la valeur brute et les totaux passent par `_cpu_millicores`,
     qui arrondit chaque quantité au millicœur supérieur comme l'API.
     """
@@ -142,9 +147,11 @@ def _cpu_fraction(value, where: str = "CPU") -> Fraction:
     else:
         text = str(value if value is not None else "").strip()
     scale = Fraction(1)
+    quantity_re = CPU_QUANTITY_RE
     if text.endswith("m"):
         text, scale = text[:-1], Fraction(1, 1000)
-    if not CPU_QUANTITY_RE.fullmatch(text):
+        quantity_re = CPU_MILLI_QUANTITY_RE
+    if not quantity_re.fullmatch(text):
         raise RenderError("%s : CPU illisible : %r" % (where, value))
     amount = Fraction(text) * scale
     if amount <= 0:
@@ -212,6 +219,36 @@ def _quantity_bytes(value: int) -> str:
 def _quantity_cpu(millicores: int) -> str:
     """Une quantité Kubernetes en millicores, jamais nulle."""
     return "%dm" % max(1, int(millicores))
+
+
+def _decimal_text(value: Fraction) -> str:
+    """Une fraction décimale exacte en texte, sans passer par un flottant."""
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+    whole, rest = divmod(value.numerator, value.denominator)
+    digits = []
+    while rest and len(digits) < 60:
+        rest *= 10
+        digit, rest = divmod(rest, value.denominator)
+        digits.append(str(digit))
+    text = str(whole)
+    if digits:
+        text += "." + "".join(digits).rstrip("0")
+    return sign + text
+
+
+def _quantity_cpu_exact(millicores: Fraction) -> str:
+    """Un plafond CPU exact en millicœurs (« 10m », « 2.1m »)."""
+    if millicores.denominator == 1:
+        return _quantity_cpu(int(millicores))
+    return _decimal_text(millicores) + "m"
+
+
+def _quantity_memory_exact(value: Fraction) -> str:
+    """Un plafond mémoire exact en octets (« 515 », « 514.5 octets »)."""
+    if value.denominator == 1:
+        return _quantity_bytes(int(value))
+    return _decimal_text(value) + " octets"
 
 
 def _object_name(base: str, suffix: str) -> str:
@@ -500,7 +537,8 @@ def _namespace_quota(config) -> dict:
     `quota.namespace.requests`/`limits` (mêmes clés `cpu`/`memory`) donnent un
     plafond distinct par somme et priment sur la forme courte.
 
-    Rend `{(champ, ressource): quantité}` (`champ` = requests ou limits).
+    Rend `{(champ, ressource): fraction exacte}` (`champ` = requests ou
+    limits). Le plafond est comparé exactement, jamais arrondi.
     """
     quota = config.get("quota") or {}
     if not isinstance(quota, dict):
@@ -540,9 +578,11 @@ def _namespace_quota(config) -> dict:
     checked = {}
     for (field, resource), value in ceilings.items():
         where = "quota.namespace.%s.%s" % (field, resource)
+        # Plafond exact, jamais arrondi : un plafond de 2.1m ne doit pas
+        # accepter 3m parce que 2.1m s'arrondirait à 3m.
         checked[(field, resource)] = (
-            _cpu_millicores(value, where) if resource == "cpu"
-            else _memory_accounted(value, where))
+            _cpu_fraction(value, where) if resource == "cpu"
+            else _memory_fraction(value, where))
     return checked
 
 
@@ -654,16 +694,22 @@ def _check_namespace_quota(config, resources: dict) -> None:
     for field, resource in sorted(ceilings):
         ceiling = ceilings[(field, resource)]
         total = totals[field][resource]
-        if total <= ceiling:
-            continue
         if resource == "cpu":
+            # Le total est en millicœurs ; le plafond déclaré est en cœurs.
+            ceiling_milli = ceiling * 1000
+            if total <= ceiling_milli:
+                continue
             over.append("%s.cpu %s > %s (%s de trop)" % (
-                field, _quantity_cpu(total), _quantity_cpu(ceiling),
-                _quantity_cpu(total - ceiling)))
+                field, _quantity_cpu(total),
+                _quantity_cpu_exact(ceiling_milli),
+                _quantity_cpu_exact(Fraction(total) - ceiling_milli)))
         else:
+            if total <= ceiling:
+                continue
             over.append("%s.memory %s > %s (%s de trop)" % (
-                field, _quantity_bytes(total), _quantity_bytes(ceiling),
-                _quantity_bytes(total - ceiling)))
+                field, _quantity_bytes(total),
+                _quantity_memory_exact(ceiling),
+                _quantity_memory_exact(Fraction(total) - ceiling)))
     if over:
         raise RenderError(
             "quota.namespace dépassée : %s — régler `resources` ou la quota "

@@ -152,7 +152,9 @@ tenants) et le plan du tenant suivent ces réglages, pas des constantes.
 Les totaux comptent chaque quantité **arrondie au-dessus**, comme Kubernetes :
 CPU au millicœur (`1.1m` compte `2m`), mémoire à l'octet (`0.1Ki` compte
 `103`). Une somme juste égale à la quota passe, et un rendu accepté ne sera
-pas refusé par l'API pour un arrondi de quota.
+pas refusé par l'API pour un arrondi de quota. Le plafond déclaré, lui, est
+comparé **exactement**, sans arrondi : `2.1m` refuse `3m`, `514.5` octets
+refusent `515`.
 
 ## Quota et PDB
 
