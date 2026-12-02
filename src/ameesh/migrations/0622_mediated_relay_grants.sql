@@ -13,9 +13,11 @@ create table mediated_relay_grants (
     account_name text,
     expires_at timestamptz not null,
     seat_expires_at timestamptz,
+    seat_ttl_seconds integer not null default 600 check (seat_ttl_seconds between 3 and 3600),
     seat_generation bigint not null default 0,
     seat_inflight integer not null default 0 check (seat_inflight >= 0),
     allow_api_fallback boolean not null default false,
+    last_served_tier text check (last_served_tier in ('plan', 'api_key')),
     revoked_at timestamptz,
     created_at timestamptz not null default clock_timestamp()
 );

@@ -170,12 +170,13 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
         rows = tx.query("""
             INSERT INTO mediated_relay_grants
                 (token_sha256, executor_id, agent, lease_epoch, run_ref, tier,
-                 policy_ref, responsible, account_name, expires_at, seat_expires_at, allow_api_fallback)
+                 policy_ref, responsible, account_name, expires_at, seat_expires_at, allow_api_fallback,
+                 seat_ttl_seconds)
             SELECT %s, e.id, a.name, a.lease_epoch, %s, %s, %s, a.responsible, %s,
                    least(t.expires_at, a.lease_expires_at,
                          clock_timestamp() + make_interval(secs => %s)),
                    CASE WHEN %s = 'plan' THEN least(t.expires_at, a.lease_expires_at,
-                       clock_timestamp() + make_interval(secs => %s)) ELSE NULL END, %s
+                       clock_timestamp() + make_interval(secs => %s)) ELSE NULL END, %s, %s
               FROM executor_tokens t
               JOIN executors e ON e.id = t.executor_id
               JOIN agent_registry a ON a.name = t.agent AND a.lease_epoch = t.epoch
@@ -187,10 +188,10 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
                AND a.responsible = %s
             RETURNING extract(epoch from expires_at)::float8 AS expires_ts
         """, (identity.sha256_hex(token), run_ref, tier, policy_ref, account_name,
-              MAX_LIFETIME_SECONDS, tier, SEAT_TTL_SECONDS,
+              MAX_LIFETIME_SECONDS, tier, policy.seat_ttl_seconds,
               (policy.allow_paid_fallback and 'api_key' in policy.order and 'plan' in policy.order
                and policy.order.index('api_key') > policy.order.index('plan')),
-              identity.sha256_hex(session_token), principal.executor_id,
+              policy.seat_ttl_seconds, identity.sha256_hex(session_token), principal.executor_id,
               principal.agent, principal.epoch, responsible))
         if not rows:
             raise AuthError('token_expired', 'lease or responsible changed')
@@ -258,6 +259,7 @@ class VerifiedGrant:
     policy_ref: str
     responsible: str | None = None
     account_name: str | None = None
+    seat_ttl_seconds: int = SEAT_TTL_SECONDS
 
 
 def verify(db, token, *, tier):
@@ -266,7 +268,7 @@ def verify(db, token, *, tier):
         raise relay.TokenError('invalid mediated relay token')
     rows = db.query('''
         SELECT g.executor_id, g.agent, g.lease_epoch, g.run_ref, g.tier, g.policy_ref,
-               g.responsible, g.account_name,
+               g.responsible, g.account_name, g.seat_ttl_seconds,
                e.host, a.lease_owner, extract(epoch from g.expires_at)::float8 AS expires_ts
           FROM mediated_relay_grants g
           JOIN executors e ON e.id = g.executor_id
@@ -283,7 +285,7 @@ def verify(db, token, *, tier):
     return VerifiedGrant(relay.Identity(row['executor_id'], row['host'], row['agent'],
                                         row['lease_owner'], row['lease_epoch'],
                                         turn=row['run_ref'], expires_ts=row['expires_ts']),
-                         row['tier'], row['policy_ref'], row['responsible'], row['account_name'])
+                         row['tier'], row['policy_ref'], row['responsible'], row['account_name'], row['seat_ttl_seconds'])
 
 
 def revoke(db, token):
@@ -295,7 +297,7 @@ def revoke(db, token):
                (hashlib.sha256(token.encode()).hexdigest(),))
 
 
-def begin_plan_request(db, token, *, cfg, ttl=SEAT_TTL_SECONDS):
+def begin_plan_request(db, token, *, cfg, probed=None):
     """Reserve a plan seat under the same lock as initial admission.
 
     Return the verified grant and generation, or the authorized API fallback.
@@ -304,7 +306,9 @@ def begin_plan_request(db, token, *, cfg, ttl=SEAT_TTL_SECONDS):
     from . import mediated_plan_auth
     grant = verify(db, token, tier='plan')
     digest = hashlib.sha256(token.encode()).hexdigest()
-    profiles = mediated_plan_auth.usable_accounts(cfg, grant.responsible)
+    ttl = grant.seat_ttl_seconds
+    profiles = (mediated_plan_auth.usable_accounts(cfg, grant.responsible)
+                if probed is None else probed)
     with db.transaction() as tx:
         tx.query('select pg_advisory_xact_lock(hashtextextended(%s, 9579))',
                  (grant.responsible,))
@@ -326,9 +330,11 @@ def begin_plan_request(db, token, *, cfg, ttl=SEAT_TTL_SECONDS):
         row = rows[0]
         if not row['seat_live']:
             account = mediated_plan_auth.select_account(tx, cfg, grant.responsible,
-                                                         grant.identity.agent, probed=profiles)
+                                                         grant.identity.agent, probed=profiles,
+                                                         preferred=row['account_name'])
             if account is None:
                 if row['allow_api_fallback']:
+                    tx.execute("UPDATE mediated_relay_grants SET last_served_tier = 'api_key' WHERE token_sha256 = %s", (digest,))
                     return grant, None, None
                 raise relay.Refused(503, 'seat_unavailable', 'plan seat unavailable', 1)
             generation = row['seat_generation'] + 1
@@ -339,18 +345,24 @@ def begin_plan_request(db, token, *, cfg, ttl=SEAT_TTL_SECONDS):
         else:
             generation = row['seat_generation']
         tx.execute('''UPDATE mediated_relay_grants SET seat_inflight = seat_inflight + 1,
-                   seat_expires_at = least(expires_at, clock_timestamp() + make_interval(secs => %s))
+                   seat_expires_at = least(expires_at, clock_timestamp() + make_interval(secs => %s)),
+                   last_served_tier = 'plan'
                    WHERE token_sha256 = %s''', (ttl, digest))
         return grant, generation, digest
 
 
 def heartbeat_plan_request(db, digest, generation, *, ttl=SEAT_TTL_SECONDS):
-    rows = db.query('''UPDATE mediated_relay_grants SET seat_expires_at =
-        least(expires_at, clock_timestamp() + make_interval(secs => %s))
-        WHERE token_sha256 = %s AND seat_generation = %s AND seat_inflight > 0
-          AND revoked_at IS NULL AND expires_at > clock_timestamp()
-          AND seat_expires_at > clock_timestamp() RETURNING token_sha256''',
-        (ttl, digest, generation))
+    rows = db.query('''UPDATE mediated_relay_grants g SET seat_expires_at =
+        least(g.expires_at, a.lease_expires_at, clock_timestamp() + make_interval(secs => %s))
+        FROM agent_registry a, executors e
+        WHERE g.token_sha256 = %s AND g.seat_generation = %s AND g.seat_inflight > 0
+          AND g.revoked_at IS NULL AND g.expires_at > clock_timestamp()
+          AND g.seat_expires_at > clock_timestamp() AND e.id = g.executor_id
+          AND e.revoked_at IS NULL AND a.name = g.agent AND a.lease_epoch = g.lease_epoch
+          AND a.host = e.host AND a.responsible = g.responsible
+          AND a.lease_expires_at > clock_timestamp()
+          AND starts_with(a.lease_owner, 'exec:' || e.id || ':')
+        RETURNING g.token_sha256''', (ttl, digest, generation))
     return bool(rows)
 
 

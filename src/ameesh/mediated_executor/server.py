@@ -316,6 +316,7 @@ class ExecApp:
                               "responsible": admission.responsible,
                               "order": list(policy.order),
                               "allow_paid_fallback": policy.allow_paid_fallback,
+                              "seat_ttl_seconds": policy.seat_ttl_seconds,
                               "policy_ref": policy.fingerprint(),
                               "policy_label": policy.ref,
                               "expires_at": admission.expires_at},
@@ -829,10 +830,12 @@ def configure_relay_selection(app, path, *, cfg=None):
     compiled = {}
     for mesh, value in policies.items():
         if (not isinstance(mesh, str) or not mesh or not isinstance(value, dict)
-                or set(value) != {"ref", "order", "allow_paid_fallback"}
+                or set(value) not in ({"ref", "order", "allow_paid_fallback"},
+                                      {"ref", "order", "allow_paid_fallback", "seat_ttl_seconds"})
                 or not isinstance(value["order"], list)):
             raise ValueError("invalid mesh policy")
-        compiled[mesh] = Policy(value["ref"], tuple(value["order"]), value["allow_paid_fallback"])
+        compiled[mesh] = Policy(value["ref"], tuple(value["order"]), value["allow_paid_fallback"],
+                                value.get("seat_ttl_seconds", 600))
     if set(urls) - {"plan", "deepseek", "api_key"}:
         raise ValueError("invalid relay tier URL")
     for url in urls.values():

@@ -50,6 +50,7 @@ class Policy:
     ref: str
     order: tuple[str, ...] = ("plan", "deepseek")
     allow_paid_fallback: bool = False
+    seat_ttl_seconds: int = 600
 
     def __post_init__(self):
         if not isinstance(self.ref, str) or not self.ref.strip():
@@ -57,6 +58,8 @@ class Policy:
         if not isinstance(self.order, tuple) or not self.order or any(
                 tier not in TIERS for tier in self.order) or len(set(self.order)) != len(self.order):
             raise ValueError("invalid tier order")
+        if type(self.seat_ttl_seconds) is not int or not 3 <= self.seat_ttl_seconds <= 3600:
+            raise ValueError("seat TTL must be an integer between 3 and 3600 seconds")
         if not isinstance(self.allow_paid_fallback, bool):
             raise ValueError("paid fallback must be explicitly configured")
         if "api_key" in self.order and not self.allow_paid_fallback:
@@ -65,7 +68,8 @@ class Policy:
     def fingerprint(self) -> str:
         """Stable reference to the actual policy, not a caller-supplied label."""
         encoded = json.dumps({"ref": self.ref, "order": self.order,
-                              "allow_paid_fallback": self.allow_paid_fallback},
+                              "allow_paid_fallback": self.allow_paid_fallback,
+                              "seat_ttl_seconds": self.seat_ttl_seconds},
                              sort_keys=True, separators=(',', ':'),
                              ensure_ascii=True).encode('ascii')
         return 'sha256:' + hashlib.sha256(encoded).hexdigest()

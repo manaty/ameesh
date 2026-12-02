@@ -409,7 +409,7 @@ class HttpTransport(ExecTransport):
                 or type(expiry) not in (int, float) or not math.isfinite(expiry)):
             raise db_mod.DbError("réponse d'admission relais invalide")
         try:
-            policy = Policy(label, tuple(order), paid)
+            policy = Policy(label, tuple(order), paid, body.get("seat_ttl_seconds", 600))
             if policy.fingerprint() != ref:
                 raise ValueError("policy fingerprint mismatch")
         except (ValueError, TypeError):

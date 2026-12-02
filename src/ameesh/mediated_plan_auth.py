@@ -148,7 +148,7 @@ def usable_accounts(cfg, responsible):
     return usable
 
 
-def select_account(db, cfg, responsible, agent, *, probed=None):
+def select_account(db, cfg, responsible, agent, *, probed=None, preferred=None):
     """Select a usable seat on this relay host under normal account limits."""
     if cfg is None:
         return None
@@ -173,6 +173,7 @@ def select_account(db, cfg, responsible, agent, *, probed=None):
         "join executors e on e.id = g.executor_id "
         "where g.tier = 'plan' and g.responsible = %s and a.responsible = g.responsible "
         "and g.revoked_at is null and g.expires_at > clock_timestamp() "
+        "and g.seat_expires_at > clock_timestamp() "
         "and a.lease_expires_at > clock_timestamp() and e.revoked_at is null "
         "and a.host = e.host and starts_with(a.lease_owner, 'exec:' || e.id || ':') "
         "group by g.account_name", (responsible,))
@@ -187,6 +188,12 @@ def select_account(db, cfg, responsible, agent, *, probed=None):
     if not usable:
         return None
     book = cost.CostBook(state_dir=cfg.state_dir, db=db, tools={agent: 'codex'})
+    preferred_profiles = [profile for profile in usable if profile.name == preferred]
+    if preferred_profiles:
+        preferred_choice = accounts.choose(db, cfg.host, 'codex', preferred_profiles, book,
+                                           agent=agent, cfg=cfg, simulate=True)
+        if preferred_choice.profile in preferred_profiles and not preferred_choice.auth_blocked:
+            return preferred_choice.profile.name
     choice = accounts.choose(db, cfg.host, 'codex', usable, book,
                              agent=agent, cfg=cfg, simulate=True)
     if choice.profile not in usable or choice.auth_blocked:

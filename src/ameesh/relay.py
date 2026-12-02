@@ -711,8 +711,12 @@ class Relay:
     # -- entrée -------------------------------------------------------------
     def handle(self, handler: BaseHTTPRequestHandler) -> None:
         """Traite une requête dont le chemin commence par `PREFIX`."""
+        from . import db as db_mod
         identity = None
         slot = False
+        seat = None
+        seat_watch = None
+        seat_timer = None
         try:
             if (handler.command == 'POST' and
                     urllib.parse.urlsplit(handler.path).path == PREFIX + 'sandbox/admit'):
@@ -723,7 +727,7 @@ class Relay:
                 self._sandbox_responses(handler)
                 return
             provider, rest = self._route(handler)
-            from . import migrations, db as db_mod
+            from . import migrations
             try:
                 # GET /models only reads policy/credential health; POST writes costs.
                 if handler.command != "GET":
@@ -771,12 +775,44 @@ class Relay:
             slot = True
             account_id = None
             if grant:
-                from . import accounts, mediated_plan_auth
+                from . import accounts, mediated_plan_auth, mediated_relay_grants
+                from .mediated_relay_heartbeat import SeatHeartbeat
+                auth = handler.headers.get('authorization') or ''
+                token = auth[7:].strip()
                 try:
-                    key, account_id = mediated_plan_auth.credentials(
-                        accounts.profiles(self.cfg, "codex"), grant.responsible, grant.account_name)
-                except (mediated_plan_auth.PlanAuthError, accounts.AccountError):
-                    raise Refused(503, "api_error", "plan account unavailable") from None
+                    profiles = mediated_plan_auth.usable_accounts(self.cfg, grant.responsible)
+                    with self._db_lock:
+                        grant, generation, digest = mediated_relay_grants.begin_plan_request(
+                            self.db, token, cfg=self.cfg, probed=profiles)
+                except TokenError:
+                    raise Refused(401, "authentication_error", "jeton refusé") from None
+                if digest is None:
+                    provider = 'api_key'
+                    self._check_budget(identity, provider)
+                    self._check_credentials(provider)
+                    try:
+                        key = self.secrets.key(provider)
+                    except SecretError:
+                        raise Refused(503, 'api_error', 'relais indisponible') from None
+                else:
+                    seat = (digest, generation)
+                    def renew_seat():
+                        connection = db_mod.connect(self.cfg)
+                        try:
+                            return mediated_relay_grants.heartbeat_plan_request(connection, digest, generation,
+                                                                                 ttl=grant.seat_ttl_seconds)
+                        finally:
+                            connection.close()
+                    seat_watch = SeatHeartbeat(renew=renew_seat, ttl=grant.seat_ttl_seconds)
+                    seat_watch.__enter__()
+                    seat_timer = threading.Timer(max(0, grant.identity.expires_ts - time.time()), seat_watch._interrupt)
+                    seat_timer.daemon = True
+                    seat_timer.start()
+                    try:
+                        key, account_id = mediated_plan_auth.credentials(
+                            accounts.profiles(self.cfg, "codex"), grant.responsible, grant.account_name)
+                    except (mediated_plan_auth.PlanAuthError, accounts.AccountError):
+                        raise Refused(503, "api_error", "plan account unavailable") from None
             else:
                 try:
                     key = self.secrets.key(provider)
@@ -784,10 +820,24 @@ class Relay:
                     log.error("relais : %s", exc)
                     raise Refused(503, "api_error", "relais indisponible (clé du serveur)") from None
             self._forward(handler, identity, provider, rest, body, key, len(raw),
-                          account_id=account_id, account_name=grant.account_name if grant else None)
+                          account_id=account_id, account_name=grant.account_name if grant and provider == 'plan' else None,
+                          seat_watch=seat_watch)
         except Refused as exc:
             self._error(handler, exc)
+        except db_mod.DbError:
+            log.exception('mediated relay database unavailable')
+            self._error(handler, Refused(503, 'api_error', 'relay unavailable'))
         finally:
+            if seat_timer is not None:
+                seat_timer.cancel()
+            if seat_watch is not None:
+                seat_watch.__exit__(None, None, None)
+            if seat is not None:
+                try:
+                    with self._db_lock:
+                        mediated_relay_grants.end_plan_request(self.db, *seat, ttl=grant.seat_ttl_seconds)
+                except Exception:
+                    log.exception('could not finish mediated plan seat lease')
             if slot and identity is not None:
                 self.limiter.leave(identity.agent)
 
@@ -1185,7 +1235,7 @@ class Relay:
     def _forward(self, handler, identity: Identity, provider: str, rest: str, body: dict,
                  key: str, request_bytes: int, *, account_id: str | None = None,
                  account_name: str | None = None, before_response=None,
-                 relay_request_id: str | None = None) -> None:
+                 relay_request_id: str | None = None, seat_watch=None) -> None:
         base = self.config.upstreams[provider]
         target = urllib.parse.urlsplit(base)
         prefix = target.path.rstrip("/")
@@ -1230,6 +1280,10 @@ class Relay:
         response_accepted = False
         try:
             try:
+                if seat_watch is not None:
+                    conn.connect()
+                    if not seat_watch.attach(conn.sock):
+                        raise Refused(503, 'seat_unavailable', 'plan seat lease lost', 1)
                 conn.request("POST", path, body=payload, headers=headers)
                 response = conn.getresponse()
             except (OSError, http.client.HTTPException) as exc:
@@ -1382,8 +1436,10 @@ class Relay:
     # -- erreurs ------------------------------------------------------------
     @staticmethod
     def _error(handler, exc: Refused) -> None:
-        payload = json.dumps({"type": "error",
-                              "error": {"type": exc.kind, "message": exc.message}},
+        error = {"type": exc.kind, "message": exc.message}
+        if exc.kind == 'seat_unavailable':
+            error['code'] = 'seat_unavailable'
+        payload = json.dumps({"type": "error", "error": error},
                              ensure_ascii=False).encode("utf-8")
         try:
             handler.send_response(exc.status)

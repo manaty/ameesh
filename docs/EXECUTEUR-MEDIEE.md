@@ -1131,3 +1131,15 @@ Déploiement : sans ordre imposé. Un ancien client omet `service_tier` et le
 serveur écrit `null` ; un ancien serveur refuse le paramètre inconnu
 (`bad_args`) et le client réessaie sans lui — le coût du tour reste compté,
 seul le palier est perdu et journalisé.
+
+### Bail des sièges plan médiés
+
+La politique du relais médié accepte `seat_ttl_seconds` (entier de 3 à
+3600, défaut 600) pour chaque mesh. Cette valeur est liée à l'empreinte de
+politique et figée dans le grant. Le relais réserve un siège jusqu'à ce délai
+sans activité, renouvelle le bail pendant les réponses et ferme la connexion
+amont s'il ne peut plus le renouveler. Après expiration, il choisit à nouveau
+sous verrou ; si aucun siège n'est disponible, le repli Responses vers l'API
+exige une autorisation explicite dans la politique. Sinon, le relais renvoie
+`503 seat_unavailable` avec `Retry-After`. Le palier servi est enregistré
+sur le grant et dans la mesure d'usage.

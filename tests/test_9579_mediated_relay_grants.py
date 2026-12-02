@@ -233,3 +233,49 @@ class GrantsTest(PgTestCase):
             with self.assertRaises(relay.Refused) as refused:
                 grants.begin_plan_request(self.db, grant.turn_token, cfg=object())
             self.assertEqual(refused.exception.status, 503)
+
+    def test_expired_seat_falls_back_only_when_explicitly_authorized(self):
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+        policy = Policy('server', ('plan', 'api_key'), True)
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            grant = grants.finalize(self.db, session_token=self.session, run_ref='turn',
+                policies={'ima': policy}, base_urls={'plan': 'https://relay.example/v1'},
+                tier='plan', account_name=None, responsible='human:alice',
+                policy_ref=policy.fingerprint(), has_deepseek_harness=False,
+                plan_selector=lambda *args: 'seat')
+        self.db.execute("UPDATE mediated_relay_grants SET seat_expires_at = clock_timestamp() - interval '1 second'")
+        with mock.patch('ameesh.mediated_plan_auth.usable_accounts', return_value=[]), \
+             mock.patch('ameesh.mediated_plan_auth.select_account', return_value=None):
+            _, generation, digest = grants.begin_plan_request(self.db, grant.turn_token, cfg=object())
+        self.assertIsNone(generation)
+        self.assertIsNone(digest)
+        self.assertEqual(self.db.query('SELECT last_served_tier FROM mediated_relay_grants')[0]['last_served_tier'], 'api_key')
+
+    def test_expired_seat_concurrent_reselection_is_serialized(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+        policy = Policy('server', ('plan', 'api_key'), True)
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            issued = [grants.finalize(self.db, session_token=self.session, run_ref=str(i),
+                policies={'ima': policy}, base_urls={'plan': 'https://relay.example/v1'},
+                tier='plan', account_name=None, responsible='human:alice',
+                policy_ref=policy.fingerprint(), has_deepseek_harness=False,
+                plan_selector=lambda *args: 'seat') for i in range(2)]
+        self.db.execute("UPDATE mediated_relay_grants SET seat_expires_at = clock_timestamp() - interval '1 second'")
+        connections = [self.connect(), self.connect()]
+        barrier = threading.Barrier(2)
+        def select(tx, *_args, **_kwargs):
+            rows = tx.query("SELECT count(*) AS n FROM mediated_relay_grants WHERE account_name = 'seat' AND seat_expires_at > clock_timestamp()")
+            return None if rows[0]['n'] else 'seat'
+        def run(i):
+            barrier.wait(timeout=10)
+            return grants.begin_plan_request(connections[i], issued[i].turn_token, cfg=object())
+        try:
+            with mock.patch('ameesh.mediated_plan_auth.usable_accounts', return_value=[]), \
+                 mock.patch('ameesh.mediated_plan_auth.select_account', side_effect=select), \
+                 ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(run, range(2)))
+            self.assertEqual(sum(digest is not None for _, _, digest in results), 1)
+        finally:
+            for connection in connections:
+                connection.close()
