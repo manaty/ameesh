@@ -2,6 +2,7 @@
 """Project identity, validation and application of accepted canon revisions."""
 from __future__ import annotations
 
+from pathlib import Path
 import tempfile
 import uuid
 
@@ -81,6 +82,27 @@ class ProjectCanonTest(PgTestCase):
         self.assertEqual(self.sync(ref=unaccepted).authenticators.status, "refused")
         self.assertEqual(projects.get_definition(self.db, "acme/mobile"), original)
         self.assertEqual(len(projects.definition_history(self.db, "acme/mobile")), 1)
+
+    def test_federated_scope_can_restore_same_member_revision(self):
+        workspace = str(Path(self.root).parent)
+        _, team = fixtures.publish(workspace, "team")
+        fixtures.write(team, "projects/mobile.md", project())
+        fixtures.write(team, "other/notes.md", "Notes")
+        fixtures.commit_all(team)
+        manifest = (
+            "federation: '0.1'\nid: acme\nroot: acme\nmembers:\n"
+            "  - id: acme\n    ref: main\n    bundle: .\n    workspace_path: acme\n"
+            "  - id: team\n    ref: main\n    bundle: .\n    workspace_path: team\n"
+            "extensions:\n  ameesh:\n    members:\n      team:\n        scope: ")
+        for scope in ("projects", "other", "projects"):
+            self.put("federation.yaml", manifest + scope + "\n")
+            report = self.sync()
+            self.assertEqual(report.authenticators.status, "synced", report.authenticators)
+            self.sync()
+        history = projects.definition_history(self.db, "acme/mobile")
+        self.assertEqual([h["active"] for h in history], [True, False, True])
+        self.assertEqual(history[0]["revision"], history[2]["revision"])
+        self.assertIn("federation.yaml@", history[1]["revision"])
 
     def test_execution_writer_cannot_replace_definition(self):
         self.put("projects/one.md", project())
