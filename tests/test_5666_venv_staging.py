@@ -18,6 +18,7 @@ from tests import support  # noqa: F401 — environnement isolé du poste
 import base64
 import contextlib
 import copy
+import functools
 import hashlib
 import importlib.util
 import json
@@ -649,38 +650,91 @@ class SondeTest(unittest.TestCase):
         self.assertNotIn('PYTHONPATH', env)
 
 
+def _empreinte_binaire(chemin):
+    """Le SHA-256 du binaire résolu, ou None s'il est illisible."""
+    try:
+        return hashlib.sha256(
+            Path(chemin).resolve(strict=True).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+NON_CONCLUANT_PYTHON = ('Python hôte %s changé en cours de run : '
+                        'non concluant (#9673)')
+
+
+def _non_concluant_si_python_change(test):
+    """Un échec ne vaut que si le binaire du Python hôte n'a pas bougé (#9673).
+
+    Le Python root du runner peut être mis à jour par l'hôte en cours de run
+    (mise à jour système, autre runner) : le manifeste ne vaut alors plus pour
+    ce binaire, sans que le code éprouvé soit en cause. Avant le test et après
+    un échec, le binaire est recomparé à l'empreinte de setUpClass ; changé,
+    le test est sauté. Inchangé, l'échec est conservé tel quel.
+    """
+    @functools.wraps(test)
+    def enveloppe(self):
+        self._sauter_si_python_change()
+        try:
+            return test(self)
+        except unittest.SkipTest:
+            raise
+        except Exception:
+            self._sauter_si_python_change()
+            raise
+    return enveloppe
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"),
                      "production venv proof requires a root-owned interpreter home")
 class ProductionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix='5666-production-')
+        cls.addClassCleanup(cls.temp.cleanup)
         cls.root = Path(cls.temp.name)
         cls.paquet = Paquet(cls.root)
+        # L'empreinte du binaire est prise avant les productions : une mise à
+        # jour du Python hôte pendant l'une d'elles rend la classe non
+        # concluante, jamais rouge (#9673).
+        cls.binaire = Path(cls.paquet.python).resolve()
+        cls.empreinte = _empreinte_binaire(cls.binaire)
         # La vérification lit le même interpréteur que la production : quand
         # le banc n'a pas de Python root, l'élargissement vaut pour la classe.
         cls.pile = contextlib.ExitStack()
         cls.addClassCleanup(cls.pile.close)
         cls.pile.enter_context(cls.paquet.garde())
         patch_preparer, patch_construire = _patches(cls.paquet.ameesh)
-        with patch_preparer, patch_construire:
-            cls.document1 = cls.paquet.produire('m1', 'travail1')
-            cls.document2 = cls.paquet.produire('m2', 'travail2')
-            # #9685 : version qualifiée du build, même commit, marqueur écrit
-            # avec ce nom (le suffixe est l'empreinte de l'interpréteur).
-            cls.version_qualifiee = (cls.paquet.sha[:7] + '-'
-                                     + cls.document1['python']['sha256'][:7])
-            cls.document3 = cls.paquet.produire(
-                'm3', 'travail3', version=cls.version_qualifiee, scelle=True)
+        try:
+            with patch_preparer, patch_construire:
+                cls.document1 = cls.paquet.produire('m1', 'travail1')
+                cls.document2 = cls.paquet.produire('m2', 'travail2')
+                # #9685 : version qualifiée du build, même commit, marqueur écrit
+                # avec ce nom (le suffixe est l'empreinte de l'interpréteur).
+                cls.version_qualifiee = (cls.paquet.sha[:7] + '-'
+                                         + cls.document1['python']['sha256'][:7])
+                cls.document3 = cls.paquet.produire(
+                    'm3', 'travail3', version=cls.version_qualifiee, scelle=True)
+        except Exception:
+            cls._sauter_si_python_change()
+            raise
+        empreintes = {document['python']['sha256'] for document in
+                      (cls.document1, cls.document2, cls.document3)}
+        if len(empreintes) != 1:
+            cls._sauter_si_python_change()
         cls.manifeste1 = (cls.paquet.sortie / 'm1.json').read_bytes()
         cls.manifeste2 = (cls.paquet.sortie / 'm2.json').read_bytes()
         cls.venv = cls.root / 'travail1' / 'venv'
         cls.site = module._dossier_site(cls.venv)
 
     @classmethod
-    def tearDownClass(cls):
-        cls.temp.cleanup()
+    def _sauter_si_python_change(cls):
+        # Illisible dès le départ : l'échec est réel, conservé.
+        if (cls.empreinte is not None
+                and _empreinte_binaire(cls.binaire) != cls.empreinte):
+            raise unittest.SkipTest(NON_CONCLUANT_PYTHON % cls.binaire)
 
+    @_non_concluant_si_python_change
     def test_deux_productions_donnent_le_meme_manifeste(self):
         self.assertEqual(self.manifeste1, self.manifeste2)
         document = json.loads(self.manifeste1)
@@ -691,6 +745,7 @@ class ProductionTest(unittest.TestCase):
         module._verifier(self.paquet.sortie / 'm2.json',
                          self.root / 'travail2' / 'venv')
 
+    @_non_concluant_si_python_change
     def test_manifeste_contient_les_attendus(self):
         document = self.document1
         self.assertEqual(document['sha'], self.paquet.sha)
@@ -707,6 +762,7 @@ class ProductionTest(unittest.TestCase):
         self.assertTrue((self.venv / 'share/ameesh/mise-a-jour/helper.py').is_file())
         self.assertEqual(len(document['wheels']), 3)
 
+    @_non_concluant_si_python_change
     def test_version_qualifiee_ecrit_le_marqueur_et_se_verifie(self):
         # #9685 : le nom du venv reconstruit pour le même commit sur un
         # interpréteur mis à jour entre dans le marqueur scellé ; le
@@ -718,12 +774,14 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(module.FORMAT_SCELLE, self.document3['format'])
         module._verifier(self.paquet.sortie / 'm3.json', venv)
 
+    @_non_concluant_si_python_change
     def test_verification_reussie_et_lien_de_venv(self):
         module._verifier(self.paquet.sortie / 'm1.json', self.venv)
         lien = self.root / 'venv-courant'
         lien.symlink_to(self.venv, target_is_directory=True)
         module._verifier(self.paquet.sortie / 'm1.json', lien)
 
+    @_non_concluant_si_python_change
     def test_ecart_fichier_ajoute_modifie_ou_supprime(self):
         site = self.site
         cible = site / 'tiny_dep' / '__init__.py'
@@ -761,6 +819,7 @@ class ProductionTest(unittest.TestCase):
             cible.chmod(0o644)
         module._verifier(self.paquet.sortie / 'm1.json', self.venv)
 
+    @_non_concluant_si_python_change
     def test_ecart_mode_entree_et_pyvenv(self):
         script = self.venv / 'bin' / 'ameesh'
         original = script.read_bytes()
@@ -789,6 +848,7 @@ class ProductionTest(unittest.TestCase):
             cfg.chmod(0o644)
         module._verifier(self.paquet.sortie / 'm1.json', self.venv)
 
+    @_non_concluant_si_python_change
     def test_pyvenv_reecrit_vers_un_autre_interpreteur(self):
         version = self.document1['python']['version']
         faux = self.root / 'faux-interpreteur'
@@ -819,6 +879,7 @@ class ProductionTest(unittest.TestCase):
             lien.symlink_to(original_lien)
         module._verifier(self.paquet.sortie / 'm1.json', self.venv)
 
+    @_non_concluant_si_python_change
     def test_sha_interpreteur_compare_avant_execution(self):
         document = json.loads(self.manifeste1)
         document['python']['sha256'] = 'f' * 64
@@ -830,6 +891,7 @@ class ProductionTest(unittest.TestCase):
             with self.assertRaisesRegex(module.Ecart, 'interpréteur'):
                 module._verifier(chemin, self.venv)
 
+    @_non_concluant_si_python_change
     def test_pip_check_sans_bytecode_du_venv(self):
         resultat = subprocess.CompletedProcess(args=[], returncode=0,
                                                stdout=b'', stderr=b'')
@@ -845,6 +907,7 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(appel.call_args.kwargs['env']['PYTHONDONTWRITEBYTECODE'],
                          '1')
 
+    @_non_concluant_si_python_change
     def test_ecart_distribution_et_pip_check(self):
         site = self.site
         metadata = site / 'tiny_dep-1.0.dist-info' / 'METADATA'
@@ -862,6 +925,7 @@ class ProductionTest(unittest.TestCase):
             with self.assertRaisesRegex(module.Ecart, 'pip check'):
                 module._verifier(self.paquet.sortie / 'm1.json', self.venv)
 
+    @_non_concluant_si_python_change
     def test_code_de_sortie_cli(self):
         self.assertEqual(module.main([
             'verifier', '--manifeste', str(self.paquet.sortie / 'm1.json'),
