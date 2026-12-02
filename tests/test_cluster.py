@@ -33,6 +33,16 @@ K8S = os.path.join(REPO, "deploy", "k8s")
 #: matériel de signature, de reçu et clés : refusé à TOUS les rôles superviseurs
 #: (miroir de l'en-tête de role-superviseur.sql)
 SIGNATURES = {
+    # #9579: relay bearer digest and selection state are internal to the relay.
+    "mediated_relay_grants": {"token_sha256", "executor_id", "agent", "lease_epoch",
+                              "run_ref", "tier", "policy_ref", "responsible",
+                              "account_name", "expires_at", "seat_expires_at",
+                              "seat_ttl_seconds", "seat_generation", "seat_inflight",
+                              "allow_api_fallback", "last_served_tier", "revoked_at",
+                              "created_at"},
+    "sandbox_relay_selections": {"turn_id", "tier", "account_name", "policy_ref",
+                                 "selected_at", "first_byte_at", "fallback_at",
+                                 "fallback_reason", "fallback_request"},
     # #5921: internal sizing telemetry; no supervisor grants changed.
     "turn_resources": {"memory_peak_bytes", "cpu_usage_usec"},
     # #9644: instant du dernier recalcul de l'agrégat ; aucune lecture

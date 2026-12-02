@@ -166,6 +166,13 @@ def add_links_parser(sub, func):
     parser.add_argument("id", type=int, nargs="?", help="lot")
     parser.add_argument("--project", default=None,
                         help="#6043: read the typed links of every open lot of the project")
+    parser.add_argument("--since", default=None, metavar="WINDOW",
+                        help="#9678: with --project, also the lots merged, promoted or "
+                             "closed within WINDOW (7d, 48h, or an ISO date; at most "
+                             "%s days, %s)" % (DEFAULT_LINKS_MAX_DAYS, LINKS_MAX_ENV))
+    parser.add_argument("--ids", default=None, metavar="ID,ID…",
+                        help="#9678: read the typed links of these lots, whatever their "
+                             "state (at most %d)" % MAX_LINK_IDS)
     edit = parser.add_mutually_exclusive_group()
     edit.add_argument("--add", type=int, metavar="LOT",
                       help="add the link: <id> <kind> LOT (with --kind)")
@@ -178,26 +185,113 @@ def add_links_parser(sub, func):
     parser.add_argument("--actor", default="")
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(func=func)
+    return parser
 
 
-def project_links(db, project):
-    """#6043 : les liens typés des lots ouverts d'un projet, en une lecture
-    bornée (le plan ouvert du projet), pour un exécutant externe."""
-    rows = storage.of(db).work.project_plan_rows(project)
+#: #9678 : bornes de la lecture en vrac. La fenêtre des lots fermés est un
+#: terme d'exploitation réglable (`AMEESH_LINKS_MAX_DAYS`, comme
+#: `AMEESH_LANDING_MAX_DAYS`) ; la liste `--ids` reste une requête bornée.
+DEFAULT_LINKS_MAX_DAYS = 90
+LINKS_MAX_ENV = "AMEESH_LINKS_MAX_DAYS"
+MAX_LINK_IDS = 1000
+
+
+def links_window_days(env=None) -> int:
+    env = os.environ if env is None else env
+    raw = (env.get(LINKS_MAX_ENV) or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_LINKS_MAX_DAYS
+    except ValueError:
+        value = DEFAULT_LINKS_MAX_DAYS
+    return value if value > 0 else DEFAULT_LINKS_MAX_DAYS
+
+
+def since_ts(text, now=None, env=None) -> float:
+    """#9678 : le début de la fenêtre `--since` : `7d`, `48h`, ou une date ISO
+    (UTC si sans fuseau) ; jamais plus loin que `links_window_days`."""
+    now = time.time() if now is None else now
+    value = (text or "").strip()
+    unit = {"d": 86400.0, "j": 86400.0, "h": 3600.0}.get(value[-1:].lower())
+    try:
+        if unit is not None:
+            start = now - float(value[:-1]) * unit
+        else:
+            moment = datetime.datetime.fromisoformat(value)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=datetime.timezone.utc)
+            start = moment.timestamp()
+    except ValueError:
+        raise work.WorkError("unreadable --since %r (7d, 48h, or an ISO date)" % text) from None
+    days = links_window_days(env)
+    if start > now or now - start > days * 86400.0:
+        raise work.WorkError("--since must be a past instant within %d days (%s)"
+                             % (days, LINKS_MAX_ENV))
+    return start
+
+
+def parse_ids(text) -> list[int]:
+    try:
+        ids = sorted({int(part) for part in (text or "").replace(",", " ").split()})
+    except ValueError:
+        raise work.WorkError("--ids takes lot numbers: 12,34,56") from None
+    if not ids:
+        raise work.WorkError("--ids needs at least one lot")
+    if len(ids) > MAX_LINK_IDS:
+        raise work.WorkError("--ids reads at most %d lots" % MAX_LINK_IDS)
+    for item_id in ids:
+        _id(item_id)
+    return ids
+
+
+def _lots_with_links(db, rows):
     found = links(db, [int(r["id"]) for r in rows])
-    return {"project": project,
-            "lots": [{"id": int(r["id"]), "state": r["state"],
-                      "links": found.get(int(r["id"]), [])}
-                     for r in sorted(rows, key=lambda r: int(r["id"]))]}
+    return [{"id": int(r["id"]), "state": r["state"], "links": found.get(int(r["id"]), [])}
+            for r in sorted(rows, key=lambda r: int(r["id"]))]
+
+
+def project_links(db, project, *, closed_since_ts=None):
+    """#6043 : les liens typés des lots ouverts d'un projet, en une lecture
+    bornée, pour un exécutant externe. #9678 : avec `closed_since_ts`, aussi
+    ses lots fusionnés, promus ou fermés depuis cet instant."""
+    rows = storage.of(db).work_dependencies.link_lots(
+        project=project, closed_since_ts=closed_since_ts)
+    out = {"project": project, "lots": _lots_with_links(db, rows)}
+    if closed_since_ts is not None:
+        out["closed_since"] = datetime.datetime.fromtimestamp(
+            closed_since_ts, datetime.timezone.utc).isoformat(timespec="seconds")
+    return out
+
+
+def ids_links(db, ids):
+    """#9678 : les liens typés des lots `ids`, quel que soit leur état ;
+    `missing` nomme les numéros sans lot."""
+    rows = storage.of(db).work_dependencies.link_lots(ids=ids)
+    known = {int(r["id"]) for r in rows}
+    return {"ids": list(ids), "lots": _lots_with_links(db, rows),
+            "missing": [i for i in ids if i not in known]}
 
 
 def run_links(db, args):
     project = (getattr(args, "project", None) or "").strip()
-    if project:
+    since = getattr(args, "since", None)
+    ids = getattr(args, "ids", None)
+    if since is not None and not project:
+        raise work.WorkError("--since goes with --project")
+    if project or ids is not None:
         if args.id is not None or args.add is not None or args.remove is not None \
                 or args.decide is not None or args.kind or args.decision:
-            raise work.WorkError("--project reads every open lot's links; no lot, no edit")
-        out = project_links(db, project)
+            raise work.WorkError("--project reads every open lot's links; no lot, no edit"
+                                 if project else "--ids reads links; no lot, no edit")
+        if project and ids is not None:
+            raise work.WorkError("--project or --ids, not both")
+        if project:
+            out = project_links(db, project, closed_since_ts=(
+                since_ts(since) if since is not None else None))
+            empty = "%s: no typed link on its %s" % (
+                project, "open or recently closed lots" if since is not None else "open lots")
+        else:
+            out = ids_links(db, parse_ids(ids))
+            empty = "no typed link on these lots"
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
@@ -206,11 +300,13 @@ def run_links(db, args):
             for row in lot["links"]:
                 print("#%d %s #%d (%s)" % (lot["id"], row["label"], row["lot"], row["state"]))
                 shown += 1
+        for missing in out.get("missing", ()):
+            print("lot #%d: not found" % missing)
         if not shown:
-            print("%s: no typed link on its open lots" % project)
+            print(empty)
         return 0
     if args.id is None:
-        raise work.WorkError("work links needs a lot, or --project P")
+        raise work.WorkError("work links needs a lot, or --project P, or --ids")
     _id(args.id)
     if work.get(db, args.id) is None:
         raise work.WorkError("lot #%d not found" % args.id)
@@ -243,6 +339,48 @@ def run_links(db, args):
     if not rows:
         print("lot #%d: no typed links" % args.id)
     return 0
+
+
+def links_parser():
+    """#9678 : le parseur de `work links` seul, même aide que dans le parseur
+    complet (`mesh_cli.build_parser`)."""
+    from .deprecated import HiddenAliasParser
+    work_sub = HiddenAliasParser(prog="agent-mesh work").add_subparsers(dest="work_command")
+    return add_links_parser(work_sub, None)
+
+
+def links_main(argv) -> int:
+    """#9678 (manaty/ameesh#6873) : `ameesh work links` par un chemin étroit.
+
+    Un miroir externe lit les liens un lot par processus : ni mesh_cli (ses
+    imports) ni son parseur complet (~1 100 options) ne sont chargés. Mêmes
+    sorties, mêmes erreurs que `mesh_cli.cmd_work` ; l'acteur n'est résolu
+    que pour une modification (une lecture ne journalise rien)."""
+    import sys
+    from . import authority, config as config_mod, db as db_mod
+    args = links_parser().parse_args(argv)
+    args.work_command = "links"
+    cfg = config_mod.load()
+    try:
+        db = db_mod.open_db(cfg)
+        try:
+            if args.add is not None or args.remove is not None or args.decide is not None:
+                args.actor, warning = work.resolve_actor(cfg, db, args.actor)
+                if warning:
+                    print("warning: %s" % warning, file=sys.stderr)
+            return run_links(db, args)
+        finally:
+            db.close()
+    except db_mod.SchemaMissing as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+    except db_mod.Unavailable as exc:
+        print("error: database unreachable: %s" % exc, file=sys.stderr)
+        return 1
+    except (db_mod.DbError, authority.AuthorityError, work.WorkError, ValueError,
+            FileNotFoundError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
 
 
 # --------------------------------------------------------------------------

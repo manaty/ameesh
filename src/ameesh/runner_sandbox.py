@@ -7,6 +7,7 @@ sandbox block returns to the existing runner before any turn is opened.
 from __future__ import annotations
 
 import json
+import http.client
 import logging
 import math
 import os
@@ -65,6 +66,32 @@ def credentials(worker, row):
             or url.password or url.query or url.fragment):
         raise s1.Refusal('profile-refused')
     return value
+
+
+def admit_relay(material):
+    """Ask the relay to bind this turn; never follow redirects with its bearer."""
+    try:
+        relay.check_upstream(material.base_url)
+        parts = urlsplit(material.base_url)
+        connection = (http.client.HTTPSConnection if parts.scheme == 'https'
+                      else http.client.HTTPConnection)(parts.hostname, parts.port, timeout=30)
+        try:
+            path = parts.path.rstrip('/') + '/sandbox/admit'
+            connection.request('POST', path, body=b'{}', headers={
+                'Authorization': 'Bearer ' + material.token,
+                'Content-Type': 'application/json', 'Accept': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(4097)
+            if response.status != 200 or len(raw) > 4096:
+                raise ValueError('relay admission refused')
+            result = json.loads(raw)
+            if result != {'route': 'sandbox/v1', 'protocol': 'responses'}:
+                raise ValueError('unexpected relay admission')
+            return material.base_url.rstrip('/') + '/sandbox/v1'
+        finally:
+            connection.close()
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        raise s1.Refusal('profile-refused') from None
 
 
 def _pinned_canon(worker, matches=None):
@@ -274,7 +301,7 @@ def run(worker, spec, selected):
         if not claim.begun and not registry.begin_turn(
                 worker.db, worker.name, worker.runner.runner_id, worker.epoch, 'sandbox turn'):
             return False
-        if not worker._compta_marque(0, 'sandbox', worker.agent.get('model'),
+        if not worker._compta_marque(0, 'sandbox', admitted.model,
                                      work_item_id=spec.get('lot'), turn_id=turn_id):
             raise s1.Refusal('missing')
         marker = worker._compta_travail
@@ -284,7 +311,7 @@ def run(worker, spec, selected):
             kind=spec.get('kind') or 'mail', started_ts=time.time(), session=None,
             work_item_id=spec.get('lot'), lease_owner=worker.runner.runner_id,
             lease_epoch=worker.epoch, lease_expires_ts=worker.lease_deadline,
-            requests=requests, harness=worker.agent['harness'], model=worker.agent.get('model'),
+            requests=requests, harness=worker.agent['harness'], model=admitted.model,
             budget_usd=worker.agent.get('budget_usd'), spent_usd=worker.agent.get('spent_usd'),
             spend_key=spend_key, marker=marker, reservation=None)
         turn_context.write(worker.state_dir, document, secrets=turn_context.environment_secrets())
@@ -307,11 +334,18 @@ def run(worker, spec, selected):
         document['accounting']['reservation'] = turn_context._reservation(reservation)
         turn_context.write(worker.state_dir, document, secrets=turn_context.environment_secrets())
         material = credentials(worker, row)
+        persisted = adapter.snapshot()
+        relay_base = material.base_url
+        if persisted['limits'].get('relay_admission') is True:
+            relay_base = admit_relay(material)
         job_input = dict(schema='ameesh-sandbox-job/1', turn_id=turn_id, epoch=worker.epoch,
                          owner=worker.runner.runner_id, deadline_ts=_deadline(row['deadline_ts']),
                          image_digest=admitted.image_digest,
                          scope=row['scope'], scope_digest=row['scope_digest'], limits=admitted.limits,
-                         source=executable_source, prompt=spec['prompt'], relay_url=material.base_url)
+                         source=executable_source, prompt=spec['prompt'], relay_url=relay_base,
+                         model=persisted['limits']['model'])
+        if persisted['limits'].get('relay_admission') is True:
+            job_input['relay_protocol'] = 'responses'
         job = JobSpec(JobIdentity(turn_id, worker.name, worker.epoch, host.title,
                                   admitted.profile, admitted.namespace), admitted.image,
                       admitted.active_deadline_seconds, admitted.ttl_seconds_after_finished)

@@ -4,6 +4,7 @@ import base64
 import dataclasses
 import http.server
 import json
+import os
 import shutil
 from pathlib import Path
 import ssl
@@ -200,6 +201,24 @@ class KubernetesTest(unittest.TestCase):
         self.assertFalse(self.provider.delete(job.namespace, job.name))
         with self.assertRaises(JobNotFound):
             self.provider.logs(job.namespace, job.name)
+
+    def test_native_codex_credentials_are_not_in_job_environment_or_mounts(self):
+        native_home = '/private/holder-codex'
+        native_marker = 'native-token-sentinel'
+        with mock.patch.dict(os.environ, {'CODEX_HOME': native_home,
+                                          'OPENAI_API_KEY': native_marker}):
+            job = self.create()
+        pod = self.server.state['jobs'][job.name]['spec']['template']['spec']
+        container = pod['containers'][0]
+        self.assertNotIn('env', container)
+        self.assertNotIn('envFrom', container)
+        self.assertEqual({v['name'] for v in pod['volumes']}, {'turn-secret', 'scratch'})
+        self.assertEqual({v['name'] for v in container['volumeMounts']}, {'turn-secret', 'scratch'})
+        encoded = json.dumps(pod)
+        self.assertNotIn(native_home, encoded)
+        self.assertNotIn(native_marker, encoded)
+        secret = self.server.state['secrets'][job.name]
+        self.assertEqual(set(secret['data']), {'prompt', 'relay_token'})
 
     def test_replayed_create_and_uid_fence(self):
         job = self.create()

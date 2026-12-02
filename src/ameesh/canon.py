@@ -1042,9 +1042,13 @@ class SandboxProfile:
     limits: SandboxLimits
     #: enveloppe de tranche (ligne posée par un humain, §8) ; None = aucune
     tranche: str | None = None
+    relay_tiers: list[str] | None = None
 
     def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
+        value = dataclasses.asdict(self)
+        if self.relay_tiers is None:
+            value.pop('relay_tiers')
+        return value
 
 
 @dataclass
@@ -1080,6 +1084,7 @@ class SandboxPlacement:
     max_concurrent_jobs: int
     admitted_ref: str
     job: SandboxJob
+    relay_tiers: list[str] | None = None
 
     @property
     def image_digest(self) -> str:
@@ -1087,12 +1092,15 @@ class SandboxPlacement:
         return self.image.rsplit("@", 1)[-1]
 
     def to_dict(self) -> dict:
-        return {"provider": self.provider, "kubeconfig": self.kubeconfig,
+        value = {"provider": self.provider, "kubeconfig": self.kubeconfig,
                 "namespace": self.namespace, "image": self.image,
                 "allowed_profiles": list(self.allowed_profiles),
                 "max_concurrent_jobs": self.max_concurrent_jobs,
                 "admitted_ref": self.admitted_ref,
                 "job": self.job.to_dict()}
+        if self.relay_tiers is not None:
+            value['relay_tiers'] = list(self.relay_tiers)
+        return value
 
 
 #: #7694 : les deux formes d'hôte pod (design 7633 §7.1). `pod` est un hôte
@@ -2437,6 +2445,15 @@ def sandbox_limits_problems(limits: SandboxLimits) -> list[str]:
     return out
 
 
+def sandbox_relay_tiers_problem(value, path: str) -> str | None:
+    if value is not None and (not isinstance(value, list)
+            or any(not isinstance(tier, str) or tier not in ('plan', 'deepseek', 'api')
+                   for tier in value)
+            or len(set(value)) != len(value)):
+        return '`%s`: ordered list of distinct plan, deepseek, api tiers expected' % path
+    return None
+
+
 def sandbox_profile_problems(profile: SandboxProfile) -> list[str]:
     """Raisons pour lesquelles un profil de relecteur est refusé (§6).
 
@@ -2445,6 +2462,9 @@ def sandbox_profile_problems(profile: SandboxProfile) -> list[str]:
     réglages, elles sont la borne.
     """
     out: list[str] = []
+    problem = sandbox_relay_tiers_problem(profile.relay_tiers, 'sandbox.relay_tiers')
+    if problem:
+        out.append(problem)
     if not profile.profile or not SANDBOX_PROFILE_RE.match(profile.profile):
         out.append("`sandbox.profile`: non-empty lowercase name expected (letters, "
                    "digits, `.`, `_`, `-`, 64 characters at most)")
@@ -2504,6 +2524,9 @@ def sandbox_placement_problems(placement: SandboxPlacement,
                                *, max_agents: int | None = None) -> list[str]:
     """Raisons pour lesquelles un placement de Job est refusé (§6)."""
     out: list[str] = []
+    problem = sandbox_relay_tiers_problem(placement.relay_tiers, 'policy.sandbox.relay_tiers')
+    if problem:
+        out.append(problem)
     if placement.provider not in SANDBOX_PROVIDERS:
         out.append("`policy.sandbox.provider`: %s expected, not %r"
                    % (" or ".join(SANDBOX_PROVIDERS), placement.provider))
@@ -4994,7 +5017,7 @@ class _Loader:
             return None
         for key in sorted(set(map(str, raw)) - {"profile", "admitted_ref", "status",
                                                 "tranche", "credential", "session",
-                                                "capabilities", "limits"}):
+                                                "capabilities", "limits", "relay_tiers"}):
             self.add("agent-sandbox-unknown", WARNING,
                      "`sandbox.%s`: unknown key (ignored)" % key, **where, **subject)
         capabilities = {name: False for name in SANDBOX_CAPABILITIES}
@@ -5029,6 +5052,7 @@ class _Loader:
             session=(_text(raw.get("session")) or "").strip().lower(),
             capabilities=capabilities,
             limits=limits,
+            relay_tiers=raw.get('relay_tiers'),
         )
         for problem in sandbox_profile_problems(profile):
             self.add("agent-sandbox-invalid", ERROR, problem, **where, **subject)
@@ -5538,7 +5562,7 @@ class _Loader:
         for key in sorted(set(map(str, sandbox)) - {"provider", "kubeconfig", "namespace",
                                                     "image", "allowed_profiles",
                                                     "max_concurrent_jobs", "admitted_ref",
-                                                    "job"}):
+                                                    "job", "relay_tiers"}):
             self.add("host-sandbox-unknown", WARNING,
                      "`policy.sandbox.%s`: unknown key (ignored)" % key,
                      **where, **subject)
@@ -5574,6 +5598,7 @@ class _Loader:
             max_concurrent_jobs=max_jobs,
             admitted_ref=admitted_ref,
             job=job,
+            relay_tiers=sandbox.get('relay_tiers'),
         )
         for problem in sandbox_placement_problems(placement, max_agents=policy.max_agents):
             self.add("host-sandbox-invalid", ERROR, problem, **where, **subject)

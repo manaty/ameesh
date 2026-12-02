@@ -7,7 +7,7 @@ ceux que `.dockerignore` n'exclut pas. Un `COPY` qui pointe un chemin exclu
 échoue (« not found ») ; un fichier de `[tool.setuptools.data-files]` absent de
 l'étage qui construit la roue fait échouer `pip wheel .`. Les deux sont déjà
 arrivés sur un checkout propre d'un tag de release (#6877), et le second
-menaçait aussi l'image exécuteur (#9681).
+menaçait aussi les images exécuteur (#9681) et d'approbation (#9688).
 
 Cette garde lit un fichier de construction, `.dockerignore` et
 `pyproject.toml`, puis :
@@ -19,9 +19,10 @@ Cette garde lit un fichier de construction, `.dockerignore` et
   soit présent, au même chemin relatif, dans cet étage.
 
 Sans `--dockerfile`, elle vérifie les fichiers de construction publiés :
-`Dockerfile` (image du runner) et `deploy/executor-image/Containerfile`
-(image exécuteur). Aucune dépendance hors bibliothèque standard (Python 3.9
-comme la roue).
+`Dockerfile` (image du runner), `deploy/executor-image/Containerfile`
+(image exécuteur) et `deploy/approve-image/Containerfile` (image
+d'approbation). Aucune dépendance hors bibliothèque standard (Python 3.9 comme
+la roue).
 
     python3 scripts/garde-dockerfile.py [--repo RACINE] [--dockerfile FICHIER]
 
@@ -49,11 +50,13 @@ HORS_CONTEXTE = frozenset({".git"})
 COPIER = frozenset({"COPY", "ADD"})
 
 #: Fichiers de construction publiés, vérifiés quand `--dockerfile` est absent.
-#: L'image du runner et celle de l'exécuteur construisent toutes deux la roue :
-#: un data-file absent de leur étage build casse la publication (#9679, #9681).
+#: Les images du runner, de l'exécuteur et d'approbation construisent toutes la
+#: roue : un data-file absent de leur étage build casse la publication
+#: (#9679, #9681, #9688).
 FICHIERS_CONSTRUCTION = (
     "Dockerfile",
     "deploy/executor-image/Containerfile",
+    "deploy/approve-image/Containerfile",
 )
 
 
@@ -416,7 +419,7 @@ def verifier(repo: Path, dockerfile: Path) -> list:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Garde du contexte de construction des images (#9679, #9681)")
+        description="Garde du contexte de construction des images (#9679, #9681, #9688)")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent,
                         help="racine du dépôt (défaut : le dépôt de ce script)")
     parser.add_argument("--dockerfile", type=Path, default=None,

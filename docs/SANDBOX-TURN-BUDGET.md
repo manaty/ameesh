@@ -47,6 +47,11 @@ retry-family attempt and both reservations together. The S4 supervisor must use
 this boundary before creating a Job. This tranche implementation does not
 activate the supervisor or create Jobs.
 
+The sandbox model comes from the Agent card at the admitted canon revision and
+is stored with its source in the immutable S2 snapshot. A missing model refuses
+admission. Registry overrides such as `ameesh set model=` do not change sandbox
+turns; update the Agent card and synchronize canon instead.
+
 S1 completion/cancellation receives `turn_admission.sandbox_settle` as its
 `(tx, admission, outcome)` callback. It commits the receipt, turn close and both
 settlements in the caller's transaction. A sandbox result's reported cost is
@@ -70,6 +75,24 @@ holding the live sandbox turn is fenced (concurrent sandbox turns on one agent
 are not: unique live index). A previously admitted sandbox agent refuses local
 fallback when its canon cannot be read; the admission trace survives a runner
 restart. These paths do not activate any sandbox card.
+
+When a sandbox profile declares relay tiers, the runner requests relay
+admission after the turn is durable and before starting the Job. The Job input
+then contains `relay_protocol: responses`, the relay's `relay_url` ending in
+`/sandbox/v1`, and the admitted `model`. The separate `relay_token` Secret is
+the turn bearer, not a plan login or API key. A Codex image configures its
+Responses provider with that URL and passes the bearer through an environment
+variable; the image must not select a tier or receive upstream credentials.
+The relay binds each request to the admitted model and the previously selected
+tier. An eligible plan failure before the first response byte can switch to
+the authorized API tier; the persisted switch and request marker fence
+concurrent requests. After a response starts the tier cannot change.
+
+Plan admissions serialize per responsible and count live selections per seat.
+The Account card `max_concurrent` sets the limit (default 1; 0 disables it);
+a terminal turn, expired turn deadline, expired or replaced agent lease, or
+fallback to API releases the seat. The Codex Job image and a real builder
+`codex exec` proof are delivered separately in #9666.
 
 A closed turn cannot authenticate its bearer any more: the stored digest is
 only a proof of issuance. The runner's daily housekeeping deletes the digests
