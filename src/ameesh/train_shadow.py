@@ -304,7 +304,9 @@ class Passage:
             migrations=_ShadowMigrations())
         base = repository.target(self.project.target)
         history = train_history.Recorded(db, repository.clone.path,
-                                         provider=self.provider, review_rules=rules)
+                                         provider=self.provider, review_rules=rules,
+                                         sync=lambda base: repository.main_sync(
+                                             self.project.target, base))
         requirement = train_policy.Compiled(rules)
         admissions = train_admissions.Admissions(db, self.project, history,
                                                  policy=requirement)

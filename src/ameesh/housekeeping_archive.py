@@ -47,6 +47,7 @@ import stat
 import subprocess
 import tarfile
 import time
+from datetime import datetime, timezone
 
 #: directory of the archives, under the managed directory of the state
 ARCHIVE_DIR = "worktree-archives"
@@ -72,6 +73,123 @@ GIT_TIMEOUT = 60.0
 
 class ArchiveRefused(Exception):
     """The worktree cannot be archived whole: it is kept (the message says why)."""
+
+
+def require_offsite_commits(path: str, head: str) -> None:
+    """Require verified off-host preservation before deleting unpushed commits.
+
+    No destination is configured yet: callers must keep the worktree. A
+    future backend must refuse an unreadable head and verify the exact head at
+    an approved private destination before returning; a local bundle is not
+    such proof.
+    """
+    raise ArchiveRefused("off-host commit archive destination not configured")
+
+
+def head_on_origin(path: str, head: str, *, timeout: float = 10.0) -> bool:
+    """Prove HEAD is reachable from a live origin branch, not a stale local ref."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head or ""):
+        return False
+    deadline = time.monotonic() + max(0.0, timeout)
+    def read_git(*args):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ArchiveRefused("origin proof budget exhausted")
+        return _git(path, *args, timeout=min(3.0, left))
+    try:
+        url = read_git("remote", "get-url", "origin").stdout.decode("utf-8", "strict").strip()
+        if not re.fullmatch(r"(?:https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", url):
+            return False
+        raw = read_git("ls-remote", "--heads", "origin").stdout.decode("ascii", "strict")
+        refs = raw.splitlines()
+        if len(refs) > 5000:
+            return False
+        for line in refs:
+            parts = line.split("\t")
+            if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+                return False
+            remote_head = parts[0]
+            if remote_head == head:
+                return True
+            try:
+                read_git("merge-base", "--is-ancestor", head, remote_head)
+            except ArchiveRefused:
+                continue
+            return True
+    except (OSError, ValueError, UnicodeError, ArchiveRefused):
+        pass
+    return False
+
+
+def archive_private_origin(path: str, head: str, host: str, agent: str) -> dict:
+    """Push and verify a commit archive on a positively identified private GitHub repo.
+
+    Call only after all removal eligibility checks, never in a dry run. Refuse
+    uncertainty, including URL rewrites that could send a push elsewhere.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head or ""):
+        raise ArchiveRefused("unreadable archive HEAD")
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]+", x or "") for x in (host, agent)):
+        raise ArchiveRefused("archive host or agent is unknown or unsafe")
+    def output(*args):
+        return _git(path, *args).stdout.decode("utf-8", "strict").strip()
+    try:
+        fetch_url = output("remote", "get-url", "origin")
+        push_url = output("remote", "get-url", "--push", "--all", "origin")
+        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", fetch_url)
+        if not match or push_url != fetch_url:
+            raise ArchiveRefused("origin is not an unambiguous GitHub push destination")
+        repo = "/".join(match.groups())
+        proc = subprocess.run(["gh", "api", "--hostname", "github.com", "repos/" + repo], capture_output=True,
+                              timeout=GIT_TIMEOUT, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+        if proc.returncode or json.loads(proc.stdout).get("private") is not True:
+            raise ArchiveRefused("origin privacy is public or unreadable")
+        current = output("rev-parse", "--verify", "HEAD")
+        if current != head:
+            raise ArchiveRefused("HEAD changed before archive")
+        # Shared branch refs survive removal of a linked worktree. Only its
+        # private refs disappear with it; a standalone repository loses all
+        # refs and therefore requires the stronger whole-repository check.
+        gitdir = output("rev-parse", "--path-format=absolute", "--git-dir")
+        common = output("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if os.path.realpath(gitdir) == os.path.realpath(common):
+            commits = output("rev-list", "--all", "--not", "--remotes").splitlines()
+        else:
+            commits = []
+            for namespace in ("worktree", "bisect", "rewritten"):
+                directory = os.path.join(gitdir, "refs", namespace)
+                if os.path.islink(directory):
+                    raise ArchiveRefused("private ref directory is a symlink")
+                if not os.path.lexists(directory):
+                    continue
+                def onerror(exc):
+                    raise ArchiveRefused("private refs unreadable") from exc
+                for root, dirs, files in os.walk(directory, onerror=onerror):
+                    if any(os.path.islink(os.path.join(root, name)) for name in dirs + files):
+                        raise ArchiveRefused("private ref is a symlink")
+                    for name in files:
+                        ref = os.path.relpath(os.path.join(root, name), gitdir)
+                        commits.append(output("rev-parse", "--verify", ref + "^{commit}"))
+        for commit in commits:
+            _git(path, "merge-base", "--is-ancestor", commit, head)
+        date = datetime.now(timezone.utc).strftime("%Y%m%d")
+        ref = "refs/archive/%s/%s/%s-%s" % (host, agent, date, head[:12])
+        existing = output("ls-remote", "origin", ref).splitlines()
+        if existing and existing != [head + "\t" + ref]:
+            raise ArchiveRefused("archive ref already points to a different commit")
+        if not existing:
+            _git(path, "push", "origin", "%s:%s" % (head, ref))
+        remote = output("ls-remote", "origin", ref).splitlines()
+        if remote != [head + "\t" + ref]:
+            raise ArchiveRefused("remote archive ref does not match HEAD")
+        if output("rev-parse", "--verify", "HEAD") != head:
+            raise ArchiveRefused("HEAD changed during archive")
+        return {"repository": repo, "ref": ref, "sha": head,
+                "timestamp": datetime.now(timezone.utc).isoformat(), "verified": True}
+    except ArchiveRefused:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError) as exc:
+        raise ArchiveRefused("origin archive verification failed (%s)" % exc) from exc
 
 
 def root_of(state_dir: str, managed_dir: str) -> str:

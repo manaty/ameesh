@@ -73,6 +73,20 @@ class DiscoveryTest(PgTestCase):
     def discover(self, dry_run=False):
         return discovery.discover(self.db, "pc", self.agents, (self.root,), dry_run=dry_run)
 
+    def test_adopts_named_linked_worktree_of_another_repository(self):
+        other_base = os.path.join(self.tmp, "other")
+        os.mkdir(other_base)
+        other = _repo(other_base)
+        path = os.path.join(self.root, "a1-scratch")
+        _git("worktree", "add", "-q", path, "-b", "scratch", cwd=other)
+        report = self.discover()
+        self.assertIn(path, [line["path"] for line in report["entries"]
+                             if line["action"] == "registered"])
+        row, = [row for row in self.store.worktrees("pc") if row["path"] == path]
+        self.assertEqual(row["agent"], "a1")
+        self.assertIsNone(row["lot"])
+        self.assertTrue(hk.same_repository(path, row["repo"]))
+
     def test_dry_run_lists_lost_worktrees_and_plain_dirs_without_writing(self):
         linked = self.linked("a1-review", "review/topic")
         clone = os.path.join(self.root, "clone")
@@ -89,19 +103,22 @@ class DiscoveryTest(PgTestCase):
         report = self.discover(dry_run=True)
         plan = {row["path"]: row for row in report["plan"]}
         self.assertEqual(plan[linked]["action"], "register")
+        self.assertTrue(plan[linked]["data"]["git_complete"])
+        self.assertEqual(plan[linked]["data"]["branch"], "review/topic")
+        self.assertIsNotNone(plan[linked]["modified_ts"])
         for path in (plain, marker_link):
             self.assertEqual(plan[path]["action"], "garde")
         # #2743: ad-hoc clones belong to `housekeeping_clones`, never to this
         # discovery (no duplicate report).
         self.assertNotIn(clone, plan)
-        self.assertNotIn(os.path.join(self.root, "symlink"), plan)
+        self.assertIn("non-regular", plan[os.path.join(self.root, "symlink")]["detail"])
         self.assertEqual(report["entries"], [])
         self.assertEqual(self.store.worktrees("pc"), [])
         self.assertEqual(self.store.recent("pc", 3600), [])
 
         applied = self.discover()
         self.assertEqual([row["path"] for row in self.store.worktrees("pc")], [linked])
-        self.assertEqual(sum(row["action"] == "signaled" for row in applied["entries"]), 2)
+        self.assertEqual(sum(row["action"] == "signaled" for row in applied["entries"]), 3)
         self.assertTrue(all(os.path.isdir(path) for path in (linked, clone, plain, outside)))
         self.assertFalse(any(row["action"] == "registered" for row in self.discover()["entries"]))
 
@@ -149,10 +166,13 @@ class DiscoveryTest(PgTestCase):
         _entries, plan = hk._worktree_pass(self.db, "pc", dry_run=False,
             protected={self.main}, now=created + hk.WORKTREE_MIN_AGE_S + 1)
         self.assertTrue(os.path.isdir(clean))  # orphan grace is 24 h
-        _entries, plan = hk._worktree_pass(self.db, "pc", dry_run=False,
-            protected={self.main}, now=created + hk.ORPHAN_WORKTREE_IDLE_S + 60,
-            artifacts=(), lock_path=os.path.join(self.tmp, "cleanup.lock"),
-            journal_path=os.path.join(self.tmp, "cleanup.journal"))
+        # This fixture uses a local origin; live-origin proof only accepts a
+        # GitHub URL and is exercised independently by the archive tests.
+        with mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=True):
+            _entries, plan = hk._worktree_pass(self.db, "pc", dry_run=False,
+                protected={self.main}, now=created + hk.ORPHAN_WORKTREE_IDLE_S + 60,
+                artifacts=(), lock_path=os.path.join(self.tmp, "cleanup.lock"),
+                journal_path=os.path.join(self.tmp, "cleanup.journal"))
         self.assertFalse(os.path.exists(clean))
         self.assertTrue(os.path.isdir(unpushed))
         self.assertIn("topic-clean", _git("branch", "--list", "topic-clean", cwd=self.main))
@@ -169,7 +189,11 @@ class DiscoveryTest(PgTestCase):
         registry.upsert(self.db, "remote", harness="claude", host="other-host", cwd=remote_main)
         cfg = _Cfg(os.path.join(self.tmp, "cleanup-state"))
         policy = hk.Policy(worktree_roots=(self.root,), artifacts=(), deps=False)
-        hk.run_pass(cfg, self.db, policy, host="pc", actor="test", artifact_scan=False)
+        scratch = os.path.join(self.root, "scratch-not-registered")
+        os.mkdir(scratch)
+        quick = hk.run_pass(cfg, self.db, policy, host="pc", actor="test", artifact_scan=False)
+        self.assertTrue(any(row["path"] == scratch and row["action"] == "garde"
+                            for row in quick["plan"]))
         self.assertEqual(self.store.worktrees("pc"), [])
         report = hk.run_pass(cfg, self.db, policy, host="pc", actor="test", artifact_scan=True)
         self.assertEqual([row["path"] for row in self.store.worktrees("pc")], [local])

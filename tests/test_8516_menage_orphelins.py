@@ -38,6 +38,10 @@ class OrphelinsArchiveTest(PgTestCase):
         os.makedirs(os.path.join(self.tmp, "system-tmp"), exist_ok=True)
         _pose_system_tmp(self, os.path.join(self.tmp, "system-tmp"))
         _sans_processus(self)
+        # The disposable origin is local; model a verified off-host HEAD.
+        proof = mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=True)
+        proof.start()
+        self.addCleanup(proof.stop)
         self.policy = menage.Policy(dirty_worktree_after=AFTER,
                                     dirty_archive_retention=RETENTION)
         self.archives = os.path.join(self.state, ".menage", "worktree-archives")
@@ -103,7 +107,8 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertEqual(storage.of(self.db).housekeeping.worktrees("pc")[0]["status"],
                          "removed")
 
-    def test_orphelin_non_pousse_bundle_puis_retrait(self):
+    @mock.patch("ameesh.housekeeping_archive.archive_private_origin", return_value={"verified": True})
+    def test_orphelin_non_pousse_bundle_puis_retrait(self, _offsite_proof):
         """Un orphelin dont le seul travail est un commit non poussé part dans
         `HEAD.bundle` avant le retrait."""
         main = _repo(self.tmp)
@@ -138,44 +143,19 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
 
-    def test_orphelin_git_illisible_archive_opaque(self):
-        """#8516 : un `.git` dont le répertoire administratif a disparu ne
-        répond plus. L'arbre entier (fichier suivi modifié + fichier non
-        suivi) part dans `tree.tar.gz`, puis le worktree est retiré."""
+    def test_orphelin_git_illisible_reste_garde(self):
+        """An unreadable HEAD cannot prove preservation of its commits."""
         main = _repo(self.tmp)
         wt = self._suivi(main, "orphelin-casse", branch="brouillon-casse")
         _write_text(os.path.join(wt, "suivi.txt"), text="modifié\n")
-        _write_text(os.path.join(wt, "notes", "brouillon.md"), text="non suivi\n")
-        gitdir = os.path.join(main, ".git", "worktrees", "orphelin-casse")
-        self.assertTrue(os.path.isdir(gitdir))
-        shutil.rmtree(gitdir)          # pointeur `.git` cassé, arbre intact
+        shutil.rmtree(os.path.join(main, ".git", "worktrees", "orphelin-casse"))
         now = time.time() + LATER
         _age_tree(wt, LATER - 3600)
-
-        essai = self._pass(now, dry_run=True)
-        self.assertEqual(self._plan(essai)[wt]["action"], "archivage")
-        self.assertIn("opaque", self._plan(essai)[wt]["detail"])
-
-        report = self._pass(now)
-        self.assertEqual(self._plan(report)[wt]["action"], "retrait")
-        self.assertFalse(os.path.exists(wt))
-        archived, = [e for e in report["entries"] if e["action"] == "archived"]
-        self.assertEqual(archived["data"]["mode"], "opaque")
-        folder = archived["data"]["archive"]
-        with open(os.path.join(folder, "manifest.json")) as fh:
-            manifest = json.load(fh)
-        self.assertEqual(manifest["schema"], "ameesh-worktree-archive/2")
-        self.assertEqual(manifest["mode"], "opaque")
-        self.assertIn("suivi.txt", manifest["files"])
-        self.assertIn("notes/brouillon.md", manifest["files"])
-        with tarfile.open(os.path.join(folder, "tree.tar.gz")) as tar:
-            names = sorted(m.name for m in tar.getmembers())
-            self.assertIn("suivi.txt", names)
-            self.assertIn("notes/brouillon.md", names)
-            self.assertEqual(tar.extractfile("notes/brouillon.md").read(),
-                             b"non suivi\n")
-            self.assertEqual(tar.extractfile("suivi.txt").read(),
-                             b"modifi\xc3\xa9\n")
+        for dry_run in (True, False):
+            report = self._pass(now, dry_run=dry_run)
+            self.assertEqual(self._plan(report)[wt]["action"], "garde")
+            self.assertIn("unreadable HEAD", self._plan(report)[wt]["detail"])
+            self.assertTrue(os.path.isdir(wt))
 
     def test_travail_illisible_mais_git_lisible_reste_garde(self):
         """Une branche illisible sur un état Git lisible reste un doute : le
@@ -217,7 +197,8 @@ class OrphelinsArchiveTest(PgTestCase):
         self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))
 
-    def test_git_imbrique_refuse_l_archive_opaque(self):
+    @mock.patch("ameesh.housekeeping_archive.require_offsite_commits", return_value=None)
+    def test_git_imbrique_refuse_l_archive_opaque(self, _offsite_proof):
         """B impl-11 : un dépôt autonome imbriqué garde ses objets et ses
         commits non poussés dans son `.git` ; l'archive opaque de ses seuls
         fichiers ne les restaurerait pas. Le retrait est refusé, le worktree
@@ -237,7 +218,7 @@ class OrphelinsArchiveTest(PgTestCase):
 
         report = self._pass(now)
         self.assertEqual(self._plan(report)[wt]["action"], "garde")
-        self.assertIn("nested git repository", self._plan(report)[wt]["detail"])
+        self.assertIn("unreadable HEAD", self._plan(report)[wt]["detail"])
         self.assertTrue(os.path.isdir(wt))
         self.assertTrue(os.path.isdir(os.path.join(nested, ".git")))
         self.assertFalse(os.path.exists(self.archives) and os.listdir(self.archives))

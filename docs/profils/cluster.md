@@ -110,10 +110,14 @@ None of this is done by an agent or by the repository: creating the
 registry, the database, the Secrets and applying the manifests are operator
 acts (and any expense is a `costly` action, decision 0011).
 
-1. **Image.** `docker build -t <registry>/ameesh-runner:<version> .`, with
+1. **Image.** `docker build -t <registry>/ameesh-runner:<version> .` from a
+   clean checkout, with
    `--build-arg HARNESS_NPM=<package@version>` for a harness distributed via
    npm, or a derived image (`FROM` + `COPY` of the binary) for another one
-   (header of the [`Dockerfile`](../../Dockerfile)). Pushed to **your**
+   (header of the [`Dockerfile`](../../Dockerfile)). The same root `Dockerfile`
+   is built by the `image runner` workflow on every published release (#9679)
+   — it checks the context against `.dockerignore` and `pyproject.toml`
+   data-files, and does not publish. Pushed to **your**
    registry; report the name in `images:` of `kustomization.yaml`.
 2. **Database.** A durable Postgres (managed service, or dedicated instance
    with volume and backups). A role for ameesh, owner of its schema

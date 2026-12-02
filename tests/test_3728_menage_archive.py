@@ -44,6 +44,10 @@ def _touch(top: str, moment: float) -> None:
 class _ArchiveRepo(_Repo):
     def setUp(self) -> None:
         super().setUp()
+        # The disposable origin is local; model a verified off-host HEAD.
+        proof = mock.patch.object(ha, "head_on_origin", return_value=True)
+        proof.start()
+        self.addCleanup(proof.stop)
         self.archives = os.path.join(self.base, "state", ".menage", ha.ARCHIVE_DIR)
 
     def row(self, path, lot="7"):
@@ -82,6 +86,22 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
         _write(os.path.join(wt, "node_modules", "a.js"))              # build output
         _write(os.path.join(wt, "__pycache__", "m.pyc"))              # cache
         return wt
+
+    def test_change_during_archive_keeps_worktree(self):
+        wt = self.dirty("lot-7")
+        original = ha.archive
+
+        def archive_then_change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            changed = os.path.join(wt, "notes", "todo.md")
+            _write(changed, text="changed after archive\n")
+            os.utime(changed, (time.time() + LATER, time.time() + LATER))
+            return result
+
+        with mock.patch.object(ha, "archive", side_effect=archive_then_change):
+            _store, _entries, plan = self.run_pass(wt, {7: "merged"})
+        self.assertTrue(os.path.isdir(wt))
+        self.assertIn("changed during archive", plan[0]["detail"])
 
     def test_merged_dirty_worktree_archived_then_removed(self):
         wt = self.dirty("lot-7")
@@ -136,7 +156,19 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
             self.assertTrue(os.path.isdir(wt))
         self.assertFalse(os.path.exists(self.archives))
 
-    def test_unpushed_commits_archived_with_the_policy_kept_without(self):
+    def test_unpushed_commit_is_kept_until_offsite_backup_is_verified(self):
+        wt = self.dirty("lot-9642")
+        _write(os.path.join(wt, "local.txt"))
+        _git("add", "local.txt", cwd=wt)
+        _git("commit", "-q", "-m", "unpublished", cwd=wt)
+        _store, entries, plan = self.run_pass(wt, {9642: "merged"})
+        self.assertEqual(plan[0]["action"], "garde")
+        self.assertIn("origin is not an unambiguous GitHub push destination", plan[0]["detail"])
+        self.assertTrue(os.path.isdir(wt))
+        self.assertFalse(any(row["action"] == "archived" for row in entries))
+
+    @mock.patch("ameesh.housekeeping_archive.archive_private_origin", return_value={"verified": True})
+    def test_unpushed_commits_archived_with_the_policy_kept_without(self, _offsite_proof):
         """#4442 : la politique déclarée couvre aussi les commits absents de
         la forge (`HEAD.bundle`) ; sans elle, le worktree reste gardé."""
         wt = self.dirty("lot-9")
@@ -146,6 +178,7 @@ class ArchiveThenRemoveTest(_ArchiveRepo):
         _store, entries, plan = self.run_pass(wt, {9: "merged"})
         self.assertEqual(plan[0]["action"], "retrait", plan)
         archived, = [e for e in entries if e["action"] == "archived"]
+        self.assertEqual(archived["data"]["offsite"], {"verified": True})
         self.assertEqual(archived["data"]["commits"], 1)
         self.assertTrue(os.path.isfile(os.path.join(
             archived["data"]["archive"], "HEAD.bundle")))

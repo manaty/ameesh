@@ -13,6 +13,7 @@ dérivation du paquet sur le banc synthétique de #5666.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -82,10 +83,10 @@ class Hote(unittest.TestCase):
             return error.pop(0) if error else None
         return error
 
-    def refresh(self, sha=None):
+    def refresh(self, sha=None, *, force=False):
         with mock.patch.object(staging_executor, "_venv_step", side_effect=self.step):
             return staging_executor.refresh_venv(
-                self.options, self.repo, "/tree", sha or self.new)
+                self.options, self.repo, "/tree", sha or self.new, force=force)
 
     def names(self):
         return ["launch" if "-m" in argv else argv[3] for argv in self.steps]
@@ -208,6 +209,97 @@ class RefreshTest(Hote):
                          "/usr/bin/python3")
 
 
+class InterpreterTest(Hote):
+    """#9685 : un Python hôte mis à jour reconstruit le venv du même commit."""
+
+    def test_forced_rebuild_qualifies_the_version_with_the_interpreter(self):
+        with mock.patch.object(staging_executor, "_interpreter_digest",
+                               return_value=("/usr/bin/python3.12", "a" * 64)):
+            result = self.refresh(self.old, force=True)
+        version = self.old[:7] + "-" + "a" * 7
+        self.assertEqual(result, {"state": "installed", "from": self.old[:7],
+                                  "to": version})
+        self.assertEqual(self.names(), ["deriver", "produire", "preparer",
+                                        "activer", "launch"])
+        manifest = self.steps[1]
+        self.assertEqual(manifest[manifest.index("--version") + 1], version)
+        activate = self.steps[3]
+        self.assertEqual(activate[activate.index("--version") + 1], version)
+        self.assertEqual(activate[activate.index("--precedent") + 1],
+                         self.old[:7])
+        self.assertEqual(self.live(), self.old[:7])
+        self.assertIn("-" + "a" * 7,
+                      os.readlink(os.path.join(self.share,
+                                               staging_executor.BASCULE_CURRENT)))
+
+    def test_a_suffixed_live_build_keeps_its_commit_and_raw_precedent(self):
+        suffixed = "venv-" + self.old[:7] + "-abcdef0"
+        os.mkdir(os.path.join(self.share, suffixed))
+        link = os.path.join(self.share, staging_executor.BASCULE_CURRENT)
+        os.unlink(link)
+        os.symlink(suffixed, link)
+        with mock.patch.object(staging_executor.sys, "prefix",
+                               str(os.path.join(self.share, suffixed))):
+            version = staging_executor.executor_venv(self.options)
+        self.assertEqual(version["running"], self.old[:7])
+        self.assertEqual(version["live"], self.old[:7])
+        self.assertEqual(version["build"], self.old[:7] + "-abcdef0")
+        with mock.patch.object(staging_executor, "_interpreter_digest",
+                               return_value=("/usr/bin/python3.12", "b" * 64)), \
+                mock.patch.object(staging_executor.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout=self.old + "\n")
+            result = self.refresh(self.old, force=True)
+        self.assertEqual(result["to"], self.old[:7] + "-" + "b" * 7)
+        activate = self.steps[3]
+        self.assertEqual(activate[activate.index("--precedent") + 1],
+                         self.old[:7] + "-abcdef0")
+
+    def test_interpreter_drift_only_for_the_live_base_symlink(self):
+        root = Path(self.root)
+        share = Path(self.share)
+        interpreter = root / "python3.12"
+        interpreter.write_bytes(b"new interpreter")
+        interpreter.chmod(0o755)
+        live = share / ("venv-" + self.old[:7])
+        (live / "bin").mkdir(parents=True, exist_ok=True)
+        python = live / "bin" / "python"
+        if os.path.lexists(python):
+            python.unlink()
+        os.symlink(interpreter, python)
+        self.options["venv_update"] = dict(
+            venv=str(share / "venv"), package=self.package, work=self.work,
+            python=str(interpreter))
+        probe = root / "probe.sh"
+        probe.write_text("#!/bin/sh\nexit 0\n")
+        pin = str(share / staging_executor.BASCULE_CURRENT
+                  / "bin" / "python")
+        self.options["expected_sha256"] = {
+            pin: "0" * 64,
+            str(probe): staging_executor._sha256(probe),
+        }
+        # Le banc vit sous le TMPDIR du harnais (dossier de groupe) : la
+        # garde de propriété a ses propres témoins, on l'isole ici.
+        with mock.patch.object(staging_executor, "path_problem",
+                               return_value=None):
+            drift = staging_executor.interpreter_drift(self.options)
+            self.assertEqual(drift["paths"], [pin])
+            self.assertEqual(drift["sha256"],
+                             staging_executor._sha256(interpreter))
+            # Un autre épinglage qui diffère n'est pas un simple changement
+            # d'interpréteur : le refus ordinaire garde la main.
+            with open(probe, "a") as handle:
+                handle.write("# modified\n")
+            self.assertEqual(
+                staging_executor.interpreter_drift(self.options), {})
+            # Un lien qui ne vise plus l'interpréteur configuré n'est pas
+            # réparé en silence non plus.
+            self.options["expected_sha256"] = {pin: "0" * 64}
+            os.unlink(python)
+            os.symlink(root / "other-python", python)
+            self.assertEqual(
+                staging_executor.interpreter_drift(self.options), {})
+
+
 class CompletedPassTest(unittest.TestCase):
     """La passe du #4880 : le venv suit une passe completed, et elle seule."""
 
@@ -263,6 +355,90 @@ class CompletedPassTest(unittest.TestCase):
         self.assertEqual(result["state"], "failed")
         refresh.assert_not_called()
         self.assertNotIn("venv_refresh", records[-1])
+
+
+class DriftTickTest(unittest.TestCase):
+    """#9685 : la dérive d'interpréteur est réparée avant les empreintes."""
+
+    def test_drift_rebuilds_and_reloads_the_repinned_config(self):
+        case = fixture.ExecutorTest(
+            "test_attested_foreign_run_allows_next_attempt")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.foreign, case.attested = [], []
+        case.cfg.canon, case.cfg.canon_ref = "", ""
+        case.options["venv_update"] = dict(
+            venv="/v", package="/p", work="/w", python="/usr/bin/python3")
+        config = Path(case.options["config_path"])
+        initial = {"/v/bin/python": "0" * 64}
+
+        def write(pins):
+            data = dict(case.options, expected_sha256=pins,
+                        config_path=str(config))
+            config.write_text(json.dumps(data))
+            config.chmod(0o600)
+        write(initial)
+        case.options["expected_sha256"] = initial
+        records = []
+        original = case.record
+
+        def record(kind, key, project, data):
+            records.append(dict(data))
+            return original(kind, key, project, data)
+        staging_executor.storage.of.return_value.events.record = record
+
+        def rebuild(options, drift):
+            write({"/v/bin/python": "b" * 64})
+            return {"state": "installed", "from": "1111111",
+                    "to": "1111111-" + "b" * 7}
+
+        drift = {"build": "1111111", "interpreter": "/usr/bin/python3",
+                 "sha256": "b" * 64, "previous": "0" * 64,
+                 "paths": ["/v/bin/python"]}
+        with mock.patch.object(staging_executor, "interpreter_drift",
+                               return_value=drift), \
+                mock.patch.object(staging_executor, "rebuild_interpreter",
+                                  side_effect=rebuild), \
+                mock.patch.object(staging_executor, "refresh_venv",
+                                  return_value={"state": "installed"}), \
+                mock.patch.object(staging_executor, "executor_venv",
+                                  return_value=dict(running="1111111",
+                                                    live="1111111")):
+            result = staging_executor.tick(case.db, case.cfg, case.options)
+        self.assertEqual(result["state"], "completed")
+        # `fingerprints` (le mock du banc #4880) a lu la config réépinglée.
+        self.assertEqual(
+            staging_executor.fingerprints.call_args.args[0]["expected_sha256"],
+            {"/v/bin/python": "b" * 64})
+        self.assertTrue(any("interpreter_refresh" in data for data in records))
+
+    def test_unreadable_repinned_config_blocks_with_a_named_reason(self):
+        case = fixture.ExecutorTest(
+            "test_attested_foreign_run_allows_next_attempt")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.foreign, case.attested = [], []
+        case.cfg.canon, case.cfg.canon_ref = "", ""
+        case.options["venv_update"] = dict(
+            venv="/v", package="/p", work="/w", python="/usr/bin/python3")
+        config = Path(case.options["config_path"])
+        config.write_text(json.dumps(dict(case.options, expected_sha256={
+            "/v/bin/python": "0" * 64}, config_path=str(config))))
+        config.chmod(0o600)
+        drift = {"build": "1111111", "interpreter": "/usr/bin/python3",
+                 "sha256": "b" * 64, "previous": "0" * 64,
+                 "paths": ["/v/bin/python"]}
+        with mock.patch.object(staging_executor, "interpreter_drift",
+                               return_value=drift), \
+                mock.patch.object(staging_executor, "rebuild_interpreter",
+                                  return_value={"state": "installed"}), \
+                mock.patch.object(staging_executor, "settings",
+                                  side_effect=ValueError("boom")):
+            result = staging_executor.tick(case.db, case.cfg, case.options)
+        self.assertEqual(result["state"], "blocked")
+        self.assertTrue(result["reason"].startswith(
+            staging_executor.INTERPRETER_REFUSAL))
+        self.assertIn("ValueError", result["reason"])
 
 
 class AlertTest(unittest.TestCase):

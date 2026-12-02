@@ -570,6 +570,7 @@ class DiscoveryBudgetTest(unittest.TestCase):
 
         store = mock.Mock()
         store.housekeeping.worktrees.return_value = []
+        store.housekeeping.latest_by_path.return_value = []
         with mock.patch.object(discovery.storage, "of", return_value=store), \
                 mock.patch.object(discovery.hk, "_expand", side_effect=lambda p: p), \
                 mock.patch.object(discovery, "_marker", return_value="linked"), \

@@ -11,6 +11,7 @@ registration and age guard.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import time
@@ -35,6 +36,69 @@ def _marker(path: str) -> str:
     if stat.S_ISREG(mode):
         return "linked"
     return "clone" if stat.S_ISDIR(mode) else "unsafe"
+
+
+def _directory_size(path: str, *, seconds: float = 0.05, limit: int = 2000):
+    """Count allocated bytes without following links; flag a partial reading."""
+    deadline = time.monotonic() + seconds
+    try:
+        device = os.lstat(path).st_dev
+        total, count, pending, seen = 0, 0, [path], set()
+        while pending:
+            if time.monotonic() >= deadline:
+                return total, False
+            with os.scandir(pending.pop()) as children:
+                for child in children:
+                    count += 1
+                    if count > limit or time.monotonic() >= deadline:
+                        return total, False
+                    st = child.stat(follow_symlinks=False)
+                    identity = (st.st_dev, st.st_ino)
+                    if identity not in seen:
+                        total += st.st_blocks * 512
+                        seen.add(identity)
+                    if stat.S_ISDIR(st.st_mode):
+                        if st.st_dev != device:
+                            return total, False
+                        pending.append(child.path)
+        return total, True
+    except OSError:
+        return 0, False
+
+
+def _git_inventory(path: str, *, budget=None, deadline=None) -> dict:
+    """Read an unknown worktree without registering or authorizing its removal.
+
+    Remote-tracking refs are a local snapshot, not proof of the server state.
+    Missing or incomplete Git readings remain explicitly unknown.
+    """
+    result = {"repository": None, "branch": None, "head": None,
+              "unpushed_commits": None, "git_complete": False,
+              "remote_refs_source": "local snapshot"}
+    commands = (
+        ("repository", ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        ("head", ["rev-parse", "--verify", "HEAD"]),
+        ("branch", ["symbolic-ref", "-q", "--short", "HEAD"]),
+        ("unpushed_commits", ["rev-list", "--max-count=1001", "HEAD", "--not", "--remotes"]),
+    )
+    for key, args in commands:
+        remaining = 0.5 if deadline is None else min(0.5, deadline - time.monotonic())
+        if remaining <= 0:
+            return result
+        proc = hk._git(args, path, timeout=remaining, budget=budget)
+        if proc is None or (proc.returncode != 0 and not (key == "branch" and proc.returncode == 1)):
+            return result
+        value = proc.stdout.strip()
+        if key == "unpushed_commits":
+            commits = value.splitlines() if value else []
+            if len(commits) > 1000:
+                result["unpushed_commits_truncated"] = True
+                commits = commits[:1000]
+            result[key] = commits
+        else:
+            result[key] = value or None
+    result["git_complete"] = True
+    return result
 
 
 def _attribution(db, path: str, branch: str, agents: dict, witness: str):
@@ -79,12 +143,14 @@ def _attribution(db, path: str, branch: str, agents: dict, witness: str):
 
 
 def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
-             budget=None) -> dict:
+             budget=None, inventory_only: bool = False) -> dict:
     """Bounded, shallow inventory; dry run performs no registration or log.
 
     `agents` contains only this host's registered working directories.
     `roots` comes from its Host card, never from a guess about HOME. Git
     lists each known repository once, including siblings outside the roots.
+    `inventory_only` reports root entries without enumerating repositories or
+    registering worktrees; it is suitable for the frequent runner pass.
     `budget` (#3802), a `housekeeping.PassBudget`: the inventory stops at its
     next step when the pass budget is spent.
     """
@@ -92,18 +158,46 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
     deadline = time.monotonic() + DISCOVERY_BUDGET_S
     seen, candidates = set(), {}
     inspected = 0
+    store = storage.of(db).housekeeping
+    # Frequent inventories must not add the same warning on every pass.
+    # The plan still shows all current findings; the journal refreshes daily.
+    recent = {}
+    # A dry run must use the same observation history as an applied pass:
+    # reading the journal has no side effects and is needed to show the true
+    # age of a previously signaled entry.
+    if hasattr(store, "latest_by_path"):
+        recent = {row["path"]: row for row in store.latest_by_path(
+            host, "workcopy", only_paths_with=("signaled",))}
 
     def exhausted():
         return (inspected >= DISCOVERY_LIMIT or time.monotonic() >= deadline
                 or (budget is not None and budget.expired()))
 
-    def signal(path, detail):
-        line = dict(kind="workcopy", path=path, agent=None, lot=None, detail=detail)
+    def signal(path, detail, **metadata):
+        agent = metadata.pop("agent", None)
+        previous = recent.get(path) or {}
+        prior_data = previous.get("data") or {}
+        try:
+            st = os.lstat(path)
+            identity = [st.st_dev, st.st_ino]
+        except OSError:
+            identity = None
+        same = bool(identity and prior_data.get("identity") == identity
+                    and previous.get("action") == "signaled")
+        now = time.time()
+        data = dict(metadata.pop("data", {}) or {})
+        data.update(identity=identity, first_seen=(prior_data.get("first_seen") if same else now))
+        if same and prior_data.get("notice_agent") == agent:
+            data.update(notice_agent=agent, notice_at=prior_data.get("notice_at"),
+                        notice_id=prior_data.get("notice_id"))
+        line = dict(kind="workcopy", path=path, agent=agent, lot=None, detail=detail,
+                    data=data, **metadata)
         plan.append(dict(line, action="garde"))
-        if not dry_run:
+        if not dry_run and (not same or previous.get("detail") != detail
+                            or now - float(previous.get("at_ts") or 0) >= 24 * 3600):
             entries.append(dict(line, action="signaled"))
 
-    for name, cwd in sorted(agents.items()):
+    for name, cwd in (() if inventory_only else sorted(agents.items())):
         if exhausted():
             break
         cwd = hk._expand(cwd)
@@ -123,8 +217,7 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
                 candidates[path] = (row, repo, name)
 
     protected = {hk._real(cwd) for cwd in agents.values()}
-    store = storage.of(db).housekeeping
-    tracked = {row["path"] for row in store.worktrees(host, ("active", "kept"))}
+    tracked = {row["path"] for row in store.worktrees(host, ("active", "kept"), None)}
     remaining = [item for item in sorted(candidates.items())
                  if item[0] not in protected and item[0] not in tracked]
     for path, (row, repo, witness) in remaining[:DISCOVERY_LIMIT]:
@@ -151,7 +244,17 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
         detail = ("discovered linked worktree; fresh age guard and normal cleanup checks"
                   if lot else "%s: discovered linked worktree; normal orphan checks"
                   % hk.UNATTRIBUTED)
-        line = dict(kind="worktree", path=path, agent=agent, lot=lot, detail=detail)
+        # Report the same inventory for adoptable worktrees as for unknown
+        # repositories; adoption itself still uses the checked values above.
+        size, complete = _directory_size(path)
+        git_data = _git_inventory(path, budget=budget, deadline=deadline)
+        try:
+            modified_ts = os.lstat(path).st_mtime
+        except OSError:
+            modified_ts = None
+        git_data.update(modified_ts=modified_ts, size_complete=complete)
+        line = dict(kind="worktree", path=path, agent=agent, lot=lot, detail=detail,
+                    bytes=size if complete else None, modified_ts=modified_ts, data=git_data)
         plan.append(dict(line, action="register"))
         if dry_run:
             continue
@@ -171,24 +274,107 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
             continue
         try:
             with os.scandir(root) as children:
-                for child in children:
+                for child in sorted(children, key=lambda entry: entry.name):
                     if exhausted():
                         break
                     inspected += 1
-                    if not child.is_dir(follow_symlinks=False):
-                        continue
                     path = child.path
-                    if path in protected or path in candidates:
+                    # A name is a clue, not proof of who created the entry.
+                    # Expose it for follow-up; it must never authorize removal.
+                    named_agent, _ = hk.worktree_named_lots(path, agents)
+                    attribution = {"agent": named_agent or None}
+                    if not child.is_dir(follow_symlinks=False):
+                        try:
+                            st = child.stat(follow_symlinks=False)
+                        except OSError:
+                            signal(path, "entry unreadable; kept")
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            signal(path, "file outside a registered worktree; kept",
+                                   bytes=st.st_size, modified_ts=st.st_mtime,
+                                   data={"modified_ts": st.st_mtime, "size_complete": True,
+                                         "agent_source": "name" if named_agent else None},
+                                   **attribution)
+                        else:
+                            signal(path, "non-regular entry outside a registered worktree; kept",
+                                   bytes=st.st_size, modified_ts=st.st_mtime,
+                                   data={"modified_ts": st.st_mtime, "size_complete": True})
+                        continue
+                    if path in protected or path in candidates or path in tracked:
                         continue
                     kind = _marker(path)
                     if kind == "clone":
-                        # #2743: `housekeeping_clones` owns ad-hoc clones
-                        # (attribution, dry-run report, removal guards).
+                        # The deep clone pass owns removal and the full report.
+                        # It does not run on frequent inventories, which must
+                        # nevertheless show a newly created top-level clone.
+                        if inventory_only:
+                            try:
+                                modified_ts = child.stat(follow_symlinks=False).st_mtime
+                            except OSError:
+                                modified_ts = None
+                            size, complete = _directory_size(path)
+                            git_data = _git_inventory(path, budget=budget, deadline=deadline)
+                            git_data.update(modified_ts=modified_ts, size_complete=complete,
+                                            agent_source="name" if named_agent else None)
+                            signal(path, "clone outside a registered worktree; kept",
+                                   bytes=size if complete else None, modified_ts=modified_ts,
+                                   data=git_data, **attribution)
                         continue
                     elif kind == "plain":
-                        signal(path, "directory without a Git marker; never removed automatically")
+                        try:
+                            modified_ts = child.stat(follow_symlinks=False).st_mtime
+                        except OSError:
+                            signal(path, "directory metadata unreadable; kept")
+                        else:
+                            # Limit each size reading so one large scratch tree cannot
+                            # consume the worktree phase; incomplete readings are
+                            # explicitly marked as such.
+                            size, complete = _directory_size(path)
+                            signal(path, "directory without a Git marker; kept pending recovery checks",
+                                   bytes=size if complete else None, modified_ts=modified_ts,
+                                   data={"modified_ts": modified_ts, "size_complete": complete,
+                                         "agent_source": "name" if named_agent else None},
+                                   **attribution)
                     elif kind == "linked":
-                        signal(path, "linked worktree outside the known local repositories; kept")
+                        try:
+                            modified_ts = child.stat(follow_symlinks=False).st_mtime
+                        except OSError:
+                            modified_ts = None
+                        size, complete = _directory_size(path)
+                        git_data = _git_inventory(path, budget=budget, deadline=deadline)
+                        git_data.update(modified_ts=modified_ts, size_complete=complete,
+                                        agent_source="name" if named_agent else None)
+                        # A linked tree may belong to a repository outside the
+                        # local agents' own checkouts. Adopt it only if Git's
+                        # worktree list proves this exact path and the common
+                        # directory still matches; normal lot and activity
+                        # guards then apply, starting with a fresh age.
+                        repo = git_data.get("repository")
+                        if not inventory_only and named_agent and git_data.get("git_complete") \
+                                and repo and not exhausted():
+                            listed = hk.list_worktrees(path, budget=budget)
+                            if any(hk._real(item.get("path") or "") == hk._real(path)
+                                   and not item.get("bare") for item in listed) \
+                                    and hk.same_repository(path, repo, budget=budget):
+                                agent, lot = _attribution(db, path, git_data.get("branch") or "",
+                                                          agents, named_agent)
+                                line = dict(kind="worktree", path=path, agent=agent, lot=lot,
+                                            detail="discovered linked worktree in another repository; fresh age guard",
+                                            bytes=size if complete else None, modified_ts=modified_ts,
+                                            data=git_data)
+                                plan.append(dict(line, action="register"))
+                                if not dry_run:
+                                    fresh = store.register_worktree(
+                                        host=host, path=path, repo=repo, agent=agent, lot=lot,
+                                        turn_id=None, branch=git_data.get("branch") or "",
+                                        head=git_data["head"])
+                                    if fresh is not None:
+                                        store.set_worktree_status(fresh["id"], "active", line["detail"])
+                                        entries.append(dict(line, action="registered"))
+                                continue
+                        signal(path, "linked worktree outside the known local repositories; kept",
+                               bytes=size if complete else None, modified_ts=modified_ts,
+                               data=git_data, **attribution)
                     else:
                         signal(path, "unreadable directory or symbolic Git marker; kept")
         except OSError:
@@ -196,3 +382,51 @@ def discover(db, host: str, agents: dict, roots, *, dry_run: bool,
     if exhausted() or len(remaining) > DISCOVERY_LIMIT:
         skipped.append("work copy discovery: bounded inventory incomplete")
     return {"entries": entries, "plan": plan, "skipped": skipped}
+
+
+def notify_workcopies(db, host: str, report: dict, *, now: float, dry_run: bool,
+                      budget=None) -> None:
+    """Inform named agents of newly discovered loose entries in bounded batches.
+
+    A name is only a clue, which the message makes explicit. A successful
+    notice is journaled with the entry identity; an unreadable mailbox leaves
+    the entry unnotified and cannot start its recovery delay.
+    """
+    if dry_run:
+        return
+    from . import mail
+
+    grouped = {}
+    for row in report["plan"]:
+        data = row.get("data") or {}
+        agent = row.get("agent")
+        if (row.get("kind") != "workcopy" or not agent or not data.get("identity")
+                or data.get("agent_source") != "name" or data.get("notice_id")):
+            continue
+        grouped.setdefault(agent, []).append(row)
+    for agent, rows in sorted(grouped.items()):
+        if budget is not None and budget.expired():
+            report["skipped"].append("workcopy notices: pass budget reached")
+            break
+        rows = rows[:50]
+        paths = "\n".join("- " + row["path"] for row in rows)
+        body = ("Le ménage a repéré sur %s des entrées dont le nom vous cite. "
+                "Cette attribution est indicative. Vérifiez-les et placez le travail "
+                "à conserver dans un worktree enregistré ; le ménage pourra récupérer "
+                "les entrées éligibles après 24 h.\n\n%s" % (host, paths))
+        identity = repr([(row["path"], row["data"]["identity"],
+                          row["data"]["first_seen"]) for row in rows])
+        key = "workcopy-" + hashlib.sha256((host + agent + identity).encode()).hexdigest()
+        try:
+            notice_id = mail.send(db, "ameesh", agent, body, host=host,
+                                  kind="notify", idempotency_key=key)
+            if not notice_id:
+                raise ValueError("mail not delivered")
+        except Exception as exc:  # no notice, no recovery clock
+            report["skipped"].append("workcopy notice to %s failed (%s)" %
+                                     (agent, type(exc).__name__))
+            continue
+        for row in rows:
+            data = dict(row["data"], notice_agent=agent, notice_at=now,
+                        notice_id=notice_id)
+            report["entries"].append(dict(row, action="signaled", data=data))
