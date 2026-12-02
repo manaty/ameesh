@@ -2,7 +2,7 @@
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ameesh import relay, sandbox_relay
 
@@ -76,3 +76,49 @@ class SandboxPlanAdmissionTest(unittest.TestCase):
             host.fiche.digest = 'changed'
             with self.assertRaises(relay.TokenError):
                 sandbox_relay.admitted_policy(None, admission)
+
+    def test_selection_reuses_first_choice_and_refuses_changed_owner(self):
+        from ameesh.mediated_relay_policy import Policy
+        admission = sandbox_relay.PlanAdmission(identity=self.identity, **self.facts)
+        policy = Policy('commit', ('plan', 'api_key'), True)
+
+        class SelectionTx:
+            selection = []
+            responsible = 'human:owner'
+
+            def query(self, sql, args):
+                if 'agent_registry' in sql:
+                    return [dict(responsible=self.responsible, canon=None)]
+                if 'sandbox_relay_selections' in sql:
+                    return self.selection
+                raise AssertionError(sql)
+
+            def execute(self, sql, args):
+                _, tier, account, ref = args
+                self.selection = [dict(tier=tier, account_name=account, policy_ref=ref)]
+
+        tx = SelectionTx()
+        database = SimpleNamespace(transaction=lambda: contextlib.nullcontext(tx))
+        plan = Mock(return_value='owner-seat')
+        api = Mock(return_value=True)
+        with patch.object(sandbox_relay, '_identity'):
+            self.assertEqual(sandbox_relay.select_once(database, admission, policy,
+                             select_plan=plan, api_available=api), ('plan', 'owner-seat'))
+            self.assertEqual(sandbox_relay.select_once(database, admission, policy,
+                             select_plan=plan, api_available=api), ('plan', 'owner-seat'))
+            plan.assert_called_once()
+            api.assert_not_called()
+            tx.responsible = 'human:other'
+            with self.assertRaises(relay.TokenError):
+                sandbox_relay.select_once(database, admission, policy,
+                                          select_plan=plan, api_available=api)
+            tx.responsible = 'human:owner'
+            tx.selection = []
+            self.assertEqual(sandbox_relay.select_once(database, admission, policy,
+                             select_plan=lambda *_: None, api_available=lambda: True),
+                             ('api_key', None))
+            tx.selection = []
+            with self.assertRaises(relay.TokenError):
+                sandbox_relay.select_once(database, admission, policy,
+                                          select_plan=lambda *_: None,
+                                          api_available=lambda: False)

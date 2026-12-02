@@ -674,6 +674,8 @@ class Relay:
         from . import budget as budget_mod
         self.verifier = verifier
         self.policy = policy
+        self.plan_policy = (CanonPolicy(policy.canon, harness="codex")
+                            if isinstance(policy, CanonPolicy) else policy)
         self.db = db
         self.cfg = cfg
         self.secrets = secrets or ServerSecrets()
@@ -722,7 +724,8 @@ class Relay:
             if not isinstance(model, str) or not model:
                 raise Refused(400, "invalid_request_error", "champ model absent")
             try:
-                reason = self.policy.refusal(identity, model)
+                model_policy = self.plan_policy if provider == "plan" else self.policy
+                reason = model_policy.refusal(identity, model)
             except Exception as exc:  # canon illisible : rien n'est admis
                 log.error("relais : politique illisible (%s)", type(exc).__name__)
                 raise Refused(503, "api_error", "politique des modèles illisible") from None

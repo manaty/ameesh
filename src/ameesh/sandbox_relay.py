@@ -142,6 +142,58 @@ def admitted_policy(cfg, admission):
         raise relay.TokenError('sandbox admission policy unavailable') from None
 
 
+def select_once(db, admission, policy, *, select_plan, api_available):
+    """Bind one eligible tier to a live turn, serializing concurrent callers.
+
+    Callers must verify the bearer and load its admitted policy first. The
+    sandbox and lease are rechecked under lock before credentials are probed.
+    The stored choice is reused on every subsequent call, including retries.
+    """
+    from .mediated_relay_policy import Policy
+    if not isinstance(policy, Policy) or policy.ref != admission.canon_ref:
+        raise relay.TokenError('sandbox policy unavailable')
+    identity = admission.identity
+    try:
+        with db.transaction() as tx:
+            _identity(tx, identity.turn, identity.agent, identity.lease_owner,
+                      identity.lease_epoch, identity.host)
+            current = tx.query('select responsible,canon from agent_registry where name = %s',
+                               (identity.agent,))
+            if (len(current) != 1 or current[0]['responsible'] != admission.responsible
+                    or current[0]['canon'] != admission.registry_canon):
+                raise relay.TokenError('sandbox admission changed')
+            rows = tx.query('select tier,account_name,policy_ref from sandbox_relay_selections'
+                            ' where turn_id = %s', (identity.turn,))
+            fingerprint = policy.fingerprint()
+            if rows:
+                row = rows[0]
+                if row['policy_ref'] != fingerprint or row['tier'] not in policy.order:
+                    raise relay.TokenError('sandbox selection mismatch')
+                return row['tier'], row['account_name']
+            for tier in policy.order:
+                account = None
+                if tier == 'plan':
+                    account = select_plan(tx, admission.responsible, identity.agent)
+                    if not account:
+                        continue
+                    from .accounts import NAME_RE
+                    if not isinstance(account, str) or not NAME_RE.fullmatch(account):
+                        raise relay.TokenError('invalid sandbox account selection')
+                elif tier == 'api_key':
+                    if api_available() is not True:
+                        continue
+                else:
+                    # DeepSeek's JobSpec and protocol belong to lot #9659.
+                    continue
+                tx.execute('insert into sandbox_relay_selections'
+                           ' (turn_id,tier,account_name,policy_ref) values (%s,%s,%s,%s)',
+                           (identity.turn, tier, account, fingerprint))
+                return tier, account
+            raise relay.TokenError('sandbox relay unavailable')
+    except s1.Refusal:
+        raise relay.TokenError('sandbox turn unavailable') from None
+
+
 class RelayTokens:
     """Preserve legacy relay use, fencing the lease bearer of a sandbox agent.
 

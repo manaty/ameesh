@@ -9,6 +9,14 @@ from ameesh import relay
 
 
 class ResponsesTransportTest(unittest.TestCase):
+    def test_codex_and_deepseek_use_their_own_canon_policy(self):
+        cfg = mock.Mock()
+        canonical = relay.CanonPolicy(lambda: object())
+        instance = relay.Relay(verifier=mock.Mock(), policy=canonical, db=mock.Mock(),
+                               cfg=cfg, config=relay.RelayConfig(), prices={})
+        self.assertEqual(instance.policy.harness, 'deepseek')
+        self.assertEqual(instance.plan_policy.harness, 'codex')
+
     def test_native_credentials_and_allowlisted_headers_reach_only_upstream(self):
         seen = []
         class Upstream(BaseHTTPRequestHandler):
