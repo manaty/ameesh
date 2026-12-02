@@ -194,3 +194,42 @@ class GrantsTest(PgTestCase):
                 self.grant(policies={'ima': Policy('plan-only', ('plan',))})
             with self.assertRaises(AuthError):
                 self.grant(policies={'other': Policy('other')})
+
+    def test_expired_plan_seat_reacquired_and_stale_generation_cannot_renew(self):
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+        policy = Policy('server', ('plan',))
+        args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
+                    base_urls={'plan': 'https://relay.example/v1'}, tier='plan', account_name=None,
+                    responsible='human:alice', policy_ref=policy.fingerprint(),
+                    has_deepseek_harness=False, plan_selector=lambda *args: 'seat')
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            grant = grants.finalize(self.db, **args)
+        with mock.patch('ameesh.mediated_plan_auth.usable_accounts', return_value=[]), \
+             mock.patch('ameesh.mediated_plan_auth.select_account', return_value='seat'):
+            first, generation, digest = grants.begin_plan_request(self.db, grant.turn_token, cfg=object())
+            self.assertTrue(grants.heartbeat_plan_request(self.db, digest, generation))
+            self.db.execute("UPDATE mediated_relay_grants SET seat_expires_at = clock_timestamp() - interval '1 second'")
+            second, new_generation, _ = grants.begin_plan_request(self.db, grant.turn_token, cfg=object())
+            self.assertGreater(new_generation, generation)
+            self.assertFalse(grants.heartbeat_plan_request(self.db, digest, generation))
+            grants.end_plan_request(self.db, digest, generation)
+            row = self.db.query('SELECT seat_inflight FROM mediated_relay_grants')[0]
+            self.assertEqual(row['seat_inflight'], 1)
+            grants.end_plan_request(self.db, digest, new_generation)
+            self.assertEqual(self.db.query('SELECT seat_inflight FROM mediated_relay_grants')[0]['seat_inflight'], 0)
+
+    def test_expired_plan_seat_without_capacity_refuses_without_paid_permission(self):
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+        policy = Policy('server', ('plan',))
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
+            grant = grants.finalize(self.db, session_token=self.session, run_ref='turn',
+                policies={'ima': policy}, base_urls={'plan': 'https://relay.example/v1'},
+                tier='plan', account_name=None, responsible='human:alice',
+                policy_ref=policy.fingerprint(), has_deepseek_harness=False,
+                plan_selector=lambda *args: 'seat')
+        self.db.execute("UPDATE mediated_relay_grants SET seat_expires_at = clock_timestamp() - interval '1 second'")
+        with mock.patch('ameesh.mediated_plan_auth.usable_accounts', return_value=[]), \
+             mock.patch('ameesh.mediated_plan_auth.select_account', return_value=None):
+            with self.assertRaises(relay.Refused) as refused:
+                grants.begin_plan_request(self.db, grant.turn_token, cfg=object())
+            self.assertEqual(refused.exception.status, 503)
