@@ -25,6 +25,8 @@ from .test_canon import _TmpMixin, _git_env, git
 class PacketLinkTest(_TmpMixin, PgTestCase):
     def setUp(self) -> None:
         super().setUp()
+        # #9689 : un enregistrement sans bail prend le bail du porteur
+        self.db.execute("DELETE FROM merge_locks WHERE target LIKE 'packet-compose:%%'")
         self.repo = os.path.join(self.make_tmp(), "depot")
         os.makedirs(self.repo)
         git(self.repo, "init", "-q", "-b", "main")
@@ -256,6 +258,11 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                                     "being composed by paquet-auto:h:1:x"):
             packet_link.record(self.db, porteur["id"], repo=self.repo,
                                base=self.base, head=head, actor="pilote",
+                               cfg=self.cfg)
+        with self.assertRaisesRegex(packet_link.PacketLinkError,
+                                    "does not hold the composition lease"):
+            packet_link.record(self.db, porteur["id"], repo=self.repo,
+                               base=self.base, head=head, actor="pilote",
                                composer="paquet-auto:autre", cfg=self.cfg)
         self.assertEqual(self.membership(item["id"]), [])
         dry = packet_link.record(self.db, porteur["id"], repo=self.repo,
@@ -266,11 +273,33 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                                     base=self.base, head=head, actor="pilote",
                                     composer="paquet-auto:h:1:x", cfg=self.cfg)
         self.assertTrue(report["recorded"])
+        self.assertFalse(report["lease"]["taken"])
         self.assertTrue(lease.release())
+        # L'enfant d'un détenteur disparu ne passe plus.
+        with self.assertRaisesRegex(packet_link.PacketLinkError,
+                                    "does not hold the composition lease"):
+            packet_link.record(self.db, porteur["id"], repo=self.repo,
+                               base=self.base, head=head, actor="pilote",
+                               composer="paquet-auto:h:1:x", cfg=self.cfg)
+        # Sans bail, l'enregistrement prend le bail dans sa transaction : le
+        # tic qui voudrait composer pendant la poussée qui suit est refusé.
         again = packet_link.record(self.db, porteur["id"], repo=self.repo,
                                    base=self.base, head=head, actor="pilote",
                                    cfg=self.cfg)
         self.assertTrue(again["recorded"])
+        self.assertTrue(again["lease"]["taken"])
+        held = packet_composition.holder(self.db, project, carrier=porteur["id"])
+        self.assertEqual(held["owner"], packet_link.record_owner("pilote"))
+        tic = packet_composition.Lease(self.db, project, owner="paquet-auto:h:2:y",
+                                       ttl_s=60, carrier=porteur["id"])
+        self.assertFalse(tic.acquire())
+        # Les unités suivantes du même acteur renouvellent le même bail.
+        third = packet_link.record(self.db, porteur["id"], repo=self.repo,
+                                   base=self.base, head=head, actor="pilote",
+                                   cfg=self.cfg)
+        self.assertTrue(third["lease"]["taken"])
+        self.db.execute("DELETE FROM merge_locks WHERE target = %s",
+                        (packet_composition.key(project, porteur["id"]),))
 
     def test_work_show_and_packet_show_read_the_link(self):
         sha = self.unit_branch("lot/sept", "src/trois.py", "trois\n", "trois")
@@ -353,7 +382,9 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
                                expect_pushed=self.base, actor="second",
                                cfg=self.cfg)
         self.assertIn("already has the pushed head", str(stale.exception))
-        # le composeur qui détient la tête poussée peut la remplacer
+        # le composeur qui détient la tête poussée peut la remplacer (#9689 :
+        # une fois échu le bail pris par les enregistrements du pilote)
+        self.db.execute("DELETE FROM merge_locks WHERE target LIKE 'packet-compose:%%'")
         report = packet_link.record(self.db, porteur["id"], repo=self.repo,
                                     base=self.base, head=other,
                                     expect_pushed=head, actor="premier",

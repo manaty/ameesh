@@ -185,11 +185,9 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
     tête le dit explicitement ; un second composeur, dont la lecture de la
     branche précède la poussée du premier, est refusé avant toute écriture.
 
-    #9689 : sans bail propre (`composition_owner`), l'enregistrement est
-    refusé tant qu'un autre composeur tient le bail vivant du porteur
-    (#6563). `composer` nomme le détenteur dont l'appelant est l'enfant
-    (`paquet-auto` → `paquet-compose --record-package`, variable
-    `AMEESH_COMPOSITION_OWNER`) : ce détenteur-là passe.
+    #9689 : sans bail propre (`composition_owner`), l'enregistrement prend
+    le bail du porteur (#6563) dans sa propre transaction, ou le prouve :
+    voir `_claim_carrier`.
     """
     if bool(composition_owner) != bool(composition_epoch):
         raise PacketLinkError("packet snapshot requires both composer owner and epoch")
@@ -218,8 +216,6 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
             "packet carrier #%s is on %s, not %s: correct the carrier's branch "
             "first (`ameesh work branch %s %s`)"
             % (package_id, declared_branch, _text(branch), package_id, declared_branch))
-    if not composition_owner and not dry_run:
-        _refuse_foreign_lease(db, package, int(package_id), _text(composer))
     # L165 (EP4) : l'enregistrement d'une composition de paquet est un geste du
     # pilote hors base (les unités seront fermées et le paquet poussé). Le bail
     # élu est vérifié avant les lectures du dépôt, puis journalisé dans la
@@ -351,6 +347,12 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
                 int(package_id), branch=package_branch, base_sha=base_sha,
                 head_sha=head_sha, units=known, note=note, actor=actor,
                 expect_pushed=expected or None)
+            if not composition_owner:
+                # #9689 : le bail du porteur est pris (ou prouvé) dans la
+                # transaction même de l'écriture, jamais lu avant elle ; après
+                # `record_packet`, dont les refus (#4501) gardent la main.
+                report["lease"] = _claim_carrier(tx, package, int(package_id),
+                                                 _text(composer), actor)
             # Check the composer lease after acquiring the carrier row lock:
             # a blocked membership write must not outlive its lease.
             if snapshot is not None:
@@ -361,32 +363,69 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
     return report
 
 
-def _refuse_foreign_lease(db, package: dict, package_id: int, composer: str) -> None:
-    """#9689 : un autre composeur tient le porteur ; rien n'est écrit.
+#: #9689 : durée du bail pris par un enregistrement sans bail ; elle couvre
+#: la poussée qui suit une composition à la main (le tic, refusé, reprend au
+#: passage suivant).
+RECORD_LEASE_TTL_S = 900
+
+
+def record_owner(actor: str = "") -> str:
+    """Le propriétaire du bail d'un enregistrement à la main : stable par
+    acteur et hôte, pour que les unités successives renouvellent le même bail."""
+    import getpass
+    import socket
+    who = _text(actor)
+    if not who:
+        try:
+            who = getpass.getuser()
+        except (KeyError, OSError):
+            who = "inconnu"
+    return "packet-record:%s@%s" % (who, socket.gethostname())
+
+
+def _claim_carrier(tx, package: dict, package_id: int, composer: str,
+                   actor: str) -> dict:
+    """#9689 : sérialise l'enregistrement avec le bail du porteur.
 
     Témoin h-20261202-06 (#9687) : le tic tenait le bail pendant ses contrats
-    (7c408eda7577) ; une composition à la main sur la même branche
-    (`paquet-compose --record-package`, puis poussée de 36b9a992c87c) a passé
-    l'enregistrement, et la ci-full du tic a été refusée (« the ref moved »).
+    (7c408eda7577) ; une composition à la main a été enregistrée puis poussée
+    (36b9a992c87c), et la ci-full du tic a été refusée (« the ref moved »).
+
+    Dans la transaction de l'écriture :
+
+    * `composer` (enfant d'un détenteur, `AMEESH_COMPOSITION_OWNER`) : le bail
+      vivant doit être le sien, relu `FOR SHARE` — sinon refus ;
+    * sinon, le bail est **pris** (ou renouvelé) au nom de `record_owner` pour
+      `RECORD_LEASE_TTL_S` : un autre détenteur vivant refuse l'écriture, et
+      le tic qui voudrait composer ensuite voit le porteur tenu pendant la
+      poussée. Une lecture préalable ne suffirait pas (prise du bail entre la
+      lecture et l'écriture).
     """
     from . import packet_composition
-    project = _text(package.get("app"))
-    try:
-        held = packet_composition.holder(db, project, carrier=package_id)
-    except DbError as exc:
+    key = packet_composition.key(_text(package.get("app")), package_id)
+    if composer:
+        rows = tx.query(
+            "SELECT owner FROM merge_locks WHERE target = %s AND owner IS NOT NULL"
+            " AND expires_at > clock_timestamp() FOR SHARE", (key,))
+        owner = _text(rows[0]["owner"]) if rows else ""
+        if owner != composer:
+            raise PacketLinkError(
+                "packet carrier #%d: composer %s does not hold the composition "
+                "lease (%s): nothing written"
+                % (package_id, composer, owner or "lease not held"))
+        return {"owner": owner, "taken": False}
+    owner = record_owner(actor)
+    epoch = storage.of(tx).work.land_lock(key, owner, RECORD_LEASE_TTL_S)
+    if epoch is None:
+        rows = tx.query("SELECT owner FROM merge_locks WHERE target = %s", (key,))
+        holder = _text(rows[0]["owner"]) if rows else ""
         raise PacketLinkError(
-            "composition lease of carrier #%d unreadable: %s: nothing written"
-            % (package_id, exc)) from exc
-    if held is None:
-        return
-    owner = _text(held.get("owner"))
-    if composer and owner == composer:
-        return
-    raise PacketLinkError(
-        "packet carrier #%d is being composed by %s (live lease, #6563): "
-        "nothing written; let that composition finish, or recompose through "
-        "`paquet-auto`, never by hand on the same branch"
-        % (package_id, owner or "another composer"))
+            "packet carrier #%d is being composed by %s (live lease, #6563): "
+            "nothing written; let that composition finish, or recompose through "
+            "`paquet-auto`, never by hand on the same branch"
+            % (package_id, holder or "another composer"))
+    return {"owner": owner, "epoch": int(epoch), "taken": True,
+            "ttl_s": RECORD_LEASE_TTL_S}
 
 
 def memberships(db, *, item_ids=None, package_ids=None) -> list[dict]:
