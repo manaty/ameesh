@@ -704,6 +704,13 @@ def _packet_check(db, args: argparse.Namespace) -> int:
     return 0 if data["held"] and match else 1
 
 
+def _env_int(name: str) -> int:
+    try:
+        return int(os.environ.get(name, "") or 0)
+    except ValueError:
+        return 0
+
+
 def _packet_record(db, args: argparse.Namespace, packet_link) -> int:
     """Record membership and, for a leased composer, the durable receipt."""
     try:
@@ -719,6 +726,7 @@ def _packet_record(db, args: argparse.Namespace, packet_link) -> int:
             composition_epoch=args.composition_epoch,
             composition_text=composition_text,
             composer=os.environ.get("AMEESH_COMPOSITION_OWNER", ""),
+            composer_epoch=_env_int("AMEESH_COMPOSITION_EPOCH"),
             dry_run=args.dry_run, cfg=getattr(db, "cfg", None))
     except (packet_link.PacketLinkError, work.WorkError, plan_git.MergeProbeError,
             GitError, OSError, UnicodeError) as exc:

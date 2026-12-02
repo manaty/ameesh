@@ -646,6 +646,7 @@ class TargetMoved(PaquetAutoError):
 
 #: #9689 : propriétaire du bail de porteur, transmis aux enfants
 COMPOSER_ENV = "AMEESH_COMPOSITION_OWNER"
+COMPOSER_EPOCH_ENV = "AMEESH_COMPOSITION_EPOCH"
 
 
 class CompositionClaim:
@@ -744,9 +745,10 @@ class CompositionClaim:
             raise CompositionBusy(self.name, owner, 0)
         self.epoch = int(data.get("epoch") or 0)
         # #9689 : les enfants (`paquet-compose --record-package`) se disent
-        # du détenteur ; `packet record` refuse tout autre enregistrement
-        # sans bail tant que celui-ci vit.
+        # du détenteur (propriétaire et époque) ; `packet record` refuse tout
+        # enregistrement hors d'un bail vivant prouvé dans sa transaction.
         os.environ[COMPOSER_ENV] = self.owner
+        os.environ[COMPOSER_EPOCH_ENV] = str(self.epoch)
         return self
 
     def alive(self) -> bool:
@@ -817,6 +819,7 @@ class CompositionClaim:
         """Ferme le tube du détenteur ; le bail est rendu par l'enfant."""
         if os.environ.get(COMPOSER_ENV) == self.owner:
             os.environ.pop(COMPOSER_ENV, None)
+            os.environ.pop(COMPOSER_EPOCH_ENV, None)
         proc, self.proc = self.proc, None
         if proc is None:
             return

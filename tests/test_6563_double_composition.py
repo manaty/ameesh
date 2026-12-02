@@ -248,6 +248,8 @@ class CarrierLeaseTest(PgTestCase):
         claim = self._claim(carrier_id).start()
         try:
             self.assertEqual(os.environ.get(env_name), claim.owner)
+            self.assertEqual(os.environ.get(paquet_auto.COMPOSER_EPOCH_ENV),
+                             str(claim.epoch))
             seen = {}
 
             def run(cmd, **kwargs):
@@ -267,6 +269,7 @@ class CarrierLeaseTest(PgTestCase):
         finally:
             claim.stop()
         self.assertNotIn(env_name, os.environ)
+        self.assertNotIn(paquet_auto.COMPOSER_EPOCH_ENV, os.environ)
 
     def test_preuve_fraiche_refuse_bail_repris_malgre_enfant_vivant(self):
         carrier_id = self._carrier()
