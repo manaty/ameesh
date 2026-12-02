@@ -72,8 +72,9 @@ import urllib.parse
 from typing import Callable
 
 from . import (account_reservations, agent_observation, deferral_observation,
-               events, httpkit, serve_actions, server_faults, storage,
-               turn_observation, sandbox_observation, version)
+               events, httpkit, mediated_relay_policy, serve_actions,
+               server_faults, storage, turn_observation, sandbox_observation,
+               version)
 from . import db as db_mod
 
 BIND = "127.0.0.1"
@@ -743,10 +744,15 @@ _SANDBOX = _obj(
                               ('turns', 'tool_calls', 'seconds', 'model_calls')}),
     result_sha256=_STR_NULL, verdict=_STR_NULL,
     receipt=_nullable_obj(['schema', 'turn_id', 'epoch', 'scope', 'scope_digest',
-                          'result_id', 'result_sha256', 'job', 'source', 'replayed'],
+                          'result_id', 'result_sha256', 'job', 'source', 'relay',
+                          'replayed'],
         schema={'const': 'ameesh-sandbox-receipt/1', 'type': 'string'},
         turn_id=_STR, epoch={'type': 'integer'}, scope=_OBJ, scope_digest=_STR,
         result_id=_STR, result_sha256=_STR, job=_OBJ, source=_OBJ,
+        relay=_nullable_obj(['tier', 'protocol', 'harness'],
+            tier={'enum': list(mediated_relay_policy.TIERS)},
+            protocol={'enum': sorted(mediated_relay_policy.ROUTE_BY_PROTOCOL)},
+            harness={'enum': sorted(set(mediated_relay_policy.TIER_HARNESSES.values()))}),
         replayed={'type': 'boolean'}),
     refusal=_STR_NULL,
     tranche=_nullable_obj(['tranche_id', 'state', 'reserved_usd', 'settled_usd', 'kept_usd'],

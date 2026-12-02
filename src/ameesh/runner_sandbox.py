@@ -37,6 +37,51 @@ class SandboxCredentials:
     identity: relay.Identity
 
 
+@dataclass(frozen=True)
+class RelayAdmission:
+    """What the relay disclosed for this turn: a route, never an account.
+
+    `base_url` is the harness base URL: the Codex harness appends `/responses`
+    to the `sandbox/v1` route, the DeepSeek harness appends `/v1/messages` to
+    the `deepseek` route. `protocol` and `harness` come from the server's
+    closed tier mapping, not from the Job.
+    """
+    base_url: str
+    protocol: str
+    harness: str
+
+
+def admit_relay(material):
+    """Ask the relay to bind this turn; never follow redirects with its bearer."""
+    try:
+        relay.check_upstream(material.base_url)
+        parts = urlsplit(material.base_url)
+        connection = (http.client.HTTPSConnection if parts.scheme == 'https'
+                      else http.client.HTTPConnection)(parts.hostname, parts.port, timeout=30)
+        try:
+            path = parts.path.rstrip('/') + '/sandbox/admit'
+            connection.request('POST', path, body=b'{}', headers={
+                'Authorization': 'Bearer ' + material.token,
+                'Content-Type': 'application/json', 'Accept': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(4097)
+            if response.status != 200 or len(raw) > 4096:
+                raise ValueError('relay admission refused')
+            result = json.loads(raw)
+            if not isinstance(result, dict) or set(result) != {'route', 'protocol'}:
+                raise ValueError('unexpected relay admission')
+            from .mediated_relay_policy import HARNESS_BY_PROTOCOL, ROUTE_BY_PROTOCOL
+            route, protocol = result['route'], result['protocol']
+            if protocol not in ROUTE_BY_PROTOCOL or route != ROUTE_BY_PROTOCOL[protocol]:
+                raise ValueError('unexpected relay admission')
+            return RelayAdmission(material.base_url.rstrip('/') + '/' + route,
+                                  protocol, HARNESS_BY_PROTOCOL[protocol])
+        finally:
+            connection.close()
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        raise s1.Refusal('profile-refused') from None
+
+
 def credentials(worker, row):
     """Require an installed turn-scoped issuer; legacy lease tokens cannot do this.
 
@@ -66,32 +111,6 @@ def credentials(worker, row):
             or url.password or url.query or url.fragment):
         raise s1.Refusal('profile-refused')
     return value
-
-
-def admit_relay(material):
-    """Ask the relay to bind this turn; never follow redirects with its bearer."""
-    try:
-        relay.check_upstream(material.base_url)
-        parts = urlsplit(material.base_url)
-        connection = (http.client.HTTPSConnection if parts.scheme == 'https'
-                      else http.client.HTTPConnection)(parts.hostname, parts.port, timeout=30)
-        try:
-            path = parts.path.rstrip('/') + '/sandbox/admit'
-            connection.request('POST', path, body=b'{}', headers={
-                'Authorization': 'Bearer ' + material.token,
-                'Content-Type': 'application/json', 'Accept': 'application/json'})
-            response = connection.getresponse()
-            raw = response.read(4097)
-            if response.status != 200 or len(raw) > 4096:
-                raise ValueError('relay admission refused')
-            result = json.loads(raw)
-            if result != {'route': 'sandbox/v1', 'protocol': 'responses'}:
-                raise ValueError('unexpected relay admission')
-            return material.base_url.rstrip('/') + '/sandbox/v1'
-        finally:
-            connection.close()
-    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
-        raise s1.Refusal('profile-refused') from None
 
 
 def _pinned_canon(worker, matches=None):
@@ -335,20 +354,26 @@ def run(worker, spec, selected):
         turn_context.write(worker.state_dir, document, secrets=turn_context.environment_secrets())
         material = credentials(worker, row)
         persisted = adapter.snapshot()
+        relay_admission = None
         relay_base = material.base_url
         if persisted['limits'].get('relay_admission') is True:
-            relay_base = admit_relay(material)
+            relay_admission = admit_relay(material)
+            relay_base = relay_admission.base_url
         job_input = dict(schema='ameesh-sandbox-job/1', turn_id=turn_id, epoch=worker.epoch,
                          owner=worker.runner.runner_id, deadline_ts=_deadline(row['deadline_ts']),
                          image_digest=admitted.image_digest,
                          scope=row['scope'], scope_digest=row['scope_digest'], limits=admitted.limits,
                          source=executable_source, prompt=spec['prompt'], relay_url=relay_base,
                          model=persisted['limits']['model'])
-        if persisted['limits'].get('relay_admission') is True:
-            job_input['relay_protocol'] = 'responses'
+        harness = worker.agent.get('harness') or 'codex'
+        if relay_admission is not None:
+            job_input['relay_protocol'] = relay_admission.protocol
+            job_input['harness'] = relay_admission.harness
+            harness = relay_admission.harness
         job = JobSpec(JobIdentity(turn_id, worker.name, worker.epoch, host.title,
                                   admitted.profile, admitted.namespace), admitted.image,
-                      admitted.active_deadline_seconds, admitted.ttl_seconds_after_finished)
+                      admitted.active_deadline_seconds, admitted.ttl_seconds_after_finished,
+                      harness=harness)
         options = dict(placement=asdict(host.policy.sandbox), turn_seconds=admitted.limits['turn_seconds'],
                        secrets=dict(prompt=json.dumps(job_input), relay_token=material.token))
         start_options = dict(provider_factory=__name__ + ':kubernetes_provider',

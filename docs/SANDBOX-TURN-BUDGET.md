@@ -77,16 +77,23 @@ fallback when its canon cannot be read; the admission trace survives a runner
 restart. These paths do not activate any sandbox card.
 
 When a sandbox profile declares relay tiers, the runner requests relay
-admission after the turn is durable and before starting the Job. The Job input
-then contains `relay_protocol: responses`, the relay's `relay_url` ending in
-`/sandbox/v1`, and the admitted `model`. The separate `relay_token` Secret is
-the turn bearer, not a plan login or API key. A Codex image configures its
-Responses provider with that URL and passes the bearer through an environment
-variable; the image must not select a tier or receive upstream credentials.
+admission after the turn is durable and before starting the Job. Admission
+returns only a route and a protocol; the Job input then contains
+`relay_protocol`, the admitted `harness`, the relay's `relay_url` ending in
+that route, and the admitted `model`. The route and protocol are fixed by the
+tier selected at admission and are never chosen by the Job, the image or an
+individual request: `plan` and `api_key` speak Responses (`sandbox/v1`, Codex
+harness), `deepseek` speaks Messages (`deepseek`, DeepSeek harness). No
+Responses <-> Messages translation happens in the relay: a DeepSeek turn runs
+a Messages image and calls the existing server Messages relay with its turn
+bearer. The separate `relay_token` Secret is the turn bearer, not a plan login
+or API key; the image must not select a tier or receive upstream credentials.
 The relay binds each request to the admitted model and the previously selected
 tier. An eligible plan failure before the first response byte can switch to
 the authorized API tier; the persisted switch and request marker fence
-concurrent requests. After a response starts the tier cannot change.
+concurrent requests. A DeepSeek selection has no in-turn fallback: an
+exhaustion ends the turn and the next admission moves tier. After a response
+starts the tier cannot change.
 
 Plan admissions serialize per responsible and count live selections per seat.
 The Account card `max_concurrent` sets the limit (default 1; 0 disables it);
@@ -107,7 +114,10 @@ NULL: their reservation is reached through `turn_id` and `sandbox_turns`.
 The unique spend key of the runner's accounting marker remains unchanged.
 Sandbox completion uses only relay costs and does not add a runner cost row;
 two distinct model calls contribute two costs, and replaying either write
-contributes no additional cost.
+contributes no additional cost. The receipt's optional `relay` block records
+the served tier (`tier`, `protocol`, `harness`) only once the relay observed a
+first response byte; it never carries the plan account name, and it is `null`
+before delivery.
 
 An absent measurement, an unsettled provider request or an uncertain result
 keeps the full reserved amount. A known lower actual cost releases the unused
