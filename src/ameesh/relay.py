@@ -89,6 +89,9 @@ log = logging.getLogger("ameesh.relay")
 #: préfixe des routes du relais dans l'API d'exécuteur
 PREFIX = "/api/exec/v1/llm/"
 
+#: fin effective d'un tour médié : le jeton de tour est la seule preuve
+END_PATH = PREFIX + "turn/end"
+
 #: fournisseurs relayés : nom de route → (harnais du grand livre, amont par défaut)
 PROVIDERS = {
     "plan": {"harness": "codex",
@@ -726,6 +729,10 @@ class Relay:
                     urllib.parse.urlsplit(handler.path).path == PREFIX + 'sandbox/v1/responses'):
                 self._sandbox_responses(handler)
                 return
+            if (handler.command == 'POST' and
+                    urllib.parse.urlsplit(handler.path).path == END_PATH):
+                self._relay_end(handler)
+                return
             provider, rest = self._route(handler)
             from . import migrations
             try:
@@ -1084,15 +1091,63 @@ class Relay:
         except TokenError as exc:
             raise Refused(401, "authentication_error", "jeton refusé (%s)" % exc) from None
 
+    @staticmethod
+    def _bearer(handler) -> str:
+        """The Authorization bearer only; no ``x-api-key`` or query fallback."""
+        auth = handler.headers.get("authorization") or ""
+        return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
     def _plan_grant(self, handler):
         from . import mediated_relay_grants
-        auth = handler.headers.get("authorization") or ""
-        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        token = self._bearer(handler)
         try:
             with self._db_lock:
                 return mediated_relay_grants.verify(self.db, token, tier="plan")
         except TokenError:
             raise Refused(401, "authentication_error", "jeton refusé") from None
+
+    def _relay_end(self, handler):
+        """Release the plan seat on the effective end of a mediated run (#9674).
+
+        The opaque turn bearer is the only accepted proof: ``run_ref`` is
+        never read, so a forged or replayed signal cannot release another
+        run's grant.  ``revoke`` keeps the first ``revoked_at``; a repeated
+        call is therefore idempotent and leaves the registry proof unchanged.
+        """
+        from . import mediated_relay_grants, migrations
+        from . import db as db_mod
+        token = self._bearer(handler)
+        if not mediated_relay_grants.is_token(token):
+            raise Refused(401, "authentication_error", "jeton de tour absent ou invalide")
+        # An empty body is required: a run_ref in the request is not a proof
+        # and must not even be parsed.
+        length = handler.headers.get("content-length")
+        if handler.headers.get("transfer-encoding"):
+            handler.close_connection = True
+            raise Refused(400, "invalid_request_error", "corps vide attendu")
+        if length is not None:
+            text = length.strip()
+            if not text.isdigit() or int(text) != 0:
+                handler.close_connection = True
+                raise Refused(400, "invalid_request_error", "corps vide attendu")
+        try:
+            with self._db_lock:
+                migrations.require_compatible_writer(self.db)
+                grant = mediated_relay_grants.revoke(self.db, token)
+        except TokenError:
+            raise Refused(401, "authentication_error", "jeton de tour refusé") from None
+        except db_mod.DbError:
+            log.error("relais : fin de tour médié indisponible (schéma ou base)")
+            raise Refused(503, "api_error", "fin de tour indisponible") from None
+        if grant is None:
+            # A syntactically valid but unknown bearer frees nothing, and is
+            # not reported as a successful release.
+            raise Refused(401, "authentication_error", "jeton de tour inconnu")
+        log.info("relais : fin de tour médié (%s, %s)", grant["agent"], grant["tier"])
+        handler.send_response(204)
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
 
     def _read_body(self, handler) -> bytes:
         length = handler.headers.get("content-length")

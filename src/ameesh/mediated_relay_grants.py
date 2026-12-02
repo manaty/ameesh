@@ -288,13 +288,27 @@ def verify(db, token, *, tier):
                          row['tier'], row['policy_ref'], row['responsible'], row['account_name'], row['seat_ttl_seconds'])
 
 
+def is_token(value) -> bool:
+    """True for a syntactically valid mediated relay bearer."""
+    return isinstance(value, str) and bool(_TOKEN.fullmatch(value))
+
+
 def revoke(db, token):
-    """Revoke a bearer without retaining it in the database."""
-    if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+    """Revoke a bearer without retaining it in the database.
+
+    Idempotent: a replayed signal keeps the first ``revoked_at`` and returns
+    the same grant.  ``None`` means this bearer was never issued; no
+    ``run_ref`` or other free-form value is ever accepted as proof of the end
+    of a run.  The grant row itself is the registry proof of the release.
+    """
+    if not is_token(token):
         raise relay.TokenError('invalid mediated relay token')
-    db.execute('UPDATE mediated_relay_grants SET revoked_at = clock_timestamp() '
-               'WHERE token_sha256 = %s AND revoked_at IS NULL',
-               (hashlib.sha256(token.encode()).hexdigest(),))
+    rows = db.query(
+        'UPDATE mediated_relay_grants '
+        'SET revoked_at = coalesce(revoked_at, clock_timestamp()) '
+        'WHERE token_sha256 = %s RETURNING agent, tier, revoked_at',
+        (hashlib.sha256(token.encode()).hexdigest(),))
+    return rows[0] if rows else None
 
 
 def begin_plan_request(db, token, *, cfg, probed=None):

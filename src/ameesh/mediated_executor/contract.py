@@ -77,6 +77,7 @@ ROUTES = {
     "relay_grant": ("POST", "/relay-grant"),
     "relay_admission": ("POST", "/relay-admission"),
     "relay_selection": ("POST", "/relay-selection"),
+    "relay_end": ("POST", "/llm/turn/end"),
     "events": ("GET", "/events"),
     "bundle_in": ("GET", "/work/{agent}/bundle"),
     "bundle_out": ("POST", "/work/{agent}/bundle"),

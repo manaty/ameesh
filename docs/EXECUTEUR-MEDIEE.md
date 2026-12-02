@@ -688,6 +688,31 @@ plus de 24 h sont élaguées toutes les 10 minutes, l'audit après 90 jours.
   indisponible. Sans porte configurée, l'exécuteur médié rapporte
   `AlwaysAvailable`.
 
+### Fin effective d'un tour médié (#9674)
+
+Un grant plan (`amrg1.`) réserve un siège jusqu'à son échéance. Le
+consommateur qui détient le grant — par exemple un rôle médié d'IMA — signale
+la fin effective du run pour libérer le siège sans attendre le TTL :
+
+```text
+POST /api/exec/v1/llm/turn/end
+Authorization: Bearer <jeton de tour amrg1.…>
+corps vide
+```
+
+Le relais révoque le grant (`mediated_relay_grants.revoked_at`, première
+date conservée) et refuse ensuite toute requête sur ce jeton. L'appel est
+**idempotent** : le rejouer ne change pas la preuve au registre et ne libère
+rien d'autre. `run_ref` n'est jamais lu comme preuve ; un corps non vide est
+refusé (400), un jeton absent, mal formé ou inconnu aussi (401). Le siège
+plan devient disponible pour la sélection suivante dès que la révocation est
+commitée.
+
+Côté client, `HttpTransport.relay_end(grant)` envoie uniquement le jeton de
+tour (jamais le jeton de session) ; `mediated_relay_turn.end(transport,
+prepared)` l'appelle sur le tour préparé. Le Job sandbox libère déjà son
+siège à la clôture du tour et n'utilise pas cette route.
+
 ### Santé de la clé du relais (#317)
 
 Un HTTP 401 amont, ou un 403 identifié comme erreur d'authentification,
