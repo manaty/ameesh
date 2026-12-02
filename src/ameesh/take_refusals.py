@@ -245,22 +245,28 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
                     [], [])
         if file_decoupage.is_split_lot(item):
             return "split", "le lot de découpage appartient au pilote", [], []
-        if (item.get("external_executor") or "").strip():
-            return ("external", "réservé à %s" % item["external_executor"], [], [])
-        if ctx.backlog._hold_blocks(item, holds.get(ident), ctx.now):
-            return "hold", "hold de pilote encore vivant", [], []
-        wait = waits.get(ident)
-        if wait:
-            if wait.get("what") == "dependency":
-                return ("prerequisite", "attend %s" % ", ".join(
-                    "#%d" % int(i) for i in wait.get("lots") or ()), [], [])
-            if wait.get("what") == "scheduled":
-                return "scheduled", "début prévu %s" % wait.get("start"), [], []
-            return "prerequisite", str(wait), [], []
-        blockers = footprint.get(ident)
-        if blockers:
-            return ("footprint", "attend l'empreinte de %s" % ", ".join(
-                "#%d" % int(b["id"]) for b in blockers), [], [])
+    # #9663 : un panier passe par les mêmes gardes d'élément que la prise
+    # (`_assign_ready` → `assign_capped` : exécutant externe, hold relu sous
+    # verrou, empreinte chevauchée). Sans elles, un panier retenu par
+    # l'empreinte d'un lot validé non fusionné était noté « prêt mais non
+    # pris » pendant des heures (#9631, 01/12 : 5 h 07 derrière #9620).
+    if (item.get("external_executor") or "").strip():
+        return ("external", "réservé à %s" % item["external_executor"], [], [])
+    if ctx.backlog._hold_blocks(item, holds.get(ident), ctx.now):
+        return "hold", "hold de pilote encore vivant", [], []
+    wait = waits.get(ident)
+    if wait:
+        if wait.get("what") == "dependency":
+            return ("prerequisite", "attend %s" % ", ".join(
+                "#%d" % int(i) for i in wait.get("lots") or ()), [], [])
+        if wait.get("what") == "scheduled":
+            return "scheduled", "début prévu %s" % wait.get("start"), [], []
+        return "prerequisite", str(wait), [], []
+    blockers = footprint.get(ident)
+    if blockers:
+        return ("footprint", "attend l'empreinte de %s" % ", ".join(
+            "#%d" % int(b["id"]) for b in blockers), [], [])
+    if kind == "lot":
         if item.get("pending_decision") or item.get("decision_milestone"):
             return "decision", "une décision est en attente", [], []
         if set(item.get("required_capabilities") or ()) & set(
@@ -338,11 +344,11 @@ def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
     if not entries:
         return []
     ctx = _Context(cfg, db, listing, now)
-    lots = [entry["item"] for entry in entries if entry["kind"] == "lot"]
     items = [entry["item"] for entry in entries]
     holds = ctx.holds(items)
     waits = ctx.waits(items)
-    footprint = ctx.footprint(lots)
+    # #9663 : la garde d'empreinte de la prise vaut aussi pour les paniers
+    footprint = ctx.footprint(items)
     rows = []
     # Les lots d'abord : un panier n'est pas pris tant qu'un lot de roadmap de
     # son équipe peut l'être (#2584). Le motif du panier nomme alors ce lot,
