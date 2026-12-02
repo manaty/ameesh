@@ -16,6 +16,9 @@
 # pyproject.toml, promu depuis le manifeste distant (jamais depuis une
 # reconstruction locale).
 #
+# La garde statique du contexte (#9688) tourne avant le build : un data-file
+# absent de l'étage roue échoue là, sans réseau ni tag publié.
+#
 # Toute la publication (lecture du registre, push du tag sha, promotion du tag
 # de version) vit dans deploy/approve-image/publish.sh : une absence de tag ne
 # se conclut que sur un 404, et le tag de version recopie le manifeste distant
@@ -72,6 +75,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "version $version, revision $revision (tag sha-$sha12)"
 
+      - name: Garde du contexte (.dockerignore et data-files)
+        # #9688 : échoue avant le build si l'étage roue du Containerfile ne
+        # reçoit pas les sources de [tool.setuptools.data-files] (pip wheel
+        # échouerait sur un checkout propre). La garde couvre aussi le
+        # Dockerfile du runner et le Containerfile de l'exécuteur.
+        run: python3 scripts/garde-dockerfile.py
+
       - name: Build de l'image
         # L'image locale ne sert qu'a creer le tag sha si le registre prouve
         # son absence ; elle n'est jamais poussee sous le tag de version.
@@ -84,6 +94,16 @@ jobs:
             .
           docker image inspect --format 'image locale {{.Id}} ({{.Size}} octets)' \
             "$IMAGE:sha-${{ steps.meta.outputs.sha12 }}"
+
+      - name: Attestation des data-files dans l'image
+        # #9688 : la roue installée porte les sources des data-files ; sans ce
+        # contrôle, un wheel amputé s'installerait et l'image sortirait
+        # incomplète.
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python3 \
+            "$IMAGE:sha-${{ steps.meta.outputs.sha12 }}" -c \
+            'import pathlib, sysconfig; d = pathlib.Path(sysconfig.get_path("data")) / "share/ameesh"; manquants = sorted(n for n in ("mise-a-jour", "postgres", "sql") if not (d / n).is_dir()); assert not manquants, (d, manquants); print("data-files présents :", d)'
 
       - name: Publication (tags immuables, digest)
         id: publish

@@ -31,6 +31,13 @@ FROM ${PYTHON_IMAGE} AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
+# #9688 : `[tool.setuptools.data-files]` de pyproject.toml liste des fichiers
+# sous ces trois répertoires ; sans eux, `pip wheel .` échoue sur un checkout
+# propre (« doesn't exist or not a regular file »). `.dockerignore` les
+# réintègre explicitement depuis #9679, pas tout `deploy`.
+COPY deploy/mise-a-jour ./deploy/mise-a-jour
+COPY deploy/postgres ./deploy/postgres
+COPY deploy/sql ./deploy/sql
 RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
 # --- image d'exécution -------------------------------------------------------
