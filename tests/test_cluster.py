@@ -506,6 +506,9 @@ HORS_CONTRAT = {
     # #7761 : curseurs et corrélations internes, fermés au superviseur.
     "pre_act_audit_cursors": {"project", "repo", "workflow", "activated_at", "scanned_through"},
     "pre_act_audit_runs": {"repo", "run_id", "attempt", "workflow", "pregeste_id", "reason"},
+    # #9657 (0625) : décisions et preuves de livraison conservées pour les clients du projet.
+    "roadmap_project_events": {"project_id", "version", "decision_id", "at", "decision",
+                               "before_value", "after_value"},
     # #7565 (0583): narrow bureau catch-up views, closed to both supervisor
     # roles. Decision proofs include signature material; no GRANT added.
     "ameesh_staging_attestations": {"id", "type", "object", "project", "data",
