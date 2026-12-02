@@ -191,6 +191,15 @@ KEPT = (
     # gate up by this spelling, and a rename must not rewrite the history of
     # who lift an incident.
     "work_creation_gate.lifted_by",
+    # #6884 (0626, 0627) : les projets de roadmap gardent leurs acteurs comme
+    # preuves datées (journal de rattachement, déplacements de portefeuille).
+    # `roadmap_portfolios.created_by` est contraint à figurer dans `editors`
+    # (CHECK) : le réécrire seul casserait la contrainte, et les droits du
+    # portefeuille restent une autorité accordée, comme les listes d'exécutants.
+    # Les deux `.name` nomment un portefeuille, jamais un agent.
+    "roadmap_project_link_events.actor",
+    "roadmap_portfolios.created_by", "roadmap_portfolios.name",
+    "roadmap_portfolio_moves.actor", "roadmap_portfolio_moves.name",
 ) + dev_tables.KEPT
 
 #: Noms de colonnes qui peuvent désigner une identité d'agent quelque part
