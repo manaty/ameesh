@@ -187,6 +187,9 @@ KEPT = (
     "sandbox_turns.owner",  # Runner lease owner, never an agent identity.
     "standing_approvals.approver", "standing_approvals.registered_by",
     "standing_approvals.revoked_by", "turn_cost_corrections.actor",
+    # #9654 (0626) : le journal append-only conserve l'auteur de la décision
+    # de rattachement à sa date, y compris après un renommage de l'agent.
+    "roadmap_project_link_events.actor",
     "work_module_milestones.actor",
     # #9569 (0618): who lifted the creation freeze, validated by
     # `work.corrector` at the time of the gesture — dated audit evidence like
