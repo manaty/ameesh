@@ -204,7 +204,7 @@
         child-pod provisioner: heartbeat the frozen template, start one
         requested child, delete expired pods and hosts (#7697, system actor;
         requires the Kubernetes ServiceAccount of deploy/k8s/pod-provisioner);
-  ameesh portfolio list|get|affected|apply    roadmap projects, decisions and portfolio (JSON);
+  ameesh portfolio list|get|affected|apply|create|order|move-before    roadmap projects and shared portfolios (JSON);
   ameesh prices [--json]      #8338 : barème effectif (défauts ou fichier local),
         par modèle et majorant d'un modèle inconnu par harnais (lecture seule) ;
   ameesh process check <page.md> [--ref REF] [--version N] [--json]

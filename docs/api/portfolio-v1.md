@@ -1,6 +1,8 @@
 # Roadmap project portfolio v1
 
-A roadmap project is identified by `<canon>/<local-id>`. Its definition comes from the accepted Git canon. The portfolio records decisions and observations against the exact synchronized revision. All four commands write one UTF-8 JSON object to stdout on success. On failure the CLI exits nonzero and reports the error on stderr.
+A roadmap project is identified by `<canon>/<local-id>`. Its definition comes from the accepted Git canon. The portfolio records decisions and observations against the exact synchronized revision. The commands write one UTF-8 JSON object to stdout on success. On failure the CLI exits nonzero and reports the error on stderr.
+
+The machine-readable schemas describe the decision envelope and the responses available to clients. [Decision schema](../schemas/ameesh-project-decision-1.schema.json) · [Response schema](../schemas/ameesh-portfolio-1.schema.json)
 
 | Command | Result in `ameesh-portfolio/1` |
 |---|---|
@@ -8,6 +10,9 @@ A roadmap project is identified by `<canon>/<local-id>`. Its definition comes fr
 | `ameesh portfolio get ID` | `definition`, `definition_history`, `lifecycle`, `work`, `link_history`. A retired card remains available by ID. An unavailable ID yields an error. |
 | `ameesh portfolio affected LOT` | `lot` is the execution lot number. Each entry of `projects` gives the active project's `project_id`, its `relations` and the matching `paths`. |
 | `ameesh portfolio apply ID FILE [--actor human:ID]` | `project` and `event` identify the project and its durable receipt. Supply `-` to read the decision from stdin. |
+| `ameesh portfolio create NAME [--id ID] [--editor PRINCIPAL] [--reader PRINCIPAL] [--actor human:ID]` | Creates the named portfolio. Repeat each option as needed. The ID sequence sets the initial order. Its creator also has edit rights. Returns `portfolio`. |
+| `ameesh portfolio order NAME [--actor human:ID]` | A reader or editor receives `portfolio.name`, `version`, `projects` (ordered readable IDs), `can_edit` and ordered `history`. |
+| `ameesh portfolio move-before NAME PROJECT BEFORE --if-version N --decision-id KEY [--actor human:ID]` | An editor moves one member immediately before another. The receipt in `event` gives the actor, decision ID, projects, timestamp and resulting version. |
 
 Summary fields are `id`, `title`, `outcome`, `responsible`, `revision`, `state`, `initial_delivery_target`, `delivery_forecast`, `next_milestone` and `last_verified`. Delivery dates refer to the explicitly designated delivery milestone. The next milestone is a milestone object. An absent fact is `null`. A deliberately unknown date has precision `unknown`. Undated projects remain selectable.
 
@@ -58,7 +63,7 @@ A calendar date is `YYYY-MM-DD`. A target or forecast uses one of these objects.
  {"precision":"unknown"}]
 ```
 
-A bound session writes as its agent. An unbound human terminal names the human with `--actor human:ID`. A delivery, commitment or change of state requires the responsible human recorded in the applicable canon revision and a connection authorized to record accepted decisions. The shipped SQL guard reserves accepted decisions for the storage owner. Executor connections can record agent proposals, observations and distributions under their existing privileges. Clients retain their own read permissions for definitions, histories and lots. The response to a failed read contains no partial portfolio.
+A bound runner or session acts as its agent. A human terminal uses `--actor human:ID`. Its real local account and configured host must match an entry of the Member card’s `local_accounts` in the synchronized canon. Configure that approved canon on the client host before acting. A delivery, commitment or change of state requires the responsible human recorded in the applicable canon revision and a connection authorized to record accepted decisions. The shipped SQL guard reserves accepted decisions for the storage owner. Executor connections can record agent proposals, observations and distributions under their existing privileges. Clients retain their own read permissions for definitions, histories and lots. The response to a failed read contains no partial portfolio.
 
 ## Example
 
@@ -74,4 +79,28 @@ jq '{
 }' project.json > engage.json
 ameesh portfolio apply "$project" engage.json --actor "$(jq -r .definition.responsible project.json)"
 ameesh portfolio list --id "$project"
+```
+
+## Shared order
+
+The named portfolio has its own membership, access lists and version. Its order starts at version 0. A reader gets the same sequence as an editor for the projects both may see. Other named portfolios and delivery forecasts keep their own values. The underlying database credential belongs to the trusted application. End users use the authenticated interface. Each read and move checks the portfolio's access list.
+
+The standard staging role replay enables row-level security on the two new tables. On a local installation that only runs `ameesh migrate`, run the following from the checkout under the migration connection before creating the first named portfolio. Storage refuses the first insertion until both tables are protected.
+
+```sh
+python -m ameesh.droits_roles --sql-dir deploy/sql --only role-roadmap-portfolio.sql
+```
+
+For a separately provisioned application service, the RLS policies recognize membership in the SQL group `ameesh_roadmap_portfolio`. Provision this group and its privileges through the normal deployment process if needed. The migration creates the policies without granting access to existing roles. The service needs schema USAGE, SELECT and INSERT on `roadmap_portfolios` and `roadmap_portfolio_moves`, UPDATE on the `project_ids` and `version` columns of `roadmap_portfolios`, and its existing project and identity reads. The local table owner can also run these operations.
+
+Before an edit, keep the version returned by `order`. Use a stable decision ID per intended move. A successful replay returns the original receipt. If another editor changed the order, a request based on the older version exits with status 3 and writes an `ameesh-portfolio/1` object with `error: "conflict"` on stderr. Refresh the order and ask the editor to confirm their intent before issuing a new decision.
+
+```sh
+ameesh portfolio create field-programme --id acme/expo --id acme/north \
+  --actor human:coordinator --editor human:deputy --reader human:analyst
+ameesh portfolio order field-programme --actor human:coordinator
+ameesh portfolio move-before field-programme acme/north acme/expo \
+  --if-version 0 --decision-id move-01 --actor human:coordinator
+# From the analyst's authorized terminal
+ameesh portfolio order field-programme --actor human:analyst
 ```

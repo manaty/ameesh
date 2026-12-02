@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ameesh-portfolio/1",
+  "description": "Public CLI envelopes. Clients may ignore additive fields. See docs/api/portfolio-v1.md for individual events and operations.",
+  "type": "object",
+  "required": ["schema"],
+  "properties": {"schema": {"const": "ameesh-portfolio/1"}},
+  "oneOf": [
+    {
+      "title": "Project selection",
+      "required": ["projects", "counts"],
+      "properties": {
+        "projects": {"type": "array", "items": {"$ref": "#/$defs/summary"}},
+        "counts": {
+          "type": "object", "required": ["lots", "prerequisites"],
+          "properties": {"lots": {"type": "integer", "minimum": 0}, "prerequisites": {"type": "integer", "minimum": 0}}
+        }
+      }
+    },
+    {
+      "title": "Project detail",
+      "required": ["definition", "definition_history", "lifecycle", "work", "link_history"],
+      "properties": {
+        "definition": {"type": "object", "required": ["id", "revision", "active", "responsible", "beneficiaries", "acceptance_criterion"]},
+        "lifecycle": {"type": "object", "required": ["state", "version", "milestones", "versions", "history", "delivery"]},
+        "work": {"type": "object", "required": ["link_version", "links", "lots", "prerequisites"]},
+        "definition_history": {"type": "array"}, "link_history": {"type": "array"}
+      }
+    },
+    {
+      "title": "Affected projects",
+      "required": ["lot", "projects"],
+      "properties": {
+        "lot": {"type": "integer", "minimum": 1},
+        "projects": {"type": "array", "items": {"type": "object", "required": ["project_id", "relations", "paths"]}}
+      }
+    },
+    {
+      "title": "Decision receipt",
+      "required": ["event"],
+      "properties": {"event": {"type": "object", "required": ["actor", "version"]}}
+    },
+    {
+      "title": "Shared named portfolio",
+      "required": ["portfolio"],
+      "properties": {
+        "portfolio": {
+          "type": "object", "required": ["name", "version", "projects", "can_edit", "history"],
+          "properties": {
+            "name": {"type": "string"}, "version": {"type": "integer", "minimum": 0},
+            "projects": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+            "can_edit": {"type": "boolean"}, "history": {"type": "array"}
+          }
+        }
+      }
+    },
+    {
+      "title": "Order conflict (stderr, exit status 3)",
+      "required": ["error", "message"],
+      "properties": {"error": {"const": "conflict"}, "message": {"type": "string"}}
+    }
+  ],
+  "$defs": {
+    "summary": {
+      "type": "object",
+      "required": ["id", "title", "outcome", "responsible", "revision", "state", "initial_delivery_target", "delivery_forecast", "next_milestone", "last_verified"],
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"}, "outcome": {"type": "string"},
+        "responsible": {"type": "string"}, "revision": {"type": "string"},
+        "state": {"enum": ["proposed", "engaged", "suspended", "abandoned", "delivered"]},
+        "initial_delivery_target": {"type": ["object", "null"]}, "delivery_forecast": {"type": ["object", "null"]},
+        "next_milestone": {"type": ["object", "null"]}, "last_verified": {"type": ["string", "null"], "format": "date"}
+      }
+    }
+  }
+}

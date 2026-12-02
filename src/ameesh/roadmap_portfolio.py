@@ -7,6 +7,7 @@ import json
 import sys
 
 from . import config, db as database, roadmap, roadmap_project_lifecycle as lifecycle
+from . import roadmap_portfolio_order as ordering, roadmap_project_identity as identity
 from . import roadmap_project_links as links, roadmap_projects as projects, work
 
 SCHEMA = "ameesh-portfolio/1"
@@ -104,11 +105,47 @@ def build_parser():
     detail.add_argument("project")
     affected = sub.add_parser("affected", help="list projects affected by a lot")
     affected.add_argument("lot", type=int)
+    create = sub.add_parser("create", help="create a shared portfolio with an ordered selection")
+    create.add_argument("name")
+    create.add_argument("--id", action="append", default=[], help="project ID in initial display order")
+    create.add_argument("--editor", action="append", default=[], help="additional editor (repeatable)")
+    create.add_argument("--reader", action="append", default=[], help="read-only principal (repeatable)")
+    ordered = sub.add_parser("order", help="read a named portfolio and its order history")
+    ordered.add_argument("name")
+    move = sub.add_parser("move-before", help="move a member immediately before another member")
+    move.add_argument("name")
+    move.add_argument("project")
+    move.add_argument("before")
+    move.add_argument("--if-version", type=int, required=True, help="observed portfolio version")
+    move.add_argument("--decision-id", required=True, help="stable ID for retrying this decision")
     change = sub.add_parser("apply", help="apply or replay one versioned decision")
     change.add_argument("project")
     change.add_argument("file", help="UTF-8 JSON file, or - for stdin")
-    change.add_argument("--actor", help="human:<id> at a human terminal, otherwise the session identity")
+    for command in (change, create, ordered, move):
+        command.add_argument("--actor", help="verified human:<id>, or use the bound agent identity")
     return parser
+
+
+def run(db, cfg, args, doc=None):
+    if args.command in ("list", "affected", "get"):
+        # Canon, milestones and epic membership share one read snapshot.
+        with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
+            return read(tx, args)
+    canon_id = args.project.partition("/")[0] if args.command == "apply" else None
+    actor = identity.actor(cfg, db, args.actor, canon_id=canon_id)
+    if args.command == "apply":
+        return {"schema": SCHEMA, "project": args.project, "event": apply(db, args.project, doc, actor)}
+    if args.command == "move-before":
+        event = ordering.move_before(db, args.name, project=args.project, before=args.before,
+                                     expected_version=args.if_version, decision_id=args.decision_id, actor=actor)
+        return {"schema": SCHEMA, "event": event}
+    if args.command == "create":
+        portfolio = ordering.create(db, args.name, project_ids=args.id, readers=args.reader,
+                                    editors=args.editor, actor=actor)
+    else:
+        portfolio = ordering.get(db, args.name, actor=actor)
+    portfolio["projects"] = portfolio.pop("project_ids")
+    return {"schema": SCHEMA, "portfolio": portfolio}
 
 
 def main(argv=None):
@@ -119,17 +156,12 @@ def main(argv=None):
         db = database.connect(cfg)
         try:
             database.require_schema(db)
-            if doc is None:
-                # Canon, milestones and epic membership share one read snapshot.
-                with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
-                    result = read(tx, args)
-            else:
-                actor = work.milestone_actor(cfg, db, args.actor, what="project decision")
-                if actor == work.UNKNOWN_ACTOR:
-                    raise ValueError("a project decision needs a bound identity or --actor human:<id>")
-                result = {"schema": SCHEMA, "project": args.project, "event": apply(db, args.project, doc, actor)}
+            result = run(db, cfg, args, doc)
         finally:
             db.close()
+    except ordering.Conflict as exc:
+        print(json.dumps({"schema": SCHEMA, "error": "conflict", "message": str(exc)}), file=sys.stderr)
+        return 3
     except (ValueError, work.WorkError, database.DbError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
