@@ -301,6 +301,16 @@ def _accepter_le_proprietaire_du_banc():
         yield
 
 
+def _racine_temporaire(test, prefixe):
+    """Un dossier jetable en 0700 : le parent de l'invité peut porter SGID,
+    que `TemporaryDirectory` et `mkdir` héritent et que la garde refuse."""
+    temp = tempfile.TemporaryDirectory(prefix=prefixe)
+    test.addCleanup(temp.cleanup)
+    racine = Path(temp.name)
+    racine.chmod(0o700)
+    return racine
+
+
 class Paquet:
     """Un dépôt, un lock et un wheelhouse synthétiques, prêts à produire."""
 
@@ -359,9 +369,7 @@ def _patches(ameesh):
 
 class LockTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='5666-lock-')
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = _racine_temporaire(self, '5666-lock-')
 
     def ecrire(self, texte, nom='lock.txt'):
         chemin = self.root / nom
@@ -427,9 +435,7 @@ class LockTest(unittest.TestCase):
 
 class RoueTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='5666-roues-')
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = _racine_temporaire(self, '5666-roues-')
         self.wheelhouse = self.root / 'wheelhouse'
         self.wheelhouse.mkdir(mode=0o700)
         self.ameesh = _roue(self.wheelhouse, 'ameesh', '1.0',
@@ -528,9 +534,7 @@ class RoueTest(unittest.TestCase):
 
 class ArbreTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='5666-arbre-')
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = _racine_temporaire(self, '5666-arbre-')
         self.proprietaires = frozenset((0, os.geteuid()))
 
     def test_mesure_deterministe_et_sensible(self):
@@ -603,9 +607,7 @@ class InterpreteurTest(unittest.TestCase):
     """Le refus d'un home non root survit au choix du Python du banc."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='5666-interpreteur-')
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = _racine_temporaire(self, '5666-interpreteur-')
 
     @unittest.skipIf(os.geteuid() == 0, 'le banc ne tourne pas root')
     def test_home_non_root_refuse(self):
