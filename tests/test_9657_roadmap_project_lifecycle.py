@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
+from ameesh import agent_rename, registry, work
 from ameesh import roadmap_project_lifecycle as lifecycle
 from tests.support import PgTestCase
 
@@ -182,3 +184,39 @@ class ProjectLifecycleTest(PgTestCase):
     def test_project_can_be_abandoned_before_engagement(self):
         self.apply("abandon", reason="beneficiary withdrew")
         self.assertEqual(self.view()["state"], "abandoned")
+
+    # -- #9655 : the replay follows `ameesh agent rename` -------------------
+
+    def register(self, *names):
+        for name in names:
+            registry.upsert(self.db, name, host=self.cfg.host, harness="codex")
+        spellings = "{%s}" % ",".join(names + ("p9657-beta",))
+        self.addCleanup(self.db.execute,
+                        "DELETE FROM agent_registry WHERE name = ANY(%s::text[])"
+                        " OR aliases && %s::text[]", (spellings, spellings))
+
+    def test_observation_replay_after_agent_rename_returns_the_original_receipt(self):
+        self.register("p9657-alpha", "p9657-gamma")
+        self.milestone()
+        documents = [
+            ("observe", {"milestone": "rollout", "date": "2026-12-04", "proof": self.proof}),
+            ("distribute", {"product": "field", "version": "1.0.9", "platform": "mobile",
+                            "date": "2026-12-03", "proof": self.proof}),
+            ("propose-target", {"milestone": "rollout",
+                                "date": {"precision": "month", "value": "2027-01"}}),
+        ]
+        receipts = [(operation, data, self.apply(operation, data, actor="p9657-alpha"))
+                    for operation, data in documents]
+        with mock.patch.object(work, "corrector", return_value="human:owner"):
+            agent_rename.rename(self.cfg, self.db, "p9657-alpha", "p9657-beta", reason="test #9655")
+        for operation, data, receipt in receipts:
+            version = receipt["version"] - 1
+            with self.subTest(operation=operation):
+                self.assertEqual(receipt["actor"], "p9657-alpha")
+                for actor in ("p9657-beta", "p9657-alpha"):
+                    self.assertEqual(self.apply(operation, data, actor=actor, expected_version=version,
+                                                decision_id="d%d" % version), receipt)
+                with self.assertRaisesRegex(lifecycle.LifecycleError, "already used"):
+                    self.apply(operation, data, actor="p9657-gamma", expected_version=version,
+                               decision_id="d%d" % version)
+        self.assertEqual(self.view()["version"], 4)
