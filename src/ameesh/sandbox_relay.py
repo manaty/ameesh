@@ -203,6 +203,18 @@ def select_once(db, admission, policy, *, select_plan, api_available):
                      (admission.responsible,))
             _identity(tx, identity.turn, identity.agent, identity.lease_owner,
                       identity.lease_epoch, identity.host)
+            current = tx.query('select responsible,canon from agent_registry where name = %s',
+                               (identity.agent,))
+            if (len(current) != 1 or current[0]['responsible'] != admission.responsible
+                    or current[0]['canon'] != admission.registry_canon):
+                raise relay.TokenError('sandbox admission changed')
+            rows = tx.query('select tier,account_name,policy_ref from sandbox_relay_selections'
+                            ' where turn_id = %s', (identity.turn,))
+            if rows:
+                row = rows[0]
+                if row['policy_ref'] != fingerprint or row['tier'] not in policy.order:
+                    raise relay.TokenError('sandbox selection mismatch')
+                return row['tier'], row['account_name']
             for tier in policy.order:
                 account = None
                 if tier == 'plan':

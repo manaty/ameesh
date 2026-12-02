@@ -924,19 +924,24 @@ class Relay:
             with self._db_lock:
                 migrations.require_compatible_writer(self.db)
                 admission = sandbox_relay.Tokens(self.db).verify_plan_admission(token)
-                policy = sandbox_relay.admitted_policy(self.cfg, admission)
+            policy = sandbox_relay.admitted_policy(self.cfg, admission)
 
-                def available(model):
-                    try:
-                        key = sandbox_relay.api_key_for_admission(self.cfg, admission)
-                    except TokenError:
-                        return False
-                    return self._openai_model_available(model, key)
-
+            # Credential refresh and upstream probes must not block other requests.
+            probed = (mediated_plan_auth.usable_accounts(self.cfg, admission.responsible)
+                      if 'plan' in policy.order else [])
+            available = False
+            if 'api_key' in policy.order:
+                try:
+                    key = sandbox_relay.api_key_for_admission(self.cfg, admission)
+                    available = self._openai_model_available(admission.model, key)
+                except TokenError:
+                    pass
+            with self._db_lock:
                 sandbox_relay.select_once(
                     self.db, admission, policy,
                     select_plan=lambda tx, responsible, agent: mediated_plan_auth.select_account(
-                        tx, self.cfg, responsible, agent), api_available=available)
+                        tx, self.cfg, responsible, agent, probed=probed),
+                    api_available=lambda _: available)
         except TokenError:
             raise Refused(403, 'permission_error', 'sandbox admission refused') from None
         except db_mod.DbError:
@@ -1209,6 +1214,7 @@ class Relay:
         conn = self._connection(base)
         reached = False
         status = 0
+        response_accepted = False
         try:
             try:
                 conn.request("POST", path, body=payload, headers=headers)
@@ -1227,6 +1233,7 @@ class Relay:
                     self._auth_failed(provider, key, status)
             if before_response is not None:
                 before_response(relay_request, status, raw)
+            response_accepted = True
             handler.send_response(status)
             handler.send_header("Content-Type", ctype)
             request_id = response.getheader("request-id")
@@ -1252,7 +1259,7 @@ class Relay:
                     pass
         finally:
             conn.close()
-            if reached and status == 200:
+            if reached and status == 200 and response_accepted:
                 field = "max_output_tokens" if provider in ("plan", "api_key") else "max_tokens"
                 billed = settle(meter.usage, request_bytes, int(body.get(field) or self.config.max_tokens))
                 self._record(identity, provider, billed, turn, session or None,

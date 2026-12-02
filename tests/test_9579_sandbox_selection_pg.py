@@ -103,13 +103,20 @@ class SandboxSelectionConcurrencyTest(PgTestCase):
                 connection.close()
 
     def test_http_plan_fallback_persists_and_uses_only_turn_bearer(self):
+        self._http_plan_fallback(429)
+
+    def test_http_200_plan_unavailable_falls_back(self):
+        self._http_plan_fallback(200)
+
+    def _http_plan_fallback(self, plan_status):
         calls = []
         class Upstream(BaseHTTPRequestHandler):
             def do_POST(self):
                 calls.append((self.path, self.headers.get('Authorization')))
                 self.rfile.read(int(self.headers['Content-Length']))
-                code = 429 if self.path.startswith('/plan') else 200
-                data = (b'{"error":"quota"}' if code == 429 else
+                is_plan = self.path.startswith('/plan')
+                code = plan_status if is_plan else 200
+                data = ((b'{"error":"quota"}' if code == 429 else b'{"error":{"code":"plan_unavailable"}}') if is_plan else
                         b'{"model":"model","usage":{"input_tokens":1,"output_tokens":1}}')
                 self.send_response(code)
                 self.send_header('Content-Type', 'application/json')
@@ -161,11 +168,13 @@ class SandboxSelectionConcurrencyTest(PgTestCase):
             self.assertEqual(calls, [('/plan/responses', 'Bearer plan-secret'),
                                      ('/v1/responses', 'Bearer api-secret')])
             row = self.db.query('select * from sandbox_relay_selections')[0]
-            self.assertEqual((row['tier'], row['fallback_reason']), ('api_key', 'rate_limit'))
+            self.assertEqual((row['tier'], row['fallback_reason']),
+                             ('api_key', 'rate_limit' if plan_status == 429 else 'plan_unavailable'))
             self.assertIsNotNone(row['first_byte_at'])
             self.assertEqual(self.db.query('select state from tranche_relay_requests')[0]['state'], 'recorded')
-            self.assertTrue(self.db.query("select 1 from account_rate_events where account = %s"
-                                          " and harness = %s and agent = %s", ('seat', 'codex', 'agent')))
+            if plan_status == 429:
+                self.assertTrue(self.db.query("select 1 from account_rate_events where account = %s"
+                                              " and harness = %s and agent = %s", ('seat', 'codex', 'agent')))
         finally:
             server.shutdown()
             server.server_close()

@@ -153,11 +153,13 @@ class SelectionConfigurationTest(unittest.TestCase):
              mock.patch('ameesh.mediated_plan_auth.credentials') as credentials, \
              mock.patch('ameesh.cost.CostBook'), \
              mock.patch('ameesh.accounts.choose', return_value=choice) as choose:
-            self.assertEqual(select(mock.Mock(), 'human:alice', 'agent'), 'alice')
+            db = mock.Mock()
+            db.query.return_value = []
+            self.assertEqual(select(db, 'human:alice', 'agent'), 'alice')
             credentials.assert_called_once_with([alice], 'human:alice', 'alice')
             self.assertEqual(choose.call_args.args[3], [alice])
             choice.profile = None
-            self.assertIsNone(select(mock.Mock(), 'human:alice', 'agent'))
+            self.assertIsNone(select(db, 'human:alice', 'agent'))
 
     def test_explicit_config_installs_callbacks_and_rejects_unsafe_urls(self):
         from ameesh.mediated_executor.server import configure_relay_selection

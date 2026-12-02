@@ -32,6 +32,28 @@ class RouteTierTest(TestCase):
                     plan_selector=available)
         available.assert_not_called()
 
+    def test_finalizer_probes_after_admission_before_transaction(self):
+        conn = object()
+        @contextmanager
+        def connection():
+            yield conn
+        pool = SimpleNamespace(connection=connection)
+        events = []
+        probe = lambda holder: events.append(('probe', holder)) or ['seat']
+        selector = mock.Mock()
+        finalizer = grants.finalizer_for_pool(pool, policies={}, base_urls={},
+                                             has_deepseek_harness=False,
+                                             plan_selector=selector, plan_probe=probe)
+        def finish(db, **kwargs):
+            events.append(('finalize', db))
+            kwargs['plan_selector']('tx', 'human:alice', 'agent')
+            return 'grant'
+        with mock.patch.object(grants, 'admit', return_value=SimpleNamespace(responsible='human:alice')), \
+             mock.patch.object(grants, 'finalize', side_effect=finish):
+            self.assertEqual(finalizer('session', {'tier': 'plan', 'responsible': 'human:alice'}), 'grant')
+        self.assertEqual(events, [('probe', 'human:alice'), ('finalize', conn)])
+        selector.assert_called_once_with('tx', 'human:alice', 'agent', probed=['seat'])
+
     def test_scoped_bearer_is_verified_for_the_route_tier(self):
         scoped = SimpleNamespace(headers={'authorization': 'Bearer amrg1.' + 'x' * 43})
         server = SimpleNamespace(db=object(), _db_lock=threading.Lock(), verifier=mock.Mock())
@@ -113,6 +135,27 @@ class GrantsTest(PgTestCase):
                 grants.finalize(self.db, **dict(args, policy_ref='sha256:stale'))
             with self.assertRaises(AuthError):
                 grants.finalize(self.db, **dict(args, tier='api_key', account_name=None))
+
+    def test_live_grant_occupies_plan_seat(self):
+        from ameesh import mediated_plan_auth
+        from ameesh.accounts import Profile
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
+        policy = Policy('server', ('plan',))
+        profile = Profile('codex', 'seat', holder='human:alice', max_concurrent=1)
+        cfg = SimpleNamespace(host='host', state_dir='unused')
+        def select(tx, holder, agent):
+            return mediated_plan_auth.select_account(tx, cfg, holder, agent, probed=[profile])
+        args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
+                    base_urls={'plan': 'https://relay.example/v1'}, tier='plan', account_name=None,
+                    responsible='human:alice', policy_ref=policy.fingerprint(),
+                    has_deepseek_harness=False, plan_selector=select)
+        with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}), \
+             mock.patch('ameesh.cost.CostBook'), \
+             mock.patch('ameesh.accounts.choose', return_value=SimpleNamespace(profile=profile, auth_blocked=False)):
+            grants.finalize(self.db, **args)
+            with self.assertRaises(AuthError):
+                grants.finalize(self.db, **dict(args, run_ref='other'))
+            self.assertEqual(len(self.db.query('select * from mediated_relay_grants')), 1)
 
     def test_scoped_bearer_and_immediate_lease_and_executor_revocation(self):
         # Scope has its own integration tests; keep the real L110 token and SQL here.

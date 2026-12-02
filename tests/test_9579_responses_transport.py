@@ -160,6 +160,9 @@ class ResponsesTransportTest(unittest.TestCase):
         with mock.patch('ameesh.migrations.require_compatible_writer'), \
              mock.patch('ameesh.sandbox_relay.Tokens') as tokens, \
              mock.patch('ameesh.sandbox_relay.admitted_policy', return_value=SimpleNamespace(order=('plan', 'api_key'), allow_paid_fallback=True)), \
+             mock.patch('ameesh.mediated_plan_auth.usable_accounts', return_value=[]), \
+             mock.patch('ameesh.sandbox_relay.api_key_for_admission', return_value='key'), \
+             mock.patch.object(instance, '_openai_model_available', return_value=True), \
              mock.patch('ameesh.sandbox_relay.select_once', return_value=('plan', 'private-seat')):
             tokens.return_value.verify_plan_admission.return_value = admission
             instance.handle(handler)

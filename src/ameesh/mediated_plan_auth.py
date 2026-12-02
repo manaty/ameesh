@@ -133,13 +133,29 @@ def credentials(profiles, responsible, account_name, *, now=None, endpoint=TOKEN
         raise PlanAuthError('native plan login unavailable') from None
 
 
-def select_account(db, cfg, responsible, agent):
+def usable_accounts(cfg, responsible):
+    """Probe credentials before acquiring database locks."""
+    from . import accounts
+    from .mediated_relay_policy import eligible_plan_profiles
+    profiles = eligible_plan_profiles(accounts.profiles(cfg, 'codex'), responsible)
+    usable = []
+    for profile in profiles:
+        try:
+            credentials(profiles, responsible, profile.name)
+        except (PlanAuthError, OSError, ValueError):
+            continue
+        usable.append(profile)
+    return usable
+
+
+def select_account(db, cfg, responsible, agent, *, probed=None):
     """Select a usable seat on this relay host under normal account limits."""
     if cfg is None:
         return None
     from . import accounts, cost
     from .mediated_relay_policy import eligible_plan_profiles
-    profiles = eligible_plan_profiles(accounts.profiles(cfg, 'codex'), responsible)
+    profiles = (usable_accounts(cfg, responsible) if probed is None
+                else eligible_plan_profiles(probed, responsible))
     # The caller holds the responsible's transaction advisory lock through the
     # selection insert. Count only live leases and unexpired, nonterminal turns.
     occupied = db.query("select r.account_name, count(*) as n "
@@ -152,14 +168,20 @@ def select_account(db, cfg, responsible, agent):
         "('succeeded','failed','cancelled','expired','lost') "
         "group by r.account_name", (responsible,))
     counts = {row['account_name']: row['n'] for row in occupied}
+    grants = db.query("select g.account_name, count(*) as n from mediated_relay_grants g "
+        "join agent_registry a on a.name = g.agent and a.lease_epoch = g.lease_epoch "
+        "join executors e on e.id = g.executor_id "
+        "where g.tier = 'plan' and g.responsible = %s and a.responsible = g.responsible "
+        "and g.revoked_at is null and g.expires_at > clock_timestamp() "
+        "and a.lease_expires_at > clock_timestamp() and e.revoked_at is null "
+        "and a.host = e.host and starts_with(a.lease_owner, 'exec:' || e.id || ':') "
+        "group by g.account_name", (responsible,))
+    for row in grants:
+        counts[row['account_name']] = counts.get(row['account_name'], 0) + row['n']
     usable = []
     for profile in profiles:
         limit = profile.max_concurrent if profile.max_concurrent is not None else 1
         if limit and counts.get(profile.name, 0) >= limit:
-            continue
-        try:
-            credentials(profiles, responsible, profile.name)
-        except (PlanAuthError, OSError, ValueError):
             continue
         usable.append(profile)
     if not usable:

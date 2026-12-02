@@ -164,6 +164,8 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
         if not isinstance(base_url, str):
             raise ValueError('missing server relay URL')
         relay.check_upstream(base_url)
+        if tier == 'plan':
+            tx.query("select pg_advisory_xact_lock(hashtextextended(%s, 9579))", (responsible,))
         rows = tx.query("""
             INSERT INTO mediated_relay_grants
                 (token_sha256, executor_id, agent, lease_epoch, run_ref, tier,
@@ -202,14 +204,21 @@ def finalize(db, *, session_token, run_ref, policies, base_urls, tier,
 
 
 def finalizer_for_pool(pool, *, policies, base_urls, has_deepseek_harness,
-                       plan_selector=None):
+                       plan_selector=None, plan_probe=None):
     policies, base_urls = dict(policies), dict(base_urls)
 
     def finalize_session(session_token, data):
         with pool.connection() as conn:
+            selector = plan_selector
+            if data.get('tier') == 'plan' and plan_probe is not None:
+                admission = admit(conn, session_token=session_token, policies=policies)
+                if admission.responsible != data.get('responsible'):
+                    raise AuthError('token_invalid', 'responsible changed')
+                probed = plan_probe(admission.responsible)
+                selector = lambda tx, responsible, agent: plan_selector(tx, responsible, agent, probed=probed)
             return finalize(conn, session_token=session_token, policies=policies,
                             base_urls=base_urls, has_deepseek_harness=has_deepseek_harness,
-                            plan_selector=plan_selector,
+                            plan_selector=selector,
                             **data)
     return finalize_session
 

@@ -843,13 +843,18 @@ def configure_relay_selection(app, path, *, cfg=None):
         for tier in policy.order:
             if tier not in urls:
                 raise ValueError("missing relay tier URL")
-    def plan_selector(db, responsible, agent):
+    def plan_selector(db, responsible, agent, *, probed=None):
         from .. import mediated_plan_auth
-        return mediated_plan_auth.select_account(db, cfg, responsible, agent)
+        return mediated_plan_auth.select_account(db, cfg, responsible, agent, probed=probed)
+
+    def plan_probe(responsible):
+        from .. import mediated_plan_auth
+        return mediated_plan_auth.usable_accounts(cfg, responsible)
 
     app.relay_admission = grants.admission_for_pool(app.pool, policies=compiled)
     app.relay_finalize = grants.finalizer_for_pool(app.pool, policies=compiled,
-        base_urls=urls, has_deepseek_harness=capability, plan_selector=plan_selector)
+        base_urls=urls, has_deepseek_harness=capability, plan_selector=plan_selector,
+        plan_probe=plan_probe)
 
 
 def build_relay(cfg, identity: LockedIdentity, pool: ConnectionPool):
