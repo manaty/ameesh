@@ -60,3 +60,10 @@ def prepare(transport, *, run_ref, has_deepseek_harness, available):
             raise ValueError('relay grant does not match admission')
         return PreparedTurn(tier, None, grant)
     return None
+
+
+def end(transport, prepared):
+    """Signal the effective end of the run and release its plan seat."""
+    if not isinstance(prepared, PreparedTurn):
+        raise ValueError('prepared mediated turn required')
+    transport.relay_end(prepared.grant)
