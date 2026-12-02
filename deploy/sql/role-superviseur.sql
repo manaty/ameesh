@@ -329,7 +329,10 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         -- #793 (0425) : repère des envois Process
         'process_commit',
         -- #8340 (0613) : commit refusé par un module, même classe que `source`
-        'refused_commit'
+        'refused_commit',
+        -- #9660 (0628) : instant du dernier changement de statut, même classe
+        -- que `checked_at`
+        'status_since'
     ]),
     ('mesh_approvals', ARRAY[
         'id', 'approver', 'action', 'artifact_kind', 'artifact_hash',
