@@ -58,7 +58,9 @@ class LazyParserTest(unittest.TestCase):
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
             mesh_cli._parser_for("nope").parse_args(["nope"])
         self.assertIn("invalid choice", err.getvalue())
-        self.assertIn("'work'", err.getvalue())
+        # le libellé des choix varie selon le correctif de Python 3.12
+        # (guillemets ou non) : seul le nom compte
+        self.assertIn("work", err.getvalue().partition("choose from")[2])
 
 
 class NarrowLinksParserTest(unittest.TestCase):

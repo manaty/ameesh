@@ -4485,25 +4485,19 @@ class _Skipped:
         return self
 
 
-class _OnlySubparsers:
-    """#9678 : l'action de sous-commandes de `build_parser(only=NAME)` ; seul
-    le sous-parseur NAME (ou dont un alias est NAME) est réellement ajouté,
-    le reste passe à l'action réelle (`choices`, `metavar`)."""
+def _only_subcommand(action, only: str) -> None:
+    """#9678 : `build_parser(only=NAME)` : seul le sous-parseur NAME (ou dont un
+    alias est NAME) est réellement ajouté à `action`, les autres sont inertes.
+    La liaison `sub` reste l'action réelle : `scripts/version-level.py` lit la
+    surface des commandes sur le code (AST) et suit ce nom."""
+    add = action.add_parser
 
-    def __init__(self, action, only):
-        object.__setattr__(self, "_action", action)
-        object.__setattr__(self, "_only", only)
-
-    def add_parser(self, name, **kwargs):
-        if self._only == name or self._only in kwargs.get("aliases", ()):
-            return self._action.add_parser(name, **kwargs)
+    def add_parser(name, **kwargs):
+        if only == name or only in kwargs.get("aliases", ()):
+            return add(name, **kwargs)
         return _Skipped()
 
-    def __getattr__(self, name):
-        return getattr(self._action, name)
-
-    def __setattr__(self, name, value):
-        setattr(self._action, name, value)
+    action.add_parser = add_parser
 
 
 def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentParser:
@@ -4519,7 +4513,7 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     # abréviation visible ni n'apparaissent dans un message d'ambiguïté.
     sub = parser.add_subparsers(dest="command", parser_class=HiddenAliasParser)
     if only is not None:
-        sub = _OnlySubparsers(sub, only)
+        _only_subcommand(sub, only)
 
     p_list = sub.add_parser("list", help="mesh list: all agents")
     p_list.add_argument("--json", action="store_true")
