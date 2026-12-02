@@ -17,9 +17,9 @@ create table roadmap_project_revisions (
     revision text not null,
     definition jsonb not null,
     active boolean not null,
-    recorded_at timestamptz not null default now(),
-    unique (project_id, revision, active)
+    recorded_at timestamptz not null default now()
 );
+create index roadmap_project_history on roadmap_project_revisions(project_id, ordinal);
 
 create function ameesh_roadmap_definition_guard() returns trigger
 language plpgsql set search_path = pg_catalog, pg_temp as $$
