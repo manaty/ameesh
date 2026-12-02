@@ -11,6 +11,32 @@ from ameesh.storage.postgres import sandbox as sandbox_storage
 
 
 class ResponsesTransportTest(unittest.TestCase):
+    def test_admission_probes_api_only_after_plan_unavailable(self):
+        instance = relay.Relay.__new__(relay.Relay)
+        instance.config = relay.RelayConfig()
+        instance.db, instance.cfg = mock.Mock(), mock.Mock()
+        instance._db_lock = threading.Lock()
+        instance._openai_model_available = mock.Mock(return_value=True)
+        admission = SimpleNamespace(model='model', responsible='human:owner')
+        handler = mock.Mock()
+        handler.headers = {'authorization': 'Bearer amsb1.' + 'x'*43, 'content-length': '2'}
+        handler.rfile, handler.wfile = io.BytesIO(b'{}'), io.BytesIO()
+        policy = SimpleNamespace(order=('plan', 'api_key'))
+        def selection(_db, _admission, _policy, *, select_plan, api_available):
+            self.assertFalse(instance._db_lock.acquire(blocking=False))
+            api_available('model')
+        with mock.patch('ameesh.migrations.require_compatible_writer'), \
+             mock.patch('ameesh.sandbox_relay.Tokens') as tokens, \
+             mock.patch('ameesh.sandbox_relay.admitted_policy', return_value=policy), \
+             mock.patch('ameesh.mediated_plan_auth.usable_accounts', return_value=[]), \
+             mock.patch('ameesh.sandbox_relay.select_once', side_effect=selection) as select, \
+             mock.patch('ameesh.sandbox_relay.api_key_for_admission', return_value='key'):
+            tokens.return_value.verify_plan_admission.return_value = admission
+            instance._sandbox_admit(handler)
+            self.assertEqual(select.call_count, 2)
+            instance._openai_model_available.assert_called_once_with('model', 'key')
+            handler.send_response.assert_called_once_with(200)
+
     def test_sandbox_responses_falls_back_before_any_response(self):
         instance = relay.Relay.__new__(relay.Relay)
         instance.config = relay.RelayConfig()

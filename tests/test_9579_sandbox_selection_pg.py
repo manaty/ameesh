@@ -162,6 +162,8 @@ class SandboxSelectionConcurrencyTest(PgTestCase):
                  mock.patch('ameesh.sandbox_relay.api_key_for_admission', return_value='api-secret'):
                 with urllib.request.urlopen(admission_request, timeout=10) as response:
                     self.assertEqual(json.load(response), {'route': 'sandbox/v1', 'protocol': 'responses'})
+                # A healthy plan seat must not wait for an API availability probe.
+                instance._openai_model_available.assert_not_called()
                 with urllib.request.urlopen(request, timeout=10) as response:
                     self.assertEqual(json.load(response)['model'], 'model')
                 self.assertTrue(recorded.wait(10))

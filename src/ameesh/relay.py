@@ -925,23 +925,36 @@ class Relay:
                 migrations.require_compatible_writer(self.db)
                 admission = sandbox_relay.Tokens(self.db).verify_plan_admission(token)
             policy = sandbox_relay.admitted_policy(self.cfg, admission)
+            if not policy:
+                raise TokenError('sandbox policy unavailable')
 
             # Credential refresh and upstream probes must not block other requests.
             probed = (mediated_plan_auth.usable_accounts(self.cfg, admission.responsible)
                       if 'plan' in policy.order else [])
-            available = False
-            if 'api_key' in policy.order:
+            class ApiProbeNeeded(Exception):
+                pass
+
+            def choose(api_available):
+                with self._db_lock:
+                    return sandbox_relay.select_once(
+                        self.db, admission, policy,
+                        select_plan=lambda tx, responsible, agent: mediated_plan_auth.select_account(
+                            tx, self.cfg, responsible, agent, probed=probed),
+                        api_available=api_available)
+
+            def need_probe(_):
+                raise ApiProbeNeeded()
+
+            try:
+                choose(need_probe)
+            except ApiProbeNeeded:
+                available = False
                 try:
                     key = sandbox_relay.api_key_for_admission(self.cfg, admission)
                     available = self._openai_model_available(admission.model, key)
                 except TokenError:
                     pass
-            with self._db_lock:
-                sandbox_relay.select_once(
-                    self.db, admission, policy,
-                    select_plan=lambda tx, responsible, agent: mediated_plan_auth.select_account(
-                        tx, self.cfg, responsible, agent, probed=probed),
-                    api_available=lambda _: available)
+                choose(lambda _: available)
         except TokenError:
             raise Refused(403, 'permission_error', 'sandbox admission refused') from None
         except db_mod.DbError:
