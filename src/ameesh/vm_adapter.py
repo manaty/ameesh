@@ -339,13 +339,13 @@ class Scaleway:
 HEALTH_REPORT = {
     'stage': ('control', 'admission', 'launched', 'receipt', 'checks',
               'previous-boot', 'done'),
-    'answer': ('ok', 'transport', 'failed'),
+    'answer': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
     'verdict': ('ok', 'ko', 'pending'),
     'delivered': ('true', 'false', 'absent'),
     'acknowledged': ('true', 'false', 'absent'),
     'turn_ended': ('true', 'false', 'absent'),
-    'checks': ('ok', 'transport', 'failed'),
-    'previous_boot': ('ok', 'transport', 'failed'),
+    'checks': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
+    'previous_boot': ('ok', 'transport', 'failed', 'unstarted', 'timeout'),
 }
 HEALTH_HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 HEALTH_NONCE = re.compile(r'[0-9a-f]{8}\Z')

@@ -142,8 +142,13 @@ class StorageTest(unittest.TestCase):
         db = mock.Mock()
         db.transaction.return_value = nullcontext(db)
         db.query.return_value = [{"host": "pc", "volumes": None}]
-        pg_hosts.Hosts(db).record({"host": "pc", "procs_total": 9, "procs_zombie": 4,
-                                   "runner_id": "r", "runner_procs": 2, "runner_zombies": 1})
+        # #9644 : refresh_host interroge les journées en attente ; ce test
+        # mocke les lectures, on isole l'agrégat (couvert par test_9644).
+        with mock.patch("ameesh.storage.postgres.sizing_history.refresh_host",
+                        return_value=False):
+            pg_hosts.Hosts(db).record({"host": "pc", "procs_total": 9,
+                                       "procs_zombie": 4, "runner_id": "r",
+                                       "runner_procs": 2, "runner_zombies": 1})
         insert = db.query.call_args_list[-1][0]
         self.assertIn("runner_zombies", insert[0])
         self.assertEqual(list(insert[1][-5:]), [9, 4, "r", 2, 1])

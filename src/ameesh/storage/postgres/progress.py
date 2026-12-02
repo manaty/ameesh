@@ -157,18 +157,30 @@ class Progress(interface.Progress):
             # planned_waits, ARE) : le texte des notes ordinaires (des
             # mégaoctets sur une liste de lots) n'est ni lu ni transféré. La
             # ligne à note l'emporte sur la transition de même id.
+            # #9644 : la même clause que le prédicat de
+            # `work_item_events_hold_idx` rend l'index partiel utilisable ;
+            # elle est plus large que les motifs exacts (toute ponctuation
+            # initiale), qui filtrent toujours, et ne peut donc pas manquer
+            # une note retenue. Elle ne vaut QUE pour la famille hold : les
+            # autres appelants (porte prod, exceptions de paquet, unit-red)
+            # passent d'autres motifs, que ce préfiltre masquerait (B #49740).
+            from ...planned_waits import HOLD_NOTE_PATTERNS
+            hold_only = all(pattern in HOLD_NOTE_PATTERNS for pattern in wanted)
+            prefilter = ("   AND note ~* '^[^[:alnum:]]*(?:un)?hold'\n"
+                         if hold_only else "")
             where = " OR ".join(["btrim(note, %s) ~* %s"] * len(wanted))
             note_params = tuple(value for pattern in wanted
                                 for value in (interface.HOLD_NOTE_WHITESPACE, pattern))
+            sql = ("SELECT id, work_item_id, state, note, actor,"
+                   "       extract(epoch from created_at)::float8 AS created_ts"
+                   "  FROM work_item_events"
+                   " WHERE work_item_id = ANY(%%s::bigint[])"
+                   "   AND note IS NOT NULL"
+                   + prefilter +
+                   "   AND (%s)"
+                   " ORDER BY id") % where
             for page in _id_pages(item_ids):
-                for ev in self.db.query(
-                        "SELECT id, work_item_id, state, note, actor,"
-                        "       extract(epoch from created_at)::float8 AS created_ts"
-                        "  FROM work_item_events"
-                        " WHERE work_item_id = ANY(%%s::bigint[])"
-                        "   AND note IS NOT NULL AND (%s)"
-                        " ORDER BY id" % where,
-                        (page,) + note_params):
+                for ev in self.db.query(sql, (page,) + note_params):
                     merged[(int(ev["work_item_id"]), int(ev["id"]))] = ev
         return sorted(merged.values(), key=lambda e: int(e["id"]))
 

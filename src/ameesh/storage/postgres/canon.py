@@ -136,6 +136,17 @@ class Canon(interface.Canon):
             "SELECT %s FROM canon_state WHERE host = %%s ORDER BY canon" % self._STATE_COLUMNS,
             (host,))
 
+    def status_rows(self, host=None) -> list[dict]:
+        # #9660 : `status_since` (0628) est lu à part, jamais par `state` :
+        # un schéma en retard fait échouer cette lecture seule (42703), pas
+        # la réclamation ni la synchronisation.
+        where, params = ("WHERE host = %s", (host,)) if host else ("", ())
+        return self.db.query(
+            "SELECT host, canon, status, diagnostic, refused_commit, last_good_commit, "
+            "extract(epoch from checked_at)::float8 AS checked_ts, "
+            "extract(epoch from status_since)::float8 AS status_since_ts "
+            "FROM canon_state %s ORDER BY host, canon" % where, params)
+
     def claim_commit(self, host, old, new, canon="") -> bool:
         rows = self.db.query(
             "UPDATE canon_state SET process_commit = %s "

@@ -35,7 +35,10 @@ K8S = os.path.join(REPO, "deploy", "k8s")
 SIGNATURES = {
     # #5921: internal sizing telemetry; no supervisor grants changed.
     "turn_resources": {"memory_peak_bytes", "cpu_usage_usec"},
-    "host_resource_daily": {"host", "day", "host_metrics", "turn_metrics"},
+    # #9644: instant du dernier recalcul de l'agrégat ; aucune lecture
+    # superviseur ne le demande, il reste interne.
+    "host_resource_daily": {"host", "day", "host_metrics", "turn_metrics",
+                            "refreshed_at"},
     # #5925: operator queue and observations are internal, no grants added.
     "vm_adapter_requests": {"host", "generation", "release_epoch", "state", "status",
                             "created_at", "updated_at", "result"},
@@ -524,6 +527,11 @@ HORS_CONTRAT = {
         "expires_at", "consumed_at", "consumed_by", "unconsumed", "unexpired",
         "key_known", "key_live", "key_matches", "key_is_owner"},
     "host_release_operations": {"operation", "host", "manifest_digest", "created_at"},
+    # #9654 (0626) : les liens aux travaux et leurs décisions, comme
+    # work_item_links, restent internes et fermés aux deux rôles superviseur.
+    "roadmap_project_link_events": {
+        "project_id", "version", "request_id", "revision", "action", "relation",
+        "lot_id", "package_id", "package_canon", "actor", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",
                                     "completed_at"},

@@ -336,13 +336,23 @@ def answering_human(cfg: Config, db, *, chain=None, environ_of=None) -> Answerer
 # --------------------------------------------------------------------------
 
 def _payload(row: dict) -> dict:
+    """L'objet décision de la ligne, ou {} : un entier n'est pas une décision.
+
+    #9667 : la restauration du lot #2 a recopié la référence de fil
+    (`meta.decision`, un id entier) sous `payload.decision`. `dict(237657)`
+    lève et faisait tomber toute la lecture ; une référence ne se lit pas
+    comme la demande.
+    """
     payload = row.get("payload") or {}
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
         except ValueError:
             payload = {}
-    return dict(payload.get(PAYLOAD_KEY) or {})
+    if not isinstance(payload, dict):
+        return {}
+    decision = payload.get(PAYLOAD_KEY)
+    return dict(decision) if isinstance(decision, dict) else {}
 
 
 def view_of(row: dict, now: float | None = None) -> dict:
