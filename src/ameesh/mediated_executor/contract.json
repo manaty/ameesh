@@ -5005,6 +5005,7 @@
     "shared_sync",
     "state",
     "states",
+    "status_rows",
     "stop_removed",
     "write_candidate",
     "write_declared"

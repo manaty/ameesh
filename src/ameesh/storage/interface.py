@@ -4387,6 +4387,12 @@ class Canon(Domain):
         """Tous les états enregistrés pour l'hôte, un par canon (L42)."""
 
     @abc.abstractmethod
+    def status_rows(self, host: str | None = None) -> list[dict]:
+        """#9660 : statut, diagnostic, commits et `status_since_ts` (0628) de
+        chaque canon de chaque hôte (ou de `host`) ; lève si le schéma n'a
+        pas encore la colonne."""
+
+    @abc.abstractmethod
     def claim_commit(self, host: str, old: str, new: str, canon: str = "") -> bool:
         """#793 : avance le repère d'envoi `process_commit` de `old` à `new`,
         si aucune autre synchronisation ne l'a fait ; False sinon. NULL :
