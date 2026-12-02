@@ -4,6 +4,13 @@
 # Served at https://ameesh.org (custom domain, set in the repository's
 # Pages settings; _site/CNAME documents it).
 # The build is strict: a broken link or a missing page fails it.
+#
+# Each release must refresh the site (#9698): its commit, which writes the
+# generated release entries in site/docs/roadmap.md, carries `[skip ci]`, so
+# its push starts no run (v1.83.0 and v1.84.0 stayed unpublished). The release
+# published right after it does start this workflow; that run only dispatches
+# the build on main, since the github-pages environment admits main alone (a
+# run on the tag would be refused).
 name: pages
 
 on:
@@ -14,6 +21,8 @@ on:
       - "mkdocs.yml"
       - "scripts/build-site.sh"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -26,7 +35,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release:
+    # a dispatch with GITHUB_TOKEN does start a run, unlike a push
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: dispatch the build on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run pages.yml --repo "$REPO" --ref "$BRANCH"
+
   build:
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
