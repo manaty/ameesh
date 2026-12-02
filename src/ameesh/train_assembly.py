@@ -790,7 +790,9 @@ def enroll_lot(cfg, db, project, lot, *, clone, actor=""):
     policy = train_policy.Compiled(rules)
     repository = train_git.Repository(project, clone)
     history = train_history.Recorded(db, clone.path, provider=PROVENANCE[spec.provenance],
-                                     review_rules=rules)
+                                     review_rules=rules,
+                                     sync=lambda base: repository.main_sync(
+                                         project.target, base))
     admissions = train_admissions.Admissions(db, project, history, policy=policy)
     preparation = train_candidates.Preparation(db, project, repository=repository,
                                                history=history, policy=policy)
