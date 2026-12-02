@@ -76,8 +76,11 @@ class ResponsesTransportTest(unittest.TestCase):
             usage = instance._record.call_args.args[2]
             self.assertEqual((usage.input_tokens, usage.cache_read_tokens, usage.output_tokens), (7, 3, 2))
             instance.config.upstreams['api_key'] = 'http://127.0.0.1:%d/v1' % server.server_port
-            instance._forward(handler, identity, 'api_key', 'v1/responses',
-                              {'model': 'model', 'stream': False}, 'api-secret', 60)
+            with mock.patch.object(relay, 'settle', wraps=relay.settle) as settle:
+                instance._forward(handler, identity, 'api_key', 'v1/responses',
+                                  {'model': 'model', 'stream': False, 'max_output_tokens': 123},
+                                  'api-secret', 60)
+            self.assertEqual(settle.call_args.args[2], 123)
             path, headers, body = seen[1]
             self.assertEqual(path, '/v1/responses')
             self.assertEqual(headers['Authorization'], 'Bearer api-secret')

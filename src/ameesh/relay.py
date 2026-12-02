@@ -1070,7 +1070,8 @@ class Relay:
         finally:
             conn.close()
             if reached and status == 200:
-                billed = settle(meter.usage, request_bytes, int(body.get("max_output_tokens" if provider == "plan" else "max_tokens") or self.config.max_tokens))
+                field = "max_output_tokens" if provider in ("plan", "api_key") else "max_tokens"
+                billed = settle(meter.usage, request_bytes, int(body.get(field) or self.config.max_tokens))
                 self._record(identity, provider, billed, turn, session or None,
                              started=started, relay_request=relay_request)
 
