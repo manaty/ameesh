@@ -15,6 +15,23 @@ from typing import Callable
 TIERS = ("plan", "deepseek", "api_key")
 
 
+def sandbox_tiers(profile, placement):
+    """Resolve ordered canon permissions; a host may only narrow the agent list.
+
+    None on the agent preserves the existing relay path; an empty list is an
+    explicit denial. Inputs must come from the admission's pinned canon.
+    """
+    from .canon import sandbox_relay_tiers_problem
+    requested = profile.relay_tiers
+    allowed = placement.relay_tiers
+    if (sandbox_relay_tiers_problem(requested, 'sandbox.relay_tiers')
+            or sandbox_relay_tiers_problem(allowed, 'policy.sandbox.relay_tiers')):
+        raise ValueError('invalid sandbox relay tiers')
+    if requested is None:
+        return None
+    return tuple(tier for tier in requested if allowed is None or tier in allowed)
+
+
 @dataclass(frozen=True)
 class Policy:
     ref: str
