@@ -231,6 +231,35 @@ class ProjectTest(unittest.TestCase):
         for role in first:
             self.assertNotEqual(changed[role], added[role])
 
+    def test_overflow_cause_changing_type_is_a_new_mail(self):
+        """B ds (#9660, repro dev3): a host of the overflow whose canon comes
+        back ok while its gate stays closed keeps hosts and the oldest start,
+        yet its new cause is a new mail."""
+        hosts = ["h%03d" % i for i in range(subject.MAX_HOSTS + 2)]
+        readings = {h: {"sampled_ts": NOW} for h in hosts}
+        kept = [state(host=h, canon="", status_since_ts=NOW - 20 * DAY + i)
+                for i, h in enumerate(hosts[:subject.MAX_HOSTS])]
+        h064, h065 = hosts[subject.MAX_HOSTS:]
+        agents = [agent(name="a" + h, host=h, canon="") for h in hosts]
+        responsibles = {h: "human:r" for h in hosts}
+
+        def key(states, agents):
+            overflow, = [a for a in self.alerts(states, agents, readings,
+                                                responsibles=responsibles)
+                         if a["recipient"] == "overflow"]
+            return overflow["hosts"], exploitation.alert_key(overflow)
+
+        hosts_before, before = key(
+            kept + [state(host=h064, canon="", status_since_ts=NOW - 9 * DAY),
+                    state(host=h065, canon="", status_since_ts=NOW - 10 * DAY)], agents)
+        closed = [agent(name="a" + h, host=h, canon="", lease_expires_ts=None,
+                        last_turn_ts=None, created_ts=NOW - 2 * DAY)
+                  if h == h064 else a for h, a in zip(hosts, agents)]
+        hosts_after, after = key(
+            kept + [state(host=h065, canon="", status_since_ts=NOW - 10 * DAY)], closed)
+        self.assertEqual(hosts_before, hosts_after)
+        self.assertNotEqual(before, after)
+
     def test_refused_commit_change_is_a_new_mail(self):
         first, = self.alerts([state(refused_commit="b" * 40)])
         second, = self.alerts([state(refused_commit="c" * 40)])
