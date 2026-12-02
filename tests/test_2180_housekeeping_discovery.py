@@ -166,10 +166,13 @@ class DiscoveryTest(PgTestCase):
         _entries, plan = hk._worktree_pass(self.db, "pc", dry_run=False,
             protected={self.main}, now=created + hk.WORKTREE_MIN_AGE_S + 1)
         self.assertTrue(os.path.isdir(clean))  # orphan grace is 24 h
-        _entries, plan = hk._worktree_pass(self.db, "pc", dry_run=False,
-            protected={self.main}, now=created + hk.ORPHAN_WORKTREE_IDLE_S + 60,
-            artifacts=(), lock_path=os.path.join(self.tmp, "cleanup.lock"),
-            journal_path=os.path.join(self.tmp, "cleanup.journal"))
+        # This fixture uses a local origin; live-origin proof only accepts a
+        # GitHub URL and is exercised independently by the archive tests.
+        with mock.patch("ameesh.housekeeping_archive.head_on_origin", return_value=True):
+            _entries, plan = hk._worktree_pass(self.db, "pc", dry_run=False,
+                protected={self.main}, now=created + hk.ORPHAN_WORKTREE_IDLE_S + 60,
+                artifacts=(), lock_path=os.path.join(self.tmp, "cleanup.lock"),
+                journal_path=os.path.join(self.tmp, "cleanup.journal"))
         self.assertFalse(os.path.exists(clean))
         self.assertTrue(os.path.isdir(unpushed))
         self.assertIn("topic-clean", _git("branch", "--list", "topic-clean", cwd=self.main))
