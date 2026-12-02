@@ -18,6 +18,9 @@ import textwrap
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+# le banc charge le script et sa bibliothèque depuis le même arbre (#4473)
+sys.path.insert(0, str(REPO / "src"))
+from ameesh import contract_fragments as cf  # noqa: E402
 
 
 def _load(name: str, filename: str):
@@ -1099,6 +1102,120 @@ class PaquetInclusionTest(unittest.TestCase):
         self.assertTrue(
             any("hors de la liste des révisions" in error
                 for error in payload["errors"]), payload["errors"])
+
+    def test_a_stacked_lot_amending_a_folded_fragment_is_not_blocking(self) -> None:
+        """#9662 : deux lots empilés modifient le même fragment ; le pliage le
+        supprime et le second lot n'est pas cité dans la révision attribuée.
+        Le fragment supprimé n'est pas une omission : la ligne réécrite est
+        « partiel » (à lire), jamais « absent » (bloquant)."""
+        base_contract = (
+            "Contract revision: **1.15, 1 December 2026**.\n\n"
+            "Revision 1.14 adds fourteen (#14); it is additive to 1.13.\n"
+            "Revision 1.15 adds fifteen (#15); it is additive to 1.14.\n\n"
+            "## Body\n\n"
+            "<!-- contract-revision-sections: the packet composer folds "
+            "sections here -->\n\n"
+            "End.\n")
+        surface = (
+            '{\n  "schema": "ameesh-module-contract-surface/1",\n'
+            '  "contract": "1.15",\n'
+            '  "document": "docs/api/module-contract-v1.md"\n}\n')
+        version = (
+            '"""Public contract surfaces."""\n\n'
+            '#: revision of the written contract served by this package\n'
+            'CONTRACT_VERSION = "1.15"\n')
+        (self.repo / "docs/api/module-contract-v1.d").mkdir(parents=True)
+        (self.repo / "src/ameesh/public").mkdir(parents=True)
+        self.write("docs/api/module-contract-v1.md", base_contract)
+        self.write("docs/api/module-contract-v1.surface.json", surface)
+        self.write("src/ameesh/public/__init__.py", version)
+        self.commit("base contrat 1.15")
+
+        self.git("switch", "-q", "-c", "lot/500", "main")
+        self.write("docs/api/module-contract-v1.d/500.md",
+                   "adds: first line of the read; it is additive to "
+                   "{previous}.\nsecond line of the read, unchanged.\n\n"
+                   "## Demo\n\nThe demo body.\n")
+        self.write("code500.txt", "v1\n")
+        source500 = self.commit("#500 : fragment")
+        self.git("switch", "-q", "main")
+        merge500 = self.merge("500")
+
+        # le second lot est empilé sur le premier et amende son fragment
+        self.git("switch", "-q", "-c", "lot/600", "lot/500")
+        self.write("docs/api/module-contract-v1.d/500.md",
+                   "adds: first line of the read; it is additive to "
+                   "{previous}.\nsecond line of the read, rewritten.\n"
+                   "a third line added by the stacked lot.\n\n"
+                   "## Demo\n\nThe demo body.\n")
+        self.write("code600.txt", "v2\n")
+        source600 = self.commit("#600 : correction du fragment")
+        self.git("switch", "-q", "main")
+        merge600 = self.merge("600")
+
+        fragments = cf.read_fragments(self.repo)
+        fold = cf.plan_fold(base_contract, base_contract, surface, version,
+                            fragments, {}, [500, 600], "2026-12-02")
+        changed = cf.apply_fold(self.repo, fold)
+        self.assertEqual(sorted(changed), [
+            "docs/api/module-contract-v1.d/500.md",
+            "docs/api/module-contract-v1.md",
+            "docs/api/module-contract-v1.surface.json",
+            "src/ameesh/public/__init__.py",
+        ])
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m",
+                 "contrat module v1 : révisions 1.16 (#500) attribuées")
+        fold_commit = self.rev("HEAD")
+        self.head = fold_commit
+        manifest = pathlib.Path(self.tmp.name) / "manifeste-500-600.md"
+        manifest.write_text(
+            textwrap.dedent(
+                """\
+                # Manifeste
+
+                | # | lot(s) | tête source | commit | note |
+                |---|---|---|---|---|
+                | 1 | #500 | `{s500}` | `{m500}` |  |
+                | 2 | #600 | `{s600}` | `{m600}` |  |
+
+                ## Contrat module v1
+
+                - Révisions attribuées : 1.16 (#500, fragment).
+                - Commit de composition : `{fold}`.
+                """
+            ).format(s500=source500[:12], m500=merge500[:12],
+                     s600=source600[:12], m600=merge600[:12],
+                     fold=fold_commit),
+            encoding="utf-8")
+        rc, payload = inclusion.run(self.namespace(
+            expected=[500, 600], manifest=manifest))
+        self.assertEqual(rc, 0, payload["errors"])
+        verdicts = {entry["lots"][0]: entry["verdict"]
+                    for entry in payload["entries"]}
+        self.assertEqual(verdicts[500], "partiel", payload["entries"])
+        self.assertEqual(verdicts[600], "présent", payload["entries"])
+        checks = {check["path"]: check
+                  for check in payload["entries"][0]["paths"]}
+        check = checks["docs/api/module-contract-v1.d/500.md"]
+        self.assertEqual(check["verdict"], "partiel", check)
+        self.assertIn("second line of the read, unchanged",
+                      " ".join(check["missing_sample"]))
+        self.assertIn("fichier retiré par le pliage", check["note"])
+        self.assertTrue(
+            any("#500" in warning and "partiel" in warning
+                for warning in payload["warnings"]), payload["warnings"])
+        # sans la section de pliage, la disparition du fragment reste absente
+        bare = pathlib.Path(self.tmp.name) / "manifeste-500-600-nu.md"
+        bare.write_text(
+            manifest.read_text(encoding="utf-8").split(
+                "\n## Contrat module v1")[0] + "\n", encoding="utf-8")
+        rc, payload = inclusion.run(self.namespace(
+            expected=[500, 600], manifest=bare))
+        self.assertEqual(rc, 1)
+        verdicts = {entry["lots"][0]: entry["verdict"]
+                    for entry in payload["entries"]}
+        self.assertEqual(verdicts[500], "absent")
 
     # -- helpers de banc ---------------------------------------------------
     def ecrire_manifeste_sans_admissions(self) -> None:
