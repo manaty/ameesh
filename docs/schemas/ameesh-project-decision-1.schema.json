@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ameesh-project-decision/1",
+  "description": "One project operation. The operation data and authorization rules are specified in docs/api/portfolio-v1.md.",
+  "type": "object",
+  "required": ["schema", "operation", "decision_id", "revision", "expected_version", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "ameesh-project-decision/1"},
+    "decision_id": {"type": "string", "minLength": 1},
+    "revision": {"type": "string", "minLength": 1},
+    "expected_version": {"type": "integer", "minimum": 0},
+    "operation": {"enum": ["engage", "suspend", "resume", "abandon", "deliver", "reopen", "milestone", "designate", "propose-target", "accept-target", "revise-forecast", "observe", "target-version", "distribute", "attach", "detach"]},
+    "data": {"type": "object"},
+    "reason": {"type": "string", "minLength": 1},
+    "source": {"$ref": "#/$defs/reference"}
+  },
+  "if": {"properties": {"operation": {"enum": ["attach", "detach"]}}},
+  "then": {
+    "not": {"anyOf": [{"required": ["source"]}, {"required": ["reason"]}]},
+    "properties": {
+      "data": {
+        "type": "object",
+        "required": ["target_kind", "target_id", "relation"],
+        "additionalProperties": false,
+        "properties": {
+          "target_kind": {"enum": ["package", "lot"]},
+          "target_id": {"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]},
+          "relation": {"enum": ["contribution", "prerequisite"]}
+        }
+      }
+    }
+  },
+  "else": {"required": ["source"]},
+  "$defs": {
+    "reference": {
+      "type": "object",
+      "required": ["kind", "ref"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["document", "issue", "decision", "evidence"]},
+        "ref": {"type": "string", "minLength": 1},
+        "revision": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

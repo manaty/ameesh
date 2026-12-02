@@ -180,6 +180,12 @@ KEPT = (
     "spend_ledger.approver", "spend_ledger.confirmed_by",
     "spend_ledger.stop_requested_by", "spend_ledger.stopped_by",
     "spend_review_confirmations.confirmed_by",
+    # #9655 (0627) : l'auteur de la création du portefeuille et celui de chaque
+    # déplacement restent les auteurs enregistrés au moment de ces décisions.
+    "roadmap_portfolios.created_by", "roadmap_portfolio_moves.actor",
+    # #9655 : résolus à la lecture par ameesh_resolve_agent_name ; ne pas
+    # réécrire : CHECK (created_by = ANY(editors)) de 0627.
+    "roadmap_portfolios.editors", "roadmap_portfolios.readers",
     "spend_marker_events.actor",  # Human resolution / runner audit evidence.
     "sandbox_turns.owner",  # Runner lease owner, never an agent identity.
     "standing_approvals.approver", "standing_approvals.registered_by",
@@ -204,7 +210,8 @@ KEPT = (
 #: Postgres ; `scripts/garde-colonnes-identite.py` en donne la variante
 #: statique au gel, sur les migrations du diff (#8387).
 IDENTITY_COLUMNS = re.compile(
-    r"^(agent|persona|assignee|reviewers?|recipient|sender|delegate|owner|approver|actor|"
+    r"^(agent|persona|assignee|reviewers?|editors?|readers?|recipient|sender|delegate|owner|"
+    r"approver|actor|"
     r"holder|external_executor|name|primary_name|supplied_name|old_name|new_name|"
     r"agents_allowlist|[a-z_]+_by)$")
 
@@ -228,6 +235,8 @@ IGNORED = {
     # (`0001_init`), never an agent; a rename never moves it.
     "module_schema_migrations.name",
     "module_schema_non_additive_migrations.name",
+    # #9655 (0627) : clé du portefeuille et référence à cette clé dans son journal.
+    "roadmap_portfolios.name", "roadmap_portfolio_moves.name",
 }
 
 #: Colonnes dont la valeur est préfixée par le type d'acteur ; seul `agent:`
