@@ -133,6 +133,23 @@ assignee. The alert falls when the decision is recorded with `--decide`
 (journaled on both lots, with its author), when the link is removed or when
 either lot finishes. Migration 0501 adds `work_item_links`.
 
+An external mirror reads the links of many lots in one invocation (#6043,
+#9678): `--project P` covers the project's open lots (the open plan's set),
+`--since 7d` (or `48h`, or an ISO date; at most 90 days,
+`AMEESH_LINKS_MAX_DAYS`) adds its lots merged, promoted or closed in that
+window, and `--ids 12,34` reads the listed lots whatever their state (at most
+1 000; unknown numbers come back in `missing`). Each lot comes with its `id`,
+`state` and `links`, from one bounded read on one connection.
+
+```sh
+ameesh work links --project nexlink --since 7d --json
+ameesh work links --ids 212,213,214 --json
+```
+
+`ameesh work links` takes a narrow path (#9678): neither the full command
+parser nor `mesh_cli` is loaded, and a read resolves no actor; `--help` is the
+same as the full parser's.
+
 The backlog coherence pass (#4172, `docs/WORK-COHERENCE.md`) is the periodic
 consumer of these links: it proposes `duplicates` and finds textual
 contradictions, and its digest asks the PO to record the typed link or a

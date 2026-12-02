@@ -506,6 +506,11 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "attach":
         from . import runner
         return runner.attach_main(rest)
+    if command == "work" and rest[:1] == ["links"]:
+        # #9678 : lecture des liens par un miroir externe, un processus par
+        # lot : ni mesh_cli ni son parseur complet.
+        from . import work_dependencies
+        return work_dependencies.links_main(rest[1:])
     if command == "agent" and rest and rest[0] == "peek":
         from . import agent_peek
         return agent_peek.main(rest[1:])

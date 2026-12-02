@@ -419,6 +419,29 @@ class WorkDependencies(Contract):
             " WHERE l.work_item_id IN (" + marks + ") OR l.other_id IN (" + marks + ")"
             " ORDER BY l.work_item_id, l.other_id, l.kind", tuple(ids) * 2)
 
+    def link_lots(self, *, project=None, closed_since_ts=None, ids=()):
+        if project is None:
+            wanted = sorted({int(i) for i in ids})
+            if not wanted:
+                return []
+            return self.db.query(
+                "SELECT id, state FROM work_items WHERE id IN ("
+                + ", ".join(["%s"] * len(wanted)) + ") ORDER BY id", tuple(wanted))
+        # #4174 : la correspondance de projet du plan ouvert
+        # (`project_plan_rows`), sans ses colonnes de planification.
+        closed = (" OR (w.state IN " + _DONE_SQL + " AND w.updated_at >= to_timestamp(%s))"
+                  if closed_since_ts is not None else "")
+        return self.db.query(
+            "SELECT w.id, w.state FROM work_items w"
+            " LEFT JOIN work_packages k ON k.id = w.package_id"
+            " LEFT JOIN work_packages kp ON kp.id = w.package_parent"
+            " WHERE coalesce(nullif(btrim(w.app), ''), nullif(btrim(w.team), ''),"
+            "                nullif(btrim(k.team), ''), nullif(btrim(kp.team), ''), '') = %s"
+            " AND w.type <> 'improvement'"
+            " AND (w.state NOT IN " + _DONE_SQL + closed + ")"
+            " ORDER BY w.id",
+            (str(project),) + ((float(closed_since_ts),) if closed_since_ts is not None else ()))
+
     def undecided_conflicts(self):
         return self.db.query(
             "SELECT" + self._LINK_COLUMNS + ","
