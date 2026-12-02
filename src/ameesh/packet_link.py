@@ -169,7 +169,7 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
            head: str = "HEAD", branch: str | None = None, target: str | None = None,
            expect_pushed: str | None = None,
            composition_owner: str = "", composition_epoch: int = 0,
-           composition_text: str | None = None,
+           composition_text: str | None = None, composer: str = "",
            actor: str = "", dry_run: bool = False, cfg=None) -> dict:
     """Enregistre la composition du paquet `package_id` ; rend le compte rendu.
 
@@ -184,6 +184,12 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
     `H != F` que si `expect_pushed` vaut `F` — le composeur qui détient cette
     tête le dit explicitement ; un second composeur, dont la lecture de la
     branche précède la poussée du premier, est refusé avant toute écriture.
+
+    #9689 : sans bail propre (`composition_owner`), l'enregistrement est
+    refusé tant qu'un autre composeur tient le bail vivant du porteur
+    (#6563). `composer` nomme le détenteur dont l'appelant est l'enfant
+    (`paquet-auto` → `paquet-compose --record-package`, variable
+    `AMEESH_COMPOSITION_OWNER`) : ce détenteur-là passe.
     """
     if bool(composition_owner) != bool(composition_epoch):
         raise PacketLinkError("packet snapshot requires both composer owner and epoch")
@@ -212,6 +218,8 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
             "packet carrier #%s is on %s, not %s: correct the carrier's branch "
             "first (`ameesh work branch %s %s`)"
             % (package_id, declared_branch, _text(branch), package_id, declared_branch))
+    if not composition_owner and not dry_run:
+        _refuse_foreign_lease(db, package, int(package_id), _text(composer))
     # L165 (EP4) : l'enregistrement d'une composition de paquet est un geste du
     # pilote hors base (les unités seront fermées et le paquet poussé). Le bail
     # élu est vérifié avant les lectures du dépôt, puis journalisé dans la
@@ -351,6 +359,34 @@ def record(db, package_id: int, *, repo: str | None = None, base: str | None = N
         raise PacketLinkError("packet composition not recorded: %s" % exc) from exc
     report["recorded"] = True
     return report
+
+
+def _refuse_foreign_lease(db, package: dict, package_id: int, composer: str) -> None:
+    """#9689 : un autre composeur tient le porteur ; rien n'est écrit.
+
+    Témoin h-20261202-06 (#9687) : le tic tenait le bail pendant ses contrats
+    (7c408eda7577) ; une composition à la main sur la même branche
+    (`paquet-compose --record-package`, puis poussée de 36b9a992c87c) a passé
+    l'enregistrement, et la ci-full du tic a été refusée (« the ref moved »).
+    """
+    from . import packet_composition
+    project = _text(package.get("app"))
+    try:
+        held = packet_composition.holder(db, project, carrier=package_id)
+    except DbError as exc:
+        raise PacketLinkError(
+            "composition lease of carrier #%d unreadable: %s: nothing written"
+            % (package_id, exc)) from exc
+    if held is None:
+        return
+    owner = _text(held.get("owner"))
+    if composer and owner == composer:
+        return
+    raise PacketLinkError(
+        "packet carrier #%d is being composed by %s (live lease, #6563): "
+        "nothing written; let that composition finish, or recompose through "
+        "`paquet-auto`, never by hand on the same branch"
+        % (package_id, owner or "another composer"))
 
 
 def memberships(db, *, item_ids=None, package_ids=None) -> list[dict]:

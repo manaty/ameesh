@@ -235,6 +235,43 @@ class PacketLinkTest(_TmpMixin, PgTestCase):
         notes = [e["note"] for e in work.events(self.db, porteur["id"])]
         self.assertTrue(any("packet composition recorded" in n for n in notes), notes)
 
+    def test_record_refuses_while_another_composer_holds_the_carrier(self):
+        """#9689 : témoin h-20261202-06 (#9687) — le tic tenait le bail du
+        porteur pendant ses contrats ; une composition à la main a été
+        enregistrée puis poussée sur la même branche, et la ci-full du tic a
+        été refusée. Sans bail propre, l'enregistrement est refusé tant
+        qu'un autre composeur tient le porteur ; son enfant passe."""
+        from ameesh import packet_composition
+        sha = self.unit_branch("lot/neuf", "src/neuf.py", "neuf\n", "neuf")
+        item = self.lot("neuf")
+        self.freeze(item, sha)
+        head = self.compose("integration/paquet-1", [(item["id"], sha)])
+        porteur = self.carrier()
+        project = str(work.get(self.db, porteur["id"]).get("app") or "")
+        lease = packet_composition.Lease(self.db, project, owner="paquet-auto:h:1:x",
+                                         ttl_s=60, carrier=porteur["id"])
+        self.assertTrue(lease.acquire())
+        self.addCleanup(lease.release)
+        with self.assertRaisesRegex(packet_link.PacketLinkError,
+                                    "being composed by paquet-auto:h:1:x"):
+            packet_link.record(self.db, porteur["id"], repo=self.repo,
+                               base=self.base, head=head, actor="pilote",
+                               composer="paquet-auto:autre", cfg=self.cfg)
+        self.assertEqual(self.membership(item["id"]), [])
+        dry = packet_link.record(self.db, porteur["id"], repo=self.repo,
+                                 base=self.base, head=head, actor="pilote",
+                                 dry_run=True, cfg=self.cfg)
+        self.assertFalse(dry["recorded"])
+        report = packet_link.record(self.db, porteur["id"], repo=self.repo,
+                                    base=self.base, head=head, actor="pilote",
+                                    composer="paquet-auto:h:1:x", cfg=self.cfg)
+        self.assertTrue(report["recorded"])
+        self.assertTrue(lease.release())
+        again = packet_link.record(self.db, porteur["id"], repo=self.repo,
+                                   base=self.base, head=head, actor="pilote",
+                                   cfg=self.cfg)
+        self.assertTrue(again["recorded"])
+
     def test_work_show_and_packet_show_read_the_link(self):
         sha = self.unit_branch("lot/sept", "src/trois.py", "trois\n", "trois")
         item = self.lot("trois")
