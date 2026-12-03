@@ -63,7 +63,7 @@
           "claude_ai_Notion": "https://mcp.notion.com/*",
           "claude_ai_Figma": "https://mcp.figma.com/*",
           "claude_ai_Microsoft_365": "https://microsoft365.mcp.claude.com/*",
-          "claude_ai_Claude_Docs": {"serverName": "claude.ai Claude Docs"},
+          "claude_ai_Claude_Docs": "https://api.anthropic.com/v1/pages/mcp",
           "claude-in-chrome": {"serverName": "claude-in-chrome", "flag": ["--chrome"]}
         }
       }

@@ -1042,6 +1042,11 @@ def _check_spawn_connectors(block: Any, path: str) -> list[Finding]:
     return findings
 
 
+#: #9743: Claude's settings schema refuses any other `serverName` in
+#: `allowedMcpServers` ("claude.ai Claude Docs" fails: admitted by URL)
+SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
 def _connector_entry_ok(entry: Any) -> bool:
     if isinstance(entry, str):
         return entry.startswith("https://")
@@ -1052,7 +1057,7 @@ def _connector_entry_ok(entry: Any) -> bool:
         return False
     if url is not None and not (isinstance(url, str) and url.startswith("https://")):
         return False
-    if name is not None and not (isinstance(name, str) and name.strip() == name and name):
+    if name is not None and not (isinstance(name, str) and SERVER_NAME.fullmatch(name)):
         return False
     return entry.get("flag") is None or bool(_strings(entry.get("flag")))
 

@@ -74,8 +74,8 @@ class Support:
     connectors_flag: tuple[str, ...] = ()
     connectors_replaces: tuple[str, ...] = ()
     connectors_known: tuple[tuple[str, str], ...] = ()
-    #: #9732: connectors admitted by server name (claude.ai Claude Docs, the
-    #: built-in Claude in Chrome) and the extra arguments a connector needs
+    #: #9732: connectors admitted by server name (the built-in Claude in
+    #: Chrome) and the extra arguments a connector needs
     connectors_named: tuple[tuple[str, str], ...] = ()
     connectors_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
@@ -128,6 +128,8 @@ def _connector_entries(known: Mapping) -> tuple[tuple, tuple, tuple]:
             continue
         target = url if url is not None else server
         if not isinstance(target, str) or not target:
+            continue
+        if server is not None and not harnesses.SERVER_NAME.fullmatch(server):
             continue
         flag = value.get("flag") or ()
         if not isinstance(flag, (list, tuple)) or not all(isinstance(v, str) and v for v in flag):

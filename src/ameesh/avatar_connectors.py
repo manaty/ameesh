@@ -151,8 +151,8 @@ def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
         if name in known:
             allowed.append({'serverUrl': known[name]})
         elif name in named:
-            # #9732: claude.ai Claude Docs has no stable URL, Claude in Chrome
-            # is a built-in stdio server: both are admitted by exact name.
+            # #9732: Claude in Chrome is a built-in stdio server, admitted by
+            # exact name.
             allowed.append({'serverName': named[name]})
         else:
             raise spawn.SpawnToolsError(
