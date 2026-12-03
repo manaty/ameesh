@@ -63,7 +63,8 @@ READING_COLUMNS = (
     # L159f (0069): host gate the executor obeys
     "ameesh_host_gate_state(host, gate_state) AS gate_state, gate_seq, gate_reason, "
     # #2022 (0455): processes and zombies, of the host and of the runner
-    "procs_total, procs_zombie, runner_id, runner_procs, runner_zombies"
+    "procs_total, procs_zombie, runner_id, runner_procs, runner_zombies, "
+    "ameesh_version, ameesh_commit"
 )
 
 #: L159d (and #246, L159f) columns written by `record`, in this order
@@ -74,6 +75,7 @@ MEASURE_COLUMNS = (
     "lendable_cpu", "lendable_memory_bytes", "lendable_disk_bytes",
     "btrfs_unallocated_bytes", "btrfs_metadata_headroom_bytes",
     "gate_state", "gate_seq", "gate_reason",
+    "ameesh_version", "ameesh_commit",
     "procs_total", "procs_zombie", "runner_id", "runner_procs", "runner_zombies",
 )
 

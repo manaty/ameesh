@@ -1768,6 +1768,9 @@ def collect(cfg, db: Db, *, now: float | None = None, policy=None,
     # #2022: zombies and processes, of the host and of this runner
     reading.update(processes())
     reading["runner_id"] = getattr(cfg, "runner_id", None) or getattr(cfg, "runner", None) or None
+    from . import process_identity
+    reading["ameesh_version"] = process_identity.VERSION
+    reading["ameesh_commit"] = process_identity.COMMIT
     storage.of(db).hosts.record(reading)
     return reading
 
