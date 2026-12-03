@@ -184,7 +184,8 @@ class RunnerSandboxTest(PgTestCase):
         s3.tranche_create(self.db, 'migration', 'project', 50, starts_at='2026-01-01',
                           actor='human:t', admitted_ref='decision:1')
         self.envelope = admission_fixture.TurnAdmissionTest.snapshot(self)
-        self.worker = NS(db=self.db, name='agent', epoch=7, cfg=NS(host='host'),
+        self.worker = NS(db=self.db, name='agent', epoch=7,
+                         cfg=NS(host='host', state_dir=os.path.join(self.state, 'cfg-state')),
                          runner=NS(host='host', runner_id='owner', dry_run=False, lock=threading.Lock(), turns=0),
                          agent=dict(harness='deepseek', model='model', spent_usd=0), lease_deadline=time.time()+3600,
                          state_dir=self.state, lock=threading.Lock(), proc=None, pgid=None,
@@ -394,6 +395,36 @@ class RunnerSandboxTest(PgTestCase):
         self.assertTrue(result, self.worker.fail_turn.call_args)
         self.assertEqual(roles, ['builder'])
         self.assertEqual(len(children), 1)
+
+    def test_builder_spool_is_the_relay_directory_not_the_result_root(self):
+        # #9725 : the relay reads <cfg.state_dir>/sandbox-workspace; the result
+        # root stays under the agent's own state_dir. Both must differ, or the
+        # result is removed with the spool.
+        self.admitted.role = 'builder'
+        self.host.policy.sandbox.workspace = canon.SandboxVolume(
+            'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
+        self.host.policy.sandbox.result = canon.SandboxVolume(
+            'turn-result', '/run/ameesh/result', 'turns/{turn_id}/result')
+        workspaces = []
+        original = SandboxTurn.start
+
+        def capture(adapter, spec, **kwargs):
+            workspaces.append(kwargs['provider_options'].get('workspace'))
+            return original(adapter, spec, **kwargs)
+
+        with mock.patch.object(sandbox_workspace, 'prepare',
+                               return_value={'turn_id': 'turn-key'}), \
+                mock.patch.object(sandbox_workspace, 'issue',
+                                  return_value=('amsw1.' + 'A' * 43, None)), \
+                mock.patch.object(SandboxTurn, 'start', capture):
+            result, children = self.run_sandbox()
+        self.assertTrue(result, self.worker.fail_turn.call_args)
+        workspace = workspaces[0]
+        self.assertEqual(workspace['spool'],
+                         os.path.join(self.worker.cfg.state_dir, 'sandbox-workspace'))
+        self.assertEqual(workspace['root'],
+                         os.path.join(self.worker.state_dir, 'sandbox-workspace'))
+        self.assertNotEqual(workspace['spool'], workspace['root'])
 
     def test_lease_loss_signals_supervisor_and_never_closes_replacement(self):
         result, children = self.run_sandbox(lose_lease=True)
