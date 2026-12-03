@@ -771,6 +771,21 @@ class HostLifecycle(interface.HostLifecycle):
                     "updated_at=clock_timestamp() WHERE host=%s AND generation=%s "
                     "AND mode='draining' AND return_at<=clock_timestamp() RETURNING " + _ROW,
                     (open_claims, open_claims, row["host"], row["generation"]))
+                # #9718: the scheduled return is a cancellation of the drain
+                # too; name it like an explicit one, once per wave (the update
+                # moves the row out of `draining`).
+                for changed_row in updated:
+                    tx.execute(
+                        "INSERT INTO ameesh_events(type,object,project,data) "
+                        "VALUES ('host.return_requested',%s,NULL,%s::jsonb)",
+                        ("host:" + changed_row["host"], json.dumps({
+                            "actor": "scheduler",
+                            "reason": "return_at reached",
+                            "generation": changed_row["generation"],
+                            "release_epoch": changed_row["release_epoch"],
+                            "mode": changed_row["mode"],
+                            "automatic": bool(changed_row["automatic"]),
+                        }, sort_keys=True)))
                 changed.extend(updated)
         return changed
 
@@ -1085,19 +1100,47 @@ class HostLifecycle(interface.HostLifecycle):
             (host, generation, release_epoch))
         return bool(rows)
 
-    def note_return_request(self, host, *, actor):
-        """Persist an explicit return intent without opening any claim."""
+    def note_return_request(self, host, *, actor, reason=None, automatic=False):
+        """Persist an explicit return intent without opening any claim.
+
+        #9718: the first persisted intent journals `host.return_requested`
+        with who asked (`actor`), why (`reason`), the wave it cancels
+        (generation, release epoch, mode) and whether it was automatic. Later
+        notes keep the first instant and write no second event: a scanner or
+        worker retrying every tick must not flood the journal."""
         if not isinstance(actor, str) or not actor.strip() \
                 or any(ord(c) < 32 for c in actor):
             raise ValueError("return actor required")
-        rows = self.db.query(
-            "UPDATE host_lifecycle SET "
-            "return_requested_at=coalesce(return_requested_at,clock_timestamp()),"
-            "return_requested_by=coalesce(return_requested_by,%s),"
-            "updated_at=clock_timestamp() "
-            "WHERE host=%s AND mode IN ('draining','returning') RETURNING " + _ROW,
-            (actor, host))
-        return rows[0] if rows else None
+        if reason is not None:
+            if not isinstance(reason, str):
+                raise ValueError("return reason: text expected")
+            reason = " ".join(reason.split())[:500] or None
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            control = HostLifecycle(tx).get(host)
+            if control is None or control.get("mode") not in ("draining", "returning"):
+                return None
+            first = control.get("return_requested_ts") is None
+            rows = tx.query(
+                "UPDATE host_lifecycle SET "
+                "return_requested_at=coalesce(return_requested_at,clock_timestamp()),"
+                "return_requested_by=coalesce(return_requested_by,%s),"
+                "updated_at=clock_timestamp() "
+                "WHERE host=%s AND mode IN ('draining','returning') RETURNING " + _ROW,
+                (actor, host))
+            if first and rows:
+                tx.execute(
+                    "INSERT INTO ameesh_events(type,object,project,data) "
+                    "VALUES ('host.return_requested',%s,NULL,%s::jsonb)",
+                    ("host:" + host, json.dumps({
+                        "actor": actor,
+                        "reason": reason,
+                        "generation": control["generation"],
+                        "release_epoch": control["release_epoch"],
+                        "mode": control["mode"],
+                        "automatic": bool(automatic),
+                    }, sort_keys=True)))
+            return rows[0] if rows else None
 
     def reopen_return(self, host, *, generation, release_epoch, actor,
                       attempt_stale_after=None):

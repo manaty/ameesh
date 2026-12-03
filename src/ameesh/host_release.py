@@ -667,7 +667,7 @@ def _unassigned_wake_hosts(listing, controls, startable, *, known_hosts, holds):
 
 
 def return_targets(control, listing, controls, *, known_hosts, holds,
-                   startable=()):
+                   startable=(), due=None):
     """Agents whose pending work can only run on this withdrawn host.
 
     An elected role moves by election, never by waking a drained host. An
@@ -683,6 +683,16 @@ def return_targets(control, listing, controls, *, known_hosts, holds,
     on the selected host for the lot's project wakes it when no open host
     already has idle capacity for that project. A manual drain stays the
     operator's window.
+
+    #9718: `due` is the per-agent due-lot map of `author_due_lots`, the same
+    reading `release_check` uses to accept a drain. A lot that does not owe
+    its author a gesture (a build waiting on an open dependency, a `validated`
+    lot waiting for its packet, an external wait or a future wake) must not
+    wake the host: the drain was accepted because it was not due, and waking
+    on the aggregate `actionable_lots` erased it without any work to do. An
+    agent mapped to None is doubt and wakes; an agent absent from `due` keeps
+    the historical `actionable_lots` reading. `due=None` keeps the old
+    reading for every agent (callers without the per-lot view).
     """
     if not control or control.get("mode") not in ("draining", "returning"):
         return []
@@ -703,7 +713,15 @@ def return_targets(control, listing, controls, *, known_hosts, holds,
             continue
         if row.get("mode") not in (None, "execute") or row.get("status") == "stopped":
             continue
-        work = bool(row.get("actionable_lots") or row.get(mail_key)
+        name = row.get("name")
+        if due is None or name not in due:
+            lots_work = bool(row.get("actionable_lots"))
+        elif due[name] is None:
+            # An unreadable per-lot view is doubt: keep the host for it.
+            lots_work = True
+        else:
+            lots_work = bool(due[name])
+        work = bool(lots_work or row.get(mail_key)
                     or row.get("has_pending_prompt")
                     or row.get("restart_requested_ts"))
         if not work and wake_projects:
@@ -959,6 +977,21 @@ def author_due_lots(store, listing, host):
     return out
 
 
+def due_map(store, listing, host):
+    """#9718: the per-lot due map of a host, read only when it can matter.
+
+    `author_due_lots` reads the runner resume queue per placed agent. A host
+    whose aggregate `actionable_lots` are all zero takes the same decision
+    with an empty map (fallback to that zero), so the expensive per-lot read
+    is skipped on a quiet pass. Doubt from the per-lot read only makes a
+    difference when the aggregate saw work; a drain is then held by
+    `release_check` before this point."""
+    for row in listing or ():
+        if row.get("host") == host and row.get("actionable_lots"):
+            return author_due_lots(store, listing, host)
+    return {}
+
+
 def release_check(host, listing, lots, *, controls, holds, due=None):
     """#7874: the R1 entry guard of deploy/vm-adapter, read before a drain.
 
@@ -994,7 +1027,8 @@ def release_check(host, listing, lots, *, controls, holds, due=None):
     known = {h for row in listing or () for h in (row.get("admitted_hosts") or ())}
     control = dict((controls or {}).get(host) or {}, host=host, mode="draining", claims_open=False)
     wake = return_targets(control, listing, dict(controls or {}, **{host: control}),
-                          known_hosts=known, holds={h: v for h, v in (holds or {}).items() if h != host})
+                          known_hosts=known, holds={h: v for h, v in (holds or {}).items() if h != host},
+                          due=due)
     return {"host": host, "ok": not blockers, "blockers": blockers, "waiting": waiting,
             "return_targets": wake}
 
@@ -1290,11 +1324,31 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
     #: #8537: same read once for the return decision and the stop proof.
     prevalidation = prevalidation_wake_evidence(cfg, db, host, now=now,
                                                 canons=canons)
-    need_return = (return_targets(row, listing, controls, known_hosts=known,
-                                  holds=holds, startable=startable)
+    # #9718: the return decision reads the same per-lot due map as the drain
+    # guard. The aggregate `actionable_lots` counts lots that do not owe the
+    # agent a gesture, and waking on them cancels an accepted drain.
+    due = due_map(storage.of(db), listing, host)
+    targets = return_targets(row, listing, controls, known_hosts=known,
+                             holds=holds, startable=startable, due=due)
+    need_return = (targets
                    or row.get("return_requested_ts") is not None
                    or ci.get("state") == "waiting"
                    or prevalidation.get("state") == "waiting")
+    if need_return and row.get("return_requested_ts") is None:
+        # #9718: the automatic cancels the drain too, so it is journaled with
+        # the same event as an operator return: who cancelled, and why. The
+        # storage writes it once, when the intent first appears; a later pass
+        # keeps that trace and does not touch the row again.
+        causes = []
+        if targets:
+            causes.append("work due: " + ", ".join(targets))
+        if ci.get("state") == "waiting":
+            causes.append("CI queue waiting")
+        if prevalidation.get("state") == "waiting":
+            causes.append("prevalidation waiting")
+        api.note_return_request(host, actor=actor,
+                                reason="; ".join(causes) or "return requested",
+                                automatic=True)
     reading = _fresh_reading(cfg, db, host, now=now,
                              after=row.get("requested_ts"))
     footprint = _host_footprint(cfg, db, canons, host, reading, listing,
@@ -1459,12 +1513,14 @@ def enter_draining(cfg, db, host, *, actor, runner=None, clock=time.time):
     return api.get(host)
 
 
-def request_return(cfg, db, host, *, actor, runner=None, now=None, clock=time.time):
+def request_return(cfg, db, host, *, actor, runner=None, now=None, clock=time.time,
+                   reason=None):
     """Explicit return request: `busy` first, then claims reopen.
 
     Used by `ameesh host undrain`; the automatic return uses the same ordered
-    steps from `once`. Returns the current control row (a busy hook may leave
-    it draining until a fresh reading proves the host is back)."""
+    steps from `once`. `reason` is journaled once with the return intent
+    (#9718). Returns the current control row (a busy hook may leave it
+    draining until a fresh reading proves the host is back)."""
     api = storage.of(db).host_lifecycle
     row = api.get(host)
     if row is None:
@@ -1476,7 +1532,7 @@ def request_return(cfg, db, host, *, actor, runner=None, now=None, clock=time.ti
         return row
     # Persist the explicit intent BEFORE any busy attempt: an idle-drained
     # hook in flight may refuse the busy call, but the return must survive it.
-    requested = api.note_return_request(host, actor=actor)
+    requested = api.note_return_request(host, actor=actor, reason=reason)
     if requested is not None:
         row = requested
     canons, canon_unknown = _canon_read(cfg)

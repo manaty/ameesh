@@ -245,8 +245,9 @@ class Queue:
                         "clock_timestamp()-poweron_at)) ELSE wake_delay_s END,"
                         "poweron_at=NULL WHERE host=%s", (host,))
 
-    def return_intent(self, host):
-        return HostLifecycle(self.db).note_return_request(host, actor='vm-adapter')
+    def return_intent(self, host, *, reason=None):
+        return HostLifecycle(self.db).note_return_request(
+            host, actor='vm-adapter', reason=reason, automatic=True)
 
     # -- #8459: the hub's standby debt, carried by each replica control -------
     def note_standby_enter(self, host):
