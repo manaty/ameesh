@@ -238,6 +238,62 @@ class StageCommentsTest(unittest.TestCase):
         self.write_reports(self.release_report(lots=(12,)))
         self.assertEqual(comments.release_receipts(self.db.cfg, "app"), {})
 
+    def project_report(self, *, include=(9574, 9580), runs=None, **change):
+        """#9699: a cutoff closed by a project release module (Nexlink shape):
+        its own staging attestation, `sha`, `base`, `previous`, no hosts."""
+        report = {
+            "schema": "ameesh-release-cutoff/1", "project": "app", "result": "released",
+            "version": "11cp", "tag": "release-11cp", "sha": "a" * 40,
+            "base": "c" * 40, "previous": "e" * 40, "cutoff_at": 1796200000.0,
+            "staging_ok": True,
+            "staging_attestation": {
+                "actor": "bureau", "event": 5, "migrations": [],
+                "runs": runs if runs is not None else [
+                    {"workflow": "deploy-staging.yml", "id": 41, "url": None,
+                     "jobs": ["deploy"]}]},
+        }
+        if include is not None:
+            report["included"] = list(include)
+        report.update(change)
+        return report
+
+    def test_release_receipts_read_a_project_staging_attestation(self):
+        """#9699 witness: a Nexlink cutoff (staging attested by its own
+        workflows, `sha` without `release_sha`, no `completed_at`) proves the
+        release; before, every such report was skipped and no mirror got
+        "Delivered in release 11cp"."""
+        receipts = self.receipts(self.project_report())
+        self.assertEqual(sorted(receipts), [9574, 9580])
+        self.assertEqual(receipts[9580], [("11cp", "2026-12-02", 1796200000.0)])
+        # The canon's host sequence is not needed for this shape.
+        self.write_reports(self.project_report())
+        self.assertEqual(sorted(comments.release_receipts(self.db.cfg, "app")),
+                         [9574, 9580])
+
+    def test_release_receipts_refuse_an_unproven_project_staging(self):
+        for report in (self.project_report(staging_ok=False),
+                       self.project_report(runs=[]),
+                       self.project_report(runs=[{"workflow": "x.yml", "id": "41"}]),
+                       self.project_report(staging_attestation=None),
+                       self.project_report(result="staging-unattested"),
+                       self.project_report(sha="a" * 12)):
+            self.assertEqual(self.receipts(report), {}, report)
+
+    def test_release_receipts_compute_older_lots_from_the_base(self):
+        """#9699: a report written before `included` reads `previous..base`
+        on the configured checkout; without one it proves no lot."""
+        release = SimpleNamespace(repo=self.folder.name, target="develop")
+        with mock.patch("ameesh.release_cutoff.projects", return_value={"app": release}), \
+                mock.patch("ameesh.release_cutoff.lots_between",
+                           return_value=[9606, 9599]) as lots:
+            receipts = self.receipts(self.project_report(include=None),
+                                     self.project_report(include=None, version="11cq"))
+        self.assertEqual(sorted(receipts), [9599, 9606])
+        self.assertEqual(lots.call_count, 1)    # one read per range
+        self.assertEqual(lots.call_args.args, (self.folder.name, "e" * 40, "c" * 40))
+        with mock.patch("ameesh.release_cutoff.projects", return_value={}):
+            self.assertEqual(self.receipts(self.project_report(include=None)), {})
+
     def test_the_sequence_comes_from_the_default_canon_only(self):
         other = canon_staging.fake_canon()
         other.hosts = list(other.hosts) + [SimpleNamespace(
