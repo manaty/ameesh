@@ -708,6 +708,58 @@ class AfterFreezeSkipTest(unittest.TestCase):
         self.assertEqual(self.domain.rows, {})
         self.assertTrue(any("hôte attendu 3s" in text for text in self.journal))
 
+    def test_a_non_conclusive_freeze_never_holds_the_host_past_its_wall(self):
+        """#9739 : un gel non concluant ne garde pas l'hôte éveillé.
+
+        Sous l'échéance du gel (`caller_deadline(limit=freeze_deadline())`,
+        comme `work milestone ... frozen`), chaque issue de transport lève la
+        demande ; et un appelant tué avant sa sortie laisse une ligne qui
+        expire au plus à la borne murale du gel (`FREEZE_BUDGET_S`)."""
+        for cause in calls.TRANSPORT_OUTCOMES:
+            for killed in (False, True):
+                with self.subTest(cause=cause, killed=killed):
+                    self.domain = _FakeDemandDomain()
+
+                    def refused(*_args, cause=cause, **_kwargs):
+                        raise calls.prevalidation.PrevalidationError(cause, "x")
+
+                    started = time.time()
+                    with self._stack() as stack:
+                        for name, value in (
+                                ("composer_tested", None),
+                                ("repository", "/tree"),
+                                ("target_base", "b" * 40),
+                                ("parameters", self.params),
+                                ("seen_elsewhere", {}),
+                                ("map_for", (None, None)),
+                                ("prepare", self.prepared),
+                                ("contract_fallback", None),
+                                ("_ready_prevalidation_hosts", set()),
+                                ("wait_for_prevalidation_host", (None, 3.0))):
+                            stack.enter_context(mock.patch.object(
+                                calls, name, return_value=value))
+                        stack.enter_context(mock.patch.object(calls, "tooling"))
+                        stack.enter_context(mock.patch.object(
+                            calls, "heavy_queue", side_effect=self._slot))
+                        stack.enter_context(mock.patch.object(
+                            calls, "_run_hosts", side_effect=refused))
+                        if killed:
+                            stack.enter_context(mock.patch.object(
+                                calls, "_close_demand"))
+                        got = calls.after_freeze(
+                            None, object(), 8537, SHA,
+                            deadline=calls.caller_deadline(
+                                limit=calls.freeze_deadline()))
+                    self.assertEqual(got["state"], "unavailable")
+                    self.assertEqual(len(self.domain.opened), 1)
+                    until = self.domain.opened[0][2]
+                    self.assertLessEqual(
+                        until, started + calls.FREEZE_BUDGET_S + 1.0)
+                    if killed:
+                        self.assertEqual(list(self.domain.rows.values()), [until])
+                    else:
+                        self.assertEqual(self.domain.rows, {})
+
 
 if __name__ == "__main__":
     unittest.main()
