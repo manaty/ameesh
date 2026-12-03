@@ -59,7 +59,12 @@
           "claude_ai_Slack": "https://mcp.slack.com/*",
           "claude_ai_Gmail": "https://gmailmcp.googleapis.com/*",
           "claude_ai_Google_Calendar": "https://calendarmcp.googleapis.com/*",
-          "claude_ai_Google_Drive": "https://drivemcp.googleapis.com/*"
+          "claude_ai_Google_Drive": "https://drivemcp.googleapis.com/*",
+          "claude_ai_Notion": "https://mcp.notion.com/*",
+          "claude_ai_Figma": "https://mcp.figma.com/*",
+          "claude_ai_Microsoft_365": "https://microsoft365.mcp.claude.com/*",
+          "claude_ai_Claude_Docs": {"serverName": "claude.ai Claude Docs"},
+          "claude-in-chrome": {"serverName": "claude-in-chrome", "flag": ["--chrome"]}
         }
       }
     },
