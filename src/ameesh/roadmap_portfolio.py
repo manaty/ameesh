@@ -52,12 +52,12 @@ def parse_decision(text):
     return doc
 
 
-def apply(db, project_id, doc, actor):
+def apply(db, project_id, doc, actor, binding_id=None):
     if doc["operation"] in ("attach", "detach", "verify"):
         return links.change_link(db, project_id, target_kind=doc["data"]["target_kind"],
                                  target_id=doc["data"]["target_id"], relation=doc["data"]["relation"],
                                  action=doc["operation"], actor=actor, expected_revision=doc["revision"],
-                                 request_id=doc["decision_id"], expected_version=doc["expected_version"])
+                                 request_id=doc["decision_id"], expected_version=doc["expected_version"], binding_id=binding_id)
     return lifecycle.apply(db, project_id, actor=actor, revision=doc["revision"],
                            expected_version=doc["expected_version"], decision_id=doc["decision_id"],
                            operation=doc["operation"], data=doc["data"], source=doc["source"],
@@ -138,7 +138,15 @@ def run(db, cfg, args, doc=None):
     canon_id = args.project.partition("/")[0] if args.command == "apply" else None
     actor = identity.actor(cfg, db, args.actor, canon_id=canon_id)
     if args.command == "apply":
-        return {"schema": SCHEMA, "project": args.project, "event": apply(db, args.project, doc, actor)}
+        binding_id = None
+        if doc["operation"] in ("attach", "detach") and not actor.startswith("human:"):
+            from . import session_bindings
+            row = session_bindings.by_ancestry(cfg, db)
+            if not row or row.get("agent") != actor:
+                raise ValueError("project link requires this agent's active L41 session binding")
+            binding_id = row["id"]
+        return {"schema": SCHEMA, "project": args.project,
+                "event": apply(db, args.project, doc, actor, binding_id=binding_id)}
     if args.command == "move-before":
         event = ordering.move_before(db, args.name, project=args.project, before=args.before,
                                      expected_version=args.if_version, decision_id=args.decision_id, actor=actor)

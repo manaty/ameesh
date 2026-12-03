@@ -30,7 +30,7 @@ def _same_agent(db, recorded, actor):
 
 
 def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
-                expected_revision, expected_version, request_id):
+                expected_revision, expected_version, request_id, binding_id=None):
     """Record one change and return its receipt. Retries return the original receipt.
 
     The caller supplies the bound actor, current canon revision and link_version
@@ -43,6 +43,8 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
     if not all(isinstance(s, str) and s.strip()
                for s in (project_id, request_id, expected_revision, actor)):
         raise LinkError("project, actor, request ID and project revision are required")
+    if actor.startswith("agent:"):
+        actor = actor.removeprefix("agent:")
     if type(expected_version) is not int or expected_version < 0:
         raise LinkError("expected a nonnegative integer link version")
     lot_id = package_id = None
@@ -72,10 +74,15 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         human = actor.startswith("human:")
         principal = actor if human else "agent:" + actor.removeprefix("agent:")
         delegates = definition.get("delegates", {}).get("links", [])
-        if actor != definition.get("responsible") and principal not in delegates:
+        delegated = principal in delegates or (not human and any(
+            delegate.startswith("agent:") and _same_agent(tx, delegate[6:], actor)
+            for delegate in delegates))
+        if actor != definition.get("responsible") and not delegated:
             raise LinkError("project link requires the responsible or a declared delegate")
-        if action == "verify" and not human:
-            raise LinkError("project link verification requires a human")
+        if action == "verify":
+            raise LinkError("signed project link decisions are not yet supported")
+        if not human and (type(binding_id) is not int or binding_id <= 0):
+            raise LinkError("project link requires an active L41 session binding")
         if store.version(tx, project_id) != expected_version:
             raise LinkError("project links changed since the last read")
         targets = store.target(tx, target_kind, target_id)
@@ -105,7 +112,7 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
                 raise LinkError("link is not awaiting verification")
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor,
-                            "verified" if human else "proposed")
+                            "verified" if human else "proposed", binding_id)
 
 
 def _path(row):

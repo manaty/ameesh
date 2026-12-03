@@ -304,11 +304,11 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         date_delegate = (operation in {"accept-target", "revise-forecast"}
                          and actor.startswith("human:")
                          and actor in definition.get("delegates", {}).get("dates", []))
-        if operation not in _OBSERVATIONS and actor != definition["responsible"] and not date_delegate:
+        if date_delegate and actor != definition["responsible"]:
+            raise LifecycleError("signed delegated date decisions are not yet supported")
+        if operation not in _OBSERVATIONS and actor != definition["responsible"]:
             raise LifecycleError("this decision requires the project's responsible human or an authorized date delegate")
         if len(events) != expected_version:
             raise LifecycleError("project decisions changed, read the project again")
         before, after = _changes(_View(events), operation, data, revision, project["definition"], reason)
-        if date_delegate and actor != definition["responsible"]:
-            decision["authority"] = "date-delegate"
         return store.append(tx, project_id, len(events) + 1, decision_id, decision, before, after)

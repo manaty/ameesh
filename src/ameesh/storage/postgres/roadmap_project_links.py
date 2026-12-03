@@ -19,7 +19,7 @@ _DEFAULT_CANON = """
 """
 
 _EVENT_COLUMNS = """
-e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor, e.verification,
+e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor, e.verification, e.binding_id,
 CASE WHEN e.lot_id IS NULL THEN 'package' ELSE 'lot' END AS target_kind,
 coalesce(to_jsonb(e.lot_id), to_jsonb(e.package_id)) AS target_id,
 to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS recorded_at
@@ -27,8 +27,8 @@ to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS rec
 
 
 def lock_project(db, project_id):
-    rows = db.query("SELECT active, revision, definition FROM roadmap_projects WHERE id = %s FOR UPDATE",
-                    (project_id,))
+    rows = db.query("SELECT true AS active, revision, definition FROM "
+                    "ameesh_roadmap_link_lock_project(current_schema(), %s)", (project_id,))
     return rows[0] if rows else None
 
 
@@ -89,14 +89,14 @@ def latest_state(db, project_id, relation, lot_id, package_id, canon):
 
 
 def append(db, project_id, version, request_id, revision, action, relation,
-           lot_id, package_id, canon, actor, verification):
+           lot_id, package_id, canon, actor, verification, binding_id):
     return db.query("""
         INSERT INTO roadmap_project_link_events AS e
                (project_id, version, request_id, revision, action, relation,
-                lot_id, package_id, package_canon, actor, verification)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                lot_id, package_id, package_canon, actor, verification, binding_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING """ + _EVENT_COLUMNS,
-        (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor, verification))[0]
+        (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor, verification, binding_id))[0]
 
 
 def work_rows(db, project_ids, *, active_only, lot_id=None):

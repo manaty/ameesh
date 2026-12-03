@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Explicit project membership across teams, concurrency and reader permissions."""
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
+import secrets
+import uuid
 from threading import Barrier
 from unittest import mock
 
@@ -240,15 +243,39 @@ class ProjectLinksTest(PgTestCase):
     # -- #9655 : the replay follows `ameesh agent rename` -------------------
 
     def test_replay_after_agent_rename_returns_the_original_receipt(self):
+        from ameesh import db as db_mod
+        from .test_6881_bureau_role_limite import _dsn_for
+
         for name in ("p9654-alpha", "p9654-gamma"):
             registry.upsert(self.db, name, host=self.cfg.host, harness="codex")
         spellings = "{p9654-alpha,p9654-beta,p9654-gamma}"
         self.addCleanup(self.db.execute,
                         "DELETE FROM agent_registry WHERE name = ANY(%s::text[])"
                         " OR aliases && %s::text[]", (spellings, spellings))
+        role = "t_links_" + uuid.uuid4().hex[:10]
+        password = secrets.token_hex(16)
+        quoted = db_mod.quote_ident(role)
+        self.db.execute(f"CREATE ROLE {quoted} LOGIN PASSWORD '{password}'")
+        self.addCleanup(self.db.execute, f"DROP ROLE IF EXISTS {quoted}")
+        self.addCleanup(self.db.execute, f"DROP OWNED BY {quoted}")
+        self.db.execute("INSERT INTO limited_logins(rolname, agent, host) VALUES (%s, %s, %s)",
+                        (role, "p9654-alpha", self.cfg.host))
+        self.addCleanup(self.db.execute, "DELETE FROM limited_logins WHERE rolname=%s", (role,))
+        binding = self.db.query("INSERT INTO session_bindings(session_id,harness,host,agent,created_by) "
+                                "VALUES (%s,'codex',%s,'p9654-alpha','test') RETURNING id",
+                                (role, self.cfg.host))[0]["id"]
+        self.addCleanup(self.db.execute, "DELETE FROM session_bindings WHERE id=%s", (binding,))
+        self.db.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO {quoted}')
+        self.db.execute(f"GRANT SELECT ON roadmap_projects, roadmap_project_link_events, work_items, "
+                        f"work_packages, canon_state, agent_registry, schema_non_additive_migrations TO {quoted}")
+        self.db.execute(f"GRANT INSERT ON roadmap_project_link_events TO {quoted}")
+        self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_agent_authorized(text,text,text,bigint), "
+                        f"ameesh_roadmap_link_lock_project(text,text) TO {quoted}")
+        limited = db_mod.connect(dataclasses.replace(self.cfg, dsn=_dsn_for(role, password)))
+        self.addCleanup(limited.close)
         lot = self.lot("Renamed author")
-        attached = self.change("lot", lot, 0, "attach", actor="p9654-alpha")
-        detached = self.change("lot", lot, 1, "detach", actor="p9654-alpha", action="detach")
+        attached = self.change("lot", lot, 0, "attach", actor="p9654-alpha", db=limited, binding_id=binding)
+        detached = self.change("lot", lot, 1, "detach", actor="p9654-alpha", action="detach", db=limited, binding_id=binding)
         with mock.patch.object(work, "corrector", return_value="human:owner"):
             agent_rename.rename(self.cfg, self.db, "p9654-alpha", "p9654-beta", reason="test #9655")
         for receipt, version, request, action in ((attached, 0, "attach", "attach"),

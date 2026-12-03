@@ -45,8 +45,16 @@ class GanttPostgresTest(project_links_tests.ProjectLinksTest):
                         "'{\"title\":\"A\",\"responsible\":\"human:alex\"}'::jsonb")
         first = self.lot("One")
         second = self.lot("Two")
-        self.change("lot", first, 0, "first")
-        self.change("lot", second, 0, "second", project_id="acme/inspection")
+        # Historical accepted links existed before the new insert guard.
+        self.db.execute("ALTER TABLE roadmap_project_link_events DISABLE TRIGGER roadmap_project_link_insert_guard")
+        try:
+            self.db.execute("INSERT INTO roadmap_project_link_events "
+                            "(project_id,version,request_id,revision,action,relation,lot_id,actor) "
+                            "VALUES ('acme/routing',1,'first','main@abc','attach','contribution',%s,'human:alex'), "
+                            "('acme/inspection',1,'second','main@abc','attach','contribution',%s,'human:alex')",
+                            (first, second))
+        finally:
+            self.db.execute("ALTER TABLE roadmap_project_link_events ENABLE TRIGGER roadmap_project_link_insert_guard")
         self.db.execute("INSERT INTO work_item_dependencies(work_item_id, blocker_id, created_by) "
                         "VALUES (%s, %s, 'agent')", (first, second))
         with self.db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
@@ -66,17 +74,16 @@ class DelegatedDatePostgresTest(lifecycle_tests.ProjectLifecycleTest):
                         (self.project,))
         self.apply("milestone", {"id": "start", "title": "Start", "kind": "start"})
         date = {"precision": "day", "value": "2027-01-02"}
-        event = self.apply("accept-target", {"milestone": "start", "date": date}, actor="human:cto")
-        self.assertEqual(event["actor"], "human:cto")
-        self.assertEqual(event["authority"], "date-delegate")
-        self.assertEqual(self.view()["milestones"][0]["initial_target"], date)
-        revised = {"precision": "day", "value": "2027-01-03"}
-        event = self.apply("revise-forecast", {"milestone": "start", "date": revised},
-                           actor="human:cto", reason="Updated estimate")
-        self.assertEqual(event["actor"], "human:cto")
-        self.assertEqual(self.view()["milestones"][0]["forecast"], revised)
-        with self.assertRaises(lifecycle.LifecycleError):
-            self.apply("engage", actor="human:cto")
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "signed delegated"):
+            self.apply("accept-target", {"milestone": "start", "date": date}, actor="human:cto")
+        self.assertIsNone(self.view()["milestones"][0]["initial_target"])
+        from ameesh import db as database
+        from ameesh.storage.postgres import roadmap_project_lifecycle as store
+        with self.assertRaisesRegex(database.DbError, "signed delegated"):
+            store.append(self.db, self.project, 2, "forged-date",
+                         {"operation": "accept-target", "actor": "human:cto", "revision": self.rev,
+                          "data": {"milestone": "start", "date": date}, "source": self.source,
+                          "expected_version": 1}, {}, {})
 
 class DelegationCanonTest(unittest.TestCase):
     def test_delegates_are_resolved_and_invalid_principals_refused(self):
@@ -106,14 +113,22 @@ class LinkAuthorityPostgresTest(project_links_tests.ProjectLinksTest):
         lot = self.lot("One")
         with self.assertRaises(links.LinkError):
             self.change("lot", lot, 0, "bad", actor="human:outsider")
-        proposed = self.change("lot", lot, 0, "propose", actor="p9654-alpha")
-        self.assertEqual(proposed["verification"], "proposed")
-        self.assertEqual(links.project_work(self.db, "acme/routing")["lots"][0]["paths"][0]["verification"], "proposed")
-        with self.assertRaises(links.LinkError):
-            self.change("lot", lot, 1, "agent-verify", actor="p9654-alpha", action="verify")
-        verified = self.change("lot", lot, 1, "verify", action="verify")
-        self.assertEqual(verified["verification"], "verified")
-        self.assertEqual(links.project_work(self.db, "acme/routing")["lots"][0]["paths"][0]["verification"], "verified")
+        with self.assertRaisesRegex(links.LinkError, "L41"):
+            self.change("lot", lot, 0, "propose", actor="p9654-alpha")
+        receipt = self.change("lot", lot, 0, "human", actor="human:alex")
+        self.assertEqual(receipt["verification"], "verified")
+        with self.assertRaisesRegex(links.LinkError, "signed"):
+            self.change("lot", lot, 1, "verify", actor="human:alex", action="verify")
+
+    def test_previous_writer_attachment_remains_visible(self):
+        lot = self.lot("N-1")
+        self.previous_insert("roadmap_project_link_events", {
+            "project_id": "acme/routing", "version": 1, "request_id": "previous",
+            "revision": "main@abc", "action": "attach", "relation": "contribution",
+            "lot_id": lot, "actor": "human:alex"}, added=("verification", "binding_id"))
+        view = links.project_work(self.db, "acme/routing")
+        self.assertEqual(view["lots"][0]["id"], lot)
+        self.assertEqual(view["lots"][0]["paths"][0]["verification"], "verified")
 
 from . import test_6881_bureau_role_limite as limited_login_tests
 
@@ -126,24 +141,35 @@ class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
                         "VALUES ('acme/test', 'acme', 'test', 'r', "
                         "'{\"responsible\":\"human:jo\",\"delegates\":{\"links\":[\"agent:bureau\"]}}', true)")
         lot = self.db.query("INSERT INTO work_items(title) VALUES ('gantt') RETURNING id")[0]["id"]
-        self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_agent_authorized(text,text,text) TO {role}")
+        self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_agent_authorized(text,text,text,bigint) TO {role}")
+        self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_lock_project(text,text) TO {role}")
         self.db.execute(f"GRANT SELECT, INSERT ON roadmap_project_link_events TO {role}")
-        self.db.execute(f"GRANT SELECT, UPDATE (id) ON roadmap_projects TO {role}")
+        self.refused("UPDATE roadmap_projects SET id='acme/changed' WHERE id='acme/test'")
         template = ("INSERT INTO roadmap_project_link_events "
-                    "(project_id,version,request_id,revision,action,relation,lot_id,actor,verification) "
-                    "VALUES ('acme/test',{version},'{request}','r','{action}','contribution'," + str(lot) + ",'{actor}','verified')")
-        self.refused("SELECT ameesh_roadmap_link_agent_authorized('pg_catalog','acme/test','bureau')",
+                    "(project_id,version,request_id,revision,action,relation,lot_id,actor,verification,binding_id) "
+                    "VALUES ('acme/test',{version},'{request}','r','{action}','contribution'," + str(lot) + ",'{actor}','verified',{binding})")
+        self.refused("SELECT ameesh_roadmap_link_agent_authorized('pg_catalog','acme/test','bureau',1)",
                      "invalid project link schema")
-        self.refused(template.format(version=1, request="unbound", action="attach", actor="bureau"))
+        self.refused(template.format(version=1, request="unbound", action="attach", actor="bureau", binding=999999))
+        with self.assertRaisesRegex(Exception, "authorized bound agent"):
+            self.db.execute(template.format(version=1, request="owner-unbound", action="attach", actor="bureau", binding=999999))
         self.bind("gantt-session")
-        self.refused(template.format(version=1, request="forgery", action="attach", actor="human:jo"))
-        self.refused(template.format(version=1, request="other", action="attach", actor="other"))
-        result = self.sql(template.format(version=1, request="proposal", action="attach", actor="bureau"))
+        binding = self.db.query("SELECT id FROM session_bindings WHERE session_id='gantt-session'")[0]["id"]
+        self.refused(template.format(version=1, request="forgery", action="attach", actor="human:jo", binding=binding))
+        self.refused(template.format(version=1, request="other", action="attach", actor="other", binding=binding))
+        result = self.sql(template.format(version=1, request="proposal", action="attach", actor="bureau", binding=binding))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.db.query("SELECT verification FROM roadmap_project_link_events "
                                       "WHERE request_id='proposal'")[0]["verification"], "proposed")
-        self.refused(template.format(version=2, request="verify", action="verify", actor="bureau"))
-        self.refused(template.format(version=2, request="verify-human", action="verify", actor="human:jo"))
+        self.refused(template.format(version=2, request="verify", action="verify", actor="bureau", binding=binding))
+        self.refused(template.format(version=2, request="verify-human", action="verify", actor="human:jo", binding=binding))
+        # A synchronized project card may still contain the former agent name.
+        self.db.execute("UPDATE agent_registry SET aliases=ARRAY['bureau-before-rename'] WHERE name='bureau'")
+        self.db.execute("UPDATE roadmap_projects SET definition=jsonb_set(definition, "
+                        "'{delegates,links}', '[\"agent:bureau-before-rename\"]'::jsonb) "
+                        "WHERE id='acme/test'")
+        result = self.sql(template.format(version=2, request="after-rename", action="detach", actor="bureau", binding=binding))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 def load_tests(loader, tests, pattern):
@@ -153,5 +179,6 @@ def load_tests(loader, tests, pattern):
              "GanttPostgresTest.test_snapshot_with_cross_project_edge",
              "DelegatedDatePostgresTest.test_delegate_only_accepts_or_revises_date",
              "LinkAuthorityPostgresTest.test_agent_proposes_human_verifies_and_unauthorized_is_denied",
+             "LinkAuthorityPostgresTest.test_previous_writer_attachment_remains_visible",
              "LimitedLinkPostgresTest.test_bound_limited_agent_cannot_forge_human_or_verify"]
     return loader.loadTestsFromNames(names, module=__import__(__name__, fromlist=["*"]))
