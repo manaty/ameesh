@@ -1009,7 +1009,9 @@ def _check_spawn_connectors(block: Any, path: str) -> list[Finding]:
     `flag` carries a `{path}` placeholder (the private settings file),
     `replaces` lists the arguments it substitutes (Claude: the strict MCP
     flag, which drops claude.ai connectors), `servers` maps each connector
-    name to the HTTPS URL pattern its server is admitted by.
+    name to the HTTPS URL pattern its server is admitted by, and `builtin`
+    (#9732) maps a server the harness loads itself (`claude-in-chrome`) to
+    the launch flags that turn it on.
     """
     if block is None:
         return []
@@ -1018,7 +1020,7 @@ def _check_spawn_connectors(block: Any, path: str) -> list[Finding]:
                         "`ameesh.spawn.connectors`: object expected", path)]
     findings = []
     for inner in block:
-        if inner not in ("flag", "replaces", "servers"):
+        if inner not in ("flag", "replaces", "servers", "builtin"):
             findings.append(Finding("harness-key-unknown", WARNING,
                                     "`ameesh.spawn.connectors.%s`: unknown key (ignored)"
                                     % inner, path))
@@ -1037,6 +1039,18 @@ def _check_spawn_connectors(block: Any, path: str) -> list[Finding]:
         findings.append(Finding("harness-spawn-invalid", ERROR,
                                 "`ameesh.spawn.connectors.servers`: object of HTTPS URL "
                                 "patterns expected", path))
+    builtin = block.get("builtin")
+    if builtin is not None:
+        def _valid(entry):
+            if not isinstance(entry, dict) or set(entry) - {"flag"}:
+                return False
+            flag = entry.get("flag", [])
+            return isinstance(flag, list) and all(
+                isinstance(value, str) and value for value in flag)
+        if not isinstance(builtin, dict) or any(not _valid(entry) for entry in builtin.values()):
+            findings.append(Finding("harness-spawn-invalid", ERROR,
+                                    "`ameesh.spawn.connectors.builtin`: object of "
+                                    "`{flag: [arguments]}` entries expected", path))
     return findings
 
 

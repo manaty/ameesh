@@ -11002,6 +11002,9 @@ class AgentWorker(threading.Thread):
             try:
                 self._avatar_tools = avatar_tools.prepare(
                     self.cfg, self.agent, self.state_dir, cwd, harness=harness,
+                    # #9732: the owner's full harness is authorized against the
+                    # account chosen for this turn (`holder`), never inferred.
+                    account=compte,
                     # #8350: the mediated depot is the only checkout on the
                     # device; elsewhere the MCP source follows the declared
                     # directory, never a cwd inherited from the turn.
@@ -11239,6 +11242,10 @@ class AgentWorker(threading.Thread):
             if read_tools:
                 # #7859: the exact read tools the PostToolUse hook journals.
                 identite["AMEESH_AVATAR_READ_TOOLS"] = ",".join(read_tools)
+            read_servers = avatar_tools.read_servers(self._avatar_tools)
+            if read_servers:
+                # #9732: full harness — every tool of these declared servers.
+                identite["AMEESH_AVATAR_READ_SERVERS"] = ",".join(read_servers)
         env.update(identite)
         # #1645 : chaque geste gh du tour est consigné (agent, tour, lot), et
         # le tour porte le jeton de son rôle GitHub quand il est configuré.
@@ -20094,7 +20101,11 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
         adapter.require_interactive()
         avatar_applied = avatar_tools.prepare(
             cfg, agent, cfg.agent_dir(name), agent.get("cwd"),
-            harness=agent.get("harness"))
+            harness=agent.get("harness"),
+            # #9732: pre-check only (the account is resolved after the wait);
+            # a full-harness proof from here is unverified and `record`
+            # refuses it, so it can never launch. Re-prepared below.
+            account=None)
     except (spawn_policy.SpawnToolsError, OSError, db_mod.DbError) as exc:
         return refuse("avatar_tools_unavailable", "attach: %s" % exc)
     except adapters.HarnessMissing as exc:
@@ -20329,7 +20340,10 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
         try:
             avatar_applied = avatar_tools.prepare(
                 cfg, agent, cfg.agent_dir(name), agent.get("cwd"),
-                harness=agent.get("harness"))
+                harness=agent.get("harness"),
+                # #9732: the resolved session account authorizes the owner's
+                # full harness by its explicit `holder`.
+                account=compte)
         except (spawn_policy.SpawnToolsError, OSError, db_mod.DbError) as exc:
             return refuse("avatar_tools_unavailable", "attach: %s" % exc)
         argv = adapter.interactive_command(
@@ -20348,6 +20362,10 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
             read_tools = avatar_tools.read_tools(avatar_applied)
             if read_tools:
                 env["AMEESH_AVATAR_READ_TOOLS"] = ",".join(read_tools)
+            read_servers = avatar_tools.read_servers(avatar_applied)
+            if read_servers:
+                # #9732: full harness — every tool of these declared servers.
+                env["AMEESH_AVATAR_READ_SERVERS"] = ",".join(read_servers)
         env.update(adapter.env())
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         env.update(_attach_tmp_env(cfg, name, env, holds))

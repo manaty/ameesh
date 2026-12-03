@@ -212,11 +212,44 @@ keeps the historical whole-server behavior.
 
 An exact-tool policy writes a private settings file (`--settings`; flag
 settings outrank user settings). `allowedMcpServers` admits the declared
-`mcp:` servers by name and each connector by its descriptor URL pattern; a
-`PreToolUse` hook refuses every other `mcp__` tool; a `PostToolUse` hook, whose
-matcher is exactly the declared read tools, calls `agent-mail read-journal`.
-A connector policy also drops `--strict-mcp-config`, which would not load
-connectors; an `mcp:`-only policy keeps it.
+`mcp:` servers (by their URL when the generated `.mcp.json` defines a remote
+one, by name for a stdio one — a `serverName` only matches a remote server
+while the list holds no `serverUrl`) and each connector by its descriptor URL
+pattern; a `PreToolUse` hook refuses every other `mcp__` tool; a
+`PostToolUse` hook, whose matcher is exactly the declared read tools, calls
+`agent-mail read-journal`. A connector policy also drops
+`--strict-mcp-config`, which would not load connectors; an `mcp:`-only policy
+keeps it.
+
+The descriptor ships the known claude.ai connectors (Slack, Gmail, Google
+Calendar, Google Drive, Notion, Figma, Claude Docs, Microsoft 365). A host may
+add or override one without an ameesh release with `connectors` in its
+configuration (`{"claude": {"claude_ai_Custom": "https://mcp.example.com/*"}}`,
+HTTPS patterns only); the canon card still declares `connector:<name>`, so the
+host map never grants anything by itself. A malformed entry is refused
+(`spawn-connectors-invalid`), never ignored.
+
+`claude-in-chrome` is a built-in server: it is not in `.mcp.json`, the harness
+loads it itself, and it is not subject to `allowedMcpServers`. The descriptor
+declares it under `ameesh.spawn.connectors.builtin`; a card declares
+`connector:claude-in-chrome`, which adds the launch flag (`--chrome`), and its
+tools follow the same allow-list and journal.
+
+**Owner's full harness** (#9732). An avatar card may declare
+`avatar: {full_harness: true}`. The declaration is accepted only when the
+card's `responsible` resolves to a human Member of its canon and the account
+chosen for the session declares that same `human:<id>` as its explicit
+`holder` in the host's `accounts`; no holder, an empty holder or a different
+one is refused (`avatar-full-harness-unauthorized`) — the account owner is
+never inferred from a name. The card then names its servers (`mcp:`,
+`connector:`) without listing their tools: every tool of every declared
+server is allowed, and a `PostToolUse` hook journals all of them (identifiers
+only) as `agent.read`, with `AMEESH_AVATAR_READ_SERVERS` as the second guard.
+Every other `mcp__` tool is still refused, `deny_tools` still applies, and
+`agent.tools` carries the `full_harness` proof (responsible, account, holder)
+at every launch. `avatar.full_harness` must be the boolean `true`; an invalid
+value is a canon error. A pre-check without the session account (attach) is
+marked unverified and can never be recorded or launched.
 
 Each allowed read is journaled as one `agent.read` event: agent, tool, target
 identifiers (channel, thread, message, file…), outcome and date; the prompt,

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -58,7 +59,9 @@ class ConnectorPolicyTest(unittest.TestCase):
         self.assertIn('--mcp-config', applied.args)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(self.settings()['allowedMcpServers'], [
-            {'serverName': 'memoria'},
+            # #9732: a remote `mcp:` server is admitted by URL as soon as a
+            # connector adds a `serverUrl` entry (name matching stops then).
+            {'serverUrl': 'https://memoria.example/mcp'},
             {'serverUrl': 'https://mcp.slack.com/*'},
             {'serverUrl': 'https://gmailmcp.googleapis.com/*'}])
         self.assertIs(self.settings()['disableAllHooks'], False)
@@ -70,7 +73,8 @@ class ConnectorPolicyTest(unittest.TestCase):
         path = os.path.join(self.tmp.name, avatar_connectors.SETTINGS_FILE)
         self.assertIn('--strict-mcp-config', applied.args)
         self.assertEqual(applied.args[-2:], ('--settings', path))
-        self.assertEqual(self.settings()['allowedMcpServers'], [{'serverName': 'memoria'}])
+        self.assertEqual(self.settings()['allowedMcpServers'],
+                         [{'serverUrl': 'https://memoria.example/mcp'}])
         self.assertEqual(applied.proof['mcp_tools'], {'memoria': MEMORIA_READ})
         self.assertNotIn('connectors', applied.proof)
 
@@ -174,7 +178,8 @@ class ConnectorPolicyTest(unittest.TestCase):
         self.refused('avatar-connector-conflict')
 
     def test_unknown_or_malformed_connector_is_refused(self):
-        self.card.fiche.data['tools'] = ['connector:claude_ai_Notion', 'mcp__claude_ai_Notion__search']
+        self.card.fiche.data['tools'] = ['connector:claude_ai_Unknown',
+                                         'mcp__claude_ai_Unknown__search']
         self.refused('avatar-connector-unknown')
         for value in ('connector:', 'connector:claude.ai Slack'):
             self.card.fiche.data['tools'] = [value]
@@ -195,6 +200,157 @@ class ConnectorPolicyTest(unittest.TestCase):
         with self.assertRaises(spawn.SpawnToolsError) as error:
             policy.lists(self.card, self.mesh)
         self.assertEqual(error.exception.code, 'avatar-connector-without-tools')
+
+    def test_shipped_claude_ai_connectors_are_known(self):
+        for name, url in (('claude_ai_Notion', 'https://mcp.notion.com/*'),
+                          ('claude_ai_Figma', 'https://mcp.figma.com/*'),
+                          ('claude_ai_Claude_Docs', 'https://api.anthropic.com/v1/pages/mcp'),
+                          ('claude_ai_Microsoft_365', 'https://microsoft365.mcp.claude.com/*')):
+            self.card.fiche.data['tools'] = [
+                'connector:' + name,
+                'mcp__%s__search' % name,
+                'mcp__%s__read' % name,
+            ]
+            with self.subTest(name=name):
+                applied = self.prepare()
+                self.assertIn(name, applied.proof['connectors'])
+                self.assertIn({'serverUrl': url}, self.settings()['allowedMcpServers'])
+
+    def test_builtin_chrome_is_declarable_and_loads_with_its_flag(self):
+        tools = ['mcp__claude-in-chrome__navigate',
+                 'mcp__claude-in-chrome__read_page']
+        self.card.fiche.data['tools'] = ['Read', 'connector:claude-in-chrome', *tools]
+        applied = self.prepare()
+        self.assertIn('--chrome', applied.args)
+        document = self.settings()
+        # A built-in server skips allowedMcpServers; it is admitted by the hook.
+        self.assertNotIn('claude-in-chrome', json.dumps(document['allowedMcpServers']))
+        refused = re.compile(document['hooks']['PreToolUse'][0]['matcher'])
+        for tool in tools:
+            self.assertIsNone(refused.search(tool), tool)
+        self.assertIsNotNone(refused.search('mcp__claude-in-chrome__upload'))
+        journaled = re.compile(document['hooks']['PostToolUse'][0]['matcher'])
+        for tool in tools:
+            self.assertIsNotNone(journaled.search(tool), tool)
+        self.assertIsNone(journaled.search('mcp__claude-in-chrome__upload'))
+
+    def test_builtin_chrome_still_requires_a_tool_or_full_harness(self):
+        self.card.fiche.data['tools'] = ['Read', 'connector:claude-in-chrome']
+        self.refused('avatar-connector-without-tools')
+
+    def test_host_connector_map_adds_a_url_without_a_release(self):
+        cfg = types.SimpleNamespace(
+            host='ameesh-agents-2',
+            connectors={'claude': {'claude_ai_Custom': 'https://mcp.example.com/*'}})
+        self.card.fiche.data['tools'] = ['connector:claude_ai_Custom',
+                                         'mcp__claude_ai_Custom__read']
+        applied = policy.prepare(cfg, self.agent, self.tmp.name, self.tmp.name)
+        self.assertEqual(self.settings()['allowedMcpServers'],
+                         [{'serverUrl': 'https://mcp.example.com/*'}])
+        self.assertEqual(applied.proof['connectors'], {'claude_ai_Custom':
+                                                      ['mcp__claude_ai_Custom__read']})
+
+    def test_host_connector_map_is_validated(self):
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            spawn.support('claude', {'bad name': 'https://x/*'})
+        self.assertEqual(error.exception.code, 'spawn-connectors-invalid')
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            spawn.support('claude', {'ok': 'http://not-https/*'})
+        self.assertEqual(error.exception.code, 'spawn-connectors-invalid')
+
+
+class FullHarnessTest(unittest.TestCase):
+    """#9732: the owner's full harness, authorized by the account holder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.agent = dict(name='avatar', canon_governed=True, harness='claude')
+        self.card = types.SimpleNamespace(
+            title='avatar', responsible='human:smichea',
+            fiche=types.SimpleNamespace(
+                data={'avatar': {'full_harness': True},
+                      'tools': ['default', 'mcp:memoria',
+                                'connector:claude_ai_Slack',
+                                'connector:claude-in-chrome']},
+                ref='home:agents/avatar.md@' + 'a' * 40))
+        self.mesh = types.SimpleNamespace(
+            readable=True,
+            federation={'extensions': {'ameesh': {'action_gate': {'mode': 'enforce'}}}},
+            owns=lambda value: value in (None, ''),
+            agent=lambda name: self.card,
+            resolve_human=lambda value: value if value == 'human:smichea' else None)
+        with open(os.path.join(self.tmp.name, '.mcp.json'), 'w') as handle:
+            json.dump({'mcpServers': {'memoria': {'command': 'true'}}}, handle)
+        patch = mock.patch.object(canon, 'load_configured', side_effect=lambda cfg: [self.mesh])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.account = types.SimpleNamespace(name='primaire',
+                                             holder='human:smichea', harness='claude')
+
+    def prepare(self, account=None, card=None):
+        return policy.prepare(None, self.agent, self.tmp.name, self.tmp.name,
+                              account=self.account if account is None else account)
+
+    def settings(self):
+        with open(os.path.join(self.tmp.name, avatar_connectors.SETTINGS_FILE)) as handle:
+            return json.load(handle)
+
+    def test_declared_servers_are_granted_whole_and_journaled(self):
+        applied = self.prepare()
+        self.assertTrue(applied.proof['full_harness']['verified'])
+        self.assertEqual(applied.proof['full_harness']['responsible'], 'human:smichea')
+        self.assertEqual(applied.proof['full_harness']['holder'], 'human:smichea')
+        self.assertIn('--chrome', applied.args)
+        self.assertEqual(applied.proof['read_servers'],
+                         ['memoria', 'claude_ai_Slack', 'claude-in-chrome'])
+        document = self.settings()
+        self.assertEqual(document['allowedMcpServers'],
+                         [{'serverName': 'memoria'},
+                          {'serverUrl': 'https://mcp.slack.com/*'}])
+        refused = re.compile(document['hooks']['PreToolUse'][0]['matcher'])
+        for tool in ('mcp__memoria__delete', 'mcp__claude_ai_Slack__slack_send_message',
+                     'mcp__claude-in-chrome__upload'):
+            self.assertIsNone(refused.search(tool), tool)
+        self.assertIsNotNone(refused.search('mcp__other__x'))
+        journaled = re.compile(document['hooks']['PostToolUse'][0]['matcher'])
+        for tool in ('mcp__memoria__delete', 'mcp__claude_ai_Slack__slack_send_message',
+                     'mcp__claude-in-chrome__upload'):
+            self.assertIsNotNone(journaled.search(tool), tool)
+        self.assertIsNone(journaled.search('mcp__other__x'))
+
+    def test_a_different_or_missing_holder_is_refused(self):
+        for holder in ('human:other', '', 'smichea'):
+            account = types.SimpleNamespace(name='primaire', holder=holder, harness='claude')
+            with self.subTest(holder=holder), self.assertRaises(spawn.SpawnToolsError) as error:
+                self.prepare(account=account)
+            self.assertEqual(error.exception.code, 'avatar-full-harness-unauthorized')
+
+    def test_unverified_precheck_never_records_or_launches(self):
+        applied = policy.prepare(None, self.agent, self.tmp.name, self.tmp.name,
+                                 account=None)
+        self.assertFalse(applied.proof['full_harness']['verified'])
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            policy.record(None, 'avatar', applied, 'turn')
+        self.assertEqual(error.exception.code, 'avatar-full-harness-unverified')
+
+    def test_full_harness_requires_an_explicit_tools_list(self):
+        self.mesh.federation['extensions']['ameesh']['action_gate']['mode'] = 'journal'
+        self.card.fiche.data.pop('tools')
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-tools-missing')
+
+    def test_declaration_is_strict_and_requires_a_canon_member(self):
+        self.card.fiche.data['avatar'] = {'full_harness': 'yes'}
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-full-harness-invalid')
+        self.card.fiche.data['avatar'] = {'full_harness': True}
+        self.card.responsible = 'human:unknown'
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-full-harness-responsible')
 
 
 class McpCredentialTest(unittest.TestCase):
@@ -230,14 +386,23 @@ class DescriptorTest(unittest.TestCase):
     def test_claude_descriptor_declares_known_connectors(self):
         block = spawn.support('claude')
         self.assertEqual(block.connectors_replaces, ('--strict-mcp-config',))
-        self.assertIn(('claude_ai_Slack', 'https://mcp.slack.com/*'), block.connectors_known)
-        self.assertIn(('claude_ai_Gmail', 'https://gmailmcp.googleapis.com/*'), block.connectors_known)
+        for name, url in (('claude_ai_Slack', 'https://mcp.slack.com/*'),
+                          ('claude_ai_Gmail', 'https://gmailmcp.googleapis.com/*'),
+                          ('claude_ai_Notion', 'https://mcp.notion.com/*'),
+                          ('claude_ai_Figma', 'https://mcp.figma.com/*'),
+                          ('claude_ai_Claude_Docs', 'https://api.anthropic.com/v1/pages/mcp'),
+                          ('claude_ai_Microsoft_365', 'https://microsoft365.mcp.claude.com/*')):
+            self.assertIn((name, url), block.connectors_known)
+        self.assertEqual(dict(block.connectors_builtin),
+                         {'claude-in-chrome': ('--chrome',)})
         raw = harnesses.get('claude').ameesh['spawn']
         self.assertEqual(harnesses._check_spawn(raw, 'claude.json'), [])
 
     def test_invalid_connector_block_is_reported(self):
         raw = dict(harnesses.get('claude').ameesh['spawn'])
-        for block in ({'flag': ['--settings']}, {'flag': ['--settings', '{path}'], 'servers': {'x': 'http://x'}},
+        for block in ({'flag': ['--settings']},
+                      {'flag': ['--settings', '{path}'], 'servers': {'x': 'http://x'}},
+                      {'flag': ['--settings', '{path}'], 'builtin': {'chrome': {'flag': 'yes'}}},
                       'x'):
             raw['connectors'] = block
             with self.subTest(block=block):

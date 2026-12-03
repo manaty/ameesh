@@ -74,6 +74,9 @@ class Support:
     connectors_flag: tuple[str, ...] = ()
     connectors_replaces: tuple[str, ...] = ()
     connectors_known: tuple[tuple[str, str], ...] = ()
+    #: #9732: servers the harness loads itself (`claude-in-chrome`): declared by
+    #: name, no `allowedMcpServers` URL entry, optional launch flags.
+    connectors_builtin: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def tools(self) -> bool:
@@ -84,8 +87,70 @@ class Support:
         return bool(self.mcp_flag)
 
 
-def support(harness: str) -> Support | None:
-    """The declared application of the policy, or None (never pretend)."""
+#: `connector:<name>` of a card, as admitted by `avatar_connectors`
+_CONNECTOR_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _extra_connectors(raw) -> dict[str, str]:
+    """#9732: host-declared connector URL patterns, validated one by one.
+
+    The descriptor is packaged; the host that owns the claude.ai account may
+    add a connector without an ameesh release (`connectors` in its config,
+    `{harness: {name: url-pattern}}`). A malformed entry is refused, never
+    ignored: an ignored connector would fail later as `unknown`, far from the
+    configuration mistake.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise SpawnToolsError("spawn-connectors-invalid",
+                              "connectors must be an object ({harness: {name: url}})")
+    out: dict[str, str] = {}
+    for name, pattern in raw.items():
+        name = str(name).strip()
+        if not _CONNECTOR_NAME_RE.fullmatch(name):
+            raise SpawnToolsError("spawn-connectors-invalid",
+                                  "connector name is invalid: %r" % name)
+        if (not isinstance(pattern, str) or not pattern.strip()
+                or not pattern.strip().startswith("https://")):
+            raise SpawnToolsError("spawn-connectors-invalid",
+                                  "connector %r: HTTPS URL pattern expected" % name)
+        out[name] = pattern.strip()
+    return out
+
+
+def _builtin_connectors(raw) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """#9732: built-in servers (`{name: {flag: [...]}}`) of the descriptor."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, Mapping):
+        raise SpawnToolsError("spawn-connectors-invalid",
+                              "connectors.builtin must be an object")
+    out = []
+    for name, entry in raw.items():
+        name = str(name).strip()
+        if not _CONNECTOR_NAME_RE.fullmatch(name):
+            raise SpawnToolsError("spawn-connectors-invalid",
+                                  "builtin connector name is invalid: %r" % name)
+        flag = entry.get("flag") if isinstance(entry, Mapping) else None
+        if flag is None:
+            flag = ()
+        if not isinstance(flag, (list, tuple)) or any(
+                not isinstance(value, str) or not value for value in flag):
+            raise SpawnToolsError("spawn-connectors-invalid",
+                                  "builtin connector %r: flag must be a list of arguments"
+                                  % name)
+        out.append((name, tuple(flag)))
+    return tuple(sorted(out))
+
+
+def support(harness: str, connectors: Mapping | None = None) -> Support | None:
+    """The declared application of the policy, or None (never pretend).
+
+    `connectors` adds or overrides the descriptor's connector URL patterns
+    (a host configuration); it is merged, never allowed to remove a packaged
+    one. The descriptor stays the floor.
+    """
     descriptor = harnesses.get(harness) if harness else None
     raw = (descriptor.ameesh.get("spawn") if descriptor is not None else None)
     if not isinstance(raw, Mapping) or raw.get("contract") != CONTRACT:
@@ -96,15 +161,17 @@ def support(harness: str) -> Support | None:
     mcp_flag = tuple(mcp.get("flag") or ())
     deny = raw.get("deny") if isinstance(raw.get("deny"), Mapping) else {}
     source = mcp.get("source")
-    connectors = raw.get("connectors") if isinstance(raw.get("connectors"), Mapping) else {}
-    known = connectors.get("servers") if isinstance(connectors.get("servers"), Mapping) else {}
+    block = raw.get("connectors") if isinstance(raw.get("connectors"), Mapping) else {}
+    known = dict(block.get("servers")) if isinstance(block.get("servers"), Mapping) else {}
+    known = {str(k): str(v) for k, v in known.items() if isinstance(v, str) and v}
+    known.update(_extra_connectors(connectors))
     return Support(harness=harness, tools_flag=tools_flag, mcp_flag=mcp_flag,
                    mcp_source=source if isinstance(source, str) and source else None,
                    deny_flag=tuple(deny.get("flag") or ()),
-                   connectors_flag=tuple(connectors.get("flag") or ()),
-                   connectors_replaces=tuple(connectors.get("replaces") or ()),
-                   connectors_known=tuple(sorted((str(k), str(v)) for k, v in known.items()
-                                                 if isinstance(v, str) and v)))
+                   connectors_flag=tuple(block.get("flag") or ()),
+                   connectors_replaces=tuple(block.get("replaces") or ()),
+                   connectors_known=tuple(sorted(known.items())),
+                   connectors_builtin=_builtin_connectors(block.get("builtin")))
 
 
 def name(value: str, what: str) -> str:
