@@ -95,10 +95,15 @@ class ProviderError(Exception):
     code = "provider-error"
     retryable = False
 
-    def __init__(self, message: str = "", *, name: Optional[str] = None) -> None:
+    def __init__(self, message: str = "", *, name: Optional[str] = None,
+                 code: Optional[str] = None) -> None:
         super().__init__(message or self.code)
         self.message = message or self.code
         self.name = name
+        if code is not None:
+            # A subclass may keep its retryability but name a narrower reason
+            # (e.g. `workspace-busy`), so the supervisor logs the real cause.
+            self.code = code
 
 
 class JobAlreadyExists(ProviderError):
@@ -130,6 +135,19 @@ class ProviderUnavailable(ProviderError):
 
     code = "unavailable"
     retryable = True
+
+
+class ResultUnavailable(ProviderError):
+    """#9725 : le résultat du workspace est définitivement illisible.
+
+    Le Job a réussi mais le pod consommateur n'a pas produit un résultat
+    conforme (fichier absent, en-tête/head faux, taille dépassée, pod en
+    échec).  Réessayer le même tour ne changerait rien : le superviseur le
+    classe en `failed`, jamais en `retry`.
+    """
+
+    code = "workspace-result"
+    retryable = False
 
 
 def _text(name: str, value: object) -> str:

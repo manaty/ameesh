@@ -152,6 +152,37 @@ class SupervisorTest(unittest.TestCase):
             with mock.patch.object(self.provider, 'logs', return_value=raw):
                 self.assertEqual(self.step().refusal, 'missing')
 
+    def test_builder_result_consumes_the_pvc_after_the_job(self):
+        # #9725 : le builder relit son résultat sur le PVC APRÈS le Job ; le
+        # petit résumé voyage dans l'événement, jamais les fichiers.
+        self.spec = replace(self.spec, role='builder')
+        self.bind()
+        self.success()
+        workspace = {'schema': 'ameesh-workspace-result/1', 'head': 'a' * 40,
+                     'changed': True, 'directory': '/state/turn-1'}
+        self.provider.consume = mock.Mock(return_value=workspace)
+        event = self.step()
+        self.assertEqual(event.kind, 'result')
+        self.assertEqual(event.workspace, workspace)
+        self.provider.consume.assert_called_once_with(self.spec)
+
+    def test_builder_workspace_result_unavailable_fails_the_turn(self):
+        self.spec = replace(self.spec, role='builder')
+        self.bind()
+        self.success()
+        self.provider.consume = mock.Mock(side_effect=p.ResultUnavailable())
+        event = self.step()
+        self.assertEqual((event.kind, event.refusal), ('failed', 'workspace-result'))
+
+    def test_builder_without_a_consumer_stays_closed(self):
+        # A provider that cannot read the PVC must not accept a green log as
+        # the builder result: the turn fails closed.
+        self.spec = replace(self.spec, role='builder')
+        self.bind()
+        self.success()
+        event = self.step()
+        self.assertEqual((event.kind, event.refusal), ('failed', 'workspace-result'))
+
     def test_cancel_before_create_never_launches(self):
         self.cancel()
         self.assertEqual(self.step().kind, 'cancelled')
