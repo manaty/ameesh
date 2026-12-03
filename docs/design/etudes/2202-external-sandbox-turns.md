@@ -1112,6 +1112,38 @@ full tranche), relay-only settlement (the Job's `cost.usd` is informational),
 the profile/placement digest read at `last_good_commit`, and the live-Job count
 under the placement lock.
 
+# Workspace producer/consumer (#9725)
+
+A builder turn starts from a checkout of the **admitted head**, not from an
+empty PVC. The runner builds a shallow git bundle of that commit on the host
+and drops it in a private per-turn spool (`<state_dir>/sandbox-workspace/
+<turn_id>`, 0700 directory, 0600 bundle, 256 MiB cap, TTL fallback). A
+single-use bearer (`amsw1.…`, only its digest stored) is bound to the live
+turn; the relay's `GET /api/exec/v1/llm/workspace/<turn>/bundle` serves the
+bundle once, consumes the bearer and removes the spool. The URL must resolve
+to an address of the relay host: a remote relay cannot read the spool and the
+runner refuses with `workspace-host-mismatch` before building anything. No
+forge token is placed in a pod; a builder host's turn image must carry `git`,
+`curl` and `/bin/sh` (the producer init runs our shell script).
+
+The Job's `workspace-producer` init container fetches the bundle, bounds its
+size, runs `git bundle verify` in an empty repository, clones, detaches at the
+admitted SHA, checks `HEAD`, marks the commit shallow and points `origin` at
+the public repository. A reused `turn_id` always starts from a clean target.
+Workspace and result are distinct PVCs under turn-scoped subPaths; the turn
+container sees only those subPaths, and never mounts the Secret volume (only
+the writable `prompt`/`relay_token` copy made by `turn-copy`).
+
+After the Job succeeds, a short reader Pod (copy image, no Secret, no ambient
+network, pinned to the Job's node for the RWO claim) prints `meta.json`,
+`status.txt` and `diff.patch` as bounded base64 JSON. The host validates the
+repository, the admitted head and the sizes, writes the three files 0600 under
+its own state, and only then emits the `result` event; an unreadable result is
+a non-retryable `workspace-result` failure. One Job per pair of claims is
+enforced by a `ameesh.dev/workspace-key` label (a busy pair is a retryable
+`workspace-busy`), and a turn cancelled before the first transfer discards its
+spool.
+
 # Sources
 
 * `manaty/ameesh#2202` — the request and its acceptance.

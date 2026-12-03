@@ -22,11 +22,14 @@ from ameesh.sandbox_supervisor import SandboxSupervisor
 from ameesh.sandbox_kubernetes import KubernetesJobProvider, FINALIZER
 from ameesh.sandbox_provider import (
     InvalidJob, JobAlreadyExists, JobIdentity, JobNotFound, JobSpec,
-    JobUIDConflict, ProviderForbidden, ProviderUnavailable,
+    JobUIDConflict, ProviderForbidden, ProviderUnavailable, ResultUnavailable,
 )
+from ameesh import sandbox_workspace
 
 IMAGE = 'registry.invalid/reviewer@sha256:' + 'a' * 64
 PROMPT, TOKEN = 'private review prompt', 'private-relay-token'
+HEAD = 'a' * 40
+WORKSPACE_TOKEN = 'amsw1.' + 'B' * 43
 
 
 class API(http.server.BaseHTTPRequestHandler):
@@ -61,7 +64,8 @@ class API(http.server.BaseHTTPRequestHandler):
         objects = state[resource]
         if self.command == 'GET':
             if url.path.endswith('/log'):
-                return self.reply(200, state['log'], raw=True)
+                text = state.get('reader_log') if resource == 'pods' else None
+                return self.reply(200, state['log'] if text is None else text, raw=True)
             if name is None:
                 wanted = parse_qs(url.query).get('labelSelector', [''])[0]
                 labels = dict(item.split('=', 1) for item in wanted.split(',') if item)
@@ -75,8 +79,17 @@ class API(http.server.BaseHTTPRequestHandler):
                 return self.reply(409, {})
             body['metadata'].update(namespace='reviewers', uid=resource + '-uid',
                                     resourceVersion='1', creationTimestamp='2026-10-31T12:00:00Z')
+            if resource == 'pods' and name.endswith('-reader') and state.get('reader_phase'):
+                body['status'] = {'phase': state['reader_phase']}
             objects[name] = body
-            return self.reply(201, body)
+            response = body
+            if resource == 'jobs' and state.get('job_status_bump'):
+                # A real Job controller writes status right after creation, so
+                # the create response's resourceVersion is already stale when
+                # the owner reference is attached.
+                response = json.loads(json.dumps(body))
+                body['metadata']['resourceVersion'] = '2'
+            return self.reply(201, response)
         if name not in objects:
             return self.reply(404, {})
         obj = objects[name]
@@ -87,8 +100,10 @@ class API(http.server.BaseHTTPRequestHandler):
             obj['metadata'].update(body['metadata'])
             obj['metadata']['resourceVersion'] = str(int(obj['metadata']['resourceVersion']) + 1)
             return self.reply(200, obj)
-        if (body['preconditions']['uid'] != obj['metadata']['uid']
-                or body['preconditions'].get('resourceVersion', obj['metadata']['resourceVersion'])
+        preconditions = body.get('preconditions') or {}
+        if preconditions and (
+                preconditions.get('uid') != obj['metadata']['uid']
+                or preconditions.get('resourceVersion', obj['metadata']['resourceVersion'])
                 != obj['metadata']['resourceVersion']):
             return self.reply(409, {})
         del objects[name]
@@ -136,7 +151,12 @@ class KubernetesTest(unittest.TestCase):
 
     def setUp(self):
         self.server.state = {'jobs': {}, 'secrets': {}, 'pods': {}, 'calls': [],
-                             'failures': [], 'log': '{"result": "ok"}'}
+                             'failures': [], 'log': '{"result": "ok"}',
+                             'reader_log': None, 'reader_phase': None}
+        self.result_root = (self.root / ('agent-state-' + self._testMethodName)
+                            / 'sandbox-workspace')
+        self.spool_root = (self.root / ('mesh-state-' + self._testMethodName)
+                           / 'sandbox-workspace')
         self.config = {'current-context': 'chosen',
                        'clusters': [{'name': 'cluster', 'cluster': {
                            'server': 'https://localhost:%s' % self.server.server_port,
@@ -157,9 +177,20 @@ class KubernetesTest(unittest.TestCase):
         self.path.write_text(json.dumps(self.config))
         self.path.chmod(0o600)
 
-    def make_provider(self):
+    def make_provider(self, *, workspace=None):
         return KubernetesJobProvider(self.host, turn_seconds=900,
-            secrets=lambda identity: {'prompt': PROMPT, 'relay_token': TOKEN})
+            secrets=lambda identity: self.material(identity), workspace=workspace)
+
+    def material(self, identity):
+        """#9725 : the private handoff of a builder (or a reviewer)."""
+        if getattr(self, 'builder_material', None) is not None:
+            return self.builder_material
+        return {'prompt': PROMPT, 'relay_token': TOKEN}
+
+    def workspace_options(self):
+        self.result_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.result_root, 0o700)
+        return {'root': str(self.result_root), 'spool': str(self.spool_root)}
 
     def create(self):
         return self.provider.create(self.spec)
@@ -170,16 +201,34 @@ class KubernetesTest(unittest.TestCase):
             'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
         self.host.policy.sandbox.result = SandboxVolume(
             'turn-result', '/run/ameesh/result', 'turns/{turn_id}/result')
-        self.provider = self.make_provider()
+        self.provider = self.make_provider(workspace=self.workspace_options())
         return dataclasses.replace(self.spec, role='builder')
 
-    def pod(self, message='digest', uid='jobs-uid'):
-        self.server.state['pods']['pod-1'] = {
+    def builder_job_input(self, turn='turn-1'):
+        scope = {'schema': 'ameesh-sandbox-scope/1', 'repository': 'manaty/ameesh',
+                 'head': HEAD}
+        return {'scope': scope,
+                'workspace_url': ('https://relay.invalid/api/exec/v1/llm/workspace/'
+                                  '%s/bundle' % turn)}
+
+    def builder_handoff(self, turn='turn-1'):
+        """The Secret material a runner hands a builder provider."""
+        value = dict(schema='ameesh-sandbox-job/1', turn_id=turn,
+                     scope=self.builder_job_input(turn)['scope'],
+                     workspace_url=self.builder_job_input(turn)['workspace_url'])
+        return {'prompt': json.dumps(value), 'relay_token': TOKEN,
+                'workspace_token': WORKSPACE_TOKEN}
+
+    def pod(self, message='digest', uid='jobs-uid', node=None):
+        pod = {
             'metadata': {'name': 'pod-1', 'namespace': 'reviewers',
                          'labels': {'batch.kubernetes.io/controller-uid': uid},
                          'ownerReferences': [{'kind': 'Job', 'uid': uid}]},
             'status': {'containerStatuses': [{'name': 'turn', 'state': {
                 'terminated': {'message': message}}}]}}
+        if node is not None:
+            pod['spec'] = {'nodeName': node}
+        self.server.state['pods']['pod-1'] = pod
 
     def test_five_calls_hardening_secret_and_gc(self):
         job = self.create()
@@ -294,75 +343,199 @@ class KubernetesTest(unittest.TestCase):
         self.assertEqual(container['env'],
                          [{'name': 'AMEESH_HARNESS', 'value': 'deepseek'}])
 
-    def test_builder_mounts_workspace_and_result_and_sets_environment(self):
-        # #9724 : the builder manifest has two PVC mounts under a turn-specific
-        # subPath and the two environment variables the IMA entrypoint reads.
-        # The init container creates the subdirectories; the turn container
-        # mounts only them and never the turn Secret. ``create`` refuses a
-        # builder until the workspace producer lands, so the manifest is built
-        # directly here; the follow-up lot restores the end-to-end create test.
+    def test_builder_job_has_producer_bundle_and_secret(self):
+        # #9725 : the builder manifest carries the real producer init container
+        # (turn image, git+curl+sh), the two PVCs under a turn subPath, the
+        # bundle URL and the single-use workspace token; the Codex container
+        # still never mounts the turn Secret.
         spec = self.builder()
-        pod = self.provider._document(
-            spec, self.provider._builder_volumes(spec))['spec']['template']['spec']
+        self.builder_material = self.builder_handoff()
+        job = self.provider.create(spec)
+        value = self.server.state['jobs'][job.name]
+        pod = value['spec']['template']['spec']
         volumes = {v['name']: v for v in pod['volumes']}
-        self.assertEqual(volumes['workspace'], {
-            'name': 'workspace',
-            'persistentVolumeClaim': {'claimName': 'turn-workspace'}})
-        self.assertEqual(volumes['result'], {
-            'name': 'result',
-            'persistentVolumeClaim': {'claimName': 'turn-result'}})
+        self.assertEqual(volumes['workspace'],
+                         {'name': 'workspace',
+                          'persistentVolumeClaim': {'claimName': 'turn-workspace'}})
+        self.assertEqual(volumes['result'],
+                         {'name': 'result',
+                          'persistentVolumeClaim': {'claimName': 'turn-result'}})
+        self.assertEqual(volumes['workspace-tmp'], {'name': 'workspace-tmp', 'emptyDir': {}})
         container = pod['containers'][0]
         mounts = {m['name']: m for m in container['volumeMounts']}
-        self.assertEqual(mounts['workspace'], {
-            'name': 'workspace', 'mountPath': '/workspace',
-            'subPath': 'turns/turn-1/workspace'})
-        self.assertEqual(mounts['result'], {
-            'name': 'result', 'mountPath': '/run/ameesh/result',
-            'subPath': 'turns/turn-1/result'})
+        self.assertEqual(mounts['workspace'],
+                         {'name': 'workspace', 'mountPath': '/workspace',
+                          'subPath': 'turns/turn-1/workspace'})
+        self.assertEqual(mounts['result'],
+                         {'name': 'result', 'mountPath': '/run/ameesh/result',
+                          'subPath': 'turns/turn-1/result'})
         self.assertNotIn('turn-secret', mounts)
         self.assertEqual(set(mounts), {'turn', 'scratch', 'workspace', 'result'})
         self.assertEqual(container['env'], [
             {'name': 'AMEESH_WORKSPACE', 'value': '/workspace'},
             {'name': 'AMEESH_RESULT_DIR', 'value': '/run/ameesh/result'}])
-        init = pod['initContainers'][0]
-        init_mounts = {m['name']: m for m in init['volumeMounts']}
-        self.assertEqual(init_mounts['workspace']['mountPath'], '/workspace-root')
-        self.assertEqual(init_mounts['result']['mountPath'], '/result-root')
-        self.assertEqual({m['name'] for m in init['volumeMounts']},
-                         {'turn-secret', 'turn', 'workspace', 'result'})
-        script = init['command'][2]
-        self.assertIn("target = os.path.join(root, path)", script)
-        self.assertIn("turns/turn-1/workspace", script)
-        self.assertIn("turns/turn-1/result", script)
-        self.assertIn("os.makedirs(target, mode=0o770, exist_ok=True)", script)
-        self.assertIn("os.chmod(target, 0o770)", script)
-        # The Secret remains mounted only in the init container (#9716).
-        self.assertEqual(volumes['turn-secret']['secret']['secretName'],
-                         spec.identity.name)
+        producer = pod['initContainers'][0]
+        self.assertEqual(producer['name'], 'workspace-producer')
+        self.assertEqual(producer['image'], IMAGE)
+        self.assertEqual(producer['command'][:2], ['/bin/sh', '-c'])
+        self.assertIn('bundle verify', producer['command'][2])
+        self.assertIn('rm -rf -- "$AMEESH_WORKSPACE_TARGET"', producer['command'][2])
+        env = {item['name']: item['value'] for item in producer['env']}
+        self.assertEqual(env['AMEESH_WORKSPACE_HEAD'], HEAD)
+        self.assertEqual(env['AMEESH_WORKSPACE_REPOSITORY'], 'manaty/ameesh')
+        self.assertEqual(env['AMEESH_WORKSPACE_BUNDLE_URL'],
+                         'https://relay.invalid/api/exec/v1/llm/workspace/'
+                         'turn-1/bundle')
+        self.assertEqual(env['AMEESH_WORKSPACE_TARGET'],
+                         '/workspace-root/turns/turn-1/workspace')
+        self.assertEqual(env['AMEESH_RESULT_TARGET'],
+                         '/result-root/turns/turn-1/result')
+        producer_mounts = {m['name']: m for m in producer['volumeMounts']}
+        self.assertEqual(producer_mounts['workspace']['mountPath'], '/workspace-root')
+        self.assertEqual(producer_mounts['result']['mountPath'], '/result-root')
+        self.assertEqual(producer_mounts['workspace-tmp']['mountPath'], '/tmp')
+        self.assertTrue(producer_mounts['turn-secret']['readOnly'])
+        # The producer is non-root and cannot write its root filesystem.
+        self.assertTrue(producer['securityContext']['readOnlyRootFilesystem'])
+        self.assertTrue(producer['securityContext']['runAsNonRoot'])
+        # The turn Secret carries the workspace token, and only the producer
+        # mounts it; the token never reaches the Codex container.
+        secret = self.server.state['secrets'][job.name]
+        self.assertEqual(set(secret['data']), {'prompt', 'relay_token', 'workspace_token'})
+        self.assertEqual(base64.b64decode(secret['data']['workspace_token']).decode(),
+                         WORKSPACE_TOKEN)
+        self.assertIn('ameesh.dev/workspace-key', value['metadata']['labels'])
+        self.assertNotIn(WORKSPACE_TOKEN, json.dumps(value))
 
     def test_builder_keeps_the_harness_environment(self):
         spec = self.builder()
         document = self.provider._document(
             dataclasses.replace(spec, harness='deepseek'),
-            self.provider._builder_volumes(dataclasses.replace(spec, harness='deepseek')))
+            self.provider._builder_volumes(
+                dataclasses.replace(spec, harness='deepseek'), self.builder_job_input()))
         container = document['spec']['template']['spec']['containers'][0]
         self.assertEqual(container['env'], [
             {'name': 'AMEESH_HARNESS', 'value': 'deepseek'},
             {'name': 'AMEESH_WORKSPACE', 'value': '/workspace'},
             {'name': 'AMEESH_RESULT_DIR', 'value': '/run/ameesh/result'}])
 
-    def test_builder_job_is_refused_until_the_workspace_producer_exists(self):
-        # #9724 decision (mesh-design, 2026-12-03): the Kubernetes workspace
-        # producer is a follow-up lot. Until it lands, a builder Job must be
-        # refused explicitly before any IO: never start the turn image (and
-        # codex) on a workspace that was not prepared at the admitted head.
+    def test_builder_without_prepared_workspace_is_refused_before_io(self):
+        # #9725 : the closed path. Without a prepared workspace root, the
+        # provider refuses the builder before the first Kubernetes call: the
+        # turn image can never start on an empty directory.
         spec = self.builder()
+        self.provider = self.make_provider()  # no workspace options
+        self.builder_material = self.builder_handoff()
         with self.assertRaises(InvalidJob) as caught:
             self.provider.create(spec)
-        self.assertIn('workspace producer', str(caught.exception))
+        self.assertIn('prepared workspace', str(caught.exception))
         self.assertEqual(self.server.state['jobs'], {})
         self.assertEqual(self.server.state['secrets'], {})
-        self.assertFalse(any(call[0] == 'POST' for call in self.server.state['calls']))
+        self.assertEqual(self.server.state['calls'], [])
+
+    def test_builder_refuses_a_handoff_that_names_another_turn(self):
+        spec = self.builder()
+        self.builder_material = self.builder_handoff('turn-2')
+        with self.assertRaises(InvalidJob):
+            self.provider.create(spec)
+        self.assertEqual(self.server.state['jobs'], {})
+        self.assertEqual(self.server.state['secrets'], {})
+
+    def test_builder_busy_claim_is_retryable(self):
+        # #9725 (N #9724) : one RWO pair of PVCs carries one Job at a time.
+        spec = self.builder()
+        self.builder_material = self.builder_handoff()
+        self.provider.create(spec)
+        other = dataclasses.replace(
+            spec, identity=JobIdentity('turn-2', 'reviewer', 1, 'host', 'profile', 'reviewers'))
+        self.builder_material = self.builder_handoff('turn-2')
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.provider.create(other)
+        self.assertEqual(caught.exception.code, 'workspace-busy')
+        self.assertEqual(len([call for call in self.server.state['calls']
+                              if call[0] == 'POST' and call[1].endswith('/jobs')]), 1)
+
+    def builder_succeeded(self, spec):
+        job = self.provider.create(spec)
+        self.server.state['jobs'][job.name]['status'] = {
+            'conditions': [{'type': 'Complete', 'status': 'True'}],
+            'completionTime': '2026-10-31T12:01:00Z'}
+        self.pod(uid=job.uid, node='node-a')
+        return job
+
+    def reader_result(self, meta=None, status=b' M file\n', diff=b'diff --git a/f b/f\n'):
+        meta = meta or {
+            'schema': 'ameesh-workspace-diff/1', 'repository': 'manaty/ameesh',
+            'base': HEAD, 'head': HEAD, 'head_after': HEAD, 'commits': 0,
+            'changed': True, 'status_bytes': len(status), 'diff_bytes': len(diff),
+            'diff_written_bytes': len(diff), 'truncated': False, 'error': None}
+        return json.dumps({'schema': 'ameesh-workspace-result/1', 'meta': meta,
+                           'status': base64.b64encode(status).decode(),
+                           'diff': base64.b64encode(diff).decode()})
+
+    def test_builder_consumer_reads_result_after_job(self):
+        # #9725 : the result lives on the PVC; a short reader Pod on the Job
+        # node prints it after the Job succeeded, the host validates the head
+        # and writes 0600 files under its own state.
+        spec = self.builder()
+        self.builder_material = self.builder_handoff()
+        state = self.server.state
+        state['reader_phase'] = 'Succeeded'
+        state['reader_log'] = self.reader_result()
+        job = self.builder_succeeded(spec)
+        result = self.provider.consume(spec)
+        self.assertEqual(result['head'], HEAD)
+        self.assertEqual(result['repository'], 'manaty/ameesh')
+        self.assertTrue(result['changed'])
+        directory = self.result_root / 'turn-1'
+        self.assertEqual(sorted(p.name for p in directory.iterdir()),
+                         ['diff.patch', 'meta.json', 'status.txt'])
+        for path in directory.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((directory / 'diff.patch').read_bytes(),
+                         b'diff --git a/f b/f\n')
+        reader = job.name + '-reader'
+        self.assertNotIn(reader, state['pods'])
+        posted = [call for call in state['calls']
+                  if call[0] == 'POST' and call[1].endswith('/pods')]
+        self.assertEqual(len(posted), 1)
+        pod = posted[0][3]
+        self.assertEqual(pod['spec']['nodeName'], 'node-a')
+        self.assertIs(pod['spec']['automountServiceAccountToken'], False)
+        self.assertEqual(pod['spec']['containers'][0]['image'], SANDBOX_COPY_IMAGE)
+        self.assertNotIn('turn-secret', json.dumps(pod))
+
+    def test_builder_consumer_refuses_a_wrong_head(self):
+        spec = self.builder()
+        self.builder_material = self.builder_handoff()
+        state = self.server.state
+        state['reader_phase'] = 'Succeeded'
+        state['reader_log'] = self.reader_result(meta={
+            'schema': 'ameesh-workspace-diff/1', 'repository': 'manaty/ameesh',
+            'base': 'b' * 40, 'head': 'b' * 40, 'head_after': 'b' * 40,
+            'changed': False, 'status_bytes': 0, 'diff_bytes': 0,
+            'diff_written_bytes': 0, 'truncated': False})
+        self.builder_succeeded(spec)
+        with self.assertRaises(ResultUnavailable):
+            self.provider.consume(spec)
+        self.assertFalse((self.result_root / 'turn-1').exists())
+
+    def test_builder_consumer_requires_a_prepared_workspace(self):
+        spec = self.builder()
+        self.provider = self.make_provider()
+        self.builder_material = self.builder_handoff()
+        with self.assertRaises(InvalidJob):
+            self.provider.consume(spec)
+
+    def test_delete_discards_the_workspace_spool(self):
+        spec = self.builder()
+        self.builder_material = self.builder_handoff()
+        job = self.provider.create(spec)
+        spool = self.spool_root / 'turn-1'
+        spool.mkdir(parents=True)
+        (spool / 'workspace.bundle').write_bytes(b'bundle')
+        self.assertTrue(self.provider.delete(job.namespace, job.name))
+        self.assertFalse(spool.exists())
 
     def test_reviewer_on_a_builder_host_gets_no_workspace_mount(self):
         # #9724 : the role, not the presence of PVCs on the Host, decides the
@@ -385,13 +558,13 @@ class KubernetesTest(unittest.TestCase):
     def test_builder_manifest_requires_both_host_pvcs(self):
         spec = dataclasses.replace(self.spec, role='builder')
         with self.assertRaises(InvalidJob):
-            self.provider._builder_volumes(spec)
+            self.provider._builder_volumes(spec, self.builder_job_input())
         # One PVC is not enough: both are required by the design.
         self.host.policy.sandbox.workspace = SandboxVolume(
             'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
         self.provider = self.make_provider()
         with self.assertRaises(InvalidJob):
-            self.provider._builder_volumes(spec)
+            self.provider._builder_volumes(spec, self.builder_job_input())
 
     def test_unknown_role_is_refused_at_the_job_spec(self):
         with self.assertRaises(InvalidJob):
@@ -415,7 +588,8 @@ class KubernetesTest(unittest.TestCase):
                 self.provider = self.make_provider()
                 with self.assertRaises(InvalidJob):
                     self.provider._builder_volumes(
-                        dataclasses.replace(self.spec, role='builder'))
+                        dataclasses.replace(self.spec, role='builder'),
+                        self.builder_job_input())
 
     def test_builder_refuses_traversing_subpath(self):
         self.host.policy.sandbox.workspace = SandboxVolume(
@@ -425,7 +599,9 @@ class KubernetesTest(unittest.TestCase):
         self.provider = self.make_provider()
         with self.assertRaises(InvalidJob):
             self.provider._builder_volumes(
-                dataclasses.replace(self.spec, role='builder'))
+                dataclasses.replace(self.spec, role='builder'),
+                self.builder_job_input())
+
 
     def test_replayed_create_and_uid_fence(self):
         job = self.create()
@@ -519,6 +695,21 @@ class KubernetesTest(unittest.TestCase):
         self.assertNotIn(FINALIZER, value['metadata']['finalizers'])
         self.assertTrue(provider.delete('reviewers', job.name, uid=job.uid))
         self.assertEqual(self.server.state['secrets'], {})
+
+    def test_owner_attach_reloads_job_after_status_version_bump(self):
+        # #9725 kind proof: the Job controller writes status immediately, so
+        # the resourceVersion returned by create is stale. The finalizer patch
+        # must reload the Job instead of replaying the stale version.
+        self.server.state['job_status_bump'] = True
+        job = self.create()
+        value = self.server.state['jobs'][job.name]
+        self.assertNotIn(FINALIZER, value['metadata']['finalizers'])
+        patches = [call for call in self.server.state['calls']
+                   if call[0] == 'PATCH' and call[1].endswith('/jobs/' + job.name)]
+        self.assertEqual(patches[-1][3]['metadata']['resourceVersion'], '2')
+        self.assertEqual(
+            self.server.state['secrets'][job.name]['metadata']['ownerReferences'][0]['uid'],
+            job.uid)
 
     def test_cancelled_intent_cleans_unowned_secret(self):
         self.server.state['failures'] = [('POST', '/jobs', 503)]
