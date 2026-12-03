@@ -1252,7 +1252,8 @@ class Relay:
         return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
 
     def _authenticate(self, handler, *, tier=None) -> Identity:
-        token = self._request_token(handler)
+        # Static helper: callers may drive this method on a minimal fake.
+        token = Relay._request_token(handler)
         if not token:
             raise Refused(401, "authentication_error", "jeton de session absent")
         try:
