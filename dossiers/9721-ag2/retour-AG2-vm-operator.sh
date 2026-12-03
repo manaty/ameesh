@@ -1,14 +1,15 @@
 #!/bin/bash
 # #9721 — retour arrière de la pose AG2 (miroir de pose-AG2-vm-operator.sh ; repris du retour AG1 #8554 v3.19).
-# Ordre : inscription (activer) d'abord si elle a eu lieu, puis BG, AG2, et hub-ag2 en dernier.
+# Ordre : inscription (activer) d'abord si elle a eu lieu, puis BG, puis hub-pg-hba (si H6 posé) AVANT ag2 — la preuve par
+# refus réel de vm_probe exige le passfile d'AG2 encore en place (modèle AG1 v3.19 § 5 « 1 bis ») —, puis ag2, et hub-ag2 en dernier.
 # Le rôle DB vm_probe N'EST PAS touché (il sert AG1 et AG3) : seul le passfile d'AG2 est détruit.
 # Pièces PARTAGÉES avec AG1, jamais retirées ici : clé hub_vm-veille et known_hosts_hub (BG), compte vm-veille,
 # clé forcée et drop-in sshd du hub ; hub-ag2 ne fait que remettre les 3 fichiers d'avant l'extension (AG1 seul).
 #   sudo ./retour-AG2-vm-operator.sh [--dry-run|--apply] activer <TS>     # root BG : retire AG2 de l'inscription
 #   sudo ./retour-AG2-vm-operator.sh [--dry-run|--apply] bg <TS BG>       # root BG
+#   HUB_SSH='<route root hub>' ./retour-AG2-vm-operator.sh [--dry-run|--apply] hub-pg-hba <TS HBA>  # si H6 posé, AVANT ag2
 #   ./retour-AG2-vm-operator.sh [--dry-run|--apply] ag2 <TS AG2>          # agent@BG -> root@AG2
 #   HUB_SSH='<route root hub>' ./retour-AG2-vm-operator.sh [--dry-run|--apply] hub-ag2 <TS HUB>     # root hub
-#   HUB_SSH='<route root hub>' ./retour-AG2-vm-operator.sh [--dry-run|--apply] hub-pg-hba <TS HBA>  # si H6 posé
 set -euo pipefail
 AG2=78.232.60.1; E=/etc/ameesh-vm-adapter; L=vm-operator
 APPLY=0

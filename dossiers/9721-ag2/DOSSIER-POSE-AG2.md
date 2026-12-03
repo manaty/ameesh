@@ -2,7 +2,7 @@
 
 Lot jumeau de #8554 (AG1), parent #8029. **Base : dossier AG1 v3.19**, branche manaty/ameesh `dossier/8554-ag1`, tête 1f13c7d34. Les corrections des relectures v3.x sont reprises telles quelles (voir § 0 bis). Carte canon `hotes/ameesh-agents-2.md` : manaty/home#344, fusionnée en 56d114f, à la tête relue 677fcb9. Feu écrit de mesh-design : #242532, 03/12 10:1xZ.
 
-Rédigé par le bureau (BG) le 03/12 (v1 ; v2 après l'avis cx2 #242561 et les réponses de mesh-design #242566), sans aucune commande distante, root, sudo ni docker, et sans courrier.
+Rédigé par le bureau (BG) le 03/12 (v1 ; v2 après l'avis cx2 #242561 et les réponses de mesh-design #242566 ; v3 après l'avis impl-03 sur 08b097c63), sans aucune commande distante, root, sudo ni docker, et sans courrier.
 
 Code de référence **M = 4a3e9dac52202af1c1b79f923ee86eda1958bc6d** (tag v1.84.0). C'est la version du venv actuel du worker BG.
 
@@ -72,7 +72,7 @@ E1 à E10, E12 et E13 sont repris d'AG1 à l'identique, cible = AG2. Les points 
 |---|---|---|---|
 | E3 | AG2 réplique synchrone (`application_name` = ameesh-agents-2, priorité 90) | `releve-hub` : liste `ANY 1 ("ameesh-agents-1", "ameesh-agents-2")`, flux, retard, marques et dettes | Liste différente, AG2 hors flux, ou une marque déjà posée = STOP et note au lot |
 | E4 | journald d'AG2 | Comme pour AG1 | Drop-in G4 = **256M** (mesh-design #242566 (1c)) |
-| E7b | **Disque d'AG2** : 9,98 Gio libres (mesh-design #242566) | `df /` dans `releve` et `menage` | Seuil dur 10 Gio (préalable `ag2`), **cible ≥ 12 Gio**. Partie **`menage`**, séparée et à blanc par défaut : a) caches pip/uv de l'utilisateur ameesh (environ 3,1 G) ; b) worktrees classés par l'outil L73 (`ameesh housekeeping`, #9642 livré dans v1.84.0), qui garde tout worktree ayant des commits non poussés (aucune heuristique propre) ; résultat consigné au lot |
+| E7b | **Disque d'AG2** : 9,98 Gio libres (mesh-design #242566) | `df /` dans `releve` et `menage` | Seuil dur **10 Gio** (préalable `ag2`, STOP) ; **12 Gio est une cible affichée par `menage`, jamais bloquante**. Partie **`menage`**, séparée et à blanc par défaut : a) caches pip/uv de l'utilisateur ameesh (environ 3,1 G) ; b) worktrees classés par l'outil L73 (`ameesh housekeeping`, #9642 livré dans v1.84.0), qui garde tout worktree ayant des commits non poussés (aucune heuristique propre) ; résultat consigné au lot |
 | E11 | **Sonde** : une persona réellement placée sur AG2 | `releve` liste les runners actifs d'AG2 | Méthode de choix ci-dessous. La sonde n'est **pas fixée** dans les pièces (`__SONDE_AG2_A_CHOISIR__`) ; `PROBE` est obligatoire pour `ag2`, `bg`, `pre-activer` et `activer` |
 | E15 | **Relève des rôles élus** (demande de mesh-design) | `releve_roles`, voir ci-dessous | Écart = STOP de `pre-activer` |
 | E16 | Hook et carte | Canon BG au moins à 56d114f : `capacity: burst`, `runs_interface: none`, `lifecycle_hook`, pas de `lend` | La carte est l'activation côté mesh : depuis la fusion de #344, **un drainage d'AG2 envoie déjà une demande** à l'adaptateur. Tant qu'AG2 n'est pas inscrit, cette demande reste en `hook_wait`, prises fermées, avec l'alerte `host_release_adapter_stalled`. Aucun drainage manuel d'AG2 n'est à faire avant `activer` |
@@ -144,7 +144,7 @@ L'alternative est l'API Scaleway via `scaleway.json`, en root BG : c'est la rout
 
 **Contrôle sans effet :** l'enveloppeur doit refuser (rc 2) `entrer ameesh-agents-3`, `sortir manaty-mesh-1`, `etat x` et `entrer` sans hôte. Sinon on revient aux fichiers d'avant. La clé forcée de `vm-veille` et le drop-in `55-ameesh-vm-veille.conf` sont **inchangés**, donc aucun `reload ssh` n'est nécessaire.
 
-**H6(b)**, *seulement si `releve-hub` ne trouve pas `hostssl ameesh all 10.78.0.0/24 scram-sha-256`* : `hostssl ameesh vm_probe 10.78.0.12/32 scram-sha-256`, puis `reload`. C'est la même mécanique que pour AG1.
+**H6(b)**, *seulement si la règle pg_hba **effective** pour vm_probe@ameesh depuis 10.78.0.12 n'est pas SCRAM, ou est absente* (relevé `releve-hub` R2, puis preuve par connexion réelle depuis AG2 ; même mécanique et même script que pour AG1 v3.19) : `hostssl ameesh vm_probe 10.78.0.12/32 scram-sha-256`, insérée avant la première règle concurrente, puis `reload` prouvé.
 
 ### BG
 
@@ -163,10 +163,10 @@ L'alternative est l'API Scaleway via `scaleway.json`, en root BG : c'est la rout
 
 1. `releve` et `releve-hub` (lecture), consignés au lot. Lever E1 à E17. E7b (disque) et E15 (relève) peuvent bloquer.
 2. Relectures cx2 et impl-03, puis la décision owner (§ 7), qui nomme la route root du hub et la source des UUID.
-3. `menage` à blanc, consigné au lot, puis `menage --apply` (cible ≥ 12 Gio). Ensuite `uuid --apply`, `cle --apply`, puis `ag2` à blanc et `passfile-de-ag3` à blanc.
+3. `menage` à blanc, consigné au lot, puis `menage --apply` (12 Gio = cible affichée ; seuil dur 10 Gio). Ensuite `uuid --apply`, `cle --apply`, puis `ag2` à blanc et `passfile-de-ag3` à blanc.
 4. `PROBE=… ag2 --apply` (G1-G10).
-5. `hub-pg-hba --apply`, **seulement si** la ligne /24 manque.
-6. `passfile-de-ag3 --apply <TS>`.
+5. `passfile-de-ag3 --apply <TS>` (G8). C'est le préalable de H6 : `hub-pg-hba` s'arrête si le passfile d'AG2 manque.
+6. `hub-pg-hba --apply`, **seulement si la règle effective n'est pas SCRAM ou est absente** (R2 de `releve-hub`), prouvé par connexion réelle depuis AG2.
 7. `sudo PROBE=… bg --apply`, puis `tests --apply fin`.
 8. `hub-ag2` à blanc, puis `hub-ag2 --apply`, puis `tests --apply veille`, qui lance `sortir ameesh-agents-2` hors veille (sans effet) et ne lance **jamais** `entrer`.
 9. Au feu de mesh-design : `pre-activer --apply` (relève des rôles, CI de paquet, créneau, tests fin, inscription hors ligne, veille), qui écrit un reçu lié. Puis `sudo activer --apply`, qui recontrôle le reçu et les conditions volatiles (`verifier-recu`) avant la fusion. L'heure est confirmée à mesh-design.
@@ -190,9 +190,9 @@ On le valide hors ligne avec `tests --apply inscription <entree.json>` : la fusi
 Ordre :
 1. **`activer`** : retire AG2 de l'inscription. Seulement si AG2 répond en SSH root, car on ne désinscrit jamais une VM arrêtée.
 2. **`bg`** : retire la cible, `known_hosts_ag2`, et passe `shred` sur `ag2_vm-operator.key`. La clé `hub_vm-veille` et `known_hosts_hub` **servent AG1 et ne sont jamais touchés**.
+2 bis. **`hub-pg-hba`**, s'il a été posé, **AVANT `ag2`** (modèle AG1 v3.19 § 5 « 1 bis ») : retire seulement les deux lignes de #9721, sans écraser les changements ultérieurs, puis `reload` prouvé et refus réel de vm_probe depuis AG2 tant que le passfile y est. C'est ce qui garde la preuve par refus.
 3. **`ag2`** : miroir de G1-G10, comme pour AG1.
 4. **`hub-ag2`** : remet les 3 fichiers d'avant l'extension depuis `OPS/avant/`, puis contrôle `sha256sum -c`. Seulement si la veille est `mode=actif` et qu'aucune marque ou dette ne concerne `ameesh-agents-2`.
-5. **`hub-pg-hba`** : si H6 a été posé.
 
 ## 6. Tests (`tests-AG2-vm-operator.sh`, `PROBE` obligatoire)
 
@@ -223,5 +223,6 @@ Voir `QUESTION-OWNER.txt`.
 
 - **B1** : `releve_roles` est fermé par défaut (voir E15) : canon contrôlé, erreurs nommées, états positifs exigés.
 - **B2** : le reçu `pre-activer.ok` est **invalidé au début** de chaque `pre-activer`, et n'est écrit que si tout est prouvé. Il est **lié** à la sonde, aux sha256 de `entree.json`, de la cible posée et de la cible rendue, de `enrollment.json`, et à la tête du canon, avec l'horodatage et la liste des contrôles vérifiés. `activer` (root) appelle `verifier-recu` sous agent **au moment du geste**. Cette partie recontrôle la liaison, l'âge (15 min au plus) et les **conditions volatiles** (relève, CI de paquet, créneau). Tout échec **invalide** le reçu et rien n'est inscrit.
+- **Préflight gh (v3, note impl-03)** : sous agent, dans `pre-activer` et `verifier-recu`, `command -v gh` puis `gh auth status`. Un échec est un STOP clair (CI de paquet non vérifiable).
 - **B3** : « hors CI de paquet » est une **preuve positive** par `gh run list -R manaty/ameesh --status S`, pour les 5 états non terminés (queued, in_progress, waiting, requested, pending). On exige zéro run du workflow `paquet` et zéro run d'une branche `integration/paquet-*`. Une erreur gh ou une sortie non JSON est un STOP. C'est la source de vérité des runs (celle que lit `ameesh notify`) ; l'heure seule ne prouve rien.
-- **Simulateur** `sim-activation.sh` (faux ssh, gh et tests, canon et inscription jetables, aucun accès réseau) : **34 cas conformes**, soit 5 positifs (P0 à P4) et 29 négatifs (N1 à N29), qui couvrent B1, B2, B3 et E15.
+- **Simulateur** `sim-activation.sh` (faux ssh, gh et tests, canon et inscription jetables, aucun accès réseau) : **37 cas conformes**, soit 5 positifs (P0 à P4) et 32 négatifs (N1 à N32, dont gh introuvable, gh non authentifié avant et au moment du geste), qui couvrent B1, B2, B3 et E15.

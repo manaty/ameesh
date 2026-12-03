@@ -1,5 +1,5 @@
 #!/bin/bash
-# #9721 v2 — simulation de pre-activer / verifier-recu (avis cx2 #242561 B1-B3, mesh-design #242566 (3)) :
+# #9721 v3 — simulation de pre-activer / verifier-recu (avis cx2 #242561 B1-B3, mesh-design #242566 (3)) :
 # faux ssh (AG2 : `ameesh role status --json`), faux gh (runs de CI), faux tests-AG2, canon git jetable, inscription
 # et OPDIR jetables. AUCUN accès réseau, aucun fichier réel lu ni écrit (surcharges OPDIR_9721, ADAPTER_ETC,
 # CANON_9721, CANON_MIN_9721, TESTS_9721, SIM_HHMM réservées à ce simulateur).
@@ -27,6 +27,7 @@ esac
 EOF
 cat > "$T/bin/gh" <<'EOF'
 #!/bin/bash
+[ "$1 ${2:-}" = "auth status" ] && { [ "${GH_AUTH:-ok}" = ok ] && exit 0; echo "You are not logged into any GitHub hosts" >&2; exit 1; }
 st=; while [ $# -gt 0 ]; do [ "$1" = --status ] && st=$2; shift; done
 [ "${GH_RC:-0}" = 0 ] || { echo "gh: HTTP 502" >&2; exit "$GH_RC"; }
 [ "${GH_JSON:-ok}" = ok ] || { echo "<html>"; exit 0; }
@@ -34,7 +35,7 @@ if [ -n "${GH_RUN:-}" ] && [ "$st" = "${GH_STATUS:-in_progress}" ]; then echo "[
 EOF
 printf '#!/bin/bash\nexit ${TESTS_RC:-0}\n' > "$T/bin/faux-tests"
 chmod +x "$T"/bin/*
-export PATH="$T/bin:$PATH" OPDIR_9721="$T/op" ADAPTER_ETC="$T/etc" TESTS_9721="$T/bin/faux-tests" HUB_SSH=fauxhub SIM_HHMM=1400
+export PATH="$T/bin:$PATH" GH_9721="$T/bin/gh" OPDIR_9721="$T/op" ADAPTER_ETC="$T/etc" TESTS_9721="$T/bin/faux-tests" HUB_SSH=fauxhub SIM_HHMM=1400
 # canon jetable : mesh-design et orchestrateur candidats sur AG2 et AG1
 canon() { rm -rf "$T/canon"; mkdir -p "$T/canon/agents"; git -C "$T/canon" init -q
   printf 'candidats: [%s]\n' "${1:-ameesh-agents-2, ameesh-agents-1}" > "$T/canon/agents/mesh-design.md"
@@ -78,6 +79,8 @@ etat '"ameesh-agents-3": {}'; cas "N12 rôle arrêté" 3 non -- STOPPED=1
 etat; echo '{' > "$T/etc/enrollment.json"; cas "N13 enrollment.json illisible" 3 non --
 etat; echo '{"enabled": false, "targets": {"ameesh-agents-1": {}}}' > "$T/etc/enrollment.json"; cas "N14 inscription désactivée" 3 non --
 NOTE "== B3 : CI de paquet et créneau"
+etat; cas "N30 gh introuvable (préflight)" 3 non -- GH_9721=/nonexistent/gh
+etat; cas "N31 gh non authentifié (préflight)" 3 non -- GH_AUTH=ko
 etat; cas "N15 gh en erreur" 3 non -- GH_RC=1
 etat; cas "N16 gh sortie non JSON" 3 non -- GH_JSON=ko
 etat; cas "N17 run du workflow paquet en cours" 3 non -- 'GH_RUN={"databaseId":1,"workflowName":"paquet","headBranch":"main","status":"in_progress"}'
@@ -94,6 +97,7 @@ recu; echo ' ' >> "$T/etc/cibles/ameesh-agents-2.json"; verif "N24 cible posée 
 recu; printf '{"enabled": true, "targets": {"ameesh-agents-1": {}, "ameesh-agents-3": {}, "x": {}}}\n' > "$T/etc/enrollment.json"; verif "N25 enrollment.json changé" 2 non --
 recu; python3 -I -c 'import json,sys; f=sys.argv[1]; d=json.load(open(f)); d["ts"]-=901; json.dump(d,open(f,"w"))' "$T/op/pre-activer.ok"; verif "N26 reçu de plus de 15 min" 2 non --
 recu; verif "N27 CI de paquet démarrée entre pre-activer et le geste" 2 non -- 'GH_RUN={"databaseId":4,"workflowName":"paquet","headBranch":"main","status":"in_progress"}'
+recu; verif "N32 gh non authentifié au moment du geste (préflight verifier-recu)" 2 non -- GH_AUTH=ko
 recu; verif "N28 créneau de coupure atteint entre pre-activer et le geste" 2 non -- SIM_HHMM=0945
 etat; verif "N29 aucun reçu" 2 non --
 [ -n "${GARDER:-}" ] && exit 0; rm -rf "$T"; [ $KO = 0 ] && echo "SIMULATION : tous les cas conformes" || { echo "SIMULATION : $KO ÉCART(S)"; exit 1; }

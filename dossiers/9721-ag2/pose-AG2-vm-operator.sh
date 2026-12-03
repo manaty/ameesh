@@ -45,9 +45,9 @@ AG2=78.232.60.1; AG3=51.15.137.245; HOTE=ameesh-agents-2; LOGIN=vm-operator
 PROBE=${PROBE:-}   # sonde : persona placée sur AG2, choisie au relevé (E11) ; obligatoire pour ag2, bg, pre-activer, activer
 OPDIR=${OPDIR_9721:-/home/agent/.local/state/ameesh/operators/9721-ag2}   # entree.json (UUID), 0700/0600 agent, hors dépôt
 # v1.1 (avis cx2 #242561) : surcharges réservées au simulateur sim-activation.sh (jamais au réel) : OPDIR_9721, ADAPTER_ETC,
-# CANON_9721, CANON_MIN_9721, TESTS_9721, SIM_HHMM. Au réel elles sont absentes et les valeurs par défaut s'appliquent.
+# CANON_9721, CANON_MIN_9721, TESTS_9721, GH_9721, SIM_HHMM. Au réel elles sont absentes et les valeurs par défaut s'appliquent.
 CANON=${CANON_9721:-/home/agent/canon}; CANON_MIN=${CANON_MIN_9721:-56d114f}   # canon BG : présent, lisible, ⊇ #344
-TESTS=${TESTS_9721:-$ICI/tests-AG2-vm-operator.sh}; AG1=78.232.56.22   # AG1 : autre candidat des rôles élus (runner du rôle lu en root, lecture)
+TESTS=${TESTS_9721:-$ICI/tests-AG2-vm-operator.sh}; GH=${GH_9721:-gh}   # GH_9721 : simulateur seulement; AG1=78.232.56.22   # AG1 : autre candidat des rôles élus (runner du rôle lu en root, lecture)
 M=4a3e9dac52202af1c1b79f923ee86eda1958bc6d
 SRC=/home/agent/development/manaty/ameesh
 CLE_DIR=/home/agent/.config/ameesh-vm-adapter/9721-cle; CLE=$CLE_DIR/ag2_vm-operator
@@ -124,10 +124,16 @@ cible_rendue() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]));
 # répondre (rc 0, JSON liste) et ne contenir AUCUN run du workflow « paquet » ni d'une branche integration/paquet-*
 # (la CI d'un paquet horaire tourne sur sa branche d'intégration). Une erreur gh, une sortie non JSON = STOP (fermé).
 # Choix : c'est la source de vérité des runs (la même que lit ameesh notify) ; l'heure seule ne prouve rien.
+# v3 (note impl-03) : préflight gh sous agent — binaire présent ET session authentifiée, sinon STOP clair.
+gh_preflight() {
+  command -v "$GH" >/dev/null 2>&1 || { echo "   ÉCART : gh introuvable ($GH) : CI de paquet non vérifiable, STOP"; return 1; }
+  "$GH" auth status >/dev/null 2>&1 || { echo "   ÉCART : gh non authentifié sous $(id -un) (gh auth status) : CI de paquet non vérifiable, STOP"; return 1; }
+  echo "   OK   gh présent et authentifié"; }
 ci_paquet_libre() {
   local st out n=0
+  gh_preflight || return 1
   for st in queued in_progress waiting requested pending; do
-    if ! out=$(gh run list -R manaty/ameesh --status "$st" --limit 100 --json databaseId,workflowName,headBranch,status 2>&1); then
+    if ! out=$("$GH" run list -R manaty/ameesh --status "$st" --limit 100 --json databaseId,workflowName,headBranch,status 2>&1); then
       echo "   ÉCART : gh run list --status $st en erreur : $(tail -1 <<<"$out")"; return 1; fi
     n=$(python3 -I -c '
 import json, sys
@@ -261,7 +267,7 @@ echo "(relevé seul, aucun effet)"
 ;;
 # ---------------------------------------------------------------------------------------------------
 menage)   # mesh-design #242566 (1) : partie SÉPARÉE, root AG2, à blanc par défaut, résultat à consigner au lot #9721.
-          # Seuil dur 10 Gio (préalable ag2), cible ≥ 12 Gio. Ordre fixé : a) caches pip/uv de l'utilisateur ameesh ;
+          # Seuil dur 10 Gio (préalable ag2, STOP) ; 12 Gio = cible AFFICHÉE seulement, jamais bloquante. Ordre fixé : a) caches pip/uv de l'utilisateur ameesh ;
           # b) worktrees de /home/ameesh/work classés par l'outil L73 (`ameesh housekeeping`, #9642 livré dans le paquet
           #    #9682 / v1.84.0) : un worktree avec des commits non poussés RESTE (garantie de l'outil, aucune heuristique ici) ;
           # c) journald : 256M au lieu de 500M, posé par G4 (partie ag2), rien ici.
@@ -277,7 +283,7 @@ A housekeeping --dry-run 2>&1 | sed 's/^/   /' | tail -40
 for d in "$C/pip" "$C/uv"; do [ -d "$d" ] && [ ! -L "$d" ] && rm -rf --one-file-system -- "$d"; done
 echo "   a) caches retirés ; libre : $(( $(libre) / 1024 / 1024 )) Gio"
 A housekeeping --apply --by "bureau #9721 (mesh-design #242566)" 2>&1 | sed 's/^/   /' | tail -40
-L=$(libre); echo "== disque / après : $(( L / 1024 / 1024 )) Gio libres ; seuil 10 Gio : $([ "$L" -gt $((10*1024*1024)) ] && echo OK || echo NON) ; cible 12 Gio : $([ "$L" -ge $((12*1024*1024)) ] && echo atteinte || echo NON atteinte)"
+L=$(libre); echo "== disque / après : $(( L / 1024 / 1024 )) Gio libres ; seuil 10 Gio : $([ "$L" -gt $((10*1024*1024)) ] && echo OK || echo NON) ; cible 12 Gio (AFFICHÉE, non bloquante ; le seuil dur reste 10 Gio, préalable de ag2) : $([ "$L" -ge $((12*1024*1024)) ] && echo atteinte || echo NON atteinte)"
 echo "(à consigner au lot #9721 : sortie ci-dessus)"
 EOS
 ;;
@@ -559,7 +565,7 @@ releve-hub)   # E3/E9/E14 : lecture seule sur le hub (route root de la décision
 RH "$MV" "$VLOGIN" "$REGLE_SQL" <<'EOS'
 set -u; MV=$1; L=$2; REGLE_SQL=$3; P() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
 echo "== hub : $(hostname) ; wg0 $(ip -4 -o addr show wg0 2>/dev/null | awk '{print $4}') ; privé $(ip -4 -o addr | awk '/10\.78\./{print $4}' | tr '\n' ' ')"
-SSN=$(P 'show synchronous_standby_names'); ATT='ANY 1 ("ameesh-agents-2", "ameesh-agents-2")'
+SSN=$(P 'show synchronous_standby_names'); ATT='ANY 1 ("ameesh-agents-1", "ameesh-agents-2")'
 echo "== E3 primaire : in_recovery=$(P 'select pg_is_in_recovery()') ; synchronous_standby_names=« $SSN » ; synchronous_commit=$(P 'show synchronous_commit')"
 [ "$SSN" = "$ATT" ] && echo "   R4 OK : liste = valeur attendue (lib.sh #8027)" || echo "   R4 ÉCART (STOP + note au lot) : attendu « $ATT »"
 echo "   application_name en flux : $(P "select string_agg(application_name||'='||sync_state, ' ' order by 1) from pg_stat_replication")"
