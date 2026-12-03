@@ -51,6 +51,21 @@ class HostIdleTest(unittest.TestCase):
         self.assertEqual(self.project(lots=[dict(state='blocked', wake_ts=NOW + 1801)])['state'], 'idle')
         self.assertEqual(self.project(lots=[dict(state='closed', wake_ts=NOW - 1)])['state'], 'idle')
 
+    def test_8029_orphan_turn_of_a_stopped_agent_without_lease_is_not_work(self):
+        # A turn mark left on a stopped agent with no runner kept AG1 busy
+        # for a month; with a live lease or a running status it still counts.
+        orphan = self.agent(name='pilot-dryrun', status='stopped', lease_live=False,
+                            turn_started_ts=1000)
+        out = self.project(agents=[self.agent(), orphan])
+        self.assertEqual(out['state'], 'idle')
+        self.assertEqual(out['active_turns'], 0)
+        for change in ({'lease_live': True}, {'status': 'idle'}, {'lease_live': None}):
+            with self.subTest(change=change):
+                self.assertEqual(self.project(agents=[dict(orphan, **change)])['state'],
+                                 'busy')
+        busy = self.project(agents=[orphan], reading=self.reading(turns_in_progress=1))
+        self.assertEqual(busy['state'], 'busy')
+
     def test_8536_passive_mail_is_not_work_and_never_opens_a_turn(self):
         """L125: a passive mail is read at the next turn, not a reason for one.
 
