@@ -83,6 +83,32 @@ class RootlessProcessTest(FakeProc):
         self.assertEqual(procs.holders(str(worktree)),
                          ["20 docker:web"])
 
+    def test_a_mount_above_the_worktree_holds_it(self):
+        """B cx1 #9727 : un bind d'un ANCÊTRE du worktree le tient aussi
+        (`/home/.../work` monté → worktree `work/lot-x`), sinon le processus
+        Docker est écarté et le ménage retire lot-x sous le conteneur."""
+        work = self.root / "work"
+        worktree = work / "lot-x"
+        worktree.mkdir(parents=True)
+        self.proc(10, ppid=1, name="rootlesskit")
+        self.proc(20, ppid=10, name="containerd-shim")
+        procs = self.scan([{"pid": 20, "name": "web", "sources": [str(work)]}])
+        self.assertEqual(procs.holders(str(worktree)), ["20 docker:web"])
+        self.assertEqual(procs.holders(str(work)), ["20 docker:web"])
+        # le recouvrement s'arrête à la frontière du chemin, pas au préfixe
+        self.assertEqual(procs.holders(str(self.root / "work2")), [])
+
+    def test_an_ordinary_path_above_the_worktree_is_not_a_holder(self):
+        """B cx1 #9727 : le recouvrement ne vaut que pour un montage — un cwd
+        ou un exe au-dessus du worktree ne le retient pas."""
+        work = self.root / "work"
+        work.mkdir()
+        scan = P.UserPaths()
+        scan.paths[os.path.realpath(work)] = "42 ameesh"
+        self.assertEqual(scan.holders(str(work / "lot-x")), [])
+        scan.mounts[os.path.realpath(work)] = "20 docker:web"
+        self.assertEqual(scan.holders(str(work / "lot-x")), ["20 docker:web"])
+
     def test_an_absent_socket_keeps_the_doubt(self):
         self.proc(10, ppid=1, name="rootlesskit")
         self.proc(20, ppid=10, name="containerd-shim")

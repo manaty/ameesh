@@ -1501,7 +1501,8 @@ SERVICE_MANAGER = frozenset({"systemd", "(sd-pam)"})
 
 class UserPaths:
     """Snapshot of the user's processes: real paths of their cwd, executable,
-    open and mapped files (`paths`: path -> "pid name"), the processes that
+    open and mapped files (`paths`: path -> "pid name"), the Docker mounts
+    (`mounts`: source -> "pid docker:<name>", #9727), the processes that
     could not be read (`unreadable`, each with what still reads without root:
     #9727), those of them let through by name (`allowed`), whether the table
     could be read at all (`available`), and the Docker socket's own refusal
@@ -1509,6 +1510,7 @@ class UserPaths:
 
     def __init__(self, available: bool = True):
         self.paths: dict = {}
+        self.mounts: dict = {}
         self.unreadable: list = []
         self.allowed: list = []
         self.docker = ""
@@ -1527,8 +1529,17 @@ class UserPaths:
     def holders(self, root: str) -> list:
         root = os.path.realpath(root).rstrip(os.sep)
         prefix = root + os.sep
-        return sorted({who for path, who in self.paths.items()
-                       if path == root or path.startswith(prefix)})
+        found = {who for path, who in self.paths.items()
+                 if path == root or path.startswith(prefix)}
+        # #9727 : un montage Docker ANCÊTRE tient tout ce qu'il contient
+        # (bind `/home/ameesh/work` → worktree `/home/ameesh/work/lot-x`).
+        # Un cwd, un exe ou un maps ordinaire au-dessus ne prouve rien de tel :
+        # seuls les montages reçoivent ce recouvrement.
+        for mount, who in self.mounts.items():
+            mount = mount.rstrip(os.sep)
+            if not mount or root == mount or root.startswith(mount + os.sep):
+                found.add(who)
+        return sorted(found)
 
 
 def _read_text(path: str) -> str:
@@ -1807,7 +1818,8 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
     same uid. It is not a doubt by itself, but it can mount a worktree: the
     mounts of the running containers are read from the account's Docker
     socket (`$XDG_RUNTIME_DIR/docker.sock`) and every `Mounts[].Source` is
-    recorded as a held path. A socket that exists but cannot be read keeps
+    recorded as a held path; a source above the worktree holds it too
+    (`UserPaths.holders`). A socket that exists but cannot be read keeps
     the doubt: an unknown mount may hold the worktree.
     An unreadable process that remains a doubt carries what still reads
     without root (comm, ppid, starttime, cgroup, directory uid) in the
@@ -1897,9 +1909,12 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
             continue
         out.unreadable.append(_snapshot_detail("%s %s" % (pid, name), pid))
     for row in containers or ():
+        who = "%d docker:%s" % (row["pid"], row["name"])
         for source in row["sources"]:
-            out.paths.setdefault(os.path.realpath(source),
-                                 "%d docker:%s" % (row["pid"], row["name"]))
+            real = os.path.realpath(source)
+            out.paths.setdefault(real, who)
+            # #9727 : gardé à part pour le recouvrement par un montage ancêtre
+            out.mounts.setdefault(real, who)
     return out
 
 
