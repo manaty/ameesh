@@ -441,6 +441,9 @@ ameesh service install|uninstall|status [--agent A]… [--no-runner] [--no-notif
 | `set … mode=` | `execute` (default: run by a runner under a lease) or `externe` (a human's session, mailbox only, never woken by ameesh) |
 | `notify --once` | a single pass, then exit |
 | `notify --dry-run` | print what would be sent; send nothing, write no state |
+| `notify --host-canon-grace` | `host_canon_invalid`: a canon followed by a host's admitted agents is not `ok` for S seconds (default 1800; 0 disables; #9660) |
+| `notify --host-canon-no-lease` | `host_gate_closed`: the host publishes fresh readings but none of its admitted agents held a lease for S seconds (default 86400; 0 disables) |
+| `notify --host-canon-operator` | fleet operator (`human:<id>`) told in addition to the host's responsible human |
 | `notify --take-idle` | auto-take from the improvement backlog: wakeable agent idle without a lot for S seconds (default 1800; 0 disables; L119) |
 | `notify --take-max-per-hour` | auto-takes per sliding hour, whole mesh (default 2) |
 | `notify --test` | a test message on each channel of that human (exit 0 if all pass, 1 otherwise, 2 without a channel) |
@@ -981,7 +984,7 @@ configuration). It reads the canon, not the registry.
 ## Hosts, capacity and enrolment
 
 ```
-ameesh hosts [HOST] [--history N] [--json]     # host resources (L31)
+ameesh hosts [HOST] [--history N] [--json]     # host resources (L31); canon state and last lease (#9660)
 ameesh host drain HOST [--for 8h] | undrain HOST | status [HOST]   # lifecycle (L232e)
 ameesh handoff plan AGENT --repository R [--dry-run] | show OPERATION
 ameesh guard check|run|drain                   # capacity guard of a lending VM (L159e)
@@ -1003,6 +1006,12 @@ command in a throwaway checkout: output and exit code come back unchanged, and
 the job starts (L159b). `host enroll` emits an enrolment code, `host revoke`
 revokes an executor, `host list|show` reads them; `device enroll|challenge|show`
 is the device side (L110; authorised human only).
+
+For a host, `ameesh hosts HOST` also prints the state of each canon its agents
+follow and since when, with the reason code and commit when it is not `ok`, and
+the last lease held by its admitted agents. A refused canon does not show in the
+resource readings: these two lines, and the `host_canon_invalid` /
+`host_gate_closed` alerts of `ameesh notify`, make it visible (#9660, v1.83).
 
 ## Housekeeping, shared dependencies, conflicts
 
@@ -1060,6 +1069,8 @@ ameesh action propose --connector shell-noop|git-merge --operation OP --project 
                       [--amount MINOR_UNITS] [--currency C] [--work-item ID] [--approver human:ID]
                       [--policy-version V] [--receipt-class CLASS] [--by BY] [--json]
                       [--noop-dir DIR] [--timeout S]
+ameesh action describe [<connector> [<operation>]] [--project P] [--json]
+ameesh mcp actions [--project P]
 ameesh action show <id> [--json]
 ameesh action list [--state STATE] [--project P] [--limit N] [--json]
 ameesh action request <id> --approver human:ID [--assume-duplicate] [--requested-by WHO]
@@ -1090,6 +1101,35 @@ webauthn|ed25519|device-es256`, `--level standard|eleve`.
 | `--standing` | coverage by a bounded standing approval |
 | `--force` (reconcile) | interrupted launch: do not wait for the deadline |
 | `replace --receipt` | receipt that assumes the duplicate (`request --assume-duplicate`) |
+
+`action describe` lists the operations admitted for the project (default
+`AMEESH_PROJECT`, else the caller's): canon class, module class when it differs,
+MCP tool name, description, target pattern and args schema; `--json` writes
+`{"project", "operations"}`. Naming a connector or an operation that matches
+nothing exits 1. `mcp actions` serves the same operations as typed MCP tools
+that go through propose, standing approval and execute (#9650, v1.83; see
+[Actions and the gate](../concepts/actions-and-gate.md#typed-operations-and-the-mcp-front-door)).
+
+## Roadmap projects: `ameesh portfolio`
+
+```
+ameesh portfolio list [--id ID]…                 # active projects, distinct lot counts
+ameesh portfolio get ID                          # definition, lifecycle, work, history (retired cards too)
+ameesh portfolio affected LOT                    # active projects a lot contributes to
+ameesh portfolio apply ID FILE|- [--actor human:ID]   # apply or replay one versioned decision
+ameesh portfolio create NAME [--id ID]… [--editor P]… [--reader P]… [--actor human:ID]
+ameesh portfolio order NAME [--actor human:ID]   # a named portfolio, its version and history
+ameesh portfolio move-before NAME PROJECT BEFORE --if-version N --decision-id KEY [--actor human:ID]
+```
+
+Every command writes one `ameesh-portfolio/1` JSON object on stdout. A project
+is defined by a `type: Project` card in the canon and identified by
+`<canon>/<id>`; decisions (`engage`, `milestone`, `designate`, `accept-target`,
+`observe`, `deliver`, `attach`/`detach` a lot or package…) are
+`ameesh-project-decision/1` documents with a stable `decision_id` and the
+expected version, so a lost response is retried by replaying the same file.
+`move-before` exits **3** when another editor advanced the order. See
+[Roadmap projects](../guides/roadmap-projects.md) (#6884, v1.84).
 
 ## Receipts and authenticators
 

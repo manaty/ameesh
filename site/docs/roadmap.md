@@ -530,6 +530,32 @@ version.
   reference chart for a pod host (#7699). Late mail is delivered first
   (#7976), and the N-1 preflight is part of the contract (#7985, #8004).
 
+## v1.83 and v1.84: typed actions, host canon alerts and roadmap projects
+
+Two releases of 02/12/2026, the first at the 11:00 cut and the second cut out of
+slot the same evening to ship #6884 complete. Release notes:
+`docs/versions/1.83.0.md` and `docs/versions/1.84.0.md`.
+
+- **v1.83** (02/12/2026): modules can type the operations of their action
+  connectors (`ACTION_SCHEMAS`); `ameesh action describe` lists the operations
+  admitted for a project and `ameesh mcp actions` serves them to agents as MCP
+  tools that still go through propose, standing approval and execute (#9650,
+  manaty/ameesh#6881; see
+  [Actions and the gate](concepts/actions-and-gate.md#typed-operations-and-the-mcp-front-door)).
+  `ameesh notify` raises `host_canon_invalid` and `host_gate_closed` when a
+  host's canon is refused or its agents stop taking leases, and `ameesh hosts
+  HOST` shows the canon state and the last lease (#9660, manaty/ameesh#6891).
+  First part of roadmap projects: Project cards are read from the canon and
+  synced with it (#9653), and links between projects and lots are stored with
+  their journal (#9654); the commands come in v1.84. Migrations 0623, 0624,
+  0626, 0628, all additive.
+- **v1.84** (02/12/2026): roadmap projects complete (manaty/ameesh#6884):
+  the `ameesh portfolio` commands, milestones, targets, forecasts and delivery decisions (#9657), shared named
+  portfolios with readers, editors and an ordered list
+  (`ameesh portfolio create|order|move-before`, #9655), and the executable
+  acceptance scenarios (#9656). See [Roadmap projects](guides/roadmap-projects.md).
+  Migrations 0622, 0625, 0627, 0629, all additive.
+
 ## Generated release entries
 
 <!-- generated releases: begin -->

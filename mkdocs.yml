@@ -124,6 +124,7 @@ nav:
       - Model catalogue: guides/model-catalogue.md
       - Review classes: guides/review-classes.md
       - Operate agents: guides/operate-agents.md
+      - Roadmap projects: guides/roadmap-projects.md
       - Host ameesh-approve for a team: guides/host-ameesh-approve.md
   - Reference:
       - CLI: reference/cli.md
