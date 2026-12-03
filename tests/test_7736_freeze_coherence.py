@@ -50,6 +50,8 @@ WITNESSES = {
         "tests.test_2449_garde_mecanique.SchemaCoverageTest",
     "table L107 #7671":
         "tests.test_l107_executor_contract.TableTest",
+    "schéma OpenAPI servi #9703":
+        "tests.test_l84_serve.OpenApiTest.test_committed_document_is_the_generated_one",
 }
 
 
@@ -149,6 +151,18 @@ class ScriptTest(unittest.TestCase):
     def test_la_garde_types_clients_est_branchee(self):
         commands = [args for _name, args in script.CHECKS]
         self.assertIn(["scripts/garde-types-clients.py"], commands)
+
+    def test_schema_servi_modifie_sans_spec_refuse_le_gel(self):
+        root = self.copied_tree()
+        serve = pathlib.Path(root, "src", "ameesh", "serve.py")
+        source = serve.read_text(encoding="utf-8")
+        self.assertIn("    turn_id=_STR, agent=_STR, owner=_STR,", source)
+        serve.write_text(source.replace("    turn_id=_STR, agent=_STR, owner=_STR,",
+                                       "    relay=_STR, turn_id=_STR, agent=_STR, owner=_STR,", 1),
+                         encoding="utf-8")
+        code, out = self.main(root, script.COHERENCE_CHECKS)
+        self.assertEqual(code, 1, out)
+        self.assertIn("RED schéma OpenAPI servi #9703", out)
 
 
 class Proc:
