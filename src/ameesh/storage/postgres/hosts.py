@@ -345,7 +345,10 @@ class Hosts(interface.HostResources):
             " ORDER BY runner_zombies DESC NULLS LAST, runner_id", (host, float(since_s)))
         return [_reading(row) for row in rows]
 
-    def usage(self, host, since_s) -> dict:
+    def usage(self, host, since_s, *, now=None) -> dict:
+        # #9710 : la fenêtre se ferme à l'instant que l'appelant juge quand il
+        # le donne — fraîcheur et couverture des alertes se lisent alors au
+        # même `now`, sans dépendre de l'écart avec l'horloge de la base.
         rows = self.db.query(
             """
             SELECT count(*)::int AS samples,
@@ -356,8 +359,10 @@ class Hosts(interface.HostResources):
                    max(turns_in_progress)::int AS max_turns,
                    avg(turns_in_progress)::float8 AS avg_turns
               FROM host_resources
-             WHERE host = %s AND sampled_at >= now() - make_interval(secs => %s)
-            """, (host, float(since_s)))
+             WHERE host = %s
+               AND sampled_at >= coalesce(to_timestamp(%s::float8), now())
+                                  - make_interval(secs => %s)
+            """, (host, now, float(since_s)))
         return rows[0] if rows else {"samples": 0}
 
     def since(self, host, since_s) -> list[dict]:
