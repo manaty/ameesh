@@ -235,8 +235,30 @@ SANDBOX_STATUSES = ("admitted", "revoked")
 SANDBOX_CREDENTIALS = ("relay",)
 #: un relecteur borné n'a pas de session conservée entre tentatives (§6)
 SANDBOX_SESSIONS = ("none",)
-#: les quatre capacités d'un relecteur borné, toutes fausses (§6)
+#: les quatre capacités d'un profil sandbox ; un relecteur les garde toutes
+#: fausses, un constructeur médié ne peut exercer que `fix` (#9724)
 SANDBOX_CAPABILITIES = ("merge", "fix", "deploy", "publish")
+#: rôles d'un profil sandbox : relecteur borné ou constructeur médié (#9724)
+SANDBOX_ROLES = ("reviewer", "builder")
+#: capacités qu'un constructeur médié peut exercer ; merge/deploy/publish
+#: restent fausses, comme la session conservée et la clé fournisseur
+SANDBOX_BUILDER_CAPABILITIES = ("fix",)
+#: placeholders admis dans le `sub_path` d'un volume de Job ; `{turn_id}` est
+#: obligatoire pour qu'un montage soit propre au tour
+SANDBOX_VOLUME_PLACEHOLDER = "{turn_id}"
+#: préfixes réservés : un volume de Job ne peut pas recouvrir le Secret, la
+#: copie du tour ni le scratch
+SANDBOX_RESERVED_MOUNTS = ("/run/ameesh/turn", "/secret", "/tmp", "/work")
+#: montages par défaut du workspace et du répertoire de résultat d'un
+#: constructeur médié (#9724)
+SANDBOX_WORKSPACE_MOUNT = "/workspace"
+SANDBOX_RESULT_MOUNT = "/run/ameesh/result"
+SANDBOX_WORKSPACE_SUBPATH = "turns/{turn_id}/workspace"
+SANDBOX_RESULT_SUBPATH = "turns/{turn_id}/result"
+#: nom de PVC : sous-domaine DNS-1123 (253 caractères au plus)
+SANDBOX_CLAIM_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?\Z")
+#: chemin de montage absolu normalisé
+SANDBOX_MOUNT_RE = re.compile(r"^/[A-Za-z0-9._/-]+\Z")
 SANDBOX_LIMIT_KEYS = ("turns", "max_attempts", "tool_calls", "turn_seconds",
                       "job_seconds", "context_tokens", "usd_per_turn")
 SANDBOX_JOB_KEYS = ("activeDeadlineSeconds", "backoffLimit",
@@ -1043,12 +1065,33 @@ class SandboxProfile:
     #: enveloppe de tranche (ligne posée par un humain, §8) ; None = aucune
     tranche: str | None = None
     relay_tiers: list[str] | None = None
+    #: #9724 : `reviewer` (défaut, rétro-compatible) ou `builder` médié
+    role: str = "reviewer"
 
     def to_dict(self) -> dict:
         value = dataclasses.asdict(self)
         if self.relay_tiers is None:
             value.pop('relay_tiers')
         return value
+
+
+@dataclass
+class SandboxVolume:
+    """#9724 : un PVC monté en lecture-écriture dans le Job.
+
+    Le workspace et le répertoire de résultat sont fournis par l'hôte dans des
+    PVC nommés ; `sub_path` doit contenir `{turn_id}` pour que le montage soit
+    propre à chaque tour. Le contenu du workspace (checkout au head admis) est
+    déposé par l'hôte avant le Job ; l'image le vérifie contre le scope.
+    """
+
+    claim: str
+    mount_path: str
+    sub_path: str
+
+    def to_dict(self) -> dict:
+        return {"claim": self.claim, "mount_path": self.mount_path,
+                "sub_path": self.sub_path}
 
 
 #: Copie sans shell du Secret du tour dans un emptyDir : l'image du tour peut
@@ -1093,6 +1136,10 @@ class SandboxPlacement:
     admitted_ref: str
     job: SandboxJob
     relay_tiers: list[str] | None = None
+    #: #9724 : PVC du workspace et du résultat, montés seulement pour un profil
+    #: `builder`. Un hôte sans ces blocs ne peut pas admettre de builder.
+    workspace: SandboxVolume | None = None
+    result: SandboxVolume | None = None
     #: #9716 : image de copie (sans shell) et identité du pod. Les défauts
     #: qualifient le témoin distroless ; une image de tour à UID propre les
     #: déclare dans sa carte Host.
@@ -1115,6 +1162,10 @@ class SandboxPlacement:
                 "job": self.job.to_dict()}
         if self.relay_tiers is not None:
             value['relay_tiers'] = list(self.relay_tiers)
+        if self.workspace is not None:
+            value['workspace'] = self.workspace.to_dict()
+        if self.result is not None:
+            value['result'] = self.result.to_dict()
         value['copy_image'] = self.copy_image
         value['run_as_user'] = self.run_as_user
         value['run_as_group'] = self.run_as_group
@@ -2474,16 +2525,23 @@ def sandbox_relay_tiers_problem(value, path: str) -> str | None:
 
 
 def sandbox_profile_problems(profile: SandboxProfile) -> list[str]:
-    """Raisons pour lesquelles un profil de relecteur est refusé (§6).
+    """Raisons pour lesquelles un profil sandbox est refusé (§6, #9724).
 
     Un relecteur borné est relay-only, sans session conservée et sans aucune
-    des quatre capacités merge/fix/deploy/publish ; ces règles ne sont pas des
-    réglages, elles sont la borne.
+    des quatre capacités merge/fix/deploy/publish. Un constructeur médié
+    (`role: builder`) est relay-only et sans session lui aussi ; la politique
+    du maillage peut l'autoriser à `fix`, jamais à merge/deploy/publish. La
+    validation du rôle ne dépend pas de son nom : un profil reviewer qui
+    déclarerait `fix: true` reste refusé.
     """
     out: list[str] = []
     problem = sandbox_relay_tiers_problem(profile.relay_tiers, 'sandbox.relay_tiers')
     if problem:
         out.append(problem)
+    role = str(getattr(profile, 'role', 'reviewer') or 'reviewer')
+    if role not in SANDBOX_ROLES:
+        out.append("`sandbox.role`: %s expected, not %r"
+                   % (" or ".join(SANDBOX_ROLES), role))
     if not profile.profile or not SANDBOX_PROFILE_RE.match(profile.profile):
         out.append("`sandbox.profile`: non-empty lowercase name expected (letters, "
                    "digits, `.`, `_`, `-`, 64 characters at most)")
@@ -2497,11 +2555,20 @@ def sandbox_profile_problems(profile: SandboxProfile) -> list[str]:
         out.append("`sandbox.credential`: %s required for an admitted sandbox (a Job "
                    "never holds a provider key)" % " or ".join(SANDBOX_CREDENTIALS))
     if profile.session not in SANDBOX_SESSIONS:
-        out.append("`sandbox.session`: `none` required for a bounded reviewer")
+        out.append("`sandbox.session`: `none` required for a bounded sandbox")
+    builder = role == "builder"
     for name in SANDBOX_CAPABILITIES:
-        if profile.capabilities.get(name) is not False:
-            out.append("`sandbox.capabilities.%s`: false required for a bounded "
-                       "reviewer" % name)
+        if builder and name in SANDBOX_BUILDER_CAPABILITIES:
+            if profile.capabilities.get(name) is not True:
+                out.append("`sandbox.capabilities.%s`: true required for a builder "
+                           "(the profile must be able to make its fix)" % name)
+        elif profile.capabilities.get(name) is not False:
+            out.append("`sandbox.capabilities.%s`: false required for a %s"
+                       % (name, "builder" if builder else "reviewer"))
+    if builder and not profile.relay_tiers:
+        out.append("`sandbox.relay_tiers`: a non-empty ordered list is required for "
+                   "a builder (plan is the preferred tier; the relay policy owns "
+                   "the fallback order)")
     out += sandbox_limits_problems(profile.limits)
     return out
 
@@ -2539,6 +2606,42 @@ def kubeconfig_problem(path: str) -> str | None:
     return None
 
 
+def sandbox_volume_problems(volume: SandboxVolume, path: str) -> list[str]:
+    """#9724 : contrôles de forme d'un PVC monté dans le Job.
+
+    Le nom est un sous-domaine DNS-1123 ; le point de montage est absolu et ne
+    recouvre aucun chemin réservé ; le `sub_path` est relatif, contient
+    `{turn_id}` et ne peut pas sortir du volume.
+    """
+    out: list[str] = []
+    claim = str(getattr(volume, 'claim', '') or '')
+    if (not claim or len(claim) > 253 or not SANDBOX_CLAIM_RE.match(claim)):
+        out.append("`%s.claim`: DNS-1123 subdomain expected (lowercase letters, "
+                   "digits, `.` and `-`, 253 characters at most)" % path)
+    mount = str(getattr(volume, 'mount_path', '') or '')
+    if (not mount or len(mount) > 255 or not SANDBOX_MOUNT_RE.match(mount)
+            or any(part in ('', '.', '..') for part in mount.split('/')[1:])):
+        out.append("`%s.mount_path`: normalized absolute path expected" % path)
+    else:
+        for reserved in SANDBOX_RESERVED_MOUNTS:
+            # A mount that is the reserved path, below it, or one of its
+            # parents would hide the turn Secret copy or the scratch: reject
+            # all three shapes (#9724 review, defence in depth).
+            if (mount == reserved or mount.startswith(reserved + '/')
+                    or reserved.startswith(mount + '/')):
+                out.append("`%s.mount_path`: must not cover or shadow reserved path %s"
+                           % (path, reserved))
+                break
+    sub = str(getattr(volume, 'sub_path', '') or '')
+    sample = sub.replace(SANDBOX_VOLUME_PLACEHOLDER, 'turn')
+    if (not sub or sub.startswith('/') or SANDBOX_VOLUME_PLACEHOLDER not in sub
+            or not re.fullmatch(r"[A-Za-z0-9._/{}-]+", sub)
+            or any(part in ('', '.', '..') for part in sample.split('/'))):
+        out.append("`%s.sub_path`: relative path containing %s expected (no `.` "
+                   "or `..`)" % (path, SANDBOX_VOLUME_PLACEHOLDER))
+    return out
+
+
 def sandbox_placement_problems(placement: SandboxPlacement,
                                *, max_agents: int | None = None) -> list[str]:
     """Raisons pour lesquelles un placement de Job est refusé (§6)."""
@@ -2574,6 +2677,22 @@ def sandbox_placement_problems(placement: SandboxPlacement,
     for name in placement.allowed_profiles:
         if not isinstance(name, str) or not SANDBOX_PROFILE_RE.match(name):
             out.append("`policy.sandbox.allowed_profiles`: invalid profile name %r" % (name,))
+    for label, volume in (("workspace", placement.workspace),
+                          ("result", placement.result)):
+        if volume is None:
+            continue
+        for problem in sandbox_volume_problems(volume, 'policy.sandbox.%s' % label):
+            out.append(problem)
+    if placement.workspace is not None and placement.result is not None:
+        first, second = placement.workspace, placement.result
+        if (first.mount_path == second.mount_path
+                or first.mount_path.startswith(second.mount_path + '/')
+                or second.mount_path.startswith(first.mount_path + '/')):
+            out.append("`policy.sandbox.workspace.mount_path` and "
+                       "`policy.sandbox.result.mount_path` must not overlap")
+        if first.sub_path == second.sub_path:
+            out.append("`policy.sandbox.workspace.sub_path` and "
+                       "`policy.sandbox.result.sub_path` must differ")
     if max_agents is None:
         out.append("`policy.max_agents` is required beside `policy.sandbox`: the Job "
                    "slots are bounded by the host's agent bound")
@@ -5045,7 +5164,8 @@ class _Loader:
             return None
         for key in sorted(set(map(str, raw)) - {"profile", "admitted_ref", "status",
                                                 "tranche", "credential", "session",
-                                                "capabilities", "limits", "relay_tiers"}):
+                                                "capabilities", "limits", "relay_tiers",
+                                                "role"}):
             self.add("agent-sandbox-unknown", WARNING,
                      "`sandbox.%s`: unknown key (ignored)" % key, **where, **subject)
         capabilities = {name: False for name in SANDBOX_CAPABILITIES}
@@ -5081,6 +5201,7 @@ class _Loader:
             capabilities=capabilities,
             limits=limits,
             relay_tiers=raw.get('relay_tiers'),
+            role=(_text(raw.get("role")) or "reviewer").strip().lower(),
         )
         for problem in sandbox_profile_problems(profile):
             self.add("agent-sandbox-invalid", ERROR, problem, **where, **subject)
@@ -5573,6 +5694,32 @@ class _Loader:
                          **where, **subject)
             policy.housekeeping = parsed or None
 
+    def _sandbox_volume(self, raw, name: str, where: dict,
+                        subject: dict) -> SandboxVolume | None:
+        """#9724 : lit un PVC de workspace/résultat d'une carte Host."""
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            raw = {"claim": raw}
+        if not isinstance(raw, dict):
+            self.add("host-sandbox-invalid", ERROR,
+                     "`policy.sandbox.%s`: mapping or claim name expected" % name,
+                     **where, **subject)
+            return None
+        known = {"claim", "mount_path", "sub_path"}
+        for key in sorted(set(map(str, raw)) - known):
+            self.add("host-sandbox-unknown", WARNING,
+                     "`policy.sandbox.%s.%s`: unknown key (ignored)" % (name, key),
+                     **where, **subject)
+        if name == "workspace":
+            mount, sub = SANDBOX_WORKSPACE_MOUNT, SANDBOX_WORKSPACE_SUBPATH
+        else:
+            mount, sub = SANDBOX_RESULT_MOUNT, SANDBOX_RESULT_SUBPATH
+        return SandboxVolume(
+            claim=_text(raw.get("claim")) or "",
+            mount_path=_text(raw.get("mount_path")) or mount,
+            sub_path=_text(raw.get("sub_path")) or sub)
+
     # -- #2202 S2 : placement de Job (`policy.sandbox`) ----------------------
     def _host_sandbox(self, raw: dict, policy: HostPolicy, where: dict,
                       subject: dict) -> SandboxPlacement | None:
@@ -5590,8 +5737,8 @@ class _Loader:
         for key in sorted(set(map(str, sandbox)) - {"provider", "kubeconfig", "namespace",
                                                     "image", "allowed_profiles",
                                                     "max_concurrent_jobs", "admitted_ref",
-                                                    "job", "relay_tiers",
-                                                    "copy_image", "run_as_user",
+                                                    "job", "relay_tiers", "workspace",
+                                                    "result", "copy_image", "run_as_user",
                                                     "run_as_group", "fs_group"}):
             self.add("host-sandbox-unknown", WARNING,
                      "`policy.sandbox.%s`: unknown key (ignored)" % key,
@@ -5638,6 +5785,10 @@ class _Loader:
             admitted_ref=admitted_ref,
             job=job,
             relay_tiers=sandbox.get('relay_tiers'),
+            workspace=self._sandbox_volume(sandbox.get('workspace'), 'workspace',
+                                            where, subject),
+            result=self._sandbox_volume(sandbox.get('result'), 'result',
+                                        where, subject),
             copy_image=copy_image,
             run_as_user=identity["run_as_user"],
             run_as_group=identity["run_as_group"],

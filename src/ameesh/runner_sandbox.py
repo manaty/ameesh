@@ -373,7 +373,7 @@ def run(worker, spec, selected):
         job = JobSpec(JobIdentity(turn_id, worker.name, worker.epoch, host.title,
                                   admitted.profile, admitted.namespace), admitted.image,
                       admitted.active_deadline_seconds, admitted.ttl_seconds_after_finished,
-                      harness=harness)
+                      harness=harness, role=getattr(admitted, 'role', 'reviewer'))
         options = dict(placement=asdict(host.policy.sandbox), turn_seconds=admitted.limits['turn_seconds'],
                        secrets=dict(prompt=json.dumps(job_input), relay_token=material.token))
         start_options = dict(provider_factory=__name__ + ':kubernetes_provider',

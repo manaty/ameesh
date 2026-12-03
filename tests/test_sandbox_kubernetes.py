@@ -17,7 +17,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from ameesh.canon import (HostPolicy, SandboxPlacement, SandboxJob,
-                          SANDBOX_COPY_IMAGE)
+                          SandboxVolume, SANDBOX_COPY_IMAGE)
 from ameesh.sandbox_supervisor import SandboxSupervisor
 from ameesh.sandbox_kubernetes import KubernetesJobProvider, FINALIZER
 from ameesh.sandbox_provider import (
@@ -164,6 +164,15 @@ class KubernetesTest(unittest.TestCase):
     def create(self):
         return self.provider.create(self.spec)
 
+    def builder(self):
+        """#9724 : Host with both PVCs, and the builder Job spec of this Host."""
+        self.host.policy.sandbox.workspace = SandboxVolume(
+            'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
+        self.host.policy.sandbox.result = SandboxVolume(
+            'turn-result', '/run/ameesh/result', 'turns/{turn_id}/result')
+        self.provider = self.make_provider()
+        return dataclasses.replace(self.spec, role='builder')
+
     def pod(self, message='digest', uid='jobs-uid'):
         self.server.state['pods']['pod-1'] = {
             'metadata': {'name': 'pod-1', 'namespace': 'reviewers',
@@ -284,6 +293,125 @@ class KubernetesTest(unittest.TestCase):
                      ['containers'][0])
         self.assertEqual(container['env'],
                          [{'name': 'AMEESH_HARNESS', 'value': 'deepseek'}])
+
+    def test_builder_mounts_workspace_and_result_and_sets_environment(self):
+        # #9724 : a builder Job gets two PVC mounts under a turn-specific
+        # subPath and the two environment variables the IMA entrypoint reads.
+        # The init container creates the subdirectories; the turn container
+        # mounts only them and never the turn Secret.
+        spec = self.builder()
+        job = self.provider.create(spec)
+        pod = self.server.state['jobs'][job.name]['spec']['template']['spec']
+        volumes = {v['name']: v for v in pod['volumes']}
+        self.assertEqual(volumes['workspace'], {
+            'name': 'workspace',
+            'persistentVolumeClaim': {'claimName': 'turn-workspace'}})
+        self.assertEqual(volumes['result'], {
+            'name': 'result',
+            'persistentVolumeClaim': {'claimName': 'turn-result'}})
+        container = pod['containers'][0]
+        mounts = {m['name']: m for m in container['volumeMounts']}
+        self.assertEqual(mounts['workspace'], {
+            'name': 'workspace', 'mountPath': '/workspace',
+            'subPath': 'turns/turn-1/workspace'})
+        self.assertEqual(mounts['result'], {
+            'name': 'result', 'mountPath': '/run/ameesh/result',
+            'subPath': 'turns/turn-1/result'})
+        self.assertNotIn('turn-secret', mounts)
+        self.assertEqual(set(mounts), {'turn', 'scratch', 'workspace', 'result'})
+        self.assertEqual(container['env'], [
+            {'name': 'AMEESH_WORKSPACE', 'value': '/workspace'},
+            {'name': 'AMEESH_RESULT_DIR', 'value': '/run/ameesh/result'}])
+        init = pod['initContainers'][0]
+        init_mounts = {m['name']: m for m in init['volumeMounts']}
+        self.assertEqual(init_mounts['workspace']['mountPath'], '/workspace-root')
+        self.assertEqual(init_mounts['result']['mountPath'], '/result-root')
+        self.assertEqual({m['name'] for m in init['volumeMounts']},
+                         {'turn-secret', 'turn', 'workspace', 'result'})
+        script = init['command'][2]
+        self.assertIn("target = os.path.join(root, path)", script)
+        self.assertIn("turns/turn-1/workspace", script)
+        self.assertIn("turns/turn-1/result", script)
+        self.assertIn("os.makedirs(target, mode=0o770, exist_ok=True)", script)
+        self.assertIn("os.chmod(target, 0o770)", script)
+        # The Secret remains mounted only in the init container (#9716).
+        self.assertEqual(volumes['turn-secret']['secret']['secretName'], job.name)
+
+    def test_builder_keeps_the_harness_environment(self):
+        spec = self.builder()
+        job = self.provider.create(dataclasses.replace(spec, harness='deepseek'))
+        container = (self.server.state['jobs'][job.name]['spec']['template']['spec']
+                     ['containers'][0])
+        self.assertEqual(container['env'], [
+            {'name': 'AMEESH_HARNESS', 'value': 'deepseek'},
+            {'name': 'AMEESH_WORKSPACE', 'value': '/workspace'},
+            {'name': 'AMEESH_RESULT_DIR', 'value': '/run/ameesh/result'}])
+
+    def test_reviewer_on_a_builder_host_gets_no_workspace_mount(self):
+        # #9724 : the role, not the presence of PVCs on the Host, decides the
+        # manifest. The reviewer path stays exactly the #9716 one.
+        self.host.policy.sandbox.workspace = SandboxVolume(
+            'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
+        self.host.policy.sandbox.result = SandboxVolume(
+            'turn-result', '/run/ameesh/result', 'turns/{turn_id}/result')
+        self.provider = self.make_provider()
+        job = self.create()
+        pod = self.server.state['jobs'][job.name]['spec']['template']['spec']
+        self.assertEqual({v['name'] for v in pod['volumes']},
+                         {'turn-secret', 'turn', 'scratch'})
+        container = pod['containers'][0]
+        self.assertEqual({m['name'] for m in container['volumeMounts']},
+                         {'turn', 'scratch'})
+        self.assertNotIn('env', container)
+        self.assertNotIn('workspace', json.dumps(pod))
+
+    def test_builder_without_host_pvcs_is_refused_before_any_job(self):
+        self.spec = dataclasses.replace(self.spec, role='builder')
+        with self.assertRaises(InvalidJob):
+            self.create()
+        self.assertFalse(any(call[0] == 'POST' for call in self.server.state['calls']))
+        self.assertEqual(self.server.state['jobs'], {})
+        # One PVC is not enough: both are required by the design.
+        self.host.policy.sandbox.workspace = SandboxVolume(
+            'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
+        self.provider = self.make_provider()
+        with self.assertRaises(InvalidJob):
+            self.create()
+        self.assertEqual(self.server.state['jobs'], {})
+
+    def test_unknown_role_is_refused_at_the_job_spec(self):
+        with self.assertRaises(InvalidJob):
+            dataclasses.replace(self.spec, role='fixer')
+
+    def test_builder_refuses_escaping_or_overlapping_mounts(self):
+        cases = {
+            'mount-parent': ('/run', '/run/ameesh/result'),
+            'mount-secret': ('/secret', '/run/ameesh/result'),
+            'result-parent': ('/workspace', '/workspace/result'),
+            'same-subpath': ('/workspace', '/run/ameesh/result'),
+        }
+        for name, (workspace_mount, result_mount) in cases.items():
+            with self.subTest(case=name):
+                self.host.policy.sandbox.workspace = SandboxVolume(
+                    'turn-workspace', workspace_mount, 'turns/{turn_id}/workspace')
+                result_sub = ('turns/{turn_id}/workspace' if name == 'same-subpath'
+                              else 'turns/{turn_id}/result')
+                self.host.policy.sandbox.result = SandboxVolume(
+                    'turn-result', result_mount, result_sub)
+                self.provider = self.make_provider()
+                with self.assertRaises(InvalidJob):
+                    self.provider.create(dataclasses.replace(self.spec, role='builder'))
+                self.assertEqual(self.server.state['jobs'], {})
+
+    def test_builder_refuses_traversing_subpath(self):
+        self.host.policy.sandbox.workspace = SandboxVolume(
+            'turn-workspace', '/workspace', 'turns/{turn_id}/../../escape')
+        self.host.policy.sandbox.result = SandboxVolume(
+            'turn-result', '/run/ameesh/result', 'turns/{turn_id}/result')
+        self.provider = self.make_provider()
+        with self.assertRaises(InvalidJob):
+            self.provider.create(dataclasses.replace(self.spec, role='builder'))
+        self.assertEqual(self.server.state['jobs'], {})
 
     def test_replayed_create_and_uid_fence(self):
         job = self.create()

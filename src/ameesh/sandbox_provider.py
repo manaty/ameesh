@@ -287,6 +287,10 @@ class JobSpec:
     ttl_seconds_after_finished: int
     argv: tuple[str, ...] = ()
     harness: str = "codex"
+    #: #9724 : `reviewer` (défaut) ou `builder` médié ; seul le builder reçoit
+    #: les montages workspace/résultat et les variables AMEESH_WORKSPACE /
+    #: AMEESH_RESULT_DIR.
+    role: str = "reviewer"
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, JobIdentity):
@@ -300,6 +304,9 @@ class JobSpec:
             raise InvalidJob(
                 "harness must be a lowercase DNS label (codex or deepseek)")
         object.__setattr__(self, "harness", self.harness)
+        if self.role not in ("reviewer", "builder"):
+            raise InvalidJob("role must be reviewer or builder")
+        object.__setattr__(self, "role", self.role)
         argv = self.argv
         if isinstance(argv, str) or not isinstance(argv, Sequence):
             raise InvalidJob("argv must be a sequence of strings")

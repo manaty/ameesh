@@ -370,6 +370,27 @@ class RunnerSandboxTest(PgTestCase):
         self.worker._livre_courrier.assert_called_once_with(self.spec)
         self.assertEqual(self.worker.runner.turns, 1)
 
+    def test_builder_admission_marks_the_job_spec(self):
+        # #9724 : the admitted role reaches the JobSpec handed to the provider;
+        # the provider then decides the workspace/result mounts from it.
+        self.admitted.role = 'builder'
+        self.host.policy.sandbox.workspace = canon.SandboxVolume(
+            'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
+        self.host.policy.sandbox.result = canon.SandboxVolume(
+            'turn-result', '/run/ameesh/result', 'turns/{turn_id}/result')
+        roles = []
+        original = SandboxTurn.start
+
+        def capture(adapter, spec, **kwargs):
+            roles.append(spec.role)
+            return original(adapter, spec, **kwargs)
+
+        with mock.patch.object(SandboxTurn, 'start', capture):
+            result, children = self.run_sandbox()
+        self.assertTrue(result, self.worker.fail_turn.call_args)
+        self.assertEqual(roles, ['builder'])
+        self.assertEqual(len(children), 1)
+
     def test_lease_loss_signals_supervisor_and_never_closes_replacement(self):
         result, children = self.run_sandbox(lose_lease=True)
         self.assertFalse(result)
