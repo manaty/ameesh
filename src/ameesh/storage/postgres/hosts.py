@@ -234,6 +234,24 @@ class Hosts(interface.HostResources):
         # #3631 : la tranche est écrite dans la MÊME transaction que le relevé
         # — elle ne peut pas manquer à un relevé publié, ni exister sans lui.
         sample = rows[0]
+        process_id = reading.get("presence_process_id")
+        if process_id:
+            # record() serializes publications for this host with the gate
+            # lock. Expire stale processes without closing live executors.
+            self.db.execute(
+                "UPDATE host_sessions SET disconnected_at = last_seen_at "
+                "WHERE host = %s AND disconnected_at IS NULL "
+                "AND expires_at < now()", (reading.get("host") or "",))
+            self.db.execute(
+                "INSERT INTO host_sessions (host, process_id, runner_id, connected_at, "
+                "last_seen_at, expires_at, ameesh_version, ameesh_commit) "
+                "VALUES (%s, %s, %s, now(), now(), now() + make_interval(secs => %s), %s, %s) "
+                "ON CONFLICT (host, process_id) WHERE disconnected_at IS NULL DO UPDATE "
+                "SET last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at, "
+                "ameesh_version = excluded.ameesh_version, ameesh_commit = excluded.ameesh_commit",
+                (reading.get("host") or "", process_id, reading.get("runner_id"),
+                 float(reading.get("presence_ttl_s") or 180),
+                 reading.get("ameesh_version"), reading.get("ameesh_commit")))
         sampled_ts = float(sample.get("sampled_ts") or 0.0)
         slot_start = math.floor(sampled_ts / SLOT_S) * SLOT_S
         free_mem = _free_mem(reading)

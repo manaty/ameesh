@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import uuid
 from importlib import metadata
 from pathlib import Path
 
@@ -35,3 +36,6 @@ def _identity() -> tuple[str, str | None]:
 
 
 VERSION, COMMIT = _identity()
+# Identifies this process, not the configured runner name: two runners can
+# overlap on one host, and a restarted runner starts a different session.
+PROCESS_ID = str(uuid.uuid4())

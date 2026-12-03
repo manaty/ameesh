@@ -555,6 +555,10 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     ]),
     -- ressources des hôtes (L31, 0029) : des mesures et l'état des ressources
     -- d'un tour, jamais un contenu
+    ('host_sessions', ARRAY[
+        'id', 'host', 'process_id', 'runner_id', 'connected_at', 'last_seen_at',
+        'disconnected_at', 'expires_at', 'ameesh_version', 'ameesh_commit'
+    ]),
     ('host_resources', ARRAY[
         'id', 'host', 'sampled_at', 'mem_available_bytes', 'swap_used_bytes',
         'load1', 'cpu_count', 'disk_free_bytes', 'disk_path', 'turns_in_progress',

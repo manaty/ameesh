@@ -1771,6 +1771,12 @@ def collect(cfg, db: Db, *, now: float | None = None, policy=None,
     from . import process_identity
     reading["ameesh_version"] = process_identity.VERSION
     reading["ameesh_commit"] = process_identity.COMMIT
+    reading["presence_process_id"] = process_identity.PROCESS_ID
+    try:
+        interval = float(getattr(cfg, "resource_interval", 60.0) or 60.0)
+    except (TypeError, ValueError):
+        interval = 60.0
+    reading["presence_ttl_s"] = max(180.0, 3.0 * interval)
     storage.of(db).hosts.record(reading)
     return reading
 
