@@ -75,6 +75,9 @@ psql), de l'ordre de la seconde.
 (pilote, socket, `psql`) le rougissent en le disant, au lieu d'un vert sans
 rien vérifier ou d'un rouge d'environnement à chaque gel.
 
+#9703 : le document OpenAPI doit aussi correspondre au schéma servi, même
+si seul son code source change et que la garde des types clients ne tourne pas.
+
 Usage : scripts/freeze-checks.py   (à la racine d'un arbre ameesh)
 Sortie : 0 tous verts, 1 au moins un rouge, 2 hors d'un arbre ameesh.
 """
@@ -109,6 +112,8 @@ COHERENCE_CHECKS = (
     # #7671 : toute opération de l'interface de stockage est classée
     ("table L107 #7671", ["-m", "unittest", "-q",
                           "tests.test_l107_executor_contract.TableTest"]),
+    ("schéma OpenAPI servi #9703", ["-m", "unittest", "-q",
+                                     "tests.test_l84_serve.OpenApiTest.test_committed_document_is_the_generated_one"]),
 )
 #: #8487 : `freeze-checks.py --sans-base <tests>` joue des tests nommés qui
 #: ne doivent jamais dépendre d'une base ([`run_without_database`])
