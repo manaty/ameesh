@@ -115,6 +115,12 @@ etat; git -C "$T/canon" remote set-url origin "$T/nulle-part.git"; cas "N40 git 
 etat; rm -rf "$T/autre"; git clone -q -b main "$T/origin.git" "$T/autre" 2>/dev/null; echo y > "$T/autre/y"; git -C "$T/autre" add -A
   git -C "$T/autre" -c user.name=sim -c user.email=sim@sim.invalid commit -qm distant; git -C "$T/autre" push -q origin HEAD:main
   cas "N41 suivi distant en retard (origin/main avancé, HEAD local non synchronisé) : STOP" 3 non --
+# v4.2 (cx2 #242645) : SHA de garde ANTÉRIEUR à la carte (git show en échec) : avant v4.2, la négation du pipeline
+# l'aurait pris pour « sans hook » ; désormais lecture explicite, échec = STOP.
+etat; git -C "$T/canon" rm -q hotes/ameesh-agents-2.md; git -C "$T/canon" -c user.name=sim -c user.email=sim@sim.invalid commit -qm "sans carte"
+  SANS=$(git -C "$T/canon" rev-parse HEAD); git -C "$T/canon" checkout -q HEAD~1 -- hotes/ameesh-agents-2.md
+  git -C "$T/canon" -c user.name=sim -c user.email=sim@sim.invalid commit -qm "carte rétablie"; git -C "$T/canon" push -q origin HEAD:main
+  cas "N42 SHA de garde antérieur à la carte (lecture en échec) : STOP" 3 non -- SHA_GARDE_9721=$SANS
 hook() { local t=$1 want=$2; shift 2; [ "$1" = -- ] && shift; out=$(env "$@" bash "$POSE" verifier-hook 2>&1); rc=$?
   [ "$rc" = "$want" ] && echo "OK   $t (rc=$rc)" || { echo "KO   $t : attendu rc=$want, obtenu rc=$rc"; echo "$out" | tail -3 | sed 's/^/       /'; KO=$((KO+1)); }; }
 etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; hook "N36 carte SANS hook après activer : écart" 4 --

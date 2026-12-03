@@ -142,8 +142,13 @@ carte_hook() {
     || { echo "   ÉCART : canon $CANON : HEAD ou origin/main illisible" >&2; return 1; }
   [ "$h" = "$o" ] || { echo "   ÉCART : canon non synchronisé après fetch (HEAD ${h:0:9} ≠ origin/main ${o:0:9}) : canon sync d'abord" >&2; return 1; }
   git -C "$CANON" merge-base --is-ancestor "$SHA_GARDE" "$o" 2>/dev/null || { echo "   ÉCART : le canon synchronisé ne contient pas la PR de garde ($SHA_GARDE)" >&2; return 1; }
-  ! git -C "$CANON" show "$SHA_GARDE:hotes/ameesh-agents-2.md" 2>/dev/null | grep -qE '^[[:space:]]*lifecycle_hook[[:space:]]*:' \
-    || { echo "   ÉCART : à $SHA_GARDE, la carte porte encore lifecycle_hook : ce n'est pas la PR de garde" >&2; return 1; }
+  # v4.2 (cx2 #242645) : la carte au SHA de garde est LUE explicitement ; un échec de lecture (SHA antérieur à la carte,
+  # chemin absent) est un STOP, jamais une absence de hook par négation d'un pipeline en échec.
+  local g; g=$(git -C "$CANON" show "$SHA_GARDE:hotes/ameesh-agents-2.md" 2>/dev/null) \
+    || { echo "   ÉCART : carte hotes/ameesh-agents-2.md illisible au SHA de garde $SHA_GARDE : STOP" >&2; return 1; }
+  [ -n "$g" ] || { echo "   ÉCART : carte vide au SHA de garde $SHA_GARDE : STOP" >&2; return 1; }
+  if grep -qE '^[[:space:]]*lifecycle_hook[[:space:]]*:' <<<"$g"; then
+    echo "   ÉCART : à $SHA_GARDE, la carte porte encore lifecycle_hook : ce n'est pas la PR de garde" >&2; return 1; fi
   local f; f=$(git -C "$CANON" show "$o:hotes/ameesh-agents-2.md" 2>/dev/null) || { echo "   ÉCART : carte hotes/ameesh-agents-2.md illisible à origin/main" >&2; return 1; }
   if grep -qxF -- "$HOOK_LIGNE" <<<"$f"; then echo avec
   elif grep -qE '^[[:space:]]*lifecycle_hook[[:space:]]*:' <<<"$f"; then echo "   ÉCART : lifecycle_hook présent sous une autre forme que la ligne de 56d114f" >&2; return 1
