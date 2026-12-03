@@ -1,5 +1,5 @@
 #!/bin/bash
-# #9721 v3 — simulation de pre-activer / verifier-recu (avis cx2 #242561 B1-B3, mesh-design #242566 (3)) :
+# #9721 v4 — simulation de pre-activer / verifier-recu (avis cx2 #242561 B1-B3, mesh-design #242566 (3)) :
 # faux ssh (AG2 : `ameesh role status --json`), faux gh (runs de CI), faux tests-AG2, canon git jetable, inscription
 # et OPDIR jetables. AUCUN accès réseau, aucun fichier réel lu ni écrit (surcharges OPDIR_9721, ADAPTER_ETC,
 # CANON_9721, CANON_MIN_9721, TESTS_9721, SIM_HHMM réservées à ce simulateur).
@@ -40,7 +40,10 @@ export PATH="$T/bin:$PATH" GH_9721="$T/bin/gh" OPDIR_9721="$T/op" ADAPTER_ETC="$
 canon() { rm -rf "$T/canon"; mkdir -p "$T/canon/agents"; git -C "$T/canon" init -q
   printf 'candidats: [%s]\n' "${1:-ameesh-agents-2, ameesh-agents-1}" > "$T/canon/agents/mesh-design.md"
   printf 'candidats: [%s]\n' "${2:-ameesh-agents-2, ameesh-agents-1}" > "$T/canon/agents/orchestrateur.md"
+  mkdir -p "$T/canon/hotes"; { echo '---'; echo 'policy:'; echo '  runs_interface: none'
+    [ "${HOOK:-}" = 1 ] && echo '  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"'; echo 'capacity: burst'; echo '---'; } > "$T/canon/hotes/ameesh-agents-2.md"
   git -C "$T/canon" add -A; git -C "$T/canon" -c user.name=sim -c user.email=sim@sim.invalid commit -qm sim
+  git -C "$T/canon" update-ref refs/remotes/origin/main HEAD
   export CANON_9721="$T/canon" CANON_MIN_9721=$(git -C "$T/canon" rev-parse HEAD); }
 etat() { local cibles='"ameesh-agents-1": {}, "ameesh-agents-3": {}'; [ $# -gt 0 ] && cibles=$1
   canon; printf '{"enabled": true, "targets": {%s}}\n' "$cibles" > "$T/etc/enrollment.json"
@@ -100,4 +103,13 @@ recu; verif "N27 CI de paquet démarrée entre pre-activer et le geste" 2 non --
 recu; verif "N32 gh non authentifié au moment du geste (préflight verifier-recu)" 2 non -- GH_AUTH=ko
 recu; verif "N28 créneau de coupure atteint entre pre-activer et le geste" 2 non -- SIM_HHMM=0945
 etat; verif "N29 aucun reçu" 2 non --
+NOTE "== v4 : garde hook (décision mesh-design #242606)"
+etat; HOOK=1 canon; cas "N33 carte AVEC lifecycle_hook avant activer : STOP" 3 non --
+etat; echo x > "$T/canon/x"; git -C "$T/canon" add -A; git -C "$T/canon" -c user.name=sim -c user.email=sim@sim.invalid commit -qm avance; cas "N34 canon non synchronisé (HEAD ≠ origin/main) : STOP" 3 non --
+recu; HOOK=1 canon; verif "N35 hook remis AVANT le geste (verifier-recu) : STOP" 2 non --
+hook() { local t=$1 want=$2; shift 2; [ "$1" = -- ] && shift; out=$(env "$@" bash "$POSE" verifier-hook 2>&1); rc=$?
+  [ "$rc" = "$want" ] && echo "OK   $t (rc=$rc)" || { echo "KO   $t : attendu rc=$want, obtenu rc=$rc"; echo "$out" | tail -3 | sed 's/^/       /'; KO=$((KO+1)); }; }
+etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; hook "N36 carte SANS hook après activer : écart" 4 --
+etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; HOOK=1 canon; hook "P5 carte avec la ligne de 56d114f après activer" 0 --
+etat; HOOK=1 canon; hook "N37 verifier-hook alors qu'AG2 n'est pas inscrit : écart" 4 --
 [ -n "${GARDER:-}" ] && exit 0; rm -rf "$T"; [ $KO = 0 ] && echo "SIMULATION : tous les cas conformes" || { echo "SIMULATION : $KO ÉCART(S)"; exit 1; }

@@ -30,6 +30,7 @@
 #   HUB_SSH='<route root hub>' ./pose-AG2-vm-operator.sh [--dry-run|--apply] hub-pg-hba   # SEULEMENT si /24 absente
 #   PROBE=… HUB_SSH=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] pre-activer  # agent : conditions (relève des rôles, tests) → reçu 15 min
 #   PROBE=… ./pose-AG2-vm-operator.sh verifier-recu                # agent : liaison du reçu + conditions volatiles (appelé par activer)
+#   ./pose-AG2-vm-operator.sh verifier-hook                        # agent : après activer, la carte porte de nouveau le hook (PR home)
 #   sudo PROBE=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] activer   # ROOT BG : fusion dans enrollment.json (feu)
 # Puis : tests-AG2-vm-operator.sh. Retour : retour-AG2-vm-operator.sh.
 # Hérité de #8554 v3.x (relectures cx2/impl-03) : set -E + trap ERR (v3.8/v3.9) ; arguments ssh par « set -- » %q (v3.12) ;
@@ -58,7 +59,7 @@ MV=${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh}   # chemin s
 E=${ADAPTER_ETC:-/etc/ameesh-vm-adapter}
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie : releve|uuid|menage|cle|ag2|passfile-de-ag3|bg|releve-hub|hub-ag2|hub-pg-hba|pre-activer|verifier-recu|activer}; shift || true
+PARTIE=${1:?partie : releve|uuid|menage|cle|ag2|passfile-de-ag3|bg|releve-hub|hub-ag2|hub-pg-hba|pre-activer|verifier-recu|activer|verifier-hook|garde-hook}; shift || true
 case $PARTIE in ag2|bg|pre-activer|verifier-recu|activer) [[ $PROBE =~ ^[a-z0-9][a-z0-9-]{1,62}$ ]] || { echo "STOP: PROBE (sonde placée sur AG2, relevé E11) obligatoire pour $PARTIE" >&2; exit 2; };; esac
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
@@ -119,6 +120,24 @@ print(" ".join(k+"="+kv[k] for k in ("host","port","dbname","user","sslmode","pa
 cible_rendue() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["probe_agent"]=="__SONDE_AG2_A_CHOISIR__"; d["probe_agent"]=sys.argv[2]; print(json.dumps(d,indent=2,ensure_ascii=False))' "$ICI/cible-ameesh-agents-2.json" "$PROBE"; }
 
 
+# v4 — garde hook (décision mesh-design #242606, avis cx2 B1) : `policy.lifecycle_hook` est RETIRÉ de la carte canon
+# hotes/ameesh-agents-2.md (PR home séparée, autre agent) jusqu'à l'inscription : sans hook, aucun drainage (manuel ou
+# automatique) d'AG2 n'envoie de demande à l'adaptateur pendant la pose. Lecture du canon SYNCHRONISÉ : HEAD = origin/main
+# lue (sinon écart), puis présence de la ligne exacte de 56d114f. carte_hook rend « avec », « sans », ou échoue.
+HOOK_LIGNE='  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"'
+carte_hook() {
+  local h o
+  h=$(git -C "$CANON" rev-parse -q --verify HEAD 2>/dev/null) && o=$(git -C "$CANON" rev-parse -q --verify origin/main 2>/dev/null) \
+    || { echo "   ÉCART : canon $CANON : HEAD ou origin/main illisible" >&2; return 1; }
+  [ "$h" = "$o" ] || { echo "   ÉCART : canon non synchronisé (HEAD ${h:0:9} ≠ origin/main ${o:0:9})" >&2; return 1; }
+  local f; f=$(git -C "$CANON" show "$o:hotes/ameesh-agents-2.md" 2>/dev/null) || { echo "   ÉCART : carte hotes/ameesh-agents-2.md illisible à origin/main" >&2; return 1; }
+  if grep -qxF -- "$HOOK_LIGNE" <<<"$f"; then echo avec
+  elif grep -qE '^[[:space:]]*lifecycle_hook[[:space:]]*:' <<<"$f"; then echo "   ÉCART : lifecycle_hook présent sous une autre forme que la ligne de 56d114f" >&2; return 1
+  else echo sans; fi; }
+garde_sans_hook() { local c; c=$(carte_hook) || return 1
+  [ "$c" = sans ] || { echo "   ÉCART : la carte d'AG2 porte encore lifecycle_hook : STOP (garde #242606 : carte SANS hook jusqu'à activer)"; return 1; }
+  echo "   OK   carte AG2 sans lifecycle_hook (canon synchronisé à origin/main)"; }
+
 # B3 (avis cx2 #242561) — « hors CI de paquet », PREUVE POSITIVE par lecture GitHub (gh, lecture seule) : pour chacun des
 # états non terminés (queued, in_progress, waiting, requested, pending), `gh run list -R manaty/ameesh --status S` doit
 # répondre (rc 0, JSON liste) et ne contenir AUCUN run du workflow « paquet » ni d'une branche integration/paquet-*
@@ -159,6 +178,7 @@ print(json.dumps({'schema': 'its9721-pre-activer/1', 'probe': probe, 'entree': h
 PY3
 }
 conditions_volatiles() { local ok=0
+  echo "== garde hook (#242606)"; garde_sans_hook || ok=1
   echo "== relève des rôles élus (#9721, mesh-design #242566)"; releve_roles || ok=1
   echo "== CI de paquet"; ci_paquet_libre || ok=1
   echo "== créneau"; creneau_libre || ok=1
@@ -299,6 +319,7 @@ ssh-keygen -lf "$CLE.pub"; echo "Empreinte à consigner au lot #9721 (publique s
 ;;
 # ---------------------------------------------------------------------------------------------------
 ag2)
+garde_sans_hook || stop "garde hook (#242606) : retirer d'abord lifecycle_hook de la carte d'AG2 (PR home)"
 [ -f "$CLE.pub" ] || stop "clé publique dédiée absente : lancer d'abord la partie cle"
 PUB_TYPE=$(awk '{print $1}' "$CLE.pub"); PUB_B64=$(awk '{print $2}' "$CLE.pub")
 [ "$PUB_TYPE" = ssh-ed25519 ] && [[ $PUB_B64 =~ ^[A-Za-z0-9+/]+=*$ ]] || stop "clé publique dédiée illisible"
@@ -538,6 +559,8 @@ fi
 echo "passfile posé sur AG2 pour $DB_HOST:$DB_PORT (valeur jamais affichée ni écrite sur BG)"
 ;;
 bg)       # ROOT sur BG, temps 1 (B1-B3 partie AG2) — v3.11 : partie annoncée depuis v1 mais jamais écrite (constat jour J).
+# v4 : garde hook lue sous agent (le canon appartient à agent ; git refuse un dépôt d'un autre propriétaire sous root).
+[ "$(id -u)" = 0 ] && { runuser -u agent -- env HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" garde-hook || stop "garde hook (#242606) : carte d'AG2 avec lifecycle_hook"; }
 # Pose la clé ag2, known_hosts_ag2 et la cible (sonde = $PROBE). #9721 : la partie hub de BG (clé vm-veille, known_hosts_hub)
 # EXISTE déjà (bg-hub de #8554) et sert aussi AG2 : elle n'est ni reposée ni modifiée ; son absence = STOP.
 # Reçus /root/ameesh-operator-9721-BG-$TS (enrollment.sha256), attendus par retour-AG2-vm-operator.sh bg <TS>.
@@ -607,6 +630,7 @@ EOS
 hub-ag2)  # Gestes root HUB H7-H9 : EXTENSION de la pose hub d'AG1 (#8554 v3.17) à ameesh-agents-2. Aucun compte, aucune clé
           # nouvelle. Les trois fichiers sont réécrits en entier (forme README v1.84.0 « un enveloppeur par réplique »,
           # ici une liste fermée de deux noms) ; l'ancien contenu est gardé en reçu pour le retour (retour hub-ag2).
+garde_sans_hook || stop "garde hook (#242606) : carte d'AG2 avec lifecycle_hook"
 RH "$MV" "$VLOGIN" "${SHA_8557:?SHA_8557 (commit de #8557 : entrer|sortir --pour)}" <<'EOS' || stop "préalables hub"
 set -euo pipefail; MV=$1; L=$2; SHA_8557=$3
 [ "$(runuser -u postgres -- psql -XAt -c 'select pg_is_in_recovery()')" = f ] || { echo "ce nœud n'est pas primaire : STOP (jamais #7314)"; exit 1; }
@@ -834,6 +858,24 @@ st = os.stat(f); os.chown(tmp, st.st_uid, st.st_gid); os.chmod(tmp, 0o600); os.r
 print('inscription : targets =', sorted(live['targets']))
 PY2
 rm -f "$R"; echo "AG2 ACTIVÉE à $(date -u +%FT%TZ) (sauvegarde enrollment.json.avant-9721-$TS) : heure à confirmer à mesh-design"
+# v4 (#242606) : DERNIER geste = remettre le hook, par une PR home (pas par ce script) qui rétablit dans
+# hotes/ameesh-agents-2.md, sous `policy:`, exactement la ligne de 56d114f :
+#   lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"
+echo "DERNIER GESTE (#242606) : PR home remettant dans hotes/ameesh-agents-2.md la ligne « ${HOOK_LIGNE# } » (identique à 56d114f), au feu de mesh-design ; puis, canon synchronisé : $0 verifier-hook"
+runuser -u agent -- env HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" verifier-hook || echo "ÉCART (attendu tant que la PR home n'est pas fusionnée) : relancer verifier-hook après la fusion"
+;;
+# ---------------------------------------------------------------------------------------------------
+garde-hook)   # agent@BG, LECTURE (#242606) : rc 0 seulement si la carte d'AG2 est SANS lifecycle_hook (canon synchronisé).
+garde_sans_hook || exit 3
+;;
+# ---------------------------------------------------------------------------------------------------
+verifier-hook)  # agent@BG, LECTURE (#242606) : après activer, la carte d'AG2 doit porter de nouveau la ligne exacte de 56d114f
+                # (PR home fusionnée, canon synchronisé à origin/main) ; sinon écart (rc 4). Vérifie aussi qu'AG2 est inscrit.
+python3 -I -c "import json,sys; sys.exit(0 if 'ameesh-agents-2' in json.load(open('$E/enrollment.json'))['targets'] else 1)" \
+  || { echo "ÉCART : AG2 non inscrit : le hook ne se remet qu'après activer"; exit 4; }
+c=$(carte_hook) || exit 4
+[ "$c" = avec ] || { echo "ÉCART : carte d'AG2 encore SANS lifecycle_hook après activer : PR home de remise non fusionnée (ou canon non synchronisé)"; exit 4; }
+echo "OK   carte d'AG2 avec lifecycle_hook (ligne de 56d114f) : drainage outillé par l'adaptateur"
 ;;
 *) stop "partie inconnue : $PARTIE";;
 esac

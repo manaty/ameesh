@@ -108,6 +108,10 @@ with os.fdopen(fd, 'w') as o: json.dump(live, o, indent=2, ensure_ascii=False); 
 st = os.stat(f); os.chown(tmp, st.st_uid, st.st_gid); os.chmod(tmp, 0o600); os.replace(tmp, f)
 print('targets =', sorted(live['targets']))
 PY2
+  # v4 (#242606) : l'activation défaite, la carte d'AG2 doit redevenir SANS lifecycle_hook (garde) : PR home retirant la
+  # seule ligne `  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"` ; vérification après fusion :
+  echo "SUITE (#242606) : PR home retirant lifecycle_hook de hotes/ameesh-agents-2.md ; puis pose-AG2-vm-operator.sh garde-hook (rc 0 attendu)"
+  runuser -u agent -- env HOME=/home/agent "$(dirname "$0")/pose-AG2-vm-operator.sh" garde-hook || echo "ÉCART (attendu tant que la PR home n'est pas fusionnée) : carte encore avec hook"
   ;;
 hub-ag2)  # root hub : remet l'enveloppeur, le répartiteur et le sudoers d'AVANT l'extension (AG1 seul), depuis les reçus.
   [ -n "${HUB_SSH:-}" ] || stop "HUB_SSH requis"
