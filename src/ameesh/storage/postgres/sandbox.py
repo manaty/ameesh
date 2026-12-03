@@ -301,11 +301,23 @@ def ameesh_sandbox_complete(db, turn_id, owner, epoch, result, *, settle=None):
         if tx.query('select turn_id from sandbox_results where result_id = %s',
                     (result['result_id'],)):
             _refuse('duplicate')
+        # The served tier is an accounting/audit fact from the relay's own
+        # selection, never a Job claim. No account name reaches the receipt.
+        selection = tx.query('select tier, first_byte_at is not null as served'
+                             ' from sandbox_relay_selections where turn_id = %s',
+                             (turn_id,))
+        relay = None
+        if selection and selection[0]['served']:
+            from ...mediated_relay_policy import tier_harness, tier_protocol
+            tier = selection[0]['tier']
+            relay = {'tier': tier, 'protocol': tier_protocol(tier),
+                     'harness': tier_harness(tier)}
         receipt = dict(schema='ameesh-sandbox-receipt/1', turn_id=turn_id,
                        epoch=epoch, scope=row['scope'], scope_digest=row['scope_digest'],
                        result_id=result['result_id'], result_sha256=digest,
                        job=dict(namespace=row['namespace'], name=row['job_name'],
-                                uid=row['job_uid']), source=row['source'], replayed=False)
+                                uid=row['job_uid']), source=row['source'],
+                       relay=relay, replayed=False)
         tx.execute('insert into sandbox_results (turn_id, epoch, result_id,'
                    ' result_sha256, payload, receipt) values (%s, %s, %s, %s, %s::jsonb, %s::jsonb)',
                    (turn_id, epoch, result['result_id'], digest, raw.decode(), json.dumps(receipt)))

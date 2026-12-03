@@ -170,12 +170,20 @@ def api_key_for_admission(cfg, admission):
         raise relay.TokenError('sandbox API credential unavailable') from None
 
 
-def select_once(db, admission, policy, *, select_plan, api_available):
+def select_once(db, admission, policy, *, select_plan, api_available,
+                deepseek_available=lambda: False):
     """Bind one eligible tier to a live turn, serializing concurrent callers.
 
     Callers must verify the bearer and load its admitted policy first. The
     sandbox and lease are rechecked under lock before credentials are probed.
     The stored choice is reused on every subsequent call, including retries.
+
+    The DeepSeek tier speaks Messages in the existing server relay; it is a
+    server availability fact, never a Job input. Its protocol differs from
+    plan/API, so it is fixed for the whole turn and never falls back in-turn.
+    The default callback refuses the tier: an older caller keeps exactly the
+    pre-#9659 behavior (no DeepSeek tier) instead of selecting one it cannot
+    serve.
     """
     from .mediated_relay_policy import Policy
     if not isinstance(policy, Policy) or policy.ref != admission.canon_ref:
@@ -224,13 +232,17 @@ def select_once(db, admission, policy, *, select_plan, api_available):
                     from .accounts import NAME_RE
                     if not isinstance(account, str) or not NAME_RE.fullmatch(account):
                         raise relay.TokenError('invalid sandbox account selection')
+                elif tier == 'deepseek':
+                    # Messages harness, existing server relay: the selection
+                    # only records the tier; no seat and no account name.
+                    if deepseek_available() is not True:
+                        continue
                 elif tier == 'api_key':
                     # Check the model bound to this admission, never an
                     # arbitrary request model or a substituted default.
                     if api_available(admission.model) is not True:
                         continue
                 else:
-                    # DeepSeek's JobSpec and protocol belong to lot #9659.
                     continue
                 tx.execute('insert into sandbox_relay_selections'
                            ' (turn_id,tier,account_name,policy_ref) values (%s,%s,%s,%s)',
@@ -275,7 +287,7 @@ def _selection_transition(db, admission, expected_tier, request_id, *, fallback_
     closes the fallback window. No network operation runs under this lock.
     """
     identity = admission.identity
-    if expected_tier not in ('plan', 'api_key') or not isinstance(request_id, str) or not request_id:
+    if expected_tier not in ('plan', 'deepseek', 'api_key') or not isinstance(request_id, str) or not request_id:
         raise relay.TokenError('invalid sandbox request')
     if fallback_reason is not None and (expected_tier != 'plan' or fallback_reason not in
                                        ('plan_unavailable', 'rate_limit', 'connection')):

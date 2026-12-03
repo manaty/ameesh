@@ -58,10 +58,13 @@ def project(row):
     if receipt is not None:
         receipt = {k: receipt.get(k) for k in (
             'schema', 'turn_id', 'epoch', 'scope', 'scope_digest', 'result_id',
-            'result_sha256', 'job', 'source', 'replayed')}
+            'result_sha256', 'job', 'source', 'relay', 'replayed')}
         receipt['scope'] = _pick(receipt.get('scope') or {}, _SCOPE)
         receipt['source'] = _pick(receipt.get('source') or {}, _SOURCE)
         receipt['job'] = _pick(receipt.get('job') or {}, ('namespace', 'name', 'uid'))
+        relay = receipt.get('relay')
+        receipt['relay'] = (_pick(relay, ('tier', 'protocol', 'harness'))
+                            if isinstance(relay, dict) else None)
     return dict(schema='ameesh-sandbox-turn/1', turn_id=row['turn_id'],
                 agent=row['agent'], owner=row['owner'], epoch=row['lease_epoch'],
                 state=row['state'], scope=_pick(row['scope'], _SCOPE), scope_digest=row['scope_digest'],

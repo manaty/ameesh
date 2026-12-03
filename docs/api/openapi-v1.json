@@ -131,6 +131,38 @@
                       "job": {
                         "type": "object"
                       },
+                      "relay": {
+                        "properties": {
+                          "harness": {
+                            "enum": [
+                              "codex",
+                              "deepseek"
+                            ]
+                          },
+                          "protocol": {
+                            "enum": [
+                              "messages",
+                              "responses"
+                            ]
+                          },
+                          "tier": {
+                            "enum": [
+                              "plan",
+                              "deepseek",
+                              "api_key"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "tier",
+                          "protocol",
+                          "harness"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
                       "replayed": {
                         "type": "boolean"
                       },
@@ -167,6 +199,7 @@
                       "result_sha256",
                       "job",
                       "source",
+                      "relay",
                       "replayed"
                     ],
                     "type": [
@@ -953,6 +986,38 @@
                       "job": {
                         "type": "object"
                       },
+                      "relay": {
+                        "properties": {
+                          "harness": {
+                            "enum": [
+                              "codex",
+                              "deepseek"
+                            ]
+                          },
+                          "protocol": {
+                            "enum": [
+                              "messages",
+                              "responses"
+                            ]
+                          },
+                          "tier": {
+                            "enum": [
+                              "plan",
+                              "deepseek",
+                              "api_key"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "tier",
+                          "protocol",
+                          "harness"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
                       "replayed": {
                         "type": "boolean"
                       },
@@ -989,6 +1054,7 @@
                       "result_sha256",
                       "job",
                       "source",
+                      "relay",
                       "replayed"
                     ],
                     "type": [
@@ -1498,6 +1564,38 @@
                         "job": {
                           "type": "object"
                         },
+                        "relay": {
+                          "properties": {
+                            "harness": {
+                              "enum": [
+                                "codex",
+                                "deepseek"
+                              ]
+                            },
+                            "protocol": {
+                              "enum": [
+                                "messages",
+                                "responses"
+                              ]
+                            },
+                            "tier": {
+                              "enum": [
+                                "plan",
+                                "deepseek",
+                                "api_key"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "tier",
+                            "protocol",
+                            "harness"
+                          ],
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
                         "replayed": {
                           "type": "boolean"
                         },
@@ -1534,6 +1632,7 @@
                         "result_sha256",
                         "job",
                         "source",
+                        "relay",
                         "replayed"
                       ],
                       "type": [
@@ -2601,6 +2700,38 @@
               "job": {
                 "type": "object"
               },
+              "relay": {
+                "properties": {
+                  "harness": {
+                    "enum": [
+                      "codex",
+                      "deepseek"
+                    ]
+                  },
+                  "protocol": {
+                    "enum": [
+                      "messages",
+                      "responses"
+                    ]
+                  },
+                  "tier": {
+                    "enum": [
+                      "plan",
+                      "deepseek",
+                      "api_key"
+                    ]
+                  }
+                },
+                "required": [
+                  "tier",
+                  "protocol",
+                  "harness"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "replayed": {
                 "type": "boolean"
               },
@@ -2637,6 +2768,7 @@
               "result_sha256",
               "job",
               "source",
+              "relay",
               "replayed"
             ],
             "type": [
@@ -2864,6 +2996,38 @@
                     "job": {
                       "type": "object"
                     },
+                    "relay": {
+                      "properties": {
+                        "harness": {
+                          "enum": [
+                            "codex",
+                            "deepseek"
+                          ]
+                        },
+                        "protocol": {
+                          "enum": [
+                            "messages",
+                            "responses"
+                          ]
+                        },
+                        "tier": {
+                          "enum": [
+                            "plan",
+                            "deepseek",
+                            "api_key"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "tier",
+                        "protocol",
+                        "harness"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "replayed": {
                       "type": "boolean"
                     },
@@ -2900,6 +3064,7 @@
                     "result_sha256",
                     "job",
                     "source",
+                    "relay",
                     "replayed"
                   ],
                   "type": [
@@ -3655,6 +3820,38 @@
                   "job": {
                     "type": "object"
                   },
+                  "relay": {
+                    "properties": {
+                      "harness": {
+                        "enum": [
+                          "codex",
+                          "deepseek"
+                        ]
+                      },
+                      "protocol": {
+                        "enum": [
+                          "messages",
+                          "responses"
+                        ]
+                      },
+                      "tier": {
+                        "enum": [
+                          "plan",
+                          "deepseek",
+                          "api_key"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "tier",
+                      "protocol",
+                      "harness"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "replayed": {
                     "type": "boolean"
                   },
@@ -3691,6 +3888,7 @@
                   "result_sha256",
                   "job",
                   "source",
+                  "relay",
                   "replayed"
                 ],
                 "type": [

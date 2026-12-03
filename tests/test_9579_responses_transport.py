@@ -22,9 +22,12 @@ class ResponsesTransportTest(unittest.TestCase):
         handler.headers = {'authorization': 'Bearer amsb1.' + 'x'*43, 'content-length': '2'}
         handler.rfile, handler.wfile = io.BytesIO(b'{}'), io.BytesIO()
         policy = SimpleNamespace(order=('plan', 'api_key'))
-        def selection(_db, _admission, _policy, *, select_plan, api_available):
+        def selection(_db, _admission, _policy, *, select_plan, api_available,
+                      deepseek_available):
             self.assertFalse(instance._db_lock.acquire(blocking=False))
+            self.assertFalse(deepseek_available())
             api_available('model')
+            return ('api_key', None)
         with mock.patch('ameesh.migrations.require_compatible_writer'), \
              mock.patch('ameesh.sandbox_relay.Tokens') as tokens, \
              mock.patch('ameesh.sandbox_relay.admitted_policy', return_value=policy), \
@@ -162,7 +165,9 @@ class ResponsesTransportTest(unittest.TestCase):
         response.read.return_value = b'{"route":"sandbox/v1","protocol":"responses"}'
         with mock.patch('http.client.HTTPSConnection', return_value=connection):
             self.assertEqual(runner_sandbox.admit_relay(material),
-                             'https://relay.example/api/exec/v1/llm/sandbox/v1')
+                             runner_sandbox.RelayAdmission(
+                                 'https://relay.example/api/exec/v1/llm/sandbox/v1',
+                                 'responses', 'codex'))
             self.assertEqual(connection.request.call_args.args[1], '/api/exec/v1/llm/sandbox/admit')
             response.status = 302
             with self.assertRaises(sandbox_storage.Refusal):
