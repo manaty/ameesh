@@ -174,7 +174,7 @@ class ConnectorPolicyTest(unittest.TestCase):
         self.refused('avatar-connector-conflict')
 
     def test_unknown_or_malformed_connector_is_refused(self):
-        self.card.fiche.data['tools'] = ['connector:claude_ai_Notion', 'mcp__claude_ai_Notion__search']
+        self.card.fiche.data['tools'] = ['connector:claude_ai_Unknown', 'mcp__claude_ai_Unknown__search']
         self.refused('avatar-connector-unknown')
         for value in ('connector:', 'connector:claude.ai Slack'):
             self.card.fiche.data['tools'] = [value]
@@ -234,6 +234,47 @@ class DescriptorTest(unittest.TestCase):
         self.assertIn(('claude_ai_Gmail', 'https://gmailmcp.googleapis.com/*'), block.connectors_known)
         raw = harnesses.get('claude').ameesh['spawn']
         self.assertEqual(harnesses._check_spawn(raw, 'claude.json'), [])
+
+    def test_claude_descriptor_declares_owner_connectors_9732(self):
+        block = spawn.support('claude')
+        for name, url in (('claude_ai_Notion', 'https://mcp.notion.com/*'),
+                          ('claude_ai_Figma', 'https://mcp.figma.com/*'),
+                          ('claude_ai_Microsoft_365', 'https://microsoft365.mcp.claude.com/*')):
+            self.assertIn((name, url), block.connectors_known)
+        self.assertIn(('claude_ai_Claude_Docs', 'claude.ai Claude Docs'), block.connectors_named)
+        self.assertIn(('claude-in-chrome', 'claude-in-chrome'), block.connectors_named)
+        self.assertEqual(block.connectors_args, (('claude-in-chrome', ('--chrome',)),))
+
+    def test_named_connector_and_chrome_flag_9732(self):
+        block = spawn.support('claude')
+        chrome = ['mcp__claude-in-chrome__read_page']
+        docs = ['mcp__claude_ai_Claude_Docs__search']
+        document = avatar_connectors.settings(
+            block, {'claude-in-chrome': chrome, 'claude_ai_Claude_Docs': docs,
+                    'claude_ai_Notion': ['mcp__claude_ai_Notion__search']}, [], {})
+        self.assertEqual(document['allowedMcpServers'], [
+            {'serverName': 'claude-in-chrome'}, {'serverName': 'claude.ai Claude Docs'},
+            {'serverUrl': 'https://mcp.notion.com/*'}])
+        matcher = re.compile(document['hooks']['PreToolUse'][0]['matcher'])
+        self.assertIsNone(matcher.search('mcp__claude-in-chrome__read_page'))
+        self.assertIsNotNone(matcher.search('mcp__claude-in-chrome__javascript_tool'))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, args = avatar_connectors.apply(block, {'claude-in-chrome': chrome}, [], {}, tmp,
+                                              ['--mcp-config', 'x', '--strict-mcp-config'])
+            self.assertIn('--chrome', args)
+            self.assertNotIn('--strict-mcp-config', args)
+            _, args = avatar_connectors.apply(block, {'claude_ai_Notion': ['mcp__claude_ai_Notion__search']},
+                                              [], {}, tmp, [])
+            self.assertNotIn('--chrome', args)
+
+    def test_invalid_connector_entry_is_reported_9732(self):
+        raw = dict(harnesses.get('claude').ameesh['spawn'])
+        for entry in ({'serverName': 'a', 'serverUrl': 'https://a'}, {}, {'serverUrl': 'http://a'},
+                      {'serverName': ' a'}, {'serverName': 'a', 'flag': 'x'}, {'serverName': 'a', 'x': 1}):
+            raw['connectors'] = {'flag': ['--settings', '{path}'], 'servers': {'x': entry}}
+            with self.subTest(entry=entry):
+                codes = {f.code for f in harnesses._check_spawn(raw, 'claude.json')}
+                self.assertIn('harness-spawn-invalid', codes)
 
     def test_invalid_connector_block_is_reported(self):
         raw = dict(harnesses.get('claude').ameesh['spawn'])
