@@ -349,6 +349,9 @@ class Hosts(interface.HostResources):
         # #9710 : la fenêtre se ferme à l'instant que l'appelant juge quand il
         # le donne — fraîcheur et couverture des alertes se lisent alors au
         # même `now`, sans dépendre de l'écart avec l'horloge de la base.
+        # #9712 : elle se ferme AUSSI en haut à cet instant ; un relevé
+        # postérieur (horloge de la base en avance, insertion pendant le
+        # calcul, évaluation historique) ne fausse ni le pic ni la moyenne.
         rows = self.db.query(
             """
             SELECT count(*)::int AS samples,
@@ -362,7 +365,8 @@ class Hosts(interface.HostResources):
              WHERE host = %s
                AND sampled_at >= coalesce(to_timestamp(%s::float8), now())
                                   - make_interval(secs => %s)
-            """, (host, now, float(since_s)))
+               AND sampled_at <= coalesce(to_timestamp(%s::float8), now())
+            """, (host, now, float(since_s), now))
         return rows[0] if rows else {"samples": 0}
 
     def since(self, host, since_s) -> list[dict]:

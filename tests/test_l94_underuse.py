@@ -592,6 +592,39 @@ class HostUnderusedTest(_Base):
                      "host_underused")
         self.assertEqual(len(out), 1)
 
+    def test_un_releve_posterieur_a_l_instant_juge_ne_fausse_pas_la_fenetre(self):
+        # #9712 : la fenêtre se ferme AUSSI en haut à l'instant jugé. Un relevé
+        # postérieur (horloge de la base en avance, insertion pendant le
+        # calcul, évaluation historique) ne participe ni au pic ni à la
+        # moyenne, et le relevé courant reste celui d'avant `now`.
+        hosts = storage.of(self.db).hosts
+        for ago in (3500, 2400, 1200, 10):
+            self.releve("vm", load=0.1, ago_s=ago)
+        self.releve("poste", load=2.0, cpus=12, turns=8, mem=100 * 1024 ** 2)
+        avant = hosts.usage("vm", HEURE, now=self.now)
+        self.assertEqual(avant["samples"], 4)
+        # un pic postérieur à `now`, sous le seuil de pression de l'hôte (8
+        # pour 4 CPU) pour ne pas l'écarter par le verdict : il ne doit pas
+        # compter dans les agrégats, sinon l'alerte de sous-utilisation tombe.
+        self.releve("vm", load=7.5, turns=3, ago_s=-600)
+        apres = hosts.usage("vm", HEURE, now=self.now)
+        self.assertEqual(apres["samples"], avant["samples"])
+        self.assertEqual(apres["max_load_per_cpu"], avant["max_load_per_cpu"])
+        self.assertEqual(apres["avg_load_per_cpu"], avant["avg_load_per_cpu"])
+        self.assertEqual(apres["max_turns"], avant["max_turns"])
+        self.assertEqual(apres["avg_turns"], avant["avg_turns"])
+        self.assertEqual(apres["first_ts"], avant["first_ts"])
+        self.assertEqual(apres["last_ts"], avant["last_ts"])
+        self.assertLessEqual(apres["last_ts"], self.now)
+        self.assertEqual([(a["host"], a["reason"]) for a in self.alertes()],
+                         [("vm", "pression_ailleurs")])
+        # un relevé exactement à l'instant jugé reste courant : la borne
+        # supérieure est incluse (les relevés `ago_s=0` restent comptés).
+        self.releve("vm", load=0.1, ago_s=0)
+        courant = hosts.usage("vm", HEURE, now=self.now)
+        self.assertEqual(courant["samples"], avant["samples"] + 1)
+        self.assertAlmostEqual(courant["last_ts"], self.now, places=3)
+
     def test_rien_sans_pression_ni_attente_ni_fenetre_couverte(self):
         for ago in (3500, 10):
             self.releve("vm", load=0.1, ago_s=ago)
