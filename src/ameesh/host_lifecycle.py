@@ -254,7 +254,8 @@ def undrain(cfg, db, host, *, actor=None, runner=None, clock=None):
         actor = work.corrector(cfg, db)
     kwargs = {} if clock is None else {"clock": clock}
     return host_release.request_return(cfg, db, host, actor=actor,
-                                       runner=runner, **kwargs)
+                                       runner=runner, reason="operator undrain",
+                                       **kwargs)
 
 
 def wake_automatic(cfg, db, *, actor=None):
@@ -278,7 +279,8 @@ def wake_automatic(cfg, db, *, actor=None):
             # `lost` needs a verified reconcile, never a wake.
             continue
         try:
-            row = host_release.request_return(cfg, db, control["host"], actor=actor)
+            row = host_release.request_return(cfg, db, control["host"], actor=actor,
+                                              reason="automatic wake (--all)")
         except ValueError as exc:
             out.append({"host": control["host"], "error": str(exc)})
             continue

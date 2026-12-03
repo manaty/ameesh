@@ -1051,6 +1051,14 @@ class SandboxProfile:
         return value
 
 
+#: Copie sans shell du Secret du tour dans un emptyDir : l'image du tour peut
+#: être distroless (le témoin kind) et n'a ni /bin/sh ni coreutils. Python 3
+#: est déjà l'interpréteur du témoin public épinglé. Le digest est figé ici et
+#: peut être remplacé par `policy.sandbox.copy_image`, toujours par empreinte.
+SANDBOX_COPY_IMAGE = ('gcr.io/distroless/python3-debian12@sha256:'
+                      '7d1042ce588ab97019fe95c24ffca7bc5a82ccdac572511d5e09bda4435c89c5')
+
+
 @dataclass
 class SandboxJob:
     """#2202 S2 : les défauts du Job Kubernetes déclarés par l'hôte (§6)."""
@@ -1085,6 +1093,13 @@ class SandboxPlacement:
     admitted_ref: str
     job: SandboxJob
     relay_tiers: list[str] | None = None
+    #: #9716 : image de copie (sans shell) et identité du pod. Les défauts
+    #: qualifient le témoin distroless ; une image de tour à UID propre les
+    #: déclare dans sa carte Host.
+    copy_image: str = SANDBOX_COPY_IMAGE
+    run_as_user: int = 65532
+    run_as_group: int = 65532
+    fs_group: int = 65532
 
     @property
     def image_digest(self) -> str:
@@ -1100,6 +1115,10 @@ class SandboxPlacement:
                 "job": self.job.to_dict()}
         if self.relay_tiers is not None:
             value['relay_tiers'] = list(self.relay_tiers)
+        value['copy_image'] = self.copy_image
+        value['run_as_user'] = self.run_as_user
+        value['run_as_group'] = self.run_as_group
+        value['fs_group'] = self.fs_group
         return value
 
 
@@ -2540,6 +2559,15 @@ def sandbox_placement_problems(placement: SandboxPlacement,
     if not placement.image or not SANDBOX_IMAGE_RE.match(placement.image):
         out.append("`policy.sandbox.image`: a digest-shaped image is required "
                    "(`repository@sha256:<64 hex>`), not a mutable tag")
+    if not placement.copy_image or not SANDBOX_IMAGE_RE.match(placement.copy_image):
+        out.append("`policy.sandbox.copy_image`: a digest-shaped copy image is required "
+                   "(`repository@sha256:<64 hex>`), not a mutable tag")
+    for name, value in (("run_as_user", placement.run_as_user),
+                        ("run_as_group", placement.run_as_group),
+                        ("fs_group", placement.fs_group)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 65536:
+            out.append("`policy.sandbox.%s`: a non-zero uid/gid below 65536 is required"
+                       % name)
     if not placement.admitted_ref or not placement.admitted_ref.strip():
         out.append("`policy.sandbox.admitted_ref`: the reviewed canon "
                    "PR/decision reference is required")
@@ -5562,7 +5590,9 @@ class _Loader:
         for key in sorted(set(map(str, sandbox)) - {"provider", "kubeconfig", "namespace",
                                                     "image", "allowed_profiles",
                                                     "max_concurrent_jobs", "admitted_ref",
-                                                    "job", "relay_tiers"}):
+                                                    "job", "relay_tiers",
+                                                    "copy_image", "run_as_user",
+                                                    "run_as_group", "fs_group"}):
             self.add("host-sandbox-unknown", WARNING,
                      "`policy.sandbox.%s`: unknown key (ignored)" % key,
                      **where, **subject)
@@ -5589,6 +5619,15 @@ class _Loader:
         job = self._sandbox_job(sandbox.get("job"), where, subject)
         if job is None:
             return None
+        # #9716 : champs optionnels, les défauts qualifient le témoin
+        # distroless ; un Host dont l'image tourne sous un autre UID les déclare.
+        copy_image = _text(sandbox.get("copy_image")) or SANDBOX_COPY_IMAGE
+        identity = {}
+        for key in ("run_as_user", "run_as_group", "fs_group"):
+            value = sandbox.get(key)
+            if value is None:
+                value = 65532
+            identity[key] = value
         placement = SandboxPlacement(
             provider=(_text(sandbox.get("provider")) or "").strip().lower(),
             kubeconfig=_text(sandbox.get("kubeconfig")) or "",
@@ -5599,6 +5638,10 @@ class _Loader:
             admitted_ref=admitted_ref,
             job=job,
             relay_tiers=sandbox.get('relay_tiers'),
+            copy_image=copy_image,
+            run_as_user=identity["run_as_user"],
+            run_as_group=identity["run_as_group"],
+            fs_group=identity["fs_group"],
         )
         for problem in sandbox_placement_problems(placement, max_agents=policy.max_agents):
             self.add("host-sandbox-invalid", ERROR, problem, **where, **subject)

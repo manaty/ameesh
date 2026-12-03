@@ -6311,12 +6311,17 @@ class HostLifecycle(Domain):
         """
 
     @abc.abstractmethod
-    def note_return_request(self, host: str, *, actor: str) -> dict | None:
+    def note_return_request(self, host: str, *, actor: str,
+                            reason: str | None = None,
+                            automatic: bool = False) -> dict | None:
         """Persist an explicit return intent without opening any claim.
 
         #4148: an `undrain` issued while an `idle-drained` hook is in flight
         must survive the hook's completion; the scanner then calls `busy` even
-        if no work arrived.
+        if no work arrived. #9718: the first intent journals
+        `host.return_requested` (actor, reason, generation, release epoch,
+        mode, automatic); later notes keep the first instant and write no
+        second event.
         """
 
     @abc.abstractmethod
@@ -6391,6 +6396,8 @@ class HostLifecycle(Domain):
 
         #4435: `hosts` restricts the conversion to those hosts (the mediated
         server expires only the hosts it scans); None keeps every one.
+        #9718: each conversion journals `host.return_requested`
+        (actor `scheduler`, reason `return_at reached`).
         """
 
     @abc.abstractmethod
