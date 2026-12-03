@@ -397,10 +397,13 @@ def included_lots(project, pending, db=None):
     previous, base = pending.get("previous"), pending.get("base")
     if not (previous and base):
         return None
+    from ... import db as database, packet_snapshot
     try:
         return rc.lots_between(project.repo, previous, base, db=db,
                                target_branch=project.target)
-    except (rc.ReleaseError, subprocess.SubprocessError, OSError) as exc:
+    except (rc.ReleaseError, subprocess.SubprocessError, OSError,
+            # #9701: a packet receipt read failing proves no lot either.
+            packet_snapshot.SnapshotError, database.DbError) as exc:
         print("release: included lots unreadable for %s: %s"
               % (pending.get("version"), exc), file=sys.stderr)
         return None
