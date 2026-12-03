@@ -30,6 +30,6 @@ create index if not exists host_sessions_open_expiry_idx
 create table if not exists host_version_policy (
     singleton boolean primary key default true check (singleton),
     minimum_version text,
-    updated_by text not null,
+    updated_by text not null check (updated_by like 'human:%'),
     updated_at timestamptz not null default now()
 );
