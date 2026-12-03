@@ -84,7 +84,8 @@ class NotifyChildHolderTest(unittest.TestCase):
                   argv=[PYTHON, '/venv/bin/ameesh', 'notify', '--once'])
         with self.assertRaises(P.HoldersUnreadable) as caught:
             self.scan(self.snapshot())
-        self.assertEqual(caught.exception.holders, ['93 ameesh'])
+        self.assertIn('93 ameesh', caught.exception.holders[0])
+        self.assertIn('comm=ameesh', caught.exception.holders[0])
 
     def test_autre_cgroup_reste_un_doute(self):
         # l'enfant d'un exécuteur vit dans `<unité>/runner`, avec les tours
@@ -107,13 +108,15 @@ class NotifyChildHolderTest(unittest.TestCase):
         with mock.patch.object(P, 'executor_processes', return_value=snapshot), \
                 mock.patch.object(P, '_zombie', return_value=False), \
                 mock.patch.object(P, '_link', side_effect=PermissionError('non-dumpable')), \
+                mock.patch.object(P, 'docker_containers', return_value=None), \
                 mock.patch.object(P.os, 'lstat', return_value=mock.Mock(st_uid=os.getuid())), \
                 mock.patch.object(P.os, 'listdir', return_value=list(self.pids)):
             return P.user_paths().unreadable
 
     def test_artefacts_meme_regle(self):
         self.assertEqual(self.artifact_unreadable(self.snapshot()), [])
-        self.assertEqual(sorted(self.artifact_unreadable({})), ['91 ameesh', '92 ameesh'])
+        names = [row.split(' [', 1)[0] for row in self.artifact_unreadable({})]
+        self.assertEqual(sorted(names), ['91 ameesh', '92 ameesh'])
 
 
 if __name__ == '__main__':
