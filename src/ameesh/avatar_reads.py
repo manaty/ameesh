@@ -15,6 +15,13 @@ the harness hook JSON on stdin and exits 0 on every path: a journal failure
 must never fail the read or the turn. `AMEESH_AVATAR_READ_TOOLS` (set by the
 runner next to `AMEESH_AVATAR_TOOLS_DIGEST`) is the second guard: a tool that
 is not in the applied policy is not recorded, even if the matcher were wrong.
+
+#9737 — the owner's full harness. The card names its servers instead of every
+tool; the runner then exports `AMEESH_AVATAR_READ_SERVERS`, the declared
+server names. A tool whose `mcp__<server>__` prefix names one of them is
+journaled, so every tool of the declared servers is still recorded after the
+fact (identifiers only, never content). An undeclared server is never
+journaled.
 """
 from __future__ import annotations
 
@@ -34,6 +41,19 @@ def read_tools(env=None) -> set[str]:
     """The exact read tools of the applied policy (empty: nothing to journal)."""
     raw = (env if env is not None else os.environ).get("AMEESH_AVATAR_READ_TOOLS", "")
     return {value.strip() for value in str(raw).split(",") if value.strip()}
+
+
+def read_servers(env=None) -> set[str]:
+    """#9737: the declared servers whose every tool the full harness journals."""
+    raw = (env if env is not None else os.environ).get("AMEESH_AVATAR_READ_SERVERS", "")
+    return {value.strip() for value in str(raw).split(",") if value.strip()}
+
+
+def allowed(tool: str, env=None) -> bool:
+    """Is this tool in the applied policy (exact list or a declared server)?"""
+    if tool in read_tools(env):
+        return True
+    return any(tool.startswith("mcp__%s__" % server) for server in read_servers(env))
 
 
 def target(tool_input) -> dict:
@@ -64,7 +84,7 @@ def event(data: dict, env=None) -> dict | None:
     if (data.get("hook_event_name") or "") not in ("PostToolUse", "PostToolUseFailure"):
         return None
     tool = str(data.get("tool_name") or "")
-    if not tool.startswith("mcp__") or tool not in read_tools(env):
+    if not tool.startswith("mcp__") or not allowed(tool, env):
         return None
     name = (env if env is not None else os.environ).get("AGENT_MAIL_NAME") or ""
     if not name:
