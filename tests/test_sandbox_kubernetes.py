@@ -295,13 +295,15 @@ class KubernetesTest(unittest.TestCase):
                          [{'name': 'AMEESH_HARNESS', 'value': 'deepseek'}])
 
     def test_builder_mounts_workspace_and_result_and_sets_environment(self):
-        # #9724 : a builder Job gets two PVC mounts under a turn-specific
+        # #9724 : the builder manifest has two PVC mounts under a turn-specific
         # subPath and the two environment variables the IMA entrypoint reads.
         # The init container creates the subdirectories; the turn container
-        # mounts only them and never the turn Secret.
+        # mounts only them and never the turn Secret. ``create`` refuses a
+        # builder until the workspace producer lands, so the manifest is built
+        # directly here; the follow-up lot restores the end-to-end create test.
         spec = self.builder()
-        job = self.provider.create(spec)
-        pod = self.server.state['jobs'][job.name]['spec']['template']['spec']
+        pod = self.provider._document(
+            spec, self.provider._builder_volumes(spec))['spec']['template']['spec']
         volumes = {v['name']: v for v in pod['volumes']}
         self.assertEqual(volumes['workspace'], {
             'name': 'workspace',
@@ -335,17 +337,32 @@ class KubernetesTest(unittest.TestCase):
         self.assertIn("os.makedirs(target, mode=0o770, exist_ok=True)", script)
         self.assertIn("os.chmod(target, 0o770)", script)
         # The Secret remains mounted only in the init container (#9716).
-        self.assertEqual(volumes['turn-secret']['secret']['secretName'], job.name)
+        self.assertEqual(volumes['turn-secret']['secret']['secretName'],
+                         spec.identity.name)
 
     def test_builder_keeps_the_harness_environment(self):
         spec = self.builder()
-        job = self.provider.create(dataclasses.replace(spec, harness='deepseek'))
-        container = (self.server.state['jobs'][job.name]['spec']['template']['spec']
-                     ['containers'][0])
+        document = self.provider._document(
+            dataclasses.replace(spec, harness='deepseek'),
+            self.provider._builder_volumes(dataclasses.replace(spec, harness='deepseek')))
+        container = document['spec']['template']['spec']['containers'][0]
         self.assertEqual(container['env'], [
             {'name': 'AMEESH_HARNESS', 'value': 'deepseek'},
             {'name': 'AMEESH_WORKSPACE', 'value': '/workspace'},
             {'name': 'AMEESH_RESULT_DIR', 'value': '/run/ameesh/result'}])
+
+    def test_builder_job_is_refused_until_the_workspace_producer_exists(self):
+        # #9724 decision (mesh-design, 2026-12-03): the Kubernetes workspace
+        # producer is a follow-up lot. Until it lands, a builder Job must be
+        # refused explicitly before any IO: never start the turn image (and
+        # codex) on a workspace that was not prepared at the admitted head.
+        spec = self.builder()
+        with self.assertRaises(InvalidJob) as caught:
+            self.provider.create(spec)
+        self.assertIn('workspace producer', str(caught.exception))
+        self.assertEqual(self.server.state['jobs'], {})
+        self.assertEqual(self.server.state['secrets'], {})
+        self.assertFalse(any(call[0] == 'POST' for call in self.server.state['calls']))
 
     def test_reviewer_on_a_builder_host_gets_no_workspace_mount(self):
         # #9724 : the role, not the presence of PVCs on the Host, decides the
@@ -365,19 +382,16 @@ class KubernetesTest(unittest.TestCase):
         self.assertNotIn('env', container)
         self.assertNotIn('workspace', json.dumps(pod))
 
-    def test_builder_without_host_pvcs_is_refused_before_any_job(self):
-        self.spec = dataclasses.replace(self.spec, role='builder')
+    def test_builder_manifest_requires_both_host_pvcs(self):
+        spec = dataclasses.replace(self.spec, role='builder')
         with self.assertRaises(InvalidJob):
-            self.create()
-        self.assertFalse(any(call[0] == 'POST' for call in self.server.state['calls']))
-        self.assertEqual(self.server.state['jobs'], {})
+            self.provider._builder_volumes(spec)
         # One PVC is not enough: both are required by the design.
         self.host.policy.sandbox.workspace = SandboxVolume(
             'turn-workspace', '/workspace', 'turns/{turn_id}/workspace')
         self.provider = self.make_provider()
         with self.assertRaises(InvalidJob):
-            self.create()
-        self.assertEqual(self.server.state['jobs'], {})
+            self.provider._builder_volumes(spec)
 
     def test_unknown_role_is_refused_at_the_job_spec(self):
         with self.assertRaises(InvalidJob):
@@ -400,8 +414,8 @@ class KubernetesTest(unittest.TestCase):
                     'turn-result', result_mount, result_sub)
                 self.provider = self.make_provider()
                 with self.assertRaises(InvalidJob):
-                    self.provider.create(dataclasses.replace(self.spec, role='builder'))
-                self.assertEqual(self.server.state['jobs'], {})
+                    self.provider._builder_volumes(
+                        dataclasses.replace(self.spec, role='builder'))
 
     def test_builder_refuses_traversing_subpath(self):
         self.host.policy.sandbox.workspace = SandboxVolume(
@@ -410,8 +424,8 @@ class KubernetesTest(unittest.TestCase):
             'turn-result', '/run/ameesh/result', 'turns/{turn_id}/result')
         self.provider = self.make_provider()
         with self.assertRaises(InvalidJob):
-            self.provider.create(dataclasses.replace(self.spec, role='builder'))
-        self.assertEqual(self.server.state['jobs'], {})
+            self.provider._builder_volumes(
+                dataclasses.replace(self.spec, role='builder'))
 
     def test_replayed_create_and_uid_fence(self):
         job = self.create()

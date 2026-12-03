@@ -1079,10 +1079,13 @@ class SandboxProfile:
 class SandboxVolume:
     """#9724 : un PVC monté en lecture-écriture dans le Job.
 
-    Le workspace et le répertoire de résultat sont fournis par l'hôte dans des
-    PVC nommés ; `sub_path` doit contenir `{turn_id}` pour que le montage soit
-    propre à chaque tour. Le contenu du workspace (checkout au head admis) est
-    déposé par l'hôte avant le Job ; l'image le vérifie contre le scope.
+    Le workspace et le répertoire de résultat sont des PVC nommés par la carte
+    Host ; `sub_path` doit contenir `{turn_id}` pour que le montage soit propre
+    au tour. Le contenu du workspace (checkout au head admis) n'est pas déposé
+    par ce provider : le producteur K8s n'existe pas encore (décision
+    mesh-design du 2026-12-03, lot suivant), et un Job builder est refusé tant
+    qu'il n'est pas branché. Le résultat est écrit par le tour dans le PVC et
+    sera lu par l'hôte après le Job quand le consommateur sera livré.
     """
 
     claim: str

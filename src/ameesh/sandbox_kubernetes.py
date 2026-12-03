@@ -318,11 +318,13 @@ class KubernetesJobProvider(JobProvider):
     def _builder_volumes(self, spec):
         """#9724 : validate and build a builder Job's workspace/result mounts.
 
-        Called before any IO so a misconfigured builder is refused without
-        leaving an unowned turn Secret behind. The workspace and result are
-        two distinct PVCs, mounted under turn-specific subPaths; the init
-        container creates those subdirectories because Kubernetes requires
-        the subPath to exist before the turn container starts.
+        The manifest is kept ready for the follow-up producer lot: workspace
+        and result are two distinct PVCs, mounted under turn-specific
+        subPaths, and the init container creates those subdirectories because
+        Kubernetes requires the subPath to exist before the turn container
+        starts. ``create`` currently refuses a builder before calling this
+        method: without a producer the workspace would stay empty (#9724
+        decision).
         """
         workspace = self.policy.get('workspace')
         result = self.policy.get('result')
@@ -357,44 +359,15 @@ class KubernetesJobProvider(JobProvider):
                 "    os.chmod(target, 0o770)\n" % (ws_sub, res_sub)),
         }
 
-    def create(self, spec):
-        if not isinstance(spec, JobSpec):
-            raise InvalidJob('create requires JobSpec')
+    def _document(self, spec, builder=None):
+        """Build the Job document without any IO.
+
+        ``builder`` is the dict returned by :meth:`_builder_volumes` for a
+        mediated builder, or None for a reviewer. #9724 keeps this manifest
+        testable while the workspace producer is still absent: ``create``
+        refuses a builder until the producer lands (follow-up lot).
+        """
         identity = spec.identity
-        defaults = self.policy['job']
-        if (self.policy.get('provider') != 'kubernetes' or spec.image != self.policy['image']
-                or spec.active_deadline_seconds != defaults['activeDeadlineSeconds']
-                or spec.ttl_seconds_after_finished != defaults['ttlSecondsAfterFinished']
-                or spec.active_deadline_seconds <= self.turn_seconds
-                or defaults['backoffLimit'] != 0
-                or defaults['automountServiceAccountToken'] is not False):
-            raise InvalidJob('JobSpec differs from admitted Host limits')
-        # #9724 : refuse a misconfigured builder before any IO, so no unowned
-        # turn Secret is left behind when the PVCs or subPaths are wrong.
-        builder = (self._builder_volumes(spec) if spec.role == 'builder' else None)
-        path = self._path(identity.namespace)
-        if self.get(identity.namespace, identity.name) is not None:
-            raise JobAlreadyExists(name=identity.name)
-        material = self.secrets(identity)
-        if (set(material) != {'prompt', 'relay_token'}
-                or any(not isinstance(v, str) or not v for v in material.values())):
-            raise InvalidJob('turn Secret requires prompt and relay_token')
-        if any(value in argument for value in material.values() for argument in spec.argv):
-            raise InvalidJob('turn secret appears in argv')
-        secret = {'apiVersion': 'v1', 'kind': 'Secret', 'immutable': True, 'type': 'Opaque',
-                  'metadata': {'name': identity.name, 'labels': identity.labels},
-                  'data': {k: base64.b64encode(v.encode()).decode() for k, v in material.items()}}
-        spath = self._path(identity.namespace, 'secrets')
-        try:
-            self._call('POST', spath, secret)
-        except JobAlreadyExists:
-            if self.get(identity.namespace, identity.name) is not None:
-                raise JobAlreadyExists(name=identity.name) from None
-            previous = self._call('GET', spath + '/' + identity.name)
-            if (previous['metadata'].get('labels') != identity.labels
-                    or previous.get('data') != secret['data']
-                    or previous['metadata'].get('ownerReferences')):
-                raise JobUIDConflict('turn Secret conflict') from None
         hardening = {'readOnlyRootFilesystem': True, 'runAsNonRoot': True,
                      'allowPrivilegeEscalation': False,
                      'capabilities': {'drop': ['ALL']}}
@@ -482,6 +455,56 @@ class KubernetesJobProvider(JobProvider):
                                   {'name': 'turn', 'emptyDir': {'medium': 'Memory'}},
                                   {'name': 'scratch', 'emptyDir': {}}]
                               + (builder['volumes'] if builder is not None else [])}}}}
+        return value
+
+    def create(self, spec):
+        if not isinstance(spec, JobSpec):
+            raise InvalidJob('create requires JobSpec')
+        identity = spec.identity
+        defaults = self.policy['job']
+        if (self.policy.get('provider') != 'kubernetes' or spec.image != self.policy['image']
+                or spec.active_deadline_seconds != defaults['activeDeadlineSeconds']
+                or spec.ttl_seconds_after_finished != defaults['ttlSecondsAfterFinished']
+                or spec.active_deadline_seconds <= self.turn_seconds
+                or defaults['backoffLimit'] != 0
+                or defaults['automountServiceAccountToken'] is not False):
+            raise InvalidJob('JobSpec differs from admitted Host limits')
+        if spec.role == 'builder':
+            # #9724 (mesh-design decision of 2026-12-03): the Kubernetes
+            # workspace producer does not exist yet. A builder Job without a
+            # workspace prepared at the admitted head would start the turn
+            # image on an empty directory; refuse it explicitly, before any
+            # IO, until the producer lands in the follow-up lot. The entry
+            # point also refuses a non-git workspace, but the provider must
+            # never create that Job at all.
+            raise InvalidJob(
+                'builder workspace producer is not implemented (#9724): refusing '
+                'a builder Job without a workspace prepared at the admitted head')
+        builder = None
+        path = self._path(identity.namespace)
+        if self.get(identity.namespace, identity.name) is not None:
+            raise JobAlreadyExists(name=identity.name)
+        material = self.secrets(identity)
+        if (set(material) != {'prompt', 'relay_token'}
+                or any(not isinstance(v, str) or not v for v in material.values())):
+            raise InvalidJob('turn Secret requires prompt and relay_token')
+        if any(value in argument for value in material.values() for argument in spec.argv):
+            raise InvalidJob('turn secret appears in argv')
+        secret = {'apiVersion': 'v1', 'kind': 'Secret', 'immutable': True, 'type': 'Opaque',
+                  'metadata': {'name': identity.name, 'labels': identity.labels},
+                  'data': {k: base64.b64encode(v.encode()).decode() for k, v in material.items()}}
+        spath = self._path(identity.namespace, 'secrets')
+        try:
+            self._call('POST', spath, secret)
+        except JobAlreadyExists:
+            if self.get(identity.namespace, identity.name) is not None:
+                raise JobAlreadyExists(name=identity.name) from None
+            previous = self._call('GET', spath + '/' + identity.name)
+            if (previous['metadata'].get('labels') != identity.labels
+                    or previous.get('data') != secret['data']
+                    or previous['metadata'].get('ownerReferences')):
+                raise JobUIDConflict('turn Secret conflict') from None
+        value = self._document(spec, builder)
         created = self._call('POST', path, value)
         self._attach_secret(created)
         return self._observe(created)
