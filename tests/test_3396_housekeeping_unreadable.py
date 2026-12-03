@@ -139,6 +139,25 @@ class HousekeepingBlockedTest(PgTestCase):
         self.assertEqual(blocked["since"], now)
         self.assertTrue(os.path.isdir(path))              # fail-closed unchanged
 
+    def test_the_measure_carries_the_unreadable_process_snapshot(self):
+        """#9727 : le blocage par `user_paths` écrit dans le plan ET le relevé
+        ce qui se lit sans root du processus, pour l'identifier après coup."""
+        path = self._ended_worktree()
+        snapshot = ("42 notify [comm=notify ppid=7 start=1700000000 "
+                    "cgroup=/user.slice/x.service uid=1000]")
+        scan = platform.UserPaths()
+        scan.unreadable = [snapshot]
+        with mock.patch.object(hk, "worktree_holders", return_value=(False, "")), \
+                mock.patch.object(platform, "user_paths", return_value=scan):
+            report = self._pass(time.time() + 30 * 86400)
+        plan = next(row for row in report["plan"] if row["path"] == path)
+        self.assertEqual(plan["action"], "garde")
+        self.assertIn(snapshot, plan["detail"])
+        blocked = report["measure"]["worktrees_blocked"]
+        self.assertEqual(blocked["detail"], "holders unreadable (%s)" % scan.doubt())
+        self.assertIn("ppid=7", blocked["detail"])
+        self.assertTrue(os.path.isdir(path))              # fail-closed unchanged
+
     def test_the_episode_keeps_its_start_across_passes(self):
         self._ended_worktree()
         start = time.time() - HOUR

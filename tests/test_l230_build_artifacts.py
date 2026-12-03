@@ -211,7 +211,9 @@ class UserPathsTest(_Base):
         liens /proc illisibles ne sont pas un doute (constat #1665 :
         « timeout <defunct> » retenait tout le ménage)."""
         self.fake_process(30, comm="timeout", state="Z", unreadable=True)
-        scan = platform.user_paths()
+        # #9727 : le Docker du poste n'entre pas dans un /proc de test
+        with mock.patch.object(process, "docker_containers", return_value=None):
+            scan = platform.user_paths()
         self.assertEqual((scan.doubt(), scan.unreadable, scan.paths), ("", [], {}))
         # l'état seul décide : le même processus vivant reste un doute
         self.fake_process(31, comm="timeout", unreadable=True)
