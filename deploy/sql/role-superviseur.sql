@@ -559,6 +559,7 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         'id', 'host', 'process_id', 'runner_id', 'connected_at', 'last_seen_at',
         'disconnected_at', 'expires_at', 'ameesh_version', 'ameesh_commit', 'alerted_minimum'
     ]),
+    ('host_version_alerts', ARRAY['host', 'ameesh_version', 'minimum_version']),
     ('host_version_policy', ARRAY['singleton', 'minimum_version', 'updated_by', 'updated_at']),
     ('host_resources', ARRAY[
         'id', 'host', 'sampled_at', 'mem_available_bytes', 'swap_used_bytes',
