@@ -1081,6 +1081,29 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
     return packets, direct
 
 
+def lots_between(repo: str, since: str, target: str, *, db=None,
+                 target_branch: str | None = None) -> list[int]:
+    """#9699: the lots a release carries, read from the first-parent chain.
+
+    Packets and direct merges as in the notes, plus the lots of the commits
+    the integration train composes itself (``Integration train`` subject,
+    ``ameesh-work:`` trailers, see ``train_git``): a project whose packets
+    land as train commits, not as GitHub PR merges, would otherwise carry
+    no lot at all.
+    """
+    packets, direct = packets_between(repo, since, target, db=db,
+                                      target_branch=target_branch)
+    lots = {lot for packet in packets for lot in packet.units}
+    lots.update(lot for row in direct for lot in row["lots"])
+    log = _out(repo, "log", "--first-parent", "--format=%s%x1f%b%x1e",
+               "%s..%s" % (since, target))
+    for record in log.split("\x1e"):
+        subject, _sep, body = record.strip("\n").partition("\x1f")
+        if subject.strip() == "Integration train":
+            lots.update(int(n) for n in _TRAILER.findall(body))
+    return sorted(lots)
+
+
 def migrations_between(repo: str, since: str, target: str) -> list[str]:
     names = _out(repo, "diff", "--name-only", "%s..%s" % (since, target),
                  "--", "src/ameesh/migrations")

@@ -101,17 +101,63 @@ def _staging_proof(attestation, sha, topology):
     return True
 
 
+def _project_attestation(report):
+    """#9699: a staging attestation verified by the project's release module.
+
+    A project whose staging is not the mesh's hosts (its own workflows,
+    attested by its staging agent) closes its cutoff with
+    ``staging_attestation`` (runs checked against the frozen commit before
+    the close) and ``staging_ok``. Nothing here names a project: the shape is
+    the release module's contract, not a client.
+    """
+    attestation = report.get("staging_attestation")
+    if report.get("staging_ok") is not True or not isinstance(attestation, dict):
+        return False
+    runs = attestation.get("runs")
+    return (isinstance(runs, list) and bool(runs)
+            and all(isinstance(run, dict) and run.get("workflow")
+                    and isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool)
+                    for run in runs))
+
+
+def _lots_from_base(cfg, project, report, cache):
+    """#9699: a report without ``included`` (written before #9699) carries
+    ``previous`` and ``base``; its lots are read on the configured release
+    checkout, when this host has it. None when unreadable."""
+    previous, base = report.get("previous"), report.get("base")
+    if not all(isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{40}", ref)
+               for ref in (previous, base)):
+        return None
+    key = (previous, base)
+    if key not in cache:
+        from . import release_cutoff as rc
+        try:
+            release = rc.projects(cfg).get(project)
+            if release is None or not Path(release.repo).is_dir():
+                cache[key] = None
+            else:
+                cache[key] = rc.lots_between(release.repo, previous, base,
+                                             target_branch=release.target)
+        except Exception:  # noqa: BLE001 - an unreadable range proves nothing
+            cache[key] = None
+    return cache[key]
+
+
 def release_receipts(cfg, project):
     """Use durable successful release+activation reports, never a tag alone.
 
     #8313: the report's staging attestation must cover the canon's sequence
     (every required host active at the released commit, only the reportable
     ones absent), not a fixed number of hosts that the real sequence outgrew.
+    #9699: a project whose staging is its own (``staging_attestation``,
+    see `_project_attestation`) is read too; its lots come from ``included``
+    or, for an older report, from its ``previous..base`` range.
     """
     folder = getattr(cfg, "state_dir", None)
     if not folder:
         return {}
-    topology = _staging_topology(cfg)
+    topology = None
+    ranges = {}
     receipts = {}
     for path in sorted((Path(folder) / "release" / "reports").glob("*.json")):
         try:
@@ -120,26 +166,39 @@ def release_receipts(cfg, project):
             continue
         if not isinstance(report, dict):
             continue
-        staging = report.get("staging") or {}
         if (report.get("schema") != "ameesh-release-cutoff/1"
                 or report.get("project") != project
                 or report.get("result") not in ("released", "reconciled")
-                or not report.get("tag")
-                or not isinstance(staging, dict) or staging.get("exit") != 0
-                or not isinstance(staging.get("attestation"), dict)):
+                or not report.get("tag")):
             continue
-        attestation = staging["attestation"]
-        sha = report.get("release_sha")
-        if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
-                or attestation.get("schema") != "ameesh-staging-actif/1"
-                or attestation.get("sha") != sha
-                or not _staging_proof(attestation, sha, topology)):
+        staging = report.get("staging") or {}
+        sha = report.get("release_sha") or report.get("sha")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            continue
+        if isinstance(staging, dict) and isinstance(staging.get("attestation"), dict):
+            attestation = staging["attestation"]
+            if topology is None:
+                topology = _staging_topology(cfg)
+            if (staging.get("exit") != 0
+                    or attestation.get("schema") != "ameesh-staging-actif/1"
+                    or attestation.get("sha") != sha
+                    or not _staging_proof(attestation, sha, topology)):
+                continue
+            lots = report.get("included") or attestation.get("lots") or []
+        elif _project_attestation(report):
+            attestation = {}
+            lots = report.get("included")
+            if lots is None:
+                lots = _lots_from_base(cfg, project, report, ranges)
+            if lots is None:
+                continue
+        else:
             continue
         version = report.get("version")
-        day = _date(report.get("completed_at"))
+        completed = report.get("completed_at", report.get("cutoff_at"))
+        day = _date(completed)
         if not isinstance(version, str) or not day:
             continue
-        lots = report.get("included") or attestation.get("lots") or []
         if not isinstance(lots, list):
             continue
         #: #9623 : un lot exclu par la comparaison /opt (copie root ancienne
@@ -158,7 +217,7 @@ def release_receipts(cfg, project):
                 if int(lot) in exclus:
                     continue
                 receipts.setdefault(int(lot), []).append(
-                    (version, day, float(report.get("completed_at"))))
+                    (version, day, float(completed)))
     return receipts
 
 

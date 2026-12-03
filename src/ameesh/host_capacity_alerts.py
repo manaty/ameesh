@@ -3,6 +3,10 @@
 from . import host_idle, resources, storage
 
 TYPES = ('host_idle_reserved', 'baseline_oversized')
+# #9704: an absence shorter than this keeps the journal episode open (stale
+# reading, one-minute turn, missing guest measure), as BUDGET_PAUSE_GAP_S does
+# for the budget pause brief.
+EPISODE_GAP_S = 15 * 60.0
 
 
 def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
@@ -195,6 +199,8 @@ def journal(state, current, now, record, *, journaled_elsewhere=()):
     raised; `record(kind, object, data)` writes one event. A type that the
     notifier already journals (`journaled_elsewhere`) is skipped. A failed
     write keeps the episode unrecorded and retries it at the next pass.
+    An episode closes only after EPISODE_GAP_S of continuous absence
+    (#9704); `absent_ts` dates the end the resolution records.
     Returns the number of events written.
     """
     seen = {}
@@ -202,9 +208,17 @@ def journal(state, current, now, record, *, journaled_elsewhere=()):
         if alert.get('type') in TYPES and alert['type'] not in journaled_elsewhere:
             seen.setdefault(_episode(alert), alert)
     written = 0
+    for key in set(seen) & set(state):
+        state[key].pop('absent_since', None)
     for key in sorted(set(state) - set(seen)):
         entry = state[key]
-        data = dict(entry.get('data') or {}, raised_ts=entry.get('raised_ts'))
+        # #9704: one pass without the alert does not close the episode; the
+        # next one would reopen it, and the count would see a new episode.
+        absent = entry.setdefault('absent_since', round(float(now), 3))
+        if now - absent < EPISODE_GAP_S:
+            continue
+        data = dict(entry.get('data') or {}, raised_ts=entry.get('raised_ts'),
+                    absent_ts=absent)
         record('alert.resolved', 'alert:%s' % data.get('alert'), dict(data, key=key))
         del state[key]
         written += 1

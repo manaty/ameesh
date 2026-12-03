@@ -77,6 +77,28 @@ class LocalDsnTest(unittest.TestCase):
             bench._LOCAL_FQDN = ancien
 
 
+class _TransactionDb:
+    """Le pilote réduit à une transaction, pour `purge_test_roles` (#9705).
+
+    Sous psycopg, la transaction est déjà le pilote ; sous psql, c'est une
+    `_PsqlTransaction`, qui n'expose pas `dsn`. `purge_test_roles` n'utilise
+    que `dsn`, `transaction`, `query` et `execute`.
+    """
+
+    def __init__(self, db, tx):
+        self.dsn = db.dsn
+        self._tx = tx
+
+    def transaction(self):
+        return self._tx.transaction()
+
+    def query(self, *args, **kwargs):
+        return self._tx.query(*args, **kwargs)
+
+    def execute(self, *args, **kwargs):
+        return self._tx.execute(*args, **kwargs)
+
+
 class TestBenchRoles(PgTestCase):
     def test_dead_live_unknown_and_dependency(self):
         names = ['t_vm_probe_' + uuid.uuid4().hex[:10] for _ in range(4)]
@@ -84,22 +106,30 @@ class TestBenchRoles(PgTestCase):
         child = subprocess.Popen([sys.executable, '-c', 'pass'])
         child.wait(timeout=10)
         marker = bench.owner_marker(pid=child.pid)
-        try:
+        # #9705 : préparation, purge et nettoyage dans une seule transaction,
+        # sous le verrou des rôles. Une purge globale concurrente
+        # (`_bench_roles`, sans `only`) ne voit jamais ces rôles : elle ne peut
+        # ni supprimer `dead` avant l'assertion ni `dependent` avant son GRANT.
+        with self.db.transaction() as tx:
+            bench._role_lock(tx)
             for name in names:
-                self.db.execute('CREATE ROLE "%s"' % name)
-            for name in (dead, dependent):
-                self.db.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (name, marker))
-            self.db.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (live, bench.owner_marker()))
-            self.db.execute('GRANT USAGE ON SCHEMA "%s" TO "%s"' % (self.schema, dependent))
-            result = bench.purge_test_roles(self.db, only=set(names))
-            self.assertEqual(result.dropped, (dead,))
-            self.assertIn((live, 'owner alive'), result.kept)
-            self.assertIn((unknown, 'owner unknown'), result.kept)
-            self.assertIn((dependent, 'shared dependencies remain'), result.kept)
-        finally:
-            self.db.execute('REVOKE USAGE ON SCHEMA "%s" FROM "%s"' % (self.schema, dependent))
+                tx.execute('CREATE ROLE "%s"' % name)
+            tx.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (dead, marker))
+            tx.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (live, bench.owner_marker()))
+            # #9705 : le rôle dépendant porte son GRANT avant le marqueur de
+            # propriétaire mort : il n'existe pas d'état « mort sans
+            # dépendance » à purger pendant la construction.
+            tx.execute('GRANT USAGE ON SCHEMA "%s" TO "%s"' % (self.schema, dependent))
+            tx.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (dependent, marker))
+            result = bench.purge_test_roles(
+                _TransactionDb(self.db, tx), only=set(names))
+            tx.execute('REVOKE USAGE ON SCHEMA "%s" FROM "%s"' % (self.schema, dependent))
             for name in names:
-                self.db.execute('DROP ROLE IF EXISTS "%s"' % name)
+                tx.execute('DROP ROLE IF EXISTS "%s"' % name)
+        self.assertEqual(result.dropped, (dead,))
+        self.assertIn((live, 'owner alive'), result.kept)
+        self.assertIn((unknown, 'owner unknown'), result.kept)
+        self.assertIn((dependent, 'shared dependencies remain'), result.kept)
 
     def test_creation_marks_both_roles(self):
         role = 't_vm_probe_' + uuid.uuid4().hex[:10]
