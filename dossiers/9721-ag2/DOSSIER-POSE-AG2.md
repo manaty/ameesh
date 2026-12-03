@@ -1,8 +1,8 @@
-# #9721 — préparation et inscription d'AG2 (ameesh-agents-2, 78.232.60.1) pour l'adaptateur VM — v1, AUCUN GESTE
+# #9721 — préparation et inscription d'AG2 (ameesh-agents-2, 78.232.60.1) pour l'adaptateur VM — v4.1, AUCUN GESTE
 
 Lot jumeau de #8554 (AG1), parent #8029. **Base : dossier AG1 v3.19**, branche manaty/ameesh `dossier/8554-ag1`, tête 1f13c7d34. Les corrections des relectures v3.x sont reprises telles quelles (voir § 0 bis). Carte canon `hotes/ameesh-agents-2.md` : manaty/home#344, fusionnée en 56d114f, à la tête relue 677fcb9. Feu écrit de mesh-design : #242532, 03/12 10:1xZ.
 
-Rédigé par le bureau (BG) le 03/12 (v1 ; v2 après l'avis cx2 #242561 et les réponses de mesh-design #242566 ; v3 après l'avis impl-03 sur 08b097c63 ; v4 : garde hook, décision mesh-design #242606), sans aucune commande distante, root, sudo ni docker, et sans courrier.
+Rédigé par le bureau (BG) le 03/12 (v1 ; v2 après l'avis cx2 #242561 et les réponses de mesh-design #242566 ; v3 après l'avis impl-03 sur 08b097c63 ; v4 : garde hook, décision mesh-design #242606 ; v4.1 : restes impl-03 #242618), sans aucune commande distante, root, sudo ni docker, et sans courrier.
 
 Code de référence **M = 4a3e9dac52202af1c1b79f923ee86eda1958bc6d** (tag v1.84.0). C'est la version du venv actuel du worker BG.
 
@@ -30,6 +30,8 @@ Code de référence **M = 4a3e9dac52202af1c1b79f923ee86eda1958bc6d** (tag v1.84.
 | `enrollment.example.json`, README « Mode veille » | #8557 : argv `entrer <nom>`/`sortir <nom>`, `sortir --pour <nom>`, marques et dettes **par hôte**, verrou du hub sans attente | Partie `hub-ag2` ; `standby_*_argv` d'AG2 = `… -- 10.77.0.1 entrer|sortir ameesh-agents-2`. |
 | `serveur/replication/noeuds.conf` | AG2 = `10.78.0.12 standby oui non 90` | Préalable `hub-ag2`, et H6(b) éventuel sur 10.78.0.12/32. |
 | README « Déclarer le hook » (#7656) | Inchangé | Le hook est **sur la carte canon** (`policy.lifecycle_hook`), déjà fusionné par #344. Il n'y a **rien à poser dans la configuration d'AG2** (voir E16). |
+
+**Garde (v4/v4.1, mesh-design #242606, impl-03 #242618).** La garde, c'est l'**absence** de `lifecycle_hook` sur la carte d'AG2 entre la pose et `activer`. La carte exigée est celle de la **PR manaty/home de garde #349** (dev5, tête c6da0e77, non fusionnée à la rédaction ; mesh-design #242625), une fois fusionnée (et pas seulement 56d114f). Son SHA de fusion, inconnu à la rédaction, est passé par `SHA_GARDE_9721`. `carte_hook` fait d'abord un `git fetch origin main` (lecture ; échec = STOP), puis exige HEAD = origin/main **après** ce fetch (suivi distant à jour), que le SHA soit un ancêtre de cette tête, et qu'à ce SHA la carte soit sans hook (cx2 #242626 B2). Sans ce SHA, c'est un **STOP explicite**. E15 reste à `pre-activer`.
 
 ## 0 bis. Reprise de #8554 v3.19
 
@@ -75,7 +77,7 @@ E1 à E10, E12 et E13 sont repris d'AG1 à l'identique, cible = AG2. Les points 
 | E7b | **Disque d'AG2** : 9,98 Gio libres (mesh-design #242566) | `df /` dans `releve` et `menage` | Seuil dur **10 Gio** (préalable `ag2`, STOP) ; **12 Gio est une cible affichée par `menage`, jamais bloquante**. Partie **`menage`**, séparée et à blanc par défaut : a) caches pip/uv de l'utilisateur ameesh (environ 3,1 G) ; b) worktrees classés par l'outil L73 (`ameesh housekeeping`, #9642 livré dans v1.84.0), qui garde tout worktree ayant des commits non poussés (aucune heuristique propre) ; résultat consigné au lot |
 | E11 | **Sonde** : une persona réellement placée sur AG2 | `releve` liste les runners actifs d'AG2 | Méthode de choix ci-dessous. La sonde n'est **pas fixée** dans les pièces (`__SONDE_AG2_A_CHOISIR__`) ; `PROBE` est obligatoire pour `ag2`, `bg`, `pre-activer` et `activer` |
 | E15 | **Relève des rôles élus** (demande de mesh-design) | `releve_roles`, voir ci-dessous | Écart = STOP de `pre-activer` |
-| E16 | **Garde hook** (mesh-design #242606, avis cx2 B1) | `carte_hook` : canon synchronisé (HEAD = origin/main lue), carte `hotes/ameesh-agents-2.md` lue à origin/main | Entre la pose et `activer`, la carte doit être **SANS** `lifecycle_hook`. Ce retrait se fait par une PR home séparée, écrite par un autre agent. Une carte **avec** hook, ou un canon non synchronisé, est un **STOP** dans `ag2`, `bg` (garde lue sous agent), `hub-ag2`, `pre-activer` et `verifier-recu`. Sans hook, aucun drainage d'AG2, ni manuel ni automatique, n'envoie de demande à l'adaptateur pendant la pose |
+| E16 | **Garde hook** (mesh-design #242606, avis cx2 B1) | `carte_hook` : canon synchronisé (HEAD = origin/main lue), carte `hotes/ameesh-agents-2.md` lue à origin/main | Entre la pose et `activer`, la carte doit être **SANS** `lifecycle_hook`. Ce retrait se fait par une PR home séparée, écrite par un autre agent. Une carte **avec** hook, un canon non synchronisé après `git fetch origin main`, un fetch en échec, ou `SHA_GARDE_9721` absent ou hors du canon (fusion de manaty/home#349), est un **STOP** dans `ag2`, `bg` (garde lue sous agent), `hub-ag2`, `pre-activer` et `verifier-recu`. Sans hook, aucun drainage d'AG2, ni manuel ni automatique, n'envoie de demande à l'adaptateur pendant la pose |
 | E17 | Pose hub d'AG1 **présente** | `releve-hub` : empreintes et droits des 5 fichiers, noms acceptés, `sortir --pour` oui/non, sudoers, ligne `noeuds.conf` d'AG2, marques et dettes | Un fichier absent = STOP (`hub-ag2` étend, il ne crée pas). `ameesh-agents-2` déjà accepté = STOP |
 
 **E11, méthode de choix de la sonde (en lecture).** Parmi les personas à runner actif sur AG2 (`releve`), prendre une persona qui :
@@ -163,7 +165,7 @@ L'alternative est l'API Scaleway via `scaleway.json`, en root BG : c'est la rout
 
 ## 3. Ordre (un acte sensible par créneau, hors coupures 10:00Z/22:00Z et hors CI de paquet ; courrier pilote relu juste avant)
 
-0. **Avant toute pose** : la PR home qui retire `lifecycle_hook` de la carte d'AG2 doit être fusionnée et le canon BG synchronisé (garde E16 ; un autre agent l'écrit).
+0. **Avant toute pose** : la PR home de garde, qui retire `lifecycle_hook` de la carte d'AG2, doit être fusionnée ; son SHA de fusion est relevé dans `SHA_GARDE_9721`, et le canon BG doit être synchronisé. C'est la garde E16 ; un autre agent écrit la PR. Sans `SHA_GARDE_9721`, toute partie qui lit la carte s'arrête (STOP).
 1. `releve` et `releve-hub` (lecture), consignés au lot. Lever E1 à E17. E7b (disque) et E15 (relève) peuvent bloquer.
 2. Relectures cx2 et impl-03, puis la décision owner (§ 7), qui nomme la route root du hub et la source des UUID.
 3. `menage` à blanc, consigné au lot, puis `menage --apply` (12 Gio = cible affichée ; seuil dur 10 Gio). Ensuite `uuid --apply`, `cle --apply`, puis `ag2` à blanc et `passfile-de-ag3` à blanc.
@@ -173,7 +175,7 @@ L'alternative est l'API Scaleway via `scaleway.json`, en root BG : c'est la rout
 7. `sudo PROBE=… bg --apply`, puis `tests --apply fin`.
 8. `hub-ag2` à blanc, puis `hub-ag2 --apply`, puis `tests --apply veille`, qui lance `sortir ameesh-agents-2` hors veille (sans effet) et ne lance **jamais** `entrer`.
 9. Au feu de mesh-design : `pre-activer --apply` (garde hook, relève des rôles, CI de paquet, créneau, tests fin, inscription hors ligne, veille), qui écrit un reçu lié. Puis `sudo activer --apply`, qui recontrôle le reçu et les conditions volatiles (`verifier-recu`, garde hook comprise) avant la fusion. L'heure est confirmée à mesh-design.
-9 bis. **Dernier geste (#242606)** : une PR home remet dans `hotes/ameesh-agents-2.md`, sous `policy:`, **exactement** la ligne de 56d114f, `  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"`. Le script ne fait pas cette PR : `activer` la décrit, puis `verifier-hook` (sous agent, en lecture) contrôle, une fois le canon synchronisé, qu'AG2 est inscrit et que la carte porte de nouveau la ligne. Sinon c'est un écart (rc 4), attendu tant que la PR n'est pas fusionnée.
+9 bis. **Dernier geste (#242606, #242625)** : une PR home remet dans `hotes/ameesh-agents-2.md`, **juste après `runs_interface: none`**, **exactement** la ligne de 56d114f, `  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"`. Le script ne fait pas cette PR : `activer` la décrit, puis `verifier-hook` (sous agent, en lecture) contrôle, une fois le canon synchronisé, qu'AG2 est inscrit et que la carte porte de nouveau la ligne. Sinon c'est un écart (rc 4), attendu tant que la PR n'est pas fusionnée.
 10. Au premier redémarrage d'AG2 : `tests --apply boot`. Ensuite, observer le premier cycle (drainage, arrêt, réveil, réconciliation) avec ses temps mesurés (README étape 7).
 
 ## 4. Inscription
@@ -192,7 +194,11 @@ On le valide hors ligne avec `tests --apply inscription <entree.json>` : la fusi
 ## 5. Retour arrière (`retour-AG2-vm-operator.sh`, à blanc par défaut)
 
 Ordre :
-1. **`activer`** : retire AG2 de l'inscription. Seulement si AG2 répond en SSH root, car on ne désinscrit jamais une VM arrêtée. **Puis** (#242606), la carte redevient **sans** hook : une PR home retire la ligne `lifecycle_hook`. Le retour la décrit, puis vérifie avec `garde-hook` (écart tant qu'elle n'est pas fusionnée).
+1. **`activer`** (v4.1, cx2 #242626 B1), dans l'**ordre inverse de la pose** :
+   - une PR home **re-retire** `lifecycle_hook` de la carte d'AG2 et est **fusionnée** ;
+   - la carte du **canon effectif** est vérifiée sans hook par `garde-hook`, avec `SHA_GARDE_9721` = SHA de fusion de cette PR de retrait (voir `carte_hook` : fetch, HEAD = origin/main, SHA ancêtre) ;
+   - **seulement ensuite**, AG2 est désinscrit d'`enrollment.json`, à condition qu'il réponde en SSH root, car on ne désinscrit jamais une VM arrêtée.
+   PR non fusionnée, canon pas à jour, fetch en échec ou SHA non fourni : **STOP (rc 3) sans désinscription**, et AG2 reste inscrit et outillé.
 2. **`bg`** : retire la cible, `known_hosts_ag2`, et passe `shred` sur `ag2_vm-operator.key`. La clé `hub_vm-veille` et `known_hosts_hub` **servent AG1 et ne sont jamais touchés**.
 2 bis. **`hub-pg-hba`**, s'il a été posé, **AVANT `ag2`** (modèle AG1 v3.19 § 5 « 1 bis ») : retire seulement les deux lignes de #9721, sans écraser les changements ultérieurs, puis `reload` prouvé et refus réel de vm_probe depuis AG2 tant que le passfile y est. C'est ce qui garde la preuve par refus.
 3. **`ag2`** : miroir de G1-G10, comme pour AG1.
@@ -220,6 +226,7 @@ Voir `QUESTION-OWNER.txt`.
 4. **Disque** : partie `menage` ; journald à 256M.
 5. **Source des UUID** : les **métadonnées d'AG2** (lecture root, nommée dans la décision).
 6. **Format de `ameesh hosts`** : relevé au premier passage à blanc, pour information seulement (plus utilisé par E15).
+7 bis. **Garde hook** (#242606, #242618) : absence de hook jusqu'à `activer`, carte exigée = tête de la PR home de garde fusionnée (`SHA_GARDE_9721`, STOP s'il n'est pas fourni) ; E15 à `pre-activer` ; hook remis en dernier geste (§ 3, 9 bis) et retiré de nouveau si l'activation est défaite (§ 5, 1).
 7. **Mot de passe `vm_probe`** partagé par AG1, AG2 et AG3 : accepté. À noter dans la carte canon `hotes/ameesh-agents-2.md` par une PR canon séparée, pas dans ce lot de dossier.
 8. **Sonde** : la méthode E11 est validée.
 
@@ -229,4 +236,4 @@ Voir `QUESTION-OWNER.txt`.
 - **B2** : le reçu `pre-activer.ok` est **invalidé au début** de chaque `pre-activer`, et n'est écrit que si tout est prouvé. Il est **lié** à la sonde, aux sha256 de `entree.json`, de la cible posée et de la cible rendue, de `enrollment.json`, et à la tête du canon, avec l'horodatage et la liste des contrôles vérifiés. `activer` (root) appelle `verifier-recu` sous agent **au moment du geste**. Cette partie recontrôle la liaison, l'âge (15 min au plus) et les **conditions volatiles** (relève, CI de paquet, créneau). Tout échec **invalide** le reçu et rien n'est inscrit.
 - **Préflight gh (v3, note impl-03)** : sous agent, dans `pre-activer` et `verifier-recu`, `command -v gh` puis `gh auth status`. Un échec est un STOP clair (CI de paquet non vérifiable).
 - **B3** : « hors CI de paquet » est une **preuve positive** par `gh run list -R manaty/ameesh --status S`, pour les 5 états non terminés (queued, in_progress, waiting, requested, pending). On exige zéro run du workflow `paquet` et zéro run d'une branche `integration/paquet-*`. Une erreur gh ou une sortie non JSON est un STOP. C'est la source de vérité des runs (celle que lit `ameesh notify`) ; l'heure seule ne prouve rien.
-- **Simulateur** `sim-activation.sh` (faux ssh, gh et tests, canon et inscription jetables, aucun accès réseau) : **43 cas conformes**, soit 6 positifs (P0 à P5) et 37 négatifs (N1 à N37, dont gh introuvable, gh non authentifié avant et au moment du geste, et la garde hook : carte avec hook avant `activer`, canon non synchronisé, hook remis avant le geste, carte sans hook après `activer`, `verifier-hook` sans inscription), qui couvrent B1, B2, B3 et E15.
+- **Simulateur** `sim-activation.sh` (faux ssh, gh et tests, canon et inscription jetables, aucun accès réseau) : **51 cas conformes**, soit 6 positifs (P0 à P5), 41 négatifs (N1 à N41, dont git fetch en échec et suivi distant en retard, dont SHA de la PR de garde absent ou hors du canon, dont gh introuvable, gh non authentifié avant et au moment du geste, et la garde hook : carte avec hook avant `activer`, canon non synchronisé, hook remis avant le geste, carte sans hook après `activer`, `verifier-hook` sans inscription) et 4 cas de retour (R1 à R4 : hook encore présent, fetch en échec, SHA de retrait non fourni = STOP **sans désinscription** ; carte sans hook vérifiée = la garde passe), qui couvrent B1, B2, B3 et E15.

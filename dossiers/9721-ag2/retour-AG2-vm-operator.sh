@@ -1,6 +1,6 @@
 #!/bin/bash
 # #9721 — retour arrière de la pose AG2 (miroir de pose-AG2-vm-operator.sh ; repris du retour AG1 #8554 v3.19).
-# Ordre : inscription (activer) d'abord si elle a eu lieu, puis BG, puis hub-pg-hba (si H6 posé) AVANT ag2 — la preuve par
+# Ordre : inscription (activer : retrait du hook par PR home fusionnée et VÉRIFIÉ, puis désinscription) d'abord si elle a eu lieu, puis BG, puis hub-pg-hba (si H6 posé) AVANT ag2 — la preuve par
 # refus réel de vm_probe exige le passfile d'AG2 encore en place (modèle AG1 v3.19 § 5 « 1 bis ») —, puis ag2, et hub-ag2 en dernier.
 # Le rôle DB vm_probe N'EST PAS touché (il sert AG1 et AG3) : seul le passfile d'AG2 est détruit.
 # Pièces PARTAGÉES avec AG1, jamais retirées ici : clé hub_vm-veille et known_hosts_hub (BG), compte vm-veille,
@@ -11,7 +11,7 @@
 #   ./retour-AG2-vm-operator.sh [--dry-run|--apply] ag2 <TS AG2>          # agent@BG -> root@AG2
 #   HUB_SSH='<route root hub>' ./retour-AG2-vm-operator.sh [--dry-run|--apply] hub-ag2 <TS HUB>     # root hub
 set -euo pipefail
-AG2=78.232.60.1; E=/etc/ameesh-vm-adapter; L=vm-operator
+AG2=78.232.60.1; E=${ADAPTER_ETC:-/etc/ameesh-vm-adapter}; L=vm-operator   # ADAPTER_ETC : simulateur seulement
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
 PARTIE=${1:?partie activer|bg|ag2|hub-ag2|hub-pg-hba}; TS=${2:?TS de la pose (reçus)}
@@ -91,8 +91,15 @@ EOS
   R <<<'true' && echo "root@AG2 OK après retour" || echo "ALERTE : root@AG2 KO après reload (session tenue PID $HOLD)"
   kill "$HOLD" 2>/dev/null || true
   ;;
-activer)  # ROOT BG : retire targets[ameesh-agents-2] de l'inscription (AG2 doit être ALLUMÉ et non drainé : sinon STOP,
-          # on ne désinscrit pas une VM arrêtée — la réveiller d'abord par l'adaptateur).
+activer)  # ROOT BG : retire targets[ameesh-agents-2] de l'inscription. v4.1 (cx2 #242626 B1) : ORDRE INVERSE DE LA POSE —
+          # 1) une PR home RE-retire lifecycle_hook de la carte d'AG2 et est fusionnée ; 2) la carte du canon EFFECTIF
+          #    (fetch + HEAD = origin/main + SHA_GARDE_9721 = fusion de cette PR) est vérifiée SANS hook ; 3) seulement alors,
+          #    désinscription. PR non fusionnée, canon pas à jour, fetch KO = STOP SANS désinscrire (AG2 reste inscrit et outillé).
+          # AG2 doit aussi être ALLUMÉ (on ne désinscrit pas une VM arrêtée — la réveiller d'abord par l'adaptateur).
+  python3 -I -c "import json,sys; sys.exit(0 if 'ameesh-agents-2' in json.load(open('$E/enrollment.json'))['targets'] else 1)" || { echo "AG2 non inscrit : rien à faire"; exit 0; }
+  G="$(dirname "$0")/pose-AG2-vm-operator.sh"
+  if [ "$(id -u)" = 0 ]; then runuser -u agent -- env SHA_GARDE_9721="${SHA_GARDE_9721:-}" HOME=/home/agent "$G" garde-hook; else "$G" garde-hook; fi \
+    || { echo "STOP (rc 3) : la carte d'AG2 porte encore le hook (ou canon non vérifiable) : PR home de retrait à fusionner, canon à synchroniser, SHA_GARDE_9721 = sa fusion ; AUCUNE désinscription" >&2; exit 3; }
   [ "$(id -u)" = 0 ] || stop "root BG requis"
   python3 -I -c "import json,sys; sys.exit(0 if 'ameesh-agents-2' in json.load(open('$E/enrollment.json'))['targets'] else 1)" || { echo "AG2 non inscrit : rien à faire"; exit 0; }
   ssh -F none -o BatchMode=yes -o ConnectTimeout=8 "root@$AG2" true || stop "AG2 injoignable : ne pas désinscrire une VM arrêtée"
@@ -108,10 +115,7 @@ with os.fdopen(fd, 'w') as o: json.dump(live, o, indent=2, ensure_ascii=False); 
 st = os.stat(f); os.chown(tmp, st.st_uid, st.st_gid); os.chmod(tmp, 0o600); os.replace(tmp, f)
 print('targets =', sorted(live['targets']))
 PY2
-  # v4 (#242606) : l'activation défaite, la carte d'AG2 doit redevenir SANS lifecycle_hook (garde) : PR home retirant la
-  # seule ligne `  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"` ; vérification après fusion :
-  echo "SUITE (#242606) : PR home retirant lifecycle_hook de hotes/ameesh-agents-2.md ; puis pose-AG2-vm-operator.sh garde-hook (rc 0 attendu)"
-  runuser -u agent -- env HOME=/home/agent "$(dirname "$0")/pose-AG2-vm-operator.sh" garde-hook || echo "ÉCART (attendu tant que la PR home n'est pas fusionnée) : carte encore avec hook"
+  echo "AG2 désinscrit APRÈS la garde vérifiée (carte sans hook au canon effectif)"
   ;;
 hub-ag2)  # root hub : remet l'enveloppeur, le répartiteur et le sudoers d'AVANT l'extension (AG1 seul), depuis les reçus.
   [ -n "${HUB_SSH:-}" ] || stop "HUB_SSH requis"

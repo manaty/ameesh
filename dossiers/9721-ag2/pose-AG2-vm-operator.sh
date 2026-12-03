@@ -24,14 +24,16 @@
 #   ./pose-AG2-vm-operator.sh [--dry-run|--apply] cle             # agent@BG : paire dédiée ag2_vm-operator
 #   PROBE=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] ag2     # agent@BG -> root@AG2 (gestes root AG2)
 #   ./pose-AG2-vm-operator.sh [--dry-run|--apply] passfile-de-ag3 <TS>  # root AG3 -> root AG2, flux sans disque BG
-#   sudo PROBE=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] bg # ROOT sur BG (clé, known_hosts, cible)
+#   sudo PROBE=… SHA_GARDE_9721=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] bg # ROOT sur BG (clé, known_hosts, cible)
 #   HUB_SSH='<route root hub>' ./pose-AG2-vm-operator.sh [--dry-run|--apply] releve-hub   # lecture seule hub
 #   HUB_SSH='<route root hub>' SHA_8557=<sha> ./pose-AG2-vm-operator.sh [--dry-run|--apply] hub-ag2   # extension de l'enveloppeur
-#   HUB_SSH='<route root hub>' ./pose-AG2-vm-operator.sh [--dry-run|--apply] hub-pg-hba   # SEULEMENT si /24 absente
+#   HUB_SSH='<route root hub>' ./pose-AG2-vm-operator.sh [--dry-run|--apply] hub-pg-hba   # seulement si la règle effective n'est pas SCRAM, ou est absente
 #   PROBE=… HUB_SSH=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] pre-activer  # agent : conditions (relève des rôles, tests) → reçu 15 min
 #   PROBE=… ./pose-AG2-vm-operator.sh verifier-recu                # agent : liaison du reçu + conditions volatiles (appelé par activer)
+#   SHA_GARDE_9721=<sha de fusion de la PR home de garde> est requis par toute partie qui lit la carte (garde-hook, ag2, bg,
+#   hub-ag2, pre-activer, verifier-recu, verifier-hook)
 #   ./pose-AG2-vm-operator.sh verifier-hook                        # agent : après activer, la carte porte de nouveau le hook (PR home)
-#   sudo PROBE=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] activer   # ROOT BG : fusion dans enrollment.json (feu)
+#   sudo PROBE=… SHA_GARDE_9721=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] activer   # ROOT BG : fusion dans enrollment.json (feu)
 # Puis : tests-AG2-vm-operator.sh. Retour : retour-AG2-vm-operator.sh.
 # Hérité de #8554 v3.x (relectures cx2/impl-03) : set -E + trap ERR (v3.8/v3.9) ; arguments ssh par « set -- » %q (v3.12) ;
 # journald Storage=auto + /var/log/journal = persistant (v3.8) ; Match all terminal admis (v3.7) ; H6 par règle pg_hba
@@ -48,7 +50,7 @@ OPDIR=${OPDIR_9721:-/home/agent/.local/state/ameesh/operators/9721-ag2}   # entr
 # v1.1 (avis cx2 #242561) : surcharges réservées au simulateur sim-activation.sh (jamais au réel) : OPDIR_9721, ADAPTER_ETC,
 # CANON_9721, CANON_MIN_9721, TESTS_9721, GH_9721, SIM_HHMM. Au réel elles sont absentes et les valeurs par défaut s'appliquent.
 CANON=${CANON_9721:-/home/agent/canon}; CANON_MIN=${CANON_MIN_9721:-56d114f}   # canon BG : présent, lisible, ⊇ #344
-TESTS=${TESTS_9721:-$ICI/tests-AG2-vm-operator.sh}; GH=${GH_9721:-gh}   # GH_9721 : simulateur seulement; AG1=78.232.56.22   # AG1 : autre candidat des rôles élus (runner du rôle lu en root, lecture)
+TESTS=${TESTS_9721:-$ICI/tests-AG2-vm-operator.sh}; GH=${GH_9721:-gh}   # GH_9721 : simulateur seulement
 M=4a3e9dac52202af1c1b79f923ee86eda1958bc6d
 SRC=/home/agent/development/manaty/ameesh
 CLE_DIR=/home/agent/.config/ameesh-vm-adapter/9721-cle; CLE=$CLE_DIR/ag2_vm-operator
@@ -125,11 +127,23 @@ cible_rendue() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]));
 # automatique) d'AG2 n'envoie de demande à l'adaptateur pendant la pose. Lecture du canon SYNCHRONISÉ : HEAD = origin/main
 # lue (sinon écart), puis présence de la ligne exacte de 56d114f. carte_hook rend « avec », « sans », ou échoue.
 HOOK_LIGNE='  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"'
+# v4.1 (impl-03 #242618, mesh-design #242625) : la carte exigée est celle de la PR manaty/home de GARDE (#349, dev5, tête
+# c6da0e77, retrait du hook), une fois fusionnée : SHA_GARDE_9721 = SHA de fusion de #349 (inconnu à la rédaction), fourni
+# par l'exécutant. Au retour, SHA_GARDE_9721 = SHA de fusion de la PR home qui RE-retire le hook. Absent ou mal
+# formé = STOP explicite ; le canon synchronisé doit le contenir (merge-base), et la carte y être SANS hook.
+SHA_GARDE=${SHA_GARDE_9721:-}
 carte_hook() {
   local h o
+  [[ $SHA_GARDE =~ ^[0-9a-f]{7,40}$ ]] || { echo "   ÉCART : SHA_GARDE_9721 (SHA de fusion de la PR home de garde) non fourni : STOP" >&2; return 1; }
+  # v4.1 (cx2 #242626 B2) : HEAD = origin/main en local ne prouve pas que le suivi distant est à jour : on relit d'abord le
+  # distant (`git fetch origin main`, lecture : seules les références de suivi bougent). Échec = STOP.
+  timeout 60 git -C "$CANON" fetch -q origin main 2>/dev/null || { echo "   ÉCART : git fetch origin main en échec sur $CANON : STOP" >&2; return 1; }
   h=$(git -C "$CANON" rev-parse -q --verify HEAD 2>/dev/null) && o=$(git -C "$CANON" rev-parse -q --verify origin/main 2>/dev/null) \
     || { echo "   ÉCART : canon $CANON : HEAD ou origin/main illisible" >&2; return 1; }
-  [ "$h" = "$o" ] || { echo "   ÉCART : canon non synchronisé (HEAD ${h:0:9} ≠ origin/main ${o:0:9})" >&2; return 1; }
+  [ "$h" = "$o" ] || { echo "   ÉCART : canon non synchronisé après fetch (HEAD ${h:0:9} ≠ origin/main ${o:0:9}) : canon sync d'abord" >&2; return 1; }
+  git -C "$CANON" merge-base --is-ancestor "$SHA_GARDE" "$o" 2>/dev/null || { echo "   ÉCART : le canon synchronisé ne contient pas la PR de garde ($SHA_GARDE)" >&2; return 1; }
+  ! git -C "$CANON" show "$SHA_GARDE:hotes/ameesh-agents-2.md" 2>/dev/null | grep -qE '^[[:space:]]*lifecycle_hook[[:space:]]*:' \
+    || { echo "   ÉCART : à $SHA_GARDE, la carte porte encore lifecycle_hook : ce n'est pas la PR de garde" >&2; return 1; }
   local f; f=$(git -C "$CANON" show "$o:hotes/ameesh-agents-2.md" 2>/dev/null) || { echo "   ÉCART : carte hotes/ameesh-agents-2.md illisible à origin/main" >&2; return 1; }
   if grep -qxF -- "$HOOK_LIGNE" <<<"$f"; then echo avec
   elif grep -qE '^[[:space:]]*lifecycle_hook[[:space:]]*:' <<<"$f"; then echo "   ÉCART : lifecycle_hook présent sous une autre forme que la ligne de 56d114f" >&2; return 1
@@ -560,7 +574,7 @@ echo "passfile posé sur AG2 pour $DB_HOST:$DB_PORT (valeur jamais affichée ni 
 ;;
 bg)       # ROOT sur BG, temps 1 (B1-B3 partie AG2) — v3.11 : partie annoncée depuis v1 mais jamais écrite (constat jour J).
 # v4 : garde hook lue sous agent (le canon appartient à agent ; git refuse un dépôt d'un autre propriétaire sous root).
-[ "$(id -u)" = 0 ] && { runuser -u agent -- env HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" garde-hook || stop "garde hook (#242606) : carte d'AG2 avec lifecycle_hook"; }
+[ "$(id -u)" = 0 ] && { runuser -u agent -- env SHA_GARDE_9721="${SHA_GARDE_9721:-}" HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" garde-hook || stop "garde hook (#242606) : carte d'AG2 avec lifecycle_hook"; }
 # Pose la clé ag2, known_hosts_ag2 et la cible (sonde = $PROBE). #9721 : la partie hub de BG (clé vm-veille, known_hosts_hub)
 # EXISTE déjà (bg-hub de #8554) et sert aussi AG2 : elle n'est ni reposée ni modifiée ; son absence = STOP.
 # Reçus /root/ameesh-operator-9721-BG-$TS (enrollment.sha256), attendus par retour-AG2-vm-operator.sh bg <TS>.
@@ -840,7 +854,7 @@ activer)  # ROOT BG, AU FEU (mesh-design) et sous décision : fusion de targets[
 [ "$(id -u)" = 0 ] || stop "partie activer : root BG"
 R=$OPDIR/pre-activer.ok
 # B2 : liaison du reçu ET préconditions volatiles recontrôlées AU MOMENT DU GESTE, sous agent (clés ssh, gh) ; échec = reçu invalidé.
-runuser -u agent -- env PROBE="$PROBE" HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" verifier-recu || stop "verifier-recu refusé : rien inscrit"
+runuser -u agent -- env SHA_GARDE_9721="${SHA_GARDE_9721:-}" PROBE="$PROBE" HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" verifier-recu || stop "verifier-recu refusé : rien inscrit"
 python3 -I -c "import json,sys; e=json.load(open('$E/enrollment.json')); sys.exit(0 if 'ameesh-agents-2' not in e['targets'] else 1)" || stop "AG2 déjà inscrit"
 [ $APPLY = 1 ] || { echo "(à blanc) fusionnerait $OPDIR/entree.json (sonde $PROBE) dans $E/enrollment.json, avec sauvegarde"; exit 0; }
 TS=$(date -u +%Y%m%dT%H%M%SZ); cp -p "$E/enrollment.json" "$E/enrollment.json.avant-9721-$TS"
@@ -861,8 +875,8 @@ rm -f "$R"; echo "AG2 ACTIVÉE à $(date -u +%FT%TZ) (sauvegarde enrollment.json
 # v4 (#242606) : DERNIER geste = remettre le hook, par une PR home (pas par ce script) qui rétablit dans
 # hotes/ameesh-agents-2.md, sous `policy:`, exactement la ligne de 56d114f :
 #   lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"
-echo "DERNIER GESTE (#242606) : PR home remettant dans hotes/ameesh-agents-2.md la ligne « ${HOOK_LIGNE# } » (identique à 56d114f), au feu de mesh-design ; puis, canon synchronisé : $0 verifier-hook"
-runuser -u agent -- env HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" verifier-hook || echo "ÉCART (attendu tant que la PR home n'est pas fusionnée) : relancer verifier-hook après la fusion"
+echo "DERNIER GESTE (#242606, #242625) : PR home remettant dans hotes/ameesh-agents-2.md, JUSTE APRÈS « runs_interface: none », la ligne exacte « $HOOK_LIGNE » (identique à 56d114f), au feu de mesh-design ; puis, canon synchronisé : $0 verifier-hook"
+runuser -u agent -- env SHA_GARDE_9721="${SHA_GARDE_9721:-}" HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" verifier-hook || echo "ÉCART (attendu tant que la PR home n'est pas fusionnée) : relancer verifier-hook après la fusion"
 ;;
 # ---------------------------------------------------------------------------------------------------
 garde-hook)   # agent@BG, LECTURE (#242606) : rc 0 seulement si la carte d'AG2 est SANS lifecycle_hook (canon synchronisé).

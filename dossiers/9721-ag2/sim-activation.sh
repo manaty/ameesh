@@ -1,5 +1,5 @@
 #!/bin/bash
-# #9721 v4 — simulation de pre-activer / verifier-recu (avis cx2 #242561 B1-B3, mesh-design #242566 (3)) :
+# #9721 v4.1 — simulation (retour compris) de pre-activer / verifier-recu (avis cx2 #242561 B1-B3, mesh-design #242566 (3)) :
 # faux ssh (AG2 : `ameesh role status --json`), faux gh (runs de CI), faux tests-AG2, canon git jetable, inscription
 # et OPDIR jetables. AUCUN accès réseau, aucun fichier réel lu ni écrit (surcharges OPDIR_9721, ADAPTER_ETC,
 # CANON_9721, CANON_MIN_9721, TESTS_9721, SIM_HHMM réservées à ce simulateur).
@@ -43,7 +43,9 @@ canon() { rm -rf "$T/canon"; mkdir -p "$T/canon/agents"; git -C "$T/canon" init 
   mkdir -p "$T/canon/hotes"; { echo '---'; echo 'policy:'; echo '  runs_interface: none'
     [ "${HOOK:-}" = 1 ] && echo '  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"'; echo 'capacity: burst'; echo '---'; } > "$T/canon/hotes/ameesh-agents-2.md"
   git -C "$T/canon" add -A; git -C "$T/canon" -c user.name=sim -c user.email=sim@sim.invalid commit -qm sim
-  git -C "$T/canon" update-ref refs/remotes/origin/main HEAD
+  rm -rf "$T/origin.git"; git init -q --bare "$T/origin.git"; git -C "$T/canon" remote add origin "$T/origin.git"
+  git -C "$T/canon" push -q origin HEAD:main; git -C "$T/canon" fetch -q origin main
+  export SHA_GARDE_9721=$(git -C "$T/canon" rev-parse HEAD)
   export CANON_9721="$T/canon" CANON_MIN_9721=$(git -C "$T/canon" rev-parse HEAD); }
 etat() { local cibles='"ameesh-agents-1": {}, "ameesh-agents-3": {}'; [ $# -gt 0 ] && cibles=$1
   canon; printf '{"enabled": true, "targets": {%s}}\n' "$cibles" > "$T/etc/enrollment.json"
@@ -107,9 +109,28 @@ NOTE "== v4 : garde hook (décision mesh-design #242606)"
 etat; HOOK=1 canon; cas "N33 carte AVEC lifecycle_hook avant activer : STOP" 3 non --
 etat; echo x > "$T/canon/x"; git -C "$T/canon" add -A; git -C "$T/canon" -c user.name=sim -c user.email=sim@sim.invalid commit -qm avance; cas "N34 canon non synchronisé (HEAD ≠ origin/main) : STOP" 3 non --
 recu; HOOK=1 canon; verif "N35 hook remis AVANT le geste (verifier-recu) : STOP" 2 non --
+etat; cas "N38 SHA de fusion de la PR de garde non fourni : STOP" 3 non -- SHA_GARDE_9721=
+etat; cas "N39 SHA de garde absent du canon synchronisé : STOP" 3 non -- SHA_GARDE_9721=0123456789abcdef0123456789abcdef01234567
+etat; git -C "$T/canon" remote set-url origin "$T/nulle-part.git"; cas "N40 git fetch origin main en échec : STOP" 3 non --
+etat; rm -rf "$T/autre"; git clone -q -b main "$T/origin.git" "$T/autre" 2>/dev/null; echo y > "$T/autre/y"; git -C "$T/autre" add -A
+  git -C "$T/autre" -c user.name=sim -c user.email=sim@sim.invalid commit -qm distant; git -C "$T/autre" push -q origin HEAD:main
+  cas "N41 suivi distant en retard (origin/main avancé, HEAD local non synchronisé) : STOP" 3 non --
 hook() { local t=$1 want=$2; shift 2; [ "$1" = -- ] && shift; out=$(env "$@" bash "$POSE" verifier-hook 2>&1); rc=$?
   [ "$rc" = "$want" ] && echo "OK   $t (rc=$rc)" || { echo "KO   $t : attendu rc=$want, obtenu rc=$rc"; echo "$out" | tail -3 | sed 's/^/       /'; KO=$((KO+1)); }; }
 etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; hook "N36 carte SANS hook après activer : écart" 4 --
-etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; HOOK=1 canon; hook "P5 carte avec la ligne de 56d114f après activer" 0 --
+# PR de remise APRÈS la PR de garde : SHA_GARDE = commit sans hook, puis un commit qui remet la ligne, synchronisé.
+remettre_hook() { sed -i 's/^  runs_interface: none$/&\n  lifecycle_hook: "@ameesh-python -m ameesh.vm_adapter request"/' "$T/canon/hotes/ameesh-agents-2.md"
+  git -C "$T/canon" -c user.name=sim -c user.email=sim@sim.invalid commit -qam remise; git -C "$T/canon" push -q origin HEAD:main; }
+etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; remettre_hook; hook "P5 PR de garde puis PR de remise (ligne de 56d114f) après activer" 0 --
 etat; HOOK=1 canon; hook "N37 verifier-hook alors qu'AG2 n'est pas inscrit : écart" 4 --
-[ -n "${GARDER:-}" ] && exit 0; rm -rf "$T"; [ $KO = 0 ] && echo "SIMULATION : tous les cas conformes" || { echo "SIMULATION : $KO ÉCART(S)"; exit 1; }
+[ -n "${GARDER:-}" ] && exit 0; NOTE "== retour : hook RE-retiré et vérifié AVANT toute désinscription (cx2 #242626 B1)"
+RET="$ICI/retour-AG2-vm-operator.sh"
+ret() { local t=$1 want=$2; shift 2; [ "$1" = -- ] && shift; local avant; avant=$(sha256sum < "$T/etc/enrollment.json")
+  out=$(env "$@" bash "$RET" --apply activer 20261203T000000Z 2>&1); rc=$?
+  [ "$(sha256sum < "$T/etc/enrollment.json")" = "$avant" ] && inch=inchangée || inch=MODIFIÉE
+  if [ "$rc" = "$want" ] && [ $inch = inchangée ]; then echo "OK   $t (rc=$rc, inscription $inch)"; else echo "KO   $t : attendu rc=$want inscription inchangée, obtenu rc=$rc $inch"; echo "$out" | tail -3 | sed 's/^/       /'; KO=$((KO+1)); fi; }
+etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; remettre_hook; ret "R1 hook encore présent (PR de retrait non fusionnée) : STOP sans désinscription" 3 --
+etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; remettre_hook; git -C "$T/canon" remote set-url origin "$T/nulle-part.git"; ret "R2 fetch en échec au retour : STOP sans désinscription" 3 --
+etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; ret "R3 SHA de la PR de retrait non fourni : STOP sans désinscription" 3 -- SHA_GARDE_9721=
+etat '"ameesh-agents-1": {}, "ameesh-agents-2": {}, "ameesh-agents-3": {}'; ret "R4 carte sans hook vérifiée : la garde passe, la suite exige root BG (rc 2 ici)" 2 --
+rm -rf "$T"; [ $KO = 0 ] && echo "SIMULATION : tous les cas conformes" || { echo "SIMULATION : $KO ÉCART(S)"; exit 1; }
