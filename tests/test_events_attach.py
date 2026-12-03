@@ -310,7 +310,7 @@ class AttachTest(_AgentFixture):
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(registry, "renew",
                                   side_effect=db_mod.DbError("panne SQL")), \
-                mock.patch("ameesh.runner.log", side_effect=puits):
+                mock.patch.object(runner_mod._journal, "_emit", side_effect=lambda message, sink: puits(message)):
             debut = time.monotonic()
             thread = threading.Thread(target=lance, daemon=True)
             try:
