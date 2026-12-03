@@ -164,10 +164,26 @@ class JournalTest(unittest.TestCase):
         self.assertNotIn('detail', data)
         # A2 moves `since` forward: the same episode, nothing new
         self.assertEqual(self.run_pass(state, [idle_alert('vm', since=160.0)]), [])
-        events = self.run_pass(state, [], now=4600.0)
+        self.assertEqual(self.run_pass(state, [], now=4600.0), [])
+        events = self.run_pass(state, [], now=4600.0 + host_capacity_alerts.EPISODE_GAP_S)
         self.assertEqual(events[0][0], 'alert.resolved')
-        self.assertEqual(events[0][2]['raised_ts'], 1000.0)
+        self.assertEqual((events[0][2]['raised_ts'], events[0][2]['absent_ts']),
+                         (1000.0, 4600.0))
         self.assertEqual(state, {})
+
+    def test_short_absence_keeps_the_episode(self):
+        # #9704: AG3 on 02/12 21:03-21:08Z, present, absent, present one
+        # minute apart: one raised, no resolved, the absence cleared.
+        state = {}
+        events = self.run_pass(state, [idle_alert('vm')], now=1000.0)
+        events += self.run_pass(state, [], now=1060.0)
+        events += self.run_pass(state, [idle_alert('vm')], now=1120.0)
+        self.assertEqual([e[0] for e in events], ['alert.raised'])
+        self.assertNotIn('absent_since', state['host_idle_reserved:vm'])
+        self.assertEqual(self.run_pass(state, [], now=1180.0), [])
+        self.assertEqual(self.run_pass(state, [], now=1180.0 + 899.0), [])
+        self.assertEqual(self.run_pass(state, [], now=1180.0 + 900.0)[0][0],
+                         'alert.resolved')
 
     def test_oversized_baseline_and_types_already_journaled(self):
         alert = {'type': 'baseline_oversized', 'hosts': ['b', 'a', 'c'], 'since': 5.0,
@@ -204,8 +220,9 @@ class JournalTest(unittest.TestCase):
         self.assertEqual((kind, obj), ('alert.raised', 'alert:host_idle_reserved'))
         self.assertEqual(record.call_args.kwargs['host'], 'vm')
         self.assertIn('host_idle_reserved:vm', fake.state['capacity_journal'])
+        notify.Notifier._journal_capacity(fake, object(), [], 20.0)  # absence starts
         with mock.patch('ameesh.events.record', side_effect=RuntimeError):
-            notify.Notifier._journal_capacity(fake, object(), [], 20.0)
+            notify.Notifier._journal_capacity(fake, object(), [], 2000.0)
         self.assertIn('not recorded', logs[-1])
         fake.dry_run = True
         with mock.patch('ameesh.events.record') as record:
