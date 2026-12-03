@@ -471,9 +471,13 @@ def run_probe(argv, timeout, *, pending=False):
 
 
 def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, target,
-             ci=None, prevalidation=None, startable=()):
+             ci=None, prevalidation=None, startable=(), due=None):
     """Only necessary capacity: immediate work, scheduled wake, CI queue,
-    a due prevalidation (#8537), or a startable unassigned lot (#8419)."""
+    a due prevalidation (#8537), or a startable unassigned lot (#8419).
+
+    `due` is the per-agent due-lot map of `host_release.author_due_lots`
+    (#9718): the same reading that let the drain through decides the return,
+    so a lot waiting on someone else cannot cancel the drain."""
     if host in holds:
         return False
     # #8031: a job the measured CI queue holds on labels this host's runners
@@ -493,7 +497,7 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     # declared admission, as every other reader already treats it.
     known = {h for a in listing for h in (a.get('admitted_hosts') or ())}
     if host_release.return_targets(control, listing, controls, known_hosts=known,
-                                   holds=holds, startable=startable):
+                                   holds=holds, startable=startable, due=due):
         return True
     available = host_release._open_hosts(controls, known, holds)
     eligible = {a['name'] for a in listing
@@ -759,7 +763,7 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *, re
             if elected_wake_target(role, status['candidates'], lots, policy['targets'], holds,
                                    now=now, horizon=policy['wake_delay_s'], stalled=stalled,
                                    open_hosts=open_hosts, release_due=release_due) == host:
-                q.return_intent(host)
+                q.return_intent(host, reason='elected role wake: %s' % role['name'])
                 q.request(host, control['generation'], control['release_epoch'], 'busy')
                 scheduled = next((lot for lot in lots if lot.get('assignee') == role['name']
                                   and lot.get('state') not in host_idle.DONE
@@ -1128,9 +1132,13 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
         # canon gives its project, at the same rank as the CI queue.
         prevalidation = host_release.prevalidation_wake_evidence(
             cfg, tx, host, now=now)
+        # #9718: the same per-lot due map as the drain guard, so a lot waiting
+        # on someone else does not cancel the drain at the first tick.
+        author_due = host_release.due_map(store, listing, host)
         due = wake_due(host, control, listing, lots, controls, holds, now=now,
                        horizon=delay, target=target, ci=ci,
-                       prevalidation=prevalidation, startable=startable)
+                       prevalidation=prevalidation, startable=startable,
+                       due=author_due)
         if due or control.get('return_requested_ts') is not None or control['mode'] == 'returning':
             deadline = control.get('return_ts')
             deadline_only = (due and isinstance(deadline, (float, int))
@@ -1139,12 +1147,19 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                                               lots, controls, holds, now=now,
                                               horizon=delay, target=target, ci=ci,
                                               prevalidation=prevalidation,
-                                              startable=startable))
+                                              startable=startable,
+                                              due=author_due))
             if deadline_only:
                 for row in q.pending_all(host):
                     if row['state'] == 'idle-drained' and current(control, row):
                         q.finish(row, 'obsolete', 'return deadline within wake horizon')
-            q.return_intent(host)
+            if due:
+                reason = 'work due on the drained host'
+            elif control.get('return_requested_ts') is not None:
+                reason = 'return already requested'
+            else:
+                reason = 'return in progress'
+            q.return_intent(host, reason=reason)
             q.request(host, control['generation'], control['release_epoch'], 'busy')
         pending = q.pending(host)
         if not pending:
