@@ -144,15 +144,21 @@ def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
              mcp: Iterable[str], mcp_tools: Mapping[str, list[str]]) -> dict:
     """The private settings document that applies the read-only policy."""
     known = dict(block.connectors_known)
+    named = dict(block.connectors_named)
     mcp = list(mcp)
     allowed = [{'serverName': name} for name in mcp]
     for name in connectors:
-        if name not in known:
+        if name in known:
+            allowed.append({'serverUrl': known[name]})
+        elif name in named:
+            # #9732: Claude in Chrome is a built-in stdio server, admitted by
+            # exact name.
+            allowed.append({'serverName': named[name]})
+        else:
             raise spawn.SpawnToolsError(
                 'avatar-connector-unknown',
                 'harness %r does not know connector %r (known: %s)'
-                % (block.harness, name, ', '.join(sorted(known)) or 'none'))
-        allowed.append({'serverUrl': known[name]})
+                % (block.harness, name, ', '.join(sorted({**known, **named})) or 'none'))
     # Exact tools are allowed by name; a journal-mode `mcp:` server without an
     # exact list keeps the historical prefix (its whole tool set).
     exact = []
@@ -205,6 +211,10 @@ def apply(block: spawn.Support, connectors: Mapping[str, list[str]],
         # Exact mcp: read tools do not need the connector transport: keep the
         # strict flag that already excludes every other server.
         out = list(args)
+    extra = dict(block.connectors_args)
+    for name in connectors:
+        # #9732: e.g. `--chrome` loads Claude in Chrome for this session only.
+        out += [value for value in extra.get(name, ()) if value not in out]
     out += [value.format(path=path) for value in block.connectors_flag]
     return path, out
 

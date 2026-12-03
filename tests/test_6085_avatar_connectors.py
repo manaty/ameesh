@@ -174,7 +174,7 @@ class ConnectorPolicyTest(unittest.TestCase):
         self.refused('avatar-connector-conflict')
 
     def test_unknown_or_malformed_connector_is_refused(self):
-        self.card.fiche.data['tools'] = ['connector:claude_ai_Notion', 'mcp__claude_ai_Notion__search']
+        self.card.fiche.data['tools'] = ['connector:claude_ai_Unknown', 'mcp__claude_ai_Unknown__search']
         self.refused('avatar-connector-unknown')
         for value in ('connector:', 'connector:claude.ai Slack'):
             self.card.fiche.data['tools'] = [value]
@@ -234,6 +234,61 @@ class DescriptorTest(unittest.TestCase):
         self.assertIn(('claude_ai_Gmail', 'https://gmailmcp.googleapis.com/*'), block.connectors_known)
         raw = harnesses.get('claude').ameesh['spawn']
         self.assertEqual(harnesses._check_spawn(raw, 'claude.json'), [])
+
+    def test_claude_descriptor_declares_owner_connectors_9732(self):
+        block = spawn.support('claude')
+        for name, url in (('claude_ai_Notion', 'https://mcp.notion.com/*'),
+                          ('claude_ai_Figma', 'https://mcp.figma.com/*'),
+                          ('claude_ai_Microsoft_365', 'https://microsoft365.mcp.claude.com/*'),
+                          ('claude_ai_Claude_Docs', 'https://api.anthropic.com/v1/pages/mcp')):
+            self.assertIn((name, url), block.connectors_known)
+        self.assertEqual(block.connectors_named, (('claude-in-chrome', 'claude-in-chrome'),))
+        self.assertEqual(block.connectors_args, (('claude-in-chrome', ('--chrome',)),))
+
+    def test_named_connector_and_chrome_flag_9732(self):
+        block = spawn.support('claude')
+        chrome = ['mcp__claude-in-chrome__read_page']
+        docs = ['mcp__claude_ai_Claude_Docs__search']
+        document = avatar_connectors.settings(
+            block, {'claude-in-chrome': chrome, 'claude_ai_Claude_Docs': docs,
+                    'claude_ai_Notion': ['mcp__claude_ai_Notion__search']}, [], {})
+        self.assertEqual(document['allowedMcpServers'], [
+            {'serverName': 'claude-in-chrome'},
+            {'serverUrl': 'https://api.anthropic.com/v1/pages/mcp'},
+            {'serverUrl': 'https://mcp.notion.com/*'}])
+        # #9743: every serverName must pass Claude's allowedMcpServers schema
+        everything = avatar_connectors.settings(
+            block, {name: ['mcp__%s__x' % name] for name, _ in
+                    block.connectors_known + block.connectors_named}, [], {})
+        for entry in everything['allowedMcpServers']:
+            self.assertTrue(harnesses.SERVER_NAME.fullmatch(entry.get('serverName', 'url')), entry)
+        matcher = re.compile(document['hooks']['PreToolUse'][0]['matcher'])
+        self.assertIsNone(matcher.search('mcp__claude-in-chrome__read_page'))
+        self.assertIsNotNone(matcher.search('mcp__claude-in-chrome__javascript_tool'))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, args = avatar_connectors.apply(block, {'claude-in-chrome': chrome}, [], {}, tmp,
+                                              ['--mcp-config', 'x', '--strict-mcp-config'])
+            self.assertIn('--chrome', args)
+            self.assertNotIn('--strict-mcp-config', args)
+            _, args = avatar_connectors.apply(block, {'claude_ai_Notion': ['mcp__claude_ai_Notion__search']},
+                                              [], {}, tmp, [])
+            self.assertNotIn('--chrome', args)
+
+    def test_invalid_connector_entry_is_reported_9732(self):
+        raw = dict(harnesses.get('claude').ameesh['spawn'])
+        for entry in ({'serverName': 'a', 'serverUrl': 'https://a'}, {}, {'serverUrl': 'http://a'},
+                      {'serverName': ' a'}, {'serverName': 'claude.ai Claude Docs'},
+                      {'serverName': 'a', 'flag': 'x'}, {'serverName': 'a', 'flag': ['']},
+                      {'serverName': 'a', 'x': 1}):
+            raw['connectors'] = {'flag': ['--settings', '{path}'], 'servers': {'x': entry}}
+            with self.subTest(entry=entry):
+                codes = {f.code for f in harnesses._check_spawn(raw, 'claude.json')}
+                self.assertIn('harness-spawn-invalid', codes)
+        self.assertEqual(spawn._connector_entries({'x': {'serverName': 'claude.ai Claude Docs'}}),
+                         ((), (), ()))
+        raw['connectors'] = {'flag': ['--settings', '{path}'], 'servers': {'x': {'serverName': 'a', 'flag': []}}}
+        self.assertEqual(harnesses._check_spawn(raw, 'claude.json'), [])
+        self.assertEqual(spawn._connector_entries({'x': {'serverName': 'a', 'flag': ['']}}), ((), (), ()))
 
     def test_invalid_connector_block_is_reported(self):
         raw = dict(harnesses.get('claude').ameesh['spawn'])

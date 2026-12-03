@@ -74,6 +74,10 @@ class Support:
     connectors_flag: tuple[str, ...] = ()
     connectors_replaces: tuple[str, ...] = ()
     connectors_known: tuple[tuple[str, str], ...] = ()
+    #: #9732: connectors admitted by server name (the built-in Claude in
+    #: Chrome) and the extra arguments a connector needs
+    connectors_named: tuple[tuple[str, str], ...] = ()
+    connectors_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def tools(self) -> bool:
@@ -98,13 +102,42 @@ def support(harness: str) -> Support | None:
     source = mcp.get("source")
     connectors = raw.get("connectors") if isinstance(raw.get("connectors"), Mapping) else {}
     known = connectors.get("servers") if isinstance(connectors.get("servers"), Mapping) else {}
+    urls, named, extra = _connector_entries(known)
     return Support(harness=harness, tools_flag=tools_flag, mcp_flag=mcp_flag,
                    mcp_source=source if isinstance(source, str) and source else None,
                    deny_flag=tuple(deny.get("flag") or ()),
                    connectors_flag=tuple(connectors.get("flag") or ()),
                    connectors_replaces=tuple(connectors.get("replaces") or ()),
-                   connectors_known=tuple(sorted((str(k), str(v)) for k, v in known.items()
-                                                 if isinstance(v, str) and v)))
+                   connectors_known=urls, connectors_named=named, connectors_args=extra)
+
+
+def _connector_entries(known: Mapping) -> tuple[tuple, tuple, tuple]:
+    """#9732: a connector is a URL pattern (string) or an object with exactly
+    one of `serverUrl`/`serverName`, plus an optional `flag` list (arguments
+    the harness needs to load it, e.g. `--chrome`). Anything else is ignored."""
+    urls, named, extra = [], [], []
+    for key, value in known.items():
+        key = str(key)
+        if isinstance(value, str) and value:
+            urls.append((key, value))
+            continue
+        if not isinstance(value, Mapping):
+            continue
+        url, server = value.get("serverUrl"), value.get("serverName")
+        if (url is None) == (server is None):
+            continue
+        target = url if url is not None else server
+        if not isinstance(target, str) or not target:
+            continue
+        if server is not None and not harnesses.SERVER_NAME.fullmatch(server):
+            continue
+        flag = value.get("flag") or ()
+        if not isinstance(flag, (list, tuple)) or not all(isinstance(v, str) and v for v in flag):
+            continue
+        (urls if url is not None else named).append((key, target))
+        if flag:
+            extra.append((key, tuple(flag)))
+    return tuple(sorted(urls)), tuple(sorted(named)), tuple(sorted(extra))
 
 
 def name(value: str, what: str) -> str:
