@@ -157,7 +157,11 @@ class _AsyncLog:
     """
 
     def __init__(self, maxsize: int = 1024) -> None:
-        self.queue: "queue.Queue[str | None]" = queue.Queue(maxsize)
+        self.queue: "queue.Queue[tuple[str, object] | None]" = queue.Queue(maxsize)
+        self._sink_lock = threading.Lock()
+        self._sink = None
+        self._sink_pending = {}
+        self._sink_retired = set()
         self.perdus = 0
         #: posé par `close` : plus rien n'entre dans la file (fin du processus)
         self.ferme = False
@@ -166,26 +170,56 @@ class _AsyncLog:
 
     def _drain(self) -> None:
         while True:
-            message = self.queue.get()
+            item = self.queue.get()
             try:
-                if message is None:
+                if item is None:
                     return
+                message, sink = item
                 if self.perdus:
                     perdus, self.perdus = self.perdus, 0
-                    log("[journal] %d message(s) dropped: sink saturated" % perdus)
-                log(message)
+                    self._emit("[journal] %d message(s) dropped: sink saturated" % perdus, sink)
+                self._emit(message, sink)
             finally:
+                if item is not None and sink is not None:
+                    self._release_sink(sink)
                 self.queue.task_done()
+                item = None
+                sink = None
+
+    @staticmethod
+    def _emit(message: str, sink) -> None:
+        if sink is None:
+            log(message)
+        else:
+            print("%s %s" % (time.strftime("%H:%M:%S"), message),
+                  file=sink, flush=True)
+
+    def set_sink(self, sink) -> None:
+        # Une entrée conserve sa destination même après la fin de la session.
+        with self._sink_lock:
+            old = self._sink
+            self._sink = sink
+            if old is not None and old is not sink:
+                self._sink_retired.add(old)
+                self._close_retired(old)
+
+    def _close_retired(self, sink) -> None:
+        # Appelé sous le verrou ; aucune entrée ne doit encore utiliser le puits.
+        if sink in self._sink_retired and not self._sink_pending.get(sink):
+            self._sink_retired.remove(sink)
+            self._sink_pending.pop(sink, None)
+            sink.close()
+
+    def _release_sink(self, sink) -> None:
+        with self._sink_lock:
+            self._sink_pending[sink] -= 1
+            self._close_retired(sink)
 
     def flush(self, timeout: float = 0.5) -> bool:
         """Attend (borné) que les messages déjà acceptés soient écrits.
 
-        `restore` s'en sert pour vider le journal d'une session `attach` avant
-        de rendre le terminal : les dernières lignes de la session partent au
-        fichier, jamais à la TUI du harnais. Le puits peut être plein ou
-        bloqué (tube sans lecteur) : l'attente est bornée et l'appelant reprend
-        la main ; les messages restants sont écrits après la session, sur le
-        terminal rendu, sans retarder le chemin d'arrêt.
+        Le puits peut être bloqué : l'attente reste bornée. Les messages
+        conservent la destination choisie à leur mise en file.
         """
         if self.ferme or not self.thread.is_alive():
             return True
@@ -206,10 +240,13 @@ class _AsyncLog:
             # solde, veilleur) ne doit plus rien écrire : message abandonné.
             self.perdus += 1
             return
-        try:
-            self.queue.put_nowait(message)
-        except queue.Full:
-            self.perdus += 1
+        with self._sink_lock:
+            try:
+                self.queue.put_nowait((message, self._sink))
+                if self._sink is not None:
+                    self._sink_pending[self._sink] = self._sink_pending.get(self._sink, 0) + 1
+            except queue.Full:
+                self.perdus += 1
 
     def close(self, timeout: float = 2.0) -> bool:
         """Vide la file puis arrête le fil, **dans un délai borné**.
@@ -19803,6 +19840,8 @@ class _HarnessTerminal:
             return
         if not self._sink():
             return
+        _journal.set_sink(os.fdopen(os.dup(self._log.fileno()), "a",
+                                    encoding="utf-8", errors="replace", buffering=1))
         for which in (1, 2):
             try:
                 os.dup2(self._log.fileno(), which)
@@ -19827,6 +19866,7 @@ class _HarnessTerminal:
             _journal.flush(ATTACH_LOG_FLUSH_S)
         except Exception:  # noqa: BLE001 — la remise du bail prime
             pass
+        _journal.set_sink(None)
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.flush()

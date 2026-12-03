@@ -21,7 +21,7 @@ import time
 import unittest
 from unittest import mock
 
-from ameesh import attach, mail
+from ameesh import attach, mail, runner
 from ameesh.runner import _AsyncLog, _HarnessTerminal, run_attach
 
 from .support import FAKEBIN, PgTestCase
@@ -66,6 +66,49 @@ class TerminalGuardTest(unittest.TestCase):
                 self.assertNotIn("erreur", sortie)
             finally:
                 guard.restore()
+                for which, fd in saved.items():
+                    os.dup2(fd, which)
+                    os.close(fd)
+                os.close(master)
+
+    def test_queued_session_message_keeps_its_sink_after_restore(self):
+        started = threading.Event()
+        release = threading.Event()
+        journal = _AsyncLog()
+        emit = journal._emit
+
+        def delayed(message, sink):
+            started.set()
+            release.wait(5)
+            emit(message, sink)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(runner, "_journal", journal), \
+                mock.patch.object(journal, "_emit", side_effect=delayed), \
+                mock.patch.object(journal, "flush", return_value=False):
+            master, slave = pty.openpty()
+            saved = {1: os.dup(1), 2: os.dup(2)}
+            guard = _HarnessTerminal(directory)
+            try:
+                os.dup2(slave, 1)
+                os.dup2(slave, 2)
+                os.close(slave)
+                guard.enter()
+                sink = journal._sink
+                journal.write("session delayed")
+                self.assertTrue(started.wait(5))
+                guard.restore()
+                self.assertFalse(sink.closed)
+                release.set()
+                journal.queue.join()
+                self.assertTrue(sink.closed)
+                self.assertNotIn("session delayed", self._read(master))
+                with open(os.path.join(directory, "attach.log"), encoding="utf-8") as fh:
+                    self.assertIn("session delayed", fh.read())
+            finally:
+                release.set()
+                guard.restore()
+                journal.close(timeout=5)
                 for which, fd in saved.items():
                     os.dup2(fd, which)
                     os.close(fd)
