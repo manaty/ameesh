@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from ameesh import db
 from ameesh import relay as relay_mod
 from ameesh import sandbox_workspace as sw
 from ameesh.relay import Refused, Relay, RelayConfig
@@ -477,6 +478,24 @@ class RelayRouteTest(SandboxFixture):
         with self.assertRaises(Refused) as caught:
             relay._workspace_bundle(handler)
         self.assertEqual(caught.exception.status, 403)
+
+    def test_route_returns_503_when_token_verification_hits_the_database(self):
+        # B du paquet #9730 (#8511) : une DbError pendant la vérification du
+        # jeton doit donner le 503 prévu, jamais un NameError sur l'import
+        # local `db_mod` manquant.
+        self.admit()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        relay = self.relay(os.path.join(temp.name, 'spool'))
+        token, _ = sw.issue(self.db, agent='agent', owner='owner', epoch=7,
+                            turn_id=self.adapter.turn_id, host=self.host())
+        handler = _RelayHandler('/api/exec/v1/llm/workspace/%s/bundle' % self.adapter.turn_id,
+                                token)
+        with mock.patch.object(sw.Tokens, 'verify',
+                               side_effect=db.DbError('base indisponible')):
+            with self.assertRaises(Refused) as caught:
+                relay._workspace_bundle(handler)
+        self.assertEqual(caught.exception.status, 503)
 
 
 class _RelayHandler(_ServeHandler):

@@ -1349,7 +1349,7 @@ class Relay:
         son identité doit nommer le MÊME tour que le chemin ; le spool local est
         supprimé même si le transfert échoue.  Rien n'est lu d'un autre tour.
         """
-        from . import sandbox_workspace
+        from . import db as db_mod, sandbox_workspace
         split = urllib.parse.urlsplit(handler.path)
         route = re.compile(re.escape(PREFIX) + r"workspace/([^/]+)/bundle\Z")
         match = route.fullmatch(split.path)
