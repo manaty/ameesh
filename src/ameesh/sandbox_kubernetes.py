@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import base64
 import datetime
+import hashlib
 import json
 import math
+import posixpath
 import re
 import os
 import ssl
 import stat
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib import error, parse, request
@@ -27,12 +30,19 @@ from .canon import (HostPolicy, SandboxPlacement, SANDBOX_COPY_IMAGE,
 from .sandbox_provider import (
     InvalidJob, Job, JobAlreadyExists, JobIdentity, JobNotFound, JobProvider,
     JobSpec, JobUIDConflict, ProviderForbidden, ProviderUnavailable,
-    phase_from_status,
+    ResultUnavailable, phase_from_status,
 )
 
 MAX_LOG_BYTES = 65536
 MAX_MESSAGE_BYTES = 4096
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+#: #9725 : sortie du pod consommateur (JSON base64 des trois fichiers bornés).
+MAX_CONSUMER_BYTES = 16 * 1024 * 1024
+#: #9725 : attente maximale du pod consommateur, en secondes.
+CONSUMER_TIMEOUT = 120.0
+#: #9725 : libellé qui réserve une paire de PVC (montage RWO).
+LABEL_WORKSPACE = 'ameesh.dev/workspace-key'
+READER_SUFFIX = '-reader'
 FINALIZER = 'ameesh.dev/turn-secret'
 
 
@@ -81,7 +91,8 @@ class KubernetesJobProvider(JobProvider):
     """
 
     def __init__(self, host, *, turn_seconds: int,
-                 secrets: Callable[[JobIdentity], Mapping[str, str]], timeout=15):
+                 secrets: Callable[[JobIdentity], Mapping[str, str]], timeout=15,
+                 workspace=None, consumer_timeout=CONSUMER_TIMEOUT):
         if (not isinstance(getattr(host, 'policy', None), HostPolicy)
                 or not isinstance(host.policy.sandbox, SandboxPlacement)):
             raise InvalidJob('provider requires a typed Host sandbox placement')
@@ -91,6 +102,14 @@ class KubernetesJobProvider(JobProvider):
                 or not math.isfinite(turn_seconds) or turn_seconds <= 0):
             raise InvalidJob('turn_seconds must be positive')
         self.secrets = secrets
+        #: #9725 : racine locale des résultats relus (état de l'agent) et spool
+        #: des bundles (état du mesh, partagé avec le relais). Les deux sont
+        #: locaux à cet hôte ; sans racine, un builder est refusé avant toute IO.
+        self.workspace = self._workspace_options(workspace)
+        if (isinstance(consumer_timeout, bool) or not isinstance(consumer_timeout, (int, float))
+                or not math.isfinite(consumer_timeout) or consumer_timeout <= 0):
+            raise InvalidJob('consumer_timeout must be finite and positive')
+        self.consumer_timeout = float(consumer_timeout)
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or timeout <= 0):
             raise InvalidJob('timeout must be finite and positive')
@@ -165,6 +184,25 @@ class KubernetesJobProvider(JobProvider):
             path = directory / value[field]
             return _private(path) if private else path.read_bytes()
         return None
+
+    @staticmethod
+    def _workspace_options(workspace):
+        """#9725 : racines locales du résultat/du spool, jamais un chemin relatif."""
+        if workspace is None:
+            return None
+        if not isinstance(workspace, Mapping):
+            raise InvalidJob('workspace options must be a mapping')
+        values = {}
+        for key in ('root', 'spool'):
+            value = workspace.get(key)
+            if value is None and key == 'spool':
+                values[key] = ''
+                continue
+            if (not isinstance(value, str) or not value or '\x00' in value
+                    or not os.path.isabs(value) or os.path.normpath(value) != value):
+                raise InvalidJob('workspace %s must be a normalized absolute path' % key)
+            values[key] = value
+        return values
 
     def _call(self, method, path, body=None, *, limit=MAX_RESPONSE_BYTES, raw=False):
         headers = {'Accept': 'application/json'}
@@ -277,9 +315,19 @@ class KubernetesJobProvider(JobProvider):
         self._call('PATCH', path, {'metadata': {'uid': smeta['uid'], 'resourceVersion': smeta['resourceVersion'],
             'ownerReferences': [{'apiVersion': 'batch/v1', 'kind': 'Job', 'name': meta['name'],
                                  'uid': meta['uid'], 'controller': True}]}})
+        # The Job status may have moved between the create response and this
+        # patch (the controller writes status immediately), so the create
+        # response's resourceVersion is stale on a real cluster. Re-read the
+        # Job and fence the finalizer removal on its current version.
+        current = self._call('GET', self._path(meta['namespace'], name=meta['name']))
+        current_meta = current['metadata']
+        if current_meta.get('uid') != meta['uid']:
+            raise JobUIDConflict('Job identity differs')
         self._call('PATCH', self._path(meta['namespace'], name=meta['name']),
-                   {'metadata': {'uid': meta['uid'], 'resourceVersion': meta['resourceVersion'],
-                                 'finalizers': [f for f in meta.get('finalizers', []) if f != FINALIZER]}})
+                   {'metadata': {'uid': current_meta['uid'],
+                                 'resourceVersion': current_meta['resourceVersion'],
+                                 'finalizers': [f for f in current_meta.get('finalizers', [])
+                                                if f != FINALIZER]}})
 
     @staticmethod
     def _volume_claim(volume, label):
@@ -315,16 +363,50 @@ class KubernetesJobProvider(JobProvider):
             raise InvalidJob('invalid %s volume subPath' % label)
         return sub
 
-    def _builder_volumes(self, spec):
-        """#9724 : validate and build a builder Job's workspace/result mounts.
+    def _builder_input(self, spec, material):
+        """#9725 : le Job builder ne lit son scope/URL que dans l'entrée admise.
 
-        The manifest is kept ready for the follow-up producer lot: workspace
-        and result are two distinct PVCs, mounted under turn-specific
-        subPaths, and the init container creates those subdirectories because
-        Kubernetes requires the subPath to exist before the turn container
-        starts. ``create`` currently refuses a builder before calling this
-        method: without a producer the workspace would stay empty (#9724
-        decision).
+        L'entrée est le document privé déjà remis par le coureur (Secret) : le
+        provider n'invente ni le dépôt, ni le head, ni l'URL du bundle.  Une
+        valeur absente ou hors forme refuse le Job avant toute IO.
+        """
+        if not isinstance(material, Mapping):
+            raise InvalidJob('turn Secret material must be a mapping')
+        try:
+            value = json.loads(material.get('prompt') or '')
+        except (TypeError, ValueError):
+            raise InvalidJob('builder job input is not JSON') from None
+        if not isinstance(value, dict) or value.get('schema') != 'ameesh-sandbox-job/1':
+            raise InvalidJob('builder job input has an unexpected schema')
+        if value.get('turn_id') != spec.identity.turn_id:
+            raise InvalidJob('builder job input names another turn')
+        scope = value.get('scope')
+        if not isinstance(scope, dict) or scope.get('schema') != 'ameesh-sandbox-scope/1':
+            raise InvalidJob('builder job input has no admitted scope')
+        repository = scope.get('repository')
+        head = scope.get('head')
+        if (not isinstance(repository, str)
+                or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository)):
+            raise InvalidJob('builder scope has no repository')
+        if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head):
+            raise InvalidJob('builder scope has no admitted head')
+        url = value.get('workspace_url')
+        if not isinstance(url, str):
+            raise InvalidJob('builder job input has no workspace URL')
+        parts = parse.urlsplit(url)
+        if (parts.scheme not in ('http', 'https') or not parts.hostname
+                or parts.username or parts.password or parts.query or parts.fragment
+                or not parts.path.endswith('/workspace/%s/bundle' % spec.identity.turn_id)):
+            raise InvalidJob('builder workspace URL is not turn-scoped')
+        return {'scope': scope, 'workspace_url': url}
+
+    def _builder_volumes(self, spec, job_input):
+        """#9725 : monte les PVC du workspace et du résultat, et le producteur.
+
+        L'init `workspace-producer` (image du tour, qui sait déjà faire du git)
+        télécharge le bundle du head admis, le vérifie, clone et détache le
+        head ; le conteneur du tour ne voit que le sous-dossier du tour.  Le
+        consommateur ne monte que le PVC de résultat, après le Job.
         """
         workspace = self.policy.get('workspace')
         result = self.policy.get('result')
@@ -337,35 +419,57 @@ class KubernetesJobProvider(JobProvider):
             raise InvalidJob('builder workspace and result mounts overlap')
         if ws_sub == res_sub:
             raise InvalidJob('builder workspace and result subPaths must differ')
+        from . import sandbox_workspace
+        head = job_input['scope']['head']
+        repository = job_input['scope']['repository']
+        producer_env = [
+            {'name': 'AMEESH_WORKSPACE_HEAD', 'value': head},
+            {'name': 'AMEESH_WORKSPACE_REPOSITORY', 'value': repository},
+            {'name': 'AMEESH_WORKSPACE_BUNDLE_URL', 'value': job_input['workspace_url']},
+            {'name': 'AMEESH_WORKSPACE_MAX_BYTES',
+             'value': str(sandbox_workspace.MAX_BUNDLE_BYTES)},
+            {'name': 'AMEESH_WORKSPACE_TARGET',
+             'value': posixpath.join('/workspace-root', ws_sub)},
+            {'name': 'AMEESH_RESULT_TARGET',
+             'value': posixpath.join('/result-root', res_sub)},
+            {'name': 'AMEESH_SECRET_DIR', 'value': '/secret'},
+        ]
+        key = hashlib.sha256((ws_claim + '\x00' + res_claim).encode()).hexdigest()[:16]
         return {
+            'key': key,
+            'label': {LABEL_WORKSPACE: key},
             'volumes': [
                 {'name': 'workspace',
                  'persistentVolumeClaim': {'claimName': ws_claim}},
                 {'name': 'result',
-                 'persistentVolumeClaim': {'claimName': res_claim}}],
+                 'persistentVolumeClaim': {'claimName': res_claim}},
+                {'name': 'workspace-tmp', 'emptyDir': {}}],
             'mounts': [
                 {'name': 'workspace', 'mountPath': ws_mount, 'subPath': ws_sub},
                 {'name': 'result', 'mountPath': res_mount, 'subPath': res_sub}],
-            'copy_mounts': [
-                {'name': 'workspace', 'mountPath': '/workspace-root'},
-                {'name': 'result', 'mountPath': '/result-root'}],
             'env': [
                 {'name': 'AMEESH_WORKSPACE', 'value': ws_mount},
                 {'name': 'AMEESH_RESULT_DIR', 'value': res_mount}],
-            'copy_script': (
-                "for root, path in (('/workspace-root', %r), ('/result-root', %r)):\n"
-                "    target = os.path.join(root, path)\n"
-                "    os.makedirs(target, mode=0o770, exist_ok=True)\n"
-                "    os.chmod(target, 0o770)\n" % (ws_sub, res_sub)),
+            'producer': {
+                'name': 'workspace-producer', 'image': spec.image,
+                'command': ['/bin/sh', '-c', sandbox_workspace.PRODUCER_SCRIPT],
+                'env': producer_env,
+                'volumeMounts': [
+                    {'name': 'workspace', 'mountPath': '/workspace-root'},
+                    {'name': 'result', 'mountPath': '/result-root'},
+                    {'name': 'workspace-tmp', 'mountPath': '/tmp'},
+                    {'name': 'turn-secret', 'mountPath': '/secret', 'readOnly': True}],
+            },
+            'result': {'claim': res_claim, 'sub_path': res_sub},
         }
 
     def _document(self, spec, builder=None):
         """Build the Job document without any IO.
 
         ``builder`` is the dict returned by :meth:`_builder_volumes` for a
-        mediated builder, or None for a reviewer. #9724 keeps this manifest
-        testable while the workspace producer is still absent: ``create``
-        refuses a builder until the producer lands (follow-up lot).
+        mediated builder, or None for a reviewer. A builder adds the workspace
+        producer init container and the two PVC subPath mounts; a reviewer
+        keeps exactly the #9716 manifest.
         """
         identity = spec.identity
         hardening = {'readOnlyRootFilesystem': True, 'runAsNonRoot': True,
@@ -390,13 +494,11 @@ class KubernetesJobProvider(JobProvider):
             "    shutil.copyfile('/secret/' + name, '/work/turn/' + name)\n"
             "    os.chmod('/work/turn/' + name, 0o600)\n"
             "os.chmod('/work/turn', 0o700)\n")
-        # #9724 : un constructeur médié monte son workspace et son répertoire
+        # #9725 : un constructeur médié monte son workspace et son répertoire
         # de résultat, deux PVC de la politique de l'hôte, sous un subPath
-        # propre au tour. L'init crée les sous-dossiers (subPath doit exister
-        # avant le montage du conteneur) ; le conteneur du tour ne monte que
-        # ces sous-dossiers. Un relecteur garde exactement le manifeste #9716.
-        if builder is not None:
-            copy_script += builder['copy_script']
+        # propre au tour. L'init `workspace-producer` (image du tour) clone le
+        # head admis dans le PVC ; le conteneur du tour ne monte que ces
+        # sous-dossiers. Un relecteur garde exactement le manifeste #9716.
         copy_image = self.policy.get('copy_image') or SANDBOX_COPY_IMAGE
         run_as_user = self.policy.get('run_as_user', 65532)
         run_as_group = self.policy.get('run_as_group', 65532)
@@ -407,8 +509,6 @@ class KubernetesJobProvider(JobProvider):
                      'volumeMounts': [{'name': 'turn-secret', 'mountPath': '/secret',
                                        'readOnly': True},
                                       {'name': 'turn', 'mountPath': '/work'}]}
-        if builder is not None:
-            turn_copy['volumeMounts'] += builder['copy_mounts']
         container = {'name': 'turn', 'image': spec.image,
                      'securityContext': dict(hardening),
                      'volumeMounts': [{'name': 'turn', 'mountPath': '/run/ameesh/turn',
@@ -431,12 +531,28 @@ class KubernetesJobProvider(JobProvider):
             env += builder['env']
         if env:
             container['env'] = env
+        labels = dict(identity.labels)
+        init_containers = [turn_copy]
+        volumes = [
+            {'name': 'turn-secret', 'secret': {'secretName': identity.name,
+                                              'defaultMode': 0o444}},
+            {'name': 'turn', 'emptyDir': {'medium': 'Memory'}},
+            {'name': 'scratch', 'emptyDir': {}}]
+        if builder is not None:
+            # Le producteur ne partage ni /tmp ni le Secret du tour avec le
+            # conteneur Codex : il n'écrit que le checkout et le dossier de
+            # résultat, son jeton meurt avec le pod.
+            producer = dict(builder['producer'])
+            producer['securityContext'] = dict(hardening)
+            init_containers.insert(0, producer)
+            labels.update(builder['label'])
+            volumes += builder['volumes']
         value = {'apiVersion': 'batch/v1', 'kind': 'Job',
-                 'metadata': {'name': identity.name, 'labels': identity.labels,
+                 'metadata': {'name': identity.name, 'labels': labels,
                               'finalizers': [FINALIZER]},
                  'spec': {'backoffLimit': 0, 'activeDeadlineSeconds': spec.active_deadline_seconds,
                           'ttlSecondsAfterFinished': spec.ttl_seconds_after_finished,
-                          'template': {'metadata': {'labels': identity.labels}, 'spec': {
+                          'template': {'metadata': {'labels': dict(labels)}, 'spec': {
                               'restartPolicy': 'Never', 'automountServiceAccountToken': False,
                               # The init container is non-root and creates
                               # the writable copy; the emptyDir root is
@@ -448,14 +564,21 @@ class KubernetesJobProvider(JobProvider):
                                   'runAsUser': run_as_user,
                                   'runAsGroup': run_as_group,
                                   'fsGroup': fs_group},
-                              'initContainers': [turn_copy],
-                              'containers': [container], 'volumes': [
-                                  {'name': 'turn-secret', 'secret': {'secretName': identity.name,
-                                                                   'defaultMode': 0o444}},
-                                  {'name': 'turn', 'emptyDir': {'medium': 'Memory'}},
-                                  {'name': 'scratch', 'emptyDir': {}}]
-                              + (builder['volumes'] if builder is not None else [])}}}}
+                              'initContainers': init_containers,
+                              'containers': [container], 'volumes': volumes}}}}
         return value
+
+    def _refuse_busy(self, spec, builder):
+        """#9725 : un PVC RWO ne porte qu'un Job à la fois (retryable)."""
+        identity = spec.identity
+        selector = '%s=%s' % (LABEL_WORKSPACE, builder['key'])
+        path = self._path(identity.namespace) + '?' + parse.urlencode(
+            {'labelSelector': selector})
+        for item in self._call('GET', path).get('items') or ():
+            meta = item.get('metadata') or {}
+            if meta.get('name') == identity.name or meta.get('deletionTimestamp'):
+                continue
+            raise ProviderUnavailable('workspace-busy', code='workspace-busy')
 
     def create(self, spec):
         if not isinstance(spec, JobSpec):
@@ -469,29 +592,31 @@ class KubernetesJobProvider(JobProvider):
                 or defaults['backoffLimit'] != 0
                 or defaults['automountServiceAccountToken'] is not False):
             raise InvalidJob('JobSpec differs from admitted Host limits')
-        if spec.role == 'builder':
-            # #9724 (mesh-design decision of 2026-12-03): the Kubernetes
-            # workspace producer does not exist yet. A builder Job without a
-            # workspace prepared at the admitted head would start the turn
-            # image on an empty directory; refuse it explicitly, before any
-            # IO, until the producer lands in the follow-up lot. The entry
-            # point also refuses a non-git workspace, but the provider must
-            # never create that Job at all.
-            raise InvalidJob(
-                'builder workspace producer is not implemented (#9724): refusing '
-                'a builder Job without a workspace prepared at the admitted head')
-        builder = None
+        # #9725 : sans racine locale préparée, un builder est refusé avant
+        # toute IO : le pod ne doit jamais démarrer sur un workspace vide.
+        if spec.role == 'builder' and self.workspace is None:
+            raise InvalidJob('builder requires a prepared workspace (#9725)')
         path = self._path(identity.namespace)
         if self.get(identity.namespace, identity.name) is not None:
             raise JobAlreadyExists(name=identity.name)
         material = self.secrets(identity)
-        if (set(material) != {'prompt', 'relay_token'}
+        builder = None
+        if spec.role == 'builder':
+            builder = self._builder_volumes(spec, self._builder_input(spec, material))
+            self._refuse_busy(spec, builder)
+        expected = {'prompt', 'relay_token'}
+        if builder is not None:
+            expected.add('workspace_token')
+        if (set(material) != expected
                 or any(not isinstance(v, str) or not v for v in material.values())):
-            raise InvalidJob('turn Secret requires prompt and relay_token')
+            raise InvalidJob('turn Secret requires %s' % ', '.join(sorted(expected)))
         if any(value in argument for value in material.values() for argument in spec.argv):
             raise InvalidJob('turn secret appears in argv')
+        labels = dict(identity.labels)
+        if builder is not None:
+            labels.update(builder['label'])
         secret = {'apiVersion': 'v1', 'kind': 'Secret', 'immutable': True, 'type': 'Opaque',
-                  'metadata': {'name': identity.name, 'labels': identity.labels},
+                  'metadata': {'name': identity.name, 'labels': labels},
                   'data': {k: base64.b64encode(v.encode()).decode() for k, v in material.items()}}
         spath = self._path(identity.namespace, 'secrets')
         try:
@@ -500,7 +625,7 @@ class KubernetesJobProvider(JobProvider):
             if self.get(identity.namespace, identity.name) is not None:
                 raise JobAlreadyExists(name=identity.name) from None
             previous = self._call('GET', spath + '/' + identity.name)
-            if (previous['metadata'].get('labels') != identity.labels
+            if (previous['metadata'].get('labels') != labels
                     or previous.get('data') != secret['data']
                     or previous['metadata'].get('ownerReferences')):
                 raise JobUIDConflict('turn Secret conflict') from None
@@ -549,6 +674,206 @@ class KubernetesJobProvider(JobProvider):
             return ''
         return self._safe_output(value, text)
 
+    def _reader_pod(self, spec, builder, node):
+        identity = spec.identity
+        from . import sandbox_workspace
+        run_as_user = self.policy.get('run_as_user', 65532)
+        run_as_group = self.policy.get('run_as_group', 65532)
+        fs_group = self.policy.get('fs_group', 65532)
+        return {
+            'apiVersion': 'v1', 'kind': 'Pod',
+            'metadata': {'name': identity.name + READER_SUFFIX,
+                         'labels': dict(identity.labels)},
+            'spec': {
+                'restartPolicy': 'Never',
+                'automountServiceAccountToken': False,
+                # RWO : le consommateur suit le pod du Job sur son nœud.
+                'nodeName': node,
+                'activeDeadlineSeconds': int(max(30, min(120, self.consumer_timeout))),
+                'securityContext': {
+                    'seccompProfile': {'type': 'RuntimeDefault'},
+                    'runAsUser': run_as_user, 'runAsGroup': run_as_group,
+                    'fsGroup': fs_group},
+                'containers': [{
+                    'name': 'workspace-reader',
+                    'image': self.policy.get('copy_image') or SANDBOX_COPY_IMAGE,
+                    'command': ['/usr/bin/python3', '-c',
+                                sandbox_workspace.CONSUMER_SCRIPT],
+                    'securityContext': {
+                        'readOnlyRootFilesystem': True, 'runAsNonRoot': True,
+                        'allowPrivilegeEscalation': False,
+                        'capabilities': {'drop': ['ALL']}},
+                    'env': [
+                        {'name': 'AMEESH_RESULT_ROOT', 'value': '/result-root'},
+                        {'name': 'AMEESH_RESULT_SUB', 'value': builder['result']['sub_path']},
+                        {'name': 'AMEESH_RESULT_MAX', 'value': str(MAX_CONSUMER_BYTES)}],
+                    'volumeMounts': [{'name': 'result', 'mountPath': '/result-root',
+                                      'readOnly': True}]}],
+                'volumes': [{'name': 'result', 'persistentVolumeClaim': {
+                    'claimName': builder['result']['claim'], 'readOnly': True}}]},
+        }
+
+    def _delete_reader(self, namespace, name):
+        try:
+            self._call('DELETE', self._path(namespace, 'pods', name),
+                       {'apiVersion': 'v1', 'kind': 'DeleteOptions',
+                        'propagationPolicy': 'Background'})
+        except (JobNotFound, JobAlreadyExists):
+            pass
+
+    def _pod_phase(self, namespace, name):
+        try:
+            value = self._call('GET', self._path(namespace, 'pods', name))
+        except JobNotFound:
+            raise ProviderUnavailable('workspace-reader-missing') from None
+        phase = (value.get('status') or {}).get('phase')
+        return phase if phase in ('Pending', 'Running', 'Succeeded', 'Failed') else 'Pending'
+
+    def _reader_log(self, namespace, name):
+        path = self._path(namespace, 'pods', name) + '/log?' + parse.urlencode(
+            {'container': 'workspace-reader', 'limitBytes': MAX_CONSUMER_BYTES + 1})
+        raw = self._call('GET', path, limit=MAX_CONSUMER_BYTES + 1, raw=True)
+        if len(raw) > MAX_CONSUMER_BYTES:
+            raise ResultUnavailable('workspace-result-too-large')
+        return raw
+
+    @staticmethod
+    def _private_directory(path):
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        info = os.lstat(path)
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ProviderUnavailable('workspace-result-directory')
+
+    @staticmethod
+    def _write_private(path, data):
+        directory = os.path.dirname(path)
+        fd, temporary = tempfile.mkstemp(prefix='.tmp-', dir=directory)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        finally:
+            if os.path.lexists(temporary):
+                os.unlink(temporary)
+
+    def _read_workspace_result(self, spec, job_input, raw):
+        """Valide le JSON du consommateur et écrit les trois fichiers privés."""
+        identity = spec.identity
+        try:
+            value = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            raise ResultUnavailable('workspace-result-invalid') from None
+        if not isinstance(value, dict) or value.get('schema') != 'ameesh-workspace-result/1':
+            raise ResultUnavailable('workspace-result-invalid')
+        meta = value.get('meta')
+        status = value.get('status')
+        diff = value.get('diff')
+        if (not isinstance(meta, dict) or not isinstance(status, str)
+                or not isinstance(diff, str)):
+            raise ResultUnavailable('workspace-result-invalid')
+        try:
+            status_raw = base64.b64decode(status.encode('ascii'), validate=True)
+            diff_raw = base64.b64decode(diff.encode('ascii'), validate=True)
+        except (ValueError, UnicodeError):
+            raise ResultUnavailable('workspace-result-invalid') from None
+        from . import sandbox_workspace
+        if (len(status_raw) > sandbox_workspace.MAX_STATUS_BYTES
+                or len(diff_raw) > sandbox_workspace.MAX_DIFF_BYTES):
+            raise ResultUnavailable('workspace-result-too-large')
+        meta_raw = json.dumps(meta, sort_keys=True,
+                              separators=(',', ':')).encode('utf-8')
+        if len(meta_raw) > sandbox_workspace.MAX_META_BYTES:
+            raise ResultUnavailable('workspace-result-too-large')
+        scope = job_input['scope']
+        if meta.get('schema') != 'ameesh-workspace-diff/1':
+            raise ResultUnavailable('workspace-result-invalid')
+        if (str(meta.get('repository') or '').lower() != scope['repository'].lower()
+                or meta.get('base') != scope['head'] or meta.get('head') != scope['head']):
+            raise ResultUnavailable('workspace-result-head')
+        if not isinstance(meta.get('changed'), bool) or not isinstance(meta.get('truncated'), bool):
+            raise ResultUnavailable('workspace-result-invalid')
+        for field, actual in (('status_bytes', len(status_raw)),
+                              ('diff_written_bytes', len(diff_raw))):
+            value_seen = meta.get(field)
+            if value_seen is not None and (type(value_seen) is not int or value_seen != actual):
+                raise ResultUnavailable('workspace-result-invalid')
+        root = self.workspace['root']
+        self._private_directory(root)
+        directory = os.path.join(root, identity.turn_id)
+        self._private_directory(directory)
+        self._write_private(os.path.join(directory, 'meta.json'), meta_raw)
+        self._write_private(os.path.join(directory, 'status.txt'), status_raw)
+        self._write_private(os.path.join(directory, 'diff.patch'), diff_raw)
+        return {
+            'schema': 'ameesh-workspace-result/1',
+            'turn_id': identity.turn_id,
+            'repository': scope['repository'],
+            'head': scope['head'],
+            'head_after': meta.get('head_after') if isinstance(meta.get('head_after'), str) else None,
+            'changed': meta['changed'], 'truncated': meta['truncated'],
+            'directory': directory,
+            'status_bytes': len(status_raw), 'diff_bytes': len(diff_raw)}
+
+    def consume(self, spec):
+        """#9725 : relit le résultat du PVC après un Job builder réussi.
+
+        Un pod court (image de copie, sans Secret, sans réseau ambiant, sur le
+        même nœud que le Job pour le PVC RWO) imprime les trois fichiers en
+        JSON borné ; l'hôte les valide (head, dépôt, tailles) et les écrit en
+        0600.  Aucun jeton n'est nécessaire : le résultat est lu par l'hôte.
+        """
+        if not isinstance(spec, JobSpec) or spec.role != 'builder':
+            raise InvalidJob('consume requires a builder JobSpec')
+        if self.workspace is None:
+            raise InvalidJob('builder requires a prepared workspace (#9725)')
+        identity = spec.identity
+        material = self.secrets(identity)
+        job_input = self._builder_input(spec, material)
+        builder = self._builder_volumes(spec, job_input)
+        job_value = self._call('GET', self._path(identity.namespace, name=identity.name))
+        if phase_from_status(job_value.get('status') or {}) != 'Succeeded':
+            raise ProviderUnavailable('workspace-result-pending')
+        pods = self._pods(job_value)
+        if len(pods) != 1:
+            raise ResultUnavailable('workspace-result-pod')
+        node = (pods[0].get('spec') or {}).get('nodeName')
+        if not isinstance(node, str) or not node:
+            raise ResultUnavailable('workspace-result-node')
+        name = identity.name + READER_SUFFIX
+        document = self._reader_pod(spec, builder, node)
+        path = self._path(identity.namespace, 'pods')
+        try:
+            self._call('POST', path, document)
+        except JobAlreadyExists:
+            self._delete_reader(identity.namespace, name)
+            self._call('POST', path, document)
+        finished = time.monotonic() + self.consumer_timeout
+        try:
+            while True:
+                phase = self._pod_phase(identity.namespace, name)
+                if phase == 'Succeeded':
+                    return self._read_workspace_result(
+                        spec, job_input, self._reader_log(identity.namespace, name))
+                if phase == 'Failed':
+                    raise ResultUnavailable('workspace-result-reader')
+                if time.monotonic() >= finished:
+                    raise ProviderUnavailable('workspace-result-timeout')
+                time.sleep(0.25)
+        finally:
+            self._delete_reader(identity.namespace, name)
+
+    def _discard_spool(self, labels):
+        turn_id = labels.get('ameesh.dev/turn-id') if isinstance(labels, Mapping) else None
+        if (self.workspace is None or not self.workspace.get('spool')
+                or not isinstance(turn_id, str)):
+            return
+        from . import sandbox_workspace
+        sandbox_workspace.discard(self.workspace['spool'], turn_id)
+
     def delete(self, namespace, name, *, uid=None):
         path = self._path(namespace, name=name)
         try:
@@ -564,6 +889,8 @@ class KubernetesJobProvider(JobProvider):
                 identity = self._identity(namespace, labels)
                 if identity.name != name:
                     raise JobUIDConflict('orphan Secret identity differs')
+                self._discard_spool(labels)
+                self._delete_reader(namespace, name + READER_SUFFIX)
                 if smeta.get('ownerReferences') or uid is not None:
                     return False
                 self._call('DELETE', spath, {'apiVersion': 'v1', 'kind': 'DeleteOptions',
@@ -576,6 +903,8 @@ class KubernetesJobProvider(JobProvider):
             return False
         if uid is not None and uid != value['metadata']['uid']:
             raise JobUIDConflict(name=name)
+        self._discard_spool(value['metadata'].get('labels', {}))
+        self._delete_reader(namespace, name + READER_SUFFIX)
         self._attach_secret(value)
         try:
             self._call('DELETE', path, {'apiVersion': 'v1', 'kind': 'DeleteOptions',

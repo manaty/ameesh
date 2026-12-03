@@ -424,7 +424,10 @@ SANDBOX_CANON_MAX_AGE = 300.0
 #: références changent à chaque commit, les empreintes seulement si la carte
 #: change).
 SANDBOX_GRANT_FIELDS = ("profile", "tranche", "limits", "image_digest", "provider",
-                        "namespace", "credential", "session", "role")
+                        "namespace", "credential", "session", "role",
+                        # #9725 : un PVC changé (nom, chemin, sous-chemin) doit
+                        # annuler le tour, pas passer pour cosmétique.
+                        "workspace", "result")
 
 
 @dataclass
@@ -468,6 +471,10 @@ class SandboxAdmission:
     credential: str = ""
     #: #9724 : `reviewer` ou `builder`, copié dans le JobSpec et l'instantané
     role: str = "reviewer"
+    #: #9725 : PVC du workspace et du résultat (None hors builder), copiés dans
+    #: le JobSpec ; un changement de l'un d'eux est un changement de borne.
+    workspace: dict | None = None
+    result: dict | None = None
 
     def to_dict(self) -> dict:
         return {"agent": self.agent, "host": self.host, "ok": self.ok,
@@ -485,7 +492,9 @@ class SandboxAdmission:
                 "active_deadline_seconds": self.active_deadline_seconds,
                 "ttl_seconds_after_finished": self.ttl_seconds_after_finished,
                 "capabilities": dict(self.capabilities), "session": self.session,
-                "credential": self.credential, "role": self.role}
+                "credential": self.credential, "role": self.role,
+                "workspace": dict(self.workspace) if self.workspace else None,
+                "result": dict(self.result) if self.result else None}
 
 
 def sandbox_admission(canon: Canon, agent: str, host: str, *,
@@ -642,6 +651,9 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
     verdict.image = block.image
     verdict.provider = block.provider
     verdict.namespace = block.namespace
+    if profile.role == "builder":
+        verdict.workspace = block.workspace.to_dict()
+        verdict.result = block.result.to_dict()
     verdict.active_deadline_seconds = block.job.active_deadline_seconds
     verdict.ttl_seconds_after_finished = block.job.ttl_seconds_after_finished
     verdict.ok = True

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Ressources de l'hôte (L63, décisions 0028 et L106) : mémoire, swap,
-charge, alimentation, système de fichiers.
+charge, alimentation, système de fichiers, adresses IP locales.
 
 Mesures NON sensibles : ce qui n'est pas mesurable sur cet OS est rendu
 inconnu (None, ou clé absente) — la répartition et les gardes ne se
@@ -9,16 +9,84 @@ l'appelant sache que rien n'a été lu.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import socket
+import struct
 import time
 from fractions import Fraction
+
+try:  # fcntl est absent sous Windows ; les adresses IPv4 y sont inconnues.
+    import fcntl
+except ImportError:  # pragma: no cover - depends on the host OS
+    fcntl = None  # type: ignore
 
 from . import NotAvailable, is_linux
 from .process import PROC, _proc_ok, _psutil
 
 #: sources d'alimentation sous Linux
 POWER_SUPPLY_DIR = "/sys/class/power_supply"
+
+
+# --------------------------------------------------------------------------
+# adresses IP locales
+# --------------------------------------------------------------------------
+
+def _local_ipv4(ifname: str):
+    """IPv4 address of one interface, or None where the OS cannot say."""
+    if fcntl is None:
+        return None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = struct.pack("256s", ifname.encode("ascii", "ignore")[:15])
+        value = fcntl.ioctl(sock.fileno(), 0x8915, packed)[20:24]  # SIOCGIFADDR
+        return ipaddress.IPv4Address(socket.inet_ntoa(value))
+    except (OSError, ValueError):
+        return None
+    finally:
+        sock.close()
+
+
+def local_addresses() -> set:
+    """Every IP assigned to this host, loopback included.
+
+    #9725 uses this to prove that a relay URL resolves to this same host: a
+    spool directory is not reachable from another machine.  An OS that cannot
+    enumerate its interfaces yields only loopback, so the caller fails closed.
+    """
+    found = {ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1")}
+    if is_linux():
+        try:
+            for _, name in socket.if_nameindex():
+                address = _local_ipv4(name)
+                if address is not None:
+                    found.add(address)
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(PROC, "net", "if_inet6"), encoding="ascii") as stream:
+                for line in stream:
+                    value = line.split()[0]
+                    groups = [value[i:i + 4] for i in range(0, 32, 4)]
+                    found.add(ipaddress.IPv6Address(":".join(groups)))
+        except (OSError, ValueError):
+            pass
+    if len(found) == 2:
+        ps = _psutil()
+        if ps is not None:
+            try:
+                for entries in ps.net_if_addrs().values():
+                    for entry in entries:
+                        if entry.family not in (socket.AF_INET, socket.AF_INET6):
+                            continue
+                        try:
+                            found.add(ipaddress.ip_address(entry.address.split("%")[0]))
+                        except ValueError:
+                            continue
+            except Exception:
+                pass
+    return found
 
 
 # --------------------------------------------------------------------------

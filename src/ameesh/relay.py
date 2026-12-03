@@ -620,6 +620,9 @@ class RelayConfig:
     concurrency: int = DEFAULT_CONCURRENCY
     upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT
     max_stream: int = DEFAULT_MAX_STREAM
+    #: #9725 : spool des bundles de workspace (relay et coureur sur le même
+    #: hôte et le même utilisateur) ; vide = `<state_dir>/sandbox-workspace`.
+    workspace_spool: str = ""
 
     @classmethod
     def from_env(cls, environ: dict | None = None) -> "RelayConfig":
@@ -646,7 +649,8 @@ class RelayConfig:
                    concurrency=number("AMEESH_RELAY_CONCURRENCY", DEFAULT_CONCURRENCY),
                    upstream_timeout=number("AMEESH_RELAY_UPSTREAM_TIMEOUT",
                                            DEFAULT_UPSTREAM_TIMEOUT, float),
-                   max_stream=number("AMEESH_RELAY_MAX_STREAM", DEFAULT_MAX_STREAM))
+                   max_stream=number("AMEESH_RELAY_MAX_STREAM", DEFAULT_MAX_STREAM),
+                   workspace_spool=(env.get("AMEESH_WORKSPACE_SPOOL") or "").strip())
 
 
 class Refused(Exception):
@@ -700,6 +704,12 @@ class Relay:
         self.config = config or RelayConfig.from_env()
         for url in self.config.upstreams.values():
             check_upstream(url)
+        #: #9725 : le spool est un dossier de CET hôte ; le coureur y dépose le
+        #: bundle du tour et le relais le sert une fois.  Un relais sans
+        #: `state_dir` (banc) le reçoit par `AMEESH_WORKSPACE_SPOOL`.
+        state_dir = str(getattr(cfg, "state_dir", "") or "")
+        self.workspace_spool = self.config.workspace_spool or (
+            os.path.join(state_dir, "sandbox-workspace") if state_dir else "")
         self.prices = prices if prices is not None else cost_mod.load_prices(
             os.environ.get("AMEESH_PRICES"))
         self.budget_cache = budget_cache or budget_mod.Cache()
@@ -742,6 +752,11 @@ class Relay:
                          == PREFIX + 'deepseek/v1/messages')
                     and self._request_token(handler).startswith(sandbox_relay.PREFIX)):
                 self._sandbox_messages(handler)
+                return
+            if (handler.command == 'GET'
+                    and urllib.parse.urlsplit(handler.path).path.startswith(
+                        PREFIX + 'workspace/')):
+                self._workspace_bundle(handler)
                 return
             provider, rest = self._route(handler)
             from . import migrations
@@ -1326,6 +1341,42 @@ class Relay:
         handler.send_header("Cache-Control", "no-store")
         handler.send_header("Content-Length", "0")
         handler.end_headers()
+
+    def _workspace_bundle(self, handler) -> None:
+        """#9725 : sert le bundle d'un tour builder, une fois, au pod producteur.
+
+        Le jeton `amsw1.` est consommé par la vérification (rejeu impossible) et
+        son identité doit nommer le MÊME tour que le chemin ; le spool local est
+        supprimé même si le transfert échoue.  Rien n'est lu d'un autre tour.
+        """
+        from . import sandbox_workspace
+        split = urllib.parse.urlsplit(handler.path)
+        route = re.compile(re.escape(PREFIX) + r"workspace/([^/]+)/bundle\Z")
+        match = route.fullmatch(split.path)
+        if (not match or split.query or split.fragment
+                or match.group(1) in (".", "..")):
+            raise Refused(404, "not_found_error", "route workspace inconnue")
+        turn_id = match.group(1)
+        token = self._bearer(handler)
+        try:
+            with self._db_lock:
+                identity = sandbox_workspace.Tokens(self.db).verify(token)
+        except TokenError:
+            raise Refused(403, "permission_error", "jeton workspace refusé") from None
+        except db_mod.DbError:
+            log.error("relais : vérification du jeton workspace indisponible")
+            raise Refused(503, "api_error", "workspace indisponible") from None
+        if identity.turn != turn_id:
+            raise Refused(403, "permission_error", "jeton workspace d'un autre tour")
+        if not self.workspace_spool:
+            raise Refused(503, "api_error", "spool workspace non configuré")
+        try:
+            sandbox_workspace.serve(handler, self.workspace_spool, turn_id)
+        except sandbox_workspace.WorkspaceError as exc:
+            if exc.code == "workspace-spool-unavailable":
+                raise Refused(503, "api_error", "spool workspace indisponible") from None
+            raise Refused(404, "not_found_error", "bundle workspace introuvable") from None
+        log.info("relais : bundle workspace servi (%s, %s)", identity.agent, turn_id)
 
     def _read_body(self, handler) -> bytes:
         length = handler.headers.get("content-length")
