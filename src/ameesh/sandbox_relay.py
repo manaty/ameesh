@@ -44,6 +44,16 @@ def _identity(tx, turn_id, agent, owner, epoch, host):
                           turn=turn_id, expires_ts=float(expiry))
 
 
+def live_identity(tx, turn_id, agent, owner, epoch, host):
+    """Re-read a live admission for another capability (workspace, #9725).
+
+    The caller already holds the transaction; this is the same fencing the
+    relay bearer uses (revocation, late deadline, registry host), never a
+    caller-supplied claim.
+    """
+    return _identity(tx, turn_id, agent, owner, epoch, host)
+
+
 def issue(db, *, agent, owner, epoch, turn_id, host):
     """Return a bearer and verified identity; the DB clock bounds its life."""
     token = PREFIX + secrets.token_urlsafe(32)

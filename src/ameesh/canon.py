@@ -1081,11 +1081,10 @@ class SandboxVolume:
 
     Le workspace et le répertoire de résultat sont des PVC nommés par la carte
     Host ; `sub_path` doit contenir `{turn_id}` pour que le montage soit propre
-    au tour. Le contenu du workspace (checkout au head admis) n'est pas déposé
-    par ce provider : le producteur K8s n'existe pas encore (décision
-    mesh-design du 2026-12-03, lot suivant), et un Job builder est refusé tant
-    qu'il n'est pas branché. Le résultat est écrit par le tour dans le PVC et
-    sera lu par l'hôte après le Job quand le consommateur sera livré.
+    au tour. Pour un builder, le provider monte les deux PVC : un init container
+    producteur clone le head admis dans le workspace, le tour y travaille et
+    écrit son résultat, puis un pod consommateur relit ce résultat après le Job
+    (#9725). Un Job builder sans ces deux blocs est refusé avant toute IO.
     """
 
     claim: str

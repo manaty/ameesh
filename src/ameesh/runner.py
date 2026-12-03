@@ -410,6 +410,9 @@ DEAD_LETTER_SWEEP_EVERY_S = 3600.0
 #: #5217 : purge des empreintes de jetons sandbox des tours clos, au plus une
 #: fois par jour (la rétention est en jours ; une passe bornée par le ménage)
 SANDBOX_TOKEN_PURGE_EVERY_S = 86400.0
+#: #9725 : balayage des spools de workspace non lus (TTL de 24 h), au plus
+#: toutes les six heures ; `prepare` refait aussi le balayage à chaque tour.
+SANDBOX_WORKSPACE_PRUNE_EVERY_S = 6 * 3600.0
 #: #3007 : cadence du constat de vie du notificateur, porté par chaque hôte
 #: (le ménage peut être coupé ; ce fil ne dépend pas de lui). La réclamation
 #: en base dédoublonne les hôtes et espace les relances de six heures.
@@ -17407,6 +17410,9 @@ class Runner:
             return None
         if self.dry_run or getattr(self, "mediated", False):
             return None
+        # #9725 : les spools de workspace ont leur propre TTL (24 h) ; ils sont
+        # balayés même quand la rétention des jetons est désactivée.
+        self.prune_sandbox_workspace_once(tick)
         days = int(getattr(getattr(self, "cfg", None),
                            "sandbox_token_retention_days", 0) or 0)
         if days <= 0:
@@ -17417,8 +17423,9 @@ class Runner:
             from .scoped_db import ScopedDb
             db = own = ScopedDb(self.cfg, family="runner.scoped.sandbox_purge")
         try:
-            from . import sandbox_relay
+            from . import sandbox_relay, sandbox_workspace
             gone = sandbox_relay.purge(db, days=days)
+            gone += sandbox_workspace.purge(db, days=days)
         except (db_mod.DbError, ValueError) as exc:
             message = "sandbox token retention not applied (%s)" % exc
             if message != self._sandbox_token_purge_error:
@@ -17432,6 +17439,31 @@ class Runner:
         if gone:
             log_async("sandbox tokens: %d digest(s) past retention deleted" % gone)
         return gone
+
+    def prune_sandbox_workspace_once(self, clock: float | None = None) -> int:
+        """#9725 : reclaim unread builder spools (TTL 24 h), at most every 6 h.
+
+        `prepare` also sweeps before each build; this pass covers a host that
+        stopped building after a crash, so a private bundle is never kept
+        forever. It never raises: a maintenance error is not a turn error."""
+        tick = time.monotonic() if clock is None else clock
+        due = getattr(self, "_sandbox_workspace_prune_next", None)
+        if due is not None and tick < due:
+            return 0
+        state_dir = str(getattr(getattr(self, "cfg", None), "state_dir", "") or "")
+        if not state_dir:
+            return 0
+        self._sandbox_workspace_prune_next = tick + SANDBOX_WORKSPACE_PRUNE_EVERY_S
+        from . import sandbox_workspace
+        try:
+            removed = sandbox_workspace.prune(
+                os.path.join(state_dir, "sandbox-workspace"))
+        except OSError as exc:
+            log_async("sandbox workspace: prune failed (%s)" % exc)
+            return 0
+        if removed:
+            log_async("sandbox workspace: %d stale spool(s) removed" % removed)
+        return removed
 
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def notify_health_once(self, db=None, now: float | None = None) -> dict | None:

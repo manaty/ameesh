@@ -9,6 +9,8 @@ coûts restent.
 from __future__ import annotations
 
 import hashlib
+import os
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -140,3 +142,15 @@ class RunnerPassTest(_Turn, PgTestCase):
         owner.cfg.sandbox_token_retention_days = 0
         self.assertIsNone(owner.purge_sandbox_tokens_once(self.db, clock=100.0))
         self.assertEqual(self.turns(), {"old"})
+
+    def test_housekeeping_prunes_a_stale_workspace_staging(self):
+        owner = self.runner()
+        owner.cfg.state_dir = self.state
+        root = os.path.join(self.state, "sandbox-workspace")
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        stale = os.path.join(root, ".prepare-crashed")
+        os.makedirs(stale)
+        old = time.time() - 86400 - 10
+        os.utime(stale, (old, old))
+        owner.purge_sandbox_tokens_once(self.db, clock=100.0)
+        self.assertFalse(os.path.exists(stale))

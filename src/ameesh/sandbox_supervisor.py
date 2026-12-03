@@ -21,6 +21,7 @@ from pathlib import Path
 from .sandbox_provider import (
     Job, JobAlreadyExists, JobNotFound, JobProvider, JobSpec, JobUIDConflict,
     LABEL_TURN_ID, PHASE_FAILED, PHASE_RUNNING, PHASE_SUCCEEDED, ProviderError,
+    ResultUnavailable,
 )
 from .storage.postgres.sandbox import (
     MAX_RESULT_BYTES, TERMINAL, Refusal, _canonical, _validate,
@@ -47,6 +48,9 @@ class Observation:
     job_phase: str | None = None
     refusal: str | None = None
     result: dict | None = None
+    #: #9725 : résumé du workspace builder relu sur le PVC après le Job (petit
+    #: dict ; les fichiers sont écrits par le provider sous l'état de l'agent).
+    workspace: dict | None = None
 
     def as_dict(self):
         return {key: value for key, value in vars(self).items() if value is not None}
@@ -226,13 +230,29 @@ class SandboxSupervisor:
                 if self.clock() >= _deadline(row['deadline_ts']):
                     return self._event(row, 'cancel-requested', 'cancelling', job,
                                        refusal='late')
+                workspace = None
+                if spec.role == 'builder':
+                    # #9725 : le résultat du builder vit sur le PVC, pas dans
+                    # le log du Job. Le provider le relit APRÈS la fin du Job,
+                    # puis l'hôte le valide ; un résultat définitif illisible
+                    # ferme le tour en `failed`, jamais en rejeu infini.
+                    consume = getattr(self.provider, 'consume', None)
+                    if not callable(consume):
+                        raise Refusal('workspace-result')
+                    workspace = consume(spec)
+                    if self.clock() >= _deadline(row['deadline_ts']):
+                        return self._event(row, 'cancel-requested', 'cancelling', job,
+                                           refusal='late')
                 if self.result_path is not None:
                     write_result(self.result_path, result)
-                return self._event(row, 'result', row['state'], job, result=result)
+                return self._event(row, 'result', row['state'], job, result=result,
+                                   workspace=workspace)
             if job.phase == PHASE_FAILED:
                 return self._event(row, 'failed', 'failed', job)
             return self._event(row, 'heartbeat',
                                'running' if job.phase == PHASE_RUNNING else 'bound', job)
+        except ResultUnavailable as exc:
+            return self._event(row, 'failed', 'failed', job, refusal=exc.code)
         except (Refusal, JobUIDConflict) as exc:
             # A foreign Job is neither adopted nor deleted.
             if (isinstance(exc, Refusal) and exc.code != 'job-conflict'

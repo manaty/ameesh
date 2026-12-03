@@ -914,6 +914,27 @@ class SandboxRecheckTest(SandboxCase):
         self.assertEqual(drift.verdict, "changed", drift.diagnostic)
         self.assertIn("limits", drift.changed)
 
+    def test_changement_de_pvc_builder_est_une_borne(self):
+        # #9725 (N #9724) : un claim de workspace/result change est un
+        # changement de borne, pas un changement cosmétique.
+        self.write("agents/tpk-reviewer.md", builder_agent_card())
+        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        self.commit("builder")
+        loaded, findings = self.load(trusted=True)
+        self.assertNoError(findings)
+        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
+                                                "tpk-stg-reviewers")
+        self.assertTrue(admission.ok, admission.diagnostic)
+        self.assertEqual(admission.workspace["claim"], "tpk-workspace")
+        self.assertEqual(admission.result["claim"], "tpk-result")
+        self.write("hotes/tpk-stg-reviewers.md",
+                   builder_host_card().replace("claim: tpk-result", "claim: other-result"))
+        self.commit("pvc result")
+        loaded, _ = self.load(trusted=True)
+        drift = placement.sandbox_recheck(loaded, admission)
+        self.assertEqual(drift.verdict, "changed", drift.diagnostic)
+        self.assertIn("result", drift.changed)
+
     def test_revocation(self):
         _, admission = self.admitted()
         self.write("agents/tpk-reviewer.md", agent_card(status="revoked"))

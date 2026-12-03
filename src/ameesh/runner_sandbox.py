@@ -240,7 +240,8 @@ def kubernetes_provider(options):
     data['job'] = canon.SandboxJob(**data['job'])
     host = SimpleNamespace(policy=canon.HostPolicy(sandbox=canon.SandboxPlacement(**data)))
     return KubernetesJobProvider(host, turn_seconds=options['turn_seconds'],
-                                 secrets=lambda identity: options['secrets'])
+                                 secrets=lambda identity: options['secrets'],
+                                 workspace=options.get('workspace'))
 
 
 def run(worker, spec, selected):
@@ -262,6 +263,8 @@ def run(worker, spec, selected):
     start_options = None
     job = None
     cancel_requested = threading.Event()
+    workspace_prepared = None
+    workspace_spool = os.path.join(worker.cfg.state_dir, 'sandbox-workspace')
 
     def cancel_and_observe():
         """Fence first; keep the supervisor alive until deletion is observed.
@@ -354,6 +357,22 @@ def run(worker, spec, selected):
         turn_context.write(worker.state_dir, document, secrets=turn_context.environment_secrets())
         material = credentials(worker, row)
         persisted = adapter.snapshot()
+        # #9725 : un builder part d'un checkout au head admis. Le bundle et son
+        # jeton restent sur cet hôte (le relais les sert) ; ils sont détruits
+        # au premier service, au TTL, ou à la fin de ce tour.
+        workspace_token = None
+        if getattr(admitted, 'role', 'reviewer') == 'builder':
+            from . import sandbox_workspace
+            try:
+                workspace_prepared = sandbox_workspace.prepare(
+                    repo=worker.agent.get('cwd') or os.getcwd(), turn_id=turn_id,
+                    scope=row['scope'], relay_url=material.base_url,
+                    root=workspace_spool, expires_ts=_deadline(row['deadline_ts']))
+                workspace_token, _ = sandbox_workspace.issue(
+                    worker.db, agent=worker.name, owner=worker.runner.runner_id,
+                    epoch=worker.epoch, turn_id=turn_id, host=worker.runner.host)
+            except sandbox_workspace.WorkspaceError as exc:
+                raise s1.Refusal(exc.code) from None
         relay_admission = None
         relay_base = material.base_url
         if persisted['limits'].get('relay_admission') is True:
@@ -365,6 +384,11 @@ def run(worker, spec, selected):
                          scope=row['scope'], scope_digest=row['scope_digest'], limits=admitted.limits,
                          source=executable_source, prompt=spec['prompt'], relay_url=relay_base,
                          model=persisted['limits']['model'])
+        if workspace_prepared is not None:
+            # Le producteur init ne lit que cette URL, celle du tour même :
+            # aucun jeton de forge, aucune autre route du relais.
+            job_input['workspace_url'] = (
+                material.base_url.rstrip('/') + '/workspace/' + turn_id + '/bundle')
         harness = worker.agent.get('harness') or 'codex'
         if relay_admission is not None:
             job_input['relay_protocol'] = relay_admission.protocol
@@ -376,6 +400,11 @@ def run(worker, spec, selected):
                       harness=harness, role=getattr(admitted, 'role', 'reviewer'))
         options = dict(placement=asdict(host.policy.sandbox), turn_seconds=admitted.limits['turn_seconds'],
                        secrets=dict(prompt=json.dumps(job_input), relay_token=material.token))
+        if workspace_token is not None:
+            options['secrets']['workspace_token'] = workspace_token
+            options['workspace'] = {
+                'root': os.path.join(worker.state_dir, 'sandbox-workspace'),
+                'spool': workspace_spool}
         start_options = dict(provider_factory=__name__ + ':kubernetes_provider',
                              provider_options=options, new_session=True, state_dir=worker.state_dir,
                              orphan_after=admitted.limits['job_seconds'],
@@ -438,6 +467,12 @@ def run(worker, spec, selected):
         return False
     finally:
         monitor_done.set()
+        if workspace_prepared is not None:
+            try:
+                from . import sandbox_workspace
+                sandbox_workspace.discard(workspace_spool, turn_id)
+            except Exception:
+                LOG.warning('sandbox workspace spool cleanup pending (turn=%s)', turn_id)
         if adapter is not None:
             adapter.close()
         with worker.lock:
