@@ -16,7 +16,8 @@ import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from ameesh.canon import HostPolicy, SandboxPlacement, SandboxJob
+from ameesh.canon import (HostPolicy, SandboxPlacement, SandboxJob,
+                          SANDBOX_COPY_IMAGE)
 from ameesh.sandbox_supervisor import SandboxSupervisor
 from ameesh.sandbox_kubernetes import KubernetesJobProvider, FINALIZER
 from ameesh.sandbox_provider import (
@@ -242,21 +243,40 @@ class KubernetesTest(unittest.TestCase):
         turn_volume = [v for v in pod['volumes'] if v['name'] == 'turn'][0]
         self.assertEqual(turn_volume['emptyDir'], {'medium': 'Memory'})
         # The init container is non-root; the emptyDir must be writable by its
-        # uid/gid, hence the pinned identity and fsGroup (#9716, review cx2).
-        self.assertEqual(pod['securityContext']['runAsUser'], 1000)
-        self.assertEqual(pod['securityContext']['runAsGroup'], 1000)
-        self.assertEqual(pod['securityContext']['fsGroup'], 1000)
-        # The copy is 0600 in a 0700 directory, owned by the container user.
+        # uid/gid, hence the policy identity and fsGroup (#9716, review cx2).
+        self.assertEqual(pod['securityContext']['runAsUser'], 65532)
+        self.assertEqual(pod['securityContext']['runAsGroup'], 65532)
+        self.assertEqual(pod['securityContext']['fsGroup'], 65532)
+        # The copy image has no shell dependency (the tour image may be
+        # distroless) and the copy is 0600 in a 0700 directory.
+        self.assertEqual(init['image'], SANDBOX_COPY_IMAGE)
         command = init['command']
-        self.assertEqual(command[:2], ['/bin/sh', '-c'])
-        self.assertIn('chmod 0700 /work/turn', command[2])
-        self.assertIn('cp /secret/prompt /secret/relay_token /work/turn/', command[2])
-        self.assertIn('chmod 0600 /work/turn/prompt /work/turn/relay_token', command[2])
+        self.assertEqual(command[:2], ['/usr/bin/python3', '-c'])
+        self.assertIn("os.makedirs('/work/turn', mode=0o700", command[2])
+        self.assertIn("shutil.copyfile('/secret/' + name, '/work/turn/' + name)",
+                      command[2])
+        self.assertIn("os.chmod('/work/turn/' + name, 0o600)", command[2])
         for work in (init, container):
             self.assertEqual(work['securityContext']['runAsNonRoot'], True)
             self.assertTrue(work['securityContext']['readOnlyRootFilesystem'])
             self.assertFalse(work['securityContext']['allowPrivilegeEscalation'])
             self.assertEqual(work['securityContext']['capabilities'], {'drop': ['ALL']})
+
+    def test_copy_image_and_identity_come_from_the_policy(self):
+        # A Host whose tour image runs under another uid declares the copy
+        # image and the identity; nothing about one image is hard-coded.
+        copy = 'registry.invalid/copy@sha256:' + 'b' * 64
+        self.host.policy.sandbox.copy_image = copy
+        self.host.policy.sandbox.run_as_user = 1001
+        self.host.policy.sandbox.run_as_group = 1002
+        self.host.policy.sandbox.fs_group = 1003
+        self.provider = self.make_provider()
+        job = self.create()
+        pod = self.server.state['jobs'][job.name]['spec']['template']['spec']
+        self.assertEqual(pod['initContainers'][0]['image'], copy)
+        self.assertEqual(pod['securityContext'],
+                         {'seccompProfile': {'type': 'RuntimeDefault'},
+                          'runAsUser': 1001, 'runAsGroup': 1002, 'fsGroup': 1003})
 
     def test_only_a_non_codex_harness_is_carried_in_the_job_environment(self):
         job = self.provider.create(dataclasses.replace(self.spec, harness='deepseek'))

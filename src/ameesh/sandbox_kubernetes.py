@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib import error, parse, request
 
-from .canon import HostPolicy, SandboxPlacement, load_yaml
+from .canon import HostPolicy, SandboxPlacement, SANDBOX_COPY_IMAGE, load_yaml
 from .sandbox_provider import (
     InvalidJob, Job, JobAlreadyExists, JobIdentity, JobNotFound, JobProvider,
     JobSpec, JobUIDConflict, ProviderForbidden, ProviderUnavailable,
@@ -323,12 +323,26 @@ class KubernetesJobProvider(JobProvider):
         # memory-backed emptyDir owned by the container user, with 0600 files in
         # a 0700 directory; only that copy is mounted in the Codex container
         # (#9716, security B on #9666).
-        turn_copy = {'name': 'turn-copy', 'image': spec.image,
+        #
+        # The copy image is its own policy field: the tour image can be
+        # distroless (the kind witness has no /bin/sh nor coreutils), so the
+        # copy is Python and the image is digest-pinned. The uid/gid/fsGroup are
+        # policy fields too (the witness runs 65532, the IMA image appuser 1000),
+        # never a guess about one image.
+        copy_script = (
+            "import os, shutil\n"
+            "os.makedirs('/work/turn', mode=0o700, exist_ok=True)\n"
+            "for name in ('prompt', 'relay_token'):\n"
+            "    shutil.copyfile('/secret/' + name, '/work/turn/' + name)\n"
+            "    os.chmod('/work/turn/' + name, 0o600)\n"
+            "os.chmod('/work/turn', 0o700)\n")
+        copy_image = self.policy.get('copy_image') or SANDBOX_COPY_IMAGE
+        run_as_user = self.policy.get('run_as_user', 65532)
+        run_as_group = self.policy.get('run_as_group', 65532)
+        fs_group = self.policy.get('fs_group', 65532)
+        turn_copy = {'name': 'turn-copy', 'image': copy_image,
                      'securityContext': dict(hardening),
-                     'command': ['/bin/sh', '-c',
-                                 'set -eu; mkdir -p /work/turn; chmod 0700 /work/turn; '
-                                 'cp /secret/prompt /secret/relay_token /work/turn/; '
-                                 'chmod 0600 /work/turn/prompt /work/turn/relay_token'],
+                     'command': ['/usr/bin/python3', '-c', copy_script],
                      'volumeMounts': [{'name': 'turn-secret', 'mountPath': '/secret',
                                        'readOnly': True},
                                       {'name': 'turn', 'mountPath': '/work'}]}
@@ -354,16 +368,16 @@ class KubernetesJobProvider(JobProvider):
                           'ttlSecondsAfterFinished': spec.ttl_seconds_after_finished,
                           'template': {'metadata': {'labels': identity.labels}, 'spec': {
                               'restartPolicy': 'Never', 'automountServiceAccountToken': False,
-                              # The init container runs as the image user and
-                              # creates the writable copy; the emptyDir root is
-                              # root-owned by default, so the pod pins appuser
-                              # (uid/gid 1000) and gives the volume a matching
-                              # fsGroup. Without it mkdir fails EACCES (#9716,
-                              # review cx2).
+                              # The init container is non-root and creates
+                              # the writable copy; the emptyDir root is
+                              # root-owned by default, so the pod uses the
+                              # policy identity and a matching fsGroup. Without
+                              # it mkdir fails EACCES (#9716, review cx2).
                               'securityContext': {
                                   'seccompProfile': {'type': 'RuntimeDefault'},
-                                  'runAsUser': 1000, 'runAsGroup': 1000,
-                                  'fsGroup': 1000},
+                                  'runAsUser': run_as_user,
+                                  'runAsGroup': run_as_group,
+                                  'fsGroup': fs_group},
                               'initContainers': [turn_copy],
                               'containers': [container], 'volumes': [
                                   {'name': 'turn-secret', 'secret': {'secretName': identity.name,
