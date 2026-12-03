@@ -1,5 +1,5 @@
 #9721 (jumeau de #8554, parent #8029) – préparer puis inscrire AG2 dans l'adaptateur VM, comme AG1. Gestes root :
-AG2 : compte vm-operator ; /opt/ameesh-vm-adapter (v1.84.0) ; journald persistent si absent ; clé forcée + sshd 55 (reload) ; sudoers poweroff --no-block ; cartes (DSN 10.78.0.10) ; ACL --x ; minuteur santé ; passfile vm_probe copié d'AG3 (hôte réécrit) ; lecture des UUID dans les métadonnées de la VM. AG3 : lecture root.
-BG : clé ag2, known_hosts, cible ; au feu de mesh-design, fusion d'AG2 dans enrollment.json (sauvegarde avant), si la relève des rôles élus est prouvée.
-Hub (route root nommée ici) : l'enveloppeur de veille, le sudoers et la commande forcée acceptent aussi « entrer|sortir ameesh-agents-2 » (sortir passe --pour) ; pg_hba vm_probe 10.78.0.12 seulement si la ligne /24 manque.
+AG2 : ménage (caches pip/uv, puis worktrees via l'outil L73 de #9642, qui garde les commits non poussés) ; compte vm-operator ; /opt/ameesh-vm-adapter (v1.84.0) ; journald 256M ; clé forcée + sshd 55 ; sudoers poweroff ; cartes ; ACL ; minuteur santé ; passfile vm_probe copié d'AG3 ; UUID lus dans les métadonnées d'AG2.
+BG : clé ag2, known_hosts, cible ; au feu de mesh-design, ajout d'AG2 à enrollment.json (sauvegarde), si la relève des rôles et l'absence de CI de paquet sont prouvées.
+Hub (route root nommée ici) : l'enveloppeur de veille accepte aussi ameesh-agents-2 (jamais --sans-sauvegarde) ; pg_hba seulement si nécessaire.
 a) oui, tout ; b) oui, sauf hub et activation ; c) non.

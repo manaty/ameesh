@@ -189,9 +189,12 @@ veille)
   H=(-F none -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=$E/ssh/hub_vm-veille.key -o UserKnownHostsFile=$E/ssh/known_hosts_hub -o StrictHostKeyChecking=yes -l vm-veille)
   HD=${SORTIR[-3]}
   # #9721 : après hub-ag2, « entrer|sortir ameesh-agents-1|2 » sont admis ; tout le reste est refusé. « entrer » n'est JAMAIS lancé.
-  for c in id etat entrer sortir "entrer ameesh-agents-3" "sortir manaty-mesh-1" "entrer ameesh-agents-2 x" "sortir --sans-sauvegarde x" "sortir ameesh-agents-2;id" "/bin/sh -c id"; do
+  for c in id etat entrer sortir "entrer ameesh-agents-3" "sortir manaty-mesh-1" "entrer ameesh-agents-2 x" "sortir --sans-sauvegarde x" "sortir ameesh-agents-2;id" "entrer ameesh-agents-2 --sans-sauvegarde" "sortir ameesh-agents-2 --sans-sauvegarde" "entrer ameesh-agents-1 --sans-sauvegarde" "/bin/sh -c id"; do
     rc=0; ssh "${H[@]}" "$HD" "$c" >/dev/null 2>&1 || rc=$?
     [ $rc -ne 0 ] && [ $rc -ne 255 ] && echo "OK   refus rc=$rc : $c" || { echo "ECHEC « $c » rc=$rc"; ECHEC=1; }; done
+  # mesh-design #242566 (2) : l'enveloppeur vivant ne contient pas --sans-sauvegarde et le refuse en argument (rc 2, sans effet).
+  r=$($HUB_SSH bash -s <<<'W=/usr/local/sbin/ameesh-mode-veille; grep -q -- sans-sauvegarde $W /usr/local/sbin/ameesh-mode-veille-ssh && echo PRESENT; $W entrer ameesh-agents-2 --sans-sauvegarde >/dev/null 2>&1; echo rc=$?')
+  [ "$r" = rc=2 ] && echo "OK   enveloppeur sans --sans-sauvegarde, argument refusé rc 2 (aucune veille, VM allumée)" || { echo "ECHEC --sans-sauvegarde : « $r »"; ECHEC=1; }
   out=$(ssh "${H[@]}" -tt "$HD" sortir ameesh-agents-2 2>&1); echo "$out" | grep -qi "PTY allocation request failed" && echo "OK   PTY refusé" || { echo "ECHEC PTY"; ECHEC=1; }
   et2=$($HUB_SSH bash -s <<<"${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh} etat" | head -1)
   [ "$et2" = mode=actif ] && echo "OK   mode veille toujours actif (aucune entrée)" || { echo "ECHEC état après test : $et2"; ECHEC=1; }

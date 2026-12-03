@@ -20,6 +20,7 @@
 # Usage (à blanc par défaut ; --apply explicite ; une partie à la fois, dans cet ordre) :
 #   ./pose-AG2-vm-operator.sh [--dry-run|--apply] releve          # lecture seule AG2/AG3/BG + hôtes des rôles, jamais d'effet
 #   ./pose-AG2-vm-operator.sh [--dry-run|--apply] uuid            # root AG2 (lecture des métadonnées) -> entree.json 0600 agent
+#   ./pose-AG2-vm-operator.sh [--dry-run|--apply] menage          # root AG2 : caches pip/uv puis outil L73 (#9642), consigné au lot
 #   ./pose-AG2-vm-operator.sh [--dry-run|--apply] cle             # agent@BG : paire dédiée ag2_vm-operator
 #   PROBE=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] ag2     # agent@BG -> root@AG2 (gestes root AG2)
 #   ./pose-AG2-vm-operator.sh [--dry-run|--apply] passfile-de-ag3 <TS>  # root AG3 -> root AG2, flux sans disque BG
@@ -28,6 +29,7 @@
 #   HUB_SSH='<route root hub>' SHA_8557=<sha> ./pose-AG2-vm-operator.sh [--dry-run|--apply] hub-ag2   # extension de l'enveloppeur
 #   HUB_SSH='<route root hub>' ./pose-AG2-vm-operator.sh [--dry-run|--apply] hub-pg-hba   # SEULEMENT si /24 absente
 #   PROBE=… HUB_SSH=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] pre-activer  # agent : conditions (relève des rôles, tests) → reçu 15 min
+#   PROBE=… ./pose-AG2-vm-operator.sh verifier-recu                # agent : liaison du reçu + conditions volatiles (appelé par activer)
 #   sudo PROBE=… ./pose-AG2-vm-operator.sh [--dry-run|--apply] activer   # ROOT BG : fusion dans enrollment.json (feu)
 # Puis : tests-AG2-vm-operator.sh. Retour : retour-AG2-vm-operator.sh.
 # Hérité de #8554 v3.x (relectures cx2/impl-03) : set -E + trap ERR (v3.8/v3.9) ; arguments ssh par « set -- » %q (v3.12) ;
@@ -41,7 +43,11 @@ set -Eeuo pipefail   # v3.9 (impl-03) : -E pour que le trap ERR voie les échecs
 ICI=$(cd "$(dirname "$0")" && pwd)
 AG2=78.232.60.1; AG3=51.15.137.245; HOTE=ameesh-agents-2; LOGIN=vm-operator
 PROBE=${PROBE:-}   # sonde : persona placée sur AG2, choisie au relevé (E11) ; obligatoire pour ag2, bg, pre-activer, activer
-OPDIR=/home/agent/.local/state/ameesh/operators/9721-ag2   # entree.json (UUID), 0700/0600 agent, hors dépôt
+OPDIR=${OPDIR_9721:-/home/agent/.local/state/ameesh/operators/9721-ag2}   # entree.json (UUID), 0700/0600 agent, hors dépôt
+# v1.1 (avis cx2 #242561) : surcharges réservées au simulateur sim-activation.sh (jamais au réel) : OPDIR_9721, ADAPTER_ETC,
+# CANON_9721, CANON_MIN_9721, TESTS_9721, SIM_HHMM. Au réel elles sont absentes et les valeurs par défaut s'appliquent.
+CANON=${CANON_9721:-/home/agent/canon}; CANON_MIN=${CANON_MIN_9721:-56d114f}   # canon BG : présent, lisible, ⊇ #344
+TESTS=${TESTS_9721:-$ICI/tests-AG2-vm-operator.sh}; AG1=78.232.56.22   # AG1 : autre candidat des rôles élus (runner du rôle lu en root, lecture)
 M=4a3e9dac52202af1c1b79f923ee86eda1958bc6d
 SRC=/home/agent/development/manaty/ameesh
 CLE_DIR=/home/agent/.config/ameesh-vm-adapter/9721-cle; CLE=$CLE_DIR/ag2_vm-operator
@@ -49,11 +55,11 @@ CLE_HUB_BG=/etc/ameesh-vm-adapter/ssh/hub_vm-veille.key   # clé hub EXISTANTE (
 HUB_DEST=${HUB_DEST:-10.77.0.1}; VLOGIN=vm-veille      # destination SSH du worker vers le hub (relevé E14)
 DB_HOST=10.78.0.10; DB_PORT=5432                        # DSN AG2 (mesh-design #238008)
 MV=${MV:-/opt/ameesh/src/deploy/serveur/replication/mode-veille.sh}   # chemin sur le hub (relevé E14)
-E=/etc/ameesh-vm-adapter
+E=${ADAPTER_ETC:-/etc/ameesh-vm-adapter}
 APPLY=0
 case ${1:-} in --apply) APPLY=1; shift;; --dry-run) shift;; esac
-PARTIE=${1:?partie : releve|uuid|cle|ag2|passfile-de-ag3|bg|releve-hub|hub-ag2|hub-pg-hba|pre-activer|activer}; shift || true
-case $PARTIE in ag2|bg|pre-activer|activer) [[ $PROBE =~ ^[a-z0-9][a-z0-9-]{1,62}$ ]] || { echo "STOP: PROBE (sonde placée sur AG2, relevé E11) obligatoire pour $PARTIE" >&2; exit 2; };; esac
+PARTIE=${1:?partie : releve|uuid|menage|cle|ag2|passfile-de-ag3|bg|releve-hub|hub-ag2|hub-pg-hba|pre-activer|verifier-recu|activer}; shift || true
+case $PARTIE in ag2|bg|pre-activer|verifier-recu|activer) [[ $PROBE =~ ^[a-z0-9][a-z0-9-]{1,62}$ ]] || { echo "STOP: PROBE (sonde placée sur AG2, relevé E11) obligatoire pour $PARTIE" >&2; exit 2; };; esac
 stop() { echo "STOP: $*" >&2; exit 2; }
 # v3.8 : un échec non capté (errexit) n'est plus muet : ligne et partie, et rappel du retour.
 trap 'echo "ÉCHEC (rc=$?) ligne $LINENO, partie ${PARTIE:-?} : état partiel possible ; retour-AG2-vm-operator.sh --dry-run puis --apply" >&2' ERR
@@ -113,38 +119,95 @@ print(" ".join(k+"="+kv[k] for k in ("host","port","dbname","user","sslmode","pa
 cible_rendue() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["probe_agent"]=="__SONDE_AG2_A_CHOISIR__"; d["probe_agent"]=sys.argv[2]; print(json.dumps(d,indent=2,ensure_ascii=False))' "$ICI/cible-ameesh-agents-2.json" "$PROBE"; }
 
 
-# Relève des rôles élus portés par AG2 (mesh-design, #9721) : LECTURE SEULE. Rend 0 seulement si, pour chaque rôle élu
-# dont AG2 est détenteur ou candidat (canon agents/*.md `candidats:`), au moins un AUTRE candidat est admis, non drainé,
-# avec un runner actif du rôle, et si `ameesh role status` (lu sous ameesh sur AG2, via la base du hub) classe ce
-# candidat. Le hub (manaty-mesh-1, capacity: services, max_agents 0) porte l'élection (base, baux) mais aucun rôle :
-# « la relève passe par le hub » = la réclamation du bail par l'autre candidat à travers la base du hub.
-releve_roles() {
-  local ROLES r autres ok=0
-  ROLES=$(grep -l '^candidats:.*ameesh-agents-2' /home/agent/canon/agents/*.md 2>/dev/null | xargs -r -n1 basename | sed 's/\.md$//')
-  [ -n "$ROLES" ] || { echo "   aucun rôle élu candidat sur AG2 (canon) : rien à relever"; return 0; }
-  git -C /home/agent/canon merge-base --is-ancestor 56d114f HEAD 2>/dev/null || { echo "   ÉCART : canon BG avant 56d114f"; ok=1; }
+# B3 (avis cx2 #242561) — « hors CI de paquet », PREUVE POSITIVE par lecture GitHub (gh, lecture seule) : pour chacun des
+# états non terminés (queued, in_progress, waiting, requested, pending), `gh run list -R manaty/ameesh --status S` doit
+# répondre (rc 0, JSON liste) et ne contenir AUCUN run du workflow « paquet » ni d'une branche integration/paquet-*
+# (la CI d'un paquet horaire tourne sur sa branche d'intégration). Une erreur gh, une sortie non JSON = STOP (fermé).
+# Choix : c'est la source de vérité des runs (la même que lit ameesh notify) ; l'heure seule ne prouve rien.
+ci_paquet_libre() {
+  local st out n=0
+  for st in queued in_progress waiting requested pending; do
+    if ! out=$(gh run list -R manaty/ameesh --status "$st" --limit 100 --json databaseId,workflowName,headBranch,status 2>&1); then
+      echo "   ÉCART : gh run list --status $st en erreur : $(tail -1 <<<"$out")"; return 1; fi
+    n=$(python3 -I -c '
+import json, sys
+runs = json.loads(sys.stdin.read()); assert isinstance(runs, list)
+hit = [r for r in runs if r.get("workflowName") == "paquet" or str(r.get("headBranch") or "").startswith("integration/paquet-")]
+for r in hit: print("run %s %s %s" % (r.get("databaseId"), r.get("workflowName"), r.get("headBranch")), file=sys.stderr)
+print(len(hit))' <<<"$out" 2>"$TMPE") || { echo "   ÉCART : réponse gh illisible ($st)"; return 1; }
+    [ "$n" = 0 ] || { echo "   ÉCART : CI de paquet en cours ($st) : $(tr '\n' ';' < "$TMPE")"; return 1; }
+  done
+  echo "   OK   aucune CI de paquet en cours (5 états lus)"; }
+creneau_libre() { local h=${SIM_HHMM:-$(date -u +%H%M)}
+  if { [ "$h" -ge 0930 ] && [ "$h" -le 1030 ]; } || { [ "$h" -ge 2130 ] && [ "$h" -le 2230 ]; }; then echo "   ÉCART : trop près d'une coupure ($h Z)"; return 1; fi
+  echo "   OK   hors coupures ($h Z)"; }
+# B2 — reçu de pre-activer : LIÉ à la sonde, aux empreintes de entree.json, de la cible rendue et posée, de
+# enrollment.json et du canon, et à l'état vérifié ; invalidé au DÉBUT de chaque pre-activer ; activer le recontrôle.
+empreintes_activation() { python3 -I - "$OPDIR/entree.json" "$E/cibles/ameesh-agents-2.json" "$E/enrollment.json" "$PROBE" "$(git -C "$CANON" rev-parse HEAD 2>/dev/null)" "$(cible_rendue | sha256sum | cut -c1-64)" <<'PY3'
+import hashlib, json, sys
+h = lambda f: hashlib.sha256(open(f, 'rb').read()).hexdigest()
+entree, cible, enr, probe, canon, rendue = sys.argv[1:7]
+assert canon, 'canon illisible'
+print(json.dumps({'schema': 'its9721-pre-activer/1', 'probe': probe, 'entree': h(entree), 'cible_posee': h(cible),
+                  'cible_rendue': rendue, 'enrollment': h(enr), 'canon': canon}, sort_keys=True))
+PY3
+}
+conditions_volatiles() { local ok=0
+  echo "== relève des rôles élus (#9721, mesh-design #242566)"; releve_roles || ok=1
+  echo "== CI de paquet"; ci_paquet_libre || ok=1
+  echo "== créneau"; creneau_libre || ok=1
+  return $ok; }
+
+# Relève des rôles élus portés par AG2 (#9721) — v2 (avis cx2 #242561 B1 + mesh-design #242566 (3)) : LECTURE SEULE,
+# FERMÉE PAR DÉFAUT : rend 0 SEULEMENT si tout est prouvé positivement ; toute erreur (canon, ssh, commande, JSON) est
+# nommée et vaut écart. Règle (mesh-design #242566) : pour CHAQUE rôle élu dont AG2 est candidat (canon `candidats:`),
+#  (a) il existe au moins un AUTRE candidat dans le canon, ET
+#  (b) cet autre candidat est soit EN LIGNE ET PRÊT (`ameesh role status ROLE --json`, lu sous ameesh sur AG2 :
+#      rc 0, un seul objet, name = ROLE, non stopped, le candidat présent avec ready = true ET fresh = true — une
+#      candidature fraîche et prête est publiée par le runner vivant du rôle), soit INSCRIT dans enrollment.json
+#      de BG (inscription lisible, enabled = true, l'hôte dans targets) et donc réveillable par l'adaptateur.
+# Un autre candidat non inscrit ET non prêt (AG1 drainé hors inscription) = écart (STOP de pre-activer/activer).
+# Canon : $CANON présent, dépôt git lisible, HEAD ⊇ $CANON_MIN (#344) ; aucun rôle candidat sur AG2, ou mesh-design
+# absent (placé sur AG2, #242532) = écart (canon inattendu), jamais « rien à relever ».
+# Le hub (manaty-mesh-1, capacity: services, max_agents 0) porte l'élection (base, baux) mais aucun rôle.
+_releve_roles() {
+  local ROLES r h autres out ok=0 un_ok
+  [ -d "$CANON/.git" ] && [ -r "$CANON/agents" ] || { echo "   ÉCART : canon $CANON absent ou illisible"; return 1; }
+  git -C "$CANON" rev-parse -q --verify HEAD >/dev/null 2>&1 || { echo "   ÉCART : canon $CANON sans HEAD lisible"; return 1; }
+  git -C "$CANON" merge-base --is-ancestor "$CANON_MIN" HEAD 2>/dev/null || { echo "   ÉCART : canon $CANON avant $CANON_MIN (ou $CANON_MIN inconnu)"; return 1; }
+  ROLES=$(grep -l -E '^candidats:.*\bameesh-agents-2\b' "$CANON"/agents/*.md 2>/dev/null | xargs -r -n1 basename | sed 's/\.md$//' | sort -u)
+  [ -n "$ROLES" ] || { echo "   ÉCART : aucun rôle élu candidat sur AG2 dans le canon (attendu au moins mesh-design)"; return 1; }
+  grep -qx mesh-design <<<"$ROLES" || { echo "   ÉCART : mesh-design absent des rôles candidats sur AG2 (canon inattendu)"; return 1; }
+  local INSCRITS
+  INSCRITS=$(python3 -I -c 'import json,sys; e=json.load(open(sys.argv[1])); assert e.get("enabled") is True, "inscription désactivée"; print(" ".join(sorted(e["targets"])))' "$E/enrollment.json" 2>"$TMPE") \
+    || { echo "   ÉCART : enrollment.json illisible ou désactivé ($(tail -1 "$TMPE"))"; return 1; }
   for r in $ROLES; do
-    autres=$(sed -n 's/^candidats:[[:space:]]*\[\(.*\)\]/\1/p' "/home/agent/canon/agents/$r.md" | tr ',' '\n' | tr -d ' ' | grep -vx 'ameesh-agents-2')
-    echo "   rôle $r : autres candidats canon = ${autres:-AUCUN}"
-    [ -n "$autres" ] || { echo "   ÉCART : $r n'a aucun autre candidat que AG2"; ok=1; continue; }
-    st=$(RC "$r" <<'EOS2'
-runuser -u ameesh -- env HOME=/home/ameesh /home/ameesh/.local/bin/ameesh role status "$1" 2>&1 | head -20
+    autres=$(sed -n 's/^candidats:[[:space:]]*\[\(.*\)\]/\1/p' "$CANON/agents/$r.md" | tr ',' '\n' | tr -d ' "'"'" | grep -vx 'ameesh-agents-2' | grep .) \
+      || { echo "   ÉCART : $r n'a aucun autre candidat que AG2 dans le canon"; ok=1; continue; }
+    un_ok=0
+    if out=$(RC "$r" <<'EOS2'
+runuser -u ameesh -- env HOME=/home/ameesh /home/ameesh/.local/bin/ameesh role status "$1" --json
 EOS2
-) || true
-    echo "$st" | sed 's/^/      /'
-    local vu=0 h
-    for h in $autres; do echo "$st" | grep -q -- "$h" && vu=1; done
-    [ $vu = 1 ] || { echo "   ÉCART : role status $r ne classe aucun autre candidat ($autres)"; ok=1; }
+); then :; else echo "   NOTE : $r : role status en erreur (ssh ou commande, rc $?) : seule l'inscription peut prouver"; out=; fi
     for h in $autres; do
-      # l'autre candidat ne doit être ni drainé ni en retour (porte fermée) au moment du premier drainage d'AG2
-      d=$(RC "$h" <<'EOS2'
-runuser -u ameesh -- env HOME=/home/ameesh /home/ameesh/.local/bin/ameesh hosts "$1" 2>&1 | grep -iE 'draining|returning|stopped|hold' | head -3
-EOS2
-) || true
-      [ -z "$d" ] || { echo "   ÉCART : candidat $h non disponible : $d"; ok=1; }
+      if [ -n "$out" ] && python3 -I -c '
+import json, sys
+r, h, txt = sys.argv[1], sys.argv[2], sys.stdin.read()
+objs = [json.loads(l) for l in txt.splitlines() if l.strip()]
+assert len(objs) == 1, "attendu 1 objet, %d" % len(objs)
+o = objs[0]; assert o.get("name") == r, "name %r" % o.get("name"); assert not o.get("stopped"), "rôle arrêté"
+c = [x for x in o.get("candidates") or [] if x.get("host") == h]
+assert len(c) == 1, "candidat %s absent du classement" % h
+assert c[0].get("ready") is True and c[0].get("fresh") is True, "candidat %s ready=%r fresh=%r (%s)" % (h, c[0].get("ready"), c[0].get("fresh"), c[0].get("diagnostic"))
+' "$r" "$h" <<<"$out" 2>"$TMPE"; then echo "   OK   $r : relève vers $h EN LIGNE ET PRÊT (ready+fresh)"; un_ok=1; continue; fi
+      [ -z "$out" ] || echo "   NOTE : $r/$h non prêt : $(tail -1 "$TMPE" 2>/dev/null)"
+      if grep -qw -- "$h" <<<"$INSCRITS"; then echo "   OK   $r : relève vers $h RÉVEILLABLE (inscrit dans enrollment.json)"; un_ok=1; continue; fi
+      echo "   ÉCART : $r/$h ni prêt ni inscrit"
     done
+    [ $un_ok = 1 ] || { echo "   ÉCART : $r sans relève prouvée"; ok=1; }
   done
   return $ok; }
+releve_roles() { local rc; TMPE=$(mktemp); _releve_roles && rc=0 || rc=$?; rm -f "$TMPE"; return $rc; }
 
 case $PARTIE in
 # ---------------------------------------------------------------------------------------------------
@@ -195,6 +258,28 @@ echo "== E16 carte canon AG2 (#344) : $(git -C /home/agent/canon log -1 --format
 echo "== E15 relève des rôles élus portés par AG2 (STOP à l'activation si écart) :"
 releve_roles && echo "   relève OK" || echo "   relève NON prouvée : activation refusée tant qu'elle l'est"
 echo "(relevé seul, aucun effet)"
+;;
+# ---------------------------------------------------------------------------------------------------
+menage)   # mesh-design #242566 (1) : partie SÉPARÉE, root AG2, à blanc par défaut, résultat à consigner au lot #9721.
+          # Seuil dur 10 Gio (préalable ag2), cible ≥ 12 Gio. Ordre fixé : a) caches pip/uv de l'utilisateur ameesh ;
+          # b) worktrees de /home/ameesh/work classés par l'outil L73 (`ameesh housekeeping`, #9642 livré dans le paquet
+          #    #9682 / v1.84.0) : un worktree avec des commits non poussés RESTE (garantie de l'outil, aucune heuristique ici) ;
+          # c) journald : 256M au lieu de 500M, posé par G4 (partie ag2), rien ici.
+RC "$APPLY" <<'EOS'
+set -Eeuo pipefail; APPLY=$1; C=/home/ameesh/.cache; A() { runuser -u ameesh -- env HOME=/home/ameesh /home/ameesh/.local/bin/ameesh "$@"; }
+libre() { df -k --output=avail / | tail -1; }
+echo "== disque / avant : $(( $(libre) / 1024 / 1024 )) Gio libres (seuil 10, cible 12)"
+echo "== a) caches : $(du -sh $C/pip $C/uv 2>/dev/null | tr '\n' ' ')"
+echo "== b) outil L73, passage à blanc (rien retiré) :"
+A housekeeping --dry-run 2>&1 | sed 's/^/   /' | tail -40
+[ "$APPLY" = 1 ] || { echo "(à blanc : aucun effet)"; exit 0; }
+! pgrep -u ameesh -x 'pip|pip3|uv' >/dev/null || { echo "STOP : pip/uv en cours sous ameesh"; exit 1; }
+for d in "$C/pip" "$C/uv"; do [ -d "$d" ] && [ ! -L "$d" ] && rm -rf --one-file-system -- "$d"; done
+echo "   a) caches retirés ; libre : $(( $(libre) / 1024 / 1024 )) Gio"
+A housekeeping --apply --by "bureau #9721 (mesh-design #242566)" 2>&1 | sed 's/^/   /' | tail -40
+L=$(libre); echo "== disque / après : $(( L / 1024 / 1024 )) Gio libres ; seuil 10 Gio : $([ "$L" -gt $((10*1024*1024)) ] && echo OK || echo NON) ; cible 12 Gio : $([ "$L" -ge $((12*1024*1024)) ] && echo atteinte || echo NON atteinte)"
+echo "(à consigner au lot #9721 : sortie ci-dessus)"
+EOS
 ;;
 # ---------------------------------------------------------------------------------------------------
 cle)      # agent@BG, sans root : paire dédiée AG2 seulement ; la clé hub_vm-veille existante (pose AG1) est réutilisée.
@@ -302,11 +387,11 @@ if [ "$st" = persistent ] || { [ "${st:-auto}" = auto ] && [ -d /var/log/journal
   echo "journald déjà persistant (Storage=${st:-auto} effectif, /var/log/journal présent) : inchangé"; exit 0; fi
 F=/etc/systemd/journald.conf.d/persistent.conf; [ ! -e "$F" ] || { echo "$F existe sans Storage=persistent effectif"; exit 1; }
 [ -d /etc/systemd/journald.conf.d ] || { install -d -m 755 -o root -g root /etc/systemd/journald.conf.d; touch "$OPS/journald-dir-cree"; }
-printf '%s\n' '# #9721 : journal persistant pour previous_boot (README deploy/vm-adapter étape 5)' '[Journal]' 'Storage=persistent' 'SystemMaxUse=500M' > "$OPS/persistent.conf"
+printf '%s\n' '# #9721 : journal persistant pour previous_boot (README deploy/vm-adapter étape 5)' '[Journal]' 'Storage=persistent' 'SystemMaxUse=256M' > "$OPS/persistent.conf"
 install -m 644 -o root -g root "$OPS/persistent.conf" "$F"; touch "$OPS/journald-pose"
 systemctl restart systemd-journald; journalctl --flush
 [ "$(systemd-analyze cat-config systemd/journald.conf | sed -n 's/^Storage=//p' | tail -1)" = persistent ] && [ -d /var/log/journal ] || { echo "journald non persistent après pose"; exit 1; }
-echo "journald persistent posé (SystemMaxUse=500M)"
+echo "journald persistent posé (SystemMaxUse=256M, mesh-design #242566)"
 EOS
 # 5. Clé DÉDIÉE forcée (root 0644) + Match sshd ; contrôles avant/après ; reload sous session tenue.
 RC "$LOGIN" "$OPS" "$PUB_B64" <<'EOS'
@@ -566,6 +651,10 @@ case ${SSH_ORIGINAL_COMMAND:-} in
 esac
 SH
 for f in ameesh-mode-veille ameesh-mode-veille-ssh; do bash -n "$OPS/$f"; done
+# mesh-design #242566 (2) : l'enveloppeur ne passe JAMAIS --sans-sauvegarde (la garde de sauvegarde < 26 h de mode-veille
+# reste entière) ; tout argument en plus est refusé (rc 2) AVANT mode-veille : la veille n'est pas posée, l'adaptateur
+# n'arrête pas la VM (échec de standby_enter_argv = attente, README vm-adapter).
+! grep -q -- 'sans-sauvegarde' "$OPS/ameesh-mode-veille" "$OPS/ameesh-mode-veille-ssh" || { echo "enveloppeur porte --sans-sauvegarde : refus"; exit 1; }
 # H9 sudoers : quatre argv exacts
 F="$OPS/ameesh-vm-veille.sudoers.neuf"
 printf '%s\n' '# #8554 + #9721 : mode veille de la base, quatre argv seulement' \
@@ -576,7 +665,7 @@ install -m 440 -o root -g root "$F" /etc/sudoers.d/ameesh-vm-veille; visudo -c >
 for f in ameesh-mode-veille ameesh-mode-veille-ssh; do install -m 755 -o root -g root "$OPS/$f" /usr/local/sbin/$f; done
 sudo -l -U "$L" | grep -c 'ameesh-mode-veille' >/dev/null
 # Contrôles sans effet : noms hors liste refusés par l'enveloppeur (rc 2) AVANT tout appel à mode-veille.
-for a in "entrer ameesh-agents-3" "sortir manaty-mesh-1" "etat x" "entrer"; do
+for a in "entrer ameesh-agents-3" "sortir manaty-mesh-1" "etat x" "entrer" "entrer ameesh-agents-2 --sans-sauvegarde" "entrer ameesh-agents-1 --sans-sauvegarde" "sortir ameesh-agents-2 --sans-sauvegarde"; do
   rc=0; /usr/local/sbin/ameesh-mode-veille $a >/dev/null 2>&1 || rc=$?; [ $rc = 2 ] || { echo "enveloppeur accepte « $a » (rc $rc) : retour aux fichiers d'avant"; install -m 440 -o root -g root "$OPS/avant/ameesh-vm-veille" /etc/sudoers.d/ameesh-vm-veille; for g in ameesh-mode-veille ameesh-mode-veille-ssh; do install -m 755 -o root -g root "$OPS/avant/$g" /usr/local/sbin/$g; done; exit 1; }; done
 echo "hub-ag2 posé (reçus $OPS) ; aucun reload sshd nécessaire (authorized_keys et drop-in inchangés)"
 EOS
@@ -681,24 +770,47 @@ PY2
 ;;
 # ---------------------------------------------------------------------------------------------------
 # ---------------------------------------------------------------------------------------------------
-pre-activer)  # agent@BG, LECTURE : conditions de l'activation, reçu daté consommé par « activer » (≤ 15 min).
+pre-activer)  # agent@BG, LECTURE : conditions de l'activation ; reçu LIÉ (B2), invalidé au début, valable 15 min.
 [ "$(id -un)" = agent ] || stop "partie pre-activer : sous agent"
+rm -f "$OPDIR/pre-activer.ok"                 # B2 : tout pre-activer commence par invalider le reçu précédent
 [ -f "$OPDIR/entree.json" ] || stop "entree.json absent (partie uuid)"
-ok=0
-echo "== relève des rôles élus (mesh-design, #9721)"; releve_roles || { echo "STOP : relève des rôles élus non prouvée"; ok=1; }
-echo "== cible acceptée par vm-commande et sonde active"; "$ICI/tests-AG2-vm-operator.sh" --apply fin >/dev/null 2>&1 && echo "   tests fin OK" || { echo "STOP : tests fin en échec"; ok=1; }
-echo "== inscription hors ligne"; PROBE="$PROBE" "$ICI/tests-AG2-vm-operator.sh" --apply inscription "$OPDIR/entree.json" || ok=1
-echo "== chemin veille vers le hub (sortir ameesh-agents-2 hors veille, no-op)"; [ -n "${HUB_SSH:-}" ] && { "$ICI/tests-AG2-vm-operator.sh" --apply veille >/dev/null 2>&1 && echo "   veille OK" || { echo "STOP : veille"; ok=1; }; } || { echo "STOP : HUB_SSH requis pour le test veille"; ok=1; }
-echo "== fenêtre : hors coupures 10:00Z/22:00Z (±30 min) et hors CI de paquet"
-h=$(date -u +%H%M); { [ "$h" -ge 0930 ] && [ "$h" -le 1030 ]; } || { [ "$h" -ge 2130 ] && [ "$h" -le 2230 ]; } && { echo "STOP : trop près d'une coupure ($h Z)"; ok=1; }
-[ $ok = 0 ] || exit 3
-[ $APPLY = 1 ] || { echo "(à blanc) conditions réunies ; --apply écrit le reçu daté"; exit 0; }
-date -u +%s > "$OPDIR/pre-activer.ok"; chmod 600 "$OPDIR/pre-activer.ok"; echo "reçu pre-activer écrit (valable 15 min)"
+cmp -s <(cible_rendue) "$E/cibles/ameesh-agents-2.json" || stop "cible posée ≠ pièce rendue avec la sonde $PROBE"
+ok=0; TMPE=$(mktemp)
+conditions_volatiles || ok=1
+echo "== cible acceptée par vm-commande et sonde active"; PROBE="$PROBE" "$TESTS" --apply fin >/dev/null 2>&1 && echo "   OK   tests fin" || { echo "   ÉCART : tests fin"; ok=1; }
+echo "== inscription hors ligne"; PROBE="$PROBE" "$TESTS" --apply inscription "$OPDIR/entree.json" >/dev/null 2>&1 && echo "   OK   inscription" || { echo "   ÉCART : inscription refusée"; ok=1; }
+echo "== chemin veille vers le hub (sortir ameesh-agents-2 hors veille, no-op ; --sans-sauvegarde refusé)"
+if [ -n "${HUB_SSH:-}" ]; then PROBE="$PROBE" "$TESTS" --apply veille >/dev/null 2>&1 && echo "   OK   veille" || { echo "   ÉCART : veille"; ok=1; }; else echo "   ÉCART : HUB_SSH requis pour le test veille"; ok=1; fi
+rm -f "$TMPE"
+[ $ok = 0 ] || { echo "STOP : conditions non réunies, aucun reçu"; exit 3; }
+[ $APPLY = 1 ] || { echo "(à blanc) conditions réunies ; --apply écrit le reçu lié"; exit 0; }
+E1=$(empreintes_activation) || stop "empreintes illisibles"
+python3 -I -c 'import json,sys,time; d=json.loads(sys.argv[1]); d["ts"]=int(time.time()); d["verifie"]="releve_roles+ci_paquet+creneau+tests fin/inscription/veille"; print(json.dumps(d,sort_keys=True))' "$E1" > "$OPDIR/pre-activer.ok.t"
+chmod 600 "$OPDIR/pre-activer.ok.t"; mv -f "$OPDIR/pre-activer.ok.t" "$OPDIR/pre-activer.ok"; echo "reçu pre-activer écrit (lié, valable 15 min)"
+;;
+# ---------------------------------------------------------------------------------------------------
+verifier-recu)  # agent@BG, LECTURE : le contrôle d'activer (liaison du reçu + conditions volatiles), sans geste ;
+                # appelé par activer (root) via runuser, et par le simulateur. rc 0 seulement si tout est prouvé.
+[ "$(id -un)" = agent ] || stop "partie verifier-recu : sous agent"
+R=$OPDIR/pre-activer.ok; [ -f "$R" ] || stop "reçu pre-activer absent"
+E1=$(empreintes_activation) || { rm -f "$R"; stop "empreintes illisibles : reçu invalidé"; }
+python3 -I -c '
+import json, sys, time
+r = json.load(open(sys.argv[1])); a = json.loads(sys.argv[2])
+assert time.time() - r["ts"] <= 900, "reçu de plus de 15 min"
+for k in ("schema", "probe", "entree", "cible_posee", "cible_rendue", "enrollment", "canon"):
+    assert r.get(k) == a[k], "liaison rompue : %s" % k
+' "$R" "$E1" 2>"$R.err" || { m=$(tail -1 "$R.err"); rm -f "$R" "$R.err"; stop "reçu invalide ($m) : invalidé"; }
+rm -f "$R.err"; TMPE=$(mktemp)
+conditions_volatiles || { rm -f "$TMPE" "$R"; stop "conditions volatiles non réunies au moment du geste : reçu invalidé"; }
+rm -f "$TMPE"; echo "reçu lié et conditions volatiles prouvés"
 ;;
 # ---------------------------------------------------------------------------------------------------
 activer)  # ROOT BG, AU FEU (mesh-design) et sous décision : fusion de targets[ameesh-agents-2] dans enrollment.json.
 [ "$(id -u)" = 0 ] || stop "partie activer : root BG"
-R=$OPDIR/pre-activer.ok; [ -f "$R" ] && [ $(( $(date -u +%s) - $(cat "$R") )) -le 900 ] || stop "reçu pre-activer absent ou de plus de 15 min"
+R=$OPDIR/pre-activer.ok
+# B2 : liaison du reçu ET préconditions volatiles recontrôlées AU MOMENT DU GESTE, sous agent (clés ssh, gh) ; échec = reçu invalidé.
+runuser -u agent -- env PROBE="$PROBE" HOME=/home/agent "$ICI/pose-AG2-vm-operator.sh" verifier-recu || stop "verifier-recu refusé : rien inscrit"
 python3 -I -c "import json,sys; e=json.load(open('$E/enrollment.json')); sys.exit(0 if 'ameesh-agents-2' not in e['targets'] else 1)" || stop "AG2 déjà inscrit"
 [ $APPLY = 1 ] || { echo "(à blanc) fusionnerait $OPDIR/entree.json (sonde $PROBE) dans $E/enrollment.json, avec sauvegarde"; exit 0; }
 TS=$(date -u +%Y%m%dT%H%M%SZ); cp -p "$E/enrollment.json" "$E/enrollment.json.avant-9721-$TS"

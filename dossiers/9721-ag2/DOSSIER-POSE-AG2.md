@@ -2,7 +2,7 @@
 
 Lot jumeau de #8554 (AG1), parent #8029. **Base : dossier AG1 v3.19**, branche manaty/ameesh `dossier/8554-ag1`, tête 1f13c7d34. Les corrections des relectures v3.x sont reprises telles quelles (voir § 0 bis). Carte canon `hotes/ameesh-agents-2.md` : manaty/home#344, fusionnée en 56d114f, à la tête relue 677fcb9. Feu écrit de mesh-design : #242532, 03/12 10:1xZ.
 
-Rédigé par le bureau (BG) le 03/12 (v1), sans aucune commande distante, root, sudo ni docker, et sans courrier.
+Rédigé par le bureau (BG) le 03/12 (v1 ; v2 après l'avis cx2 #242561 et les réponses de mesh-design #242566), sans aucune commande distante, root, sudo ni docker, et sans courrier.
 
 Code de référence **M = 4a3e9dac52202af1c1b79f923ee86eda1958bc6d** (tag v1.84.0). C'est la version du venv actuel du worker BG.
 
@@ -13,11 +13,11 @@ Code de référence **M = 4a3e9dac52202af1c1b79f923ee86eda1958bc6d** (tag v1.84.
   2. une partie **`uuid`** lit les UUID dans les métadonnées de la VM, en lecture root sur AG2, sans secret cloud ;
   3. l'activation est outillée : `pre-activer`, sous agent et en lecture, produit un reçu daté de 15 min ; `activer`, en root BG, fusionne l'entrée validée par `vm_adapter.enrollment()`.
 - **Demande de mesh-design (#9721).** Avant le premier drainage, la relève du rôle élu mesh-design (et des autres rôles dont AG2 est candidat) doit être en place.
-  - Elle est contrôlée en lecture par `releve_roles` (E15) : canon `candidats:`, puis `ameesh role status <rôle>` lu sur AG2, puis l'état `ameesh hosts` de l'autre candidat.
+  - Elle est contrôlée en lecture par `releve_roles` (E15, v2) : pour chaque rôle, un autre candidat au canon qui est soit en ligne et prêt (`role status --json` : ready et fresh), soit inscrit dans `enrollment.json`, donc réveillable. Le contrôle est fermé par défaut.
   - Un écart est un **STOP dans `pre-activer`**, donc pas d'activation.
 - **Enveloppeur hub.** `hub-ag2` exige l'enveloppeur v3.17 d'AG1 (`AMEESH_REPLICATION_NOM` et `sortir --pour ameesh-agents-1`), puis le réécrit pour deux noms, avec les mêmes options. Le comportement d'AG1 est inchangé.
-- **Risque nouveau, à juger.** AG1 et AG2 sont toutes deux burst et répliques candidates de `ANY 1`. Une veille simultanée vide la liste synchrone : le hub tourne seul, avec des commits non synchrones, et le RPO tient alors à son disque et à la sauvegarde de moins de 26 h. Rien dans l'enveloppeur ne l'interdit aujourd'hui (voir § 8).
-- **Écart bloquant probable.** E7b : le disque d'AG2 avait 7 Go libres le 01/12, or le préalable G exige 10 Gio. C'est un STOP probable à lever avant la pose, par le ménage des worktrees (#9642), sans suppression décidée ici.
+- **Veille simultanée d'AG1 et d'AG2** : c'est le repos voulu (« hub seul au repos », décision owner du 21/11, mesh-design #242566 (2)), donc il n'y a **pas de garde**. En contrepartie, l'enveloppeur **ne passe jamais `--sans-sauvegarde`** et **refuse** cet argument (rc 2, avant `mode-veille`, donc la VM reste allumée). C'est prouvé à la pose (`hub-ag2`) et par le test `veille`.
+- **Disque.** E7b : 9,98 Gio libres (mesh-design). La partie `menage`, à blanc par défaut, se joue avant `ag2` pour viser au moins 12 Gio.
 - **Scripts.** Tout est à blanc par défaut, et `--apply` est explicite. La syntaxe est vérifiée par `bash -n` sur les quatre scripts, et `sim-chemins-h6.sh` passe 13/13.
 
 ## 0. Ce qui change depuis la pose AG1 (92b8c240 → v1.84.0, `deploy/vm-adapter` et `deploy/serveur/replication`)
@@ -71,8 +71,8 @@ E1 à E10, E12 et E13 sont repris d'AG1 à l'identique, cible = AG2. Les points 
 | # | Écart | Lecture | Conséquence |
 |---|---|---|---|
 | E3 | AG2 réplique synchrone (`application_name` = ameesh-agents-2, priorité 90) | `releve-hub` : liste `ANY 1 ("ameesh-agents-1", "ameesh-agents-2")`, flux, retard, marques et dettes | Liste différente, AG2 hors flux, ou une marque déjà posée = STOP et note au lot |
-| E4 | journald d'AG2 | Comme pour AG1 | Le drop-in fait **500M** dans le script : à réduire à 256M si E7b est tendu (point à juger) |
-| E7b | **Disque d'AG2** : 7 Go libres le 01/12 (étude du coût des ressources) | `df /` dans `releve` | Préalable `ag2` = 10 Gio libres, sinon STOP. À lever par le ménage, sur décision séparée |
+| E4 | journald d'AG2 | Comme pour AG1 | Drop-in G4 = **256M** (mesh-design #242566 (1c)) |
+| E7b | **Disque d'AG2** : 9,98 Gio libres (mesh-design #242566) | `df /` dans `releve` et `menage` | Seuil dur 10 Gio (préalable `ag2`), **cible ≥ 12 Gio**. Partie **`menage`**, séparée et à blanc par défaut : a) caches pip/uv de l'utilisateur ameesh (environ 3,1 G) ; b) worktrees classés par l'outil L73 (`ameesh housekeeping`, #9642 livré dans v1.84.0), qui garde tout worktree ayant des commits non poussés (aucune heuristique propre) ; résultat consigné au lot |
 | E11 | **Sonde** : une persona réellement placée sur AG2 | `releve` liste les runners actifs d'AG2 | Méthode de choix ci-dessous. La sonde n'est **pas fixée** dans les pièces (`__SONDE_AG2_A_CHOISIR__`) ; `PROBE` est obligatoire pour `ag2`, `bg`, `pre-activer` et `activer` |
 | E15 | **Relève des rôles élus** (demande de mesh-design) | `releve_roles`, voir ci-dessous | Écart = STOP de `pre-activer` |
 | E16 | Hook et carte | Canon BG au moins à 56d114f : `capacity: burst`, `runs_interface: none`, `lifecycle_hook`, pas de `lend` | La carte est l'activation côté mesh : depuis la fusion de #344, **un drainage d'AG2 envoie déjà une demande** à l'adaptateur. Tant qu'AG2 n'est pas inscrit, cette demande reste en `hook_wait`, prises fermées, avec l'alerte `host_release_adapter_stalled`. Aucun drainage manuel d'AG2 n'est à faire avant `activer` |
@@ -88,14 +88,16 @@ On la fixe par `PROBE=…`. Cette valeur entre dans `cible.json` (partie `bg`) e
 
 **E15, relève des rôles élus.** Le canon à 56d114f donne `candidats: [ameesh-agents-2, ameesh-agents-1]` pour **mesh-design, orchestrateur et auditeur**. Le hub `manaty-mesh-1` (`capacity: services`, `max_agents: 0`) ne porte aucun rôle : il porte la base et les baux par lesquels l'autre candidat réclame le rôle.
 
-`releve_roles` exige, pour chaque rôle :
-- au moins un autre candidat dans le canon ;
-- que `ameesh role status <rôle>` (lu sur AG2, sous ameesh) le nomme ;
-- que cet autre hôte ne soit ni drainé, ni en retour, ni retenu (`ameesh hosts <hôte>`).
+`releve_roles` (v2 : avis cx2 #242561 B1 et règle de mesh-design #242566 (3)) est **fermé par défaut**. Il rend 0 seulement si tout est prouvé positivement ; toute erreur est nommée et compte comme un écart :
+- **canon** : `~/canon` présent, dépôt git lisible, HEAD ⊇ 56d114f. Aucun rôle candidat sur AG2, ou mesh-design absent, est un écart (canon inattendu) et jamais « rien à relever » ;
+- **pour chaque rôle** : au moins un **autre candidat dans le canon**, ET cet autre candidat est :
+  - soit **en ligne et prêt** : `ameesh role status ROLE --json` lu sous ameesh sur AG2 rend 0 et un seul objet ; `name` vaut le rôle ; le rôle n'est pas `stopped` ; le candidat est présent avec `ready = true` **et** `fresh = true`. Une candidature fraîche et prête est publiée par le runner vivant du rôle ;
+  - soit **inscrit** dans `enrollment.json` de BG (lisible, `enabled = true`, l'hôte dans `targets`), donc réveillable par l'adaptateur ;
+- **erreurs** : une erreur ssh, de commande ou de JSON sur `role status` est nommée. Seule l'inscription peut alors prouver la relève. AG1 non inscrit **et** drainé ou non prêt est un **STOP**.
 
-Le format de sortie de `ameesh hosts` est à confirmer au premier passage à blanc : le filtre `draining|returning|stopped|hold` doit être revu sur la sortie réelle.
+`ameesh hosts` n'est plus lu par ce contrôle : le critère de mesh-design (prêt ou réveillable) le remplace. Son format sera relevé au premier passage à blanc (`releve`), à titre d'information.
 
-**Conséquence à noter.** Le drainage automatique exige que l'hôte ne soit « ni détenteur ni réserve d'un rôle élu » (`baseline_guard`, README #7656). Or AG2 est candidat de rang 1 des trois rôles. Une fois inscrit, il ne se drainera donc **pas automatiquement** tant qu'il porte un rôle ou en est la réserve. AG1 est dans le même cas, ce qui explique qu'il n'ait encore jamais été au repos. L'inscription prépare le mécanisme ; le gain réel dépend du placement des rôles (décision de mesh-design).
+**Drainage automatique d'AG2 (corrigé en v2, mesh-design #242566 (3)).** Depuis #8421, quand le canon déclare un hôte `capacity: services`, `elected_guard()` (`src/ameesh/host_idle.py:65`) renvoie **cet hôte** (le hub) comme garde des rôles élus, et non plus le détenteur et sa réserve. AG2 **se drainera donc automatiquement**, même candidat de rang 1 de mesh-design, d'orchestrateur et d'auditeur. Les rôles élus peuvent dormir et sont réveillés par l'adaptateur (#8028). D'où E15 : avant tout drainage, un autre candidat doit être prêt ou réveillable.
 
 ## 2. Gestes root
 
@@ -161,13 +163,13 @@ L'alternative est l'API Scaleway via `scaleway.json`, en root BG : c'est la rout
 
 1. `releve` et `releve-hub` (lecture), consignés au lot. Lever E1 à E17. E7b (disque) et E15 (relève) peuvent bloquer.
 2. Relectures cx2 et impl-03, puis la décision owner (§ 7), qui nomme la route root du hub et la source des UUID.
-3. `uuid --apply`, `cle --apply`, puis `ag2` à blanc et `passfile-de-ag3` à blanc.
+3. `menage` à blanc, consigné au lot, puis `menage --apply` (cible ≥ 12 Gio). Ensuite `uuid --apply`, `cle --apply`, puis `ag2` à blanc et `passfile-de-ag3` à blanc.
 4. `PROBE=… ag2 --apply` (G1-G10).
 5. `hub-pg-hba --apply`, **seulement si** la ligne /24 manque.
 6. `passfile-de-ag3 --apply <TS>`.
 7. `sudo PROBE=… bg --apply`, puis `tests --apply fin`.
 8. `hub-ag2` à blanc, puis `hub-ag2 --apply`, puis `tests --apply veille`, qui lance `sortir ameesh-agents-2` hors veille (sans effet) et ne lance **jamais** `entrer`.
-9. Au feu de mesh-design : `pre-activer --apply` (relève des rôles, tests fin, inscription hors ligne, veille, créneau), puis `sudo activer --apply`. L'heure est confirmée à mesh-design.
+9. Au feu de mesh-design : `pre-activer --apply` (relève des rôles, CI de paquet, créneau, tests fin, inscription hors ligne, veille), qui écrit un reçu lié. Puis `sudo activer --apply`, qui recontrôle le reçu et les conditions volatiles (`verifier-recu`) avant la fusion. L'heure est confirmée à mesh-design.
 10. Au premier redémarrage d'AG2 : `tests --apply boot`. Ensuite, observer le premier cycle (drainage, arrêt, réveil, réconciliation) avec ses temps mesurés (README étape 7).
 
 ## 4. Inscription
@@ -206,12 +208,20 @@ Ordre :
 
 Voir `QUESTION-OWNER.txt`.
 
-## 8. Points à juger
+## 8. Points tranchés (mesh-design #242566) et suites
 
-1. **Enveloppeur étendu** (H7) : il garde `AMEESH_REPLICATION_NOM=manaty-mesh-1` et `--pour` sur `entrer` et sur `sortir` pour les deux noms. Pour AG1, c'est le comportement de #8554 v3.17, inchangé. Le texte de l'enveloppeur change (une seule ligne `exec` générique) ; ses effets ne changent pas pour AG1.
-2. **Veille simultanée d'AG1 et d'AG2.** Faut-il, dans l'enveloppeur, refuser `entrer X` quand l'autre réplique est marquée partante ? Ce serait une garde d'hôte, pas de code ameesh. Le choix revient à mesh-design.
-3. **E15 et `baseline_guard`.** Tant qu'AG2 est candidat de rang 1 des trois rôles, il ne se drainera pas automatiquement. L'inscription reste utile pour le drainage manuel et pour l'avenir, mais aucun cycle automatique ne doit être attendu.
-4. **E7b** : disque d'AG2. Un ménage est à décider avant la pose. Le drop-in journald pourrait passer à 256M.
-5. **Source des UUID** : métadonnées (lecture root AG2, sans secret) ou `scaleway.json` en root BG (route d'AG1).
-6. **Format de `ameesh hosts <hôte>`** dans `releve_roles` : à confirmer au premier relevé.
-7. **Mot de passe `vm_probe`** : il devient partagé par AG1, AG2 et AG3. Une rotation future touchera les trois passfiles.
+1. **Enveloppeur étendu** (H7) : il garde `AMEESH_REPLICATION_NOM=manaty-mesh-1` et `--pour` sur `entrer`/`sortir` pour les deux noms. Le comportement d'AG1 est celui de #8554 v3.17, inchangé. Il ne contient jamais `--sans-sauvegarde` et refuse tout argument en plus (rc 2).
+2. **Veille simultanée** : voulue, sans garde (voir le résumé).
+3. **Drainage automatique** : AG2 se drainera automatiquement (`elected_guard` renvoie le hub depuis #8421), d'où E15.
+4. **Disque** : partie `menage` ; journald à 256M.
+5. **Source des UUID** : les **métadonnées d'AG2** (lecture root, nommée dans la décision).
+6. **Format de `ameesh hosts`** : relevé au premier passage à blanc, pour information seulement (plus utilisé par E15).
+7. **Mot de passe `vm_probe`** partagé par AG1, AG2 et AG3 : accepté. À noter dans la carte canon `hotes/ameesh-agents-2.md` par une PR canon séparée, pas dans ce lot de dossier.
+8. **Sonde** : la méthode E11 est validée.
+
+## 9. Avis cx2 #242561 (B1-B3) : réponses de la v2
+
+- **B1** : `releve_roles` est fermé par défaut (voir E15) : canon contrôlé, erreurs nommées, états positifs exigés.
+- **B2** : le reçu `pre-activer.ok` est **invalidé au début** de chaque `pre-activer`, et n'est écrit que si tout est prouvé. Il est **lié** à la sonde, aux sha256 de `entree.json`, de la cible posée et de la cible rendue, de `enrollment.json`, et à la tête du canon, avec l'horodatage et la liste des contrôles vérifiés. `activer` (root) appelle `verifier-recu` sous agent **au moment du geste**. Cette partie recontrôle la liaison, l'âge (15 min au plus) et les **conditions volatiles** (relève, CI de paquet, créneau). Tout échec **invalide** le reçu et rien n'est inscrit.
+- **B3** : « hors CI de paquet » est une **preuve positive** par `gh run list -R manaty/ameesh --status S`, pour les 5 états non terminés (queued, in_progress, waiting, requested, pending). On exige zéro run du workflow `paquet` et zéro run d'une branche `integration/paquet-*`. Une erreur gh ou une sortie non JSON est un STOP. C'est la source de vérité des runs (celle que lit `ameesh notify`) ; l'heure seule ne prouve rien.
+- **Simulateur** `sim-activation.sh` (faux ssh, gh et tests, canon et inscription jetables, aucun accès réseau) : **34 cas conformes**, soit 5 positifs (P0 à P4) et 29 négatifs (N1 à N29), qui couvrent B1, B2, B3 et E15.
