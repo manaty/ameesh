@@ -1527,6 +1527,15 @@ class Host:
     #: #7662 : place dans la séquence staging (canon §14), absent = l'hôte
     #: n'est pas un hôte de staging (un profil nu n'en a aucun).
     staging: HostStaging | None = None
+    #: #9737 : titulaire humain de chaque compte de forfait de l'hôte
+    #: (`account_holders: {harnais: {compte: human:<id>}}`). Source relue (PR
+    #: au canon) que l'agent ne peut pas écrire, lue pour autoriser le harnais
+    #: complet de l'owner ; vide = aucun titulaire déclaré (refus).
+    account_holders: dict | None = None
+
+    def account_holder(self, harness: str, account: str) -> str | None:
+        """#9737 : le titulaire déclaré de ce compte sur cette fiche, ou None."""
+        return ((self.account_holders or {}).get(harness) or {}).get(account)
 
     def unavailable_end(self) -> float | None:
         """Fin de l'indisponibilité (minuit local du lendemain), ou None."""
@@ -5415,6 +5424,7 @@ class _Loader:
         occupants = self._list(fiche, "occupants", where, "host-occupants-invalid", **subject)
         until, reason = self._host_unavailability(fiche, where, subject)
         staging = self._host_staging(fiche, where, subject)
+        account_holders = self._host_account_holders(fiche, where, subject)
         # #7926 : capacités de l'hôte (`android-emulator` -> groupe kvm).
         # Le schéma ne connaît que ces noms ; un inconnu est signalé et
         # n'accorde rien (une faute de frappe ne doit pas élargir un droit).
@@ -5435,7 +5445,42 @@ class _Loader:
                                      policy=policy, tags=tags, admins=admins,
                                      occupants=occupants, fiche=fiche,
                                      unavailable_until=until, unavailable_reason=reason,
-                                     capabilities=capabilities, staging=staging))
+                                     capabilities=capabilities, staging=staging,
+                                     account_holders=account_holders))
+
+    def _host_account_holders(self, fiche: Fiche, where: dict,
+                              subject: dict) -> dict | None:
+        """#9737 : `account_holders: {harnais: {compte: human:<id>}}`.
+
+        Facultatif. Un bloc illisible ne déclare AUCUN titulaire (refus du
+        harnais complet, jamais un titulaire deviné) ; un titulaire qui n'est
+        pas un Member de ce canon est refusé à l'usage (`resolve_human`)."""
+        raw = fiche.data.get("account_holders")
+        if raw is None:
+            return None
+        pattern = r"human:[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}"
+        out: dict = {}
+        if not isinstance(raw, dict):
+            raw = None
+        for harness, accounts in (raw or {}).items():
+            if not isinstance(harness, str) or not isinstance(accounts, dict):
+                raw = None
+                break
+            for account, holder in accounts.items():
+                if not isinstance(account, str) or not account.strip() \
+                        or not isinstance(holder, str) \
+                        or not re.fullmatch(pattern, holder):
+                    raw = None
+                    break
+                out.setdefault(harness, {})[account] = holder
+            if raw is None:
+                break
+        if raw is None:
+            self.add("host-account-holders-invalid", ERROR,
+                     "`account_holders`: {harness: {account: human:<id>}} expected "
+                     "(the whole block is ignored)", **where, **subject)
+            return None
+        return out
 
     def _host_staging(self, fiche: Fiche, where: dict,
                       subject: dict) -> HostStaging | None:

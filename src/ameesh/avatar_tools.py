@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -33,14 +34,52 @@ def required(canon) -> bool:
     return mode == 'enforce'
 
 
+def full_harness(card) -> bool:
+    """#9737: does the card declare the owner's full harness?
+
+    Strict boolean: `avatar.full_harness: true` only. The declaration is on the
+    canon card (governance), never in the registry or the command line; its
+    authorization against the account holder is checked in `prepare`.
+    """
+    raw = card.fiche.data if card is not None else {}
+    if 'avatar' not in (raw or {}):
+        return False
+    section = raw.get('avatar')
+    if not isinstance(section, Mapping):
+        raise spawn.SpawnToolsError(
+            'avatar-full-harness-invalid',
+            '`avatar` must be an object to declare `full_harness`')
+    value = section.get('full_harness', False)
+    if value is False:
+        return False
+    if value is not True:
+        raise spawn.SpawnToolsError(
+            'avatar-full-harness-invalid',
+            '`avatar.full_harness` must be true or false, not %r' % (value,))
+    return True
+
+
 def lists(card, canon):
     """Read raw YAML so a malformed declaration never becomes unrestricted."""
     raw = card.fiche.data
     if 'avatar' not in raw:
         return None
     strict = required(canon)
+    full = full_harness(card)
+    if full:
+        # #9737: the card names the human it represents; a declaration that
+        # does not resolve to a Member of THIS canon can never be authorized.
+        responsible = getattr(card, 'responsible', None)
+        resolve = getattr(canon, 'resolve_human', None)
+        if not callable(resolve) or resolve(responsible) is None:
+            raise spawn.SpawnToolsError(
+                'avatar-full-harness-responsible',
+                '`avatar.full_harness` requires the card `responsible` to resolve '
+                'to a human Member of its canon (got %r)' % (responsible,))
     if 'tools' not in raw:
-        if strict or 'deny_tools' in raw:
+        # #9737: a full-harness declaration without a tools list would be
+        # silently ineffective in journal mode; refuse it instead.
+        if strict or full or 'deny_tools' in raw:
             raise spawn.SpawnToolsError('avatar-tools-missing', 'avatar requires an explicit tools list')
         return None
     values = []
@@ -52,8 +91,10 @@ def lists(card, canon):
         values.append(value)
     tools, mcp = spawn.normalize(values[0], None)
     # #6085/#7859: `connector:<name>` and the exact `mcp__<server>__<tool>`
-    # read tools of every declared server.
-    tools, mcp_tools, connectors = avatar_connectors.split(tools, mcp, strict=strict)
+    # read tools of every declared server. #9737: in full harness mode the
+    # declared servers are granted whole, without a per-tool list.
+    tools, mcp_tools, connectors = avatar_connectors.split(
+        tools, mcp, strict=strict, full=full)
     return tools, mcp, values[1], mcp_tools, connectors
 
 
@@ -73,8 +114,63 @@ def declared_cwd(agent, fallback: str | None = None) -> str | None:
     return fallback
 
 
+def _unauthorized(message: str):
+    return spawn.SpawnToolsError('avatar-full-harness-unauthorized',
+                                 'avatar full harness refused: ' + message)
+
+
+def full_proof(card, canon, account, *, cfg=None, harness: str = ''):
+    """#9737: authorize (or refuse) the owner's full harness.
+
+    The declaration alone is not enough: the avatar's `responsible` must be a
+    Member of its canon, and the account the session runs on must have that
+    same `human:<id>` as its holder on the canon Host card of this host
+    (`account_holders`), a reviewed source the agent cannot write. The host
+    `accounts` holder is never a proof (the agents' own user writes that
+    file); it can only refuse, when it contradicts the card. No holder, an
+    untrusted canon or a different holder: refused, never inferred from a
+    name. With no account (the attach path's pre-check, before it is
+    resolved) the proof is marked unverified; `record` refuses to journal
+    such a policy before a launch, so it can never reach a harness.
+    """
+    if not full_harness(card):
+        return None
+    responsible = getattr(card, 'responsible', None)
+    resolve = getattr(canon, 'resolve_human', None)
+    resolved = resolve(responsible) if callable(resolve) else None
+    if not resolved:
+        raise spawn.SpawnToolsError(
+            'avatar-full-harness-responsible',
+            '`avatar.full_harness` requires the card `responsible` to resolve to '
+            'a human Member of its canon (got %r)' % (responsible,))
+    if account is None:
+        return {'mode': 'owner', 'responsible': resolved, 'verified': False}
+    name = str(getattr(account, 'name', '') or '')
+    host_name = getattr(cfg, 'host', None) if cfg is not None else None
+    lookup = getattr(canon, 'host', None)
+    host_card = lookup(host_name) if host_name and callable(lookup) else None
+    holder = ''
+    if host_card is not None and not getattr(canon, 'untrusted', False):
+        holder = host_card.account_holder(harness, name) or ''
+    local = str(getattr(account, 'holder', '') or '')
+    if holder and local and local != holder:
+        raise _unauthorized(
+            'the account %r has holder %r on the host and %r on the canon Host '
+            'card' % (name or '?', local, holder))
+    if not holder or holder != resolved or resolve(holder) != resolved:
+        raise _unauthorized(
+            'the canon Host card of %s gives the %s account %r the holder %r, '
+            'the avatar is responsible for %s; only `account_holders` on the '
+            'canon Host card proves it' % (
+                host_name or '?', harness or '?', name or '?', holder or 'none', resolved))
+    return {'mode': 'owner', 'responsible': resolved, 'account': name,
+            'holder': holder, 'holder_source': 'canon:' + str(
+                getattr(host_card.fiche, 'ref', '') or host_card.title),
+            'verified': True}
+
+
 def prepare(cfg, agent, state_dir, cwd, *, harness=None,
-            mcp_root: str | None = None) -> Applied | None:
+            mcp_root: str | None = None, account=None) -> Applied | None:
     if agent.get('created_by') or (agent.get('canon_ref') is None and not agent.get('canon_governed')):
         return None
     owner = None
@@ -90,13 +186,16 @@ def prepare(cfg, agent, state_dir, cwd, *, harness=None,
     if policy is None:
         return None
     tools, mcp, deny, mcp_tools, connectors = policy
+    full = full_harness(card)
     harness = harness or agent.get('harness') or ''
+    authorization = full_proof(card, owner, account, cfg=cfg, harness=harness)
     block = spawn.support(harness)
+    needs_settings = bool(connectors or mcp_tools or (full and (mcp or connectors)))
     # Empty allow-lists still require BOTH mechanisms: no inherited tools/MCP.
     # A read-tool/connector policy also needs the private settings transport.
     if (block is None or not block.tools or not block.mcp
             or (deny and not block.deny_flag)
-            or ((connectors or mcp_tools) and not block.connectors_flag)):
+            or (needs_settings and not block.connectors_flag)):
         raise spawn.SpawnToolsError('avatar-tools-unsupported',
                                    'harness cannot apply the complete avatar tool policy')
     profile = dict(child=agent['name'], harness=harness, tools=tools, mcp=mcp, deny=deny)
@@ -107,9 +206,9 @@ def prepare(cfg, agent, state_dir, cwd, *, harness=None,
     path, mcp_path = spawn.write_profile(state_dir, profile, source_dir)
     args = spawn.argv(profile, path)
     files = [path, mcp_path]
-    if connectors or mcp_tools:
+    if needs_settings:
         settings_path, args = avatar_connectors.apply(
-            block, connectors, mcp, mcp_tools, state_dir, args)
+            block, connectors, mcp, mcp_tools, state_dir, args, full=full)
         files.append(settings_path)
     else:
         avatar_connectors.remove(state_dir)
@@ -123,6 +222,12 @@ def prepare(cfg, agent, state_dir, cwd, *, harness=None,
     if mcp_tools:
         # #7859: the exact read tools of each local MCP server.
         proof['mcp_tools'] = {name: list(allowed) for name, allowed in mcp_tools.items()}
+    if full:
+        # #9737: audited declaration (agent.tools carries this proof at every
+        # launch); the journal is by server prefix, never a per-tool list.
+        proof['full_harness'] = authorization
+        proof['read_servers'] = list(dict.fromkeys(
+            avatar_connectors.tool_prefix(name) for name in [*mcp, *connectors]))
     return Applied(args, proof)
 
 
@@ -171,8 +276,22 @@ def read_tools(applied: Applied | None) -> list[str]:
                                         proof.get('mcp_tools') or {})
 
 
+def read_servers(applied: Applied | None) -> list[str]:
+    """#9737: the declared servers whose every tool the full harness journals."""
+    if applied is None:
+        return []
+    return list(applied.proof.get('read_servers') or ())
+
+
 def record(db, name, applied, mode):
     if applied is not None:
+        full = applied.proof.get('full_harness')
+        if isinstance(full, Mapping) and full.get('verified') is not True:
+            # #9737: a pre-check prepared without the session account never
+            # reaches a launch (the attach path only uses it to fail early).
+            raise spawn.SpawnToolsError(
+                'avatar-full-harness-unverified',
+                'avatar full harness was not authorized against the session account')
         try:
             events.record(db, 'agent.tools', 'agent:' + name, agent=name, mode=mode, **applied.proof)
         except NotImplementedError:

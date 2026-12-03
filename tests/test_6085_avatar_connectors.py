@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -284,6 +285,149 @@ class DescriptorTest(unittest.TestCase):
             with self.subTest(block=block):
                 codes = {f.code for f in harnesses._check_spawn(raw, 'claude.json')}
                 self.assertIn('harness-spawn-invalid', codes)
+
+
+class FullHarnessTest(unittest.TestCase):
+    """#9737: the owner's full harness, authorized by the account holder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.agent = dict(name='avatar', canon_governed=True, harness='claude')
+        self.card = types.SimpleNamespace(
+            title='avatar', responsible='human:smichea',
+            fiche=types.SimpleNamespace(
+                data={'avatar': {'full_harness': True},
+                      'tools': ['default', 'mcp:memoria',
+                                'connector:claude_ai_Slack',
+                                'connector:claude-in-chrome']},
+                ref='home:agents/avatar.md@' + 'a' * 40))
+        self.mesh = types.SimpleNamespace(
+            readable=True,
+            federation={'extensions': {'ameesh': {'action_gate': {'mode': 'enforce'}}}},
+            owns=lambda value: value in (None, ''),
+            agent=lambda name: self.card,
+            resolve_human=lambda value: value if value == 'human:smichea' else None)
+        with open(os.path.join(self.tmp.name, '.mcp.json'), 'w') as handle:
+            json.dump({'mcpServers': {'memoria': {'command': 'true'}}}, handle)
+        patch = mock.patch.object(canon, 'load_configured', side_effect=lambda cfg: [self.mesh])
+        patch.start()
+        self.addCleanup(patch.stop)
+        # #9737: the holder comes from the canon Host card of this host, a
+        # source the agent cannot write; the host `accounts` holder is empty.
+        self.holders = {'claude': {'primaire': 'human:smichea'}}
+        self.host_card = types.SimpleNamespace(
+            title='h1', fiche=types.SimpleNamespace(ref='home:hotes/h1.md@' + 'b' * 40),
+            account_holder=lambda harness, name: self.holders.get(harness, {}).get(name))
+        self.mesh.untrusted = False
+        self.mesh.host = lambda name: self.host_card if name == 'h1' else None
+        self.cfg = types.SimpleNamespace(host='h1')
+        self.account = types.SimpleNamespace(name='primaire', holder='', harness='claude')
+
+    def prepare(self, account=None, card=None):
+        return policy.prepare(self.cfg, self.agent, self.tmp.name, self.tmp.name,
+                              account=self.account if account is None else account)
+
+    def settings(self):
+        with open(os.path.join(self.tmp.name, avatar_connectors.SETTINGS_FILE)) as handle:
+            return json.load(handle)
+
+    def test_declared_servers_are_granted_whole_and_journaled(self):
+        applied = self.prepare()
+        self.assertTrue(applied.proof['full_harness']['verified'])
+        self.assertEqual(applied.proof['full_harness']['responsible'], 'human:smichea')
+        self.assertEqual(applied.proof['full_harness']['holder'], 'human:smichea')
+        self.assertEqual(applied.proof['full_harness']['holder_source'],
+                         'canon:home:hotes/h1.md@' + 'b' * 40)
+        self.assertIn('--chrome', applied.args)
+        self.assertEqual(applied.proof['read_servers'],
+                         ['memoria', 'claude_ai_Slack', 'claude-in-chrome'])
+        document = self.settings()
+        self.assertEqual(document['allowedMcpServers'],
+                         [{'serverName': 'memoria'},
+                          {'serverUrl': 'https://mcp.slack.com/*'},
+                          {'serverName': 'claude-in-chrome'}])
+        refused = re.compile(document['hooks']['PreToolUse'][0]['matcher'])
+        for tool in ('mcp__memoria__delete', 'mcp__claude_ai_Slack__slack_send_message',
+                     'mcp__claude-in-chrome__upload'):
+            self.assertIsNone(refused.search(tool), tool)
+        self.assertIsNotNone(refused.search('mcp__other__x'))
+        journaled = re.compile(document['hooks']['PostToolUse'][0]['matcher'])
+        for tool in ('mcp__memoria__delete', 'mcp__claude_ai_Slack__slack_send_message',
+                     'mcp__claude-in-chrome__upload'):
+            self.assertIsNotNone(journaled.search(tool), tool)
+        self.assertIsNone(journaled.search('mcp__other__x'))
+        # B #50396 (cx2): a failed call of a declared server is journaled too.
+        self.assertEqual(document['hooks']['PostToolUseFailure'],
+                         document['hooks']['PostToolUse'])
+
+    def test_a_different_or_missing_canon_holder_is_refused(self):
+        for holder in ('human:other', None, 'smichea'):
+            self.holders = {'claude': {'primaire': holder}} if holder else {}
+            with self.subTest(holder=holder), self.assertRaises(spawn.SpawnToolsError) as error:
+                self.prepare()
+            self.assertEqual(error.exception.code, 'avatar-full-harness-unauthorized')
+
+    def test_the_holder_is_per_harness_and_per_host(self):
+        """#9737: the same account name elsewhere proves nothing."""
+        for change in ('harness', 'host'):
+            self.holders = {'claude': {'primaire': 'human:smichea'}}
+            self.cfg.host = 'h1'
+            if change == 'harness':
+                self.holders = {'codex': {'primaire': 'human:smichea'}}
+            else:
+                self.cfg.host = 'h2'
+            with self.subTest(change=change), self.assertRaises(spawn.SpawnToolsError) as error:
+                self.prepare()
+            self.assertEqual(error.exception.code, 'avatar-full-harness-unauthorized')
+
+    def test_host_and_canon_holders_must_agree(self):
+        self.account.holder = 'human:other'
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-full-harness-unauthorized')
+        self.account.holder = 'human:smichea'
+        self.assertTrue(self.prepare().proof['full_harness']['verified'])
+
+    def test_a_host_holder_alone_is_never_a_proof(self):
+        """#9737: the agents' own user writes the host config (B 9737 impl-11)."""
+        self.holders = {}
+        self.account.holder = 'human:smichea'
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-full-harness-unauthorized')
+
+    def test_an_untrusted_canon_proves_no_holder(self):
+        self.mesh.untrusted = True
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-full-harness-unauthorized')
+
+    def test_unverified_precheck_never_records_or_launches(self):
+        applied = policy.prepare(None, self.agent, self.tmp.name, self.tmp.name,
+                                 account=None)
+        self.assertFalse(applied.proof['full_harness']['verified'])
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            policy.record(None, 'avatar', applied, 'turn')
+        self.assertEqual(error.exception.code, 'avatar-full-harness-unverified')
+
+    def test_full_harness_requires_an_explicit_tools_list(self):
+        self.mesh.federation['extensions']['ameesh']['action_gate']['mode'] = 'journal'
+        self.card.fiche.data.pop('tools')
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-tools-missing')
+
+    def test_declaration_is_strict_and_requires_a_canon_member(self):
+        self.card.fiche.data['avatar'] = {'full_harness': 'yes'}
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-full-harness-invalid')
+        self.card.fiche.data['avatar'] = {'full_harness': True}
+        self.card.responsible = 'human:unknown'
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, 'avatar-full-harness-responsible')
 
 
 if __name__ == '__main__':
