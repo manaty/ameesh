@@ -31,6 +31,7 @@ no runner restart. The gate's commit is read, never written.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass
 
@@ -116,6 +117,37 @@ def _pinned_flags(repo, commit):
     return light, exclude, distinct
 
 
+def _same_rules_files(canon, canon_path, pin, ref):
+    """#9745: True when the class reader's reference differs from the pin only
+    outside the train's rule files.
+
+    The class and review counts come from the canon's federation read at its
+    configured reference. While the host's canon sync lags (audited commit
+    still at the pin, checkout already ahead), a diff limited to host cards
+    (``hotes/**``) changes nothing the gate classifies: it is no gap, the same
+    criterion as the mechanical requalification (#3366). Only the train's own
+    canon repository, two full commits and a readable diff that touches no
+    ``REQUALIFY_GUARD`` file nor any member ``federation.yaml`` qualify;
+    anything unreadable stays a gap.
+    """
+    from . import train_assembly
+
+    if not _SHA.fullmatch(pin) or not _SHA.fullmatch(ref):
+        return False
+    root = str(getattr(canon, "root", "") or "")
+    if not root or not canon_path:
+        return False
+    try:
+        if os.path.realpath(root) != os.path.realpath(canon_path):
+            return False
+        changed = train_assembly.canon_diff(canon_path, pin, ref)
+    except Exception:  # noqa: BLE001 - unreadable diff: a gap, never "unchanged"
+        return False
+    return not any(name in train_assembly.REQUALIFY_GUARD
+                   or name.rsplit("/", 1)[-1] == "federation.yaml"
+                   for name in changed)
+
+
 def gate_rules_gap(db, cfg, project, canon_path, pin):
     """What the merge gate reads differently from the pin; "" when nothing.
 
@@ -126,7 +158,9 @@ def gate_rules_gap(db, cfg, project, canon_path, pin):
     * the class and the review counts (``lot_class.of_lot``) read every
       configured canon **at its configured reference**
       (``work.configured_canons``), not at its audited commit: each canon
-      whose federation declares ``project`` must be at the pin;
+      whose federation declares ``project`` must be at the pin, or differ
+      from it only outside the train's rule files (#9745: a lagging canon
+      sync with a checkout ahead by host cards is no gap);
     * the light floor and the family flags (``lot_class._light_reviews``,
       ``_review_flags``) take the strictest of **all** configured canons,
       applicable to the project or not: they must equal the pin's;
@@ -153,7 +187,7 @@ def gate_rules_gap(db, cfg, project, canon_path, pin):
         if errors:
             return "politique de classe illisible (%s) : %s" % (root, errors[0][2])
         ref = str(lot_class._ref(canon) or "").strip().lower()
-        if ref != pin:
+        if ref != pin and not _same_rules_files(canon, canon_path, pin, ref):
             gaps.append("classe et barème lus par la porte à %s@%s (référence "
                         "configurée)" % (root, ref[:12] or "?"))
     light, problem = lot_class._light_reviews(canons)
