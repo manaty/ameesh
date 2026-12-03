@@ -101,7 +101,8 @@ class HoldersWithoutUserBusTest(unittest.TestCase):
     def test_unknown_hidden_process_still_holds(self):
         with self.assertRaises(P.HoldersUnreadable) as caught:
             self.scan(['91', '92'])
-        self.assertEqual(caught.exception.holders, ['92 ameesh'])
+        self.assertIn('92 ameesh', caught.exception.holders[0])
+        self.assertIn('comm=ameesh', caught.exception.holders[0])
 
 
 if __name__ == '__main__':

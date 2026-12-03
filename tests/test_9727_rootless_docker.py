@@ -87,14 +87,14 @@ class RootlessProcessTest(FakeProc):
         self.proc(10, ppid=1, name="rootlesskit")
         self.proc(20, ppid=10, name="containerd-shim")
         procs = self.scan(None)
-        self.assertIn("20 containerd-shim", procs.unreadable)
+        self.assertTrue(any(row.startswith("20 containerd-shim") for row in procs.unreadable))
         self.assertIn("process(es) of the user unreadable", procs.doubt())
 
     def test_an_unreadable_socket_keeps_the_doubt(self):
         self.proc(10, ppid=1, name="rootlesskit")
         self.proc(20, ppid=10, name="containerd-shim")
         procs = self.scan_error(P.DockerUnavailable("docker socket", "refused"))
-        self.assertIn("20 containerd-shim", procs.unreadable)
+        self.assertTrue(any(row.startswith("20 containerd-shim") for row in procs.unreadable))
         self.assertTrue(procs.doubt())
 
     def test_a_reparented_container_process_is_matched_by_its_container_pid(self):
@@ -120,8 +120,46 @@ class RootlessProcessTest(FakeProc):
         with mock.patch.object(P, "docker_containers", return_value=None):
             with mock.patch.object(P, "_link", side_effect=PermissionError("no")):
                 procs = P.user_paths()
-        self.assertEqual(procs.unreadable, ["42 ameesh"])
+        self.assertEqual(len(procs.unreadable), 1)
+        self.assertTrue(procs.unreadable[0].startswith("42 ameesh ["))
         self.assertIn("42 ameesh", procs.doubt())
+
+    def test_an_unreadable_process_carries_what_reads_without_root(self):
+        """#9727 : le prochain blocage est identifiable après coup — stat
+        (comm, ppid, starttime), cgroup et uid restent lisibles sans root."""
+        group = "/user.slice/user-1001.slice/ameesh-role-issues.service"
+        self.proc(42, ppid=7, name="notify", cgroup=group)
+        with mock.patch.object(P, "docker_containers", return_value=None):
+            with mock.patch.object(P, "_link", side_effect=PermissionError("no")):
+                procs = P.user_paths()
+        self.assertEqual(len(procs.unreadable), 1)
+        row = procs.unreadable[0]
+        self.assertTrue(row.startswith("42 notify ["), row)
+        for field in ("comm=notify", "ppid=7", "start=", "cgroup=" + group,
+                      "uid=%d" % os.getuid()):
+            self.assertIn(field, row)
+        self.assertIn(row, procs.doubt())
+
+    def test_a_hidden_stat_leaves_the_pid_and_name(self):
+        """#9727 : hidepid refuse `stat` aussi ; le détail reste le pid et le
+        nom déjà lus, sans rien inventer."""
+        self.proc(42, ppid=7, name="notify")
+        (self.root / "42" / "stat").unlink()
+        with mock.patch.object(P, "docker_containers", return_value=None):
+            with mock.patch.object(P, "_link", side_effect=PermissionError("no")):
+                procs = P.user_paths()
+        self.assertEqual(procs.unreadable, ["42 notify"])
+        self.assertEqual(procs.doubt(),
+                         "process(es) of the user unreadable: 42 notify")
+
+    def test_the_holders_doubt_carries_the_same_snapshot(self):
+        """#9727 : `platform.holders` (worktree_holders) dit aussi de quoi
+        identifier le processus illisible dans l'alerte et le relevé."""
+        self.proc(42, ppid=7, name="notify", cgroup="/user.slice/x.service")
+        detail = P._doubt_proc(42, os.getuid(), lambda: set())
+        self.assertTrue(detail.startswith("42 notify ["), detail)
+        self.assertIn("ppid=7", detail)
+        self.assertIn("cgroup=/user.slice/x.service", detail)
 
 
 class DockerSocketTest(unittest.TestCase):

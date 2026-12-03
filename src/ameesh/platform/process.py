@@ -1043,6 +1043,54 @@ def _allowed_proc(pid, allow) -> bool:
     return _named_by(allow, name, argv)
 
 
+#: #9727 : ce qui reste lisible d'un processus que `/proc` refuse, pour
+#: l'identifier après coup (rapport et événement du ménage) — borné, car ce
+#: détail part dans un journal partagé.
+UNREADABLE_SNAPSHOT_MAX = 240
+
+
+def _unreadable_snapshot(pid) -> str:
+    """#9727 : l'identité d'un processus illisible, lue sans root.
+
+    `/proc/<pid>/stat` (comm, ppid, starttime), `/proc/<pid>/cgroup` et l'uid
+    du répertoire restent lisibles quand `cwd`, `fd` ou `maps` sont refusés
+    (processus non dumpable, Docker sans root). Relevés dans un détail borné,
+    ils permettent d'identifier après coup le processus qui a bloqué le
+    ménage. Vide quand `stat` est illisible aussi (`hidepid`) : le pid et le
+    nom déjà connus restent dits, on n'invente rien."""
+    base = os.path.join(PROC, str(int(pid)))
+    text = _read_text(os.path.join(base, "stat"))
+    try:
+        start = text.index("(") + 1
+        end = text.rindex(")")
+        if end <= start:
+            raise ValueError("no comm")
+        fields = text[end + 2:].split()
+        ppid, ticks = fields[1], int(fields[19])
+    except (ValueError, IndexError):
+        return ""
+    try:
+        started = "%.0f" % ticks_to_epoch(ticks)
+    except (NotAvailable, OSError, ValueError):
+        started = "%d ticks" % ticks
+    try:
+        uid = str(os.stat(base).st_uid)
+    except OSError:
+        uid = "?"
+    detail = "comm=%s ppid=%s start=%s uid=%s cgroup=%s" % (
+        text[start:end].replace("\n", " "), ppid, started, uid,
+        _cgroup(pid) or "?")
+    if len(detail) > UNREADABLE_SNAPSHOT_MAX:
+        detail = detail[:UNREADABLE_SNAPSHOT_MAX] + "…"
+    return detail
+
+
+def _snapshot_detail(detail: str, pid) -> str:
+    """#9727 : `detail` suivi du relevé lisible du processus illisible."""
+    snapshot = _unreadable_snapshot(pid)
+    return "%s [%s]" % (detail, snapshot) if snapshot else detail
+
+
 def _doubt_proc(pid, uid: int, managers, allow=(), executors=None) -> str | None:
     """L63b: why a process whose open files were denied leaves the answer
     unknown, read on /proc; None when it cannot hold anything of the user's:
@@ -1051,23 +1099,26 @@ def _doubt_proc(pid, uid: int, managers, allow=(), executors=None) -> str | None
     (`managers()`, by PID), a verified service MainPID (`executors()`) or
     its direct child in its unit (`_trusted_child`, #5223), or a
     process explicitly named by `allow` (L230, `comm` and one of its first two argv entries; an
-    unreadable status is a doubt)."""
+    unreadable status is a doubt). The detail carries the process's readable
+    identity (`_unreadable_snapshot`, #9727) so a later blockage can be
+    identified after the fact."""
     try:
         status = _proc_status(pid)
     except OSError as exc:
-        return "%s (status unreadable: %s)" % (pid, exc.strerror or type(exc).__name__)
+        return _snapshot_detail("%s (status unreadable: %s)"
+                                % (pid, exc.strerror or type(exc).__name__), pid)
     if status is None or (status.get("State") or ["?"])[0] in ("Z", "X"):
         return None
     uids = status.get("Uid") or []
     if len(uids) < 2 or not uids[1].isdigit():
-        return "%s (uid unreadable)" % pid
+        return _snapshot_detail("%s (uid unreadable)" % pid, pid)
     if int(uids[1]) != uid or int(pid) in managers():
         return None
     if ((executors is not None and (_trusted_executor(pid, executors)
                                     or _trusted_child(pid, executors, status)))
             or _allowed_proc(pid, allow)):
         return None
-    return "%s %s" % (pid, " ".join(status.get("Name") or ["?"]))
+    return _snapshot_detail("%s %s" % (pid, " ".join(status.get("Name") or ["?"])), pid)
 
 
 def _doubt_psutil(ps, pid: int, user, allow=()) -> str | None:
@@ -1451,10 +1502,10 @@ SERVICE_MANAGER = frozenset({"systemd", "(sd-pam)"})
 class UserPaths:
     """Snapshot of the user's processes: real paths of their cwd, executable,
     open and mapped files (`paths`: path -> "pid name"), the processes that
-    could not be read (`unreadable`), those of them let through by name
-    (`allowed`), whether the table could be read at all (`available`), and
-    the Docker socket's own refusal (`docker`, #9727), which leaves every
-    container mount unknown."""
+    could not be read (`unreadable`, each with what still reads without root:
+    #9727), those of them let through by name (`allowed`), whether the table
+    could be read at all (`available`), and the Docker socket's own refusal
+    (`docker`, #9727), which leaves every container mount unknown."""
 
     def __init__(self, available: bool = True):
         self.paths: dict = {}
@@ -1757,7 +1808,11 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
     mounts of the running containers are read from the account's Docker
     socket (`$XDG_RUNTIME_DIR/docker.sock`) and every `Mounts[].Source` is
     recorded as a held path. A socket that exists but cannot be read keeps
-    the doubt: an unknown mount may hold the worktree."""
+    the doubt: an unknown mount may hold the worktree.
+    An unreadable process that remains a doubt carries what still reads
+    without root (comm, ppid, starttime, cgroup, directory uid) in the
+    report and the `housekeeping` event, so the next blockage can be
+    identified after the fact (`_unreadable_snapshot`)."""
     if not _proc_ok():
         return UserPaths(available=False)
     uid = os.getuid() if uid is None else uid
@@ -1840,7 +1895,7 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
                 pid in marked
                 or any(ancestor in container_pids for ancestor in _parent_chain(pid))):
             continue
-        out.unreadable.append("%s %s" % (pid, name))
+        out.unreadable.append(_snapshot_detail("%s %s" % (pid, name), pid))
     for row in containers or ():
         for source in row["sources"]:
             out.paths.setdefault(os.path.realpath(source),
