@@ -16,7 +16,7 @@ class ProjectLinksTest(PgTestCase):
         self.db.execute("TRUNCATE roadmap_projects CASCADE")
         self.db.execute("""
             INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active)
-            SELECT 'acme/' || id, 'acme', id, 'main@abc', '{}'::jsonb, true
+            SELECT 'acme/' || id, 'acme', id, 'main@abc', '{"responsible":"human:alex","delegates":{"links":["agent:p9654-alpha"]}}'::jsonb, true
               FROM (VALUES ('routing'), ('inspection')) AS v(id)
         """)
 

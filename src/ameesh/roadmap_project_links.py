@@ -36,8 +36,8 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
     The caller supplies the bound actor, current canon revision and link_version
     from its read. A request ID is unique within the project's link journal.
     """
-    if action not in ("attach", "detach") or relation not in ("contribution", "prerequisite"):
-        raise LinkError("expected attach/detach and contribution/prerequisite")
+    if action not in ("attach", "detach", "verify") or relation not in ("contribution", "prerequisite"):
+        raise LinkError("expected attach/detach/verify and contribution/prerequisite")
     if target_kind not in ("lot", "package"):
         raise LinkError("expected a lot or package")
     if not all(isinstance(s, str) and s.strip()
@@ -68,6 +68,14 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             return receipt
         if not project["active"] or project["revision"] != expected_revision:
             raise LinkError("project withdrawn or revision changed")
+        definition = project["definition"]
+        human = actor.startswith("human:")
+        principal = actor if human else "agent:" + actor.removeprefix("agent:")
+        delegates = definition.get("delegates", {}).get("links", [])
+        if actor != definition.get("responsible") and principal not in delegates:
+            raise LinkError("project link requires the responsible or a declared delegate")
+        if action == "verify" and not human:
+            raise LinkError("project link verification requires a human")
         if store.version(tx, project_id) != expected_version:
             raise LinkError("project links changed since the last read")
         targets = store.target(tx, target_kind, target_id)
@@ -85,21 +93,26 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             raise LinkError("default canon unresolved for WorkPackage %s: recorded hosts "
                             "disagree; synchronise this host's default canon before attaching"
                             % package_id)
-        if action == "detach" and canon not in attached:
+        if action in ("detach", "verify") and canon not in attached:
             if not attached:
                 raise LinkError("link is absent")
             if len(attached) > 1:
                 raise LinkError("ambiguous attachment across former package canons")
             canon = attached[0]
+        if action == "verify":
+            previous_state = store.latest_state(tx, project_id, relation, lot_id, package_id, canon)
+            if not previous_state or previous_state["verification"] != "proposed":
+                raise LinkError("link is not awaiting verification")
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
-                            action, relation, lot_id, package_id, canon, actor)
+                            action, relation, lot_id, package_id, canon, actor,
+                            "verified" if human else "proposed")
 
 
 def _path(row):
     is_package = row["package_id"] is not None
     return {"target_kind": "package" if is_package else "lot",
             "target_id": row["package_id"] if is_package else row["direct_id"],
-            "relation": row["relation"], "packages": row["path"]}
+            "relation": row["relation"], "packages": row["path"], "verification": row["verification"]}
 
 
 def project_work(db, project_id):
@@ -118,7 +131,7 @@ def project_work(db, project_id):
             continue
         path = _path(row)
         if not path["packages"]:
-            link = {key: path[key] for key in ("target_kind", "target_id", "relation")}
+            link = {key: path[key] for key in ("target_kind", "target_id", "relation", "verification")}
             if row["package_kind"]:
                 link["package_kind"] = row["package_kind"]
             links.append(link)

@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from . import config, db as database, roadmap, roadmap_project_lifecycle as lifecycle
+from . import config, db as database, roadmap, roadmap_gantt, roadmap_project_lifecycle as lifecycle
 from . import roadmap_portfolio_order as ordering, roadmap_project_identity as identity
 from . import roadmap_project_links as links, roadmap_projects as projects, work
 
@@ -38,9 +38,9 @@ def parse_decision(text):
         raise ValueError("expected_version must be a nonnegative integer")
     if not isinstance(doc.get("data"), dict):
         raise ValueError("data must be an object")
-    if doc["operation"] in ("attach", "detach"):
+    if doc["operation"] in ("attach", "detach", "verify"):
         if set(doc["data"]) != {"relation", "target_kind", "target_id"}:
-            raise ValueError("attach/detach need relation, target_kind and target_id")
+            raise ValueError("attach/detach/verify need relation, target_kind and target_id")
         optional = set()
     else:
         required.add("source")
@@ -53,7 +53,7 @@ def parse_decision(text):
 
 
 def apply(db, project_id, doc, actor):
-    if doc["operation"] in ("attach", "detach"):
+    if doc["operation"] in ("attach", "detach", "verify"):
         return links.change_link(db, project_id, target_kind=doc["data"]["target_kind"],
                                  target_id=doc["data"]["target_id"], relation=doc["data"]["relation"],
                                  action=doc["operation"], actor=actor, expected_revision=doc["revision"],
@@ -83,6 +83,8 @@ def read(tx, args):
         totals = links.portfolio_work(tx, [d["id"] for d in definitions])
         return {"schema": SCHEMA, "projects": rows,
                 "counts": {key: len(totals[key]) for key in ("lots", "prerequisites")}}
+    if args.command == "gantt":
+        return roadmap_gantt.read(tx, args.id)
     if args.command == "affected":
         return {"schema": SCHEMA, "lot": args.lot, "projects": links.affected_projects(tx, args.lot)}
     definition = projects.get_definition(tx, args.project)
@@ -101,6 +103,8 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     listing = sub.add_parser("list", help="list active projects and distinct lot counts")
     listing.add_argument("--id", action="append", help="select a qualified project ID (repeatable)")
+    gantt = sub.add_parser("gantt", help="read a Gantt snapshot of active projects")
+    gantt.add_argument("--id", action="append", help="select a qualified project ID (repeatable)")
     detail = sub.add_parser("get", help="read a project and its history, including retired cards")
     detail.add_argument("project")
     affected = sub.add_parser("affected", help="list projects affected by a lot")
@@ -127,7 +131,7 @@ def build_parser():
 
 
 def run(db, cfg, args, doc=None):
-    if args.command in ("list", "affected", "get"):
+    if args.command in ("list", "affected", "get", "gantt"):
         # Canon, milestones and epic membership share one read snapshot.
         with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
             return read(tx, args)

@@ -37,7 +37,7 @@ The detail includes the canon's beneficiaries and acceptance criterion. Its `lif
 }
 ```
 
-Copy the opaque `definition.revision` returned by `get`. For `attach` and `detach`, use `work.link_version`. For all other operations, use `lifecycle.version`. A stale version or canonical revision rejects the change. Replay the same document and actor to retrieve the original receipt after losing a response. Reusing its ID for different contents within the same project's journal fails. A decision and its history entry commit together.
+Copy the opaque `definition.revision` returned by `get`. For `attach`, `detach`, and `verify`, use `work.link_version`. For all other operations, use `lifecycle.version`. A stale version or canonical revision rejects the change. Replay the same document and actor to retrieve the original receipt after losing a response. Reusing its ID for different contents within the same project's journal fails. A decision and its history entry commit together.
 
 For a lifecycle operation, `source` is required. Both `source` and `proof` accept `{"kind":"document|issue|decision|evidence","ref":"opaque identifier"}` with an optional string `revision`. References are returned as recorded. The CLI uses the caller's configured database connection and fetches no external evidence. A client that opens an external reference uses that source's own credentials and permissions. Link changes record actor, timestamp and canon revision in the link journal.
 
@@ -52,7 +52,7 @@ For a lifecycle operation, `source` is required. Both `source` and `proof` accep
 | `target-version` | `product`, `version`, optional `platform`. Supply a reason to replace an existing target. |
 | `distribute` | `product`, `version`, `platform`, calendar `date` and `proof`. |
 | `deliver` | Calendar `date` and `proof` for the acceptance criterion. If applicable, include both `product` and `version`, and optionally `platform`. |
-| `attach`, `detach` | `target_kind` (`lot` or `package`), `target_id` (lot number or WorkPackage ID), and `relation` (`contribution` or `prerequisite`). An epic uses `package`. Omit `source` and `reason`. |
+| `attach`, `detach`, `verify` | `target_kind` (`lot` or `package`), `target_id` (lot number or WorkPackage ID), and `relation` (`contribution` or `prerequisite`). An epic uses `package`. Omit `source` and `reason`. |
 
 A calendar date is `YYYY-MM-DD`. A target or forecast uses one of these objects.
 
@@ -104,3 +104,13 @@ ameesh portfolio move-before field-programme acme/north acme/expo \
 # From the analyst's authorized terminal
 ameesh portfolio order field-programme --actor human:analyst
 ```
+
+### Gantt snapshot
+
+`ameesh portfolio gantt --id acme/project` returns `ameesh-portfolio-gantt/1` in a single repeatable-read snapshot. Repeat `--id` to select projects; without it, all visible active projects are selected. Each project contains its lifecycle milestones, the designated delivery milestone, and attached lots with attachment paths, issue reference, planned dates, estimate in minutes and measured start and close times. `dependencies` contains directed `work_item_id` → `blocker_id` edges between attached lots, including edges to visible active projects outside the selection; the corresponding `project_ids` and `blocker_project_ids` identify their project memberships. Clients derive project dependencies from those edges. A separately provisioned read-only application also needs SELECT on `work_item_dependencies`, in addition to the existing project, lifecycle, link, package, lot and canon reads. This view does not calculate slippage or update targets.
+
+A Project card may declare `delegates: {links: [human:…, agent:…], dates: [human:…]}`. The canon compiler resolves each principal in the same canon and rejects unknown or duplicate principals. A human date delegate may accept an initial target or revise a forecast; the event records the actual actor and `authority: date-delegate`. Other lifecycle decisions remain with the responsible human. A milestone may use `kind: start` and is read alongside other milestones.
+
+Link decisions use `attach`, `detach`, or `verify` with the same `relation`, `target_kind`, and `target_id` fields. The project's responsible and human link delegates can verify a proposed attachment. A declared agent's changes are recorded as `proposed`; link paths and receipts include `verification`, so a consumer can display attachments awaiting confirmation. Verification is a separate immutable event and increments the link version. Existing attachments retain `verified` status during migration.
+
+For an agent using a limited SQL login, the administrator enrolls its login, agent and host in `limited_logins`, binds an active session on that host, and grants EXECUTE on `ameesh_roadmap_link_agent_authorized(text,text,text)`, link journal reads and inserts plus project reads and `UPDATE (id)` on `roadmap_projects` for row locking. This enrollment is separate from the bureau login, whose contract forbids executable SECURITY DEFINER functions. The existing project-definition guard rejects unauthorized updates; the column grant permits the serialization lock. The login also needs the existing WorkPackage, work-item and canon-state reads. The link guard derives the agent from `session_user`, checks the registered host and active binding, and forces its events to `proposed`. The storage owner is the trusted broker for human identities; ordinary executor SQL cannot verify a link by providing a human actor string.

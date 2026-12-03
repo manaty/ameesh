@@ -19,7 +19,7 @@ _DEFAULT_CANON = """
 """
 
 _EVENT_COLUMNS = """
-e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor,
+e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor, e.verification,
 CASE WHEN e.lot_id IS NULL THEN 'package' ELSE 'lot' END AS target_kind,
 coalesce(to_jsonb(e.lot_id), to_jsonb(e.package_id)) AS target_id,
 to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS recorded_at
@@ -27,7 +27,7 @@ to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS rec
 
 
 def lock_project(db, project_id):
-    rows = db.query("SELECT active, revision FROM roadmap_projects WHERE id = %s FOR UPDATE",
+    rows = db.query("SELECT active, revision, definition FROM roadmap_projects WHERE id = %s FOR UPDATE",
                     (project_id,))
     return rows[0] if rows else None
 
@@ -75,20 +75,28 @@ def attached_canons(db, project_id, relation, lot_id, package_id):
                AND lot_id IS NOT DISTINCT FROM %s::bigint
                AND package_id IS NOT DISTINCT FROM %s::text
              ORDER BY package_canon, version DESC
-        ) latest WHERE action = 'attach'
+        ) latest WHERE action IN ('attach', 'verify')
     """, (project_id, relation, lot_id, package_id))
     return [row["package_canon"] for row in rows]
 
 
+def latest_state(db, project_id, relation, lot_id, package_id, canon):
+    rows = db.query("""SELECT action, verification FROM roadmap_project_link_events
+        WHERE project_id=%s AND relation=%s AND lot_id IS NOT DISTINCT FROM %s::bigint
+          AND package_id IS NOT DISTINCT FROM %s::text AND package_canon IS NOT DISTINCT FROM %s::text
+        ORDER BY version DESC LIMIT 1""", (project_id, relation, lot_id, package_id, canon))
+    return rows[0] if rows else None
+
+
 def append(db, project_id, version, request_id, revision, action, relation,
-           lot_id, package_id, canon, actor):
+           lot_id, package_id, canon, actor, verification):
     return db.query("""
         INSERT INTO roadmap_project_link_events AS e
                (project_id, version, request_id, revision, action, relation,
-                lot_id, package_id, package_canon, actor)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                lot_id, package_id, package_canon, actor, verification)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING """ + _EVENT_COLUMNS,
-        (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor))[0]
+        (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor, verification))[0]
 
 
 def work_rows(db, project_ids, *, active_only, lot_id=None):
@@ -112,32 +120,32 @@ def work_rows(db, project_ids, *, active_only, lot_id=None):
             SELECT id FROM roadmap_projects """ + select_projects + """
         ), latest AS (
             SELECT DISTINCT ON (e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation)
-                   e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.action
+                   e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.action, e.verification
               FROM roadmap_project_link_events e JOIN projects p ON p.id = e.project_id
              ORDER BY e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.version DESC
         ), links AS (
-            SELECT e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation,
+            SELECT e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.verification,
                    w.title, w.state, k.kind AS package_kind, k.canon AS anchor_canon
               FROM latest e
               LEFT JOIN work_items w ON w.id = e.lot_id
               LEFT JOIN work_packages k ON k.id = e.package_id
                     AND coalesce(k.canon, (SELECT id FROM default_canon))
                         IS NOT DISTINCT FROM e.package_canon
-             WHERE e.action = 'attach' AND (w.id IS NOT NULL OR k.present)
-        ), packages(project_id, root_id, relation, canon, id, path) AS (
-            SELECT project_id, package_id, relation, anchor_canon, package_id, ARRAY[package_id]
+             WHERE e.action IN ('attach', 'verify') AND (w.id IS NOT NULL OR k.present)
+        ), packages(project_id, root_id, relation, canon, id, path, verification) AS (
+            SELECT project_id, package_id, relation, anchor_canon, package_id, ARRAY[package_id], verification
               FROM links WHERE package_id IS NOT NULL
             UNION ALL
-            SELECT a.project_id, a.root_id, a.relation, a.canon, k.id, a.path || k.id
+            SELECT a.project_id, a.root_id, a.relation, a.canon, k.id, a.path || k.id, a.verification
               FROM packages a JOIN work_packages k ON k.parent = a.id
                AND k.canon IS NOT DISTINCT FROM a.canon AND k.present
              WHERE NOT k.id = ANY(a.path)
         ), result AS (
             SELECT project_id, relation, lot_id AS direct_id, package_id, package_kind,
-                   lot_id, title, state, '[]'::jsonb AS path FROM links
+                   lot_id, title, state, '[]'::jsonb AS path, verification FROM links
             UNION ALL
             SELECT a.project_id, a.relation, NULL::bigint, a.root_id, NULL::text,
-                   w.id, w.title, w.state, to_jsonb(a.path)
+                   w.id, w.title, w.state, to_jsonb(a.path), a.verification
               FROM packages a JOIN work_items w ON w.package_id = a.id
         ), versions AS (
             SELECT e.project_id, max(e.version) AS version
@@ -146,7 +154,7 @@ def work_rows(db, project_ids, *, active_only, lot_id=None):
         )
         SELECT p.id AS project_id, coalesce(v.version, 0) AS version,
                result.relation, result.direct_id, result.package_id, result.package_kind,
-               result.lot_id, result.title, result.state, result.path
+               result.lot_id, result.title, result.state, result.path, result.verification
           FROM projects p LEFT JOIN versions v ON v.project_id = p.id
           LEFT JOIN result ON result.project_id = p.id
         """ + select_lot + """

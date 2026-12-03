@@ -81,6 +81,30 @@ def _definition(canon, card, counts):
     if not responsible:
         raise ValueError("responsible must resolve to a unique human Member in this canon")
     result["responsible"] = responsible
+    if "delegates" in raw:
+        delegates = raw["delegates"]
+        if not isinstance(delegates, dict) or set(delegates) - {"links", "dates"}:
+            raise ValueError("delegates must contain only links and dates lists")
+        result["delegates"] = {}
+        for gesture, principals in delegates.items():
+            if not isinstance(principals, list):
+                raise ValueError("delegates.%s must be a list" % gesture)
+            resolved = []
+            for principal in principals:
+                principal = _text(principal)
+                if principal and principal.startswith("human:"):
+                    canonical = canon.resolve_human(principal)
+                elif principal and principal.startswith("agent:"):
+                    agent = canon.agent(principal[len("agent:"):])
+                    canonical = "agent:" + agent.title if agent else None
+                else:
+                    canonical = None
+                if not canonical:
+                    raise ValueError("delegates.%s contains an unresolved or invalid principal" % gesture)
+                if canonical in resolved:
+                    raise ValueError("delegates.%s contains a duplicate principal" % gesture)
+                resolved.append(canonical)
+            result["delegates"][gesture] = resolved
     for field in ("products", "documents"):
         refs = raw.get(field, [])
         if not isinstance(refs, list):
