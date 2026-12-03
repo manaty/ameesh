@@ -21,6 +21,10 @@ from unittest import mock
 from tests import support  # noqa: F401
 from ameesh.platform import process as P
 
+#: cgroup réel du rootlesskit du compte (unité docker.service de l'utilisateur)
+DOCKER_SERVICE = ("/user.slice/user-1001.slice/user@1001.service/app.slice/"
+                  "docker.service")
+
 
 class FakeProc(unittest.TestCase):
     """Un /proc de test : chaque pid a stat/status/comm/cmdline/cgroup."""
@@ -64,7 +68,7 @@ class FakeProc(unittest.TestCase):
 
 class RootlessProcessTest(FakeProc):
     def test_a_rootlesskit_tree_without_containers_is_not_a_doubt(self):
-        self.proc(10, ppid=1, name="rootlesskit")
+        self.proc(10, ppid=1, name="rootlesskit", cgroup=DOCKER_SERVICE)
         self.proc(20, ppid=10, name="containerd-shim")
         self.proc(21, ppid=20, name="containerd")
         procs = self.scan([])
@@ -72,10 +76,37 @@ class RootlessProcessTest(FakeProc):
         self.assertEqual(procs.unreadable, [])
         self.assertEqual(procs.holders(str(self.root)), [])
 
+    def test_a_foreign_rootlesskit_stays_a_doubt_with_an_empty_docker_list(self):
+        """B cx1 #9727 : `rootlesskit` est générique (podman, bricolage) ; sous
+        le même uid, il ne prouve pas le démon Docker. Une socket qui répond
+        une liste vide ne blanchit pas son descendant."""
+        self.proc(10, ppid=1, name="rootlesskit", cgroup="/user.slice/x.service")
+        self.proc(20, ppid=10, name="podman", cgroup="/user.slice/x.service")
+        procs = self.scan([])
+        self.assertIn("20 podman", " ".join(procs.unreadable))
+        self.assertIn("process(es) of the user unreadable", procs.doubt())
+
+    def test_a_container_scope_not_listed_stays_a_doubt(self):
+        """B cx1 #9727 : un scope `docker-<id>` ne suffit pas si l'API ne
+        recense pas ce conteneur (démarré après la liste) : le doute reste."""
+        group = "/user.slice/user-1001.slice/docker-abc.scope"
+        self.proc(30, ppid=1, name="kind", cgroup=group)
+        procs = self.scan([])
+        self.assertIn("30 kind", " ".join(procs.unreadable))
+
+    def test_a_container_process_is_matched_by_its_scope_id(self):
+        """B cx1 #9727 : un processus reparenté dans le scope d'un conteneur
+        RECENSÉ est écarté, même sans ascendant conteneur."""
+        group = "/user.slice/user-1001.slice/docker-abc.scope"
+        self.proc(31, ppid=1, name="worker", cgroup=group)
+        procs = self.scan([{"id": "abc", "pid": 999, "name": "web", "sources": []}])
+        self.assertEqual(procs.unreadable, [])
+        self.assertEqual(procs.doubt(), "")
+
     def test_a_mount_under_a_worktree_is_a_holder(self):
         worktree = self.root / "worktree"
         worktree.mkdir()
-        self.proc(10, ppid=1, name="rootlesskit")
+        self.proc(10, ppid=1, name="rootlesskit", cgroup=DOCKER_SERVICE)
         self.proc(20, ppid=10, name="containerd-shim")
         procs = self.scan([{"pid": 20, "name": "web",
                             "sources": [str(worktree)]}])
@@ -90,7 +121,7 @@ class RootlessProcessTest(FakeProc):
         work = self.root / "work"
         worktree = work / "lot-x"
         worktree.mkdir(parents=True)
-        self.proc(10, ppid=1, name="rootlesskit")
+        self.proc(10, ppid=1, name="rootlesskit", cgroup=DOCKER_SERVICE)
         self.proc(20, ppid=10, name="containerd-shim")
         procs = self.scan([{"pid": 20, "name": "web", "sources": [str(work)]}])
         self.assertEqual(procs.holders(str(worktree)), ["20 docker:web"])
@@ -110,14 +141,14 @@ class RootlessProcessTest(FakeProc):
         self.assertEqual(scan.holders(str(work / "lot-x")), ["20 docker:web"])
 
     def test_an_absent_socket_keeps_the_doubt(self):
-        self.proc(10, ppid=1, name="rootlesskit")
+        self.proc(10, ppid=1, name="rootlesskit", cgroup=DOCKER_SERVICE)
         self.proc(20, ppid=10, name="containerd-shim")
         procs = self.scan(None)
         self.assertTrue(any(row.startswith("20 containerd-shim") for row in procs.unreadable))
         self.assertIn("process(es) of the user unreadable", procs.doubt())
 
     def test_an_unreadable_socket_keeps_the_doubt(self):
-        self.proc(10, ppid=1, name="rootlesskit")
+        self.proc(10, ppid=1, name="rootlesskit", cgroup=DOCKER_SERVICE)
         self.proc(20, ppid=10, name="containerd-shim")
         procs = self.scan_error(P.DockerUnavailable("docker socket", "refused"))
         self.assertTrue(any(row.startswith("20 containerd-shim") for row in procs.unreadable))
@@ -211,15 +242,76 @@ class DockerSocketTest(unittest.TestCase):
             if url == "/containers/json":
                 return 200, [{"Id": "abc", "Names": ["/web"]}]
             if url == "/containers/abc/json":
-                return 200, {"State": {"Pid": 123},
+                return 200, {"State": {"Running": True, "Restarting": False,
+                                       "Pid": 123},
                              "Mounts": [{"Type": "bind",
                                          "Source": "/home/ameesh/work/wt"},
-                                        {"Type": "volume", "Source": ""}]}
+                                        {"Type": "tmpfs", "Source": ""},
+                                        {"Type": "volume",
+                                         "Source": "/var/lib/docker/volumes/x/_data"}]}
             raise AssertionError(url)
         with mock.patch.object(P, "_http_json_unix", side_effect=get):
             rows = P.docker_containers()
-        self.assertEqual(rows, [{"pid": 123, "name": "web",
-                                 "sources": ["/home/ameesh/work/wt"]}])
+        self.assertEqual(rows, [{
+            "id": "abc", "pid": 123, "name": "web",
+            "sources": ["/home/ameesh/work/wt",
+                        "/var/lib/docker/volumes/x/_data"]}])
+
+    def inspect(self, detail):
+        def get(_socket, url, _timeout):
+            if url == "/containers/json":
+                return 200, [{"Id": "abc", "Names": ["/web"]}]
+            if url == "/containers/abc/json":
+                return 200, detail
+            raise AssertionError(url)
+        with mock.patch.object(P, "_http_json_unix", side_effect=get):
+            return P.docker_containers()
+
+    def test_a_confirmed_stopped_container_is_not_read(self):
+        rows = self.inspect({
+            "State": {"Running": False, "Restarting": False, "Pid": 0},
+            "Mounts": [{"Type": "bind", "Source": "/home/ameesh/work/wt"}]})
+        self.assertEqual(rows, [])
+
+    def test_an_incomplete_inspect_is_a_doubt_never_a_negative_proof(self):
+        """B cx2 #9727 : un inspect partiel ne prouve pas qu'un worktree est
+        libre ; tout champ nécessaire manquant ou incohérent garde le doute."""
+        running = {"Running": True, "Restarting": False, "Pid": 123}
+        cases = {
+            "State absent": {"Mounts": []},
+            "State not an object": {"State": [], "Mounts": []},
+            "Running absent": {"State": {"Pid": 123}, "Mounts": []},
+            "Running not boolean": {"State": {"Running": "yes", "Pid": 123},
+                                    "Mounts": []},
+            "Pid absent": {"State": {"Running": True}, "Mounts": []},
+            "running with Pid 0": {"State": {"Running": True, "Pid": 0},
+                                   "Mounts": []},
+            "stopped with a live Pid": {"State": {"Running": False,
+                                                   "Restarting": False,
+                                                   "Pid": 123}, "Mounts": []},
+            "restarting without a Pid": {"State": {"Running": False,
+                                                    "Restarting": True,
+                                                    "Pid": 0}, "Mounts": []},
+            "Mounts absent": {"State": running},
+            "Mounts not a list": {"State": running, "Mounts": {}},
+            "mount not an object": {"State": running, "Mounts": ["x"]},
+            "mount without type": {"State": running,
+                                   "Mounts": [{"Source": "/x"}]},
+            "bind without Source": {"State": running,
+                                    "Mounts": [{"Type": "bind"}]},
+            "bind with a relative Source": {"State": running,
+                                            "Mounts": [{"Type": "bind",
+                                                        "Source": "work/wt"}]},
+            "volume with an empty Source": {"State": running,
+                                            "Mounts": [{"Type": "volume",
+                                                        "Source": ""}]},
+            "unknown mount type": {"State": running,
+                                   "Mounts": [{"Type": "weird",
+                                               "Source": "/x"}]},
+        }
+        for label, detail in cases.items():
+            with self.subTest(label), self.assertRaises(P.DockerUnavailable):
+                self.inspect(detail)
 
     def test_no_socket_is_no_container(self):
         os.unlink(self.socket_path)
