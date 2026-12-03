@@ -72,6 +72,8 @@ _LABEL_VALUE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$")
 _DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 #: an image reference pinned by digest (a tag is not enough)
 _PINNED_IMAGE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
+#: the admitted inner harness; a label value, never free text
+_HARNESS = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
 
 class InvalidJob(ValueError):
@@ -272,6 +274,11 @@ class JobSpec:
     ``argv`` overrides the image entrypoint when non-empty. It must never
     contain a prompt, a relay token, a provider key or any other secret; those
     travel outside this contract.
+
+    ``harness`` is the admitted inner harness (``codex`` or ``deepseek``),
+    selected by the relay tier before the Job exists. The image is external and
+    may contain both; the Job carries the choice as a label so the cluster
+    observation and the image entrypoint agree without trusting the Job input.
     """
 
     identity: JobIdentity
@@ -279,6 +286,7 @@ class JobSpec:
     active_deadline_seconds: int
     ttl_seconds_after_finished: int
     argv: tuple[str, ...] = ()
+    harness: str = "codex"
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, JobIdentity):
@@ -287,6 +295,11 @@ class JobSpec:
                 or not _PINNED_IMAGE.match(self.image)):
             raise InvalidJob(
                 "image must be pinned by digest (registry/name@sha256:<64 hex>)")
+        if (not isinstance(self.harness, str)
+                or not _HARNESS.match(self.harness)):
+            raise InvalidJob(
+                "harness must be a lowercase DNS label (codex or deepseek)")
+        object.__setattr__(self, "harness", self.harness)
         argv = self.argv
         if isinstance(argv, str) or not isinstance(argv, Sequence):
             raise InvalidJob("argv must be a sequence of strings")

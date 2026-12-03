@@ -220,6 +220,13 @@ class KubernetesTest(unittest.TestCase):
         secret = self.server.state['secrets'][job.name]
         self.assertEqual(set(secret['data']), {'prompt', 'relay_token'})
 
+    def test_only_a_non_codex_harness_is_carried_in_the_job_environment(self):
+        job = self.provider.create(dataclasses.replace(self.spec, harness='deepseek'))
+        container = (self.server.state['jobs'][job.name]['spec']['template']['spec']
+                     ['containers'][0])
+        self.assertEqual(container['env'],
+                         [{'name': 'AMEESH_HARNESS', 'value': 'deepseek'}])
+
     def test_replayed_create_and_uid_fence(self):
         job = self.create()
         with self.assertRaises(JobAlreadyExists):

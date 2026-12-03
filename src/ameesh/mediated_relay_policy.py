@@ -14,6 +14,42 @@ from typing import Callable
 
 TIERS = ("plan", "deepseek", "api_key")
 
+#: Wire protocol each tier speaks. A turn keeps one protocol for its whole
+#: life: no Responses <-> Messages translation happens in the relay.
+TIER_PROTOCOLS = {"plan": "responses", "deepseek": "messages",
+                  "api_key": "responses"}
+#: Harness that speaks that protocol inside the Job. The image is external;
+#: the Job only receives this name and the protocol it implies.
+TIER_HARNESSES = {"plan": "codex", "deepseek": "deepseek", "api_key": "codex"}
+#: Relay route under the executor mount, relative to `material.base_url`.
+ROUTE_BY_PROTOCOL = {"responses": "sandbox/v1", "messages": "deepseek"}
+#: Harness for a disclosed protocol; the Job never chooses either.
+HARNESS_BY_PROTOCOL = {"responses": "codex", "messages": "deepseek"}
+
+
+def tier_protocol(tier: str) -> str:
+    """Protocol of an admitted tier, or `ValueError` (closed set)."""
+    try:
+        return TIER_PROTOCOLS[tier]
+    except (KeyError, TypeError):
+        raise ValueError("unknown relay tier") from None
+
+
+def tier_harness(tier: str) -> str:
+    """Harness the Job must run for that tier, or `ValueError`."""
+    try:
+        return TIER_HARNESSES[tier]
+    except (KeyError, TypeError):
+        raise ValueError("unknown relay tier") from None
+
+
+def tier_route(tier: str) -> str:
+    """Relay route the Job's harness uses for that tier, or `ValueError`."""
+    try:
+        return ROUTE_BY_PROTOCOL[tier_protocol(tier)]
+    except KeyError:
+        raise ValueError("unknown relay tier") from None
+
 
 def sandbox_tiers(profile, placement):
     """Resolve ordered canon permissions; a host may only narrow the agent list.

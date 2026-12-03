@@ -733,6 +733,16 @@ class Relay:
                     urllib.parse.urlsplit(handler.path).path == END_PATH):
                 self._relay_end(handler)
                 return
+            # The existing DeepSeek Messages relay already serves a sandbox
+            # turn token (amsb1.); #9659 only fences it on the admitted tier.
+            # A session/plan token keeps the legacy route below.
+            from . import sandbox_relay
+            if (handler.command == 'POST'
+                    and (urllib.parse.urlsplit(handler.path).path.rstrip('/')
+                         == PREFIX + 'deepseek/v1/messages')
+                    and self._request_token(handler).startswith(sandbox_relay.PREFIX)):
+                self._sandbox_messages(handler)
+                return
             provider, rest = self._route(handler)
             from . import migrations
             try:
@@ -867,6 +877,8 @@ class Relay:
             raise Refused(403, 'permission_error', 'sandbox admission refused') from None
         except db_mod.DbError:
             raise Refused(503, 'api_error', 'sandbox admission unavailable') from None
+        if tier not in ('plan', 'api_key'):
+            raise Refused(403, 'permission_error', 'sandbox tier mismatch')
         identity = admission.identity
         marker = None
         slot = False
@@ -967,12 +979,119 @@ class Relay:
             if slot:
                 self.limiter.leave(identity.agent)
 
+    def _sandbox_messages(self, handler):
+        """The DeepSeek tier of a live sandbox turn, in its own protocol.
+
+        No Responses <-> Messages translation: the Job runs a Messages harness
+        and calls the existing server relay with its amsb1. turn bearer. The
+        selection is fixed at admission; an exhaustion here ends the turn.
+        """
+        from . import account_window, migrations, sandbox_relay
+        from . import db as db_mod
+        from .storage.postgres import turn_admission
+        token = self._request_token(handler)
+        if not token.startswith(sandbox_relay.PREFIX):
+            raise Refused(401, 'authentication_error', 'sandbox token required')
+        try:
+            with self._db_lock:
+                migrations.require_compatible_writer(self.db)
+                admission = sandbox_relay.Tokens(self.db).verify_plan_admission(token)
+                policy = sandbox_relay.admitted_policy(self.cfg, admission)
+                tier, account = sandbox_relay.selected(self.db, admission, policy)
+        except TokenError:
+            raise Refused(403, 'permission_error', 'sandbox admission refused') from None
+        except db_mod.DbError:
+            raise Refused(503, 'api_error', 'sandbox admission unavailable') from None
+        if tier != 'deepseek' or account is not None:
+            raise Refused(403, 'permission_error', 'sandbox tier mismatch')
+        identity = admission.identity
+        marker = None
+        slot = False
+        upstream_attempted = False
+        model = ''
+        try:
+            with self._db_lock:
+                marker = turn_admission.relay_begin(self.db, identity)
+            if not marker:
+                raise TokenError('sandbox request marker unavailable')
+            raw = self._read_body(handler)
+            body = self._parse(raw)
+            model = body.get('model')
+            if not isinstance(model, str) or not model:
+                raise Refused(400, 'invalid_request_error', 'champ model absent')
+            if model != admission.model:
+                raise Refused(403, 'permission_error', 'sandbox model differs from admission')
+            try:
+                reason = self.policy.refusal(identity, model)
+            except Exception:
+                raise Refused(503, 'api_error', 'politique des modèles illisible') from None
+            if reason:
+                raise Refused(403, 'permission_error', reason)
+            asked = body.get('max_tokens')
+            if type(asked) is not int or asked <= 0 or asked > self.config.max_tokens:
+                body['max_tokens'] = self.config.max_tokens
+            self._check_budget(identity, 'deepseek')
+            wait = self.limiter.take(identity.agent)
+            if wait or not self.limiter.enter(identity.agent):
+                raise Refused(429, 'rate_limit_error', 'sandbox rate limit', wait or 1.0)
+            slot = True
+            self._check_credentials('deepseek')
+            try:
+                key = self.secrets.key('deepseek')
+            except SecretError:
+                raise Refused(503, 'api_error', 'relais indisponible (clé du serveur)') from None
+
+            def before_response(request_id, status, response_body):
+                detail = ''
+                if status in (402, 429) and response_body:
+                    try:
+                        document = json.loads(response_body)
+                        error = document.get('error') if isinstance(document, dict) else None
+                        detail = (error.get('message') if isinstance(error, dict)
+                                  else str(error or ''))
+                    except (ValueError, UnicodeError):
+                        detail = response_body[:500].decode('utf-8', 'replace')
+                with self._db_lock:
+                    if status in (402, 429):
+                        # A quota/rate refusal is shared by every turn of the
+                        # server key: the next admission must skip the tier,
+                        # not send another turn into the same wall.
+                        account_window.record_server_refusal(
+                            self.db, 'deepseek', CREDENTIAL_ACCOUNT, identity.host,
+                            identity.agent, detail)
+                    sandbox_relay.mark_response_started(self.db, admission, 'deepseek', request_id)
+
+            upstream_attempted = True
+            self._forward(handler, identity, 'deepseek', 'v1/messages', body, key, len(raw),
+                          relay_request_id=marker, before_response=before_response)
+        except (TokenError, db_mod.DbError, turn_admission.Refusal, Refused) as exc:
+            # An error response is also an exposed byte: fence the turn before
+            # letting it be retried, exactly like the Responses route.
+            if marker is None:
+                handler.close_connection = True
+                return
+            try:
+                with self._db_lock:
+                    sandbox_relay.mark_response_started(self.db, admission, 'deepseek', marker)
+            except (TokenError, db_mod.DbError):
+                handler.close_connection = True
+                return
+            if not upstream_attempted:
+                self._record(identity, 'deepseek', Usage(model=admission.model),
+                             identity.turn, None, relay_request=marker,
+                             account_name=None)
+            if isinstance(exc, Refused):
+                raise
+            raise Refused(503, 'api_error', 'sandbox relay unavailable') from None
+        finally:
+            if slot:
+                self.limiter.leave(identity.agent)
+
     def _sandbox_admit(self, handler):
         """Select server-side from the live turn; disclose no account or tier."""
-        from . import migrations, sandbox_relay, mediated_plan_auth
+        from . import migrations, sandbox_relay, mediated_plan_auth, mediated_relay_policy
         from . import db as db_mod
-        auth = handler.headers.get('authorization') or ''
-        token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+        token = self._request_token(handler)
         if not token.startswith(sandbox_relay.PREFIX):
             raise Refused(401, 'authentication_error', 'sandbox token required')
         if self._parse(self._read_body(handler)) != {}:
@@ -988,6 +1107,13 @@ class Relay:
             # Credential refresh and upstream probes must not block other requests.
             probed = (mediated_plan_auth.usable_accounts(self.cfg, admission.responsible)
                       if 'plan' in policy.order else [])
+            # Probe before the selection transaction: the adapter must not take
+            # the relay lock or the turn's connection while select_once holds
+            # them (it would deadlock on the non-reentrant lock). A policy that
+            # cannot select the tier pays no probe.
+            deepseek = ('deepseek' in policy.order
+                        and self._sandbox_deepseek_available(admission))
+
             class ApiProbeNeeded(Exception):
                 pass
 
@@ -997,13 +1123,14 @@ class Relay:
                         self.db, admission, policy,
                         select_plan=lambda tx, responsible, agent: mediated_plan_auth.select_account(
                             tx, self.cfg, responsible, agent, probed=probed),
+                        deepseek_available=lambda: deepseek,
                         api_available=api_available)
 
             def need_probe(_):
                 raise ApiProbeNeeded()
 
             try:
-                choose(need_probe)
+                selection = choose(need_probe)
             except ApiProbeNeeded:
                 available = False
                 try:
@@ -1011,18 +1138,63 @@ class Relay:
                     available = self._openai_model_available(admission.model, key)
                 except TokenError:
                     pass
-                choose(lambda _: available)
+                selection = choose(lambda _: available)
         except TokenError:
             raise Refused(403, 'permission_error', 'sandbox admission refused') from None
         except db_mod.DbError:
             raise Refused(503, 'api_error', 'sandbox admission unavailable') from None
-        payload = json.dumps({'route': 'sandbox/v1', 'protocol': 'responses'}).encode()
+        if not selection:
+            raise Refused(503, 'api_error', 'sandbox relay unavailable')
+        tier = selection[0]
+        payload = json.dumps({'route': mediated_relay_policy.tier_route(tier),
+                              'protocol': mediated_relay_policy.tier_protocol(tier)}).encode()
         handler.send_response(200)
         handler.send_header('Content-Type', 'application/json')
         handler.send_header('Content-Length', str(len(payload)))
         handler.send_header('Cache-Control', 'no-store')
         handler.end_headers()
         handler.wfile.write(payload)
+
+    def _sandbox_deepseek_available(self, admission) -> bool:
+        """Fail closed: a sandbox turn never selects a tier it cannot serve.
+
+        The DeepSeek tier reuses the server's existing Messages relay and key.
+        It is skipped unless the admitted model is admitted by the server's
+        DeepSeek policy (a Codex model must reach `api_key`, not fail on the
+        wrong upstream), the key is present, its credential is not recorded
+        failing, and no shared 402/429 cooldown is open.
+        """
+        from . import account_window, cost as cost_mod
+        from . import db as db_mod
+        # A model admitted for the agent/host is not necessarily served by
+        # DeepSeek: the family check is distinct from the server policy, so a
+        # GPT model authorized by the general policy still reaches api_key.
+        model = str(admission.model or "").strip().lower()
+        if (not model or not any(model.startswith(prefix)
+                                 for prefix in cost_mod.PRICE_FAMILY['deepseek'])):
+            return False
+        try:
+            if self.policy.refusal(admission.identity, admission.model):
+                return False
+        except Exception:
+            return False
+        try:
+            self.secrets.key('deepseek')
+        except SecretError:
+            return False
+        try:
+            self._check_credentials('deepseek')
+        except (Refused, db_mod.DbError):
+            return False
+        try:
+            # One shared connection: this read must serialize with every
+            # other user, or it can run inside select_once's transaction.
+            with self._db_lock:
+                until = account_window.server_cooldown_until(
+                    self.db, 'deepseek', CREDENTIAL_ACCOUNT)
+        except Exception:
+            return False
+        return until <= time.time()
 
     def _check_credentials(self, provider: str) -> None:
         from . import db as db_mod
@@ -1070,12 +1242,18 @@ class Relay:
         # les images en ligne (base64) quand la résolution d'un fichier échoue.
         raise Refused(404, "not_found_error", "route non relayée")
 
-    def _authenticate(self, handler, *, tier=None) -> Identity:
+    @staticmethod
+    def _request_token(handler) -> str:
+        """The bearer a Messages/Responses client presents (dsh uses x-api-key)."""
         token = (handler.headers.get("x-api-key") or "").strip()
-        if not token:
-            auth = handler.headers.get("authorization") or ""
-            if auth.lower().startswith("bearer "):
-                token = auth[7:].strip()
+        if token:
+            return token
+        auth = handler.headers.get("authorization") or ""
+        return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+    def _authenticate(self, handler, *, tier=None) -> Identity:
+        # Static helper: callers may drive this method on a minimal fake.
+        token = Relay._request_token(handler)
         if not token:
             raise Refused(401, "authentication_error", "jeton de session absent")
         try:

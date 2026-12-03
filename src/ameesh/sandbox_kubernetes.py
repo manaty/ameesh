@@ -324,6 +324,12 @@ class KubernetesJobProvider(JobProvider):
                      'terminationMessagePolicy': 'File'}
         if spec.argv:
             container['command'] = list(spec.argv)
+        if spec.harness != 'codex':
+            # The image is external and may carry several harnesses; the
+            # admitted tier selected this one before the Job existed. The
+            # default Codex path stays env-free (no native credential leaks
+            # into the manifest, #9579).
+            container['env'] = [{'name': 'AMEESH_HARNESS', 'value': spec.harness}]
         value = {'apiVersion': 'batch/v1', 'kind': 'Job',
                  'metadata': {'name': identity.name, 'labels': identity.labels,
                               'finalizers': [FINALIZER]},
