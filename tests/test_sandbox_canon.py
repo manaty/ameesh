@@ -34,14 +34,14 @@ type: Agent
 title: tpk-reviewer
 responsible: human:smichea
 team: ameesh
-capabilities: [read, propose]
+{roles_line}capabilities: [read, propose]
 harness: codex
 provider: openai
 model: gpt-6.1-sol
 credential_mode: api-key
 tools: [repository.read, github.checks.read, review.report]
 sandbox:
-  profile: {profile}
+{sandbox_extra}  profile: {profile}
   admitted_ref: "{admitted_ref}"
   status: {status}
   tranche: {tranche}
@@ -76,7 +76,7 @@ policy:
     image: {image}
     allowed_profiles: [{allowed_profiles}]
     max_concurrent_jobs: {max_concurrent_jobs}
-    admitted_ref: "{host_admitted_ref}"
+{sandbox_extra}    admitted_ref: "{host_admitted_ref}"
     job:
       activeDeadlineSeconds: {active_deadline}
       backoffLimit: {backoff}
@@ -99,13 +99,14 @@ AGENT_DEFAULTS = dict(
     status="admitted", tranche="tpk-migration-2026-10", credential="relay",
     session="none", merge="false", fix="false", deploy="false", publish="false",
     turns=1, max_attempts=2, tool_calls=200, turn_seconds=900, job_seconds=1200,
-    context_tokens=131072, usd_per_turn=2)
+    context_tokens=131072, usd_per_turn=2, roles_line="", sandbox_extra="")
 
 HOST_DEFAULTS = dict(
     provider="kubernetes", kubeconfig="/etc/ameesh/kubeconfig.d/tpk-stg",
     namespace="reviewers", image=IMAGE, allowed_profiles="tpk-reviewer-2026-10",
     max_concurrent_jobs=3, host_admitted_ref="thepackengers/home#239",
-    max_agents=3, active_deadline=1200, backoff=0, ttl=3600, automount="false")
+    max_agents=3, active_deadline=1200, backoff=0, ttl=3600, automount="false",
+    sandbox_extra="")
 
 
 def agent_card(**overrides) -> str:
@@ -115,6 +116,32 @@ def agent_card(**overrides) -> str:
 
 def host_card(**overrides) -> str:
     values = dict(HOST_DEFAULTS, **overrides)
+    return HOST_TEMPLATE.format(**values)
+
+
+def builder_agent_card(**overrides) -> str:
+    """#9724 : a mediated builder profile, with the Agent `builder` role."""
+    values = dict(AGENT_DEFAULTS, fix="true",
+                  roles_line="roles: [builder]\n",
+                  sandbox_extra="  role: builder\n"
+                                "  relay_tiers: [plan, api]\n")
+    values.update(overrides)
+    return AGENT_TEMPLATE.format(**values)
+
+
+def builder_host_card(**overrides) -> str:
+    """#9724 : a Host with the workspace and result PVCs of a builder."""
+    volumes = (
+        "    workspace:\n"
+        "      claim: tpk-workspace\n"
+        "      mount_path: /workspace\n"
+        "      sub_path: turns/{turn_id}/workspace\n"
+        "    result:\n"
+        "      claim: tpk-result\n"
+        "      mount_path: /run/ameesh/result\n"
+        "      sub_path: turns/{turn_id}/result\n")
+    values = dict(HOST_DEFAULTS, sandbox_extra=volumes)
+    values.update(overrides)
     return HOST_TEMPLATE.format(**values)
 
 
@@ -203,6 +230,7 @@ class SandboxParsingTest(SandboxCase):
         self.assertEqual(agent.sandbox.tranche, "tpk-migration-2026-10")
         self.assertEqual(agent.sandbox.credential, "relay")
         self.assertEqual(agent.sandbox.session, "none")
+        self.assertEqual(agent.sandbox.role, "reviewer")
         self.assertEqual(agent.sandbox.capabilities,
                          {"merge": False, "fix": False, "deploy": False, "publish": False})
         self.assertEqual(agent.sandbox.limits.turns, 1)
@@ -220,6 +248,42 @@ class SandboxParsingTest(SandboxCase):
         self.assertEqual(host.policy.sandbox.job.active_deadline_seconds, 1200)
         self.assertEqual(host.policy.sandbox.job.backoff_limit, 0)
         self.assertFalse(host.policy.sandbox.job.automount_service_account_token)
+
+    def test_builder_blocs_lus(self):
+        # #9724 : role builder, la capacité fix, l'ordre des paliers et les
+        # deux PVC de l'hôte sont lus depuis les cartes.
+        self.write("agents/tpk-reviewer.md", builder_agent_card())
+        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        loaded, findings = self.load()
+        self.assertNoError(findings)
+        profile = loaded.agent("tpk-reviewer").sandbox
+        self.assertEqual(profile.role, "builder")
+        self.assertEqual(profile.capabilities,
+                         {"merge": False, "fix": True, "deploy": False, "publish": False})
+        self.assertEqual(profile.relay_tiers, ["plan", "api"])
+        host = loaded.host("tpk-stg-reviewers").policy.sandbox
+        self.assertEqual(host.workspace.claim, "tpk-workspace")
+        self.assertEqual(host.workspace.mount_path, "/workspace")
+        self.assertEqual(host.workspace.sub_path, "turns/{turn_id}/workspace")
+        self.assertEqual(host.result.claim, "tpk-result")
+        self.assertEqual(host.result.mount_path, "/run/ameesh/result")
+        self.assertEqual(host.result.sub_path, "turns/{turn_id}/result")
+        payload = json.dumps(loaded.to_dict())
+        self.assertIn("tpk-workspace", payload)
+
+    def test_volume_shorthand_and_defaults(self):
+        # A Host may name the claim only; the mount point and the per-turn
+        # subPath take the documented defaults.
+        self.write("hotes/tpk-stg-reviewers.md", host_card(
+            sandbox_extra="    workspace: tpk-workspace\n"
+                          "    result: tpk-result\n"))
+        loaded, findings = self.load()
+        self.assertNoError(findings)
+        host = loaded.host("tpk-stg-reviewers").policy.sandbox
+        self.assertEqual(host.workspace.mount_path, "/workspace")
+        self.assertEqual(host.workspace.sub_path, "turns/{turn_id}/workspace")
+        self.assertEqual(host.result.mount_path, "/run/ameesh/result")
+        self.assertEqual(host.result.sub_path, "turns/{turn_id}/result")
 
     def test_to_dict_serialisable(self):
         loaded, _ = self.load()
@@ -311,6 +375,31 @@ class SandboxProfileCheckTest(SandboxCase):
                 self.write("agents/tpk-reviewer.md", agent_card(**{name: "true"}))
                 _, findings = self.load()
                 self.assertError(findings, "agent-sandbox-invalid")
+
+    def test_builder_exige_la_capacite_fix(self):
+        self.write("agents/tpk-reviewer.md", builder_agent_card(fix="false"))
+        _, findings = self.load()
+        self.assertError(findings, "agent-sandbox-invalid")
+
+    def test_builder_ne_peut_pas_merge_deploy_publish(self):
+        for name in ("merge", "deploy", "publish"):
+            with self.subTest(capability=name):
+                self.write("agents/tpk-reviewer.md",
+                           builder_agent_card(**{name: "true"}))
+                _, findings = self.load()
+                self.assertError(findings, "agent-sandbox-invalid")
+
+    def test_builder_exige_des_paliers(self):
+        text = builder_agent_card().replace("  relay_tiers: [plan, api]\n", "")
+        self.write("agents/tpk-reviewer.md", text)
+        _, findings = self.load()
+        self.assertError(findings, "agent-sandbox-invalid")
+
+    def test_role_inconnu_refuse(self):
+        text = builder_agent_card().replace("  role: builder\n", "  role: fixer\n")
+        self.write("agents/tpk-reviewer.md", text)
+        _, findings = self.load()
+        self.assertError(findings, "agent-sandbox-invalid")
 
     def test_capacite_inconnue_avertissement(self):
         text = agent_card().replace("publish: false}",
@@ -438,6 +527,58 @@ class SandboxPlacementCheckTest(SandboxCase):
         self.assertIn("host-sandbox-unknown", codes(findings, canon.WARNING))
 
 
+    def test_pvc_sans_claim_refuse(self):
+        text = builder_host_card().replace("      claim: tpk-workspace\n", "", 1)
+        self.write("hotes/tpk-stg-reviewers.md", text)
+        _, findings = self.load()
+        self.assertError(findings, "host-sandbox-invalid")
+
+    def test_pvc_montage_reserve_ou_parent_refuse(self):
+        for mount in ("/secret", "/run", "/run/ameesh/turn/copy"):
+            with self.subTest(mount=mount):
+                text = builder_host_card().replace(
+                    "      mount_path: /workspace\n",
+                    "      mount_path: %s\n" % mount, 1)
+                self.write("hotes/tpk-stg-reviewers.md", text)
+                _, findings = self.load()
+                self.assertError(findings, "host-sandbox-invalid")
+
+    def test_pvc_sub_path_doit_contenir_le_tour_et_rester_dedans(self):
+        for sub in ("turns/workspace", "turns/{turn_id}/../x",
+                    "/turns/{turn_id}/x"):
+            with self.subTest(sub=sub):
+                text = builder_host_card().replace(
+                    "      sub_path: turns/{turn_id}/workspace\n",
+                    "      sub_path: %s\n" % sub, 1)
+                self.write("hotes/tpk-stg-reviewers.md", text)
+                _, findings = self.load()
+                self.assertError(findings, "host-sandbox-invalid")
+
+    def test_pvc_montages_ne_se_recouvrent_pas(self):
+        text = builder_host_card().replace(
+            "      mount_path: /run/ameesh/result\n",
+            "      mount_path: /workspace/result\n", 1)
+        self.write("hotes/tpk-stg-reviewers.md", text)
+        _, findings = self.load()
+        self.assertError(findings, "host-sandbox-invalid")
+
+    def test_pvc_sous_chemins_distincts(self):
+        text = builder_host_card().replace(
+            "      sub_path: turns/{turn_id}/result\n",
+            "      sub_path: turns/{turn_id}/workspace\n", 1)
+        self.write("hotes/tpk-stg-reviewers.md", text)
+        _, findings = self.load()
+        self.assertError(findings, "host-sandbox-invalid")
+
+    def test_pvc_cle_inconnue_avertissement(self):
+        text = builder_host_card().replace(
+            "      claim: tpk-workspace\n",
+            "      claim: tpk-workspace\n      read_only: true\n", 1)
+        self.write("hotes/tpk-stg-reviewers.md", text)
+        _, findings = self.load()
+        self.assertIn("host-sandbox-unknown", codes(findings, canon.WARNING))
+
+
 class SandboxAgreementTest(SandboxCase):
     def test_profil_non_admis_par_l_hote(self):
         self.write("hotes/tpk-stg-reviewers.md",
@@ -552,6 +693,8 @@ class SandboxAdmissionTest(SandboxCase):
         self.assertEqual(admission.ttl_seconds_after_finished, 3600)
         self.assertEqual(admission.credential, "relay")
         self.assertEqual(admission.session, "none")
+        self.assertEqual(admission.role, "reviewer")
+        self.assertEqual(admission.limits["role"], "reviewer")
         self.assertEqual(admission.tools, ["repository.read", "github.checks.read",
                                            "review.report"])
         self.assertEqual(admission.capabilities,
@@ -560,6 +703,45 @@ class SandboxAdmissionTest(SandboxCase):
         self.assertEqual(admission.limits["max_attempts"], 2)
         self.assertEqual(admission.limits["job_seconds"], 1200)
         self.assertEqual(admission.limits["session"], "none")
+
+    def test_builder_admission_ok(self):
+        # #9724 : le profil builder n'est admis qu'avec le rôle `builder` de
+        # la carte Agent, le profil dans allowed_profiles et les deux PVC.
+        self.write("agents/tpk-reviewer.md", builder_agent_card())
+        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        _, admission = self.admitted()
+        self.assertTrue(admission.ok, admission.diagnostic)
+        self.assertEqual(admission.role, "builder")
+        self.assertEqual(admission.capabilities["fix"], True)
+        self.assertEqual(admission.limits["role"], "builder")
+        self.assertEqual(admission.to_dict()["role"], "builder")
+
+    def test_builder_refuse_sans_role_agent(self):
+        self.write("agents/tpk-reviewer.md", builder_agent_card().replace(
+            "roles: [builder]\n", "roles: [implementation]\n"))
+        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        _, admission = self.admitted()
+        self.assertFalse(admission.ok)
+        self.assertIn("does not declare the `builder` role", admission.diagnostic)
+
+    def test_builder_refuse_sans_pvc_hote(self):
+        self.write("agents/tpk-reviewer.md", builder_agent_card())
+        self.write("hotes/tpk-stg-reviewers.md", host_card())
+        _, admission = self.admitted()
+        self.assertFalse(admission.ok)
+        self.assertIn("workspace", admission.diagnostic)
+        self.assertIn("result", admission.diagnostic)
+
+    def test_builder_refuse_hors_allowed_profiles(self):
+        self.write("agents/tpk-reviewer.md", builder_agent_card())
+        self.write("hotes/tpk-stg-reviewers.md",
+                   builder_host_card(allowed_profiles="autre-profil"))
+        self.commit("builder hors politique")
+        loaded, _ = self.load(trusted=True)
+        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
+                                                "tpk-stg-reviewers")
+        self.assertFalse(admission.ok)
+        self.assertIn("allowed_profiles", admission.diagnostic)
 
     def test_modele_absent_refuse(self):
         self.write("agents/tpk-reviewer.md", agent_card().replace("model: gpt-6.1-sol\n", ""))
