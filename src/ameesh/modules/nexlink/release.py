@@ -386,6 +386,25 @@ def previous_release(project, fallback):
     return known[latest]
 
 
+def included_lots(project, pending, db=None):
+    """#9699: lots merged on develop since the previous release, up to the base.
+
+    The first-parent range `previous..base` is what this cutoff adds to
+    develop; a read failure leaves the report without lots (no receipt),
+    never a failed close.
+    """
+    previous, base = pending.get("previous"), pending.get("base")
+    if not (previous and base):
+        return []
+    try:
+        return rc.lots_between(project.repo, previous, base, db=db,
+                               target_branch=project.target)
+    except (rc.ReleaseError, subprocess.SubprocessError, OSError) as exc:
+        print("release: included lots unreadable for %s: %s"
+              % (pending.get("version"), exc), file=sys.stderr)
+        return []
+
+
 def packet_head(repo, sha):
     """#3640: the packet head ^2 a develop merge integrated with its exact tree.
 
@@ -1915,7 +1934,12 @@ def _close_handoff_lot(db, pending, note):
 
 def _close(cfg, db, project, slot, pending, result, save):
     report = dict(pending, result=result, project=project.name,
-                  staging_ok=result == "released")
+                  staging_ok=result == "released", release_sha=pending["sha"],
+                  completed_at=time.time())
+    if result == "released":
+        # #9699: the lots this release delivers, so the mirror tickets can
+        # say "Delivered in release X" (github_stage_comments).
+        report["included"] = included_lots(project, pending, db=db)
     _record_cutoff(slot, pending["cutoff_at"], pending.get("label"), result)
     slot.pop("pending_nexlink")
     save()

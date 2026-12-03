@@ -478,6 +478,25 @@ class HandoffPipelineTests(unittest.TestCase):
         self.assertIn("staging attesté par bureau", self.sent[-1][0])
         self.assertEqual(self.close.call_args.args[1], 77)
 
+    def test_released_report_names_its_lots_for_the_mirrors(self):
+        """#9699: the close writes the released SHA and the lots merged since
+        the previous release, so the mirror tickets get "Delivered in"."""
+        self.pending["previous"] = "e" * 40
+        rc.save_state(self.cfg, {"schema": rc.SCHEMA,
+                                 "projects": {"nexlink": {"pending_nexlink": self.pending}}})
+        self.handed_over()
+        self.attest(5)
+        with self.gh_runs(), mock.patch.object(rc, "lots_between",
+                                               return_value=[9574, 9580]) as lots:
+            report = self.run_tick(2000)
+        self.assertEqual(report["result"], "released")
+        self.assertEqual(report["included"], [9574, 9580])
+        self.assertEqual(report["release_sha"], SHA)
+        self.assertIsInstance(report["completed_at"], float)
+        self.assertEqual(lots.call_args.args, ("/unused", "e" * 40, "c" * 40))
+        with mock.patch.object(rc, "lots_between", side_effect=OSError("gone")):
+            self.assertEqual(nx.included_lots(self.project, self.pending), [])
+
     def test_retag_reopens_the_attestation_it_had_refused(self):
         """#8477: the office attested the new head before the re-tag was
         declared; once the candidate is re-frozen the same note is accepted."""
