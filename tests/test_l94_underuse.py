@@ -625,6 +625,28 @@ class HostUnderusedTest(_Base):
         self.assertEqual(courant["samples"], avant["samples"] + 1)
         self.assertAlmostEqual(courant["last_ts"], self.now, places=3)
 
+    def test_un_releve_posterieur_ne_change_pas_la_pression_lue(self):
+        # #9712 : le relevé courant se lit à ou avant `now`. Un relevé futur
+        # relâché ne doit pas effacer la pression réelle (et taire l'alerte de
+        # l'autre hôte) ; un relevé futur sous pression ne doit pas écarter un
+        # hôte réellement à vide.
+        for ago in (3500, 2400, 1200, 10):
+            self.releve("vm", load=0.1, ago_s=ago)
+        self.releve("poste", load=2.0, cpus=12, turns=8, mem=100 * 1024 ** 2)
+        self.assertEqual([(a["host"], a["reason"], a["pressured"]) for a in self.alertes()],
+                         [("vm", "pression_ailleurs", ["poste"])])
+        # futur relâché du poste : à `now`, il est toujours sous pression
+        self.releve("poste", load=0.1, cpus=12, turns=0, ago_s=-600)
+        self.assertEqual([(a["host"], a["reason"], a["pressured"]) for a in self.alertes()],
+                         [("vm", "pression_ailleurs", ["poste"])])
+        # futur sous pression de vm (9 > 2 × 4 CPU) : à `now`, vm est à vide
+        self.releve("vm", load=9.0, cpus=4, turns=0, ago_s=-600)
+        self.assertEqual([(a["host"], a["reason"], a["pressured"]) for a in self.alertes()],
+                         [("vm", "pression_ailleurs", ["poste"])])
+        # le relevé courant lui-même est celui d'avant `now`, pas le futur
+        (courant,) = storage.of(self.db).hosts.current("vm", now=self.now)
+        self.assertAlmostEqual(courant["sampled_ts"], self.now - 10, delta=1)
+
     def test_rien_sans_pression_ni_attente_ni_fenetre_couverte(self):
         for ago in (3500, 10):
             self.releve("vm", load=0.1, ago_s=ago)
