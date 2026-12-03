@@ -131,6 +131,20 @@ def runs_interface(cfg, canons, host):
     return None, None
 
 
+def _turn_open(agent):
+    """#8029: a registry turn mark counts only while a runner can carry it.
+
+    A `stopped` agent without a live lease has no runner, so no turn can run
+    for it: a `turn_started_ts` left there is a turn never closed (the dry-run
+    pilot-dryrun-3389, stopped since 24/10, kept ameesh-agents-1 `busy` from
+    05/11 on and the hub-alone rest never drained it). The physical
+    `turns_in_progress` of the reading still counts every real turn.
+    """
+    if not agent.get('turn_started_ts'):
+        return False
+    return not (agent.get('status') == 'stopped' and agent.get('lease_live') is False)
+
+
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             fresh_within=180, capacity='burst', cost_eur_h=None, holds=None,
             runs_declared=None, cost=None, latest_ts=None):
@@ -234,7 +248,7 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
         # `info`) never opens a turn on its own, so it is not a work condition
         # and not a wake cause. Counting it kept a resting burst host busy
         # forever (#8536); active `unread` still opens a turn and stays.
-        busy |= bool(lot_lease or agent.get('turn_started_ts')
+        busy |= bool(lot_lease or _turn_open(agent)
                      or agent.get('status') in ('running', 'working')
                      or actionable or agent.get('unread')
                      or agent.get('has_pending_prompt'))
@@ -242,7 +256,7 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             value = resources.finite_float(agent.get(key))
             if value is not None:
                 since = max(since, value)
-    observed_turns = sum(bool(a.get('turn_started_ts') or
+    observed_turns = sum(bool(_turn_open(a) or
                               a.get('status') in ('running', 'working')) for a in agents)
     if turns is not None:
         out['active_turns'] = max(turns, observed_turns)
