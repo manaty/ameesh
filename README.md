@@ -37,6 +37,8 @@ ameesh role canary [--json]                       # no-op gesture fenced by the 
 ameesh mail send <agent> "<text>"                 # agent-mail, unchanged for the hooks
 ameesh fil list | show <project> [<lot>]          # readable threads
 ameesh action propose | execute | reconcile …     # the gate
+ameesh action describe [--json] | ameesh mcp actions   # typed operations, as CLI listing or MCP tools (#9650)
+ameesh portfolio list | get | apply | order …    # roadmap projects and shared portfolios (#6884)
 ameesh action request | fetch-receipt <id>        # ask ameesh-approve, attach the receipt
 ameesh decisions [--all] [--for human:ID]         # what waits for a human, all projects
 ameesh decide ask --lot <id> --question … --option a=…   # an agent asks the owner (L124)

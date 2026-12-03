@@ -192,10 +192,12 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
     current = controls.get(host)
     if force_reason is None and not (
             current and current.get("mode") in ("draining", "lost")):
+        listing = store.operations.listing()
         check = host_release.release_check(
-            host, store.operations.listing(), store.operations.open_lots_activity(None),
+            host, listing, store.operations.open_lots_activity(None),
             controls=controls,
-            holds={str(row["host"]): row for row in store.hosts.holds()})
+            holds={str(row["host"]): row for row in store.hosts.holds()},
+            due=host_release.author_due_lots(store, listing, host))
         if not check["ok"]:
             raise ValueError(host_release.release_check_text(check))
     try:

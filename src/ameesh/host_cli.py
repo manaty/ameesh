@@ -233,13 +233,15 @@ def cmd_list(cfg: Config, db, args) -> int:
 
 
 def cmd_release_check(cfg: Config, db, args) -> int:
-    """#7874 : aucun lot ouvert assigné à un agent placé sur l'hôte cible."""
+    """#7874 : aucun lot d'agent placé sur l'hôte cible ne doit de geste à son auteur (#9696)."""
     from . import host_release, storage
     store = storage.of(db)
+    listing = store.operations.listing()
     result = host_release.release_check(
-        args.host, store.operations.listing(), store.operations.open_lots_activity(None),
+        args.host, listing, store.operations.open_lots_activity(None),
         controls={c["host"]: c for c in store.host_lifecycle.listing()},
-        holds={h["host"]: h for h in store.hosts.holds()})
+        holds={h["host"]: h for h in store.hosts.holds()},
+        due=host_release.author_due_lots(store, listing, args.host))
     if args.json:
         print(json.dumps(dict(result, schema="ameesh-host-release-check/1"),
                          ensure_ascii=False, indent=2))

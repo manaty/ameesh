@@ -184,6 +184,20 @@ pushes them by default:
 
 A threshold of 0 disables the matching alert.
 
+**Host canon alerts** (#9660, v1.83) catch a host that looks healthy in
+`ameesh hosts` while its agents can no longer work. They cover hosts with
+admitted agents (placed on the host, run by a runner, neither stopped, retired
+nor operator-paused) and go to the host's responsible human, plus the fleet
+operator given by `--host-canon-operator`:
+
+| Type | Raised when |
+|---|---|
+| `host_canon_invalid` | a canon these agents follow is not `ok` (`invalid`, `unreadable`, or refused by a module) for longer than `--host-canon-grace` (30 min), measured from the moment its status last changed; carries the reason code and the canon commit; resolved when the canon is `ok` again |
+| `host_gate_closed` | the host publishes fresh readings but none of these agents held a lease for longer than `--host-canon-no-lease` (24 h); left out when `host_canon_invalid` already names the host; resolved at the first lease |
+
+Each host gives at most one alert per canon and recipient; past 64 hosts, the
+rest go in one overflow alert per recipient.
+
 ## Pushed alerts: `ameesh notify`
 
 `ameesh alerts` is **pulled**; `ameesh notify` (v1.4.0) follows the same alerts

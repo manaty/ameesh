@@ -28,5 +28,7 @@ Task-oriented pages. Each one uses only commands that exist in the CLI; see the
   `list --json`, cost per turn, gauges and balance, alerts and pushed alerts,
   guarded assignment and delegation, session bindings, host resources, restart
   on a brief, adopt and resume, interruption.
+- [Roadmap projects](roadmap-projects.md): declare a Project card, record
+  versioned decisions, read and share an ordered portfolio (`ameesh portfolio`).
 - [Host ameesh-approve for a team](host-ameesh-approve.md): strict profile,
   local TLS, `approve-check`, database role, moving the service.

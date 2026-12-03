@@ -57,6 +57,7 @@ import time
 
 from . import host_lifecycle, host_idle, projects as projects_mod, resources, storage
 from . import host_holds
+from . import work_lifecycle as lifecycle
 
 #: the only states the owner decided the hook receives (§3.3)
 STATES = ("busy", "draining", "idle-drained")
@@ -926,28 +927,76 @@ def ci_runner_activity(db, host, *, now, fresh_s=CI_WAKE_FRESH_S, after=None):
             "busy": busy, "last_busy_ts": last_busy}
 
 
-def release_check(host, listing, lots, *, controls, holds):
+def _author_busy(row):
+    """#9696: the agent is working now, whatever its lot: a turn, a running
+    status, or a lease on a lot that still asks work from its holder. Same
+    rule as `host_idle.snapshot` (#8536): a runner's lease lives between
+    turns, and a lease on a `qa`/`validated`/`blocked`/`waiting_human` lot
+    reserves nothing."""
+    return bool(row.get("turn_started_ts")
+                or row.get("status") in ("running", "working")
+                or (row.get("lease_live")
+                    and row.get("session_lot_state") in lifecycle.ACTIVE))
+
+
+def author_due_lots(store, listing, host):
+    """#9696: per placed agent of `host`, the ids of the lots that still owe
+    it a gesture, read by `lot_sessions.actionable` (the runner's own resume
+    queue: `intake`/`build`, or `qa` with a freeze or a fix due; neither
+    dated later, waiting on a decision, an open blocking lot, a `hold:` note
+    nor a future wake). An agent whose reading fails maps to None: doubt,
+    all its open lots hold the drain."""
+    out = {}
+    for row in listing or ():
+        name = row.get("name")
+        if row.get("host") != host or not name:
+            continue
+        try:
+            out[name] = {int(lot["id"]) for lot in store.lot_sessions.actionable(name)
+                         if lot.get("id") is not None}
+        except Exception:  # noqa: BLE001 - doubt, never a crash
+            out[name] = None
+    return out
+
+
+def release_check(host, listing, lots, *, controls, holds, due=None):
     """#7874: the R1 entry guard of deploy/vm-adapter, read before a drain.
 
     `blockers` are the open lots assigned to an agent placed on `host` (its
-    registry row, elected roles excepted): each one must be finished or moved
-    first, or the adapter's `wake_due` asks for the return at its first pass.
+    registry row, elected roles excepted) that still owe a gesture of that
+    agent: each one must be finished or moved first, or the adapter's
+    `wake_due` asks for the return at its first pass. #9696: `due` maps a
+    placed agent to the ids of its lots with author work due
+    (`author_due_lots`); a lot outside it (`validated` waiting for its
+    packet, an external wait, a dependency) is listed in `waiting` and does
+    not hold the drain, unless its agent is working now (`_author_busy`).
+    Without `due`, or for an agent mapped to None, every open lot holds.
     `return_targets` names the placed agents whose pending work would wake the
     host right away, read as if `host` were already draining (the branch that
     decided the R1 return of 19/11). Read only; the adapter is unchanged."""
-    placed = {row.get("name") for row in listing or ()
+    placed = {row.get("name"): row for row in listing or ()
               if row.get("host") == host and row.get("releve") not in ("election", "preference")
               and row.get("mode") in (None, "execute")}
-    blockers = sorted(({"id": lot.get("id"), "state": lot.get("state"),
-                        "assignee": lot.get("assignee"), "title": lot.get("title") or ""}
-                       for lot in lots or ()
-                       if lot.get("assignee") in placed and lot.get("state") not in host_idle.DONE),
-                      key=lambda lot: (str(lot["assignee"]), lot["id"] or 0))
+    blockers, waiting = [], []
+    for lot in lots or ():
+        row = placed.get(lot.get("assignee"))
+        if row is None or lot.get("state") in host_idle.DONE:
+            continue
+        owed = None if due is None else due.get(lot.get("assignee"))
+        holds_drain = (owed is None or _author_busy(row)
+                       or (lot.get("id") is not None and int(lot["id"]) in owed))
+        (blockers if holds_drain else waiting).append(
+            {"id": lot.get("id"), "state": lot.get("state"),
+             "assignee": lot.get("assignee"), "title": lot.get("title") or ""})
+    order = lambda lot: (str(lot["assignee"]), lot["id"] or 0)  # noqa: E731
+    blockers.sort(key=order)
+    waiting.sort(key=order)
     known = {h for row in listing or () for h in (row.get("admitted_hosts") or ())}
     control = dict((controls or {}).get(host) or {}, host=host, mode="draining", claims_open=False)
     wake = return_targets(control, listing, dict(controls or {}, **{host: control}),
                           known_hosts=known, holds={h: v for h, v in (holds or {}).items() if h != host})
-    return {"host": host, "ok": not blockers, "blockers": blockers, "return_targets": wake}
+    return {"host": host, "ok": not blockers, "blockers": blockers, "waiting": waiting,
+            "return_targets": wake}
 
 
 def release_check_text(result):
@@ -955,13 +1004,17 @@ def release_check_text(result):
     by the drain refusal (the two must name the same lots, word for word)."""
     host = result["host"]
     if result["ok"]:
-        lines = ["%s : aucun lot ouvert assigné à un agent placé" % host]
+        lines = ["%s : aucun lot d'agent placé ne doit de geste à son auteur" % host]
     else:
         lines = ["%s : %d lot(s) ouvert(s) d'agents placés, à finir ou déplacer "
                  "avant la vidange :" % (host, len(result["blockers"]))]
         for lot in result["blockers"]:
             lines.append("  #%s %-10s %-20s %s" % (lot["id"], lot["state"],
                                                    lot["assignee"], lot["title"][:70]))
+    if result.get("waiting"):
+        lines.append("en attente d'autrui, sans retenue (#9696) : %s"
+                     % ", ".join("#%s %s" % (lot["id"], lot["state"])
+                                 for lot in result["waiting"]))
     if result["return_targets"]:
         lines.append("réveil immédiat (return_targets) : %s"
                      % ", ".join(result["return_targets"]))
