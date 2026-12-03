@@ -271,7 +271,9 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
         "kept_active": plan.kept_active,
         "result": "skipped" if plan.skipped else "planned",
         "skipped": plan.skipped, "skipped_empty": plan.skipped_empty,
-        "major_go": plan.major_go, "major_waiting": plan.major_waiting,
+        # module providers return their own plan, without these fields
+        "major_go": getattr(plan, "major_go", None),
+        "major_waiting": getattr(plan, "major_waiting", None),
     }
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
@@ -304,9 +306,9 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
         print("lots écartés: %s" % (", ".join("#%d" % lot for lot, _reason in plan.excluded)
                                     or "aucun"))
         print("migrations: %s" % (", ".join(plan.migrations) or "aucune"))
-        if plan.major_waiting:
+        if getattr(plan, "major_waiting", None):
             print("majeure: en attente du go owner — %s" % plan.major_waiting)
-        elif plan.major_go:
+        elif getattr(plan, "major_go", None):
             print("majeure: go owner signé, décision #%d" % plan.major_go)
         print("notes:\n%s" % plan.notes)
     return 0
