@@ -2026,6 +2026,8 @@ class _Repo:
         """Une page d'objets, par le cache partagé (#8546) ou `gh` direct."""
         if self.reader is not None:
             value = self.reader.get(path, ttl=ttl, timeout=timeout)
+            if ttl == 0 and self.reader.last_read and self.reader.last_read.stale:
+                raise GithubError("gh api %s: stale listing cannot establish issue identity" % path)
             if value is None:
                 return []
             if not isinstance(value, list):
@@ -3317,14 +3319,12 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
         if not (here or candidates
                 or (lot_project(item) or "").casefold() == project.casefold()):
             continue
-        issue = None
-        if here:
-            issue = next((c for c in candidates if int(c["number"]) == ref[1]), None)
-            if issue is None and ref[1] in by_number \
-                    and not _WORK_MARKER_RE.search(by_number[ref[1]].get("body") or ""):
-                issue = dict(by_number[ref[1]], _recorded=None)   # désignée : adoptée
-        if issue is None and candidates:
-            issue = candidates[0]
+        # Le plus ancien marqueur est canonique, même si issue_ref pointe
+        # vers une copie plus récente.
+        issue = candidates[0] if candidates else None
+        if issue is None and here and ref[1] in by_number \
+                and not _WORK_MARKER_RE.search(by_number[ref[1]].get("body") or ""):
+            issue = dict(by_number[ref[1]], _recorded=None)
         for dup in candidates:
             if issue is not None and int(dup["number"]) != int(issue["number"]):
                 report["duplicates"].append({"work_item": lot_id, "number": int(dup["number"]),
@@ -3499,7 +3499,7 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                     continue
                 ref = _ref_parts(item.get("issue_ref"))
                 if issue is None or (ref and ref[0].casefold() == repo.casefold()
-                                     and ref[1] in by_number):
+                                     and ref[1] == int(issue["number"])):
                     continue
                 try:
                     _remember_ref(db, st, gh_repo, report, item, int(issue["number"]),
@@ -3513,6 +3513,31 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                         "action": "issue_ref", "detail": _one_line(exc)})
                     halted = True
                     break
+    if not dry_run and not halted:
+        for dup in report["duplicates"]:
+            if dup["work_item"] in refused_lots:
+                continue
+            ref = _ref_parts(lots[dup["work_item"]].get("issue_ref"))
+            if ref and ref[0].casefold() == repo.casefold() and ref[1] == dup["number"]:
+                continue  # la référence n'a pas encore pu être déplacée
+            issue = by_number.get(dup["number"], {})
+            if (issue.get("state") or "").lower() != "open":
+                continue
+            try:
+                gh_repo.comment(dup["number"],
+                                "Duplicate of #%d; closed by ameesh." % dup["kept"])
+                gh_repo.update(dup["number"], {"state": "closed", "state_reason": "not_planned"})
+                dup["closed"] = True
+            except (GithubRateLimited, ContentLimitReached) as exc:
+                report["errors"].append({"work_item": dup["work_item"],
+                                         "number": dup["number"], "action": "duplicate",
+                                         "detail": _one_line(exc)})
+                halted = True
+                break
+            except GithubError as exc:
+                report["errors"].append({"work_item": dup["work_item"],
+                                         "number": dup["number"], "action": "duplicate",
+                                         "detail": _one_line(exc)})
     if not halted:
         # #8357 : une limite atteinte arrête le PASSAGE ; les commentaires
         # restants repartiront au passage suivant, jamais dans la même fenêtre.

@@ -18,6 +18,7 @@ import dataclasses
 import json
 import os
 import unittest
+from unittest import mock
 
 from ameesh import notify, plan_github, registry, work
 
@@ -38,6 +39,16 @@ def _guard(**kw):
 # ==========================================================================
 # configuration (sans base)
 # ==========================================================================
+
+class IssueFreshnessTest(unittest.TestCase):
+    def test_stale_listing_is_rejected(self):
+        repo = plan_github._Repo(FakeGh(), PUBLIC, False)
+        repo.reader = mock.Mock()
+        repo.reader.get.return_value = []
+        repo.reader.last_read = plan_github.ReadMeta(0, stale=True, source="cache")
+        with self.assertRaises(plan_github.GithubError):
+            repo.issues()
+
 
 class SettingsTest(unittest.TestCase):
     def test_lecture(self):
@@ -579,6 +590,35 @@ class LotIssuesTest(_Base):
         self.gh.reset_calls()
         self.project()
         self.assertEqual(self.gh.writes(), [])
+
+    def test_miroirs_existants_gardent_le_plus_ancien(self):
+        lot = work.add(self.db, title="Export", app="web")
+        self.project()
+        original = self.gh.repo(PUBLIC)["issues"][0]
+        older = original["number"]
+        duplicate = dict(original, id=9999, number=older + 100, state="open")
+        self.gh.repo(PUBLIC)["issues"].append(duplicate)
+        self.db.execute("UPDATE work_items SET issue_ref = %s WHERE id = %s",
+                        (PUBLIC + "#%d" % duplicate["number"], lot["id"]))
+        report = self.project()
+        self.assertEqual(len(self.gh.repo(PUBLIC)["issues"]), 2)
+        self.assertEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#%d" % older)
+        self.assertEqual(duplicate["state"], "closed")
+        self.assertIn("Duplicate of #%d" % older, self.comments(PUBLIC, duplicate["number"])[0])
+        self.assertEqual(report["duplicates"][0]["kept"], older)
+        self.gh.reset_calls()
+        self.project()
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_retrouve_miroir_ferme_avant_creation(self):
+        lot = work.add(self.db, title="Export", app="web")
+        self.gh.repo(PUBLIC)["issues"].append(
+            {"id": 9950, "number": 50, "title": "Export", "state": "closed",
+             "body": "<!-- ameesh:work=%d -->" % lot["id"], "labels": []})
+        report = self.project()
+        self.assertEqual(len(self.gh.repo(PUBLIC)["issues"]), 1)
+        self.assertEqual(report["counts"]["created"], 0)
+        self.assertEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#50")
 
     def test_doublon_d_un_projecteur_concurrent_ferme(self):
         lot = work.add(self.db, title="Export", app="web")
