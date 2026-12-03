@@ -1201,7 +1201,8 @@ def _host_publish(cfg: Config, args) -> int:
             print("%s: not published, runner %s already publishes this host"
                   % (cfg.host, runner))
             return 0
-        reading = res.collect(dataclasses.replace(cfg, runner_id="publish@%s" % cfg.host), db)
+        reading = res.collect(dataclasses.replace(cfg, runner_id="publish@%s" % cfg.host), db,
+                              presence_process_id="publish@%s" % cfg.host)
     finally:
         db.close()
     if args.json:

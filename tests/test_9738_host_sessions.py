@@ -50,6 +50,35 @@ class HostSessionsTest(PgTestCase):
         hosts.record(reading)
         self.assertEqual(len(events()), 2)
 
+    def test_publish_processes_share_session_and_alert(self):
+        hosts = storage.of(self.db).hosts
+        hosts.set_minimum_version("9999.0.0", "human:operator")
+        for _ in range(2):
+            result = self.mesh("hosts", "--publish", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.db.query("SELECT * FROM host_sessions WHERE process_id LIKE %s",
+                             ("publish@%",))
+        self.assertEqual(len(rows), 1)
+        events = self.db.query("SELECT * FROM ameesh_events WHERE type = %s AND object = %s",
+                               ("host.version_behind", "host:" + rows[0]["host"]))
+        self.assertEqual(len(events), 1)
+
+    def test_alert_deduplicated_across_sessions_and_retention(self):
+        hosts = storage.of(self.db).hosts
+        hosts.set_minimum_version("2.0.0", "human:operator")
+        reading = {"host": "dedup-test", "presence_process_id": "one",
+                   "ameesh_version": "1.0.0"}
+        hosts.record(reading)
+        self.db.execute("UPDATE host_sessions SET disconnected_at = now() - interval '31 days' "
+                        "WHERE host = %s", ("dedup-test",))
+        reading["presence_process_id"] = "two"
+        hosts.record(reading)
+        self.assertEqual(len(self.db.query("SELECT * FROM host_sessions WHERE host = %s",
+                                           ("dedup-test",))), 1)
+        self.assertEqual(len(self.db.query("SELECT * FROM ameesh_events WHERE type = %s "
+                                           "AND object = %s",
+                                           ("host.version_behind", "host:dedup-test"))), 1)
+
     def test_multiple_processes_and_expired_reconnect(self):
         hosts = storage.of(self.db).hosts
         def record(process):

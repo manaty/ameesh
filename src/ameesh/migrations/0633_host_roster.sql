@@ -27,6 +27,17 @@ create index if not exists host_sessions_host_seen_idx
 create index if not exists host_sessions_open_expiry_idx
     on host_sessions (expires_at) where disconnected_at is null;
 
+create index if not exists host_sessions_closed_retention_idx
+    on host_sessions (disconnected_at, id) where disconnected_at is not null;
+
+-- Keep alert deduplication independent of process and session lifetime.
+create table if not exists host_version_alerts (
+    host text not null,
+    ameesh_version text not null,
+    minimum_version text not null,
+    primary key (host, ameesh_version, minimum_version)
+);
+
 create table if not exists host_version_policy (
     singleton boolean primary key default true check (singleton),
     minimum_version text,

@@ -265,10 +265,9 @@ class Hosts(interface.HostResources):
             policy = self.minimum_version()
             if host_roster.is_behind(reading.get("ameesh_version"), policy) is True:
                 changed = self.db.query(
-                    "UPDATE host_sessions SET alerted_minimum = %s "
-                    "WHERE host = %s AND process_id = %s AND disconnected_at IS NULL "
-                    "AND alerted_minimum IS DISTINCT FROM %s RETURNING id",
-                    (policy, reading.get("host") or "", process_id, policy))
+                    "INSERT INTO host_version_alerts (host, ameesh_version, minimum_version) "
+                    "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING host",
+                    (reading.get("host") or "", reading.get("ameesh_version"), policy))
                 if changed:
                     self.db.execute(
                         "INSERT INTO ameesh_events (type, object, data) "
@@ -283,6 +282,11 @@ class Hosts(interface.HostResources):
                 "WHERE id IN (SELECT id FROM host_sessions "
                 "WHERE disconnected_at IS NULL AND expires_at < now() "
                 "ORDER BY expires_at, id FOR UPDATE SKIP LOCKED LIMIT 100)", ())
+        # Amortize retention work; never delete active or recently closed sessions.
+        self.db.execute(
+            "DELETE FROM host_sessions WHERE id IN (SELECT id FROM host_sessions "
+            "WHERE disconnected_at < now() - interval '30 days' "
+            "ORDER BY disconnected_at, id FOR UPDATE SKIP LOCKED LIMIT 100)", ())
         sampled_ts = float(sample.get("sampled_ts") or 0.0)
         slot_start = math.floor(sampled_ts / SLOT_S) * SLOT_S
         free_mem = _free_mem(reading)
