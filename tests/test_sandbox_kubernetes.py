@@ -16,7 +16,8 @@ import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from ameesh.canon import HostPolicy, SandboxPlacement, SandboxJob
+from ameesh.canon import (HostPolicy, SandboxPlacement, SandboxJob,
+                          SANDBOX_COPY_IMAGE)
 from ameesh.sandbox_supervisor import SandboxSupervisor
 from ameesh.sandbox_kubernetes import KubernetesJobProvider, FINALIZER
 from ameesh.sandbox_provider import (
@@ -184,6 +185,7 @@ class KubernetesTest(unittest.TestCase):
         self.assertEqual(pod['restartPolicy'], 'Never')
         self.assertTrue(pod['containers'][0]['securityContext']['readOnlyRootFilesystem'])
         self.assertEqual(pod['containers'][0]['command'], ['review'])
+        self.assertEqual(pod['initContainers'][0]['name'], 'turn-copy')
         self.assertNotIn(PROMPT, json.dumps(value))
         self.assertNotIn(TOKEN, json.dumps(value))
         secret = state['secrets'][job.name]
@@ -212,13 +214,69 @@ class KubernetesTest(unittest.TestCase):
         container = pod['containers'][0]
         self.assertNotIn('env', container)
         self.assertNotIn('envFrom', container)
-        self.assertEqual({v['name'] for v in pod['volumes']}, {'turn-secret', 'scratch'})
-        self.assertEqual({v['name'] for v in container['volumeMounts']}, {'turn-secret', 'scratch'})
+        self.assertEqual({v['name'] for v in pod['volumes']},
+                         {'turn-secret', 'turn', 'scratch'})
+        self.assertEqual({v['name'] for v in container['volumeMounts']}, {'turn', 'scratch'})
+        init = pod['initContainers'][0]
+        self.assertEqual({v['name'] for v in init['volumeMounts']}, {'turn-secret', 'turn'})
         encoded = json.dumps(pod)
         self.assertNotIn(native_home, encoded)
         self.assertNotIn(native_marker, encoded)
         secret = self.server.state['secrets'][job.name]
         self.assertEqual(set(secret['data']), {'prompt', 'relay_token'})
+
+    def test_turn_secret_reaches_only_a_writable_memory_copy(self):
+        job = self.create()
+        pod = self.server.state['jobs'][job.name]['spec']['template']['spec']
+        container = pod['containers'][0]
+        init = pod['initContainers'][0]
+        # The Secret is mounted only in the init container, read-only.
+        self.assertEqual({v['name'] for v in pod['volumes']},
+                         {'turn-secret', 'turn', 'scratch'})
+        self.assertNotIn('turn-secret', {v['name'] for v in container['volumeMounts']})
+        secret_mount = [v for v in init['volumeMounts'] if v['name'] == 'turn-secret'][0]
+        self.assertTrue(secret_mount['readOnly'])
+        # The Codex container sees only the copy, backed by a memory emptyDir.
+        turn_mount = [v for v in container['volumeMounts'] if v['name'] == 'turn'][0]
+        self.assertEqual(turn_mount['mountPath'], '/run/ameesh/turn')
+        self.assertEqual(turn_mount['subPath'], 'turn')
+        turn_volume = [v for v in pod['volumes'] if v['name'] == 'turn'][0]
+        self.assertEqual(turn_volume['emptyDir'], {'medium': 'Memory'})
+        # The init container is non-root; the emptyDir must be writable by its
+        # uid/gid, hence the policy identity and fsGroup (#9716, review cx2).
+        self.assertEqual(pod['securityContext']['runAsUser'], 65532)
+        self.assertEqual(pod['securityContext']['runAsGroup'], 65532)
+        self.assertEqual(pod['securityContext']['fsGroup'], 65532)
+        # The copy image has no shell dependency (the tour image may be
+        # distroless) and the copy is 0600 in a 0700 directory.
+        self.assertEqual(init['image'], SANDBOX_COPY_IMAGE)
+        command = init['command']
+        self.assertEqual(command[:2], ['/usr/bin/python3', '-c'])
+        self.assertIn("os.makedirs('/work/turn', mode=0o700", command[2])
+        self.assertIn("shutil.copyfile('/secret/' + name, '/work/turn/' + name)",
+                      command[2])
+        self.assertIn("os.chmod('/work/turn/' + name, 0o600)", command[2])
+        for work in (init, container):
+            self.assertEqual(work['securityContext']['runAsNonRoot'], True)
+            self.assertTrue(work['securityContext']['readOnlyRootFilesystem'])
+            self.assertFalse(work['securityContext']['allowPrivilegeEscalation'])
+            self.assertEqual(work['securityContext']['capabilities'], {'drop': ['ALL']})
+
+    def test_copy_image_and_identity_come_from_the_policy(self):
+        # A Host whose tour image runs under another uid declares the copy
+        # image and the identity; nothing about one image is hard-coded.
+        copy = 'registry.invalid/copy@sha256:' + 'b' * 64
+        self.host.policy.sandbox.copy_image = copy
+        self.host.policy.sandbox.run_as_user = 1001
+        self.host.policy.sandbox.run_as_group = 1002
+        self.host.policy.sandbox.fs_group = 1003
+        self.provider = self.make_provider()
+        job = self.create()
+        pod = self.server.state['jobs'][job.name]['spec']['template']['spec']
+        self.assertEqual(pod['initContainers'][0]['image'], copy)
+        self.assertEqual(pod['securityContext'],
+                         {'seccompProfile': {'type': 'RuntimeDefault'},
+                          'runAsUser': 1001, 'runAsGroup': 1002, 'fsGroup': 1003})
 
     def test_only_a_non_codex_harness_is_carried_in_the_job_environment(self):
         job = self.provider.create(dataclasses.replace(self.spec, harness='deepseek'))

@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib import error, parse, request
 
-from .canon import HostPolicy, SandboxPlacement, load_yaml
+from .canon import HostPolicy, SandboxPlacement, SANDBOX_COPY_IMAGE, load_yaml
 from .sandbox_provider import (
     InvalidJob, Job, JobAlreadyExists, JobIdentity, JobNotFound, JobProvider,
     JobSpec, JobUIDConflict, ProviderForbidden, ProviderUnavailable,
@@ -314,12 +314,43 @@ class KubernetesJobProvider(JobProvider):
                     or previous.get('data') != secret['data']
                     or previous['metadata'].get('ownerReferences')):
                 raise JobUIDConflict('turn Secret conflict') from None
+        hardening = {'readOnlyRootFilesystem': True, 'runAsNonRoot': True,
+                     'allowPrivilegeEscalation': False,
+                     'capabilities': {'drop': ['ALL']}}
+        # The Codex container never mounts the turn Secret: a Kubernetes Secret
+        # volume is read-only, so the entrypoint could not remove the bearer
+        # before Codex starts. An init container copies prompt and token into a
+        # memory-backed emptyDir owned by the container user, with 0600 files in
+        # a 0700 directory; only that copy is mounted in the Codex container
+        # (#9716, security B on #9666).
+        #
+        # The copy image is its own policy field: the tour image can be
+        # distroless (the kind witness has no /bin/sh nor coreutils), so the
+        # copy is Python and the image is digest-pinned. The uid/gid/fsGroup are
+        # policy fields too (the witness runs 65532, the IMA image appuser 1000),
+        # never a guess about one image.
+        copy_script = (
+            "import os, shutil\n"
+            "os.makedirs('/work/turn', mode=0o700, exist_ok=True)\n"
+            "for name in ('prompt', 'relay_token'):\n"
+            "    shutil.copyfile('/secret/' + name, '/work/turn/' + name)\n"
+            "    os.chmod('/work/turn/' + name, 0o600)\n"
+            "os.chmod('/work/turn', 0o700)\n")
+        copy_image = self.policy.get('copy_image') or SANDBOX_COPY_IMAGE
+        run_as_user = self.policy.get('run_as_user', 65532)
+        run_as_group = self.policy.get('run_as_group', 65532)
+        fs_group = self.policy.get('fs_group', 65532)
+        turn_copy = {'name': 'turn-copy', 'image': copy_image,
+                     'securityContext': dict(hardening),
+                     'command': ['/usr/bin/python3', '-c', copy_script],
+                     'volumeMounts': [{'name': 'turn-secret', 'mountPath': '/secret',
+                                       'readOnly': True},
+                                      {'name': 'turn', 'mountPath': '/work'}]}
         container = {'name': 'turn', 'image': spec.image,
-                     'securityContext': {'readOnlyRootFilesystem': True, 'runAsNonRoot': True,
-                                         'allowPrivilegeEscalation': False,
-                                         'capabilities': {'drop': ['ALL']}},
-                     'volumeMounts': [{'name': 'turn-secret', 'mountPath': '/run/ameesh/turn',
-                                       'readOnly': True}, {'name': 'scratch', 'mountPath': '/tmp'}],
+                     'securityContext': dict(hardening),
+                     'volumeMounts': [{'name': 'turn', 'mountPath': '/run/ameesh/turn',
+                                       'subPath': 'turn'},
+                                      {'name': 'scratch', 'mountPath': '/tmp'}],
                      'terminationMessagePath': '/dev/termination-log',
                      'terminationMessagePolicy': 'File'}
         if spec.argv:
@@ -337,10 +368,21 @@ class KubernetesJobProvider(JobProvider):
                           'ttlSecondsAfterFinished': spec.ttl_seconds_after_finished,
                           'template': {'metadata': {'labels': identity.labels}, 'spec': {
                               'restartPolicy': 'Never', 'automountServiceAccountToken': False,
-                              'securityContext': {'seccompProfile': {'type': 'RuntimeDefault'}},
+                              # The init container is non-root and creates
+                              # the writable copy; the emptyDir root is
+                              # root-owned by default, so the pod uses the
+                              # policy identity and a matching fsGroup. Without
+                              # it mkdir fails EACCES (#9716, review cx2).
+                              'securityContext': {
+                                  'seccompProfile': {'type': 'RuntimeDefault'},
+                                  'runAsUser': run_as_user,
+                                  'runAsGroup': run_as_group,
+                                  'fsGroup': fs_group},
+                              'initContainers': [turn_copy],
                               'containers': [container], 'volumes': [
                                   {'name': 'turn-secret', 'secret': {'secretName': identity.name,
                                                                    'defaultMode': 0o444}},
+                                  {'name': 'turn', 'emptyDir': {'medium': 'Memory'}},
                                   {'name': 'scratch', 'emptyDir': {}}]}}}}
         created = self._call('POST', path, value)
         self._attach_secret(created)

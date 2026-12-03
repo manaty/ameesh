@@ -68,8 +68,11 @@ réellement le relais de l'hôte et S3 règle la réservation (`settled`,
 - Le kubeconfig est privé (`0600`) et créé hors des racines partagées
   (`/tmp`, `/var/tmp`, `/dev/shm`) : `RUNNER_TEMP` en CI, `~/.cache` sinon.
 - Le Job ne reçoit que le Secret `prompt` + `relay_token`, monté en lecture
-  seule sous `/run/ameesh/turn` ; ni DSN, ni clé de fournisseur, ni kubeconfig.
-  Le jeton n'apparaît jamais dans l'argv du Job.
+  seule dans l'initContainer `turn-copy` ; celui-ci les copie (0600, répertoire
+  0700) dans un `emptyDir` `medium: Memory`, seul monté sous
+  `/run/ameesh/turn` dans le conteneur du témoin. Le Secret n'est jamais monté
+  dans le conteneur qui exécute le code du tour ; ni DSN, ni clé de fournisseur,
+  ni kubeconfig. Le jeton n'apparaît jamais dans l'argv du Job.
 - L'image du Job est publique et **épinglée par digest**. Le défaut est
   `gcr.io/distroless/python3-debian12@sha256:7d1042…`, qui tourne non-root :
   c'est requis par le `runAsNonRoot` du fournisseur Kubernetes. Un autre image
