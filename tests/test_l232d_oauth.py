@@ -448,8 +448,11 @@ class SupervisorTest(FakeCliTest):
         health.assert_not_called()
 
     def test_un_processus_qui_ignore_sigterm_est_tue(self):
-        self.cli("gh", "printf 'WXYZ-9876 https://github.com/login/device\\n'; "
-                       "trap '' TERM; sleep 30")
+        # Le trap précède l'impression du flux : la vue est reconnue avant
+        # que le processus ait pu recevoir le TERM, et l'ignorance doit déjà
+        # être en place quand le superviseur lit l'URL (#9710, nuit du 01/12).
+        self.cli("gh", "trap '' TERM; "
+                       "printf 'WXYZ-9876 https://github.com/login/device\\n'; sleep 30")
         sup = self.supervisor(grace=0.2)
         request = self.begin(sup)
         self.assertTrue(wait_for(lambda: request.state == login.VIEWING))
