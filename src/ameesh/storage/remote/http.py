@@ -442,6 +442,20 @@ class HttpTransport(ExecTransport):
             raise db_mod.DbError("URL relais invalide") from None
         return Grant(tier, url, token, float(expiry), ref)
 
+    def relay_end(self, grant):
+        """Signal the effective end of a mediated run; safe to retry.
+
+        Only the opaque turn bearer is sent: no session token, no ``run_ref``
+        and no provider credential.  The relay revokes the grant and every
+        later request on that bearer is refused (#9674).
+        """
+        token = getattr(grant, "turn_token", None)
+        if not isinstance(token, str) or not re.fullmatch(
+                r"amrg1\.[A-Za-z0-9_-]{43}", token):
+            raise ValueError("invalid relay grant")
+        self.request("POST", self._path("relay_end"), None,
+                     source=StaticTokenSource(token))
+
     def relay_grant(self, run_ref: str):
         """Request a turn-scoped relay grant using the lease session token."""
         from ...mediated_relay_grants import Grant
