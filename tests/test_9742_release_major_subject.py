@@ -7,6 +7,7 @@ scoped to `release-major:<project>@<version>`. Later cutoffs are N.x.
 """
 from __future__ import annotations
 
+import io
 import types
 import unittest
 from unittest import mock
@@ -20,7 +21,7 @@ SCOPE = "release-major:ameesh@2.0.0"
 def _view(ident, *, state="answered", option="go", label="publier 2.0.0 " + SCOPE,
           created=None, closed=None):
     now = _paris(11, 5)
-    return {"id": ident, "state": state,
+    return {"id": ident, "state": state, "project": "ameesh",
             "options": [{"key": "go", "label": label},
                         {"key": "hold", "label": "attendre la coupure suivante"}],
             "answer": {"option": option} if state == "answered" else None,
@@ -50,7 +51,7 @@ class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
             self.project, major_subjects=(("v2-gestion-projet", 2, 9742),))
         self.db = object()
 
-    def plan(self, store, *, version=None, verify=(True, "")):
+    def plan(self, store, *, version=None, verify=(True, ""), preview=False):
         views = {row["id"]: row for row in store.rows}
         real = release_cutoff.packets_between
 
@@ -65,10 +66,10 @@ class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
                            side_effect=lambda db, i, now=None: views.get(int(i))), \
                 mock.patch("ameesh.decisions.require_current"), \
                 mock.patch("ameesh.decisions.verify_proof", return_value=verify), \
-                mock.patch("ameesh.decisions.ask", return_value={"id": 555}) as ask:
-            self.ask = ask
+                mock.patch("ameesh.decisions.ask", return_value={"id": 555}) as asked:
+            self.ask = asked
             return release_cutoff.build_plan(self.cfg, self.project, now=_paris(11, 5),
-                                             version=version, db=self.db)
+                                             version=version, db=self.db, ask=not preview)
 
     def test_first_subject_cutoff_asks_the_go_once_and_waits(self):
         with self.assertRaisesRegex(release_cutoff.MajorGoPending,
@@ -80,6 +81,43 @@ class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
         self.assertTrue(kwargs["needs_signature"])
         self.assertIn(SCOPE, kwargs["options"][0].split())
         self.assertTrue(kwargs["options"][0].startswith("go="))
+
+    def test_preview_never_asks_and_shows_the_wait(self):
+        plan = self.plan(FakeStore(), preview=True)
+        self.ask.assert_not_called()
+        self.assertEqual(plan.version, "2.0.0")
+        self.assertIsNone(plan.major_go)
+        self.assertIn("waits for the owner's signed go", plan.major_waiting)
+
+    def test_dry_run_reads_the_registry_without_asking(self):
+        from ameesh import release
+        closed = []
+        fake_db = types.SimpleNamespace(close=lambda: closed.append(True))
+        store = FakeStore()
+        real = release_cutoff.packets_between
+
+        def packets(repo, since, target, *, db=None, target_branch=None):
+            return real(repo, since, target, db=None, target_branch=target_branch)
+
+        with mock.patch("ameesh.db.open_db", return_value=fake_db), \
+                mock.patch.object(release_cutoff, "ci_reading", return_value={"green": True}), \
+                mock.patch.object(release_cutoff, "packets_between", side_effect=packets), \
+                mock.patch.object(release_cutoff.storage, "of", return_value=store), \
+                mock.patch("ameesh.decisions.view_of", side_effect=lambda row, now=None: row), \
+                mock.patch("ameesh.decisions.ask") as ask, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            status = release._dry_run(self.cfg, self.project, now=_paris(11, 5),
+                                      version=None, as_json=False)
+        ask.assert_not_called()
+        self.assertEqual(closed, [True])
+        self.assertIn(status, (0, None))
+        self.assertIn("release 2.0.0", out.getvalue())
+        self.assertIn("en attente du go owner", out.getvalue())
+
+    def test_go_of_another_project_does_not_count(self):
+        other = dict(_view(47), project="nexlink")
+        with self.assertRaisesRegex(release_cutoff.MajorGoPending, "for project nexlink"):
+            self.plan(FakeStore(decisions=[other]))
 
     def test_a_pending_request_is_not_asked_again(self):
         with self.assertRaisesRegex(release_cutoff.MajorGoPending, "decision #41"):
@@ -142,9 +180,11 @@ class SubjectMajorUnitTest(unittest.TestCase):
             with self.assertRaisesRegex(release_cutoff.ReleaseError, "not the next major"):
                 release_cutoff.subject_major(object(), self.project, [2000], "0.9.0")
 
-    def test_no_registry_is_refused(self):
+    def test_no_registry_is_refused_only_while_the_major_is_open(self):
         with self.assertRaises(release_cutoff.ReleaseError):
             release_cutoff.subject_major(None, self.project, [2000], "1.11.7")
+        # after 2.0.0, a preview without registry stays an ordinary cutoff
+        self.assertIsNone(release_cutoff.subject_major(None, self.project, [2000], "2.0.0"))
 
     def test_validate_version_with_go_only_opens_the_next_major(self):
         previous = {"version": "1.11.7", "tag": "v1.11.7"}
@@ -161,7 +201,8 @@ class SubjectMajorUnitTest(unittest.TestCase):
         self.assertEqual(parse("ameesh", {}), ())
         for bad in ([], {"Bad Slug": {"major": 2, "lot": 1}},
                     {"s": {"major": "2", "lot": 1}}, {"s": {"major": 2}},
-                    {"s": {"major": 2, "lot": 1, "extra": 1}}, {"s": {"major": 0, "lot": 1}}):
+                    {"s": {"major": 2, "lot": 1, "extra": 1}}, {"s": {"major": 0, "lot": 1}},
+                    {1: {"major": 2, "lot": 1}, "s": {"major": 2, "lot": 1}}):
             with self.assertRaises(release_cutoff.ReleaseError, msg=repr(bad)):
                 parse("ameesh", bad)
 

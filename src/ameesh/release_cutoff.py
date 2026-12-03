@@ -933,17 +933,17 @@ def subject_major(db, project: "ProjectRelease", lots, previous_version: str) ->
     A subject whose major is already the previous tag's (2.x after 2.0.0)
     raises nothing: its remaining lots arrive in 2.x.
     """
-    if not project.major_subjects or not lots:
+    released = version_tuple(previous_version)[0]
+    open_majors = [row for row in project.major_subjects if row[1] > released]
+    if not open_majors or not lots:
+        # 2.x after 2.0.0: the subject's remaining lots need no registry.
         return None
     if db is None:
         raise ReleaseError("major_subjects configured but no registry to read the "
                            "subjects: no release")
-    released = version_tuple(previous_version)[0]
     carried = {int(lot) for lot in lots}
     work_store = storage.of(db).work
-    for slug, major, anchor in project.major_subjects:
-        if major <= released:
-            continue
+    for slug, major, anchor in open_majors:
         if major != released + 1:
             raise ReleaseError("subject %s opens %d.0.0, not the next major after %s"
                                % (slug, major, previous_version))
@@ -976,6 +976,9 @@ def major_go_view(db, project: "ProjectRelease", version: str, decision_id) -> i
     answer = view.get("answer") or {}
     if view.get("state") != "answered" or answer.get("option") != MAJOR_GO_OPTION:
         raise ReleaseError("decision #%s does not answer %r" % (decision_id, MAJOR_GO_OPTION))
+    if view.get("project") != project.name:
+        raise ReleaseError("decision #%s is for project %s"
+                           % (decision_id, view.get("project")))
     labels = [str(o.get("label") or "") for o in view.get("options") or ()
               if isinstance(o, dict) and o.get("key") == MAJOR_GO_OPTION]
     if len(labels) != 1 or scope not in labels[0].split():
@@ -1468,7 +1471,7 @@ def _major_subjects(project: str, raw) -> tuple:
         raise ReleaseError("release.projects.%s.major_subjects: an object is required"
                            % project)
     rows = []
-    for slug, entry in sorted(raw.items()):
+    for slug, entry in sorted(raw.items(), key=lambda item: str(item[0])):
         where = "release.projects.%s.major_subjects.%s" % (project, slug)
         if not isinstance(slug, str) or not _SLUG.fullmatch(slug):
             raise ReleaseError("%s: a subject slug is required" % where)
@@ -1809,6 +1812,9 @@ class Plan:
     kept_active: dict[str, str] = dataclasses.field(default_factory=dict)
     #: #9742: the signed owner decision that opened this major version.
     major_go: int | None = None
+    #: #9742: a preview (`ask=False`) of a major still waiting for its go:
+    #: why; `execute` never gets such a plan (it raises MajorGoPending).
+    major_waiting: str | None = None
 
 
 def same_tree(repo: str, left: str, right: str) -> bool:
@@ -2174,7 +2180,11 @@ def tree_proof_text(head: str, proof: dict) -> str:
 
 
 def build_plan(cfg, project: ProjectRelease, *, now: float,
-               version: str | None = None, db=None, state=None) -> Plan:
+               version: str | None = None, db=None, state=None,
+               ask: bool = True) -> Plan:
+    """`ask=False` (#9742): a preview, without side effect — a major still
+    waiting for the owner's go is returned with `major_waiting`, never
+    requested."""
     provider = release_provider(project.model)
     if provider is not None:
         return provider.plan(cfg, project, now=now, version=version, state=state)
@@ -2238,6 +2248,7 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
         raise ReleaseError("the content's version level is unknown (%s): no release"
                            % _clean(floor_reason, 300))
     go = None
+    waiting = None
     subject = None
     if previous and project.major_subjects:
         subject = subject_major(db, project, lots_between(
@@ -2251,7 +2262,12 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
             raise ReleaseError("subject %s: this cutoff is %s, not %s"
                                % (subject["slug"], major, version))
         version = major
-        go = major_go(cfg, db, project, subject, version, now=now)
+        try:
+            go = major_go(cfg, db, project, subject, version, now=now, ask=ask)
+        except MajorGoPending as exc:
+            if ask:
+                raise
+            waiting = str(exc)
         validate_version(previous, version, floor, project.version_bump, major_go=True)
     elif version is None:
         if previous and version_tuple(current) > version_tuple(previous["version"]):
@@ -2300,7 +2316,7 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
                 previous=previous, version=version, floor=floor, floor_reason=floor_reason,
                 packets=packets, direct=direct, migrations=migrations,
                 included=included, excluded=excluded, notes=notes,
-                tree_green=tree_proof, major_go=go)
+                tree_green=tree_proof, major_go=go, major_waiting=waiting)
 
 
 # --------------------------------------------------------------------------

@@ -241,8 +241,17 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
     provider = release_cutoff.release_provider(project.model)
     state = (release_cutoff.load_state(cfg)
              if getattr(provider, "STATEFUL", False) else None)
-    plan = release_cutoff.build_plan(cfg, project, now=now, version=version,
-                                     state=state)
+    # #9742: a major subject is read in the registry, without asking the go.
+    db = None
+    if getattr(project, "major_subjects", ()):
+        from .db import open_db
+        db = open_db(cfg)
+    try:
+        plan = release_cutoff.build_plan(cfg, project, now=now, version=version,
+                                         state=state, db=db, ask=False)
+    finally:
+        if db is not None:
+            db.close()
     report = {
         "schema": release_cutoff.SCHEMA, "mode": "dry-run",
         "project": project.name, "repo": project.repo, "target": project.target,
@@ -262,6 +271,7 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
         "kept_active": plan.kept_active,
         "result": "skipped" if plan.skipped else "planned",
         "skipped": plan.skipped, "skipped_empty": plan.skipped_empty,
+        "major_go": plan.major_go, "major_waiting": plan.major_waiting,
     }
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
@@ -294,6 +304,10 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
         print("lots écartés: %s" % (", ".join("#%d" % lot for lot, _reason in plan.excluded)
                                     or "aucun"))
         print("migrations: %s" % (", ".join(plan.migrations) or "aucune"))
+        if plan.major_waiting:
+            print("majeure: en attente du go owner — %s" % plan.major_waiting)
+        elif plan.major_go:
+            print("majeure: go owner signé, décision #%d" % plan.major_go)
         print("notes:\n%s" % plan.notes)
     return 0
 
