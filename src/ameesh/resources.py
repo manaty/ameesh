@@ -1776,6 +1776,8 @@ def collect(cfg, db: Db, *, now: float | None = None, policy=None,
         interval = float(getattr(cfg, "resource_interval", 60.0) or 60.0)
     except (TypeError, ValueError):
         interval = 60.0
+    if not math.isfinite(interval):
+        interval = 60.0
     reading["presence_ttl_s"] = max(180.0, 3.0 * interval)
     storage.of(db).hosts.record(reading)
     return reading

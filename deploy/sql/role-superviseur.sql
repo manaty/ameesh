@@ -557,8 +557,9 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     -- d'un tour, jamais un contenu
     ('host_sessions', ARRAY[
         'id', 'host', 'process_id', 'runner_id', 'connected_at', 'last_seen_at',
-        'disconnected_at', 'expires_at', 'ameesh_version', 'ameesh_commit'
+        'disconnected_at', 'expires_at', 'ameesh_version', 'ameesh_commit', 'alerted_minimum'
     ]),
+    ('host_version_policy', ARRAY['singleton', 'minimum_version', 'updated_by', 'updated_at']),
     ('host_resources', ARRAY[
         'id', 'host', 'sampled_at', 'mem_available_bytes', 'swap_used_bytes',
         'load1', 'cpu_count', 'disk_free_bytes', 'disk_path', 'turns_in_progress',

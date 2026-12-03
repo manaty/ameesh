@@ -221,6 +221,7 @@ def supported(harness: str, tools: Iterable[str], mcp: Iterable[str]) -> Support
 #: `mcp:<name>` without a project `.mcp.json` entry (stdio, no credential).
 BUILTIN_SERVERS = {
     "ameesh-actions": {"type": "stdio", "command": "ameesh", "args": ["mcp", "actions"]},
+    "ameesh-hosts": {"type": "stdio", "command": "ameesh", "args": ["mcp", "hosts"]},
 }
 
 

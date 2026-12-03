@@ -17,9 +17,19 @@ create table if not exists host_sessions (
     disconnected_at timestamptz,
     expires_at timestamptz not null,
     ameesh_version text,
-    ameesh_commit text
+    ameesh_commit text,
+    alerted_minimum text
 );
 create unique index if not exists host_sessions_open_process_idx
     on host_sessions (host, process_id) where disconnected_at is null;
 create index if not exists host_sessions_host_seen_idx
     on host_sessions (host, last_seen_at desc);
+create index if not exists host_sessions_open_expiry_idx
+    on host_sessions (expires_at) where disconnected_at is null;
+
+create table if not exists host_version_policy (
+    singleton boolean primary key default true check (singleton),
+    minimum_version text,
+    updated_by text not null,
+    updated_at timestamptz not null default now()
+);
