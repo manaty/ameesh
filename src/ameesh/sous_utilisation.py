@@ -1696,7 +1696,7 @@ def host_underused(cfg, db, listing: list, now: float, *,
                      and now - float(row["oldest_unread_ts"]) >= idle_mail_s)))
         if not pressured and not waiting:
             continue
-        usage = hosts.usage(host, window_s)
+        usage = hosts.usage(host, window_s, now=now)
         if not usage or not usage.get("samples") or usage.get("first_ts") is None:
             continue
         if now - float(usage["first_ts"]) < 0.9 * window_s:

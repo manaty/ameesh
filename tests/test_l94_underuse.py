@@ -541,12 +541,18 @@ class IdleCapacityTest(_Base):
 
 
 class HostUnderusedTest(_Base):
-    def releve(self, host, *, load, cpus=4, turns=0, ago_s=0, mem=8 * 1024 ** 3):
+    def releve(self, host, *, load, cpus=4, turns=0, ago_s=0, mem=8 * 1024 ** 3,
+               now=None):
+        # #9710 : le relevé est daté depuis l'instant que juge `alerts()`
+        # (self.now), comme sa fenêtre ; une part lente ne fait plus sortir
+        # les relevés de la fenêtre par l'écart avec l'horloge de la base.
         self.db.execute(
             "INSERT INTO host_resources (host, sampled_at, mem_available_bytes, "
             "swap_used_bytes, load1, cpu_count, disk_free_bytes, turns_in_progress) "
-            "VALUES (%s, now() - make_interval(secs => %s), %s, 0, %s, %s, %s, %s)",
-            (host, ago_s, mem, load, cpus, 50 * 1024 ** 3, turns))
+            "VALUES (%s, to_timestamp(%s) - make_interval(secs => %s), "
+            "%s, 0, %s, %s, %s, %s)",
+            (host, self.now if now is None else now, ago_s, mem, load, cpus,
+             50 * 1024 ** 3, turns))
 
     def alertes(self, **kw):
         return _types(exploitation.alerts(self.cfg, self.db, now=self.now, **_seuils(**kw)),
@@ -565,6 +571,26 @@ class HostUnderusedTest(_Base):
         self.releve("vm", load=2.0, ago_s=600)
         self.assertEqual(self.alertes(), [])
         self.assertEqual(len(self.alertes(host_underused_load=0.6)), 1)
+
+    def test_une_part_lente_garde_les_releves_dans_sa_fenetre(self):
+        # #9710 : le nocturne du 03/12 a laissé 2210 s s'écouler dans la part ;
+        # l'ancienne fenêtre se fermait à now() de la base et le plus ancien
+        # relevé (3500 s) en sortait, alors que la couverture se juge depuis
+        # self.now figé. Cinq minutes d'écart suffisent à rejouer le rouge.
+        now = self.now - 300
+        for ago in (3500, 2400, 1200, 10):
+            self.releve("vm", load=0.1, ago_s=ago, now=now)
+        self.releve("poste", load=2.0, cpus=12, turns=8,
+                    mem=100 * 1024 ** 2, now=now)
+        out = _types(exploitation.alerts(self.cfg, self.db, now=now, **_seuils()),
+                     "host_underused")
+        self.assertEqual([(a["host"], a["reason"]) for a in out],
+                         [("vm", "pression_ailleurs")])
+        self.releve("vm", load=2.0, ago_s=600, now=now)
+        out = _types(exploitation.alerts(self.cfg, self.db, now=now,
+                                         **_seuils(host_underused_load=0.6)),
+                     "host_underused")
+        self.assertEqual(len(out), 1)
 
     def test_rien_sans_pression_ni_attente_ni_fenetre_couverte(self):
         for ago in (3500, 10):

@@ -6536,8 +6536,9 @@ class HostResources(Domain):
         per `slot_s` slot); None when not measured."""
 
     @abc.abstractmethod
-    def usage(self, host: str, since_s: float) -> dict:
-        """L94 : l'utilisation de l'hôte sur les `since_s` dernières secondes :
+    def usage(self, host: str, since_s: float, *, now: float | None = None) -> dict:
+        """L94 : l'utilisation de l'hôte sur les `since_s` dernières secondes
+        qui finissent à `now` (epoch ; l'heure de la base par défaut) :
         `samples`, `first_ts`, `last_ts`, `max_load_per_cpu`,
         `avg_load_per_cpu` (charge 1 min / CPU ; None sans mesure),
         `max_turns`, `avg_turns` (tours en cours)."""
