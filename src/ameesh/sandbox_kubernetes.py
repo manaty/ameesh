@@ -21,7 +21,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib import error, parse, request
 
-from .canon import HostPolicy, SandboxPlacement, SANDBOX_COPY_IMAGE, load_yaml
+from .canon import (HostPolicy, SandboxPlacement, SANDBOX_COPY_IMAGE,
+                    SANDBOX_RESERVED_MOUNTS, SANDBOX_VOLUME_PLACEHOLDER,
+                    load_yaml)
 from .sandbox_provider import (
     InvalidJob, Job, JobAlreadyExists, JobIdentity, JobNotFound, JobProvider,
     JobSpec, JobUIDConflict, ProviderForbidden, ProviderUnavailable,
@@ -279,6 +281,182 @@ class KubernetesJobProvider(JobProvider):
                    {'metadata': {'uid': meta['uid'], 'resourceVersion': meta['resourceVersion'],
                                  'finalizers': [f for f in meta.get('finalizers', []) if f != FINALIZER]}})
 
+    @staticmethod
+    def _volume_claim(volume, label):
+        """#9724 : forme défensive d'un PVC de la politique de l'hôte."""
+        if not isinstance(volume, Mapping):
+            raise InvalidJob('builder requires a %s volume mapping' % label)
+        claim = volume.get('claim')
+        if (not isinstance(claim, str) or not claim or len(claim) > 253
+                or not re.fullmatch(r'[a-z0-9]([-a-z0-9.]*[a-z0-9])?', claim)):
+            raise InvalidJob('invalid %s volume claim' % label)
+        mount = volume.get('mount_path')
+        if (not isinstance(mount, str) or not re.fullmatch(r'/[A-Za-z0-9._/-]+', mount)
+                or any(part in ('', '.', '..') for part in mount.split('/')[1:])):
+            raise InvalidJob('invalid %s mount path' % label)
+        for reserved in SANDBOX_RESERVED_MOUNTS:
+            # The mount must not cover the reserved path, sit below it, or be
+            # one of its parents (a parent would shadow the turn copy/scratch).
+            if (mount == reserved or mount.startswith(reserved + '/')
+                    or reserved.startswith(mount + '/')):
+                raise InvalidJob('invalid %s mount path' % label)
+        return claim, mount
+
+    @staticmethod
+    def _volume_sub_path(volume, turn_id, label):
+        """#9724 : remplace `{turn_id}` et refuse toute sortie du volume."""
+        raw = volume.get('sub_path')
+        if (not isinstance(raw, str) or SANDBOX_VOLUME_PLACEHOLDER not in raw
+                or not isinstance(turn_id, str) or not turn_id):
+            raise InvalidJob('invalid %s volume subPath' % label)
+        sub = raw.replace(SANDBOX_VOLUME_PLACEHOLDER, turn_id)
+        if (sub.startswith('/') or not re.fullmatch(r'[A-Za-z0-9._/-]+', sub)
+                or any(part in ('', '.', '..') for part in sub.split('/'))):
+            raise InvalidJob('invalid %s volume subPath' % label)
+        return sub
+
+    def _builder_volumes(self, spec):
+        """#9724 : validate and build a builder Job's workspace/result mounts.
+
+        The manifest is kept ready for the follow-up producer lot: workspace
+        and result are two distinct PVCs, mounted under turn-specific
+        subPaths, and the init container creates those subdirectories because
+        Kubernetes requires the subPath to exist before the turn container
+        starts. ``create`` currently refuses a builder before calling this
+        method: without a producer the workspace would stay empty (#9724
+        decision).
+        """
+        workspace = self.policy.get('workspace')
+        result = self.policy.get('result')
+        ws_claim, ws_mount = self._volume_claim(workspace, 'workspace')
+        res_claim, res_mount = self._volume_claim(result, 'result')
+        ws_sub = self._volume_sub_path(workspace, spec.identity.turn_id, 'workspace')
+        res_sub = self._volume_sub_path(result, spec.identity.turn_id, 'result')
+        if (ws_mount == res_mount or ws_mount.startswith(res_mount + '/')
+                or res_mount.startswith(ws_mount + '/')):
+            raise InvalidJob('builder workspace and result mounts overlap')
+        if ws_sub == res_sub:
+            raise InvalidJob('builder workspace and result subPaths must differ')
+        return {
+            'volumes': [
+                {'name': 'workspace',
+                 'persistentVolumeClaim': {'claimName': ws_claim}},
+                {'name': 'result',
+                 'persistentVolumeClaim': {'claimName': res_claim}}],
+            'mounts': [
+                {'name': 'workspace', 'mountPath': ws_mount, 'subPath': ws_sub},
+                {'name': 'result', 'mountPath': res_mount, 'subPath': res_sub}],
+            'copy_mounts': [
+                {'name': 'workspace', 'mountPath': '/workspace-root'},
+                {'name': 'result', 'mountPath': '/result-root'}],
+            'env': [
+                {'name': 'AMEESH_WORKSPACE', 'value': ws_mount},
+                {'name': 'AMEESH_RESULT_DIR', 'value': res_mount}],
+            'copy_script': (
+                "for root, path in (('/workspace-root', %r), ('/result-root', %r)):\n"
+                "    target = os.path.join(root, path)\n"
+                "    os.makedirs(target, mode=0o770, exist_ok=True)\n"
+                "    os.chmod(target, 0o770)\n" % (ws_sub, res_sub)),
+        }
+
+    def _document(self, spec, builder=None):
+        """Build the Job document without any IO.
+
+        ``builder`` is the dict returned by :meth:`_builder_volumes` for a
+        mediated builder, or None for a reviewer. #9724 keeps this manifest
+        testable while the workspace producer is still absent: ``create``
+        refuses a builder until the producer lands (follow-up lot).
+        """
+        identity = spec.identity
+        hardening = {'readOnlyRootFilesystem': True, 'runAsNonRoot': True,
+                     'allowPrivilegeEscalation': False,
+                     'capabilities': {'drop': ['ALL']}}
+        # The Codex container never mounts the turn Secret: a Kubernetes Secret
+        # volume is read-only, so the entrypoint could not remove the bearer
+        # before Codex starts. An init container copies prompt and token into a
+        # memory-backed emptyDir owned by the container user, with 0600 files in
+        # a 0700 directory; only that copy is mounted in the Codex container
+        # (#9716, security B on #9666).
+        #
+        # The copy image is its own policy field: the tour image can be
+        # distroless (the kind witness has no /bin/sh nor coreutils), so the
+        # copy is Python and the image is digest-pinned. The uid/gid/fsGroup are
+        # policy fields too (the witness runs 65532, the IMA image appuser 1000),
+        # never a guess about one image.
+        copy_script = (
+            "import os, shutil\n"
+            "os.makedirs('/work/turn', mode=0o700, exist_ok=True)\n"
+            "for name in ('prompt', 'relay_token'):\n"
+            "    shutil.copyfile('/secret/' + name, '/work/turn/' + name)\n"
+            "    os.chmod('/work/turn/' + name, 0o600)\n"
+            "os.chmod('/work/turn', 0o700)\n")
+        # #9724 : un constructeur médié monte son workspace et son répertoire
+        # de résultat, deux PVC de la politique de l'hôte, sous un subPath
+        # propre au tour. L'init crée les sous-dossiers (subPath doit exister
+        # avant le montage du conteneur) ; le conteneur du tour ne monte que
+        # ces sous-dossiers. Un relecteur garde exactement le manifeste #9716.
+        if builder is not None:
+            copy_script += builder['copy_script']
+        copy_image = self.policy.get('copy_image') or SANDBOX_COPY_IMAGE
+        run_as_user = self.policy.get('run_as_user', 65532)
+        run_as_group = self.policy.get('run_as_group', 65532)
+        fs_group = self.policy.get('fs_group', 65532)
+        turn_copy = {'name': 'turn-copy', 'image': copy_image,
+                     'securityContext': dict(hardening),
+                     'command': ['/usr/bin/python3', '-c', copy_script],
+                     'volumeMounts': [{'name': 'turn-secret', 'mountPath': '/secret',
+                                       'readOnly': True},
+                                      {'name': 'turn', 'mountPath': '/work'}]}
+        if builder is not None:
+            turn_copy['volumeMounts'] += builder['copy_mounts']
+        container = {'name': 'turn', 'image': spec.image,
+                     'securityContext': dict(hardening),
+                     'volumeMounts': [{'name': 'turn', 'mountPath': '/run/ameesh/turn',
+                                       'subPath': 'turn'},
+                                      {'name': 'scratch', 'mountPath': '/tmp'}],
+                     'terminationMessagePath': '/dev/termination-log',
+                     'terminationMessagePolicy': 'File'}
+        if builder is not None:
+            container['volumeMounts'] += builder['mounts']
+        if spec.argv:
+            container['command'] = list(spec.argv)
+        env = []
+        if spec.harness != 'codex':
+            # The image is external and may carry several harnesses; the
+            # admitted tier selected this one before the Job existed. The
+            # default Codex path stays env-free (no native credential leaks
+            # into the manifest, #9579).
+            env.append({'name': 'AMEESH_HARNESS', 'value': spec.harness})
+        if builder is not None:
+            env += builder['env']
+        if env:
+            container['env'] = env
+        value = {'apiVersion': 'batch/v1', 'kind': 'Job',
+                 'metadata': {'name': identity.name, 'labels': identity.labels,
+                              'finalizers': [FINALIZER]},
+                 'spec': {'backoffLimit': 0, 'activeDeadlineSeconds': spec.active_deadline_seconds,
+                          'ttlSecondsAfterFinished': spec.ttl_seconds_after_finished,
+                          'template': {'metadata': {'labels': identity.labels}, 'spec': {
+                              'restartPolicy': 'Never', 'automountServiceAccountToken': False,
+                              # The init container is non-root and creates
+                              # the writable copy; the emptyDir root is
+                              # root-owned by default, so the pod uses the
+                              # policy identity and a matching fsGroup. Without
+                              # it mkdir fails EACCES (#9716, review cx2).
+                              'securityContext': {
+                                  'seccompProfile': {'type': 'RuntimeDefault'},
+                                  'runAsUser': run_as_user,
+                                  'runAsGroup': run_as_group,
+                                  'fsGroup': fs_group},
+                              'initContainers': [turn_copy],
+                              'containers': [container], 'volumes': [
+                                  {'name': 'turn-secret', 'secret': {'secretName': identity.name,
+                                                                   'defaultMode': 0o444}},
+                                  {'name': 'turn', 'emptyDir': {'medium': 'Memory'}},
+                                  {'name': 'scratch', 'emptyDir': {}}]
+                              + (builder['volumes'] if builder is not None else [])}}}}
+        return value
+
     def create(self, spec):
         if not isinstance(spec, JobSpec):
             raise InvalidJob('create requires JobSpec')
@@ -291,6 +469,18 @@ class KubernetesJobProvider(JobProvider):
                 or defaults['backoffLimit'] != 0
                 or defaults['automountServiceAccountToken'] is not False):
             raise InvalidJob('JobSpec differs from admitted Host limits')
+        if spec.role == 'builder':
+            # #9724 (mesh-design decision of 2026-12-03): the Kubernetes
+            # workspace producer does not exist yet. A builder Job without a
+            # workspace prepared at the admitted head would start the turn
+            # image on an empty directory; refuse it explicitly, before any
+            # IO, until the producer lands in the follow-up lot. The entry
+            # point also refuses a non-git workspace, but the provider must
+            # never create that Job at all.
+            raise InvalidJob(
+                'builder workspace producer is not implemented (#9724): refusing '
+                'a builder Job without a workspace prepared at the admitted head')
+        builder = None
         path = self._path(identity.namespace)
         if self.get(identity.namespace, identity.name) is not None:
             raise JobAlreadyExists(name=identity.name)
@@ -314,76 +504,7 @@ class KubernetesJobProvider(JobProvider):
                     or previous.get('data') != secret['data']
                     or previous['metadata'].get('ownerReferences')):
                 raise JobUIDConflict('turn Secret conflict') from None
-        hardening = {'readOnlyRootFilesystem': True, 'runAsNonRoot': True,
-                     'allowPrivilegeEscalation': False,
-                     'capabilities': {'drop': ['ALL']}}
-        # The Codex container never mounts the turn Secret: a Kubernetes Secret
-        # volume is read-only, so the entrypoint could not remove the bearer
-        # before Codex starts. An init container copies prompt and token into a
-        # memory-backed emptyDir owned by the container user, with 0600 files in
-        # a 0700 directory; only that copy is mounted in the Codex container
-        # (#9716, security B on #9666).
-        #
-        # The copy image is its own policy field: the tour image can be
-        # distroless (the kind witness has no /bin/sh nor coreutils), so the
-        # copy is Python and the image is digest-pinned. The uid/gid/fsGroup are
-        # policy fields too (the witness runs 65532, the IMA image appuser 1000),
-        # never a guess about one image.
-        copy_script = (
-            "import os, shutil\n"
-            "os.makedirs('/work/turn', mode=0o700, exist_ok=True)\n"
-            "for name in ('prompt', 'relay_token'):\n"
-            "    shutil.copyfile('/secret/' + name, '/work/turn/' + name)\n"
-            "    os.chmod('/work/turn/' + name, 0o600)\n"
-            "os.chmod('/work/turn', 0o700)\n")
-        copy_image = self.policy.get('copy_image') or SANDBOX_COPY_IMAGE
-        run_as_user = self.policy.get('run_as_user', 65532)
-        run_as_group = self.policy.get('run_as_group', 65532)
-        fs_group = self.policy.get('fs_group', 65532)
-        turn_copy = {'name': 'turn-copy', 'image': copy_image,
-                     'securityContext': dict(hardening),
-                     'command': ['/usr/bin/python3', '-c', copy_script],
-                     'volumeMounts': [{'name': 'turn-secret', 'mountPath': '/secret',
-                                       'readOnly': True},
-                                      {'name': 'turn', 'mountPath': '/work'}]}
-        container = {'name': 'turn', 'image': spec.image,
-                     'securityContext': dict(hardening),
-                     'volumeMounts': [{'name': 'turn', 'mountPath': '/run/ameesh/turn',
-                                       'subPath': 'turn'},
-                                      {'name': 'scratch', 'mountPath': '/tmp'}],
-                     'terminationMessagePath': '/dev/termination-log',
-                     'terminationMessagePolicy': 'File'}
-        if spec.argv:
-            container['command'] = list(spec.argv)
-        if spec.harness != 'codex':
-            # The image is external and may carry several harnesses; the
-            # admitted tier selected this one before the Job existed. The
-            # default Codex path stays env-free (no native credential leaks
-            # into the manifest, #9579).
-            container['env'] = [{'name': 'AMEESH_HARNESS', 'value': spec.harness}]
-        value = {'apiVersion': 'batch/v1', 'kind': 'Job',
-                 'metadata': {'name': identity.name, 'labels': identity.labels,
-                              'finalizers': [FINALIZER]},
-                 'spec': {'backoffLimit': 0, 'activeDeadlineSeconds': spec.active_deadline_seconds,
-                          'ttlSecondsAfterFinished': spec.ttl_seconds_after_finished,
-                          'template': {'metadata': {'labels': identity.labels}, 'spec': {
-                              'restartPolicy': 'Never', 'automountServiceAccountToken': False,
-                              # The init container is non-root and creates
-                              # the writable copy; the emptyDir root is
-                              # root-owned by default, so the pod uses the
-                              # policy identity and a matching fsGroup. Without
-                              # it mkdir fails EACCES (#9716, review cx2).
-                              'securityContext': {
-                                  'seccompProfile': {'type': 'RuntimeDefault'},
-                                  'runAsUser': run_as_user,
-                                  'runAsGroup': run_as_group,
-                                  'fsGroup': fs_group},
-                              'initContainers': [turn_copy],
-                              'containers': [container], 'volumes': [
-                                  {'name': 'turn-secret', 'secret': {'secretName': identity.name,
-                                                                   'defaultMode': 0o444}},
-                                  {'name': 'turn', 'emptyDir': {'medium': 'Memory'}},
-                                  {'name': 'scratch', 'emptyDir': {}}]}}}}
+        value = self._document(spec, builder)
         created = self._call('POST', path, value)
         self._attach_secret(created)
         return self._observe(created)

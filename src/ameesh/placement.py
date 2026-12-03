@@ -424,7 +424,7 @@ SANDBOX_CANON_MAX_AGE = 300.0
 #: références changent à chaque commit, les empreintes seulement si la carte
 #: change).
 SANDBOX_GRANT_FIELDS = ("profile", "tranche", "limits", "image_digest", "provider",
-                        "namespace", "credential", "session")
+                        "namespace", "credential", "session", "role")
 
 
 @dataclass
@@ -466,6 +466,8 @@ class SandboxAdmission:
     capabilities: dict[str, bool] = field(default_factory=dict)
     session: str = ""
     credential: str = ""
+    #: #9724 : `reviewer` ou `builder`, copié dans le JobSpec et l'instantané
+    role: str = "reviewer"
 
     def to_dict(self) -> dict:
         return {"agent": self.agent, "host": self.host, "ok": self.ok,
@@ -483,7 +485,7 @@ class SandboxAdmission:
                 "active_deadline_seconds": self.active_deadline_seconds,
                 "ttl_seconds_after_finished": self.ttl_seconds_after_finished,
                 "capabilities": dict(self.capabilities), "session": self.session,
-                "credential": self.credential}
+                "credential": self.credential, "role": self.role}
 
 
 def sandbox_admission(canon: Canon, agent: str, host: str, *,
@@ -549,6 +551,16 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
     problems = canon_mod.sandbox_profile_problems(profile)
     if problems:
         return refuse("; ".join(problems))
+    verdict.role = profile.role
+    if profile.role == "builder":
+        # #9724 : un constructeur médié n'est admis que si la carte Agent
+        # déclare ce rôle (politique du maillage) et si l'hôte fournit les PVC
+        # du workspace et du résultat.
+        roles = {str(role).strip().lower() for role in (card.roles or [])}
+        if "builder" not in roles:
+            return refuse("sandbox profile %r is a builder but Agent %s does not "
+                          "declare the `builder` role (%s)"
+                          % (profile.profile, name, ", ".join(sorted(roles)) or "none"))
 
     hosts = [h for h in canon.hosts if h.title == host]
     if len(hosts) != 1:
@@ -563,6 +575,10 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
         return refuse("sandbox profile %r is not in `allowed_profiles` of %s (%s)"
                       % (profile.profile, host,
                          ", ".join(block.allowed_profiles) or "none"))
+    if profile.role == "builder" and (block.workspace is None or block.result is None):
+        return refuse("sandbox profile %r is a builder but %s has no "
+                      "`policy.sandbox.workspace` and `result` PVCs"
+                      % (profile.profile, host))
     problems = canon_mod.sandbox_placement_problems(block,
                                                     max_agents=host_card.policy.max_agents)
     if problems:
@@ -617,6 +633,7 @@ def sandbox_admission(canon: Canon, agent: str, host: str, *,
         "tools": list(card.tools or []),
         "capabilities": dict(profile.capabilities),
         "session": profile.session,
+        "role": profile.role,
     }
     if profile.relay_tiers is not None:
         # The relay resolves the pinned policy; the Job receives no tier order.
