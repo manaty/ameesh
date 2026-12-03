@@ -106,10 +106,12 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             if len(attached) > 1:
                 raise LinkError("ambiguous attachment across former package canons")
             canon = attached[0]
-        if action == "verify":
+        if action in ("verify", "detach"):
             previous_state = store.latest_state(tx, project_id, relation, lot_id, package_id, canon)
-            if not previous_state or previous_state["verification"] != "proposed":
+            if action == "verify" and (not previous_state or previous_state["verification"] != "proposed"):
                 raise LinkError("link is not awaiting verification")
+            if action == "detach" and not human and previous_state and previous_state["verification"] == "verified":
+                raise LinkError("agent cannot detach a verified link without a signed decision")
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor,
                             "verified" if human else "proposed", binding_id)

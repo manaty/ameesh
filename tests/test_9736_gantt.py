@@ -117,6 +117,9 @@ class LinkAuthorityPostgresTest(project_links_tests.ProjectLinksTest):
             self.change("lot", lot, 0, "propose", actor="p9654-alpha")
         receipt = self.change("lot", lot, 0, "human", actor="human:alex")
         self.assertEqual(receipt["verification"], "verified")
+        with self.assertRaisesRegex(links.LinkError, "cannot detach a verified link"):
+            self.change("lot", lot, 1, "agent-detach", actor="p9654-alpha", action="detach", binding_id=1)
+        self.assertEqual(links.project_work(self.db, "acme/routing")["lots"][0]["id"], lot)
         with self.assertRaisesRegex(links.LinkError, "signed"):
             self.change("lot", lot, 1, "verify", actor="human:alex", action="verify")
 
@@ -155,6 +158,17 @@ class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
             self.db.execute(template.format(version=1, request="owner-unbound", action="attach", actor="bureau", binding=999999))
         self.bind("gantt-session")
         binding = self.db.query("SELECT id FROM session_bindings WHERE session_id='gantt-session'")[0]["id"]
+        self.db.execute("INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active) "
+                        "SELECT 'acme/verified', canon, 'verified', revision, definition, active "
+                        "FROM roadmap_projects WHERE id='acme/test'")
+        verified_lot = self.db.query("INSERT INTO work_items(title) VALUES ('verified') RETURNING id")[0]["id"]
+        self.db.execute("INSERT INTO roadmap_project_link_events "
+                        "(project_id,version,request_id,revision,action,relation,lot_id,actor) "
+                        "VALUES ('acme/verified',1,'human','r','attach','contribution',%s,'human:jo')", (verified_lot,))
+        detach_verified = template.replace('acme/test', 'acme/verified').replace(str(lot), str(verified_lot)).format(
+            version=2, request="detach-verified", action="detach", actor="bureau", binding=binding)
+        self.refused(detach_verified, "cannot detach a verified link")
+        self.assertEqual([item["id"] for item in links.project_work(self.db, "acme/verified")["lots"]], [verified_lot])
         self.refused(template.format(version=1, request="forgery", action="attach", actor="human:jo", binding=binding))
         self.refused(template.format(version=1, request="other", action="attach", actor="other", binding=binding))
         result = self.sql(template.format(version=1, request="proposal", action="attach", actor="bureau", binding=binding))

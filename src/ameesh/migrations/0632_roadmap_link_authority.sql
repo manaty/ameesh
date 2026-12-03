@@ -99,6 +99,10 @@ BEGIN
           AND package_id IS NOT DISTINCT FROM $4 AND package_canon IS NOT DISTINCT FROM $5
         ORDER BY version DESC LIMIT 1$q$, TG_TABLE_SCHEMA)
         INTO prior, prior_state USING NEW.project_id, NEW.relation, NEW.lot_id, NEW.package_id, NEW.package_canon;
+    IF NOT human AND NEW.action = 'detach' AND prior_state = 'verified' THEN
+        RAISE EXCEPTION 'agent cannot detach a verified link without a signed decision'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     IF (NEW.action = 'attach' AND prior IN ('attach', 'verify'))
        OR (NEW.action IN ('detach', 'verify') AND coalesce(prior, 'detach') = 'detach')
        OR (NEW.action = 'verify' AND prior_state <> 'proposed') THEN
