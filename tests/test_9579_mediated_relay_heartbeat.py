@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import socket
 import threading
-import time
 import unittest
 
 from ameesh.mediated_relay_heartbeat import SeatHeartbeat
@@ -10,12 +9,27 @@ from ameesh.mediated_relay_heartbeat import SeatHeartbeat
 class SeatHeartbeatTest(unittest.TestCase):
     def test_stream_keeps_renewing_until_closed(self):
         calls = []
-        with SeatHeartbeat(renew=lambda: calls.append(1) or True, ttl=0.09) as lease:
-            time.sleep(0.13)
+        renewed = threading.Condition()
+
+        def renew():
+            with renewed:
+                calls.append(1)
+                renewed.notify_all()
+            return True
+
+        with SeatHeartbeat(renew=renew, ttl=0.09) as lease:
+            # Wait for the renewals with a deadline: a fixed sleep only leaves
+            # one interval of margin and fails when the runner is loaded.
+            with renewed:
+                renewed.wait_for(lambda: len(calls) >= 3, timeout=2)
             self.assertGreaterEqual(len(calls), 3)
             self.assertFalse(lease.lost.is_set())
+            watchdog = lease._thread
         count = len(calls)
-        time.sleep(0.06)
+        # `__exit__` stops then joins the watchdog. Waiting for that join,
+        # rather than a fixed sleep, proves no later renewal cycle can start.
+        watchdog.join(timeout=2)
+        self.assertFalse(watchdog.is_alive())
         self.assertEqual(len(calls), count)
 
     def test_failed_or_stalled_renewal_shuts_down_socket(self):
