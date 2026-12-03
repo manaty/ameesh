@@ -204,6 +204,9 @@ FERMEES = {
     # #5140 / 0530: bearer digests and relay replay keys remain internal;
     # neither supervisor role receives additional access.
     "sandbox_relay_tokens": {"token_sha256", "turn_id", "host", "created_at"},
+    # #9725 (0631) : jetons du workspace builder (digest, tour, hôte), lus par
+    # l'hôte seul ; aucune lecture superviseur, aucun GRANT ajouté.
+    "sandbox_workspace_tokens": {"token_sha256", "turn_id", "host", "created_at"},
     # #5087 / 0529: review admission and withdrawals remain internal authority;
     # neither supervisor role receives additional access.
     # #5250 (0531) : politique de contexte par agent et état du pilote : rien à

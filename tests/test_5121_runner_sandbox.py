@@ -10,7 +10,7 @@ from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from ameesh import canon, registry, runner, runner_sandbox as runtime
+from ameesh import canon, registry, runner, runner_sandbox as runtime, sandbox_workspace
 from ameesh.sandbox_turn import SandboxTurn
 from ameesh.storage.postgres import sandbox as s1, turn_admission as s3
 from . import test_sandbox_canon as card_fixture
@@ -385,7 +385,11 @@ class RunnerSandboxTest(PgTestCase):
             roles.append(spec.role)
             return original(adapter, spec, **kwargs)
 
-        with mock.patch.object(SandboxTurn, 'start', capture):
+        with mock.patch.object(sandbox_workspace, 'prepare',
+                               return_value={'turn_id': 'turn-key'}), \
+                mock.patch.object(sandbox_workspace, 'issue',
+                                  return_value=('amsw1.' + 'A' * 43, None)), \
+                mock.patch.object(SandboxTurn, 'start', capture):
             result, children = self.run_sandbox()
         self.assertTrue(result, self.worker.fail_turn.call_args)
         self.assertEqual(roles, ['builder'])

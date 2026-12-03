@@ -264,7 +264,7 @@ def run(worker, spec, selected):
     job = None
     cancel_requested = threading.Event()
     workspace_prepared = None
-    workspace_spool = os.path.join(worker.cfg.state_dir, 'sandbox-workspace')
+    workspace_spool = os.path.join(worker.state_dir, 'sandbox-workspace')
 
     def cancel_and_observe():
         """Fence first; keep the supervisor alive until deletion is observed.

@@ -11,6 +11,10 @@ class CompletingProvider(FakeJobProvider):
         super().__init__()
         self.input = json.loads(options['secrets']['prompt'])
 
+    def consume(self, spec):
+        """#9725: the fake has no result PVC; a builder still needs a reader."""
+        return {'changed': False}
+
     def create(self, spec):
         job = super().create(spec)
         data = self.input
