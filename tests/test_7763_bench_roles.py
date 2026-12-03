@@ -87,10 +87,13 @@ class TestBenchRoles(PgTestCase):
         try:
             for name in names:
                 self.db.execute('CREATE ROLE "%s"' % name)
-            for name in (dead, dependent):
-                self.db.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (name, marker))
+            self.db.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (dead, marker))
             self.db.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (live, bench.owner_marker()))
+            # #9705 : le GRANT précède le marqueur de propriétaire mort. Sinon
+            # une purge concurrente (`_bench_roles`, sans `only`) voit
+            # `dependent` mort sans dépendance et le supprime entre les deux.
             self.db.execute('GRANT USAGE ON SCHEMA "%s" TO "%s"' % (self.schema, dependent))
+            self.db.execute('COMMENT ON ROLE "%s" IS \'%s\'' % (dependent, marker))
             result = bench.purge_test_roles(self.db, only=set(names))
             self.assertEqual(result.dropped, (dead,))
             self.assertIn((live, 'owner alive'), result.kept)
