@@ -304,7 +304,7 @@ class Hosts(interface.HostResources):
             " ORDER BY sampled_at DESC, id DESC LIMIT %s", (host, int(limit)))
         return [_reading(row) for row in reversed(rows)]
 
-    def current(self, host) -> list[dict]:
+    def current(self, host, *, now=None) -> list[dict]:
         # #2851 : les colonnes coûteuses (`ameesh_host_gate_state`) ne sont
         # calculées que pour le dernier relevé de chaque hôte.
         # #3631 : la liste des hôtes est un parcours de l'index (`host`, …)
@@ -315,7 +315,11 @@ class Hosts(interface.HostResources):
         # `SELECT DISTINCT host` restait un parcours parallèle de tout le tas
         # (2,5 s à vide, 10 s sous charge). Le parcours récursif lit une entrée
         # d'index par hôte (`host` est NOT NULL).
-        params: list[Any] = []
+        # #9712 : le relevé courant se lit à ou avant `now` quand l'appelant
+        # juge un instant (évaluation historique) ; un relevé postérieur ne
+        # devient jamais le courant, et un hôte qui n'en a aucun avant `now`
+        # est absent.
+        params: list[Any] = [now]
         where = ""
         if host:
             where = " WHERE b.host = %s"
@@ -331,6 +335,7 @@ class Hosts(interface.HostResources):
             " CROSS JOIN LATERAL ("
             "  SELECT " + READING_COLUMNS + " FROM host_resources h"
             "   WHERE h.host = b.host"
+            "     AND h.sampled_at <= coalesce(to_timestamp(%s::float8), now())"
             "   ORDER BY h.sampled_at DESC, h.id DESC LIMIT 1) r"
             + where + " ORDER BY r.host",
             tuple(params))
@@ -349,6 +354,9 @@ class Hosts(interface.HostResources):
         # #9710 : la fenêtre se ferme à l'instant que l'appelant juge quand il
         # le donne — fraîcheur et couverture des alertes se lisent alors au
         # même `now`, sans dépendre de l'écart avec l'horloge de la base.
+        # #9712 : elle se ferme AUSSI en haut à cet instant ; un relevé
+        # postérieur (horloge de la base en avance, insertion pendant le
+        # calcul, évaluation historique) ne fausse ni le pic ni la moyenne.
         rows = self.db.query(
             """
             SELECT count(*)::int AS samples,
@@ -362,7 +370,8 @@ class Hosts(interface.HostResources):
              WHERE host = %s
                AND sampled_at >= coalesce(to_timestamp(%s::float8), now())
                                   - make_interval(secs => %s)
-            """, (host, now, float(since_s)))
+               AND sampled_at <= coalesce(to_timestamp(%s::float8), now())
+            """, (host, now, float(since_s), now))
         return rows[0] if rows else {"samples": 0}
 
     def since(self, host, since_s) -> list[dict]:

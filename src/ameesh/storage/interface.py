@@ -6487,9 +6487,11 @@ class HostResources(Domain):
         """Les `limit` derniers relevés de l'hôte, du plus ancien au plus récent."""
 
     @abc.abstractmethod
-    def current(self, host: str | None) -> list[dict]:
+    def current(self, host: str | None, *, now: float | None = None) -> list[dict]:
         """Le dernier relevé de CHAQUE hôte connu (celui de `host` seulement
-        s'il est donné), trié par nom d'hôte."""
+        s'il est donné), trié par nom d'hôte. #9712 : à ou avant `now` (epoch ;
+        l'heure de la base par défaut) — un relevé postérieur à l'instant jugé
+        n'est jamais courant, et un hôte sans relevé avant `now` est absent."""
 
     @abc.abstractmethod
     def runners(self, host: str, since_s: float) -> list[dict]:
@@ -6538,10 +6540,11 @@ class HostResources(Domain):
     @abc.abstractmethod
     def usage(self, host: str, since_s: float, *, now: float | None = None) -> dict:
         """L94 : l'utilisation de l'hôte sur les `since_s` dernières secondes
-        qui finissent à `now` (epoch ; l'heure de la base par défaut) :
-        `samples`, `first_ts`, `last_ts`, `max_load_per_cpu`,
-        `avg_load_per_cpu` (charge 1 min / CPU ; None sans mesure),
-        `max_turns`, `avg_turns` (tours en cours)."""
+        qui finissent à `now` (epoch ; l'heure de la base par défaut), bornes
+        incluses — un relevé postérieur à `now` n'entre ni dans `samples` ni
+        dans les agrégats : `samples`, `first_ts`, `last_ts`,
+        `max_load_per_cpu`, `avg_load_per_cpu` (charge 1 min / CPU ; None sans
+        mesure), `max_turns`, `avg_turns` (tours en cours)."""
 
 
 class TurnResources(Domain):

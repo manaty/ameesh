@@ -1637,12 +1637,13 @@ def orchestrator_briefs(alert: dict, listing: list, lot_titles: dict | None = No
 # host_underused
 # --------------------------------------------------------------------------
 
-def host_verdicts(db, canons) -> dict:
+def host_verdicts(db, canons, *, now=None) -> dict:
     """{hôte: (dernier relevé, verdict de pression)}, aux limites physiques
-    des fiches Host de tous les canons."""
+    des fiches Host de tous les canons. #9712 : le relevé est celui à ou avant
+    `now` (l'instant jugé) ; un relevé postérieur ne pèse pas sur le verdict."""
     from . import resources as resources_mod
     verdicts = {}
-    for reading in storage.of(db).hosts.current(None):
+    for reading in storage.of(db).hosts.current(None, now=now):
         try:
             # #2825 N4 : le défaut de CET hôte vient de son relevé, pas du
             # processus qui interroge la flotte.
@@ -1678,7 +1679,7 @@ def host_underused(cfg, db, listing: list, now: float, *,
         except Exception:
             canons = []
     if verdicts is None:
-        verdicts = host_verdicts(db, canons)
+        verdicts = host_verdicts(db, canons, now=now)
     out = []
     for host, (reading, verdict) in sorted(verdicts.items()):
         if verdict["blocked"]:
@@ -1892,7 +1893,7 @@ def alerts(cfg, db, listing: list, now: float | None = None, *,
     try:
         # #2851 : un seul relevé d'hôtes pour les deux alertes (la lecture
         # `current` était payée deux fois par passe).
-        verdicts = host_verdicts(db, canons)
+        verdicts = host_verdicts(db, canons, now=now)
         pressured = pressured_hosts(verdicts, now)
     except Exception:
         verdicts, pressured = {}, {}

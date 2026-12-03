@@ -128,7 +128,9 @@ class TableTest(unittest.TestCase):
         # turn_costs.insert (palier de service effectif, pour les vues budget) ;
         # contrat 1.18 : #8552 admet host_lifecycle.return_probe (fenêtre de
         # sonde d'un retour lue par le runner médié) ; contrat 1.19 : #8552
-        # admet mailbox.unread_probe (lecture exacte du nonce, sans page).
+        # admet mailbox.unread_probe (lecture exacte du nonce, sans page) ;
+        # contrat 1.20 : #9712 ajoute now facultatif à hosts.current (relevé
+        # courant à ou avant l'instant jugé).
         self.assertEqual(len(self.c.operations), 78)
         self.assertEqual(sum(o.write for o in ops), 44)
         self.assertEqual(sum(not o.write for o in ops), 34)
@@ -140,7 +142,7 @@ class TableTest(unittest.TestCase):
                           "mailbox.unread_human_page", "mailbox.unread_priority",
                           "mailbox.unread_probe",
                           "threads.index", "threads.recount"])
-        self.assertEqual(self.c.version, "1.19.0")
+        self.assertEqual(self.c.version, "1.20.0")
         self.assertEqual([o.name for o in ops if o.transport == "events"], ["wakeups.subscribe"])
         self.assertEqual(self.c.prefix, C.PREFIX)
 

@@ -29,7 +29,8 @@ remise du réveil programmé (#8235, version `1.16.0`, compatible : voir
 fenêtre de sonde d'un retour lisible par le runner médié (#8552, version
 `1.18.0`, compatible : voir « Contrat 1.18 »), puis par la lecture exacte du
 courrier de sonde (#8552, version `1.19.0`, compatible : voir
-« Contrat 1.19 »).
+« Contrat 1.19 »), puis par le relevé courant daté de l'instant jugé (#9712,
+version `1.20.0`, compatible : voir « Contrat 1.20 »).
 Étude et décision : `docs/design/etudes/executeur-mediee.md`,
 `docs/design/decisions/00xx-executeur-mediee.md`.
 
@@ -1211,3 +1212,21 @@ d'opération ; `mailbox.unread_priority` reste la lecture de repli.
 Déploiement : serveur d'abord. Un ancien serveur refuse l'opération
 (`op_not_allowed`, `NotSupportedRemotely`) : le client retombe sur la page
 active filtrée, comme avant 1.19. Un ancien client ne l'appelle pas.
+
+### Contrat 1.20 : relevé courant daté de l'instant jugé (#9712)
+
+`hosts.current` rendait le dernier relevé de chaque hôte sans borne haute :
+lors d'une évaluation historique, ou avec une horloge de base en avance, un
+relevé postérieur à l'instant jugé devenait le relevé courant. `host_verdicts`
+en tirait le verdict de pression et `host_underused` le croyait frais : un
+relevé futur sous pression écartait un hôte réellement à vide, un relevé futur
+relâché effaçait une pression réelle.
+
+Le contrat 1.20 ajoute `now` facultatif (keyword, epoch ; l'heure de la base
+par défaut) à `hosts.current` : le relevé courant est le dernier à ou avant
+`now`, un relevé exactement à `now` reste courant, et un hôte sans relevé
+avant `now` est absent. Aucun autre changement d'opération.
+
+Déploiement : serveur d'abord par prudence. Un ancien serveur refuse `now`
+(`bad_args`) ; les appelants médiés existants ne le passent pas, et le défaut
+garde le comportement d'avant (borne à l'heure de la base).
