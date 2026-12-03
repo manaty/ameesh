@@ -354,7 +354,16 @@ class KubernetesJobProvider(JobProvider):
                           'ttlSecondsAfterFinished': spec.ttl_seconds_after_finished,
                           'template': {'metadata': {'labels': identity.labels}, 'spec': {
                               'restartPolicy': 'Never', 'automountServiceAccountToken': False,
-                              'securityContext': {'seccompProfile': {'type': 'RuntimeDefault'}},
+                              # The init container runs as the image user and
+                              # creates the writable copy; the emptyDir root is
+                              # root-owned by default, so the pod pins appuser
+                              # (uid/gid 1000) and gives the volume a matching
+                              # fsGroup. Without it mkdir fails EACCES (#9716,
+                              # review cx2).
+                              'securityContext': {
+                                  'seccompProfile': {'type': 'RuntimeDefault'},
+                                  'runAsUser': 1000, 'runAsGroup': 1000,
+                                  'fsGroup': 1000},
                               'initContainers': [turn_copy],
                               'containers': [container], 'volumes': [
                                   {'name': 'turn-secret', 'secret': {'secretName': identity.name,

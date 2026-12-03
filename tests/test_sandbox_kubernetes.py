@@ -241,6 +241,11 @@ class KubernetesTest(unittest.TestCase):
         self.assertEqual(turn_mount['subPath'], 'turn')
         turn_volume = [v for v in pod['volumes'] if v['name'] == 'turn'][0]
         self.assertEqual(turn_volume['emptyDir'], {'medium': 'Memory'})
+        # The init container is non-root; the emptyDir must be writable by its
+        # uid/gid, hence the pinned identity and fsGroup (#9716, review cx2).
+        self.assertEqual(pod['securityContext']['runAsUser'], 1000)
+        self.assertEqual(pod['securityContext']['runAsGroup'], 1000)
+        self.assertEqual(pod['securityContext']['fsGroup'], 1000)
         # The copy is 0600 in a 0700 directory, owned by the container user.
         command = init['command']
         self.assertEqual(command[:2], ['/bin/sh', '-c'])
