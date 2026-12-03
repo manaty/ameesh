@@ -117,6 +117,7 @@ ARGS = {  # op: (args, kwargs, résultat)
  "hosts.record": ([READING], {}, dict(READING_ROW)),
  "hosts.latest": ([HOST], {}, dict(READING_ROW)),
  "hosts.current": ([HOST], {}, [dict(READING_ROW)]),
+ "hosts.roster": ([], {}, {"sessions": [], "enrolled": [], "latest": [], "minimum_version": None}),
  "hosts.turns_in_progress": ([HOST], {}, 1),
  "host_lifecycle.claims_open": ([HOST, AG], {}, True),
  "host_lifecycle.return_probe": ([HOST], {}, AG),

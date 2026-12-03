@@ -1729,7 +1729,7 @@ def guard_restart(path: str | None = None, *, now: float | None = None) -> dict 
 
 
 def collect(cfg, db: Db, *, now: float | None = None, policy=None,
-            gate: dict | None = None, runtime=None) -> dict:
+            gate: dict | None = None, runtime=None, presence_process_id=None) -> dict:
     """Relève l'hôte de cet exécuteur et publie le relevé ; rend le relevé.
 
     Le nombre de tours en cours vient de la base (agents de l'hôte au bail
@@ -1768,6 +1768,17 @@ def collect(cfg, db: Db, *, now: float | None = None, policy=None,
     # #2022: zombies and processes, of the host and of this runner
     reading.update(processes())
     reading["runner_id"] = getattr(cfg, "runner_id", None) or getattr(cfg, "runner", None) or None
+    from . import process_identity
+    reading["ameesh_version"] = process_identity.VERSION
+    reading["ameesh_commit"] = process_identity.COMMIT
+    reading["presence_process_id"] = presence_process_id or process_identity.PROCESS_ID
+    try:
+        interval = float(getattr(cfg, "resource_interval", 60.0) or 60.0)
+    except (TypeError, ValueError):
+        interval = 60.0
+    if not math.isfinite(interval):
+        interval = 60.0
+    reading["presence_ttl_s"] = max(180.0, 3.0 * interval)
     storage.of(db).hosts.record(reading)
     return reading
 

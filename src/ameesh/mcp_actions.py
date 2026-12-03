@@ -165,7 +165,7 @@ def handle(gate, message):
         from . import version as ameesh_version
         return ok({"protocolVersion": version if isinstance(version, str) else PROTOCOL,
                    "capabilities": {"tools": {"listChanged": False}},
-                   "serverInfo": {"name": SERVER, "version": ameesh_version()}})
+                   "serverInfo": {"name": getattr(gate, "server_name", SERVER), "version": ameesh_version()}})
     if method == "ping":
         return ok({})
     if method == "tools/list":

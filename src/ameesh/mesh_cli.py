@@ -710,6 +710,9 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
 
     holds = host_holds.live(db)
     latest_by_host = {row["host"]: row for row in res.current(db)}
+    host_store = storage.of(db).hosts
+    sessions = {row["host"]: row for row in host_store.presence_sessions()}
+    minimum_version = host_store.minimum_version()
     from . import host_idle
     # #4148: show the durable release state next to the read-only footprint.
     controls = {row["host"]: row for row in storage.of(db).host_lifecycle.listing()}
@@ -722,7 +725,8 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
     # worktrees suivis)
     hk = storage.of(db).housekeeping
     measure_by_host = {row["host"]: row for row in hk.last_measure(None)}
-    names = set(latest_by_host) | set(measure_by_host) | set(holds)
+    names = (set(latest_by_host) | set(measure_by_host) | set(holds) | set(sessions)
+             | {row["host"] for row in host_store.enrolled_hosts()})
     for canon in canons:
         names |= {h.title for h in canon.hosts}
     if only:
@@ -777,6 +781,8 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
             "hold": holds.get(name),
             "canon_states": canon_states.get(name, []),
             "leases": leases if only else None,
+            "presence": sessions.get(name),
+            "minimum_version": minimum_version,
         })
     return parts
 
@@ -784,15 +790,30 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
 def _host_json(part: dict) -> dict:
     """One `ameesh-host/1` object (`hosts --json`, `GET /api/v1/hosts`)."""
     from . import resources as res
+    from . import host_roster
     host, physical, latest = part["host"], part["physical"], part["latest"]
     limits = physical["limits"]
     measurement = res.measure(latest, limits.get("lend")) if latest is not None else None
     if measurement is not None:
         measurement.update(part.get("footprint") or {})
+    presence = part.get("presence") or {}
+    last_sample = (latest or {}).get("sampled_ts") or 0
+    last_session = presence.get("last_seen_ts") or 0
+    identity = latest if last_sample > last_session else presence
+    identity = identity or {}
     return {
         "schema": "ameesh-host/1",
         "host": part["name"],
         "responsible": host.responsible if host is not None else None,
+        "online": bool(presence.get("online")) or (latest is not None and not part.get("stale", True)),
+        "connected_since_ts": presence.get("connected_since_ts"),
+        "last_seen_ts": max(last_sample, last_session) or None,
+        "ameesh_version": identity.get("ameesh_version"),
+        "ameesh_commit": identity.get("ameesh_commit"),
+        "active_sessions": presence.get("active_sessions") or [],
+        "minimum_version": part.get("minimum_version"),
+        "version_behind": host_roster.host_behind(presence, identity.get("ameesh_version"),
+                                                 part.get("minimum_version")),
         "limits": limits,
         # #2814 : le périmètre d'admission, à côté des seuils qu'il gouverne
         "pressure_scope": limits.get("pressure_scope"),
@@ -830,6 +851,9 @@ def _host_json(part: dict) -> dict:
 
 def host_views(cfg: Config, db, host: str | None = None, history: int = 10) -> list[dict]:
     """The `ameesh-host/1` objects of `ameesh hosts --json` (L84)."""
+    if storage.is_remote(db):
+        from . import host_roster
+        return host_roster.remote_views(cfg, db, host)
     from . import canon as canon_mod
     canons = canon_mod.load_configured(cfg)
     return [_host_json(part) for part in _host_parts(cfg, db, canons, host, history)]
@@ -866,6 +890,24 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
         return 2
     db = _open(cfg)
     try:
+        if storage.is_remote(db):
+            if getattr(args, "report", False) or getattr(args, "fleet", False):
+                print("ameesh hosts: resource reports are unavailable on a mediated session", file=sys.stderr)
+                return 2
+            for row in host_views(cfg, db, args.host, args.history):
+                if args.json:
+                    print(json.dumps(row, ensure_ascii=False, sort_keys=True))
+                else:
+                    now = time.time()
+                    print("%s — %s; %s; connected since %s; last seen %s; version %s; commit %s; minimum %s; behind %s" % (
+                        row["host"], row["responsible"] or "unknown member",
+                        "online" if row["online"] else "offline",
+                        _fmt_age(now - row["connected_since_ts"]) if row["connected_since_ts"] else "—",
+                        _fmt_age(now - row["last_seen_ts"]) if row["last_seen_ts"] else "—",
+                        row["ameesh_version"] or "unknown",
+                        row["ameesh_commit"] or "unknown", row["minimum_version"] or "unset",
+                        "unknown" if row["version_behind"] is None else str(row["version_behind"]).lower()))
+            return 0
         # L42 (0031) : les fiches Host de tous les canons configurés (le canon
         # par défaut d'abord)
         canons = canon_mod.load_configured(cfg)
@@ -893,13 +935,23 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
                 else "host without a Host card" if host is None else "responsible unknown"
             if latest is None:
                 print("%s — %s; no published measurement" % (name, resp))
+            else:
+                age = _fmt_age(now - float(latest.get("sampled_ts") or now))
+                print("%s — %s; measured %s" % (name, resp, age))
+            roster = _host_json(part)
+            print("  presence: %s; connected since %s; last seen %s; version %s; commit %s; minimum %s; behind %s" % (
+                "online" if roster["online"] else "offline",
+                _fmt_age(now - roster["connected_since_ts"]) if roster["connected_since_ts"] else "—",
+                _fmt_age(now - roster["last_seen_ts"]) if roster["last_seen_ts"] else "—",
+                roster["ameesh_version"] or "unknown", roster["ameesh_commit"] or "unknown",
+                roster["minimum_version"] or "unset",
+                "unknown" if roster["version_behind"] is None else str(roster["version_behind"]).lower()))
+            if latest is None:
                 _print_hold(part["hold"])
                 _print_host_gate(part, now)
                 _print_host_fiches(fiches, physical, admissions, many=many)
                 _print_host_menage(menage)
                 continue
-            age = _fmt_age(now - float(latest.get("sampled_ts") or now))
-            print("%s — %s; measured %s" % (name, resp, age))
             if part.get("footprint"):
                 from . import host_idle
                 print("  " + host_idle.line(part["footprint"]))
@@ -1149,7 +1201,8 @@ def _host_publish(cfg: Config, args) -> int:
             print("%s: not published, runner %s already publishes this host"
                   % (cfg.host, runner))
             return 0
-        reading = res.collect(dataclasses.replace(cfg, runner_id="publish@%s" % cfg.host), db)
+        reading = res.collect(dataclasses.replace(cfg, runner_id="publish@%s" % cfg.host), db,
+                              presence_process_id="publish@%s" % cfg.host)
     finally:
         db.close()
     if args.json:

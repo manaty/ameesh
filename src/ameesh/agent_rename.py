@@ -227,6 +227,8 @@ NOT_AGENTS = {
 #: Colonnes génériques retenues par `IDENTITY_COLUMNS` qui ne portent jamais
 #: de nom d'agent, avec leur raison : un renommage ne les déplace pas.
 IGNORED = {
+    # #9738: the version policy records a human coordinator, never an agent.
+    "host_version_policy.updated_by",
     # #4148 (0507): a scanner lock token "<actor>:<host>", not an agent name;
     # it expires within the scan, a rename never needs to move it.
     "host_release_locks.owner",

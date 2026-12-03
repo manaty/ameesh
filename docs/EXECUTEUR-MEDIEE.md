@@ -30,7 +30,16 @@ fenêtre de sonde d'un retour lisible par le runner médié (#8552, version
 `1.18.0`, compatible : voir « Contrat 1.18 »), puis par la lecture exacte du
 courrier de sonde (#8552, version `1.19.0`, compatible : voir
 « Contrat 1.19 »), puis par le relevé courant daté de l'instant jugé (#9712,
-version `1.20.0`, compatible : voir « Contrat 1.20 »).
+version `1.21.0`, compatible : voir « Contrat 1.21 »).
+
+### Contrat 1.21 — roster d'hôtes
+
+`hosts.roster` est une lecture de métadonnées du mesh accessible par un jeton
+de session : hôtes enrôlés, sessions de présence, dernière identité publiée
+et minimum configuré. Elle ne donne ni métriques système ni clé d'appareil.
+Le client complète les responsables depuis ses canons configurés. La CLI et
+le serveur MCP utilisent cette opération en session médiée ; les rapports
+de ressources détaillés restent hors de cette surface.
 Étude et décision : `docs/design/etudes/executeur-mediee.md`,
 `docs/design/decisions/00xx-executeur-mediee.md`.
 

@@ -63,7 +63,8 @@ READING_COLUMNS = (
     # L159f (0069): host gate the executor obeys
     "ameesh_host_gate_state(host, gate_state) AS gate_state, gate_seq, gate_reason, "
     # #2022 (0455): processes and zombies, of the host and of the runner
-    "procs_total, procs_zombie, runner_id, runner_procs, runner_zombies"
+    "procs_total, procs_zombie, runner_id, runner_procs, runner_zombies, "
+    "ameesh_version, ameesh_commit"
 )
 
 #: L159d (and #246, L159f) columns written by `record`, in this order
@@ -74,6 +75,7 @@ MEASURE_COLUMNS = (
     "lendable_cpu", "lendable_memory_bytes", "lendable_disk_bytes",
     "btrfs_unallocated_bytes", "btrfs_metadata_headroom_bytes",
     "gate_state", "gate_seq", "gate_reason",
+    "ameesh_version", "ameesh_commit",
     "procs_total", "procs_zombie", "runner_id", "runner_procs", "runner_zombies",
 )
 
@@ -232,6 +234,59 @@ class Hosts(interface.HostResources):
         # #3631 : la tranche est écrite dans la MÊME transaction que le relevé
         # — elle ne peut pas manquer à un relevé publié, ni exister sans lui.
         sample = rows[0]
+        process_id = reading.get("presence_process_id")
+        if process_id:
+            # First lock only this host's rows; record() holds its gate lock.
+            self.db.execute(
+                "UPDATE host_sessions SET disconnected_at = last_seen_at "
+                "WHERE host = %s AND disconnected_at IS NULL AND expires_at < now()",
+                (reading.get("host") or "",))
+            # A change in the reported build starts a new session so the old
+            # identity remains attached to the interval in which it was seen.
+            self.db.execute(
+                "UPDATE host_sessions SET disconnected_at = last_seen_at "
+                "WHERE host = %s AND process_id = %s AND disconnected_at IS NULL "
+                "AND (ameesh_version IS DISTINCT FROM %s OR ameesh_commit IS DISTINCT FROM %s)",
+                (reading.get("host") or "", process_id, reading.get("ameesh_version"),
+                 reading.get("ameesh_commit")))
+            self.db.execute(
+                "INSERT INTO host_sessions (host, process_id, runner_id, connected_at, "
+                "last_seen_at, expires_at, ameesh_version, ameesh_commit) "
+                "VALUES (%s, %s, %s, now(), now(), now() + make_interval(secs => %s), %s, %s) "
+                "ON CONFLICT (host, process_id) WHERE disconnected_at IS NULL DO UPDATE "
+                "SET last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at, "
+                "alerted_minimum = CASE WHEN host_sessions.ameesh_version IS DISTINCT FROM "
+                "excluded.ameesh_version THEN NULL ELSE host_sessions.alerted_minimum END, "
+                "ameesh_version = excluded.ameesh_version, ameesh_commit = excluded.ameesh_commit",
+                (reading.get("host") or "", process_id, reading.get("runner_id"),
+                 float(reading.get("presence_ttl_s") or 180),
+                 reading.get("ameesh_version"), reading.get("ameesh_commit")))
+            from ... import host_roster
+            policy = self.minimum_version()
+            if host_roster.is_behind(reading.get("ameesh_version"), policy) is True:
+                changed = self.db.query(
+                    "INSERT INTO host_version_alerts (host, ameesh_version, minimum_version) "
+                    "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING host",
+                    (reading.get("host") or "", reading.get("ameesh_version"), policy))
+                if changed:
+                    self.db.execute(
+                        "INSERT INTO ameesh_events (type, object, data) "
+                        "VALUES ('host.version_behind', %s, %s::jsonb)",
+                        ("host:" + (reading.get("host") or ""),
+                         json.dumps({"version": reading.get("ameesh_version"),
+                                     "minimum_version": policy})))
+            # Clean other hosts only after locking our own rows. SKIP LOCKED
+            # avoids a cross-host lock cycle between concurrent publishers.
+            self.db.execute(
+                "UPDATE host_sessions SET disconnected_at = last_seen_at "
+                "WHERE id IN (SELECT id FROM host_sessions "
+                "WHERE disconnected_at IS NULL AND expires_at < now() "
+                "ORDER BY expires_at, id FOR UPDATE SKIP LOCKED LIMIT 100)", ())
+        # Amortize retention work; never delete active or recently closed sessions.
+        self.db.execute(
+            "DELETE FROM host_sessions WHERE id IN (SELECT id FROM host_sessions "
+            "WHERE disconnected_at < now() - interval '30 days' "
+            "ORDER BY disconnected_at, id FOR UPDATE SKIP LOCKED LIMIT 100)", ())
         sampled_ts = float(sample.get("sampled_ts") or 0.0)
         slot_start = math.floor(sampled_ts / SLOT_S) * SLOT_S
         free_mem = _free_mem(reading)
@@ -291,6 +346,44 @@ class Hosts(interface.HostResources):
             "DELETE FROM host_presence"
             " WHERE bucket_start < now() - interval '7 days'", ())
         return _reading(sample)
+
+    def presence_sessions(self):
+        """Last session and live aggregate per host, using database time."""
+        return self.db.query(
+            "SELECT DISTINCT ON (host) host, runner_id, ameesh_version, ameesh_commit, "
+            "extract(epoch from last_seen_at)::float8 AS last_seen_ts, "
+            "extract(epoch from coalesce(disconnected_at, "
+            "CASE WHEN expires_at < now() THEN last_seen_at END))::float8 AS disconnected_ts, "
+            "bool_or(disconnected_at IS NULL AND expires_at >= now()) OVER (PARTITION BY host) AS online, "
+            "jsonb_agg(jsonb_build_object('runner_id', runner_id, 'version', ameesh_version, "
+            "'commit', ameesh_commit)) FILTER (WHERE disconnected_at IS NULL AND expires_at >= now()) "
+            "OVER (PARTITION BY host) AS active_sessions, "
+            "extract(epoch from min(connected_at) FILTER (WHERE disconnected_at IS NULL "
+            "AND expires_at >= now()) OVER (PARTITION BY host))::float8 AS connected_since_ts "
+            "FROM host_sessions ORDER BY host, last_seen_at DESC, id DESC", ())
+
+    def minimum_version(self):
+        rows = self.db.query("SELECT minimum_version FROM host_version_policy WHERE singleton", ())
+        return rows[0]["minimum_version"] if rows else None
+
+    def set_minimum_version(self, value, actor):
+        self.db.execute(
+            "INSERT INTO host_version_policy (singleton, minimum_version, updated_by) "
+            "VALUES (true, %s, %s) ON CONFLICT (singleton) DO UPDATE "
+            "SET minimum_version = excluded.minimum_version, updated_by = excluded.updated_by, "
+            "updated_at = now()", (value, actor))
+
+    def enrolled_hosts(self):
+        return self.db.query("SELECT DISTINCT host FROM executors WHERE revoked_at IS NULL", ())
+
+    def roster(self):
+        return {"sessions": self.presence_sessions(), "enrolled": self.enrolled_hosts(),
+                "minimum_version": self.minimum_version(),
+                "latest": self.db.query(
+                    "SELECT DISTINCT ON (host) host, ameesh_version, ameesh_commit, "
+                    "extract(epoch from sampled_at)::float8 AS sampled_ts, "
+                    "sampled_at >= now() - interval '180 seconds' AS fresh "
+                    "FROM host_resources ORDER BY host, sampled_at DESC, id DESC", ())}
 
     def latest(self, host) -> dict | None:
         rows = self.db.query(

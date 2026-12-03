@@ -232,6 +232,36 @@ def cmd_list(cfg: Config, db, args) -> int:
     return 0
 
 
+def cmd_minimum_version(cfg: Config, db, args) -> int:
+    """Set the shared roster policy as a human mesh coordinator."""
+    from . import host_roster, storage
+    why = agent_session(cfg, db)
+    if why:
+        raise Refused("refusé : %s" % why)
+    canons = canon_mod.load_configured(cfg)
+    if not args.by.startswith("human:"):
+        raise Refused("--by human:<id> requis")
+    authorized = False
+    for canon in canons:
+        resolved = canon.resolve_human(args.by)
+        if not resolved:
+            continue
+        ident = resolved.split(":", 1)[1]
+        member = next((m for m in canon.members if m.title == ident), None)
+        roles = {str(role).strip().lower() for role in (member.roles or [])} if member else set()
+        if roles & COORDINATOR_ROLES:
+            authorized = True
+            break
+    if not authorized:
+        raise Refused("%s n'est pas coordinateur du mesh" % args.by)
+    value = None if args.version == "none" else args.version
+    if value is not None and host_roster.version_tuple(value) is None:
+        raise ValueError("version attendue : MAJOR.MINOR.PATCH ou none")
+    storage.of(db).hosts.set_minimum_version(value, args.by)
+    print("minimum version: %s" % (value or "unset"))
+    return 0
+
+
 def cmd_release_check(cfg: Config, db, args) -> int:
     """#7874 : aucun lot d'agent placé sur l'hôte cible ne doit de geste à son auteur (#9696)."""
     from . import host_release, storage
@@ -508,6 +538,9 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--json", action="store_true")
     ls = sub.add_parser("list", help="exécuteurs enrôlés")
     ls.add_argument("--json", action="store_true")
+    mv = sub.add_parser("minimum-version", help="définir le minimum de version du mesh")
+    mv.add_argument("version", help="MAJOR.MINOR.PATCH, ou none pour supprimer le minimum")
+    mv.add_argument("--by", required=True, help="human:<id> coordinateur")
     s = sub.add_parser("show", help="un hôte")
     s.add_argument("host")
     s.add_argument("--json", action="store_true")
@@ -566,7 +599,8 @@ def main(argv: list[str] | None = None) -> int:
     db = db_mod.open_db(cfg)
     try:
         handler = {"enroll": cmd_enroll, "revoke": cmd_revoke, "list": cmd_list,
-                   "show": cmd_show, "release-check": cmd_release_check}[args.command]
+                   "show": cmd_show, "release-check": cmd_release_check,
+                   "minimum-version": cmd_minimum_version}[args.command]
         return handler(cfg, db, args)
     except Refused as exc:
         print("erreur : %s" % exc, file=sys.stderr)

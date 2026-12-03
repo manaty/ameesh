@@ -171,8 +171,9 @@ class PublishTest(unittest.TestCase):
         db = mock.Mock()
         seen = {}
 
-        def collect(c, d):
+        def collect(c, d, *, presence_process_id):
             seen["runner_id"], seen["db"] = c.runner_id, d
+            seen["presence_process_id"] = presence_process_id
             return {"disk_free_bytes": 50 * GIB, "procs_zombie": 99}
 
         out = io.StringIO()
@@ -180,7 +181,8 @@ class PublishTest(unittest.TestCase):
                 mock.patch.object(resources, "collect", side_effect=collect), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(mesh_cli.cmd_hosts(cfg, self.args()), 0)
-        self.assertEqual(seen, {"runner_id": "publish@ameesh-ci-3", "db": db})
+        self.assertEqual(seen, {"runner_id": "publish@ameesh-ci-3", "db": db,
+                                "presence_process_id": "publish@ameesh-ci-3"})
         self.assertIn("ameesh-ci-3: reading published (disk 50.0 GiB free, 99 zombies)",
                       out.getvalue())
         db.close.assert_called_once()
