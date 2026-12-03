@@ -35,11 +35,11 @@ class GanttTest(unittest.TestCase):
         self.assertEqual(result["dependencies"], [{"work_item_id": 1, "blocker_id": 2,
                           "project_ids": ["c/a"], "blocker_project_ids": ["c/b"]}])
 
-from .test_9654_roadmap_project_links import ProjectLinksTest
+from . import test_9654_roadmap_project_links as project_links_tests
 from ameesh import roadmap_project_links as links
 
 
-class GanttPostgresTest(ProjectLinksTest):
+class GanttPostgresTest(project_links_tests.ProjectLinksTest):
     def test_snapshot_with_cross_project_edge(self):
         self.db.execute("UPDATE roadmap_projects SET definition = "
                         "'{\"title\":\"A\",\"responsible\":\"human:alex\"}'::jsonb")
@@ -55,11 +55,11 @@ class GanttPostgresTest(ProjectLinksTest):
         self.assertEqual(view["dependencies"][0]["blocker_id"], second)
         self.assertEqual(view["dependencies"][0]["blocker_project_ids"], ["acme/inspection"])
 
-from .test_9657_roadmap_project_lifecycle import ProjectLifecycleTest
+from . import test_9657_roadmap_project_lifecycle as lifecycle_tests
 from ameesh import roadmap_project_lifecycle as lifecycle
 
 
-class DelegatedDatePostgresTest(ProjectLifecycleTest):
+class DelegatedDatePostgresTest(lifecycle_tests.ProjectLifecycleTest):
     def test_delegate_only_accepts_or_revises_date(self):
         self.db.execute("UPDATE roadmap_projects SET definition = definition || "
                         "'{\"delegates\":{\"dates\":[\"human:cto\"]}}'::jsonb WHERE id=%s",
@@ -101,7 +101,7 @@ class DelegationCanonTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             roadmap_projects._definition(Canon(), SimpleNamespace(data=data), Counter({"a": 1}))
 
-class LinkAuthorityPostgresTest(ProjectLinksTest):
+class LinkAuthorityPostgresTest(project_links_tests.ProjectLinksTest):
     def test_agent_proposes_human_verifies_and_unauthorized_is_denied(self):
         lot = self.lot("One")
         with self.assertRaises(links.LinkError):
@@ -115,10 +115,10 @@ class LinkAuthorityPostgresTest(ProjectLinksTest):
         self.assertEqual(verified["verification"], "verified")
         self.assertEqual(links.project_work(self.db, "acme/routing")["lots"][0]["paths"][0]["verification"], "verified")
 
-from .test_6881_bureau_role_limite import BureauRoleLimiteTest
+from . import test_6881_bureau_role_limite as limited_login_tests
 
 
-class LimitedLinkPostgresTest(BureauRoleLimiteTest):
+class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
     def test_bound_limited_agent_cannot_forge_human_or_verify(self):
         from ameesh import db as db_mod
         role = db_mod.quote_ident(self.login)
