@@ -7,10 +7,13 @@ durait jusqu'à 3 h 50 et retenait tout le rollup de fusion (`fire.ready_pr` et
 `packet_automerge` attendent tous les checks). Ce job est désormais **court**
 (L63/L66, sans base, 20 min au plus) et la suite complète vit dans
 `.github/workflows/macos.yml` : nocturne sur main, à la main, et à la demande
-par l'étiquette `ci-macos` sur une PR. Ce workflow utilise
-`pull_request_target` pour ne pas entrer dans le workflow de gel `tests.yml`
-(où `labeled` est déjà le déclencheur du check requis) ni dans le rollup de la
-PR.
+par l'étiquette `ci-macos` sur une PR. Ce workflow utilise `pull_request` et
+non `pull_request_target` (#9706) : depuis le 2 décembre 2026, GitHub refuse
+par défaut `pull_request_target` sur un dépôt public — le run échoue en
+`startup_failure`, zéro job, sans log. Le workflow n'a ni secret ni jeton
+d'écriture et ne travaille que sur une tête du dépôt ; `pull_request` lui
+donne le jeton en lecture seule et laisse le workflow de gel `tests.yml`
+maître de son check requis (où `labeled` est déjà le déclencheur).
 
 macOS n'a pas de conteneurs de service : la base est installée et démarrée
 dans une étape, jamais par `services:`.
@@ -123,15 +126,17 @@ class MacosFullSuiteWorkflowTest(unittest.TestCase):
 
     def test_it_runs_by_hand_and_on_the_ci_macos_label(self):
         self.assertRegex(self.text, r"(?m)^  workflow_dispatch:\n")
-        self.assertRegex(self.text, r"(?m)^  pull_request_target:\n")
+        self.assertRegex(self.text, r"(?m)^  pull_request:\n")
         self.assertIn("types: [labeled]", self.text)
         self.assertIn("github.event.label.name == 'ci-macos'", self.job)
 
-    def test_the_macos_workflow_is_not_the_freeze_workflow(self):
-        # Le workflow macOS ne doit pas être un second `pull_request` : les
-        # étiquettes de gel `ci-lot`/`ci-full` le réveilleraient pour rien.
-        self.assertIn("pull_request_target:", self.text)
-        self.assertNotRegex(self.text, r"(?m)^  pull_request:")
+    def test_the_macos_workflow_is_not_pull_request_target(self):
+        # #9706 : depuis le 02/12/2026, GitHub refuse par défaut
+        # `pull_request_target` sur un dépôt public — le run échoue en
+        # `startup_failure`, zéro job, sans log. Ce workflow n'a ni secret ni
+        # jeton d'écriture : `pull_request` lui suffit et reste autorisé.
+        self.assertRegex(self.text, r"(?m)^  pull_request:\n")
+        self.assertNotRegex(self.text, r"(?m)^  pull_request_target:")
         with open(WORKFLOW, encoding="utf-8") as fh:
             tests = fh.read()
         self.assertIn("types: [labeled]", tests)
@@ -145,24 +150,24 @@ class MacosFullSuiteWorkflowTest(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", self.text)
         self.assertNotRegex(self.text, r"(?m):\s+write(?:-only|-all)?\s*$")
 
-    def test_it_does_not_cache_pip_under_pull_request_target(self):
-        # #3207 : sous `pull_request_target`, `cache: pip` de setup-python
-        # écrirait un cache dans la portée de la branche de base à partir du
-        # pyproject de la PR (N de sécurité de la revue #3198).
+    def test_it_does_not_cache_pip_on_pull_requests(self):
+        # #3207 : `cache: pip` de setup-python tirerait sa clé du pyproject de
+        # la PR et écrirait un cache depuis sa tête (N de sécurité de la revue
+        # #3198). Le cache explicite plus bas reste réservé aux runs de
+        # confiance (`schedule`, `workflow_dispatch`).
         self.assertNotIn("cache: pip", self.text)
         self.assertNotIn("cache-dependency-path", self.text)
 
     def test_the_pip_cache_is_reserved_to_trusted_runs(self):
         # #8394 : un cache pip rend chaque nuit moins dépendante de la
         # résolution de `pypi.org` (panne DNS du 27/11). #3207 : il reste
-        # interdit sous `pull_request_target`, où le cache de la branche de
-        # base serait écrit depuis la tête d'une PR ; la clé ne porte que le
-        # système, la version de Python et l'empreinte du workflow, jamais un
-        # fichier de la PR.
+        # interdit sur `pull_request`, où le cache serait écrit depuis la tête
+        # d'une PR ; la clé ne porte que le système, la version de Python et
+        # l'empreinte du workflow, jamais un fichier de la PR.
         self.assertIn(
             "uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
             self.suite)
-        self.assertIn("if: github.event_name != 'pull_request_target'", self.suite)
+        self.assertIn("if: github.event_name != 'pull_request'", self.suite)
         self.assertIn("path: ~/Library/Caches/pip", self.suite)
         self.assertIn(
             "key: pip-macos-3.12-${{ runner.arch }}-${{ hashFiles('.github/workflows/macos.yml') }}",
@@ -256,11 +261,11 @@ class CiMacosCoexistenceTest(unittest.TestCase):
     """#3198 : poser `ci-macos` ne publie pas le check requis `tests`.
 
     L'évènement `labeled` réveille les **deux** workflows (tests.yml écoute
-    tous les labels, macos.yml seulement `ci-macos`). Ce témoin évalue les
-    `if:` et le `name:` réellement livrés avec l'interpréteur d'expressions de
-    #1468, sous deux contextes : étiquette `ci-macos` (tests.yml doit être
-    entièrement silencieux et son agrégat renommé) et gel `ci-lot-<sha>`
-    (tests.yml publie bien `tests`).
+    tous les labels ; macos.yml ne travaille que sur `ci-macos`). Ce témoin
+    évalue les `if:` et le `name:` réellement livrés avec l'interpréteur
+    d'expressions de #1468, sous deux contextes : étiquette `ci-macos`
+    (tests.yml doit être entièrement silencieux et son agrégat renommé) et gel
+    `ci-lot-<sha>` (tests.yml publie bien `tests`).
     """
 
     @classmethod
@@ -326,7 +331,7 @@ class CiMacosCoexistenceTest(unittest.TestCase):
         with open(WORKFLOW, encoding="utf-8") as fh:
             tests = fh.read()
         self.assertIn("pull_request:\n    types: [labeled]", tests)
-        self.assertIn("pull_request_target:\n    types: [labeled]", self.text_macos())
+        self.assertIn("pull_request:\n    types: [labeled]", self.text_macos())
 
     def text_macos(self):
         with open(MACOS, encoding="utf-8") as fh:
@@ -354,13 +359,17 @@ class CiMacosCoexistenceTest(unittest.TestCase):
         self.assertEqual(self._eval(self.tests["tests"]["name"], ctx), "tests")
 
     def test_the_macos_suite_follows_only_ci_macos(self):
-        ci = self._context("pull_request_target", "ci-macos",
+        ci = self._context("pull_request", "ci-macos",
                            plan_result="skipped", outputs={})
-        gel = self._context("pull_request_target", "ci-lot-" + "a" * 40,
+        gel = self._context("pull_request", "ci-lot-" + "a" * 40,
                             plan_result="skipped", outputs={})
-        condition = self.macos["suite"]["if"]
-        self.assertTrue(bool(self._eval(condition, ci)))
-        self.assertFalse(bool(self._eval(condition, gel)))
+        # #9706 : `pull_request` réveille aussi macos.yml sur une étiquette de
+        # gel ; ses deux jobs sautent alors, donc aucun runner n'est consommé.
+        for job in ("plan", "suite"):
+            with self.subTest(job=job):
+                condition = self.macos[job]["if"]
+                self.assertTrue(bool(self._eval(condition, ci)))
+                self.assertFalse(bool(self._eval(condition, gel)))
 
     def test_crossing_long_suites_share_one_macos_suite_slot(self):
         # #4567 (N2 de #4557) : `max-parallel` ne borne qu'un run ; le
@@ -374,7 +383,7 @@ class CiMacosCoexistenceTest(unittest.TestCase):
                                       outputs={}),
             "dispatch": self._context("workflow_dispatch", None,
                                       plan_result="success", outputs={}),
-            "ci-macos": self._context("pull_request_target", "ci-macos",
+            "ci-macos": self._context("pull_request", "ci-macos",
                                       plan_result="success", outputs={}),
         }
         groupes = {nom: self._template(concurrence["group"], ctx)
@@ -387,9 +396,9 @@ class CiMacosCoexistenceTest(unittest.TestCase):
         # ci-macos tourne : son groupe de concurrence doit être distinct et
         # elle ne doit rien annuler. #4567 : la suite longue n'annule plus
         # non plus un run précédent, elle attend le créneau unique.
-        ci = self._context("pull_request_target", "ci-macos",
+        ci = self._context("pull_request", "ci-macos",
                            plan_result="skipped", outputs={})
-        gel = self._context("pull_request_target", "ci-lot-" + "a" * 40,
+        gel = self._context("pull_request", "ci-lot-" + "a" * 40,
                             plan_result="skipped", outputs={})
         concurrence = self.macos_doc["concurrency"]
         self.assertNotEqual(self._template(concurrence["group"], ci),
