@@ -1059,7 +1059,8 @@ def _connector_entry_ok(entry: Any) -> bool:
         return False
     if name is not None and not (isinstance(name, str) and SERVER_NAME.fullmatch(name)):
         return False
-    return entry.get("flag") is None or bool(_strings(entry.get("flag")))
+    flag = entry.get("flag")
+    return flag is None or (isinstance(flag, list) and all(isinstance(v, str) and v for v in flag))
 
 
 def _check_refusal(value: Any, path: str) -> list[Finding]:
