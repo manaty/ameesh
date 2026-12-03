@@ -160,6 +160,8 @@ class _AsyncLog:
         self.queue: "queue.Queue[tuple[str, object] | None]" = queue.Queue(maxsize)
         self._sink_lock = threading.Lock()
         self._sink = None
+        self._sink_pending = {}
+        self._sink_retired = set()
         self.perdus = 0
         #: posé par `close` : plus rien n'entre dans la file (fin du processus)
         self.ferme = False
@@ -178,6 +180,8 @@ class _AsyncLog:
                     self._emit("[journal] %d message(s) dropped: sink saturated" % perdus, sink)
                 self._emit(message, sink)
             finally:
+                if item is not None and sink is not None:
+                    self._release_sink(sink)
                 self.queue.task_done()
                 item = None
                 sink = None
@@ -193,7 +197,23 @@ class _AsyncLog:
     def set_sink(self, sink) -> None:
         # Une entrée conserve sa destination même après la fin de la session.
         with self._sink_lock:
+            old = self._sink
             self._sink = sink
+            if old is not None and old is not sink:
+                self._sink_retired.add(old)
+                self._close_retired(old)
+
+    def _close_retired(self, sink) -> None:
+        # Appelé sous le verrou ; aucune entrée ne doit encore utiliser le puits.
+        if sink in self._sink_retired and not self._sink_pending.get(sink):
+            self._sink_retired.remove(sink)
+            self._sink_pending.pop(sink, None)
+            sink.close()
+
+    def _release_sink(self, sink) -> None:
+        with self._sink_lock:
+            self._sink_pending[sink] -= 1
+            self._close_retired(sink)
 
     def flush(self, timeout: float = 0.5) -> bool:
         """Attend (borné) que les messages déjà acceptés soient écrits.
@@ -223,6 +243,8 @@ class _AsyncLog:
         with self._sink_lock:
             try:
                 self.queue.put_nowait((message, self._sink))
+                if self._sink is not None:
+                    self._sink_pending[self._sink] = self._sink_pending.get(self._sink, 0) + 1
             except queue.Full:
                 self.perdus += 1
 

@@ -94,11 +94,14 @@ class TerminalGuardTest(unittest.TestCase):
                 os.dup2(slave, 2)
                 os.close(slave)
                 guard.enter()
+                sink = journal._sink
                 journal.write("session delayed")
                 self.assertTrue(started.wait(5))
                 guard.restore()
+                self.assertFalse(sink.closed)
                 release.set()
                 journal.queue.join()
+                self.assertTrue(sink.closed)
                 self.assertNotIn("session delayed", self._read(master))
                 with open(os.path.join(directory, "attach.log"), encoding="utf-8") as fh:
                     self.assertIn("session delayed", fh.read())
