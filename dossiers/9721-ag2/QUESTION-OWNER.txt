@@ -1,0 +1,5 @@
+#9721 (jumeau de #8554, parent #8029) – préparer puis inscrire AG2 dans l'adaptateur VM, comme AG1. Gestes root :
+AG2 : compte vm-operator ; /opt/ameesh-vm-adapter (v1.84.0) ; journald persistent si absent ; clé forcée + sshd 55 (reload) ; sudoers poweroff --no-block ; cartes (DSN 10.78.0.10) ; ACL --x ; minuteur santé ; passfile vm_probe copié d'AG3 (hôte réécrit) ; lecture des UUID dans les métadonnées de la VM. AG3 : lecture root.
+BG : clé ag2, known_hosts, cible ; au feu de mesh-design, fusion d'AG2 dans enrollment.json (sauvegarde avant), si la relève des rôles élus est prouvée.
+Hub (route root nommée ici) : l'enveloppeur de veille, le sudoers et la commande forcée acceptent aussi « entrer|sortir ameesh-agents-2 » (sortir passe --pour) ; pg_hba vm_probe 10.78.0.12 seulement si la ligne /24 manque.
+a) oui, tout ; b) oui, sauf hub et activation ; c) non.
