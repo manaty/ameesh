@@ -167,10 +167,6 @@ staging:
         self.assertEqual(project.staging_topology.hosts, ())  # jamais muté
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class AccountHoldersTest(_TmpMixin, unittest.TestCase):
     """#9737 : `account_holders` d'une fiche Host, source relue du titulaire."""
 
@@ -197,3 +193,7 @@ class AccountHoldersTest(_TmpMixin, unittest.TestCase):
                 loaded = self.card(block)
                 self.assertIsNone(loaded.host("h1").account_holders)
                 self.assertIn("host-account-holders-invalid", codes(canon.validate(loaded)))
+
+
+if __name__ == "__main__":
+    unittest.main()
