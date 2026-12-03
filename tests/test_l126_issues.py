@@ -591,7 +591,7 @@ class LotIssuesTest(_Base):
         self.project()
         self.assertEqual(self.gh.writes(), [])
 
-    def test_miroirs_existants_gardent_le_plus_ancien(self):
+    def test_miroirs_existants_gardent_la_reference_ouverte(self):
         lot = work.add(self.db, title="Export", app="web")
         self.project()
         original = self.gh.repo(PUBLIC)["issues"][0]
@@ -602,10 +602,29 @@ class LotIssuesTest(_Base):
                         (PUBLIC + "#%d" % duplicate["number"], lot["id"]))
         report = self.project()
         self.assertEqual(len(self.gh.repo(PUBLIC)["issues"]), 2)
-        self.assertEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#%d" % older)
-        self.assertEqual(duplicate["state"], "closed")
-        self.assertIn("Duplicate of #%d" % older, self.comments(PUBLIC, duplicate["number"])[0])
-        self.assertEqual(report["duplicates"][0]["kept"], older)
+        self.assertEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#%d" % duplicate["number"])
+        self.assertEqual(original["state"], "closed")
+        self.assertIn("Duplicate of #%d" % duplicate["number"], self.comments(PUBLIC, older)[-1])
+        self.assertEqual(report["duplicates"][0]["kept"], duplicate["number"])
+        self.gh.reset_calls()
+        self.project()
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_miroir_ferme_plus_ancien_garde_le_plus_ancien_ouvert(self):
+        lot = work.add(self.db, title="Export", app="web")
+        body = "<!-- ameesh:work=%d -->" % lot["id"]
+        for number, state in ((50, "closed"), (51, "open"), (52, "open")):
+            self.gh.repo(PUBLIC)["issues"].append(
+                {"id": 9900 + number, "number": number, "title": "Export",
+                 "state": state, "body": body, "labels": []})
+        self.db.execute("UPDATE work_items SET issue_ref = %s WHERE id = %s",
+                        (PUBLIC + "#50", lot["id"]))
+        self.project()
+        issues = self.gh.repo(PUBLIC)["issues"]
+        self.assertEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#51")
+        self.assertEqual([i["state"] for i in issues], ["closed", "open", "closed"])
+        self.assertEqual(self.comments(PUBLIC, 50), [])
+        self.assertIn("Duplicate of #51", self.comments(PUBLIC, 52)[0])
         self.gh.reset_calls()
         self.project()
         self.assertEqual(self.gh.writes(), [])

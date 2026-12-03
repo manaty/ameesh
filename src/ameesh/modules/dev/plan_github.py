@@ -3319,9 +3319,11 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
         if not (here or candidates
                 or (lot_project(item) or "").casefold() == project.casefold()):
             continue
-        # Le plus ancien marqueur est canonique, même si issue_ref pointe
-        # vers une copie plus récente.
-        issue = candidates[0] if candidates else None
+        # Préserver une référence ouverte ; sinon préférer le plus ancien
+        # miroir ouvert, puis le plus ancien miroir fermé en dernier recours.
+        opened = [i for i in candidates if (i.get("state") or "").lower() == "open"]
+        referenced = next((i for i in opened if here and int(i["number"]) == ref[1]), None)
+        issue = referenced or (opened[0] if opened else candidates[0] if candidates else None)
         if issue is None and here and ref[1] in by_number \
                 and not _WORK_MARKER_RE.search(by_number[ref[1]].get("body") or ""):
             issue = dict(by_number[ref[1]], _recorded=None)
