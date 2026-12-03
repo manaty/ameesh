@@ -497,6 +497,18 @@ class HandoffPipelineTests(unittest.TestCase):
         with mock.patch.object(rc, "lots_between", side_effect=OSError("gone")):
             self.assertIsNone(nx.included_lots(self.project, self.pending))
 
+    def test_unreadable_packet_receipts_leave_the_lots_unknown(self):
+        """#9701: a packet-snapshot DB failure is a read failure like git's:
+        included_lots returns None instead of escaping the close."""
+        from ameesh import db as database, packet_snapshot
+        self.pending["previous"] = "e" * 40
+        for exc in (packet_snapshot.SnapshotError("packet snapshot database unavailable"),
+                    database.Unavailable("down"),
+                    database.DbError("statement timeout", sqlstate="57014")):
+            with self.subTest(exc=type(exc).__name__), \
+                    mock.patch.object(rc, "lots_between", side_effect=exc):
+                self.assertIsNone(nx.included_lots(self.project, self.pending))
+
     def test_unreadable_lots_stay_unknown_for_a_later_recompute(self):
         """#9699 B1 cx2: a transient git failure must not write `included: []`,
         which would close the receipts for good; the key stays absent and
