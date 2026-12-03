@@ -107,6 +107,7 @@ class NotifyChildHolderTest(unittest.TestCase):
         with mock.patch.object(P, 'executor_processes', return_value=snapshot), \
                 mock.patch.object(P, '_zombie', return_value=False), \
                 mock.patch.object(P, '_link', side_effect=PermissionError('non-dumpable')), \
+                mock.patch.object(P, 'docker_containers', return_value=None), \
                 mock.patch.object(P.os, 'lstat', return_value=mock.Mock(st_uid=os.getuid())), \
                 mock.patch.object(P.os, 'listdir', return_value=list(self.pids)):
             return P.user_paths().unreadable

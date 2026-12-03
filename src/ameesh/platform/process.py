@@ -1452,12 +1452,15 @@ class UserPaths:
     """Snapshot of the user's processes: real paths of their cwd, executable,
     open and mapped files (`paths`: path -> "pid name"), the processes that
     could not be read (`unreadable`), those of them let through by name
-    (`allowed`), and whether the table could be read at all (`available`)."""
+    (`allowed`), whether the table could be read at all (`available`), and
+    the Docker socket's own refusal (`docker`, #9727), which leaves every
+    container mount unknown."""
 
     def __init__(self, available: bool = True):
         self.paths: dict = {}
         self.unreadable: list = []
         self.allowed: list = []
+        self.docker = ""
         self.available = available
 
     def doubt(self) -> str:
@@ -1466,6 +1469,8 @@ class UserPaths:
             return "process table unreadable on this host"
         if self.unreadable:
             return "process(es) of the user unreadable: %s" % ", ".join(self.unreadable[:5])
+        if self.docker:
+            return self.docker
         return ""
 
     def holders(self, root: str) -> list:
@@ -1519,6 +1524,214 @@ def _zombie(pid: int) -> bool:
         return False
 
 
+#: #9727 : socket de l'API Docker sans root du compte. Les conteneurs vivent
+#: dans un espace de noms utilisateur distinct : leur /proc est illisible au
+#: même uid, mais leurs montages (`Mounts[].Source`) disent ce qu'ils tiennent.
+DOCKER_SOCKET = "docker.sock"
+#: #9727 : budget d'une lecture de l'API Docker (plusieurs requêtes) ; au-delà,
+#: le doute reste : un montage inconnu peut tenir un worktree.
+DOCKER_READ_BUDGET_S = 5.0
+DOCKER_REQUEST_TIMEOUT_S = 2.0
+DOCKER_MAX_CONTAINERS = 64
+ROOTLESSKIT = "rootlesskit"
+
+
+class DockerUnavailable(NotAvailable):
+    """#9727 : le socket Docker sans root existe mais ne se lit pas.
+
+    L'appelant garde le doute : un montage inconnu peut tenir un worktree."""
+
+
+def _parent_chain(pid: int):
+    """`pid` puis ses ascendants, lus dans /proc (PID 1 exclu, boucle bornée)."""
+    seen = set()
+    current = int(pid)
+    while current > 1 and current not in seen:
+        seen.add(current)
+        yield current
+        try:
+            current = int(_stat_fields(current)[1])
+        except (OSError, ValueError, IndexError):
+            return
+
+
+def _rootlesskit_ancestor(pid: int, uid: int) -> bool:
+    """#9727 : le processus descend-il du rootlesskit de ce compte ?
+
+    Un descendant de rootlesskit vit dans l'espace de noms utilisateur du
+    Docker sans root : ses fichiers /proc sont illisibles au même uid. La
+    chaîne de parents, elle, reste lisible (`/proc/<pid>/stat`)."""
+    for ancestor in _parent_chain(pid):
+        if _read_text(os.path.join(PROC, str(ancestor), "comm")).strip() != ROOTLESSKIT:
+            continue
+        status = _proc_status(ancestor)
+        uids = (status or {}).get("Uid") or []
+        return len(uids) >= 2 and uids[1] == str(uid)
+    return False
+
+
+def _docker_cgroup(pid: int) -> bool:
+    """#9727 : le processus est-il un processus du Docker sans root ?
+
+    Le démon tourne dans `docker.service`, chaque conteneur dans un
+    `docker-<id>.scope` du gestionnaire d'utilisateur ; ces cgroups restent
+    lisibles même quand `/proc/<pid>/fd` ne l'est pas. Un processus de tour
+    vit dans le cgroup de son exécuteur, jamais dans ceux-là."""
+    group = _cgroup(pid)
+    if "/user.slice/" not in group:
+        return False        # le Docker root (system.slice) n'est pas le nôtre
+    return "/docker.service" in group or "/docker-" in group
+
+
+def _docker_socket_path(uid: int) -> str:
+    """#9727 : le socket Docker sans root du compte, jamais celui du root."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") if uid == os.getuid() else ""
+    root = runtime or "/run/user/%d" % uid
+    return os.path.join(root, DOCKER_SOCKET)
+
+
+def _dechunk(body: bytes) -> bytes:
+    """Corps HTTP `Transfer-Encoding: chunked` (l'API Docker répond ainsi)."""
+    out = []
+    index = 0
+    while index < len(body):
+        end = body.find(b"\r\n", index)
+        if end < 0:
+            raise ValueError("chunked body truncated")
+        try:
+            size = int(body[index:end].split(b";", 1)[0], 16)
+        except ValueError:
+            raise ValueError("bad chunk size") from None
+        if size == 0:
+            return b"".join(out)
+        start = end + 2
+        stop = start + size
+        if stop > len(body):
+            raise ValueError("chunked body truncated")
+        out.append(body[start:stop])
+        index = stop + 2
+    raise ValueError("chunked body without terminator")
+
+
+def _http_json_unix(socket_path: str, url: str, timeout: float) -> tuple[int, object]:
+    """GET JSON sur un socket Unix : (code HTTP, objet décodé)."""
+    import socket as socket_mod
+    sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(socket_path)
+        sock.sendall(("GET %s HTTP/1.1\r\nHost: docker\r\n"
+                      "Connection: close\r\n\r\n" % url).encode("ascii"))
+        chunks = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    except OSError as exc:
+        raise DockerUnavailable("docker socket",
+                                "%s: %s" % (socket_path, exc)) from None
+    finally:
+        sock.close()
+    head, sep, body = b"".join(chunks).partition(b"\r\n\r\n")
+    if not sep:
+        raise DockerUnavailable("docker socket", "%s: no HTTP answer" % socket_path)
+    status = head.split(b"\r\n", 1)[0].split()
+    if len(status) < 2 or not status[1].isdigit():
+        raise DockerUnavailable("docker socket",
+                                "%s: malformed HTTP status" % socket_path)
+    code = int(status[1])
+    headers = {}
+    for line in head.split(b"\r\n")[1:]:
+        key, _, value = line.partition(b":")
+        headers[key.strip().lower()] = value.strip().lower()
+    if headers.get(b"transfer-encoding") == b"chunked":
+        try:
+            body = _dechunk(body)
+        except ValueError as exc:
+            raise DockerUnavailable("docker socket",
+                                    "%s: %s" % (socket_path, exc)) from None
+    try:
+        return code, json.loads(body)
+    except ValueError as exc:
+        raise DockerUnavailable("docker socket",
+                                "%s: invalid JSON (%s)" % (socket_path, exc)) from None
+
+
+def docker_containers(uid: int | None = None) -> list[dict] | None:
+    """#9727 : conteneurs en marche du Docker sans root du compte, et montages.
+
+    `None` quand le compte n'a pas de socket Docker sans root (rien à lire).
+    `DockerUnavailable` quand le socket existe mais que l'API ne se lit pas :
+    l'appelant garde le doute, un montage inconnu peut tenir un worktree.
+    Chaque entrée : `{"pid", "name", "sources"}` ; `sources` sont les chemins
+    hôtes des montages du conteneur. Le socket est celui du compte
+    (`$XDG_RUNTIME_DIR/docker.sock`), jamais celui du Docker root."""
+    uid = os.getuid() if uid is None else uid
+    socket_path = _docker_socket_path(uid)
+    try:
+        os.stat(socket_path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise DockerUnavailable("docker socket",
+                                "%s unreadable: %s" % (socket_path, exc)) from None
+    import time
+    deadline = time.monotonic() + DOCKER_READ_BUDGET_S
+
+    def get(url: str) -> tuple[int, object]:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise DockerUnavailable("docker socket",
+                                    "%s: read budget spent" % socket_path)
+        return _http_json_unix(socket_path, url, min(DOCKER_REQUEST_TIMEOUT_S, left))
+
+    code, listed = get("/containers/json")
+    if code != 200:
+        raise DockerUnavailable("docker socket",
+                                "%s: /containers/json returned %s" % (socket_path, code))
+    if not isinstance(listed, list):
+        raise DockerUnavailable("docker socket",
+                                "%s: /containers/json is not a list" % socket_path)
+    if len(listed) > DOCKER_MAX_CONTAINERS:
+        raise DockerUnavailable("docker socket",
+                                "%s: %d containers, more than %d"
+                                % (socket_path, len(listed), DOCKER_MAX_CONTAINERS))
+    out = []
+    for row in listed:
+        if not isinstance(row, dict):
+            raise DockerUnavailable("docker socket",
+                                    "%s: malformed container" % socket_path)
+        ident = row.get("Id")
+        if not isinstance(ident, str) or not ident:
+            raise DockerUnavailable("docker socket",
+                                    "%s: container without id" % socket_path)
+        code, detail = get("/containers/%s/json" % ident)
+        if code == 404:
+            continue          # disparu entre la liste et la lecture
+        if code != 200:
+            raise DockerUnavailable("docker socket",
+                                    "%s: container %s returned %s"
+                                    % (socket_path, ident[:12], code))
+        if not isinstance(detail, dict):
+            raise DockerUnavailable("docker socket",
+                                    "%s: container %s is not an object"
+                                    % (socket_path, ident[:12]))
+        state = detail.get("State") or {}
+        pid = state.get("Pid") if isinstance(state, dict) else None
+        if not isinstance(pid, int) or pid <= 1:
+            continue          # pas en marche
+        names = row.get("Names") or []
+        name = str(names[0]).lstrip("/") if names else ident[:12]
+        sources = []
+        for mount in detail.get("Mounts") or []:
+            source = mount.get("Source") if isinstance(mount, dict) else None
+            if isinstance(source, str) and source:
+                sources.append(source)
+        out.append({"pid": pid, "name": name, "sources": sources})
+    return out
+
+
 def user_paths(uid: int | None = None, allow=()) -> UserPaths:
     """Where the processes of `uid` (default: this user) are, from `/proc`.
 
@@ -1535,7 +1748,16 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
     inside. They are left out here, not filtered afterwards: `paths` keeps one
     process per path, so a later filter would hide another holder of that path.
     Its own cwd, executable and maps still count.
-    Without `/proc` (other OS), `available` is false."""
+    Without `/proc` (other OS), `available` is false.
+
+    #9727 : a process of the account's rootless Docker (a descendant of the
+    user's `rootlesskit`, or one in `docker.service` / `docker-<id>.scope`)
+    lives in another user namespace: its `/proc` files are unreadable at the
+    same uid. It is not a doubt by itself, but it can mount a worktree: the
+    mounts of the running containers are read from the account's Docker
+    socket (`$XDG_RUNTIME_DIR/docker.sock`) and every `Mounts[].Source` is
+    recorded as a held path. A socket that exists but cannot be read keeps
+    the doubt: an unknown mount may hold the worktree."""
     if not _proc_ok():
         return UserPaths(available=False)
     uid = os.getuid() if uid is None else uid
@@ -1543,6 +1765,7 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
     out = UserPaths()
     own = os.getpid()
     executors = _once(executor_processes)
+    candidates = []   # #9727: (pid, name) unreadable, judged after the scan
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
     except OSError:
@@ -1591,11 +1814,37 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
                 if name not in SERVICE_MANAGER:
                     out.allowed.append(who)
             else:
-                out.unreadable.append(who)
+                candidates.append((int(pid), name))
         for path in found:
             # `root` is `/` for every process: it only tells a chroot apart
             if path and path != "/":
                 out.paths.setdefault(os.path.realpath(path), who)
+    # #9727 : les processus du Docker sans root sont illisibles au même uid,
+    # mais leurs montages disent ce qu'ils tiennent. La socket est lue même
+    # sans candidat : un conteneur dont les processus sont d'un autre uid
+    # (sous-uid du compte) peut monter un worktree sans apparaître ici.
+    # Socket absente : rien à lire. Socket illisible : le doute reste.
+    marked = {pid for pid, _name in candidates
+              if _docker_cgroup(pid) or _rootlesskit_ancestor(pid, uid)}
+    try:
+        containers = docker_containers(uid)
+    except DockerUnavailable as exc:
+        containers = None
+        # socket présente mais illisible : un montage inconnu peut tenir le
+        # worktree, donc rien n'est supprimé (même sans processus candidat).
+        out.docker = "docker socket unreadable (%s)" % getattr(
+            exc, "reason", str(exc))
+    container_pids = {row["pid"] for row in containers or ()}
+    for pid, name in candidates:
+        if containers is not None and (
+                pid in marked
+                or any(ancestor in container_pids for ancestor in _parent_chain(pid))):
+            continue
+        out.unreadable.append("%s %s" % (pid, name))
+    for row in containers or ():
+        for source in row["sources"]:
+            out.paths.setdefault(os.path.realpath(source),
+                                 "%d docker:%s" % (row["pid"], row["name"]))
     return out
 
 
