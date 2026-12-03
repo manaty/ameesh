@@ -495,7 +495,22 @@ class HandoffPipelineTests(unittest.TestCase):
         self.assertIsInstance(report["completed_at"], float)
         self.assertEqual(lots.call_args.args, ("/unused", "e" * 40, "c" * 40))
         with mock.patch.object(rc, "lots_between", side_effect=OSError("gone")):
-            self.assertEqual(nx.included_lots(self.project, self.pending), [])
+            self.assertIsNone(nx.included_lots(self.project, self.pending))
+
+    def test_unreadable_lots_stay_unknown_for_a_later_recompute(self):
+        """#9699 B1 cx2: a transient git failure must not write `included: []`,
+        which would close the receipts for good; the key stays absent and
+        release_receipts recomputes `previous..base` later."""
+        self.pending["previous"] = "e" * 40
+        rc.save_state(self.cfg, {"schema": rc.SCHEMA,
+                                 "projects": {"nexlink": {"pending_nexlink": self.pending}}})
+        self.handed_over()
+        self.attest(5)
+        with self.gh_runs(), mock.patch.object(rc, "lots_between",
+                                               side_effect=OSError("git timeout")):
+            report = self.run_tick(2000)
+        self.assertEqual(report["result"], "released")
+        self.assertNotIn("included", report)
 
     def test_retag_reopens_the_attestation_it_had_refused(self):
         """#8477: the office attested the new head before the re-tag was

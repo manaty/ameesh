@@ -390,19 +390,20 @@ def included_lots(project, pending, db=None):
     """#9699: lots merged on develop since the previous release, up to the base.
 
     The first-parent range `previous..base` is what this cutoff adds to
-    develop; a read failure leaves the report without lots (no receipt),
-    never a failed close.
+    develop. A read failure returns None: the report is written without
+    `included`, an unknown the receipts recompute from `previous..base`
+    once the checkout reads again, never an empty list that closes it.
     """
     previous, base = pending.get("previous"), pending.get("base")
     if not (previous and base):
-        return []
+        return None
     try:
         return rc.lots_between(project.repo, previous, base, db=db,
                                target_branch=project.target)
     except (rc.ReleaseError, subprocess.SubprocessError, OSError) as exc:
         print("release: included lots unreadable for %s: %s"
               % (pending.get("version"), exc), file=sys.stderr)
-        return []
+        return None
 
 
 def packet_head(repo, sha):
@@ -1939,7 +1940,9 @@ def _close(cfg, db, project, slot, pending, result, save):
     if result == "released":
         # #9699: the lots this release delivers, so the mirror tickets can
         # say "Delivered in release X" (github_stage_comments).
-        report["included"] = included_lots(project, pending, db=db)
+        included = included_lots(project, pending, db=db)
+        if included is not None:
+            report["included"] = included
     _record_cutoff(slot, pending["cutoff_at"], pending.get("label"), result)
     slot.pop("pending_nexlink")
     save()
