@@ -220,6 +220,21 @@ class RejeuDroitsLimitesTest(PgTestCase):
         self.assertEqual(droits_limites.replay(self.cfg, SQL, self.login)[0], 0)
         self.assertEqual(self.acl(), before)
 
+    def test_rejeu_retire_les_definers_de_lien(self):
+        functions = ('ameesh_roadmap_link_agent_authorized(text,text,text,bigint)',
+                     'ameesh_roadmap_link_lock_project(text,text)')
+        for fn in functions:
+            self.db.execute('GRANT EXECUTE ON FUNCTION %s TO "%s"' % (fn, self.login))
+        code, verdict = droits_limites.replay(self.cfg, SQL, self.login)
+        self.assertEqual(code, 0, verdict)
+        for fn in functions:
+            self.assertFalse(self.db.query(
+                "SELECT has_function_privilege(%s, %s, 'EXECUTE') AS allowed",
+                (self.login, fn))[0]['allowed'])
+            self.assertTrue(self.db.query(
+                "SELECT has_function_privilege(current_user, %s, 'EXECUTE') AS allowed",
+                (fn,))[0]['allowed'])
+
     def test_role_absent_saute_sans_creation(self):
         absent = "t_absent_%s" % uuid.uuid4().hex[:10]
         code, verdict = droits_limites.replay(self.cfg, SQL, absent)
