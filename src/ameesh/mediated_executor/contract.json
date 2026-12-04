@@ -5409,6 +5409,7 @@
     "due_delegations",
     "earlier_freezes",
     "estimate_history",
+    "estimate_observations",
     "estimates",
     "events",
     "events_noted",
