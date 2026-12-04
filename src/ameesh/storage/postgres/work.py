@@ -4258,54 +4258,10 @@ class WorkItems(interface.WorkItems):
         return self.db.query(sql, tuple(params))
 
     def estimate_observations(self, *, limit) -> list[dict]:
-        """#9774 : une ligne par lot livré, la matière du moteur d'estimation
-        (`estimation_engine`) pour la table de référence v2. Mêmes lots que
-        `estimate_history` (première fin effective, suivis exclus). Les trous
-        restent NULL : mesure absente, minutes d'agent hors tours attribués
-        (`agent_source` autre que `turns`), aucun tour attribué (coût, profil),
-        livraison sans jalon `delivered` distinct de la fusion."""
-        sql = (
-            "SELECT w.id, w.app, w.workstream, w.type, w.change_size, w.assignee,"
-            "       extract(epoch from w.created_at)::float8 AS created_ts,"
-            "       extract(epoch from w.started_at)::float8 AS started_ts,"
-            "       extract(epoch from fus.at)::float8 AS delivered_ts,"
-            "       extract(epoch from (dl.at - mg.at))::float8 / 60.0"
-            "           AS delivery_minutes,"
-            "       CASE WHEN m.agent_source = 'turns' THEN m.agent_minutes::float8"
-            "       END AS agent_minutes,"
-            "       m.review_minutes::float8 AS review_minutes,"
-            "       m.ci_minutes::float8 AS ci_minutes,"
-            "       m.human_minutes::float8 AS human_minutes,"
-            "       c.usd::float8 AS cost_usd, p.model, p.effort"
-            "  FROM work_items w"
-            "  JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
-            "                 WHERE m.work_item_id = w.id"
-            "                   AND m.kind IN ('merged', 'delivered')"
-            "                   AND (m.kind <> 'merged' OR "
-            + _effective_merged("m") + ")) fus"
-            "    ON fus.at IS NOT NULL"
-            "  LEFT JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
-            "                      WHERE m.work_item_id = w.id AND m.kind = 'merged'"
-            "                        AND " + _effective_merged("m") + ") mg ON true"
-            "  LEFT JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
-            "                      WHERE m.work_item_id = w.id AND m.kind = 'delivered'"
-            "                        AND m.at > mg.at) dl ON true"
-            "  LEFT JOIN work_item_measures m ON m.work_item_id = w.id"
-            "  LEFT JOIN LATERAL (SELECT sum(t.usd) AS usd FROM turn_costs t"
-            "                      WHERE t.work_item_id = w.id AND t.void_reason IS NULL"
-            "                        AND t.source <> 'device') c ON true"
-            # le profil de l'auteur : le couple modèle/effort de la plupart de
-            # SES tours sur le lot (#9770), jamais l'effort courant du registre
-            "  LEFT JOIN LATERAL (SELECT t.model, t.effort FROM turn_costs t"
-            "                      WHERE t.work_item_id = w.id AND t.agent = w.assignee"
-            "                        AND t.void_reason IS NULL AND t.source <> 'device'"
-            "                      GROUP BY t.model, t.effort"
-            "                      ORDER BY count(*) DESC, max(t.recorded_at) DESC"
-            "                      LIMIT 1) p ON true"
-            f" WHERE (w.state <> '{lifecycle.CLOSED}' OR w.close_reason = 'delivered')"
-            "   AND " + lifecycle.not_follow_up_sql("w") +
-            " ORDER BY fus.at DESC, w.id DESC LIMIT %s")
-        return self.db.query(sql, (int(limit),))
+        """#9774 : une ligne par lot livré pour le moteur d'estimation. Les
+        mesures (`work_item_measures`) sont une table du module `dev` : le SQL
+        est le sien (#7650)."""
+        return self._dev.estimate_observations(limit=limit)
 
     # -- table de référence des durées (L157b) ----------------------------------
     def publish_reference(self, body, *, actor) -> dict:
