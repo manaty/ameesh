@@ -32,6 +32,16 @@ class WatchdogTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 module.arm(epoch, seconds)
 
+    def test_expired_or_unreadable_timer_refuses_subsequent_action(self):
+        module.require_armed(42, lambda argv: 'active\n')
+        for state in ('inactive', 'failed', ''):
+            with self.assertRaises(module.Refused):
+                module.require_armed(42, lambda argv: state)
+        def unavailable(argv):
+            raise subprocess.TimeoutExpired(argv, 30)
+        with self.assertRaises(module.Refused):
+            module.require_armed(42, unavailable)
+
 
 if __name__ == '__main__':
     unittest.main()

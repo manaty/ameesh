@@ -8,6 +8,9 @@ PATH = pathlib.Path(__file__).resolve().parents[1] / 'deploy/ci-flotte/ci-runner
 spec = importlib.util.spec_from_file_location('ci_drain_9779', PATH)
 drain = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(drain)
+prepare_spec = importlib.util.spec_from_file_location('ci_prepare_hook_9779', PATH.with_name('ci-transition-prepare.py'))
+prepare = importlib.util.module_from_spec(prepare_spec)
+prepare_spec.loader.exec_module(prepare)
 UNIT = 'actions.runner.manaty-ameesh.ci-1.service'
 
 
@@ -43,6 +46,15 @@ class DrainHookTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.host.act_if_idle('stop', UNIT)
         self.assertEqual(self.steps, [])
+
+    def test_expired_watchdog_prevents_freeze(self):
+        watchdog, journal = mock.Mock(), mock.Mock()
+        watchdog.require_armed.side_effect = RuntimeError('timer expired')
+        self.host.before_stop = prepare.before_stop(7, journal, watchdog)
+        with self.assertRaises(RuntimeError):
+            self.host.act_if_idle('stop', UNIT)
+        self.assertEqual(self.steps, [])
+        journal.record.assert_not_called()
 
     def test_busy_is_recorded_but_restart_does_not_record_stop(self):
         with mock.patch.object(drain, 'busy', return_value=True):

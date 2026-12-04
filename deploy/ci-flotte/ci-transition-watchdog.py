@@ -33,8 +33,17 @@ def arm(epoch, delay_s, run=_run):
     try:
         run(['systemd-run', '--unit=' + unit, '--on-active=%ds' % delay_s,
              '--property=DefaultDependencies=yes', RESUME, str(epoch)])
-        if run(['systemctl', 'is-active', name]).strip() != 'active':
-            raise Refused('recovery timer is not active')
+        require_armed(epoch, run)
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refused('cannot arm recovery timer') from exc
     return name
+
+
+def require_armed(epoch, run=_run):
+    """Refuse a drain or halt when the epoch's recovery timer has fired."""
+    name = timer_name(epoch)
+    try:
+        if run(['systemctl', 'is-active', name]).strip() != 'active':
+            raise Refused('recovery timer is not active')
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused('cannot inspect recovery timer') from exc
