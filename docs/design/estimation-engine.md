@@ -243,7 +243,11 @@ profile.
 `work add` and `work show` print `reference v2:` (effort and delay p50/p80,
 group, sample count) from `estimates.proposal_v2`, read along the ladder
 `project,type,profile` → `type,profile` → `project,type` → `type`, per
-quantity; `work show --json` carries it as `estimate_reference_v2`. A v1
+quantity; `work show --json` carries it as `estimate_reference_v2`. The
+profile is the assignee's (`estimates.assignee_profile`): `human:<id>` for a
+human, else the model/effort of the agent's last valid turn
+(`turn_costs.last_profile`, never the registry's current effort); without an
+assignee, a turn or a complete profile, the profile levels are skipped. A v1
 table in force stays readable: the v1 line is shown, the v2 one is absent.
 
 ## Privacy

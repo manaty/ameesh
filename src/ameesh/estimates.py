@@ -985,14 +985,44 @@ def lookup_v2(body: dict, *, project=None, type=None, profile=None) -> dict | No
     return out
 
 
-def proposal_v2(db, *, app=None, type=None, profile=None) -> dict | None:  # noqa: A002
+def assignee_profile(db, assignee) -> str | None:
+    """#9774 : le profil d'exécutant d'un assigné, pour lire la v2 par
+    exécutant : `human:<id>` pour un humain, sinon le couple modèle/effort de
+    son dernier tour valide (#9770 : le tour fait foi, jamais l'effort courant
+    du registre). None : pas d'assigné, aucun tour, profil incomplet — la
+    lecture remonte alors aux groupes sans profil."""
+    name = str(assignee or "").strip()
+    if not name:
+        return None
+    if name.lower().startswith(_HUMAN_PREFIX):
+        key = profile_key({"assignee": name})
+    else:
+        try:
+            turn = storage.of(db).turn_costs.last_profile(name)
+        except Exception:  # noqa: BLE001 - grand livre illisible : groupes sans profil
+            return None
+        if not turn:
+            return None
+        key = profile_key({"model": turn.get("model"), "effort": turn.get("effort")})
+    if key.endswith("/" + UNKNOWN) or key.startswith(UNKNOWN + "/") \
+            or key == _HUMAN_PREFIX + UNKNOWN:
+        return None
+    return key
+
+
+def proposal_v2(db, *, app=None, type=None, profile=None,  # noqa: A002
+                assignee=None) -> dict | None:
     """#9774 : la référence v2 d'un lot (`work add`, `work show`) : effort et
     délai p50/p80 avec leur groupe et leur effectif, la table (`id`), sa date,
     son auteur et son maillage ; None sur une table v1 ou sans groupe assez
-    fourni. Lit la table en vigueur ; aucun calcul sur l'historique."""
+    fourni. `assignee` donne le profil (`assignee_profile`) quand `profile`
+    manque. Lit la table en vigueur et le dernier tour de l'assigné ; aucun
+    calcul sur l'historique."""
     ref = current_reference(db)
     if ref is None:
         return None
+    if profile is None and assignee:
+        profile = assignee_profile(db, assignee)
     found = lookup_v2(ref["body"], project=app, type=type, profile=profile)
     if found is None:
         return None

@@ -54,6 +54,14 @@ class TurnCosts(interface.TurnCosts):
             " order by recorded_at desc, id desc limit 1", (agent, float(ts)))
         return rows[0] if rows else None
 
+    def last_profile(self, agent) -> dict | None:
+        rows = self.db.query(
+            "select model, effort from turn_costs"
+            " where agent = %s and void_reason is null and source <> 'device'"
+            "   and model is not null"
+            " order by recorded_at desc, id desc limit 1", (agent,))
+        return rows[0] if rows else None
+
     def first_after(self, agent, ts) -> dict | None:
         rows = self.db.query(
             "select harness, session, extract(epoch from recorded_at)::float8 as recorded_ts"

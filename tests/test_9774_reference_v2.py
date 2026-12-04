@@ -153,11 +153,12 @@ class ReferenceV2PgTest(PgTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        for name in ("orch", "dev1", "auditeur"):
+        for name in ("orch", "dev1", "dev2", "dev3", "auditeur"):
             registry.upsert(self.db, name, harness="claude", host=self.cfg.host)
 
-    def _deliver(self, lot_id, *, minutes):
-        work.assign(self.db, lot_id, "dev1")
+    def _deliver(self, lot_id, *, minutes, agent="dev1", model="opus-5.5", effort="high",
+                 agent_minutes=None):
+        work.assign(self.db, lot_id, agent)
         work.move(self.db, lot_id, "build")
         work.close_merged(self.db, lot_id, sha="abcdef1")
         at = float(self.db.query(
@@ -178,16 +179,18 @@ class ReferenceV2PgTest(PgTestCase):
             " agent_source)"
             " VALUES (%s, to_timestamp(%s) - make_interval(mins => %s), to_timestamp(%s),"
             "         %s, %s, 0, 0, 1, 'turns')",
-            (int(lot_id), at, int(minutes), at, minutes, minutes / 2))
+            (int(lot_id), at, int(minutes), at, minutes,
+             minutes / 2 if agent_minutes is None else agent_minutes))
         for usd in (0.5, 0.25):
             self.db.execute(
                 "INSERT INTO turn_costs (agent, harness, model, effort, usd, work_item_id)"
-                " VALUES ('dev1', 'claude', 'opus-5.5', 'high', %s, %s)", (usd, int(lot_id)))
+                " VALUES (%s, 'claude', %s, %s, %s, %s)",
+                (agent, model, effort, usd, int(lot_id)))
         # un tour annulé ne compte ni dans le coût ni dans le profil
         self.db.execute(
             "INSERT INTO turn_costs (agent, harness, model, effort, usd, work_item_id,"
-            " void_reason) VALUES ('dev1', 'claude', 'x', 'y', 9, %s, 'test')",
-            (int(lot_id),))
+            " void_reason) VALUES (%s, 'claude', 'x', 'y', 9, %s, 'test')",
+            (agent, int(lot_id)))
 
     def test_publication_v2_lecture_v1_et_alerte(self):
         for minutes in (20, 30, 40, 50, 60):
@@ -246,6 +249,50 @@ class ReferenceV2PgTest(PgTestCase):
         self.assertIsNone(estimates.proposal_v2(self.db, app="ameesh", type="evolution"))
         shown = json.loads(self.mesh("work", "show", str(new["id"]), "--json").stdout)
         self.assertIsNone(shown["estimate_reference_v2"])
+
+    def test_lecture_par_executant_et_repli(self):
+        # deux exécutants aux efforts bien distincts, cinq lots chacun
+        for minutes in (20, 30, 40, 50, 60):
+            lot = work.add(self.db, title="o%d" % minutes, actor="orch",
+                           estimate=60, size="m", app="ameesh")
+            self._deliver(lot["id"], minutes=minutes, agent_minutes=10)
+            lot = work.add(self.db, title="d%d" % minutes, actor="orch",
+                           estimate=60, size="m", app="ameesh")
+            self._deliver(lot["id"], minutes=minutes, agent="dev2",
+                          model="deepseek", effort="max", agent_minutes=100)
+        self.assertEqual(estimates.assignee_profile(self.db, "dev2"), "deepseek/max")
+        self.assertEqual(estimates.assignee_profile(self.db, "human:ana"), "human:ana")
+        self.assertIsNone(estimates.assignee_profile(self.db, "dev3"))   # aucun tour
+        self.assertIsNone(estimates.assignee_profile(self.db, None))
+        estimates.publish(self.db, actor="human:smichea", mesh_name="manaty")
+
+        # work add : le profil de l'assigné choisit son groupe
+        proc = self.mesh("work", "add", "--title", "pour dev2", "--actor", "orch",
+                         "--estimate", "1h", "--size", "m", "--app", "ameesh",
+                         "--assignee", "dev2")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reference v2: effort p50 1 h 40 · p80 1 h 40 "
+                      "(ameesh, evolution, deepseek/max, 5 lots)", proc.stdout)
+
+        # work show : l'autre exécutant, l'autre groupe
+        lot = work.add(self.db, title="pour dev1", actor="orch", estimate=60,
+                       size="m", app="ameesh", assignee="dev1")
+        shown = json.loads(self.mesh("work", "show", str(lot["id"]), "--json").stdout)
+        ref = shown["estimate_reference_v2"]
+        self.assertEqual((ref["effort"]["level"], ref["effort"]["p50"],
+                          ref["effort"]["samples"]),
+                         ("project,type,profile", 10.0, 5))
+        self.assertEqual(ref["effort"]["group"]["profile"], "opus-5.5/high")
+        self.assertIn("(ameesh, evolution, opus-5.5/high, 5 lots)",
+                      self.mesh("work", "show", str(lot["id"])).stdout)
+
+        # profil inconnu (aucun tour) : repli sur le projet × type
+        lot = work.add(self.db, title="pour dev3", actor="orch", estimate=60,
+                       size="m", app="ameesh", assignee="dev3")
+        shown = json.loads(self.mesh("work", "show", str(lot["id"]), "--json").stdout)
+        ref = shown["estimate_reference_v2"]
+        self.assertEqual((ref["effort"]["level"], ref["effort"]["samples"]),
+                         ("project,type", 10))
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
                    restore_prompt end_turn adopt_session_origin
    pending_spend   put set_model set_resident_usage get clear
                    (Postgres optional: put_get clear_if)
-   turn_costs      last_reading insert spent ledger correct last_before first_after
+   turn_costs      last_reading insert spent ledger correct last_before last_profile first_after
    mailbox         send unread unread_active unread_priority unread_probe unread_urgent get
                    mark_delivered reserve deliver release unread_counts history
                    pending_recipients pending_recipients_sorted unread_total
@@ -1079,6 +1079,12 @@ class TurnCosts(Domain):
         harnais dans la session suivent chacun leur convention de cache, comme
         :meth:`session_reread`."""
         raise NotImplementedError
+
+    @abc.abstractmethod
+    def last_profile(self, agent: str) -> dict | None:
+        """#9774 : le modèle et l'effort (`model`, `effort`) du dernier tour
+        valide de `agent` (ni annulé, ni d'appareil), ou None. Lecture seule,
+        pour le profil d'exécutant d'un assigné (#9770 : le tour fait foi)."""
 
     @abc.abstractmethod
     def first_after(self, agent: str, ts: float) -> dict | None:
