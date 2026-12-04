@@ -19,6 +19,8 @@
   ameesh work plan <id|fiche> [--start J] [--end J] [--delivery J] [--source S]  (L96)
                   [--estimate 90m] [--estimate-source S]                (L157, une tâche)
   ameesh work estimates [--app P] [--json]   (L157 : écarts réel/estimé, pour l'auditeur)
+  ameesh work estimate <lot> [--assignee X] [--explain] [--json]   (#9773 :
+                  effort, délai et coût en p50/p80 depuis le moteur #9771)
   ameesh work packet record <porteur> [--repo R] [--base SHA] [--head REF]
                              [--expect-pushed SHA] [--dry-run]
   ameesh work packet show <lot|porteur> [--json]   (#2443 : paquet d'une unité)
@@ -46,7 +48,7 @@ from .deprecated import DeprecatedAlias
 
 COMMANDS = ("link", "close", "sync-merges", "sync-branches", "sync-packets", "sync-github",
             "project-github",
-            "plan", "estimates", "schedule", "measure", "packet")
+            "plan", "estimate", "estimates", "schedule", "measure", "packet")
 
 
 def add_parsers(work_sub, func) -> None:
@@ -232,6 +234,22 @@ def add_parsers(work_sub, func) -> None:
     p_plan.add_argument("--json", action="store_true")
     p_plan.set_defaults(func=func)
 
+    p_est_one = work_sub.add_parser(
+        "estimate", help="#9773: effort, delay and cost of a work item at p50/p80 "
+                         "(read-only; text or --json, schema ameesh-estimate/1)")
+    p_est_one.add_argument("id", type=int, metavar="LOT",
+                           help="work item to estimate")
+    p_est_one.add_argument("--assignee", default=None, metavar="NAME",
+                           help="estimate for this executor instead of the lot's "
+                                "assignee: an agent name, human:<id>, or a Member "
+                                "of the canon")
+    p_est_one.add_argument("--explain", action="store_true",
+                           help="show the target, each group and its effectif, the "
+                                "fallback path and (when available) similar lots")
+    p_est_one.add_argument("--json", action="store_true",
+                           help="schema ameesh-estimate/1")
+    p_est_one.set_defaults(func=func)
+
     p_est = work_sub.add_parser(
         "estimates", help="actual/estimated gaps of delivered work items, by work item type and by "
                           "estimate author (median, p80); L157, for the auditor")
@@ -300,6 +318,17 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
     command = args.work_command
     if command == "plan":
         return _plan(db, args, cfg)
+    if command == "estimate":
+        from . import work_estimate
+        body, item, assignee, restricted = work_estimate.estimate(
+            db, args.id, assignee=args.assignee, cfg=cfg)
+        if args.json:
+            print(json.dumps(body, ensure_ascii=False, indent=2))
+        else:
+            print(work_estimate.format_estimate(body, item, assignee=assignee,
+                                                explain=args.explain,
+                                                restricted=restricted))
+        return 0
     if command == "estimates":
         from . import estimates
         if args.publish:

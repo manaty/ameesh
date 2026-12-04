@@ -1926,6 +1926,19 @@ class DevWork(DevDomain):
             "SELECT " + self._MEASURE_COLUMNS + " FROM work_item_measures"
             " WHERE work_item_id = %s", (int(item_id),))
         return rows[0] if rows else None
+
+    def measures(self, item_ids) -> list[dict]:
+        """#9773 : les mesures de ces lots en une lecture (mêmes colonnes que
+        `measure`), pour le corpus du moteur d'estimation. Les lots sans
+        mesure sont absents ; liste vide sans identifiant."""
+        ids = sorted({int(item) for item in item_ids or ()})
+        if not ids:
+            return []
+        return self.db.query(
+            "SELECT " + self._MEASURE_COLUMNS + " FROM work_item_measures"
+            " WHERE work_item_id = ANY(%s::bigint[]) ORDER BY work_item_id",
+            (ids,))
+
     def _footprint_overlaps(self, item_id, *, free_only=False,
                             start_on=False, blocking_only=True) -> list[dict]:
         """#4173, sous le verrou du graphe : les chevauchements de l'empreinte
