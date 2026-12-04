@@ -20346,6 +20346,16 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
                 account=compte)
         except (spawn_policy.SpawnToolsError, OSError, db_mod.DbError) as exc:
             return refuse("avatar_tools_unavailable", "attach: %s" % exc)
+        # #9751 (manaty/ameesh#7046): a declared MCP server that the policy
+        # drops is invisible in the session; say it to the avatar's human.
+        try:
+            for server, why in avatar_tools.dropped(avatar_applied, cfg.agent_dir(name)):
+                message = ("attach: MCP server %r declared by the card will not be "
+                           "loaded: %s" % (server, why))
+                log_async("[%s] %s" % (name, message))
+                print("ameesh %s" % message, file=sys.stderr, flush=True)
+        except (OSError, ValueError) as exc:
+            log_async("[%s] attach: MCP policy check failed (%s)" % (name, exc))
         argv = adapter.interactive_command(
             agent.get("session_id"),
             permission_mode=_attach_permission_mode(

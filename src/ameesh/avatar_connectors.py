@@ -202,6 +202,40 @@ def _url_pattern(config) -> str | None:
     return '%s://%s/*' % (parts.scheme, parts.netloc)
 
 
+def _url_admitted(pattern: str, url: str) -> bool:
+    """A `serverUrl` pattern (`*` wildcard) matches the whole URL."""
+    regex = '.*'.join(re.escape(part) for part in pattern.split('*'))
+    return re.fullmatch(regex, url) is not None
+
+
+def dropped(document: Mapping, servers: Mapping[str, Mapping],
+            mcp: Iterable[str]) -> list[tuple[str, str]]:
+    """#9751: the declared `mcp:` servers this settings document would drop.
+
+    Returns (server, reason) pairs, in card order. Claude Code drops a server
+    outside `allowedMcpServers` without any trace in the session (`/mcp` does
+    not list it), so the attach checks the policy it is about to apply.
+    """
+    allowed = [entry for entry in (document.get('allowedMcpServers') or ())
+               if isinstance(entry, Mapping)]
+    names = {entry.get('serverName') for entry in allowed if entry.get('serverName')}
+    patterns = [entry['serverUrl'] for entry in allowed
+                if isinstance(entry.get('serverUrl'), str)]
+    out = []
+    for name in mcp:
+        config = servers.get(name)
+        if not isinstance(config, Mapping):
+            out.append((name, 'absent from the MCP configuration'))
+            continue
+        url = config.get('url')
+        if isinstance(url, str) and not config.get('command') and patterns:
+            if not any(_url_admitted(pattern, url.strip()) for pattern in patterns):
+                out.append((name, 'remote server %s matches no serverUrl entry' % url))
+        elif name not in names:
+            out.append((name, 'not in allowedMcpServers'))
+    return out
+
+
 def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
              mcp: Iterable[str], mcp_tools: Mapping[str, list[str]],
              *, full: bool = False,

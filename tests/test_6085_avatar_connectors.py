@@ -91,6 +91,31 @@ class ConnectorPolicyTest(unittest.TestCase):
             {'serverUrl': 'http://127.0.0.1:4329/*'},
             {'serverName': 'rails'},
             {'serverUrl': 'https://mcp.slack.com/*'}])
+        applied = self.prepare()
+        self.assertEqual(policy.dropped(applied, self.tmp.name), [])
+
+    def test_attach_check_names_a_declared_server_the_policy_drops(self):
+        # #9751: the pre-fix settings (memoria by name only, next to a
+        # connector URL) drop memoria; the attach check says so.
+        applied = self.prepare()
+        path = policy.settings_path(applied)
+        document = self.settings()
+        document['allowedMcpServers'] = [
+            entry for entry in document['allowedMcpServers']
+            if entry != {'serverUrl': 'https://memoria.example/*'}]
+        with open(path, 'w') as handle:
+            json.dump(document, handle)
+        (dropped,) = policy.dropped(applied, self.tmp.name)
+        self.assertEqual(dropped[0], 'memoria')
+        self.assertIn('https://memoria.example/mcp', dropped[1])
+        self.assertEqual(avatar_connectors.dropped(
+            {'allowedMcpServers': []}, {'rails': {'command': 'x'}}, ['rails']),
+            [('rails', 'not in allowedMcpServers')])
+        self.assertEqual(avatar_connectors.dropped(
+            {'allowedMcpServers': [{'serverName': 'rails'}]}, {}, ['rails']),
+            [('rails', 'absent from the MCP configuration')])
+        self.assertIsNone(policy.settings_path(None))
+        self.assertEqual(policy.dropped(None, self.tmp.name), [])
 
     def test_hook_refuses_every_mcp_tool_not_named_in_the_card(self):
         self.prepare()

@@ -263,6 +263,17 @@ def settings_path(applied: Applied | None) -> str | None:
     return args[index + 1] if index + 1 < len(args) else None
 
 
+def dropped(applied: Applied | None, state_dir: str) -> list[tuple[str, str]]:
+    """#9751: declared `mcp:` servers the applied settings would not load."""
+    path = settings_path(applied)
+    if not path:
+        return []
+    with open(path, encoding='utf-8') as handle:
+        document = json.load(handle)
+    servers = _written_servers(os.path.join(state_dir, spawn.MCP_FILE))
+    return avatar_connectors.dropped(document, servers, applied.proof.get('mcp') or ())
+
+
 def rehash(applied: Applied, state_dir: str) -> Applied:
     """Recompute the proof digest after a settings hook merge (#7863 attach)."""
     args = list(applied.args)
