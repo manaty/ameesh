@@ -93,8 +93,8 @@ def append(db, project_id, version, request_id, revision, action, relation,
     return db.query("""
         INSERT INTO roadmap_project_link_events AS e
                (project_id, version, request_id, revision, action, relation,
-                lot_id, package_id, package_canon, actor, verification, binding_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                lot_id, package_id, package_canon, actor, verification, binding_id, authority_version)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
         RETURNING """ + _EVENT_COLUMNS,
         (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor, verification, binding_id))[0]
 

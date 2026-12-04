@@ -128,7 +128,8 @@ class LinkAuthorityPostgresTest(project_links_tests.ProjectLinksTest):
         self.previous_insert("roadmap_project_link_events", {
             "project_id": "acme/routing", "version": 1, "request_id": "previous",
             "revision": "main@abc", "action": "attach", "relation": "contribution",
-            "lot_id": lot, "actor": "human:alex"}, added=("verification", "binding_id"))
+            "lot_id": lot, "actor": "legacy-agent"}, added=("verification", "binding_id", "authority_version"))
+        self.assertIsNone(self.db.query("SELECT authority_version FROM roadmap_project_link_events WHERE request_id='previous'")[0]["authority_version"])
         view = links.project_work(self.db, "acme/routing")
         self.assertEqual(view["lots"][0]["id"], lot)
         self.assertEqual(view["lots"][0]["paths"][0]["verification"], "verified")
@@ -149,13 +150,13 @@ class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
         self.db.execute(f"GRANT SELECT, INSERT ON roadmap_project_link_events TO {role}")
         self.refused("UPDATE roadmap_projects SET id='acme/changed' WHERE id='acme/test'")
         template = ("INSERT INTO roadmap_project_link_events "
-                    "(project_id,version,request_id,revision,action,relation,lot_id,actor,verification,binding_id) "
-                    "VALUES ('acme/test',{version},'{request}','r','{action}','contribution'," + str(lot) + ",'{actor}','verified',{binding})")
+                    "(project_id,version,request_id,revision,action,relation,lot_id,actor,verification,binding_id,authority_version) "
+                    "VALUES ('acme/test',{version},'{request}','r','{action}','contribution',{lot},'{actor}','verified',{binding},1)")
         self.refused("SELECT ameesh_roadmap_link_agent_authorized('pg_catalog','acme/test','bureau',1)",
                      "invalid project link schema")
-        self.refused(template.format(version=1, request="unbound", action="attach", actor="bureau", binding=999999))
+        self.refused(template.format(version=1, request="unbound", action="attach", actor="bureau", binding=999999, lot=lot))
         with self.assertRaisesRegex(Exception, "authorized bound agent"):
-            self.db.execute(template.format(version=1, request="owner-unbound", action="attach", actor="bureau", binding=999999))
+            self.db.execute(template.format(version=1, request="owner-unbound", action="attach", actor="bureau", binding=999999, lot=lot))
         self.bind("gantt-session")
         binding = self.db.query("SELECT id FROM session_bindings WHERE session_id='gantt-session'")[0]["id"]
         self.db.execute("INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active) "
@@ -165,24 +166,24 @@ class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
         self.db.execute("INSERT INTO roadmap_project_link_events "
                         "(project_id,version,request_id,revision,action,relation,lot_id,actor) "
                         "VALUES ('acme/verified',1,'human','r','attach','contribution',%s,'human:jo')", (verified_lot,))
-        detach_verified = template.replace('acme/test', 'acme/verified').replace(str(lot), str(verified_lot)).format(
-            version=2, request="detach-verified", action="detach", actor="bureau", binding=binding)
+        detach_verified = template.replace('acme/test', 'acme/verified').format(
+            version=2, request="detach-verified", action="detach", actor="bureau", binding=binding, lot=verified_lot)
         self.refused(detach_verified, "cannot detach a verified link")
         self.assertEqual([item["id"] for item in links.project_work(self.db, "acme/verified")["lots"]], [verified_lot])
-        self.refused(template.format(version=1, request="forgery", action="attach", actor="human:jo", binding=binding))
-        self.refused(template.format(version=1, request="other", action="attach", actor="other", binding=binding))
-        result = self.sql(template.format(version=1, request="proposal", action="attach", actor="bureau", binding=binding))
+        self.refused(template.format(version=1, request="forgery", action="attach", actor="human:jo", binding=binding, lot=lot))
+        self.refused(template.format(version=1, request="other", action="attach", actor="other", binding=binding, lot=lot))
+        result = self.sql(template.format(version=1, request="proposal", action="attach", actor="bureau", binding=binding, lot=lot))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.db.query("SELECT verification FROM roadmap_project_link_events "
                                       "WHERE request_id='proposal'")[0]["verification"], "proposed")
-        self.refused(template.format(version=2, request="verify", action="verify", actor="bureau", binding=binding))
-        self.refused(template.format(version=2, request="verify-human", action="verify", actor="human:jo", binding=binding))
+        self.refused(template.format(version=2, request="verify", action="verify", actor="bureau", binding=binding, lot=lot))
+        self.refused(template.format(version=2, request="verify-human", action="verify", actor="human:jo", binding=binding, lot=lot))
         # A synchronized project card may still contain the former agent name.
         self.db.execute("UPDATE agent_registry SET aliases=ARRAY['bureau-before-rename'] WHERE name='bureau'")
         self.db.execute("UPDATE roadmap_projects SET definition=jsonb_set(definition, "
                         "'{delegates,links}', '[\"agent:bureau-before-rename\"]'::jsonb) "
                         "WHERE id='acme/test'")
-        result = self.sql(template.format(version=2, request="after-rename", action="detach", actor="bureau", binding=binding))
+        result = self.sql(template.format(version=2, request="after-rename", action="detach", actor="bureau", binding=binding, lot=lot))
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

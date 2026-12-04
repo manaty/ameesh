@@ -38,6 +38,7 @@ class NonAdditiveTest(unittest.TestCase):
             "create function f(a text, b timestamptz default now()) returns int language sql"
             " as 'select 1'; revoke all on function f(text, timestamptz) from public;"
             " grant execute on function f(text, timestamptz) to r;",
+            "create function f() returns int language sql as $$select 1$$; revoke all on function f() from public;",
             "create table n (id int); alter table n add unique (id);",
             "-- en-tête\ncreate table n (id int);\n/* entre deux */ alter table n add unique (id);",
             "alter table t add column c text default 'please add this';",
@@ -188,8 +189,8 @@ class NonAdditiveTest(unittest.TestCase):
             ("do $$ begin alter table t add -- separation\n unique (c); end $$;",
              "in a string (not analysed)"),
             ("create table n (id int); alter table n add /* x */ unique (id);", "add unique"),
-            ("create function f() returns int language sql as $$select 1$$;"
-             " revoke all on function f() from public;", "revoke on f"),
+            ("revoke all on function f() from public; create function f() returns int language sql as $$select 1$$;", "revoke on f"),
+            ("do $$ begin null; end $$; create function f() returns int language sql as $$select 1$$; revoke all on function f() from public;", "revoke on f"),
             ('create table "n" (id int); revoke insert on n from app;', "revoke on n"),
             ("create table n (id int, c text default 'drop'); revoke insert on n from app;",
              "revoke on n"),

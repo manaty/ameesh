@@ -2,6 +2,7 @@
 -- Link state remains an append-only event; pre-existing links were accepted.
 ALTER TABLE roadmap_project_link_events
     ADD COLUMN binding_id bigint CHECK (binding_id > 0),
+    ADD COLUMN authority_version smallint,
     ADD COLUMN verification text NOT NULL DEFAULT 'verified'
     CHECK (verification IN ('proposed', 'verified'));
 -- Keep the N-1 action vocabulary until signed verification is implemented.
@@ -32,11 +33,6 @@ BEGIN
         )$q$, s, s, s, s) INTO allowed USING project, actor, binding;
     RETURN allowed;
 END $$;
-DO $pin$
-BEGIN
-    EXECUTE format('ALTER FUNCTION %I.ameesh_roadmap_link_agent_authorized(text,text,text,bigint) SET search_path = %I, pg_temp',
-                   current_schema(), current_schema());
-END $pin$;
 REVOKE ALL ON FUNCTION ameesh_roadmap_link_agent_authorized(text, text, text, bigint) FROM PUBLIC;
 
 -- Serialize link versions without granting executors UPDATE on projects.
@@ -49,18 +45,32 @@ BEGIN
     END IF;
     RETURN QUERY EXECUTE format('SELECT p.revision, p.definition FROM %I.roadmap_projects p WHERE p.id=$1 AND p.active FOR UPDATE', s) USING project;
 END $$;
+REVOKE ALL ON FUNCTION ameesh_roadmap_link_lock_project(text, text) FROM PUBLIC;
+
+DO $pin$
+BEGIN
+    EXECUTE format('ALTER FUNCTION %I.ameesh_roadmap_link_agent_authorized(text,text,text,bigint) SET search_path = %I, pg_temp',
+                   current_schema(), current_schema());
+END $pin$;
+
 DO $pin$
 BEGIN
     EXECUTE format('ALTER FUNCTION %I.ameesh_roadmap_link_lock_project(text,text) SET search_path = %I, pg_temp',
                    current_schema(), current_schema());
 END $pin$;
-REVOKE ALL ON FUNCTION ameesh_roadmap_link_lock_project(text, text) FROM PUBLIC;
 
 CREATE FUNCTION ameesh_roadmap_link_insert_guard() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE revision text; definition jsonb; current_version bigint; prior text; prior_state text;
         allowed boolean; trusted boolean; human boolean; principal text;
 BEGIN
+    -- Legacy inserts remain readable as the audit trail for the N-1 window.
+    IF NEW.authority_version IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.authority_version <> 1 THEN
+        RAISE EXCEPTION 'unsupported link authority version';
+    END IF;
     NEW.created_at := clock_timestamp();
     trusted := current_user::regrole = (SELECT relowner FROM pg_class WHERE oid = TG_RELID);
     human := starts_with(NEW.actor, 'human:');
@@ -110,6 +120,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+-- ameesh: trigger compatible with previous code
 CREATE TRIGGER roadmap_project_link_insert_guard BEFORE INSERT ON roadmap_project_link_events
     FOR EACH ROW EXECUTE FUNCTION ameesh_roadmap_link_insert_guard();
 
