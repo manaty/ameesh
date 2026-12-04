@@ -16,7 +16,8 @@ from unittest import mock
 
 from ameesh import app_alerts, avatars, notify, notify_gap, registry, storage
 
-from .test_8344_app_alerts import ALICE, APP, CliTest, _PgCase
+from . import test_8344_app_alerts as t8344
+from .test_8344_app_alerts import ALICE, APP, _PgCase
 
 
 class TextTest(_PgCase):
@@ -76,7 +77,7 @@ class LivenessTest(_PgCase):
 
 
 class LivenessCliTest(_PgCase):
-    run_cli = CliTest.run_cli
+    run_cli = t8344.CliTest.run_cli
 
     def test_avertissement_et_refus(self):
         base = ("raise", "--app", APP, "--type", "triage_stalled", "--key", "q1",
@@ -162,8 +163,6 @@ class AvatarSnapshotTest(_NoCanonCase):
     def test_pas_d_avatar_pour_une_route(self):
         self.assertIsNone(self.raise_(route="triage-team")["avatar"])
 
-
-del CliTest
 
 if __name__ == "__main__":
     import unittest
