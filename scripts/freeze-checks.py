@@ -78,6 +78,12 @@ rien vérifier ou d'un rouge d'environnement à chaque gel.
 #9703 : le document OpenAPI doit aussi correspondre au schéma servi, même
 si seul son code source change et que la garde des types clients ne tourne pas.
 
+#9800 : le guest de prévalidation refuse `socket(AF_UNIX)` (seccomp, #4071) ;
+`compileall -j 0` y meurt dans son forkserver avant de compiler un seul
+fichier (OSError 97). La compilation se replie en série dans ce cas, comme
+quand le TMPDIR est trop long : le contrôle reste réel, il ne dépend plus de
+la famille de socket de l'hôte.
+
 Usage : scripts/freeze-checks.py   (à la racine d'un arbre ameesh)
 Sortie : 0 tous verts, 1 au moins un rouge, 2 hors d'un arbre ameesh.
 """
@@ -332,16 +338,43 @@ def warn_checks(root: str, environ) -> tuple:
               *tests]),), "%d changed test(s)" % len(tests)
 
 
-def _run(check, root: str, env: dict) -> tuple:
-    name, args = check
+def _serial_compilation(env: dict) -> bool:
+    """`compileall -j` doit-il tourner en série dans cet environnement ?
+
+    Le forkserver de `multiprocessing` ouvre une socket `AF_UNIX` ; deux
+    environnements la lui refusent : un TMPDIR si long que le chemin dépasse
+    la limite de `sun_path`, et un bac à sable qui bloque la famille (#9800 :
+    le guest de prévalidation, seccomp, OSError 97 ; #5607). `-j 0` échouerait
+    avant de compiler un fichier : on compile en série, le contrôle reste réel.
+    """
     # multiprocessing's forkserver adds a socket path below TMPDIR.  When
     # the inherited directory leaves less than 40 bytes, run compilation
     # serially instead of failing before any file is checked.
-    if (name == "compilation" and "-j" in args
-            and any(len(os.fsencode(env.get(key) or "")) + 40 > 107
-                    for key in ("TMPDIR", "TMP", "TEMP"))):
-        args = list(args)
-        args[args.index("-j") + 1] = "1"
+    if any(len(os.fsencode(env.get(key) or "")) + 40 > 107
+           for key in ("TMPDIR", "TMP", "TEMP")):
+        return True
+    try:
+        import socket
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except (AttributeError, OSError):
+        return True
+    probe.close()
+    return False
+
+
+def _compilation_args(args: list, env: dict) -> list:
+    """Les arguments de `compileall`, en série quand l'environnement l'exige."""
+    if "-j" not in args or not _serial_compilation(env):
+        return args
+    args = list(args)
+    args[args.index("-j") + 1] = "1"
+    return args
+
+
+def _run(check, root: str, env: dict) -> tuple:
+    name, args = check
+    if name == "compilation":
+        args = _compilation_args(args, env)
     start = time.monotonic()
     try:
         proc = subprocess.run([sys.executable, *args], cwd=root, env=env,

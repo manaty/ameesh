@@ -236,6 +236,41 @@ class ScriptTest(unittest.TestCase):
         pathlib.Path(root, "tests", "test_casse.py").write_text("def (:\n", encoding="utf-8")
         self.assertNotEqual(script._run(check, root, env)[1], 0)
 
+    def test_compilation_sans_af_unix_passe_en_serie(self):
+        """#9800 : le guest refuse AF_UNIX ; `compileall -j 0` y meurt dans son
+        forkserver avant de compiler un fichier (OSError 97, #5607). Le repli
+        en série ne l'ouvre pas et le contrôle reste réel."""
+        import socket
+        real = socket.socket
+
+        def refuse_unix(family=-1, type=-1, proto=-1, fileno=None):
+            if family == socket.AF_UNIX:
+                raise OSError(97, "Address family not supported by protocol")
+            return real(family, type, proto, fileno)
+
+        args = ["-m", "compileall", "-q", "-j", "0", "src", "scripts", "tests"]
+        with mock.patch.object(socket, "socket", refuse_unix):
+            self.assertTrue(script._serial_compilation({}))
+            prepared = script._compilation_args(args, {})
+        self.assertEqual(prepared[prepared.index("-j") + 1], "1")
+        self.assertEqual(args[args.index("-j") + 1], "0")
+        self.assertEqual(script._compilation_args(args, {})[4], "0")
+
+    def test_compilation_utilise_le_repli_serie(self):
+        root = self.tree()
+        check = next(c for c in script.CHECKS if c[0] == "compilation")
+        captured = {}
+
+        def fake_run(argv, **_kwargs):
+            captured["argv"] = argv
+            return subprocess.CompletedProcess(argv, 0, b"")
+
+        with mock.patch.object(script, "_serial_compilation", return_value=True), \
+                mock.patch.object(script.subprocess, "run", fake_run):
+            self.assertEqual(script._run(check, root, {})[1], 0)
+        argv = captured["argv"]
+        self.assertEqual(argv[argv.index("-j") + 1], "1")
+
     def test_hors_d_un_arbre_ameesh(self):
         root = tempfile.mkdtemp(prefix="ameesh-2542-vide-")
         self.addCleanup(shutil.rmtree, root, True)
