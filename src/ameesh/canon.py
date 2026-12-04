@@ -1022,6 +1022,9 @@ class Member:
     #: holds non-urgent pushes.  Stored in canonical text form; a window
     #: without a readable `timezone` is refused (fail-open at delivery).
     quiet_hours: str | None = None
+    working_hours: dict | None = None
+    capacity: float | None = None
+    absences: list | None = None
 
 
 @dataclass
@@ -4994,6 +4997,23 @@ class _Loader:
                              "(the window is local time)", **where)
                 else:
                     quiet_hours = window.text
+        # Do not expose calendar values or reasons in diagnostics.
+        from . import member_availability as calendar
+        parsed_calendar = {}
+        for key in ("working_hours", "capacity", "absences"):
+            try:
+                parsed_calendar[key] = getattr(calendar, key)(fiche.data.get(key))
+                if key == "working_hours" and parsed_calendar[key] is not None and not timezone:
+                    raise ValueError("working_hours requires a readable timezone")
+                if key == "absences" and parsed_calendar[key] and not timezone:
+                    raise ValueError("absences require a readable timezone")
+            except ValueError as exc:
+                self.add("member-" + key.replace("_", "-") + "-invalid", ERROR,
+                         str(exc), **where)
+                parsed_calendar[key] = {} if key == "working_hours" else None
+                parsed_calendar["invalid"] = True
+        if parsed_calendar.get("invalid"):
+            parsed_calendar["working_hours"] = {}
         eligible = fiche.data.get("incident_eligible")
         if eligible is None:
             incident_eligible = False
@@ -5014,7 +5034,8 @@ class _Loader:
                                       "member-local-accounts-invalid"),
             timezone=timezone,
             incident_eligible=incident_eligible,
-            quiet_hours=quiet_hours))
+            quiet_hours=quiet_hours, working_hours=parsed_calendar["working_hours"],
+            capacity=parsed_calendar["capacity"], absences=parsed_calendar["absences"] or []))
 
     def _roles(self, fiche: Fiche, where: dict, subject: dict) -> list[str] | None:
         """L244 (#420) : les rôles déclarés d'une fiche Agent/Persona.
