@@ -8,6 +8,7 @@ conservation (au-delà de 12 mois : agrégé sans le nom, détail effacé).
 """
 from __future__ import annotations
 
+import inspect
 import unittest
 from unittest import mock
 
@@ -130,6 +131,35 @@ class HumanEffortPgTest(PgTestCase):
         he.collect(self.db, days=1)
         self.assertEqual(self.store.detail(person=ANNA)["rows"], rows)
 
+    def test_collect_reads_human_messages_in_an_agent_session_on_a_lot(self):
+        self.db.execute("INSERT INTO conversation_heads (agent) VALUES ('dev1')")
+        self.db.execute(
+            "INSERT INTO persona_sessions (persona, session_id, work_item, started_at)"
+            " VALUES ('dev1', 's1', %s, now() - interval '1 hour')", (str(self.beta),))
+        for seq, ago in ((1, "30 minutes"), (2, "20 minutes")):
+            self.db.execute(
+                "INSERT INTO conversation_log (agent, seq, kind, author, text, project,"
+                " created_at) VALUES ('dev1', %s, 'human_message', %s, 'go', 'beta',"
+                " now() - %s::interval)", (seq, ANNA, ago))
+        he.collect(self.db, days=0)
+        rows = self.store.detail(person=ANNA)["rows"]
+        self.assertEqual([(r["lot"], r["traces"]) for r in rows], [(self.beta, 2)])
+        self.assertAlmostEqual(rows[0]["minutes"], 20.0, places=0)
+
+    def test_collect_resumes_from_the_last_collected_day(self):
+        # Premier passage : tout l'historique conservé, pas seulement hier.
+        self.event(self.acme, ANNA, "40 days")
+        first = he.collect(self.db)
+        self.assertEqual(first["since_day"], self.months_ago(12))
+        self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
+        # Ensuite : la veille du dernier jour collecté (reprise d'interruption).
+        self.db.execute("UPDATE human_effort_state SET collected_through ="
+                        " (now() AT TIME ZONE 'UTC')::date - 5")
+        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(0, 6))
+        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(0, 1))
+        # le détail hors fenêtre n'est pas touché
+        self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
+
     def test_recompute_never_recreates_purged_detail(self):
         old = self.months_ago(12, 3)
         written = self.store.replace(since_day=old, rows=[{
@@ -138,32 +168,43 @@ class HumanEffortPgTest(PgTestCase):
         self.assertEqual(written, 0)
 
     # -- visibilité ---------------------------------------------------------
+    def read(self, viewer, *, person=None, project=None, responsible=None, agent=None):
+        """`profile` tel qu'un humain le lance : qui lit vient de l'uid, le
+        responsable du canon, la session d'agent de l'ascendance."""
+        with mock.patch.object(he, "unix_human", return_value=viewer), \
+                mock.patch.object(he, "canon_responsible",
+                                  return_value=responsible or self.responsible), \
+                mock.patch("ameesh.decisions.agent_session_reason", return_value=agent):
+            return he.profile(None, self.db, person=person, project=project)
+
+    def test_caller_never_supplies_the_viewer_nor_the_responsible(self):
+        params = set(inspect.signature(he.profile).parameters)
+        self.assertEqual(params, {"cfg", "db", "person", "project"})
+
     def test_person_sees_her_whole_profile(self):
         self.seed(ANNA, self.acme, self.months_ago(1), 30)
         self.seed(ANNA, self.beta, self.months_ago(1), 15)
-        out = he.profile(self.db, person=ANNA, viewer=ANNA,
-                         responsible_of=self.responsible)
+        out = self.read(ANNA)
         self.assertEqual(out["schema"], he.SCHEMA)
+        self.assertEqual(out["person"], ANNA)
         self.assertEqual(out["total_minutes"], 45.0)
         self.assertEqual([lot["lot"] for lot in out["lots"]], [self.acme, self.beta])
         self.assertEqual(out["retention"]["months"], 12)
         self.assertFalse(out["calendar"]["bounded"])
         self.assertIn("#7029", out["calendar"]["note"])
-        self.assertIn("commits", out["sources"]["missing"])
+        self.assertEqual(out["sources"], {"used": ["journal", "mail", "session"],
+                                          "missing": ["commits"]})
 
     def test_responsible_sees_only_the_project_he_is_responsible_of(self):
         self.seed(ANNA, self.acme, self.months_ago(1), 30)
         self.seed(ANNA, self.beta, self.months_ago(1), 15)
-        out = he.profile(self.db, person=ANNA, viewer=OWNER, project="acme",
-                         responsible_of=self.responsible)
+        out = self.read(OWNER, person=ANNA, project="acme")
         self.assertEqual(out["total_minutes"], 30.0)
         self.assertEqual([lot["lot"] for lot in out["lots"]], [self.acme])
         with self.assertRaises(he.Refused):
-            he.profile(self.db, person=ANNA, viewer=OWNER, project="beta",
-                       responsible_of=self.responsible)
+            self.read(OWNER, person=ANNA, project="beta")
         with self.assertRaises(he.Refused):  # sans projet : jamais tout le profil
-            he.profile(self.db, person=ANNA, viewer=OWNER,
-                       responsible_of=self.responsible)
+            self.read(OWNER, person=ANNA)
 
     def test_third_party_is_refused_without_any_read(self):
         self.seed(ANNA, self.acme, self.months_ago(1), 30)
@@ -173,17 +214,17 @@ class HumanEffortPgTest(PgTestCase):
                                     ("human:?", "acme"), ("", None)):
                 with self.subTest(viewer=viewer, project=project):
                     with self.assertRaises(he.Refused):
-                        he.profile(self.db, person=ANNA, viewer=viewer,
-                                   project=project, responsible_of=self.responsible)
+                        self.read(viewer, person=ANNA, project=project)
             with self.assertRaises(he.Refused):  # responsable inconnu : refus
-                he.profile(self.db, person=ANNA, viewer=OWNER, project="acme",
-                           responsible_of=lambda project: None)
+                self.read(OWNER, person=ANNA, project="acme",
+                          responsible=lambda project: None)
+            with self.assertRaises(he.Refused):  # un agent, même pour soi
+                self.read(ANNA, agent="process 1: agent dev1")
 
     def test_no_read_returns_several_people(self):
         self.seed(ANNA, self.acme, self.months_ago(1), 30)
         self.seed(BOB, self.acme, self.months_ago(1), 60)
-        out = he.profile(self.db, person=ANNA, viewer=OWNER, project="acme",
-                         responsible_of=self.responsible)
+        out = self.read(OWNER, person=ANNA, project="acme")
         self.assertEqual(out["total_minutes"], 30.0)
         self.assertNotIn(BOB, repr(out))
 

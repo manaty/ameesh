@@ -283,6 +283,14 @@ FERMEES = {
     "attach_grant_events": {"id", "at", "outcome", "code", "reason", "human", "agent",
                             "host", "tenant", "device_key", "attach_id", "nonce", "exp",
                             "checked_by"},
+    # #9777 (0641): human effort per person is private (the person and the
+    # project's responsible only, through `ameesh effort profile`); the
+    # anonymous aggregate and the collection marker are not supervision
+    # material either: closed to both roles, no GRANT added.
+    "human_effort": {"person", "work_item_id", "day", "project", "team", "lot_type",
+                     "minutes", "traces", "bounded", "computed_at"},
+    "human_effort_aggregates": {"team", "lot_type", "month", "minutes", "entries"},
+    "human_effort_state": {"singleton", "collected_through"},
     # #373 (L85) : rôles des agents dans la vue d'ensemble — fermés tant que le
     # contrat des rôles superviseur ne les accorde pas (paquet horaire du 15/10)
     "agent_mesh_overview": {"roles", "aliases"},  # #423 : 0418 avant 0428 sur un schéma neuf

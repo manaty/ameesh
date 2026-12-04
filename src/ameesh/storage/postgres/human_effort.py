@@ -18,11 +18,13 @@ class HumanEffort(Contract):
         self.db = db
 
     def traces(self, *, days, margin_s):
+        today = "(now() AT TIME ZONE 'UTC')::date"
         bounds = self.db.query(
-            "SELECT ((now() AT TIME ZONE 'UTC')::date - %s::int)::text AS since_day,"
-            "       " + _CUTOFF + "::text AS cutoff", (int(days),))[0]
-        # Les deux sources rattachées à un lot : le journal (notes, gestes,
-        # transitions) et le courrier (messages, réponses aux décisions).
+            "SELECT greatest(coalesce(" + today + " - %s::int,"
+            "                         (SELECT collected_through - 1 FROM human_effort_state),"
+            "                         " + _CUTOFF + "), " + _CUTOFF + ")::text AS since_day,"
+            "       " + _CUTOFF + "::text AS cutoff",
+            (None if days is None else int(days),))[0]
         rows = self.db.query(
             """
             WITH since AS (
@@ -38,6 +40,22 @@ class HumanEffort(Contract):
                  WHERE m.sender ~ '^human:[^?[:space:]]+$'
                    AND m.work_item_id ~ '^[1-9][0-9]{0,17}$'
                    AND m.created_at >= since.ts
+                UNION ALL
+                -- un message d'humain dans la séance d'un agent : au lot de
+                -- la séance de l'agent ouverte à cet instant
+                SELECT c.author, coalesce(
+                           CASE WHEN c.lot ~ '^[1-9][0-9]{0,17}$' THEN c.lot::bigint END,
+                           (SELECT s.work_item::bigint FROM persona_sessions s
+                             WHERE s.persona = c.agent
+                               AND s.work_item ~ '^[1-9][0-9]{0,17}$'
+                               AND s.started_at <= c.created_at
+                               AND coalesce(s.ended_at, 'infinity') >= c.created_at
+                             ORDER BY s.started_at DESC LIMIT 1)),
+                       c.created_at, 'session'
+                  FROM conversation_log c, since
+                 WHERE c.kind = 'human_message'
+                   AND c.author ~ '^human:[^?[:space:]]+$'
+                   AND c.created_at >= since.ts
             )
             SELECT t.person, t.lot, extract(epoch FROM t.at)::float8 AS ts, t.kind,
                    coalesce(w.app, '') AS project,
@@ -71,6 +89,11 @@ class HumanEffort(Contract):
                  WHERE r.day >= %s::date AND r.day >= """ + _CUTOFF + """
                 RETURNING 1
                 """, (payload, since_day))
+            tx.execute(
+                "INSERT INTO human_effort_state (singleton, collected_through)"
+                " VALUES (true, (now() AT TIME ZONE 'UTC')::date)"
+                " ON CONFLICT (singleton) DO UPDATE"
+                " SET collected_through = excluded.collected_through")
         return len(written)
 
     def purge(self):

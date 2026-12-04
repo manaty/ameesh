@@ -2,7 +2,8 @@
 """#9777 — effort humain déduit des traces, profil par personne (#7034 §1, §8, §11).
 
 L'effort d'un humain sur un lot n'est jamais saisi : il est déduit de ses
-traces rattachées au lot (journal du lot, courrier). Les traces d'une
+traces rattachées au lot (journal du lot, courrier, messages de séance à
+un agent au travail sur le lot). Les traces d'une
 personne forment des séances : deux traces séparées de plus de `GAP_S`
 ouvrent une nouvelle séance. Le temps entre deux traces d'une même séance
 va au lot de la seconde ; la première trace d'une séance compte `LEAD_S`
@@ -11,7 +12,9 @@ borné à ses heures de travail ; sans lui, la durée n'est pas bornée et
 chaque ligne le dit (`bounded: false`).
 
 Vie privée : le profil d'une personne n'est lu que par elle, ou par le
-responsable du projet pour CE projet seulement ; aucune lecture ne rend
+responsable du projet pour CE projet seulement ; `profile` établit lui-même
+qui lit (uid du processus, jamais une session d'agent) et le responsable
+(canon) : l'appelant ne fournit ni l'un ni l'autre. Aucune lecture ne rend
 plusieurs personnes, ni rang, ni comparaison. Le détail est gardé
 `RETENTION_MONTHS` mois glissants, puis agrégé sans le nom (équipe × type ×
 mois) et effacé (`purge`). Contrat : docs/design/human-effort.md.
@@ -36,11 +39,9 @@ SCHEMA = "ameesh-human-effort/1"
 GAP_S = 30 * 60
 #: le temps compté pour la première trace d'une séance
 LEAD_S = 10 * 60
-#: jours recalculés à chaque passe de l'exécuteur (hier et aujourd'hui)
-COLLECT_DAYS = 1
 #: sources lues aujourd'hui, et celles qui ne le sont pas encore (signalées)
-SOURCES = ("journal", "mail")
-MISSING_SOURCES = ("commits", "sessions")
+SOURCES = ("journal", "mail", "session")
+MISSING_SOURCES = ("commits",)
 _PERSON_RE = re.compile(r"^human:[^?\s]+$")
 
 
@@ -125,14 +126,17 @@ def effort(traces: Iterable[dict], *, calendar=None, gap_s: int = GAP_S,
     return {"rows": rows, "bounded": calendar is not None, "skipped": skipped}
 
 
-def collect(db, *, days: int = COLLECT_DAYS, calendar=None) -> dict:
-    """Recalcule le détail des `days` derniers jours (et d'aujourd'hui) depuis
-    les traces, et le remplace. Les traces de la veille du premier jour
-    (`GAP_S`) donnent le contexte d'une séance commencée avant minuit."""
-    if days < 0:
+def collect(db, *, days: Optional[int] = None, calendar=None) -> dict:
+    """Recalcule le détail depuis les traces et le remplace : les `days`
+    derniers jours (et aujourd'hui), ou, sans `days`, depuis la veille du
+    dernier jour collecté (tout l'historique conservé au premier passage,
+    la reprise après une interruption ensuite). Les traces des `GAP_S`
+    précédant le premier jour donnent le contexte d'une séance commencée
+    avant minuit."""
+    if days is not None and days < 0:
         raise ValueError("collect: days >= 0")
     store = storage.of(db).human_effort
-    read = store.traces(days=int(days), margin_s=GAP_S)
+    read = store.traces(days=None if days is None else int(days), margin_s=GAP_S)
     result = effort(read["rows"], calendar=calendar)
     rows = [r for r in result["rows"] if r["day"] >= read["since_day"]]
     written = store.replace(since_day=read["since_day"], rows=rows)
@@ -145,16 +149,13 @@ def purge(db) -> dict:
     return storage.of(db).human_effort.purge()
 
 
-def profile(db, *, person: str, viewer: str,
-            responsible_of: Callable[[str], Optional[str]],
-            project: Optional[str] = None) -> dict:
-    """Le profil d'effort d'UNE personne, pour `viewer`.
-
-    La personne elle-même lit tout son profil (ou un projet). Un autre humain
-    ne le lit que pour un `project` dont il est le responsable
-    (`responsible_of(project)`), restreint à ce projet. Tout autre cas lève
-    `Refused`, sans rien lire : un refus ne dit pas si la personne a des
-    données."""
+def _authorize(person: Optional[str], viewer: Optional[str],
+               responsible_of: Callable[[str], Optional[str]],
+               project: Optional[str]) -> tuple[str, Optional[str]]:
+    """La personne lit tout son profil (ou un projet) ; un autre humain ne le
+    lit que pour un `project` dont il est le responsable, restreint à ce
+    projet. Tout autre cas lève `Refused`, avant toute lecture : un refus ne
+    dit pas si la personne a des données."""
     person, viewer = _person(person), _person(viewer)
     if person is None or viewer is None:
         raise Refused("profile: person and viewer must be human:<id>")
@@ -166,6 +167,24 @@ def profile(db, *, person: str, viewer: str,
         if _person(responsible_of(project)) != viewer:
             raise Refused("profile: %s is not the responsible of project %s"
                           % (viewer, project))
+    return person, project
+
+
+def profile(cfg, db, *, person: Optional[str] = None,
+            project: Optional[str] = None) -> dict:
+    """Le profil d'effort d'UNE personne (par défaut, celle qui lit).
+
+    Qui lit n'est pas un argument : c'est le compte Unix du processus, et une
+    session d'agent est refusée ; le responsable d'un projet vient du canon.
+    Voir `_authorize` pour la règle."""
+    from . import decisions
+
+    reason = decisions.agent_session_reason(cfg, db)
+    if reason:
+        raise Refused("profile: refused in an agent session (%s)" % reason)
+    viewer = unix_human()
+    person, project = _authorize(person or viewer, viewer, canon_responsible(cfg),
+                                 project)
     read = storage.of(db).human_effort.detail(person=person, project=project)
     lots: dict[int, dict] = {}
     by_type: dict[str, dict] = {}
@@ -235,7 +254,9 @@ def build_parser() -> argparse.ArgumentParser:
                       " another person)")
     show.add_argument("--json", action="store_true")
     run = sub.add_parser("collect", help="recompute the recent days from the traces")
-    run.add_argument("--days", type=int, default=COLLECT_DAYS)
+    run.add_argument("--days", type=int, default=None,
+                     help="recompute these last days (default: since the last"
+                     " collected day, the whole retention the first time)")
     sub.add_parser("purge", help="aggregate without the name, then erase, the"
                    " detail older than %d months" % RETENTION_MONTHS)
     return parser
@@ -263,8 +284,6 @@ def _render(out: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     from . import config as config_mod
     from . import db as db_mod
-    from . import decisions
-
     args = build_parser().parse_args(argv)
     cfg = config_mod.load()
     try:
@@ -279,16 +298,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "purge":
             print(json.dumps(purge(db), sort_keys=True))
             return 0
-        # Un agent ne lit jamais le profil d'un humain, même le sien.
-        reason = decisions.agent_session_reason(cfg, db)
-        if reason:
-            print("ameesh effort profile: refused in an agent session (%s)" % reason,
-                  file=sys.stderr)
-            return 3
-        viewer = unix_human()
         try:
-            out = profile(db, person=args.person or viewer, viewer=viewer,
-                          responsible_of=canon_responsible(cfg), project=args.project)
+            out = profile(cfg, db, person=args.person, project=args.project)
         except Refused as exc:
             print("ameesh effort: %s" % exc, file=sys.stderr)
             return 3

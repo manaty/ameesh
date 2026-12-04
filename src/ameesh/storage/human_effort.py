@@ -15,13 +15,17 @@ class HumanEffort(abc.ABC):
     deux hôtes dont les horloges diffèrent purgent les mêmes lignes."""
 
     @abc.abstractmethod
-    def traces(self, *, days: int, margin_s: int) -> dict:
-        """Les traces humaines rattachées à un lot depuis le début du jour UTC
-        d'il y a `days` jours, moins `margin_s` secondes (le contexte d'une
-        séance commencée la veille). Rend `since_day` (ISO, le premier jour
-        recalculé), `cutoff` (ISO, le premier jour conservé) et `rows` :
-        `person`, `lot`, `ts` (epoch s), `kind` (`journal`, `mail`),
-        `project`, `team`, `lot_type`. Rien n'est écrit."""
+    def traces(self, *, days: Optional[int], margin_s: int) -> dict:
+        """Les traces humaines rattachées à un lot depuis `since_day` moins
+        `margin_s` secondes (le contexte d'une séance commencée la veille).
+        `since_day` est le début du jour UTC d'il y a `days` jours ; sans
+        `days`, la veille du dernier jour collecté (`human_effort_state`), ou
+        la borne de conservation si rien n'a été collecté : une passe
+        interrompue reprend où elle s'était arrêtée. Jamais avant la borne de
+        conservation. Rend `since_day` (ISO), `cutoff` (ISO, le premier jour
+        conservé) et `rows` : `person`, `lot`, `ts` (epoch s), `kind`
+        (`journal`, `mail`, `session`), `project`, `team`, `lot_type`. Rien
+        n'est écrit."""
 
     @abc.abstractmethod
     def replace(self, *, since_day: str, rows: Sequence[dict]) -> int:
@@ -29,7 +33,8 @@ class HumanEffort(abc.ABC):
         détail des jours `>= since_day` par `rows` (`person`, `lot`, `day`,
         `project`, `team`, `lot_type`, `minutes`, `traces`, `bounded`). Un
         jour antérieur à la conservation n'est jamais écrit : un recalcul ne
-        recrée pas un détail purgé. Rend le nombre de lignes écrites."""
+        recrée pas un détail purgé. Retient aujourd'hui (UTC) comme dernier
+        jour collecté. Rend le nombre de lignes écrites."""
 
     @abc.abstractmethod
     def purge(self) -> dict:

@@ -18,8 +18,8 @@ they leave on it:
 |---|---|---|
 | lot journal (notes, gestures, transitions) | `work_item_events`, `actor = human:<id>` | yes |
 | mail tied to a lot (messages, decision answers) | `agent_mailbox`, `sender = human:<id>`, numeric `work_item_id` | yes |
-| commits | no authorship table yet | no, reported in `sources.missing` |
-| sessions (attach, chat) | no lot link yet | no, reported in `sources.missing` |
+| commits | no authorship table yet (a lot of its own) | no, reported in `sources.missing` |
+| sessions (messages to an agent) | `conversation_log`, `kind = human_message`, `author = human:<id>`; lot = its `lot`, else the agent's `persona_sessions` lot open at that instant | yes |
 
 Only well-formed `human:<id>` identities count; `human:?`, bare names and
 agents are ignored. A trace whose lot, person or time is unreadable is
@@ -39,16 +39,20 @@ interval). #7029 does not exist yet: durations are **not bounded**, every
 row says so (`bounded = false`) and the profile reports it in
 `calendar.note`.
 
-The runner recomputes yesterday and today once an hour
-(`Runner.human_effort_once`, own connection, never in dry-run or mediated
-mode); `ameesh effort collect --days N` recomputes a longer window. A
-recompute replaces the detail of those days; it never writes a day older than
-the retention, so purged detail is never recreated.
+The runner collects once an hour (`Runner.human_effort_once`, own
+connection, never in dry-run or mediated mode). Each pass starts the day
+before the last collected day (`human_effort_state`): the first pass covers
+the whole retained history, and a pass after an interruption catches up.
+`ameesh effort collect --days N` recomputes an explicit window. A recompute
+replaces the detail of those days; it never writes a day older than the
+retention, so purged detail is never recreated.
 
 ## Visibility (§8)
 
-`profile(db, person=, viewer=, responsible_of=, project=)` is the only read of
-the detail, and it returns **one** person:
+`profile(cfg, db, person=, project=)` is the only read of the detail, and it
+returns **one** person. The caller supplies neither the viewer nor the
+responsible: the viewer is the process's Unix account (uid, not `$USER`),
+an agent session is refused, and the responsible comes from the canon.
 
 * the person sees their whole profile (or one project);
 * the responsible of a project (the `responsible` of its canon
@@ -58,9 +62,12 @@ the detail, and it returns **one** person:
   refusal does not tell whether the person has data.
 
 There is no list of people, no ranking, no comparison: lots and types are
-listed in id/name order. The command takes the viewer from the process uid
-(not `$USER`) and refuses inside an agent session: an agent never reads a
-human's profile. Agent profiles (`model/effort`) are not personal data and
+listed in id/name order. An agent never reads a human's profile.
+
+Limit: like every ameesh table, `human_effort` is readable by any process
+holding the mesh database credentials; the rule above is enforced by the only
+code path that reads it. Separating it at the database level (a dedicated
+role) is a SQL-rights change, out of this lot. Agent profiles (`model/effort`) are not personal data and
 stay visible to the whole team through the estimation engine.
 
 ## Retention (§11)
@@ -105,7 +112,8 @@ the person and the project's responsible.
 ## Tests
 
 `tests/test_9777_human_effort.py`: sessions, gap, lead, calendar bound, days,
-skipped traces; collection from journal and mail; visibility (the person,
-the responsible for their project only, a third party refused without a
-read); retention (aggregate without the name, detail erased, no double
+skipped traces; collection from journal, mail and agent sessions, first pass
+over the retained history and catch-up after an interruption; visibility
+(the person, the responsible for their project only, a third party or an
+agent refused without a read, no viewer argument); retention (aggregate without the name, detail erased, no double
 aggregation, no recreation); the hourly runner pass.

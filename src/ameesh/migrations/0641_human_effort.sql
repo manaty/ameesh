@@ -2,7 +2,8 @@
 -- 0641_human_effort — #9777 (manaty/ameesh#7034 §1, §8, §11).
 --
 -- L'effort d'un humain est déduit de ses traces (journal des lots, courrier
--- rattaché à un lot), jamais saisi : `human_effort` en garde le détail par
+-- rattaché à un lot, messages de séance à un agent au travail sur un lot),
+-- jamais saisi : `human_effort` en garde le détail par
 -- personne, lot et jour (UTC). C'est une donnée personnelle :
 --
 -- * lue seulement par la personne et par le responsable du projet du lot
@@ -14,7 +15,10 @@
 -- `bounded` dit si la durée a été bornée par le calendrier de la personne
 -- (#7029) ; faux tant que ce calendrier n'existe pas (signalé à la lecture).
 --
--- Additif : deux tables neuves, aucun backfill, rien d'existant modifié.
+-- `human_effort_state` retient le dernier jour collecté : une passe reprend
+-- de là après une interruption (au plus loin, la borne de conservation).
+--
+-- Additif : trois tables neuves, aucun backfill, rien d'existant modifié.
 
 create table if not exists human_effort (
     person       text not null check (person ~ '^human:[^?[:space:]]+$'
@@ -49,3 +53,11 @@ create table if not exists human_effort_aggregates (
 
 comment on table human_effort_aggregates is
   '#9777 : effort humain au-delà de 12 mois, agrégé par équipe, type et mois, sans le nom ni le lot.';
+
+create table if not exists human_effort_state (
+    singleton          boolean primary key default true check (singleton),
+    collected_through  date not null
+);
+
+comment on table human_effort_state is
+  '#9777 : dernier jour UTC collecté ; la collecte suivante reprend la veille de ce jour.';
