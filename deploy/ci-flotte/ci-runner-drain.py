@@ -120,11 +120,12 @@ class Host:
     """The real host: systemctl, needrestart, cgroup v2 and /proc."""
 
     def __init__(self, cgroup_root=CGROUP_ROOT, proc="/proc", lock=LOCK,
-                 log_chunk=LOG_CHUNK):
+                 log_chunk=LOG_CHUNK, before_stop=None):
         self.cgroup_root = cgroup_root
         self.proc = proc
         self.lock = lock
         self.log_chunk = log_chunk
+        self.before_stop = before_stop
 
     def _run(self, argv):
         return subprocess.run(argv, check=True, text=True,
@@ -284,6 +285,11 @@ class Host:
                     self._wait_event(group, "frozen", "1")
                     if busy(self, unit):
                         return False
+                    # A transition can durably record its recovery obligation
+                    # while the unit is still frozen and before any process is
+                    # killed. Failure leaves the runner untouched and thaws it.
+                    if verb == "stop" and self.before_stop is not None:
+                        self.before_stop(unit)
                     kill_attempted = True
                     self._kill_frozen(group)
                 finally:

@@ -1,0 +1,57 @@
+import importlib.util
+import pathlib
+import tempfile
+import unittest
+from unittest import mock
+
+PATH = pathlib.Path(__file__).resolve().parents[1] / 'deploy/ci-flotte/ci-runner-drain.py'
+spec = importlib.util.spec_from_file_location('ci_drain_9779', PATH)
+drain = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(drain)
+UNIT = 'actions.runner.manaty-ameesh.ci-1.service'
+
+
+class DrainHookTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = pathlib.Path(self.tmp.name)
+        self.group = root / 'system.slice' / UNIT
+        self.group.mkdir(parents=True)
+        (self.group / 'cgroup.freeze').write_text('0')
+        self.steps = []
+        self.host = drain.Host(cgroup_root=str(root), lock=str(root / 'lock'),
+                               before_stop=lambda unit: self.steps.append(('record', unit)))
+        self.host._run = lambda args: {'Restart': 'no', 'RestartForceExitStatus': '',
+                                      'ControlGroup': '/system.slice/' + UNIT}[args[3]]
+        self.host._set_freezer = lambda group, value: self.steps.append(('freeze', value))
+        self.host._wait_event = lambda *args, **kwargs: None
+        self.host._kill_frozen = lambda group: self.steps.append(('kill', group))
+        self.host.act = lambda verb, unit: self.steps.append((verb, unit))
+
+    def test_records_after_idle_check_before_killing(self):
+        with mock.patch.object(drain, 'busy', return_value=False):
+            self.assertTrue(self.host.act_if_idle('stop', UNIT))
+        self.assertEqual([x[0] for x in self.steps], ['freeze', 'record', 'kill', 'freeze', 'stop'])
+
+    def test_record_failure_thaws_without_kill(self):
+        def fail(unit):
+            raise OSError('journal unavailable')
+        self.host.before_stop = fail
+        with mock.patch.object(drain, 'busy', return_value=False):
+            with self.assertRaises(OSError):
+                self.host.act_if_idle('stop', UNIT)
+        self.assertEqual(self.steps, [('freeze', '1'), ('freeze', '0')])
+
+    def test_busy_or_restart_does_not_record_stop(self):
+        with mock.patch.object(drain, 'busy', return_value=True):
+            self.assertFalse(self.host.act_if_idle('stop', UNIT))
+        self.assertEqual(self.steps, [('freeze', '1'), ('freeze', '0')])
+        self.steps.clear()
+        with mock.patch.object(drain, 'busy', return_value=False):
+            self.assertTrue(self.host.act_if_idle('restart', UNIT))
+        self.assertNotIn('record', [x[0] for x in self.steps])
+
+
+if __name__ == '__main__':
+    unittest.main()

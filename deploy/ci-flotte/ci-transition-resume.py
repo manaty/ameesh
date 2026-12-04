@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Resume only runner units recorded by a CI transition (#9779).
+
+The caller must hold the shared drain lock, check systemd's shutdown fence,
+verify the transition epoch, and invoke this from a service with systemd's
+normal shutdown dependencies. This helper does not cancel the watchdog.
+"""
+import subprocess
+
+
+class Refused(RuntimeError):
+    pass
+
+
+class Systemd:
+    def _run(self, *args):
+        return subprocess.run(['systemctl', *args], check=True, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=30).stdout
+
+    def state(self, unit):
+        out = self._run('show', '--property=LoadState,ActiveState,Job', unit)
+        properties = {}
+        for line in out.splitlines():
+            key, sep, value = line.partition('=')
+            if not sep or key in properties:
+                raise Refused('unreadable runner state')
+            properties[key] = value
+        if set(properties) != {'LoadState', 'ActiveState', 'Job'}:
+            raise Refused('incomplete runner state')
+        if properties['LoadState'] != 'loaded' or properties['Job']:
+            raise Refused('runner is unloaded or has a pending job')
+        return properties['ActiveState']
+
+    def start(self, unit):
+        self._run('start', '--job-mode=fail', unit)
+
+
+def resume(journal, epoch, systemd):
+    """Keep obligations on any failure; clear only after all runners are active."""
+    data = journal.read()
+    if type(epoch) is not int or data['epoch'] != epoch:
+        raise Refused('transition epoch mismatch')
+    for unit in data['units']:
+        state = systemd.state(unit)
+        if state == 'active':
+            continue
+        if state not in ('inactive', 'failed'):
+            raise Refused('runner state does not permit recovery')
+        systemd.start(unit)
+        if systemd.state(unit) != 'active':
+            raise Refused('runner did not become active')
+    # Recheck the whole set: a previously started unit may have failed while
+    # the remaining units were started. A retry is safe and idempotent.
+    if any(systemd.state(unit) != 'active' for unit in data['units']):
+        raise Refused('a recovered runner is no longer active')
+    journal.clear(epoch)
