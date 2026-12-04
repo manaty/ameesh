@@ -4495,10 +4495,14 @@ class AgentWorker(threading.Thread):
     def turn_lot(self, spec: dict) -> str | None:
         """Le lot (`work_item`) d'un tour, ou None s'il n'est pas déductible.
 
-        1. Les messages du tour : s'ils portent UN seul lot (`--lot`), c'est
-           lui ; plusieurs lots distincts = ambigu, None — sauf un lot tenu
-           par un AUTRE agent, qui ne choisit pas le tour (#3325).
-        2. Sinon, l'unique lot ouvert assigné à l'agent ; plusieurs = None.
+        1. Les messages du tour : s'ils portent UN seul lot (`--lot`) que
+           l'agent porte, c'est lui ; plusieurs lots distincts = ambigu, None
+           — sauf un lot tenu par un AUTRE agent, qui ne choisit pas le tour
+           (#3325). Un tour de courrier sans lot unique ne prend JAMAIS
+           l'unique lot ouvert de l'agent : `spec["lotless"]` est posé et le
+           tour est explicitement sans lot (#9753).
+        2. Un tour sans message (réveil, suite, consigne) : l'unique lot
+           ouvert assigné à l'agent ; plusieurs = None.
         Un tour dont le lot est inconnu ne déclenche jamais de rotation.
 
         #2527 : un message seulement informatif (`_informative_message`) ne
@@ -4507,33 +4511,45 @@ class AgentWorker(threading.Thread):
 
         #3325 (régression de #2410) : un courrier threadé sur le lot d'un
         AUTRE agent — le destinataire n'y est ni assigné ni relecteur désigné
-        — ne choisit pas le lot du tour, donc n'ouvre ni ne met de côté
-        aucune session. Le tour revient aux lots que l'agent porte (ou reste
-        sans lot) ; le courrier reste livré dans la consigne. Un lot sans
-        agent (non assigné, tenu par un humain, inconnu) garde le comportement
-        d'avant : il n'appartient à aucun autre agent, et son dossier porte le
-        courrier primaire (#811).
+        — ne choisit pas le lot du tour. Le tour revient aux lots que l'agent
+        porte, ou reste sans lot ; le courrier reste livré dans la consigne.
+        Un lot sans agent (non assigné, tenu par un humain, inconnu) garde le
+        comportement d'avant : il n'appartient à aucun autre agent, et son
+        dossier porte le courrier primaire (#811).
+
+        #9753 : un courrier sans lot (passage horaire, analyse, alerte SLO)
+        ne s'attribue pas au dernier lot de l'agent. Le tour est marqué sans
+        lot (`spec["lotless"]`) ; `rotate_for_lot` met alors la session du lot
+        de côté et ouvre ou reprend la session sans lot. Un courrier d'un
+        autre lot ne choisit pas le lot du tour : seul, il suit le même
+        chemin qu'un courrier sans lot. Un courrier sans lot qui accompagne,
+        dans la même rafale, le courrier d'un SEUL lot ne retire pas ce lot :
+        le tour le sert, et le brief du lot dit que le devoir de rôle n'est
+        pas écarté.
         """
         ops = storage.of(self.db).operations
         try:
             ids = [int(i) for i in spec.get("ids") or []]
             rows = spec.get("rows") or []
-            if rows:
-                utiles = [r for r in rows if not self._informative_message(r)]
-                if not utiles:
-                    return None   # que des avis : le tour reste où il est
-                lots = sorted({str(r.get("work_item_id") or "").strip()
-                               for r in utiles} - {""})
-            elif ids:
-                lots = ops.message_lots(ids)
             if rows or ids:
+                if rows:
+                    utiles = [r for r in rows if not self._informative_message(r)]
+                    if not utiles:
+                        return None   # que des avis : le tour reste où il est
+                    lots = sorted({str(r.get("work_item_id") or "").strip()
+                                   for r in utiles} - {""})
+                else:
+                    lots = ops.message_lots(ids)
                 # #3325 : le lot d'un AUTRE agent ne dédie pas la session ;
                 # il est retiré avant l'arbitrage « un seul / ambigu ».
                 lots = [lot for lot in lots if not self._turn_lot_foreign(lot)]
                 if len(lots) == 1:
                     return lots[0]
-                if len(lots) > 1:
-                    return None
+                # #9753 : aucun lot unique — un courrier sans lot, d'un autre
+                # lot ou de plusieurs lots — ne prend pas le lot ouvert de
+                # l'agent (l'ancien repli) : le tour est sans lot.
+                spec["lotless"] = True
+                return None
             assignes = ops.assigned_open_lots(self.name)
         except db_mod.DbError as exc:
             log_async("[%s] turn lot unreadable (%s)" % (self.name, exc))
@@ -4639,9 +4655,12 @@ class AgentWorker(threading.Thread):
         N1 ; c'est ici que vit l'ancien prédicat `lot_rotation_due`, #1898 N3).
         Si la session courante appartient à un AUTRE lot encore ouvert, elle
         est mise de côté avant ce tour (#2055) : la session d'un lot ne sert
-        jamais un autre lot (#794), même fini. Bail perdu, base injoignable ou
-        dossier absent : le tour ne part pas dans la session du lot précédent
-        et sa consigne reste à livrer (#811).
+        jamais un autre lot (#794), même fini. Un tour de courrier SANS lot
+        (#9753 : passage horaire, analyse, alerte SLO, courrier d'un autre
+        lot) met de même la session du lot de côté et part dans la session
+        sans lot de l'agent. Bail perdu, base injoignable ou dossier absent :
+        le tour ne part pas dans la session du lot précédent et sa consigne
+        reste à livrer (#811).
         """
         if not spec:
             return spec
@@ -4667,6 +4686,21 @@ class AgentWorker(threading.Thread):
                 courant = ""
                 fini = True
         if not lot:
+            # #9753 : un tour de courrier sans lot ne se sert pas dans la
+            # session d'un lot. Elle est mise de côté (comme pour un lot fini,
+            # #2055) et le tour part dans la session sans lot de l'agent,
+            # ouverte sur le brief déterministe ; le lot la reprendra à son
+            # prochain tour.
+            if spec.get("lotless") and courant:
+                if not self._park_lot_session(
+                        courant, "the turn carries role mail with no lot "
+                                 "(hourly passage, analysis, SLO alert)",
+                        consigne="This turn is a role turn (no lot): handle the "
+                                 "mail delivered with it. The session of lot #%s "
+                                 "is put aside and will be resumed when a mail of "
+                                 "that lot arrives; this session belongs to no lot."
+                                 % courant):
+                    return dict(spec, lot_switch_failed=True)
             return spec
         if not fini and courant != str(lot):
             # #1898 N1 : un lot fini ne rouvre jamais de session dédiée. Le
@@ -4679,7 +4713,9 @@ class AgentWorker(threading.Thread):
                 # #2055 : la session courante est celle d'un autre lot, encore
                 # ouvert : elle est mise de côté pour lui, jamais partagée avec
                 # le tour du lot fini (#794). Le tour part sans lot.
-                if not self._park_lot_session(courant, str(lot)):
+                if not self._park_lot_session(
+                        courant, "the turn is on lot #%s, which is finished"
+                        % lot):
                     return dict(spec, lot_switch_failed=True)
             spec["lot_finished"] = True
             return spec
@@ -4806,14 +4842,19 @@ class AgentWorker(threading.Thread):
             meta={"action": "session-lot-fin", "session": session or "", "lot": lot})
         return True
 
-    def _park_lot_session(self, courant: str, fini: str) -> bool:
-        """#2055 (P3 de la relecture de #1898) : met de côté la session du lot
-        `courant` (encore ouvert) avant le tour d'un lot FINI `fini`.
+    def _park_lot_session(self, courant: str, motif: str, *,
+                          consigne: str = "") -> bool:
+        """#2055/#9753 : met de côté la session du lot `courant` (encore
+        ouvert) avant un tour qui n'est pas le sien — le tour d'un lot FINI
+        (#2055) ou un tour de courrier SANS lot (#9753). `motif` est la
+        proposition qui dit pourquoi, dans le brief déterministe et les
+        traces ; `consigne` remplace la consigne générique du brief (le tour
+        sans lot dit qu'il est un tour de rôle, pas la reprise d'un lot).
 
         La session d'un lot n'est jamais partagée avec un autre (#794) ; le
-        tour du lot fini part donc dans une session SANS lot, ouverte sur le
-        brief déterministe (comme la fermeture d'un lot fini). La session mise
-        de côté pour `courant` sera reprise par la bascule au prochain tour sur
+        tour part donc dans une session SANS lot, ouverte sur le brief
+        déterministe (comme la fermeture d'un lot fini). La session mise de
+        côté pour `courant` sera reprise par la bascule au prochain tour sur
         ce lot. Fencé par le bail, sans reprise : bail perdu ou base
         injoignable rend False, et le tour est différé, comme une bascule
         refusée.
@@ -4850,24 +4891,24 @@ class AgentWorker(threading.Thread):
                 brief = reprise.deterministic_brief(
                     self.cfg, self.db, self.agent, session=session,
                     reason="the session of lot #%s, still open, is put aside for "
-                           "its lot: this turn is on lot #%s, which is finished"
-                           % (courant, fini),
-                    consigne="This turn's instruction follows this brief: resume your "
-                             "work from there.")
+                           "its lot: %s" % (courant, motif),
+                    consigne=consigne or (
+                        "This turn's instruction follows this brief: resume your "
+                        "work from there."))
             except Exception as exc:  # un brief manquant n'empêche pas la mise de côté
                 log_async("[%s] deterministic brief unavailable (%s)" % (self.name, exc))
             else:
                 if not self._resume_keep(brief, "ameesh"):
                     self.resume_summary, self.resume_origin = brief, "ameesh"
                     self.resume_continuation = False
-        log_async("[%s] session %s of lot %s put aside: lot %s is finished, no "
-                  "session is dedicated to it" % (self.name, session or "?", courant, fini))
+        log_async("[%s] session %s of lot %s put aside: %s"
+                  % (self.name, session or "?", courant, motif))
         self._fil_note(
-            "Session %s of lot %s put aside before the turn of finished lot %s: "
-            "a session is never shared between lots (#794)." % (
-                session or "?", courant, fini),
+            "Session %s of lot %s put aside before a turn that is not its own: "
+            "%s; a session is never shared between lots (#794, #9753)." % (
+                session or "?", courant, motif),
             meta={"action": "session-lot-mise-de-cote", "session": session or "",
-                  "lot": courant, "fini": fini})
+                  "lot": courant, "motif": motif})
         return True
 
     def _has_parked_session(self, lot: str) -> bool | None:
@@ -5131,9 +5172,13 @@ class AgentWorker(threading.Thread):
                          "feedback arrives on it" % courant
                          if out.get("parked") else
                          "no session of lot #%s was put aside" % courant)
-                autres = (" Your other lots keep their own sessions (%s): work only "
-                          "on lot #%s here, in its own worktree and branch."
-                          % (aside, lot))
+                portee = ("Work only on lot #%s here, in its own worktree and "
+                          "branch. This never sets aside a role duty (hourly "
+                          "passage, analysis, SLO alert): a mail with no lot is "
+                          "served in your no-lot session, and is handled here if "
+                          "it reaches you." % lot)
+                autres = " Your other lots keep their own sessions (%s): %s" % (
+                    aside, portee)
                 consigne = ("This session is dedicated to lot #%s%s.%s This turn's "
                             "instruction follows this brief."
                             % (lot, " (branch %s)" % branche if branche else "",
@@ -5143,6 +5188,9 @@ class AgentWorker(threading.Thread):
                            else "no session was put aside")
                 consigne = ("This session is dedicated to lot #%s%s: %s. Work only "
                             "on lot #%s here, in its own worktree and branch. This "
+                            "never sets aside a role duty (hourly passage, analysis, "
+                            "SLO alert): a mail with no lot is served in your no-lot "
+                            "session, and is handled here if it reaches you. This "
                             "turn's instruction follows this brief."
                             % (lot, " (branch %s)" % branche if branche else "",
                                constat, lot))
@@ -6230,7 +6278,8 @@ class AgentWorker(threading.Thread):
     def _compta_marque(self, start: int, tour: str, model: str | None,
                        work_item_id: str | None = None,
                        turn_id: str | None = None,
-                       attribution: dict | None = None) -> bool:
+                       attribution: dict | None = None,
+                       effort: str | None = None) -> bool:
         """Pose le marqueur **avant** le tour, atomiquement en base (L13 B5).
 
         Si la pose échoue, le tour ne démarre pas : aucune dépense sans trace
@@ -6241,7 +6290,9 @@ class AgentWorker(threading.Thread):
         d'un autre worker après une panne. `turn_id` (#796) : l'identifiant du
         tour, pour la même raison — il relie la ligne à `turn_resources`.
         `attribution` (#6005) : l'attribution d'appelant d'un tour hors lot,
-        pour la même raison ; donnée seule, jamais une autorité.
+        pour la même raison ; donnée seule, jamais une autorité. `effort`
+        (#9770) : l'effort de raisonnement du lancement, pour que la ligne
+        écrite à la réparation porte le même profil ; None = inconnu.
         """
         self._annonce_ram = ""  # un tour neuf n'a encore rien annoncé
         try:
@@ -6251,7 +6302,7 @@ class AgentWorker(threading.Thread):
                 self.db, self.name, int(start), tour,
                 model if model is not None else "",
                 work_item_id=work_item_id, turn_id=turn_id,
-                attribution=attribution)
+                attribution=attribution, effort=effort)
             return self._compta_travail is not None
         except db_mod.Unavailable:
             raise  # L72 : rien lancé ; la consigne est remise au retour de la base
@@ -6369,7 +6420,11 @@ class AgentWorker(threading.Thread):
                                 # #6005 (0551) : l'attribution d'appelant,
                                 # même provenance que le lot — la réparation
                                 # d'un autre worker écrit la même ligne
-                                attribution=travail.get("attribution"))
+                                attribution=travail.get("attribution"),
+                                # #9770 (0638) : l'effort du lancement, même
+                                # provenance — la réparation écrit le même
+                                # profil, ou NULL si le marqueur n'en porte pas
+                                effort=travail.get("effort"))
             # Mesure du plafond de contexte (L60), lue sur la ligne écrite.
             self.last_turn_reread = usage.reread_tokens
             self.last_turn_reread_session = usage.session
@@ -11390,7 +11445,8 @@ class AgentWorker(threading.Thread):
                                    work_item_id=(str(lot_comptable)
                                                  if lot_comptable else None),
                                    turn_id=turn_id,
-                                   attribution=attribution):
+                                   attribution=attribution,
+                                   effort=effort_passe or None):
             self.fail_turn("accounting unavailable",
                            "accounting marker not written")
             return False

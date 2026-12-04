@@ -748,6 +748,46 @@ class RoutageTest(_Base):
         finally:
             worker.watchdog_stop.set()
 
+    def test_courrier_sans_lot_ouvre_la_session_sans_lot_puis_revient_au_lot(self):
+        """#9753 : un courrier sans lot reçu pendant la session d'un lot met
+        cette session de côté et part dans la session sans lot de l'agent ;
+        le courrier du lot, lui, revient dans la session du lot."""
+        worker = self._worker("w9753")
+        try:
+            a = work.add(self.db, title="A", assignee="w9753", force=_FORCE)["id"]
+            work.move(self.db, a, "build")
+            argv = self.tour(worker, a, "commence A", session="sess-A")
+            self.assertNotIn("--resume", argv)
+            self.assertEqual(registry.get(self.db, "w9753")["session_id"], "sess-A")
+
+            mail.send(self.db, "ameesh", "w9753",
+                      "Passage court : rien de neuf, aucun geste attendu.")
+            with self._env("sess-role"):
+                spec = worker.rotate_for_lot(worker.pick())
+                self.assertIsNone(spec["lot"],
+                                  "un courrier sans lot n'est pas celui du lot A")
+                self.assertTrue(spec.get("lotless"))
+                self.assertTrue(worker.run_turn(spec))
+            argv = self.turns()[-1]["argv"]
+            self.assertNotIn("--resume", argv,
+                             "la session du lot A n'est pas reprise pour un rôle")
+            self.assertNotIn("dedicated to lot #%d" % a, " ".join(argv))
+            self.assertIn("role turn (no lot)", " ".join(argv),
+                          "le tour sans lot se dit tour de rôle, pas reprise du lot")
+            agent = registry.get(self.db, "w9753")
+            self.assertEqual((agent["session_id"], agent["session_work_item"]),
+                             ("sess-role", None))
+            self.assertEqual({r["work_item_id"]: r["session_id"]
+                              for r in self.st.listing("w9753")}, {a: "sess-A"})
+
+            argv = self.tour(worker, a, "retour sur A", session="sess-A2")
+            self.assertEqual(argv[argv.index("--resume") + 1], "sess-A")
+            agent = registry.get(self.db, "w9753")
+            self.assertEqual((agent["session_id"], agent["session_work_item"]),
+                             ("sess-A", str(a)))
+        finally:
+            worker.watchdog_stop.set()
+
     def test_reprise_refuse_le_cumul_au_seuil_et_restaure_les_compteurs(self):
         for tokens, resume in ((999, True), (1000, False), (1001, False)):
             with self.subTest(tokens=tokens):
@@ -1513,6 +1553,29 @@ class BriefDeLotTest(_Base):
                                      consigne="go")
         self.assertIn("un message non lu", text)
         self.assertNotIn("- delivered #", text)
+
+    def test_brief_de_lot_ne_met_pas_de_cote_les_devoirs_de_role(self):
+        """#9753 : le brief d'une session de lot dit que les devoirs de rôle
+        (passage horaire, analyse, alerte SLO) ne sont pas écartés — c'est
+        cette phrase qui a fait refuser le passage de 23:15Z."""
+        from ameesh import reprise
+        runner, lease = self.bail("b9753")
+        worker = AgentWorker(runner, registry.get(self.db, "b9753"), lease)
+        a = work.add(self.db, title="Le lot du brief", assignee="b9753")["id"]
+        try:
+            with mock.patch.object(reprise, "lot_brief", return_value="brief") as brief:
+                worker._lot_brief(str(a), "", {})
+            consigne = brief.call_args.kwargs["consigne"]
+            self.assertIn("role duty", consigne)
+            self.assertIn("hourly passage", consigne)
+            self.assertIn("SLO alert", consigne)
+            text = reprise.lot_brief(
+                self.cfg, self.db, registry.get(self.db, "b9753"), a, consigne="go")
+            self.assertIn("role duty", text)
+            self.assertIn("hourly passage", text)
+            self.assertIn("SLO alert", text)
+        finally:
+            worker.watchdog_stop.set()
 
     def test_brief_ne_dit_pas_put_aside_quand_rien_n_est_garde(self):
         """#2242 : `_switch_lot` peut ne rien garder (lot courant fini ou

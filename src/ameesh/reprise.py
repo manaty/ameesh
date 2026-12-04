@@ -1383,8 +1383,11 @@ def lot_brief(cfg: Config, db, row: dict | None, lot, *, consigne: str = "",
     project = fil.project_for(cfg, row.get("team") or row.get("workstream"))
     head = ["# Session dedicated to lot #%s (ameesh, deterministic)" % lot, "",
             "Built by ameesh without a model call%s. This session is dedicated to lot "
-            "#%s: work only on it here; the other lots keep their own sessions, put "
-            "aside and resumed when their turn comes." % (
+            "#%s: work only on it here (its code, worktree and branch); the other "
+            "lots keep their own sessions, put aside and resumed when their turn "
+            "comes. A role duty is never set aside by this session: a mail with no "
+            "lot (hourly passage, analysis, SLO alert) is served in your no-lot "
+            "session, and is handled here if it reaches you." % (
                 " — %s" % reason if reason else "", lot), ""]
     ident = ["## Identity and role",
              "- agent: %s (harness %s), host %s" % (name, row.get("harness") or "?",
