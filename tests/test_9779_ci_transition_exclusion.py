@@ -1,5 +1,7 @@
 import importlib.util
 import pathlib
+import multiprocessing
+from unittest import mock
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +10,39 @@ PATH = pathlib.Path(__file__).resolve().parents[1] / 'deploy/ci-flotte/ci-transi
 spec = importlib.util.spec_from_file_location('ci_transition_exclusion', PATH)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+
+
+def attempt_recovery(lock, entered, release, result):
+    def run(*args):
+        if args[0] == 'is-system-running':
+            return 'running'
+        if args[0] == 'list-jobs':
+            return '42 poweroff.target start waiting' if entered.is_set() else ''
+        if args[0] == 'poweroff':
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test timed out')
+            return ''
+        raise AssertionError(args)
+    try:
+        module.recover_if_safe(lambda: result.put('recovered'), run, lock)
+    except module.Refused:
+        result.put('refused')
+
+
+def enqueue(lock, entered, release):
+    def run(*args):
+        if args[0] == 'is-system-running':
+            return 'running'
+        if args[0] == 'list-jobs':
+            return ''
+        if args[0] == 'poweroff':
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test timed out')
+            return ''
+        raise AssertionError(args)
+    module.enqueue_poweroff(lambda: True, run, lock)
 
 
 class ExclusionTests(unittest.TestCase):
@@ -48,6 +83,31 @@ class ExclusionTests(unittest.TestCase):
             raise subprocess.TimeoutExpired(args, 30)
         with self.assertRaises(module.Refused):
             module.recover_if_safe(lambda: None, failed, self.lock)
+
+    def test_recovery_waits_for_enqueue_then_refuses(self):
+        entered, release = multiprocessing.Event(), multiprocessing.Event()
+        result = multiprocessing.Queue()
+        halt = multiprocessing.Process(target=enqueue, args=(self.lock, entered, release))
+        halt.start()
+        self.addCleanup(lambda: halt.terminate() if halt.is_alive() else None)
+        self.assertTrue(entered.wait(5))
+        recovery = multiprocessing.Process(target=attempt_recovery,
+                                           args=(self.lock, entered, release, result))
+        recovery.start()
+        self.addCleanup(lambda: recovery.terminate() if recovery.is_alive() else None)
+        release.set()
+        halt.join(5)
+        recovery.join(5)
+        self.assertEqual(halt.exitcode, 0)
+        self.assertEqual(recovery.exitcode, 0)
+        self.assertEqual(result.get(timeout=1), 'refused')
+
+    def test_systemctl_accepts_observable_degraded_state(self):
+        result = subprocess.CompletedProcess(['systemctl'], 1, 'degraded\n', '')
+        with mock.patch.object(module.subprocess, 'run', return_value=result):
+            self.assertEqual(module._systemctl('is-system-running'), 'degraded\n')
+            with self.assertRaises(subprocess.CalledProcessError):
+                module._systemctl('list-jobs', '--no-legend', '--plain')
 
     def test_recovery_runs_when_no_shutdown(self):
         self.assertEqual(module.recover_if_safe(lambda: 42, self.systemctl, self.lock), 42)

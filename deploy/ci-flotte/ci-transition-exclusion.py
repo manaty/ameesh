@@ -28,9 +28,16 @@ def transition_lock(path=LOCK):
 
 
 def _systemctl(*args):
-    return subprocess.run(['systemctl', *args], check=True, text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=30).stdout
+    result = subprocess.run(['systemctl', *args], check=False, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            timeout=30)
+    # systemctl reports degraded/maintenance with exit status 1 even though
+    # these are valid, observable states; every other command must succeed.
+    if result.returncode and not (args == ('is-system-running',)
+                                  and result.returncode == 1
+                                  and result.stdout.strip() in ('degraded', 'maintenance')):
+        raise subprocess.CalledProcessError(result.returncode, result.args)
+    return result.stdout
 
 
 def ensure_not_stopping(run=_systemctl):
