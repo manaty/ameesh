@@ -21,6 +21,17 @@ adds an audit event. Repeating an existing addition or absent removal leaves
 activity and the audit journal unchanged. A removed link is absent from the
 current graph; its addition/removal remains in the audit journal.
 
+The same mirror reads every prerequisite edge of many lots in one invocation
+(#9790, manaty/ameesh#7044): `ameesh work dependencies --project P [--since
+7d]` or `--ids 12,34` covers the same lots as `work links` below, and lists
+satisfied edges too (`blocking: false`), so a mirror sees that an edge already
+exists and does not send it again. Each lot comes with its `id`, `state` and
+`dependencies`; `--ids` names unknown numbers in `missing`.
+
+```sh
+ameesh work dependencies --project nexlink --since 7d --json
+```
+
 A follow-up ("suite") lot is created with its parent in the same operation, so
 the edge cannot be forgotten:
 
@@ -145,6 +156,17 @@ window, and `--ids 12,34` reads the listed lots whatever their state (at most
 ameesh work links --project nexlink --since 7d --json
 ameesh work links --ids 212,213,214 --json
 ```
+
+Links across projects are written by lot number. A planner that knows its
+lots by their durable creation key (`work add --unique-ref`, global to the
+mesh) resolves many keys in one read (#9790): `ameesh work show --unique-ref
+KEY [--unique-ref KEY…] --json` (or `--unique-ref -`, one key per line on
+stdin; at most 1 000) returns `lots` (each with its `project`) and `missing`.
+
+A lot with `part_of` parts is a container in the capacity forecast (#9790,
+`ameesh work plan --capacity-plan`): it occupies no run slot and its own flat
+estimate is ignored; it spans its parts, its parts wait for its own
+prerequisites, and lots that depend on it wait for its last part.
 
 `ameesh work links` takes a narrow path (#9678): neither the full command
 parser nor `mesh_cli` is loaded, and a read resolves no actor; `--help` is the
