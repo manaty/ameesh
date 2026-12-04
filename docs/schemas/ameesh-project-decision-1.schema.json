@@ -16,6 +16,10 @@
     "source": {"$ref": "#/$defs/reference"},
     "signed_decision": {"type": "integer", "minimum": 1, "description": "Owner-signed ameesh decide decision approving a verify or a delegated accept-target/revise-forecast (#9747)."}
   },
+  "allOf": [{
+    "if": {"required": ["signed_decision"]},
+    "then": {"properties": {"operation": {"enum": ["verify", "accept-target", "revise-forecast"]}}}
+  }],
   "if": {"properties": {"operation": {"enum": ["attach", "detach", "verify"]}}},
   "then": {
     "not": {"anyOf": [{"required": ["source"]}, {"required": ["reason"]}]},

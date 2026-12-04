@@ -146,7 +146,7 @@ BEGIN
     prior := proposal.action;
     prior_state := proposal.verification;
     IF NOT human AND NEW.action = 'detach' AND prior_state = 'verified' THEN
-        RAISE EXCEPTION 'agent cannot detach a verified link without a signed decision'
+        RAISE EXCEPTION 'agent cannot detach a verified link'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     IF (NEW.action = 'attach' AND prior IN ('attach', 'verify'))

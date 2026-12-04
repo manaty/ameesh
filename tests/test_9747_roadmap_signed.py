@@ -152,6 +152,34 @@ class SignedLinkTest(_Signed):
         with self.assertRaises(links.LinkError):
             self.verify(lot, decision)
 
+    def test_scope_and_verify_pick_the_package_current_canon(self):
+        """Avis #50589 : two open attachments of a redeclared package; scope and
+        change_link both address the one under the package's current canon."""
+        from ameesh import storage
+        storage.of(self.db).packages.upsert(dict(id="pkg", kind="epic", title="pkg", parent=None,
+                                                 canon="other", canon_ref="other:work.md@abc"))
+        self.db.execute("ALTER TABLE roadmap_project_link_events DISABLE TRIGGER roadmap_project_link_insert_guard")
+        try:
+            self.db.execute(
+                "INSERT INTO roadmap_project_link_events (project_id,version,request_id,revision,action,"
+                "relation,package_id,package_canon,actor,verification,binding_id,authority_version) VALUES "
+                "(%s,1,'p-acme',%s,'attach','contribution','pkg','acme','p9654-alpha','proposed',1,1),"
+                "(%s,2,'p-other',%s,'attach','contribution','pkg','other','p9654-alpha','proposed',1,1)",
+                (PROJECT, REV, PROJECT, REV))
+        finally:
+            self.db.execute("ALTER TABLE roadmap_project_link_events ENABLE TRIGGER roadmap_project_link_insert_guard")
+        doc = roadmap_portfolio.parse_decision(json.dumps({
+            "schema": "ameesh-project-decision/1", "operation": "verify", "decision_id": "v",
+            "revision": REV, "expected_version": 2,
+            "data": {"relation": "contribution", "target_kind": "package", "target_id": "pkg"}}))
+        scope = roadmap_portfolio.scope(self.db, PROJECT, doc, None)
+        self.assertTrue(scope.startswith("roadmap-verify:acme/routing#2@"), scope)
+        receipt = links.change_link(self.db, PROJECT, target_kind="package", target_id="pkg",
+                                    relation="contribution", action="verify", actor="human:alex",
+                                    expected_revision=REV, expected_version=2, request_id="v",
+                                    signed_decision=self.signed(scope))
+        self.assertEqual((receipt["action"], receipt["verification"]), ("verify", "verified"))
+
     def test_human_attachment_unchanged(self):
         lot = self.db.query("INSERT INTO work_items (title) VALUES ('direct') RETURNING id")[0]["id"]
         receipt = links.change_link(self.db, PROJECT, target_kind="lot", target_id=lot,

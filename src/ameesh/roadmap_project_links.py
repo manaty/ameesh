@@ -29,6 +29,19 @@ def _same_agent(db, recorded, actor):
         == agent_names.resolve(actor, db=db, operation="roadmap.project.link.replay"))
 
 
+def open_canon(current, attached):
+    """The open attachment a detach or verify addresses: the target's current
+    canon when it is attached, else the single attachment left under a former
+    canon. `portfolio scope` resolves it the same way (#9747)."""
+    if current in attached:
+        return current
+    if not attached:
+        raise LinkError("link is absent")
+    if len(attached) > 1:
+        raise LinkError("ambiguous attachment across former package canons")
+    return attached[0]
+
+
 def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
                 expected_revision, expected_version, request_id, binding_id=None,
                 signed_decision=None):
@@ -111,12 +124,8 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             raise LinkError("default canon unresolved for WorkPackage %s: recorded hosts "
                             "disagree; synchronise this host's default canon before attaching"
                             % package_id)
-        if action in ("detach", "verify") and canon not in attached:
-            if not attached:
-                raise LinkError("link is absent")
-            if len(attached) > 1:
-                raise LinkError("ambiguous attachment across former package canons")
-            canon = attached[0]
+        if action in ("detach", "verify"):
+            canon = open_canon(canon, attached)
         if action in ("verify", "detach"):
             previous_state = store.latest_state(tx, project_id, relation, lot_id, package_id, canon)
             if action == "verify" and (not previous_state or previous_state["action"] != "attach"
@@ -129,7 +138,7 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
                 except roadmap_signed.SignedDecisionError as exc:
                     raise LinkError(str(exc)) from exc
             if action == "detach" and not human and previous_state and previous_state["verification"] == "verified":
-                raise LinkError("agent cannot detach a verified link without a signed decision")
+                raise LinkError("agent cannot detach a verified link")
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor,
                             "verified" if human or action == "verify" else "proposed", binding_id,
