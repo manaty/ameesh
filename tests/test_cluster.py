@@ -150,7 +150,8 @@ FERMEES = {
     # `ameesh work subject`/`work list --subject` ; aucun lecteur superviseur
     # pour l'instant, aucun GRANT modifié.
     "work_subjects": {"id", "project", "slug", "title", "author", "state", "github_ref",
-                      "created_at", "closed_at", "closed_by"},
+                      "created_at", "closed_at", "closed_by",
+                      "position"},  # #9790 (0636) : rang de la phase
     # #8200 (0607) : série interne de sondes saines d'une credential gardée
     # `failing` (gh/scw), lue par la sonde seule ; aucun lecteur superviseur.
     "credential_health": {"healthy_streak", "healthy_probe_at"},
