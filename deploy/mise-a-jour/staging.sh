@@ -1662,12 +1662,13 @@ else
   trace poste migrations ok "migrations de $SHA_TRAVE passees avant toute installation"
 fi
 
-# #9623 : comparer les copies root de l'adaptateur VM au commit deploye. Le
-# staging ne les installe pas (le bureau les pose root:root) : une difference
-# est un fait, pas une panne de l'hote. La trace `controles-vm` porte le
-# rapport JSON complet (fichier, sha installe, sha attendu) ; `retard` est
-# repris dans l'attestation et une demande idempotente part au bureau. Aucun
-# `ko` : l'hote reste actif et l'attestation n'est pas retenue (canon §3).
+# #9623 / #9794 : comparer les copies root et le venv cible de l'adaptateur VM
+# au commit deploye. Le staging ne les installe pas (le bureau les pose
+# root:root) : une difference est un fait, pas une panne de l'hote. La trace
+# `controles-vm` porte le rapport JSON complet (fichier, sha installe, sha
+# attendu) ; `retard` est repris dans l'attestation et une demande idempotente
+# part au bureau. Aucun `ko` : l'hote reste actif et l'attestation n'est pas
+# retenue (canon §3).
 controles_vm_hote() {  # nom -> rapport JSON, code 0 (ok/absent) | 1 (retard) | 3 (doute)
   local nom=$1 cible=${CIBLE[$1]} sortie rc=0 chemin
   local -a chemins=()
@@ -1686,7 +1687,17 @@ controles_vm_hote() {  # nom -> rapport JSON, code 0 (ok/absent) | 1 (retard) | 
     return $?
   fi
   local commande=sha256sum
-  for chemin in "${chemins[@]}"; do commande+=" $(printf '%q' "$chemin")"; done
+  for chemin in "${chemins[@]}"; do
+    case "$chemin" in
+      *'*'*)
+        # #9794 : le venv cible est un motif `python3.*` que le shell distant
+        # doit developper. L'outil n'emet que des chemins absolus surs (il
+        # refuse tout autre metacaractere) : le motif part donc non quote.
+        commande+=" $chemin" ;;
+      *)
+        commande+=" $(printf '%q' "$chemin")" ;;
+    esac
+  done
   # `|| true` borne le code du sha256sum distant (fichier absent) ; seul
   # l'echec ssh (255) rend la lecture non concluante.
   sortie=$(ssh_lire "$cible" "$commande 2>/dev/null || true") || rc=$?
@@ -1849,7 +1860,7 @@ if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ]; then
       | sort -u | tr '\n' ' ')
     controles_texte+=$'\n'"Lots dont le correctif reste inactif tant que la copie root n'est pas reposee (ne pas les declarer faits) : ${controles_lots_texte% }."
   fi
-  controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
+  controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh) et le venv adaptateur cible (/opt/ameesh-vm-adapter/venv -> venv-<sha12>, etape 2 du README vm-adapter), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
   controles_cle=$(printf '%s\n' "$SHA" "${CONTROLES_VM_DETAILS[@]}" | sha256sum | cut -d' ' -f1)
   notifier_a "$NOTIF_BUREAU" "staging : contrôles VM en retard ($SHA_TRAVE)" "$controles_texte" "controles-vm-$controles_cle"
   echo "contrôles VM en retard : demande envoyée à $NOTIF_BUREAU (${CONTROLES_VM_RETARD[*]})" >&2
