@@ -64,6 +64,23 @@ class CredentialTest(unittest.TestCase):
         with self.assertRaisesRegex(vm.Refused, 'directly under'):
             vm.credential_json(self.path.with_name('enrollment.json'))
 
+    def test_dedicated_github_credential_uses_same_acl_and_fixed_name(self):
+        path = self.path.with_name('github-read.json')
+        path.write_text('{"token":"github_pat_test"}')
+        path.chmod(0o400)
+        with patch.object(vm.os, 'fstat', return_value=SimpleNamespace(**self.metadata)), \
+             patch.object(vm.os, 'getxattr', return_value=struct.pack('<I', 2) + b''.join(
+                 struct.pack('<HHI', *e) for e in self.acl_entries)):
+            self.assertEqual(vm.github_credential_json(path), {'token': 'github_pat_test'})
+            with self.assertRaises(vm.Refused):
+                vm.credential_json(path)
+            with self.assertRaises(vm.Refused):
+                vm.github_credential_json(self.path)
+            path.chmod(0o600)
+            path.write_text('{"token":"bad\\nvalue"}')
+            with self.assertRaises(vm.Refused):
+                vm.github_credential_json(path)
+
     def test_symlink_is_not_followed(self):
         target = self.path.with_name('target')
         self.path.rename(target)

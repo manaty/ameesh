@@ -139,10 +139,26 @@ def private_json(path):
 
 
 def credential_json(path):
-    """Read only the systemd scaleway credential, including tmpfs ACL copies."""
+    """Read only the systemd Scaleway credential."""
+    return _credential_json(path, 'scaleway.json')
+
+
+def github_credential_json(path):
+    """Read only the dedicated, read-only GitHub systemd credential."""
+    data = _credential_json(path, 'github-read.json')
+    if not isinstance(data, dict) or set(data) != {'token'}:
+        raise Refused('invalid GitHub credential')
+    token = data['token']
+    if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_]+', token):
+        raise Refused('invalid GitHub credential')
+    return data
+
+
+def _credential_json(path, name):
+    """Read one fixed systemd credential, including tmpfs ACL copies."""
     directory = Path(os.environ['CREDENTIALS_DIRECTORY'])
     path = Path(path)
-    if (not directory.is_absolute() or path != directory / 'scaleway.json'
+    if (not directory.is_absolute() or path != directory / name
             or '..' in directory.parts):
         raise Refused('credential must be directly under CREDENTIALS_DIRECTORY')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
