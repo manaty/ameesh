@@ -92,7 +92,7 @@ class InspectRunsTest(unittest.TestCase):
             if '/annotations?' in path:
                 return []
             if '/jobs?' in path:
-                return {'total_count': 2, 'jobs': [job, {'status': 'in_progress'}]}
+                return {'total_count': 2, 'jobs': [job, {'id': 43, 'status': 'in_progress'}]}
             if 'status=in_progress' in path:
                 return {'total_count': 1, 'workflow_runs': [
                     {'id': 7, 'updated_at': '2026-12-04T10:02:00Z'}]}
@@ -108,6 +108,23 @@ class InspectRunsTest(unittest.TestCase):
                          'manaty/ameesh', {'ci-1-1'}, datetime.now(timezone.utc))
 
 class PaginatedInspectionTest(unittest.TestCase):
+    def test_loss_on_second_job_page_and_duplicate_page_rejected(self):
+        start = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+        first = [{'id': i, 'status': 'in_progress'} for i in range(1, 101)]
+        lost = {'id': 101, 'status': 'completed', 'runner_name': 'ci-1-1',
+                'conclusion': 'failure', 'completed_at': '2026-12-04T10:01:00Z',
+                'steps': []}
+        def read(path):
+            if '/annotations?' in path:
+                return []
+            return {'total_count': 101, 'jobs': [lost] if '&page=2' in path else first}
+        events = ci_runner_loss.inspect_run(read, 'manaty/ameesh', 7, {'ci-1-1'}, start)
+        self.assertEqual([(e['job_id'], e['criterion']) for e in events], [(101, 'no completed step')])
+        def duplicate(path):
+            return {'total_count': 101, 'jobs': [first[0]] if '&page=2' in path else first}
+        with self.assertRaises(ValueError):
+            ci_runner_loss.inspect_run(duplicate, 'manaty/ameesh', 7, {'ci-1-1'}, start)
+
     def test_completed_history_is_paginated_and_recent_run_is_inspected(self):
         start = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
         old = [{'id': i, 'updated_at': '2026-12-03T00:00:00Z'} for i in range(1, 101)]

@@ -64,13 +64,32 @@ def inspect_run(read, repo, run_id, runner_names, quiesce_started):
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
             or type(run_id) is not int or run_id < 1):
         raise ValueError('invalid repository or run')
-    data = read('repos/%s/actions/runs/%d/jobs?per_page=100' % (repo, run_id))
-    if (not isinstance(data, dict) or type(data.get('total_count')) is not int
-            or not isinstance(data.get('jobs'), list)
-            or data['total_count'] != len(data['jobs'])):
-        raise ValueError('incomplete job listing')
+    path = 'repos/%s/actions/runs/%d/jobs?per_page=100' % (repo, run_id)
+    jobs, ids, count = [], set(), None
+    for page in range(1, 101):
+        data = read(path if page == 1 else path + '&page=%d' % page)
+        if (not isinstance(data, dict) or type(data.get('total_count')) is not int
+                or data['total_count'] < 0 or not isinstance(data.get('jobs'), list)
+                or len(data['jobs']) > 100):
+            raise ValueError('incomplete job listing')
+        if count is None:
+            count = data['total_count']
+        if count != data['total_count']:
+            raise ValueError('job listing changed')
+        batch = data['jobs']
+        for job in batch:
+            if not isinstance(job, dict) or type(job.get('id')) is not int or job['id'] < 1 or job['id'] in ids:
+                raise ValueError('invalid or duplicate job')
+            ids.add(job['id'])
+        jobs.extend(batch)
+        if len(jobs) > count or (len(jobs) < count and len(batch) != 100):
+            raise ValueError('incomplete job listing')
+        if len(jobs) == count:
+            break
+    else:
+        raise ValueError('job page budget exceeded')
     events = []
-    for job in data['jobs']:
+    for job in jobs:
         if not isinstance(job, dict):
             raise ValueError('invalid job')
         # Other jobs need no annotations. Completed jobs must have a known
