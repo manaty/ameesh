@@ -528,6 +528,30 @@ def _one_orchestrator(orchestras, by_name: dict, lot) -> list:
     return [awake[int(lot or 0) % len(awake)]]
 
 
+#: #9760 : alertes de capacité facturée (`host_capacity_alerts.TYPES`) ; un
+#: seul pilote a le geste de libération, les autres lisent en copie.
+CAPACITY_WAKE_TYPES = ("host_idle_reserved", "baseline_oversized")
+
+
+def _capacity_wake(alert: dict, names, by_name: dict) -> str | None:
+    """#9760 : le seul pilote réveillé par une alerte de capacité.
+
+    Les destinataires sont les orchestrateurs de l'alerte (#4151) et
+    l'auditeur. Un seul a le geste (`ameesh host drain`, tenue, arrêt de la
+    réserve) : le détenteur d'une tenue d'hôte ne reçoit pas l'alerte, un hôte
+    tenu étant exclu en amont (`held_hosts`). On choisit donc un seul pilote,
+    vivant et stable d'une passe à l'autre (`_one_orchestrator`) ; les autres
+    destinataires lisent le même courrier en copie, qui n'ouvre pas de tour
+    (L125). Sans `orchestrators` (alerte ancienne ou écrite par un test), le
+    premier destinataire vivant suffit : un seul réveil subsiste."""
+    names = [name for name in names if not name.startswith("thread:")]
+    if not names:
+        return None
+    pilots = [name for name in names
+              if name in set(alert.get("orchestrators") or ())]
+    return _one_orchestrator(pilots or names, by_name, 0)[0]
+
+
 def _stale_lot(alert: dict) -> str:
     lot = int(alert["lot"])
     who = alert.get("agent")
@@ -1335,7 +1359,12 @@ def quiet_modes(alert: dict, names, by_name: dict) -> dict:
     qu'aucun ne pouvait lever) ; il la lit en `info`, sans l'urgence.
 
     #8117 : une alerte de `OPERATOR_GESTURE_TYPES` non critique part en
-    `info` à tous ses destinataires."""
+    `info` à tous ses destinataires.
+
+    #9760 : une alerte de capacité facturée ne réveille qu'un pilote ; les
+    autres destinataires (l'autre pilote, l'auditeur) la lisent en copie
+    `cc`, sans tour (`_capacity_wake`). Le détenteur d'une tenue d'hôte ne la
+    reçoit pas : `host_capacity_alerts` exclut les hôtes tenus en amont."""
     # Les textes routés portent aussi une escalade de secours (#3036).
     escalated = {name for name, body in names.items()
                  if "Escalated from level " in body} if isinstance(names, dict) else set()
@@ -1349,6 +1378,14 @@ def quiet_modes(alert: dict, names, by_name: dict) -> dict:
                 if account and _budget_paused_on(by_name.get(name), account)}
     if alert.get("urgent"):
         return {}
+    if kind in CAPACITY_WAKE_TYPES and not alert.get("critical") and len(names) > 1:
+        # #9760 : un seul pilote a le geste de libération de la capacité
+        # facturée ; les autres destinataires lisent en copie, sans réveil.
+        woken = _capacity_wake(alert, names, by_name)
+        if woken is not None:
+            return {name: {"payload": {"cc": woken},
+                           "reason": "copy: %s wakes for this capacity alert" % woken}
+                    for name in names if name != woken}
     if kind == "budget_pause_long" and alert.get("covered_by_decision"):
         # #8266 : la pause est couverte par une décision owner datée et non
         # échue ; le rapport reste lisible au tour suivant, sans réveil. Un

@@ -159,6 +159,31 @@ class ConnectorPolicyTest(unittest.TestCase):
         self.mesh.federation['extensions']['ameesh']['action_gate']['mode'] = 'journal'
         self.assertIn('--settings', self.prepare().args)
 
+    def test_mcp_server_name_outside_claude_schema_is_refused(self):
+        # #9748: Claude silently drops an allowedMcpServers entry whose
+        # serverName is not [A-Za-z0-9_-]+; the declared server would never be
+        # loaded. The card is refused instead, as soon as it is read, in both
+        # modes and before any other policy error.
+        for mode in ('journal', 'enforce'):
+            self.mesh.federation['extensions']['ameesh']['action_gate']['mode'] = mode
+            for name in ('memoria.local', 'memoria:local', 'memoria/local'):
+                with self.subTest(mode=mode, name=name):
+                    self.card.fiche.data['tools'] = ['Read', 'mcp:' + name]
+                    self.refused('avatar-mcp-name-invalid')
+
+    def test_canon_validation_reports_an_unadmittable_mcp_name(self):
+        self.card.fiche.data['tools'] = ['Read', 'mcp:memoria.local']
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            policy.lists(self.card, self.mesh)
+        self.assertEqual(error.exception.code, 'avatar-mcp-name-invalid')
+
+    def test_settings_document_refuses_an_unadmittable_server_name(self):
+        # A direct caller cannot write an entry Claude would silently ignore.
+        block = spawn.support('claude')
+        with self.assertRaises(spawn.SpawnToolsError) as error:
+            avatar_connectors.settings(block, {}, ['memoria.local'], {})
+        self.assertEqual(error.exception.code, 'avatar-mcp-name-invalid')
+
     def test_connector_without_named_tools_is_refused(self):
         self.card.fiche.data['tools'] = ['Read', 'connector:claude_ai_Slack']
         self.refused('avatar-connector-without-tools')

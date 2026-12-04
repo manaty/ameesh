@@ -2166,7 +2166,8 @@
               "auditor.pass",
               "auditor.report",
               "auditor.report_skipped",
-              "packet.client_types"
+              "packet.client_types",
+              "packet.defer"
             ]
           }
         },

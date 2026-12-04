@@ -893,6 +893,21 @@ class InventoryTest(unittest.TestCase):
                       [cause["code"] for cause in entries[7]["causes"]])
         self.assertIn("target-mismatch", [cause["code"] for cause in entries[8]["causes"]])
 
+    def test_validated_canon_lot_is_neither_candidate_nor_unpublished(self):
+        # #9754 : une branche `canon/…` vit sur le dépôt du canon, pas sur
+        # l'origin du projet : ni candidat, ni « branch-not-published ».
+        self.rows.append({"id": 13, "state": "validated", "app": "ameesh",
+                          "branch": "canon/13-regle", "branch_target": None,
+                          "title": "lot 13", "assignee": "author", "priority": 2,
+                          "created_ts": 13.0})
+        payload = self.inventory()
+        self.assertNotIn(13, self.by_id(payload))
+        self.assertNotIn(13, payload["waiting"])
+        self.assertNotIn(13, payload["ready"])
+        self.assertEqual(payload["canon_lots"], [13])
+        self.assertNotIn(13, [entry["work_item"] for entry in
+                              packet_candidates.waiting_entries(payload)])
+
     def test_content_already_in_target_is_named(self):
         entry = self.by_id(self.inventory())[9]
         self.assertFalse(entry["ready"])
