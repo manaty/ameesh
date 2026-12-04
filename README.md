@@ -381,6 +381,28 @@ reports each agent's verdict, and `mesh list --json` exposes `placement_ok`,
 `placement_diagnostic`, `placement_ref`, `placement_profile` (evaluated),
 `placement_profile_current` and `placement_profile_ok`.
 
+**Account holders (#9746, point 3 of manaty/ameesh#7022).** A `Host` card
+may name the human holder of each plan account used on that host. This block
+is the only proof accepted for an avatar's `full_harness: true` (the host's
+own `accounts` configuration is writable by the agents' Unix user and never
+counts); it lands through a reviewed PR on the canon that owns the `Host`
+card, by that canon's own process:
+
+```yaml
+type: Host
+title: <host of the avatar>
+account_holders:            # {harness: {account: human:<id>}}
+  claude:
+    <account>: human:<id>   # the account name the avatar's sessions use
+```
+
+The holder must be a human `Member` of the same canon and must equal the
+avatar card's `responsible`; it is never inferred from a name. A missing
+block, another holder or an untrusted canon refuses the full harness
+(`avatar-full-harness-unauthorized`); a malformed block declares no holder
+at all (`host-account-holders-invalid`). Details: spec, "Owner's full
+harness".
+
 `agent-runner`:
 
 ```

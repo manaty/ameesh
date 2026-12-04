@@ -44,6 +44,15 @@ tool: a whole-server allow-list would let a later version add a write tool
 without a canon change. In `journal` mode a server without exact tools keeps
 the historical prefix behavior.
 
+#9737 — the owner's full harness (point 3 of manaty/ameesh#7022). An avatar
+whose card declares `avatar: {full_harness: true}` and whose responsible human
+is the session account's holder on the canon Host card (`account_holders`,
+checked by `avatar_tools.full_proof`) may declare its servers without naming
+every tool. The same settings file then allows every tool of each **declared**
+server (`mcp:`, `connector:`) and journals every call, successful or failed
+(PostToolUse, PostToolUseFailure); any other `mcp__` tool is still refused.
+The exact-tool lists stay the default for every other avatar.
+
 Known limits (documented, not hidden): a managed policy can still override
 flag settings (`allowManagedHooksOnly`, its own `allowedMcpServers`); refused
 tools stay visible to the model, they cannot run.
@@ -66,8 +75,8 @@ REFUSAL = ("echo 'ameesh: tool not in the avatar card (#6085/#7859 read-only all
 JOURNAL = "agent-mail read-journal"
 
 
-def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False
-          ) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
+def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False,
+          full: bool = False) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
     """Separate built-in tools, exact MCP tool lists and connectors.
 
     Returns (built-in tools, {mcp server: [exact tools]},
@@ -75,6 +84,11 @@ def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False
     `mcp__<server>__<tool>` whose server is not declared, is refused: a
     declaration never widens to "every tool". In strict (`enforce`) mode an
     `mcp:` server must name its read tools too.
+
+    `full` (#9737) is the owner's-full-harness exception: the declared servers
+    are granted whole, so naming their tools is optional. The authorization
+    (responsible == account holder) is checked by `avatar_tools.full_proof`,
+    not here; this function only applies the card.
     """
     tools = list(tools)
     connectors: dict[str, list[str]] = {}
@@ -115,6 +129,8 @@ def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False
             'avatar-connector-tool-orphan',
             'tool %r names server %r, which the card does not declare '
             '(mcp:%s or connector:%s)' % (value, server, server, server))
+    if full:
+        return builtin, mcp_tools, connectors
     for name, allowed in connectors.items():
         if not allowed:
             raise spawn.SpawnToolsError(
@@ -130,7 +146,7 @@ def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False
     return builtin, mcp_tools, connectors
 
 
-def _tool_prefix(server: str) -> str:
+def tool_prefix(server: str) -> str:
     """The `mcp__<server>__` prefix Claude Code gives a server's tools."""
     return re.sub(r'[^A-Za-z0-9_-]', '_', server)
 
@@ -140,8 +156,14 @@ def _exact(names: Iterable[str]) -> str:
     return '(?:%s)$' % '|'.join(values) if values else ''
 
 
+def _prefix(name: str) -> str:
+    """The escaped `mcp__<server>__` prefix of a declared server."""
+    return 'mcp__%s__' % re.escape(tool_prefix(name))
+
+
 def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
-             mcp: Iterable[str], mcp_tools: Mapping[str, list[str]]) -> dict:
+             mcp: Iterable[str], mcp_tools: Mapping[str, list[str]],
+             *, full: bool = False) -> dict:
     """The private settings document that applies the read-only policy."""
     known = dict(block.connectors_known)
     named = dict(block.connectors_named)
@@ -160,31 +182,41 @@ def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
                 'harness %r does not know connector %r (known: %s)'
                 % (block.harness, name, ', '.join(sorted({**known, **named})) or 'none'))
     # Exact tools are allowed by name; a journal-mode `mcp:` server without an
-    # exact list keeps the historical prefix (its whole tool set).
+    # exact list keeps the historical prefix (its whole tool set). #9737: in
+    # full harness mode every declared server is allowed and journaled whole.
     exact = []
     keep = []
+    whole = []
     for name in mcp:
         tools = list(mcp_tools.get(name) or ())
-        if tools:
+        if full:
+            whole.append(_prefix(name))
+        elif tools:
             exact.extend(tools)
             keep.append(_exact(tools))
         else:
-            keep.append('mcp__%s__' % re.escape(_tool_prefix(name)))
-    for tools in connectors.values():
-        exact.extend(tools)
-        keep.append(_exact(tools))
+            keep.append(_prefix(name))
+    for name, tools in connectors.items():
+        if full:
+            whole.append(_prefix(name))
+        else:
+            exact.extend(tools)
+            keep.append(_exact(tools))
+    keep += whole
     matcher = '^mcp__' if not keep else '^(?!%s)mcp__' % '|'.join(keep)
     hooks: dict[str, list] = {
         'PreToolUse': [{'matcher': matcher,
                         'hooks': [{'type': 'command', 'command': REFUSAL}]}],
     }
-    if exact:
+    journal = '|'.join(filter(None, [_exact(exact), *whole]))
+    if journal:
         # PostToolUse only runs for an allowed call; the command records the
-        # tool and its identifiers, never the arguments' content.
-        hooks['PostToolUse'] = [{
-            'matcher': _exact(exact),
-            'hooks': [{'type': 'command', 'command': JOURNAL, 'timeout': 10}],
-        }]
+        # tool and its identifiers, never the arguments' content. #9737: a
+        # failed call (PostToolUseFailure) is journaled too, as `outcome`.
+        entry = {'matcher': '^(?:%s)' % journal,
+                 'hooks': [{'type': 'command', 'command': JOURNAL, 'timeout': 10}]}
+        hooks['PostToolUse'] = [entry]
+        hooks['PostToolUseFailure'] = [dict(entry)]
     return {
         'allowedMcpServers': allowed,
         'disableAllHooks': False,
@@ -194,13 +226,14 @@ def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
 
 def apply(block: spawn.Support, connectors: Mapping[str, list[str]],
           mcp: Iterable[str], mcp_tools: Mapping[str, list[str]],
-          state_dir: str, args: Iterable[str]) -> tuple[str, list[str]]:
+          state_dir: str, args: Iterable[str], *, full: bool = False
+          ) -> tuple[str, list[str]]:
     """Write the settings file; return (its path, the harness arguments)."""
     if not block.connectors_flag:
         raise spawn.SpawnToolsError(
             'avatar-tools-unsupported',
             'harness %r cannot apply connector/read-tool settings' % block.harness)
-    document = settings(block, connectors, list(mcp), mcp_tools)
+    document = settings(block, connectors, list(mcp), mcp_tools, full=full)
     path = spawn.write_private(
         os.path.join(state_dir, SETTINGS_FILE),
         json.dumps(document, ensure_ascii=False, sort_keys=True, indent=1) + '\n')

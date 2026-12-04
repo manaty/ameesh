@@ -167,5 +167,33 @@ staging:
         self.assertEqual(project.staging_topology.hosts, ())  # jamais muté
 
 
+class AccountHoldersTest(_TmpMixin, unittest.TestCase):
+    """#9737 : `account_holders` d'une fiche Host, source relue du titulaire."""
+
+    def setUp(self) -> None:
+        self.root = self.make_tmp()
+
+    def card(self, block: str):
+        write(self.root, "hotes/h1.md", "---\ntype: Host\ntitle: h1\n"
+              "responsible: human:alice\n%s---\n" % block)
+        return canon.load(self.root, untrusted=True)
+
+    def test_holders_are_read_per_harness_and_account(self):
+        loaded = self.card("account_holders:\n  claude:\n    primaire: human:alice\n")
+        host = loaded.host("h1")
+        self.assertEqual(host.account_holder("claude", "primaire"), "human:alice")
+        self.assertIsNone(host.account_holder("codex", "primaire"))
+        self.assertNotIn("host-account-holders-invalid", codes(canon.validate(loaded)))
+
+    def test_a_malformed_block_declares_no_holder(self):
+        for block in ("account_holders: [human:alice]\n",
+                      "account_holders:\n  claude:\n    primaire: alice\n",
+                      "account_holders:\n  claude:\n    a: human:alice\n    b: agent:x\n"):
+            with self.subTest(block=block):
+                loaded = self.card(block)
+                self.assertIsNone(loaded.host("h1").account_holders)
+                self.assertIn("host-account-holders-invalid", codes(canon.validate(loaded)))
+
+
 if __name__ == "__main__":
     unittest.main()

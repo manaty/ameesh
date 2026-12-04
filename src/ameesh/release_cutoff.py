@@ -231,7 +231,7 @@ def version_level(previous: str, version: str) -> str:
 
 
 def validate_version(previous: dict | None, version: str, floor: str,
-                     bump: str) -> None:
+                     bump: str, *, major_go: bool = False) -> None:
     """Refuse a version below the content's floor (B4), whatever chose it.
 
     `next_version` validates the computed path; an explicit `--version` or an
@@ -247,7 +247,13 @@ def validate_version(previous: dict | None, version: str, floor: str,
         raise ReleaseError("the content's version level is unknown "
                            "(scripts/version-level.py): no release")
     if previous is not None and version_level(previous["version"], version) == "major":
-        raise ReleaseError("a major version needs the owner's go")
+        if not major_go:
+            raise ReleaseError("a major version needs the owner's go")
+        # #9742: the signed go names this exact version (`major_go_view`).
+        if version_tuple(version) != (version_tuple(previous["version"])[0] + 1, 0, 0):
+            raise ReleaseError("a major version is the next X.0.0 (%s after %s)"
+                               % (version, previous["version"]))
+        return
     if floor == "major":
         raise ReleaseError("a major version needs the owner's go (content is major)")
     if bump != "level":
@@ -907,6 +913,155 @@ def version_floor(repo: str, since: str, target: str) -> tuple[str, str]:
 
 
 # --------------------------------------------------------------------------
+# #9742: a subject that opens a major version (décision owner #242966 a)
+# --------------------------------------------------------------------------
+
+#: the scope clause the signed `go` option names: one exact version
+MAJOR_SCOPE = "release-major:%s@%s"
+MAJOR_GO_OPTION = "go"
+MAJOR_HOLD_OPTION = "hold"
+
+
+class MajorGoPending(ReleaseError):
+    """The cutoff carries a lot of a major subject: it waits for the go."""
+
+
+def subject_major(db, project: "ProjectRelease", lots, previous_version: str) -> dict | None:
+    """The first configured subject with a lot in the range, if its major is
+    not released yet: `{"slug", "major", "lot", "lots", "reason"}`.
+
+    A subject whose major is already the previous tag's (2.x after 2.0.0)
+    raises nothing: its remaining lots arrive in 2.x.
+    """
+    released = version_tuple(previous_version)[0]
+    open_majors = [row for row in project.major_subjects if row[1] > released]
+    if not open_majors or not lots:
+        # 2.x after 2.0.0: the subject's remaining lots need no registry.
+        return None
+    if db is None:
+        raise ReleaseError("major_subjects configured but no registry to read the "
+                           "subjects: no release")
+    carried = {int(lot) for lot in lots}
+    work_store = storage.of(db).work
+    for slug, major, anchor in open_majors:
+        if major != released + 1:
+            raise ReleaseError("subject %s opens %d.0.0, not the next major after %s"
+                               % (slug, major, previous_version))
+        rows = work_store.subjects(project=project.name, slug=slug)
+        if not rows:
+            raise ReleaseError("major subject %s is not a subject of %s"
+                               % (slug, project.name))
+        members = {int(row["id"]) for row in
+                   work_store.subject_items(subject_id=int(rows[0]["id"]))}
+        hit = sorted(carried & members)
+        if hit:
+            return {"slug": slug, "major": major, "lot": anchor, "lots": hit,
+                    "reason": "subject %s: lot(s) %s in the range force %d.0.0"
+                              % (slug, ", ".join("#%d" % n for n in hit), major)}
+    return None
+
+
+def major_go_view(db, project: "ProjectRelease", version: str, decision_id) -> int:
+    """Check one signed owner go for `version`; its id, else ReleaseError.
+
+    Answered, current, signed, option `go`, and the signed label of that
+    option names `release-major:<project>@<version>` (the options are part
+    of the signed document, as `stable_channel.check_first_decision`).
+    """
+    from . import decisions
+    scope = MAJOR_SCOPE % (project.name, version)
+    view = decisions.get(db, int(decision_id))
+    if view is None:
+        raise ReleaseError("decision #%s not found" % decision_id)
+    answer = view.get("answer") or {}
+    if view.get("state") != "answered" or answer.get("option") != MAJOR_GO_OPTION:
+        raise ReleaseError("decision #%s does not answer %r" % (decision_id, MAJOR_GO_OPTION))
+    if view.get("project") != project.name:
+        raise ReleaseError("decision #%s is for project %s"
+                           % (decision_id, view.get("project")))
+    labels = [str(o.get("label") or "") for o in view.get("options") or ()
+              if isinstance(o, dict) and o.get("key") == MAJOR_GO_OPTION]
+    if len(labels) != 1 or scope not in labels[0].split():
+        raise ReleaseError("decision #%s: its signed %r option does not name %s"
+                           % (decision_id, MAJOR_GO_OPTION, scope))
+    try:
+        decisions.require_current(db, view)
+    except decisions.DecisionError as exc:
+        raise ReleaseError("decision #%s: %s" % (decision_id, exc)) from exc
+    ok, why = decisions.verify_proof(db, view)
+    if not ok:
+        raise ReleaseError("decision #%s: owner go without a valid proof: %s"
+                           % (decision_id, why))
+    return int(decision_id)
+
+
+def _names_scope(view: dict, scope: str) -> bool:
+    return any(isinstance(o, dict) and o.get("key") == MAJOR_GO_OPTION
+               and scope in str(o.get("label") or "").split()
+               for o in view.get("options") or ())
+
+
+#: a refused or held go is asked again after this delay (half a 12 h cutoff
+#: period: the next cutoff asks, the ticks of the same window do not)
+MAJOR_ASK_AGAIN_S = 6 * 3600
+
+
+def major_go(cfg, db, project: "ProjectRelease", subject: dict, version: str, *,
+             ask: bool = True, now: float | None = None) -> int:
+    """The signed go of `version`, read on the subject's anchor lot; without
+    one, the request is filed once (idempotent on the scope) and the cutoff
+    waits (`MajorGoPending`)."""
+    from . import decisions
+    scope = MAJOR_SCOPE % (project.name, version)
+    rows = storage.of(db).decisions.for_work_item(str(subject["lot"]))
+    views = [decisions.view_of(row) for row in rows]
+    views = [view for view in views if _names_scope(view, scope)]
+    refused = []
+    for view in sorted(views, key=lambda v: -int(v["id"])):
+        if view.get("state") != "answered":
+            continue
+        try:
+            return major_go_view(db, project, version, view["id"])
+        except ReleaseError as exc:
+            refused.append(str(exc))
+    pending = [view for view in views if view.get("state") == "pending"]
+    if pending:
+        raise MajorGoPending("%s %s waits for the owner's signed go (decision #%s, %s)"
+                             % (project.name, version, pending[0]["id"], subject["reason"]))
+    now = time.time() if now is None else now
+    # A `hold` (or a refused go) is asked again at a later cutoff, never
+    # twice for the same one: the tick runs several times in its window.
+    recent = [view for view in views
+              if now - float(view.get("closed_ts") or view.get("created_ts") or 0)
+              < MAJOR_ASK_AGAIN_S]
+    if recent:
+        raise MajorGoPending("%s %s: no valid owner go yet (%s)"
+                             % (project.name, version,
+                                "; ".join(refused) or "request closed without a go"))
+    if not ask:
+        raise MajorGoPending("%s %s waits for the owner's signed go (%s)"
+                             % (project.name, version, subject["reason"]))
+    try:
+        request = decisions.ask(
+            cfg, db, requester=work.SYSTEM_SENDER, lot=str(subject["lot"]),
+            needs_signature=True, recommend=MAJOR_GO_OPTION,
+            why=("la première coupure qui porte un lot du sujet %s ouvre la majeure"
+                 % subject["slug"]),
+            question=("Coupure %s : elle porte %s. Publier %s (tag v%s, staging) ? "
+                      "Sans go, la coupure attend ; les suivantes restent des %d.x."
+                      % (project.name, subject["reason"], version, version, subject["major"])),
+            options=["%s=publier %s %s" % (MAJOR_GO_OPTION, version, scope),
+                     "%s=attendre la coupure suivante" % MAJOR_HOLD_OPTION])
+    except decisions.DecisionError as exc:
+        # e.g. the anchor lot is closed: said, never a crashed tick.
+        raise MajorGoPending("%s %s waits for the owner's signed go; the request on "
+                             "lot #%s was refused: %s"
+                             % (project.name, version, subject["lot"], exc)) from exc
+    raise MajorGoPending("%s %s waits for the owner's signed go (decision #%s requested, %s)"
+                         % (project.name, version, request.get("id"), subject["reason"]))
+
+
+# --------------------------------------------------------------------------
 # notes generated from the merged packets
 # --------------------------------------------------------------------------
 
@@ -1301,6 +1456,34 @@ def default_report(cfg) -> str:
     return members[0] if members else ""
 
 
+_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+def _major_subjects(project: str, raw) -> tuple:
+    """#9742: `{"<subject slug>": {"major": N, "lot": L}}` -> ((slug, N, L), ...).
+
+    `major` is the version the subject's first lot opens (N.0.0); `lot` is the
+    work item the signed go is asked and read on.
+    """
+    if raw in (None, {}):
+        return ()
+    if not isinstance(raw, dict):
+        raise ReleaseError("release.projects.%s.major_subjects: an object is required"
+                           % project)
+    rows = []
+    for slug, entry in sorted(raw.items(), key=lambda item: str(item[0])):
+        where = "release.projects.%s.major_subjects.%s" % (project, slug)
+        if not isinstance(slug, str) or not _SLUG.fullmatch(slug):
+            raise ReleaseError("%s: a subject slug is required" % where)
+        if not isinstance(entry, dict) or set(entry) != {"major", "lot"}:
+            raise ReleaseError("%s: {\"major\": N, \"lot\": L} expected" % where)
+        major, lot = entry["major"], entry["lot"]
+        if type(major) is not int or major < 1 or type(lot) is not int or lot < 1:
+            raise ReleaseError("%s: major and lot are positive integers" % where)
+        rows.append((slug, major, lot))
+    return tuple(rows)
+
+
 @dataclasses.dataclass(frozen=True)
 class ProjectRelease:
     name: str
@@ -1334,6 +1517,10 @@ class ProjectRelease:
     #: #7666: this project publishes the weekly stable channel at the tick
     #: (`ameesh.stable_channel`); off by default, nothing client-specific here
     stable_channel: bool = False
+    #: #9742 (décision owner #242966 a): subjects whose lots force a major
+    #: floor, `(slug, major, anchor lot)`; nothing client-specific here, the
+    #: slug, the major and the lot carrying the go come from the configuration.
+    major_subjects: tuple = ()
     #: #7662: the staging sequence read from the canon Host cards. Empty on a
     #: bare profile (never a default host), filled by `with_staging_topology`
     #: where a canon is available.
@@ -1348,7 +1535,7 @@ class ProjectRelease:
                                 "github", "window_s", "staging_timeout_s", "staging_executor",
                                 "lock_ttl_s", "lock_wait_s", "version_bump", "model",
                                 "staging_handoff", "attestation_timeout_s", "staging_rights",
-                                "stable_channel"}
+                                "stable_channel", "major_subjects"}
         if unknown:
             raise ReleaseError("release.projects.%s: unknown key(s) %s"
                                % (name, ", ".join(sorted(unknown))))
@@ -1380,6 +1567,9 @@ class ProjectRelease:
             # without the registry (which the tick reads before any tag).
             handoff = canonical_handoff(cfg, None, handoff)
         rights = _staging_rights(name, entry.get("staging_rights", []))
+        majors = _major_subjects(name, entry.get("major_subjects", {}))
+        if majors and model not in CORE_RELEASE_MODELS:
+            raise ReleaseError("release.projects.%s.major_subjects: semver model only" % name)
         stable = entry.get("stable_channel", False)
         if not isinstance(stable, bool) or (stable and model not in CORE_RELEASE_MODELS):
             raise ReleaseError("release.projects.%s.stable_channel: a boolean, semver model only"
@@ -1421,7 +1611,7 @@ class ProjectRelease:
             lock_ttl_s=number("lock_ttl_s", LOCK_TTL_S),
             lock_wait_s=number("lock_wait_s", LOCK_WAIT_S), version_bump=bump,
             suite_tolerated=tolerated, model=model, staging_handoff=handoff or "",
-            staging_rights=rights, stable_channel=stable,
+            staging_rights=rights, stable_channel=stable, major_subjects=majors,
             attestation_timeout_s=number("attestation_timeout_s", ATTESTATION_TIMEOUT_S))
 
 
@@ -1620,6 +1810,11 @@ class Plan:
     tree_green: dict | None = None
     #: #3291: this green candidate would discard content already active.
     kept_active: dict[str, str] = dataclasses.field(default_factory=dict)
+    #: #9742: the signed owner decision that opened this major version.
+    major_go: int | None = None
+    #: #9742: a preview (`ask=False`) of a major still waiting for its go:
+    #: why; `execute` never gets such a plan (it raises MajorGoPending).
+    major_waiting: str | None = None
 
 
 def same_tree(repo: str, left: str, right: str) -> bool:
@@ -1985,7 +2180,11 @@ def tree_proof_text(head: str, proof: dict) -> str:
 
 
 def build_plan(cfg, project: ProjectRelease, *, now: float,
-               version: str | None = None, db=None, state=None) -> Plan:
+               version: str | None = None, db=None, state=None,
+               ask: bool = True) -> Plan:
+    """`ask=False` (#9742): a preview, without side effect — a major still
+    waiting for the owner's go is returned with `major_waiting`, never
+    requested."""
     provider = release_provider(project.model)
     if provider is not None:
         return provider.plan(cfg, project, now=now, version=version, state=state)
@@ -2048,7 +2247,29 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
         # #8455: the report and the mail say why (a timeout, an error).
         raise ReleaseError("the content's version level is unknown (%s): no release"
                            % _clean(floor_reason, 300))
-    if version is None:
+    go = None
+    waiting = None
+    subject = None
+    if previous and project.major_subjects:
+        subject = subject_major(db, project, lots_between(
+            project.repo, previous["commit"], base, db=db,
+            target_branch=project.target), previous["version"])
+    if subject is not None:
+        # #9742: the subject's first cutoff is its major, on the owner's go.
+        floor, floor_reason = "major", subject["reason"]
+        major = version_text((subject["major"], 0, 0))
+        if version is not None and version != major:
+            raise ReleaseError("subject %s: this cutoff is %s, not %s"
+                               % (subject["slug"], major, version))
+        version = major
+        try:
+            go = major_go(cfg, db, project, subject, version, now=now, ask=ask)
+        except MajorGoPending as exc:
+            if ask:
+                raise
+            waiting = str(exc)
+        validate_version(previous, version, floor, project.version_bump, major_go=True)
+    elif version is None:
         if previous and version_tuple(current) > version_tuple(previous["version"]):
             # An untagged version bump left by a crashed run: keep it only if
             # it still satisfies the floor of the content it carries.
@@ -2075,6 +2296,9 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
         migrations=migrations,
         runs=[tree_proof_text(head, tree_proof)] if tree_proof else None,
         version_bump=project.version_bump)
+    if go is not None:
+        notes += ("\n\n## Version majeure\n\n%s : go signé de l'owner, décision #%d "
+                  "(%s).\n" % (version, go, _clean(floor_reason, 300)))
     # #3085 : un résultat non concluant ne retient pas la release ; il est
     # cité dans les notes et un lot de correction s'ouvre (règle owner 23/10).
     checked = [(head, reading)]
@@ -2092,7 +2316,7 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
                 previous=previous, version=version, floor=floor, floor_reason=floor_reason,
                 packets=packets, direct=direct, migrations=migrations,
                 included=included, excluded=excluded, notes=notes,
-                tree_green=tree_proof)
+                tree_green=tree_proof, major_go=go, major_waiting=waiting)
 
 
 # --------------------------------------------------------------------------

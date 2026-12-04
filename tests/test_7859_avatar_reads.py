@@ -49,6 +49,18 @@ class AvatarReadTest(unittest.TestCase):
         self.assertIsNone(avatar_reads.event(json.loads(payload()), env={}))
         self.assertIsNone(avatar_reads.event(json.loads(payload('Read')), env=ENV))
 
+    def test_full_harness_journals_every_tool_of_a_declared_server(self):
+        # #9737: no per-tool list — the server is declared, all its tools are
+        # journaled, and an undeclared server stays ignored.
+        env = dict(ENV, AMEESH_AVATAR_READ_SERVERS='memoria,claude-in-chrome')
+        for tool in ('mcp__memoria__delete', 'mcp__claude-in-chrome__upload'):
+            fields = avatar_reads.event(json.loads(payload(tool)), env=env)
+            self.assertEqual(fields['tool'], tool)
+        self.assertIsNone(avatar_reads.event(
+            json.loads(payload('mcp__other__x')), env=env))
+        self.assertIsNone(avatar_reads.event(
+            json.loads(payload('mcp__memoria__delete')), env=ENV))
+
     def test_non_post_events_and_other_agents_are_ignored(self):
         self.assertIsNone(avatar_reads.event(json.loads(payload(event='PreToolUse')), env=ENV))
         without_name = dict(ENV)
