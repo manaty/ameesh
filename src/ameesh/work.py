@@ -645,6 +645,34 @@ def existing_by_unique_ref(db: Db, key) -> dict | None:
     return dict(row, existing=True) if row is not None else None
 
 
+#: #9790 : borne de la recherche en vrac par clé durable (`work show --unique-ref`)
+MAX_UNIQUE_REFS = 1000
+
+
+def by_unique_refs(db: Db, keys) -> dict:
+    """#9790 (manaty/ameesh#7044, point 4) : les lots qui portent ces clés
+    durables, tous projets et états confondus, en une lecture. La clé est
+    globale au mesh (index unique de 0555) : un planificateur externe y
+    retrouve le lot d'un autre dépôt pour écrire un lien `part_of` ou un
+    prérequis inter-projets. Rend `unique_refs` (ordre d'appel, doublons
+    retirés), `lots` (par clé demandée, avec `project`) et `missing`."""
+    wanted = list(dict.fromkeys(normalize_unique_ref(key) for key in keys))
+    if not wanted:
+        raise WorkError("--unique-ref: at least one key")
+    if len(wanted) > MAX_UNIQUE_REFS:
+        raise WorkError("--unique-ref: at most %d keys per read" % MAX_UNIQUE_REFS)
+    found = {row["unique_ref"]: row for row in storage.of(db).work.by_unique_refs(wanted)}
+    lots = []
+    for key in wanted:
+        row = found.get(key)
+        if row is not None:
+            project = ((row.get("app") or "").strip() or (row.get("team") or "").strip()
+                       or (row.get("workstream") or "").strip() or None)
+            lots.append(dict(row, project=project))
+    return {"unique_refs": wanted, "lots": lots,
+            "missing": [key for key in wanted if key not in found]}
+
+
 def normalize_external_session(session) -> str | None:
     """#6839 : la session qui porte (ou que le feu nomme pour) un geste
     d'exécutant externe, ou None.

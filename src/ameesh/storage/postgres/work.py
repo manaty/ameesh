@@ -3440,6 +3440,14 @@ class WorkItems(interface.WorkItems):
             % item_columns(self.db), (text,))
         return rows[0] if rows else None
 
+    def by_unique_refs(self, keys) -> list[dict]:
+        wanted = sorted({str(k).strip() for k in keys if str(k or "").strip()})
+        if not wanted:
+            return []
+        return self.db.query(
+            "SELECT %s FROM work_items WHERE unique_ref IN (%s) ORDER BY id"
+            % (item_columns(self.db), ", ".join(["%s"] * len(wanted))), tuple(wanted))
+
     def by_package(self, package_id) -> list[dict]:
         return self.db.query(
             "SELECT %s FROM work_items WHERE package_id = %%s ORDER BY id" % item_columns(self.db),
@@ -3447,18 +3455,20 @@ class WorkItems(interface.WorkItems):
 
     # -- sujets (#8193, 0608) -------------------------------------------------
     _SUBJECT_COLUMNS = (
-        "id, project, slug, title, author, state, github_ref, closed_by,"
+        "id, project, slug, title, author, state, github_ref, closed_by, position,"
         " extract(epoch from created_at)::float8 AS created_ts,"
         " extract(epoch from closed_at)::float8 AS closed_ts")
 
-    def subject_add(self, project, slug, title, *, author) -> tuple[dict, bool]:
+    def subject_add(self, project, slug, title, *, author,
+                    position=None) -> tuple[dict, bool]:
         # ON CONFLICT DO NOTHING : deux créations concurrentes du même slug
         # rendent la même ligne, la seconde sans la réécrire.
         rows = self.db.query(
-            "INSERT INTO work_subjects (project, slug, title, author)"
-            " VALUES (%%s, %%s, %%s, %%s) ON CONFLICT (project, slug) DO NOTHING"
+            "INSERT INTO work_subjects (project, slug, title, author, position)"
+            " VALUES (%%s, %%s, %%s, %%s, %%s) ON CONFLICT (project, slug) DO NOTHING"
             " RETURNING %s" % self._SUBJECT_COLUMNS,
-            (project, slug, title, author or ""))
+            (project, slug, title, author or "",
+             None if position is None else int(position)))
         if rows:
             return rows[0], True
         return self.subjects(project=project, slug=slug)[0], False
@@ -3474,8 +3484,14 @@ class WorkItems(interface.WorkItems):
         if open_only:
             where += " AND state = 'open'"
         return self.db.query(
-            "SELECT %s FROM work_subjects%s ORDER BY project, slug"
+            "SELECT %s FROM work_subjects%s ORDER BY project, position NULLS LAST, slug"
             % (self._SUBJECT_COLUMNS, where), tuple(params))
+
+    def subject_set_position(self, subject_id, position) -> dict | None:
+        rows = self.db.query(
+            "UPDATE work_subjects SET position = %%s WHERE id = %%s RETURNING %s"
+            % self._SUBJECT_COLUMNS, (int(position), int(subject_id)))
+        return rows[0] if rows else None
 
     def subject_close(self, subject_id, *, actor) -> dict | None:
         rows = self.db.query(
