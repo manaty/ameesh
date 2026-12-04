@@ -33,6 +33,52 @@ class Queue:
             'SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok',
             ('vm-adapter:' + host,))[0]['ok']
 
+    def ci_transition_acquire(self, host, ttl_s):
+        """Claim the shared CI transition slot, returning its fencing epoch.
+
+        An expired slot is deliberately not stolen. Its previous VM must be
+        reconciled first: expiry does not cancel an in-flight remote command.
+        The caller commits this claim before any remote side effect.
+        """
+        if not isinstance(host, str) or not host or type(ttl_s) is not int or ttl_s < 1:
+            raise ValueError('invalid CI transition lease')
+        rows = self.db.query(
+            "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,"
+            "expires_at=clock_timestamp()+make_interval(secs=>%s) "
+            "WHERE singleton AND host IS NULL RETURNING epoch", (host, ttl_s))
+        return rows[0]['epoch'] if rows else None
+
+    def ci_transition_renew(self, host, epoch, ttl_s):
+        """Renew only the still-current, unexpired epoch."""
+        if (not isinstance(host, str) or not host or type(epoch) is not int
+                or epoch < 1 or type(ttl_s) is not int or ttl_s < 1):
+            raise ValueError('invalid CI transition lease')
+        return bool(self.db.query(
+            "UPDATE ci_vm_transition_lease SET "
+            "expires_at=clock_timestamp()+make_interval(secs=>%s) "
+            "WHERE singleton AND host=%s AND epoch=%s "
+            "AND expires_at>clock_timestamp() RETURNING epoch",
+            (ttl_s, host, epoch)))
+
+    def ci_transition_release(self, host, epoch):
+        """Release after the caller has proved halt or completed resume.
+
+        Release of an expired epoch is allowed only after that same proof;
+        callers must not equate expiration with remote completion.
+        """
+        if not isinstance(host, str) or not host or type(epoch) is not int or epoch < 1:
+            raise ValueError('invalid CI transition lease')
+        return bool(self.db.query(
+            "UPDATE ci_vm_transition_lease SET host=NULL,expires_at=NULL "
+            "WHERE singleton AND host=%s AND epoch=%s RETURNING epoch",
+            (host, epoch)))
+
+    def ci_transition_current(self):
+        """Read the slot, including expired holders needing reconciliation."""
+        return self.db.query(
+            "SELECT host,epoch,expires_at,expires_at>clock_timestamp() AS valid "
+            "FROM ci_vm_transition_lease WHERE singleton")[0]
+
     def lock(self, host):
         # Bounded external I/O is performed under this gate: a new generation
         # cannot reopen claims between the final check and a provider action.
