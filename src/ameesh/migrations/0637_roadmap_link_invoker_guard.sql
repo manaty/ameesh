@@ -31,6 +31,13 @@
 -- Les deux helpers de 0632 restent en place pour le code N-1 du propriétaire ;
 -- le lot #9767 leur retire les droits EXECUTE non propriétaires. Plus aucune
 -- garde ni appel Python ne les utilise.
+--
+-- #9747 (0635) a ajouté `verify` par décision signée dans l'ancienne fonction
+-- de garde. Cette garde remplace la précédente : elle reprend ce chemin à
+-- l'identique pour le propriétaire du stockage (aucune fonction SECURITY
+-- DEFINER, la décision signée est l'autorité) afin que le remplacement du
+-- trigger ne le perde pas. Le chemin N-1 sans marqueur ne vérifie jamais et
+-- ne porte jamais de décision signée.
 
 CREATE OR REPLACE FUNCTION ameesh_roadmap_link_invoker_guard() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -49,15 +56,28 @@ DECLARE
     registered      boolean;
     v_aliases       text[];
     bound           boolean;
+    proposal        record;
+    content         text;
+    scope           text;
+    signer          text;
 BEGIN
     -- Only the storage owner may use the legacy human path.
     trusted := current_user::regrole = (SELECT relowner FROM pg_class WHERE oid = TG_RELID);
     IF NEW.authority_version IS NULL THEN
         -- #9762 : sa fonction marqueur dit que le contrat est en vigueur,
         -- même si sa réécriture de la garde a été appliquée avant celle-ci.
-        IF trusted AND to_regprocedure(format(
+        -- Le chemin N-1 ne vérifie jamais et ne porte jamais de décision
+        -- signée (comme 0635) : ni l'un ni l'autre ne s'y invitent.
+        IF trusted AND NEW.action <> 'verify' AND NEW.signed_decision IS NULL
+           AND to_regprocedure(format(
                 '%I.ameesh_roadmap_link_authority_required()', s)) IS NULL THEN
             RETURN NEW;
+        END IF;
+        -- `verify` sans marqueur est refusé comme toute version non 1, avec le
+        -- même message que 0635 ; les autres écritures sans marqueur disent
+        -- que le contrat de #9762 est en vigueur.
+        IF NEW.action = 'verify' OR NEW.signed_decision IS NOT NULL THEN
+            RAISE EXCEPTION 'unsupported link authority version';
         END IF;
         RAISE EXCEPTION 'project link authority version is required'
             USING ERRCODE = 'not_null_violation';
@@ -66,6 +86,7 @@ BEGIN
         RAISE EXCEPTION 'unsupported link authority version';
     END IF;
     NEW.created_at := clock_timestamp();
+    NEW.signed_by := NULL;
     human := starts_with(NEW.actor, 'human:');
     principal := CASE WHEN human THEN NEW.actor ELSE 'agent:' || NEW.actor END;
 
@@ -90,8 +111,11 @@ BEGIN
                 @> jsonb_build_array(principal)) THEN
         RAISE EXCEPTION 'project link actor is not delegated' USING ERRCODE = 'insufficient_privilege';
     END IF;
-    IF NEW.action = 'verify' THEN
-        RAISE EXCEPTION 'signed project link decisions are not yet supported'
+    IF NEW.action <> 'verify' AND NEW.signed_decision IS NOT NULL THEN
+        RAISE EXCEPTION 'a signed decision only verifies a proposed link';
+    END IF;
+    IF NEW.action = 'verify' AND NOT trusted THEN
+        RAISE EXCEPTION 'project link verification is applied by the storage owner'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     IF NOT human THEN
@@ -133,20 +157,43 @@ BEGIN
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     NEW.verification := CASE WHEN human THEN 'verified' ELSE 'proposed' END;
-    EXECUTE format($q$SELECT action, verification FROM %I.roadmap_project_link_events
+    EXECUTE format($q$SELECT version, revision, action, verification, actor
+        FROM %I.roadmap_project_link_events
         WHERE project_id = $1 AND relation = $2 AND lot_id IS NOT DISTINCT FROM $3
           AND package_id IS NOT DISTINCT FROM $4 AND package_canon IS NOT DISTINCT FROM $5
         ORDER BY version DESC LIMIT 1$q$, s)
-        INTO prior, prior_state
+        INTO proposal
         USING NEW.project_id, NEW.relation, NEW.lot_id, NEW.package_id, NEW.package_canon;
+    prior := proposal.action;
+    prior_state := proposal.verification;
     IF NOT human AND NEW.action = 'detach' AND prior_state = 'verified' THEN
-        RAISE EXCEPTION 'agent cannot detach a verified link without a signed decision'
+        RAISE EXCEPTION 'agent cannot detach a verified link'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     IF (NEW.action = 'attach' AND prior IN ('attach', 'verify'))
        OR (NEW.action IN ('detach', 'verify') AND coalesce(prior, 'detach') = 'detach')
-       OR (NEW.action = 'verify' AND prior_state <> 'proposed') THEN
+       OR (NEW.action = 'verify'
+           AND (prior <> 'attach' OR prior_state IS DISTINCT FROM 'proposed')) THEN
         RAISE EXCEPTION 'project link state changed';
+    END IF;
+    IF NEW.action = 'verify' THEN
+        -- Same content and clause as 0635: the signed decision covers the
+        -- exact proposal, not a project or a target in general.
+        content := concat_ws('|', 'ameesh-roadmap-verify/1', NEW.project_id, proposal.version::text,
+                             proposal.revision, NEW.relation,
+                             CASE WHEN NEW.lot_id IS NULL THEN 'package' ELSE 'lot' END,
+                             coalesce(NEW.lot_id::text, NEW.package_id), coalesce(NEW.package_canon, ''),
+                             proposal.actor);
+        scope := 'roadmap-verify:' || NEW.project_id || '#' || proposal.version::text || '@'
+                 || encode(sha256(convert_to(content, 'UTF8')), 'hex');
+        EXECUTE format('SELECT %I.ameesh_roadmap_signed_decision($1,$2,$3)', s)
+            INTO signer USING s, NEW.signed_decision, scope;
+        IF signer IS NULL THEN
+            RAISE EXCEPTION 'project link verification requires a signed owner decision for %', scope
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+        NEW.signed_by := signer;
+        NEW.verification := 'verified';
     END IF;
     RETURN NEW;
 END $$;

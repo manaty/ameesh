@@ -121,7 +121,7 @@ class LinkBoundaryPostgresTest(limited_login_tests.BureauRoleLimiteTest):
                      "trusted storage owner")
         self.refused(self.insert(request="verify", version=1, action="verify",
                                  actor="bureau", binding=self.binding),
-                     "signed project link decisions")
+                     "verification is applied by the storage owner")
         self.refused(self.insert(request="stale-version", version=5, binding=self.binding),
                      "revision or version changed")
         self.refused(self.insert(request="stale-revision", revision="old",
