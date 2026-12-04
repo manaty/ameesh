@@ -13,8 +13,8 @@ executor profile, effort, delay and cost), builds the `ameesh-estimate/1`
 model and estimates the target: the lot's own project, type and declared
 size, and the profile of its actual assignee or of `--assignee`. Nothing is
 written and no network is read; the result is the engine's contract, with
-`--explain` adding the group, the effectif, the fallback path and (once
-#9772 is delivered) the similar lots.
+`--explain` adding the group, the effectif, the fallback path and the similar
+delivered lots (#9772).
 
 **One observation per delivered lot** (`estimate_history`, #157), built by
 :func:`observation`:
@@ -290,7 +290,10 @@ def observation(row, measure=None, turns=()) -> dict:
            "effort_minutes": effort,
            "delay_minutes": delay,
            "cost_usd": cost,
-           "stages": stages}
+           "stages": stages,
+           # #9772: the text feeds the similar-lots search, never a quantile.
+           "title": str(row.get("title") or ""),
+           "body": str(row.get("body") or "")}
     if end is not None:
         out["delivered_ts"] = end
     return out
@@ -337,12 +340,16 @@ def observations(db, *, limit: int = HISTORY_LIMIT, cfg=None,
 
 def target(item: dict, profile: str | None) -> dict:
     """The target dimensions: the lot's project, type and DECLARED size, and
-    the profile of its assignee (or `--assignee`)."""
+    the profile of its assignee (or `--assignee`). The lot's title and body
+    ride along for the similar-lots search (#9772); the engine does not echo
+    them in `target`."""
     return {"lot": int(item["id"]),
             "project": item.get("app") or item.get("workstream") or UNKNOWN,
             "type": item.get("type") or UNKNOWN,
             "size": item.get("change_size") or UNKNOWN,
-            "profile": profile or UNKNOWN}
+            "profile": profile or UNKNOWN,
+            "title": str(item.get("title") or ""),
+            "body": str(item.get("body") or "")}
 
 
 def estimate(db, lot, *, assignee: str | None = None, cfg=None,
@@ -426,6 +433,38 @@ def _fallback_text(metric: dict) -> str:
     return " -> ".join(entries) if entries else "none"
 
 
+def _similar_text(similar: dict) -> list[str]:
+    """The delivered lots close by their text (#9772), with their real
+    durations. A signal, never a group change: the percentiles keep the
+    engine's fallback group."""
+    similar = similar or {}
+    matches = int(similar.get("matches") or 0)
+    if not matches:
+        return ["similar lots: none (no delivered lot shares three title "
+                "words or a cited file; text #9772)"]
+    lines = ["similar lots: %d delivered (text #9772)" % matches]
+    for entry in similar.get("lots") or ():
+        ident = entry.get("lot")
+        title = (entry.get("title") or "").strip()
+        motifs = "; ".join(str(motif) for motif in (entry.get("motifs") or ()))
+        facts = []
+        for name, field in (("effort", "effort_minutes"),
+                            ("delay", "delay_minutes")):
+            value = entry.get(field)
+            if value is not None:
+                facts.append("%s %s" % (name, _duration(value)))
+        if entry.get("cost_usd") is not None:
+            facts.append("cost %s" % _usd(entry["cost_usd"]))
+        line = "  #%s %s" % (ident if ident is not None else "?",
+                             "« %s »" % title if title else "(untitled)")
+        if motifs:
+            line += " — %s" % motifs
+        if facts:
+            line += " · %s" % ", ".join(facts)
+        lines.append(line)
+    return lines
+
+
 def _stages_text(stages: dict, *, explain: bool) -> str:
     parts = []
     for stage in engine.STAGES:
@@ -474,5 +513,5 @@ def format_estimate(body: dict, item: dict, *, assignee: str | None = None,
             if stages:
                 lines.append("        stages: %s" % stages)
     if explain:
-        lines.append("similar lots: none (not available yet; #9772 not delivered)")
+        lines.extend(_similar_text(body.get("similar") or {}))
     return "\n".join(lines)

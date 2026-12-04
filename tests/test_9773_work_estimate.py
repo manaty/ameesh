@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from ameesh import decisions, work, work_estimate
+from ameesh import estimation_engine as engine
 
 from .support import PgTestCase
 
@@ -23,7 +24,9 @@ class ObservationTest(unittest.TestCase):
     def test_agent_observation_maps_every_field(self):
         row = {"id": 7, "app": "ameesh", "type": "evolution", "change_size": "s",
                "assignee": "dev-a", "created_ts": 1000.0, "started_ts": 2000.0,
-               "merged_ts": 3700.0, "delivered_ts": 4000.0}
+               "merged_ts": 3700.0, "delivered_ts": 4000.0,
+               "title": "Estimation : lots similaires",
+               "body": "Cite src/ameesh/estimation_engine.py"}
         measure = {"agent_minutes": 120.0, "human_minutes": 30.0,
                    "review_minutes": 60.0, "ci_minutes": 20.0}
         turns = [
@@ -48,6 +51,18 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(obs["stages"]["ci"], 20.0)
         self.assertEqual(obs["stages"]["delivery"], 5.0)  # 4000 − 3700
         self.assertEqual(obs["delivered_ts"], 4000.0)     # the delivery
+        # #9772: the text feeds the similar-lots search, never a quantile.
+        self.assertEqual(obs["title"], "Estimation : lots similaires")
+        self.assertEqual(obs["body"], "Cite src/ameesh/estimation_engine.py")
+
+    def test_target_carries_the_text_for_similar_lots(self):
+        item = {"id": 7, "app": "ameesh", "type": "evolution",
+                "change_size": "m", "title": "a title", "body": "a body"}
+        wanted = work_estimate.target(item, "m/high")
+        self.assertEqual(wanted["title"], "a title")
+        self.assertEqual(wanted["body"], "a body")
+        # the engine echoes only the grouping dimensions in `target`
+        self.assertNotIn("title", engine.target_key(wanted))
 
     def test_delay_ends_at_delivery_even_after_the_merge(self):
         row = {"id": 12, "app": "nexlink", "type": "evolution",
@@ -214,6 +229,7 @@ class FormatTest(unittest.TestCase):
                      "insufficient": False,
                      "fallback": [{"level": "project,type", "samples": 30,
                                    "selected": True, "reason": "selected"}]},
+            "similar": {"matches": 0, "lots": []},
         }
 
     def test_text_shows_the_three_metrics_and_the_delay_stages(self):
@@ -240,6 +256,32 @@ class FormatTest(unittest.TestCase):
                       text)
         self.assertIn("assignment 10 min / 40 min (40)", text)
         self.assertIn("similar lots: none", text)
+
+    def test_explain_lists_the_similar_delivered_lots(self):
+        body = self._body()
+        body["similar"] = {
+            "matches": 2,
+            "lots": [
+                {"lot": 9772, "title": "Estimation 5/8 : lots similaires",
+                 "motifs": ["même fichier src/ameesh/estimation_engine.py"],
+                 "common_words": 6, "effort_minutes": 230.0,
+                 "delay_minutes": 392.0, "cost_usd": 4.1},
+                {"lot": 9771, "title": "Estimation 2/8 : moteur",
+                 "motifs": ["titre proche (estimation, lots, profil)"],
+                 "common_words": 3, "effort_minutes": None,
+                 "delay_minutes": 90.0, "cost_usd": None},
+            ]}
+        text = work_estimate.format_estimate(
+            body, {"id": 7, "title": "a lot"}, assignee="dev-a", explain=True)
+        self.assertIn("similar lots: 2 delivered (text #9772)", text)
+        self.assertIn("#9772 « Estimation 5/8 : lots similaires » — même "
+                      "fichier src/ameesh/estimation_engine.py · effort 3 h 50, "
+                      "delay 6 h 32, cost $4.10", text)
+        self.assertIn("#9771 « Estimation 2/8 : moteur » — titre proche "
+                      "(estimation, lots, profil) · delay 1 h 30", text)
+        # no invented value for a hole
+        self.assertNotIn("effort —", text)
+        self.assertNotIn("cost —", text)
 
     def test_insufficient_metric_says_so(self):
         body = self._body()
@@ -372,6 +414,26 @@ class EstimateCommandTest(PgTestCase):
         self.assertIn("fallback: project,type,size,profile (6, selected)",
                       explained.stdout)
         self.assertIn("similar lots: none", explained.stdout)
+
+    def test_explain_lists_a_similar_delivered_lot(self):
+        similar = self._delivered("estimation estimate alpha beta", minutes=90.0)
+        self.db.execute(
+            "UPDATE work_items SET title = 'estimation estimate alpha gamma',"
+            " body = 'Voir docs/design/estimation-engine.md' WHERE id = %s",
+            (self.target["id"],))
+        self.db.execute(
+            "UPDATE work_items SET body = 'Voir docs/design/estimation-engine.md'"
+            " WHERE id = %s", (similar["id"],))
+        explained = self._run("--explain")
+        self.assertEqual(explained.returncode, 0, explained.stderr)
+        self.assertIn("similar lots: 1 delivered (text #9772)", explained.stdout)
+        self.assertIn("#%s « estimation estimate alpha beta » — même fichier "
+                      "docs/design/estimation-engine.md; titre proche"
+                      % similar["id"], explained.stdout)
+        body = json.loads(self._run("--json").stdout)
+        self.assertEqual(body["similar"]["matches"], 1)
+        self.assertEqual(body["similar"]["lots"][0]["lot"], similar["id"])
+        self.assertEqual(body["similar"]["lots"][0]["effort_minutes"], 90.0)
 
     def test_another_assignee_falls_back_to_a_broader_group(self):
         proc = self._run("--assignee", "dev-b", "--json")

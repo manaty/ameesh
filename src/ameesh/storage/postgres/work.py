@@ -4215,10 +4215,11 @@ class WorkItems(interface.WorkItems):
 
         #9773 : `created_ts` (la demande, origine du délai total) et
         `delivered_ts` (le jalon `delivered`, quand il existe après la fusion ;
-        None quand la fusion EST la livraison, comme sur ameesh staging)."""
+        None quand la fusion EST la livraison, comme sur ameesh staging) ;
+        `title` et `body` nourrissent les lots similaires (#9772)."""
         sql = (
-            "SELECT w.id, w.type, w.app, w.workstream, w.title, w.state, w.assignee,"
-            "       w.change_size,"
+            "SELECT w.id, w.type, w.app, w.workstream, w.title, w.body,"
+            "       w.state, w.assignee, w.change_size,"
             "       extract(epoch from w.created_at)::float8 AS created_ts,"
             "       extract(epoch from w.started_at)::float8 AS started_ts,"
             "       extract(epoch from fus.at)::float8 AS merged_ts,"

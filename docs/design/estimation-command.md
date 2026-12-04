@@ -47,6 +47,7 @@ One observation per lot, never two:
 | `stages.work`, `human`, `review`, `ci` | the measure's phase minutes |
 | `stages.delivery` | the `delivered` milestone after the merge; `0` when the merge **is** the delivery (ameesh staging), or when no delivered milestone exists |
 | `cost_usd` | sum of the non-void `turn_costs.usd` attributed to the lot (`work_item_id`). A hole when no turn is attributed, and for a human profile (an agent's ledger is not a human's cost; #9777). |
+| `title`, `body` | `work_items.title`, `.body`; read only by the similar-lots search (#9772), never by a quantile. |
 
 Effort only counts an agent's attributed turns. The corpus includes lots
 without a measure: they contribute their delay (and their cost) and leave the
@@ -62,9 +63,12 @@ for an unknown dimension.
 
 The text form shows effort, delay (with its six stages at p50) and cost.
 `--explain` adds the target, the corpus size and minimum, each metric's group
-and effectif, the full fallback path with reasons, and the stage p50/p80 and
-their samples. Similar lots will be added by #9772; until it is delivered the
-command says so explicitly instead of inventing them.
+and effectif, the full fallback path with reasons, the stage p50/p80 and their
+samples, and the **similar delivered lots** of #9772: their id and title, why
+they match (same cited file, close title), and their real effort, delay and
+cost. Similar lots are a signal and displayed grounds only; they never select
+the group nor change the percentiles. With no match the command says so
+explicitly instead of inventing neighbours.
 
 ## Privacy
 
@@ -95,7 +99,9 @@ allowed to show.
 first attributed turn, human profile, void turns excluded from cost, holes
 kept, delay ending at the delivery even after the merge), the privacy gate
 (person and responsible allowed, plain requester restricted), the text and
-`--explain` renderings, and an end-to-end run on the test database: delivered
-lots with measures and priced turns, a delivery milestone after the merge,
-`--json` against the contract, `--assignee` falling back to a broader group,
-the hidden human profile, and the text form.
+`--explain` renderings (including the similar delivered lots and the empty
+case), and an end-to-end run on the test database: delivered lots with
+measures and priced turns, a delivery milestone after the merge, the similar
+lots found by a shared title and a cited file, `--json` against the contract,
+`--assignee` falling back to a broader group, the hidden human profile, and
+the text form.

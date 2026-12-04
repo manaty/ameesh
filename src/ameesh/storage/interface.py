@@ -2882,7 +2882,8 @@ class WorkItems(Domain):
     def estimate_history(self, *, app: str | None, limit: int) -> list[dict]:
         """L157 : les lots livrés, les plus récents d'abord, avec début mesuré,
         fusion, estimation en vigueur au début (`late` si posée après),
-        auteur, source et nombre d'estimations."""
+        auteur, source et nombre d'estimations ; `title`/`body` pour les lots
+        similaires (#9772)."""
 
     @abc.abstractmethod
     def publish_reference(self, body: dict, *, actor: str) -> dict:
