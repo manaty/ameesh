@@ -148,6 +148,23 @@ class DrainCancelTraceTest(_Lots):
         control = api.get(host)
         self.assertEqual(control["return_requested_by"], "human:test")
 
+    def test_native_return_orders_ci_acquisition_and_halt(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        host = "vmci"
+        self.agent("worker", team="ameesh", host=host)
+        self.drain(host)
+        api = storage.of(self.db).host_lifecycle
+        queue = Queue(self.db)
+        epoch = queue.ci_transition_acquire(host, 60)
+        self.assertIsNotNone(epoch)
+        api.note_return_request(host, actor="human:test")
+        self.assertTrue(queue.ci_transition_current()['return_requested'])
+        self.assertFalse(queue.ci_transition_phase(host, epoch, 'draining', 'halt_authorized'))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
+        self.assertTrue(queue.ci_transition_release(host, epoch))
+        self.assertIsNone(queue.ci_transition_acquire(host, 60))
+
     def test_a_scheduled_return_is_journaled_once(self):
         host = "vmsched"
         self.agent("worker", team="ameesh", host=host)

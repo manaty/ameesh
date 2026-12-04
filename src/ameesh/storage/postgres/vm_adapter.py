@@ -42,12 +42,22 @@ class Queue:
         """
         if not isinstance(host, str) or not host or type(ttl_s) is not int or ttl_s < 1:
             raise ValueError('invalid CI transition lease')
-        rows = self.db.query(
-            "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,"
-            "expires_at=clock_timestamp()+make_interval(secs=>%s),"
-            "phase='draining',return_requested=false,updated_at=clock_timestamp() "
-            "WHERE singleton AND host IS NULL AND phase='idle' RETURNING epoch", (host, ttl_s))
-        return rows[0]['epoch'] if rows else None
+        # Return intent takes the same host gate before touching the slot.
+        # This also orders a return that arrives just before acquisition,
+        # when the slot does not yet name this host.
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            control = tx.query(
+                "SELECT mode,return_requested_at FROM host_lifecycle WHERE host=%s", (host,))
+            if control and (control[0]['mode'] == 'returning'
+                            or control[0]['return_requested_at'] is not None):
+                return None
+            rows = tx.query(
+                "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,"
+                "expires_at=clock_timestamp()+make_interval(secs=>%s),"
+                "phase='draining',return_requested=false,updated_at=clock_timestamp() "
+                "WHERE singleton AND host IS NULL AND phase='idle' RETURNING epoch", (host, ttl_s))
+            return rows[0]['epoch'] if rows else None
 
     def ci_transition_renew(self, host, epoch, ttl_s):
         """Renew only the still-current, unexpired epoch."""

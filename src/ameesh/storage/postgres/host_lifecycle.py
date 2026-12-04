@@ -1120,6 +1120,12 @@ class HostLifecycle(interface.HostLifecycle):
             control = HostLifecycle(tx).get(host)
             if control is None or control.get("mode") not in ("draining", "returning"):
                 return None
+            # The native return and CI halt authorization must share the
+            # durable slot row, in the same transaction as the native intent.
+            # The host gate also orders return with slot acquisition.
+            tx.execute(
+                "UPDATE ci_vm_transition_lease SET return_requested=true,"
+                "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             first = control.get("return_requested_ts") is None
             rows = tx.query(
                 "UPDATE host_lifecycle SET "
