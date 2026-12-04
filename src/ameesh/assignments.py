@@ -328,8 +328,9 @@ def link_message(cfg, db, *, sender: str, recipient: str, lot: str | None = None
             if not title:
                 raise AssignmentError("--new-lot: empty title")
             minutes = estimates.parse(estimate) if estimate not in (None, "") else None
-            warn = estimates.check(db, sender, minutes,
-                                   option="--estimate 2h alongside --new-lot")
+            # #9775 : `work.add` estime le lot (module) et tient l'obligation ;
+            # l'avertissement humain se décide après la création.
+            warn = False
             from . import work_projects
             project = work_projects.mail_project(cfg, db, sender, recipient, app,
                                                  new_project=new_project)
@@ -348,7 +349,7 @@ def link_message(cfg, db, *, sender: str, recipient: str, lot: str | None = None
                             source="mail", app=project, cfg=cfg,
                             branch=None if (refusal or owner) else branch,
                             estimate=minutes, note=introduced, force=force,
-                            parent_lot=parent_lot)
+                            require_estimate=True, parent_lot=parent_lot)
             overlapped = None
             try:
                 item = work_mod.add(db, **creation)
@@ -361,6 +362,8 @@ def link_message(cfg, db, *, sender: str, recipient: str, lot: str | None = None
                 item = work_mod.add(db, **creation)
             if not refusal and overlapped is None and item.get("queue_warning"):
                 raise AssignmentError(_queued(item))
+            warn = (not item.get("estimate_minutes")
+                    and not estimates.is_agent(db, sender))
             out.update(created=True, branch=item.get("branch"),
                        assigned=not refusal and overlapped is None)
             if refusal:

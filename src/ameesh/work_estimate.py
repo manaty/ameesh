@@ -357,6 +357,46 @@ def target(item: dict, profile: str | None) -> dict:
             "body": str(item.get("body") or "")}
 
 
+def automatic(db, *, project="", type="", size="", assignee=None,  # noqa: A002
+              title="", body="", cfg=None, seen_by="") -> dict | None:
+    """The module's automatic estimate for a lot that may not exist yet
+    (#9775): effort p50/p80, or None when the corpus cannot place it.
+
+    `project`, `type` and `size` are the lot's declared dimensions; `assignee`
+    is the real executor (a human profile is used only when `seen_by` may see
+    it, spec #7034 §8). The result is one compact dict, never the full
+    contract: ``{minutes, p80_minutes, metric, samples, group}``. The caller
+    writes it with `kind = 'module'`; it never overwrites a human estimate.
+    """
+    profile = None
+    if (assignee or "").strip():
+        try:
+            _label, profile = assignee_profile(db, cfg, assignee)
+        except WorkEstimateError:
+            # an assignee no longer in the registry keeps the broader groups
+            profile = None
+    if profile and profile.startswith(work.HUMAN_PREFIX):
+        responsible = (project_responsible(db, cfg, project)
+                       if cfg is not None else None)
+        if not visible_to(profile, seen_by=seen_by, responsible=responsible):
+            profile = None
+    wanted = {"project": project or UNKNOWN, "type": type or UNKNOWN,
+              "size": size or UNKNOWN, "profile": profile or UNKNOWN,
+              "title": title or "", "body": body or ""}
+    result = engine.build(observations(db, cfg=cfg, seen_by=seen_by)).estimate(wanted)
+    effort = result.get("effort") or {}
+    p50 = effort.get("p50")
+    if p50 is None:
+        return None
+    p80 = effort.get("p80")
+    p80 = p50 if p80 is None else max(p50, p80)
+    return {"minutes": max(1, int(round(float(p50)))),
+            "p80_minutes": max(1, int(round(float(p80)))),
+            "metric": "effort",
+            "samples": int(effort.get("samples") or 0),
+            "group": effort.get("group") or {}}
+
+
 def estimate(db, lot, *, assignee: str | None = None, cfg=None,
              limit: int = HISTORY_LIMIT, seen_by: str | None = None):
     """`(ameesh-estimate/1 body, lot item, assignee label, restricted)` for
