@@ -494,6 +494,11 @@ class Context:
     #: #5696 : la tête dont le code a été chargé (premier `check_fresh`) ; un
     #: clone avancé ensuite par un autre processus ne rend pas ce code frais
     executed_head: str = ""
+    #: #9759 : le report P1 de la coupure, lu au journal partagé
+    #: (`packet_defer.latest`) ; None : aucun report (bancs sans base)
+    defer_of: object = None
+    #: #9759 : écrit un report P1 au journal partagé ; None : aucun report
+    defer_record: object = None
 
     def alive(self, pid: int) -> bool:
         """Un processus vit-il encore sous ce pid, sur cet hôte ? (#4501)
@@ -1365,6 +1370,9 @@ def compose(ctx: Context, rows: list[dict]) -> str:
     ready = ready_lots(ctx)
     if not ready:
         return "aucun lot prêt sur %s : rien à faire" % ctx.target
+    held = deferred(ctx, rows)
+    if held:
+        return held
     groups = [ready]
     parallel = parallel_decision(ctx)
     if parallel is not None:
@@ -1470,6 +1478,64 @@ def compose(ctx: Context, rows: list[dict]) -> str:
                 raise
             results.append("#%d : %s" % (carrier, exc))
     return "\n".join(results)
+
+
+def last_carrier_ts(rows: list[dict], project: str, target: str) -> float:
+    """#9759 : la création du dernier porteur horaire de la cible (début de coupure)."""
+    return max((float(row.get("created_ts") or 0) for row in rows
+                if is_hourly(row) and is_carrier(row, project, target)),
+               default=0.0)
+
+
+def deferred(ctx: Context, rows: list[dict]) -> str:
+    """#9759 : report borné de la composition pour un lot P1 (§11 bis).
+
+    Un lot P1 dont le verdict est attendu sur une tête gelée depuis moins de
+    10 min retient la composition 10 min au plus, une fois par coupure
+    (`packet_defer`). Le report est écrit au journal partagé et noté sur
+    chaque lot attendu ; la composition qui suit le dit aussi. Rend le motif
+    du report, ou "" pour composer. Sans journal (`defer_of` absent), aucun
+    report ; un journal illisible n'en accorde aucun (la composition passe :
+    un report est une faveur, jamais une garde).
+    """
+    if ctx.defer_of is None:
+        return ""
+    from ameesh import packet_defer
+    try:
+        data = ctx.defer_of()
+    except Exception as error:  # noqa: BLE001 - journal illisible : composer
+        ctx.say("report P1 illisible (%s) : composition sans report" % error)
+        return ""
+    decision, state = packet_defer.decide(
+        data, candidates(ctx), now=ctx.now,
+        last_carrier_ts=last_carrier_ts(rows, ctx.project, ctx.target))
+    if decision == "wait":
+        return "%s ; en attente de %s" % (
+            packet_defer.describe(state, ctx.zone),
+            ", ".join("#%d" % lot for lot in state.get("waiting") or ()))
+    if decision == "compose":
+        if state:
+            ctx.say("report P1 de %s terminé (%s) : composition, aucun second report "
+                    "dans cette coupure"
+                    % (", ".join("#%s" % lot for lot in state.get("lots") or ()),
+                       "verdict toujours attendu, borne atteinte"
+                       if state.get("waiting") else "verdict rendu"))
+        return ""
+    line = packet_defer.describe(state, ctx.zone)
+    if ctx.dry_run:
+        return "[essai] " + line
+    try:
+        ctx.defer_record(state)
+    except Exception as error:  # noqa: BLE001 - sans trace durable, pas de report
+        ctx.say("report P1 non écrit (%s) : composition sans report" % error)
+        return ""
+    for lot in state["lots"]:
+        try:
+            ctx.note(int(lot), "paquet-horaire: %s, tête %s"
+                     % (line, str(state["heads"].get(str(lot)) or "")[:12]))
+        except HoraireError as error:
+            ctx.say("note du report sur #%s non écrite : %s" % (lot, error))
+    return line
 
 
 # ---------------------------------------------------------------------------
@@ -2995,6 +3061,31 @@ def read_pause(project: str, target: str, *, pilot: str = "mesh-design",
             close()
 
 
+def read_defer(project: str, target: str) -> dict | None:
+    """#9759 : le dernier report P1 de la cible, une lecture par composition."""
+    from ameesh import packet_defer
+    db = _connect()
+    try:
+        return packet_defer.latest(db, project=project, target=target)
+    finally:
+        close = getattr(db, "close", None)
+        if close:
+            close()
+
+
+def write_defer(project: str, target: str, state: dict, *, by: str) -> dict:
+    """#9759 : écrit le report P1 au journal partagé (`packet.defer`)."""
+    from ameesh import packet_defer
+    db = _connect()
+    try:
+        return packet_defer.record(db, project=project, target=target,
+                                   state=state, by=by)
+    finally:
+        close = getattr(db, "close", None)
+        if close:
+            close()
+
+
 def read_composition(project: str):
     """#5941 : le bail de composition du tic, sur la base partagée.
 
@@ -3358,6 +3449,10 @@ def main(argv: list[str] | None = None) -> int:
                   # #5941 : le verrou partagé avec `ameesh work add` ; la
                   # fabrique ne se connecte qu'au moment de composer.
                   composition=lambda: read_composition(args.project),
+                  # #9759 : le report P1 borné, au journal partagé
+                  defer_of=lambda: read_defer(args.project, args.target),
+                  defer_record=lambda state: write_defer(
+                      args.project, args.target, state, by=actor),
                   # #6563 : le bail par porteur tenu par `paquet-auto` ; une
                   # lecture par porteur suivi, jamais une prise.
                   carrier_claim=lambda carrier: read_carrier_claim(

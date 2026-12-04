@@ -75,6 +75,10 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
   packet.pause         a pause with a deadline (alert or automatic end) of the hourly packet tick, or its end
                        (no table: written by `paquet-horaire.py pause|resume`,
                        read by its tick and `role timers --check`, #4361)
+  packet.defer         a bounded deferral of the hourly composition for a P1
+                       lot whose verdict is awaited on a fresh freeze: window,
+                       lots, frozen heads, target head (no table: written and
+                       read by the tick, `packet_defer`, #9759)
   auditor.pass         one tick of the auditor's short pass: played (with its
                        reason) or skipped (no mail, debit --check 0, no gate
                        change, no deadline), with the gate state it compared
@@ -139,7 +143,7 @@ TYPES = ("incident.detached", "lot.updated", "turn.started", "turn.ended", "turn
          "action.updated", "receipt.attached", "approval.recorded", "alert.raised",
          "alert.resolved", "pilot.gesture", "staging.attested", "staging.sequence", "staging.request", "git.lock_removed",
          "mail.export", "packet.pause", "auditor.pass", "auditor.report",
-         "auditor.report_skipped", "packet.client_types")
+         "auditor.report_skipped", "packet.client_types", "packet.defer")
 RETENTION_ENV = "AMEESH_EVENTS_RETENTION_DAYS"
 RETENTION_DAYS = 365
 #: the table refuses to delete an event younger than this (migration 0396)
