@@ -48,3 +48,64 @@ def runner_loss_reason(job, runner_names, quiesce_started, annotations):
     if not any(step['status'] == 'completed' for step in steps):
         return 'no completed step'
     return None
+
+
+def inspect_run(read, repo, run_id, runner_names, quiesce_started):
+    """Return named loss events for a complete run; unreadable jobs fail closed.
+
+    Annotation reads are intentionally different: failure to read them is
+    itself a loss criterion, so it produces an event rather than clearing it.
+    The caller must persist and deliver these events before marking inspection
+    complete. This helper performs no network writes or reruns.
+    """
+    import re
+    if (not isinstance(repo, str)
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
+            or type(run_id) is not int or run_id < 1):
+        raise ValueError('invalid repository or run')
+    data = read('repos/%s/actions/runs/%d/jobs?per_page=100' % (repo, run_id))
+    if (not isinstance(data, dict) or type(data.get('total_count')) is not int
+            or not isinstance(data.get('jobs'), list)
+            or data['total_count'] != len(data['jobs'])):
+        raise ValueError('incomplete job listing')
+    events = []
+    for job in data['jobs']:
+        if not isinstance(job, dict):
+            raise ValueError('invalid job')
+        # Other jobs need no annotations. Completed jobs must have a known
+        # identity even if they do not match, so malformed data is not lost.
+        if job.get('status') != 'completed':
+            raise ValueError('run has incomplete job')
+        job_id = job.get('id')
+        if type(job_id) is not int or job_id < 1:
+            raise ValueError('invalid job identity')
+        name, conclusion = job.get('runner_name'), job.get('conclusion')
+        if name is None and conclusion not in ('failure', 'cancelled'):
+            continue
+        if not isinstance(name, str) or not isinstance(conclusion, str):
+            raise ValueError('missing job identity or conclusion')
+        if name not in runner_names or conclusion not in ('failure', 'cancelled'):
+            continue
+        try:
+            annotations = read('repos/%s/check-runs/%d/annotations?per_page=100'
+                               % (repo, job_id))
+            # This endpoint has no total_count. A full page may be truncated;
+            # treat it as unreadable, rather than overlooking a later marker.
+            if not isinstance(annotations, list) or len(annotations) >= 100:
+                annotations = None
+        except Exception:
+            annotations = None
+        try:
+            reason = runner_loss_reason(job, runner_names, quiesce_started, annotations)
+        except ValueError:
+            # Invalid annotation objects are an unreadable annotation response.
+            if annotations is not None and any(
+                    not isinstance(a, dict) or not isinstance(a.get('message'), str)
+                    for a in annotations):
+                reason = runner_loss_reason(job, runner_names, quiesce_started, None)
+            else:
+                raise
+        if reason:
+            events.append({'repo': repo, 'run_id': run_id, 'job_id': job_id,
+                           'runner_name': name, 'criterion': reason})
+    return events
