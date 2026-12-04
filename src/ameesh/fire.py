@@ -1325,13 +1325,24 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
     vaut aussi pour un nom sans application imposée, application par
     application (`_proven_superseded_suites`, B2 de cx2) : le rollup n'est
     jamais filtré sur le seul nom. `slug`/`gh`/`target` portent la preuve de
-    la base attestée."""
+    la base attestée.
+
+    #9793 : un check requis négatif provenant d'une exécution Actions annulée
+    est écarté quand un check run plus récent du même nom, de la même
+    application et du même workflow est vert sur la même tête
+    (`_supersede_cancelled_checks`) : un re-run remplace un run annulé, et le
+    rollup de la PR peut être en retard de quelques secondes. Le vert doit être
+    le dernier check pertinent du nom : un rouge plus récent ou un check encore
+    en cours, même du même workflow, garde la porte fermée (B de cx2). Sans
+    preuve d'annulation, rien n'est remplacé."""
     from . import radar
     rollup = radar.latest_rollup(rollup)
+    pairs = _required_pairs(required)
     gaps, consigned = [], []
     mark = len(unconcluded) if unconcluded is not None else 0
     absent_mark = len(absent) if absent is not None else 0
     proven_red = []
+    supersede_cache: dict = {}
 
     def classify(name: str, entries: list) -> None:
         """Trie les états d'un même nom : négatif, puis attente, puis jamais
@@ -1364,7 +1375,7 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
         elif inconclusive:
             consigned.append("%s (%s)" % (name, ", ".join(inconclusive)))
 
-    for name, app_id in _required_pairs(required):
+    for name, app_id in pairs:
         if app_id is None:
             entries = [entry for entry in rollup or () if _rollup_name(entry) == name]
             if not entries:
@@ -1385,6 +1396,13 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
                         if _entry_suite(entry) not in dropped]
                 if kept:
                     entries = kept
+            # #9793 : un rouge d'un run annulé et remplacé par un vert plus
+            # récent ne retient pas la fusion.
+            superseded = _supersede_cancelled_checks(
+                name, entries, provenance, slug=slug, gh=gh, head=head,
+                cache=supersede_cache, app=None)
+            if superseded is not None:
+                entries = superseded
             classify(name, entries)
             continue
         runs = _latest_runs([entry for entry in provenance or ()
@@ -1393,6 +1411,11 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
         runs = _supersede_testless_runs(name, app_id, runs, provenance,
                                         required=required, slug=slug, gh=gh,
                                         head=head, target=target)
+        superseded = _supersede_cancelled_checks(
+            name, runs, provenance, slug=slug, gh=gh, head=head,
+            cache=supersede_cache, app=app_id)
+        if superseded is not None:
+            runs = superseded
         if not runs:
             providers = sorted({str(entry.get("app_id")) for entry in provenance or ()
                                 if _rollup_name(entry) == name
@@ -1706,11 +1729,17 @@ def _head_check_runs(slug: str | None, sha: str, *, gh) -> list:
             # #3186 : l'URL du job désigne le run à relancer d'un requis
             # jamais conclu (`radar.actions_run_id`).
             details = run.get("details_url")
+            # #9793 : la fin et l'identifiant ordonnent deux check runs du même
+            # nom sur la même tête (un run annulé, son remplaçant plus récent).
+            completed = run.get("completed_at")
+            identity = run.get("id")
             runs.append({"name": run["name"],
+                         "id": identity if type(identity) is int and identity > 0 else None,
                          "status": str(run.get("status") or ""),
                          "conclusion": str(run.get("conclusion") or ""),
                          "app_id": app_id,
                          "started_at": started if isinstance(started, str) else None,
+                         "completed_at": completed if isinstance(completed, str) else None,
                          "check_suite_id": suite_id,
                          "details_url": details if isinstance(details, str) else None})
     return runs
@@ -1763,6 +1792,234 @@ def _instant(value) -> float | None:
         return stamp.timestamp() if stamp.tzinfo is not None else None
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _check_run_id(entry) -> int | None:
+    """L'identifiant d'un check run (rollup GraphQL ou provenance REST), ou
+    None."""
+    if not isinstance(entry, dict):
+        return None
+    for key in ("id", "databaseId"):
+        value = entry.get(key)
+        if type(value) is int and value > 0:
+            return value
+    return None
+
+
+def _same_check_run(left, right) -> bool:
+    """Deux formes du même check run : même identifiant, ou à défaut la même
+    URL de job (`detailsUrl` du rollup, `details_url` de la provenance)."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    left_id, right_id = _check_run_id(left), _check_run_id(right)
+    if left_id is not None and right_id is not None:
+        return left_id == right_id
+    left_url = left.get("detailsUrl") or left.get("details_url")
+    right_url = right.get("detailsUrl") or right.get("details_url")
+    return bool(isinstance(left_url, str) and left_url
+                and left_url == right_url)
+
+
+def _check_run_newer(new, old) -> bool:
+    """#9793 : `new` est-il strictement postérieur à `old` ? La fin
+    (`completed_at`, à défaut le début) tranche ; à dates égales ou absentes,
+    seul un identifiant connu et strictement plus grand le fait. Sans preuve
+    d'ordre, rien n'est remplacé (le doute ne verdit jamais)."""
+    new_stamp = _instant((new or {}).get("completed_at")
+                         or (new or {}).get("completedAt")
+                         or (new or {}).get("started_at")
+                         or (new or {}).get("startedAt"))
+    old_stamp = _instant((old or {}).get("completed_at")
+                         or (old or {}).get("completedAt")
+                         or (old or {}).get("started_at")
+                         or (old or {}).get("startedAt"))
+    if new_stamp is not None and old_stamp is not None and new_stamp != old_stamp:
+        return new_stamp > old_stamp
+    new_id, old_id = _check_run_id(new), _check_run_id(old)
+    if new_id is not None and old_id is not None:
+        return new_id > old_id
+    return False
+
+
+def _latest_check_run(candidate, runs, name: str, app: int | None) -> bool:
+    """#9793 (B de cx2) : `candidate` est-il le dernier check run pertinent du
+    nom sur la tête ?
+
+    `runs` porte les check runs frais de la tête. `app` borne le périmètre :
+    une application imposée, ou None pour toutes (un requis sans app imposée
+    compte toutes les sources). Tout autre run du même nom dans ce périmètre
+    doit être **prouvé antérieur** au candidat ; un run plus récent — rouge,
+    en attente, d'un autre workflow — le masque, et une comparaison
+    indécidable garde la porte fermée.
+
+    #9793 (B de l'auditeur) : un run encore en cours bloque, quel que soit
+    l'ordre des dates. Comparer son `started_at` à la fin du candidat le
+    ferait passer pour antérieur alors qu'il a démarré après lui et que
+    GitHub attend sa conclusion (cas : vert 10:00→10:40, attente démarrée
+    10:20)."""
+    for run in runs or ():
+        if not isinstance(run, dict) or run is candidate \
+                or run.get("name") != name:
+            continue
+        if app is not None and run.get("app_id") != app:
+            continue
+        if str(run.get("status") or "").strip().lower() != "completed":
+            return False
+        if _check_run_newer(run, candidate) \
+                or not _check_run_newer(candidate, run):
+            return False
+    return True
+
+
+def _actions_run_proof(slug: str, run: int, *, gh, cache: dict | None = None):
+    """#9793 : l'état d'une exécution Actions — `{status, conclusion,
+    head_sha, workflow_id, path}` — ou None (lecture impossible).
+
+    `cache` évite de relire plusieurs fois la même exécution dans un passage ;
+    une lecture impossible y est mémorisée comme None."""
+    if cache is not None and run in cache:
+        return cache[run]
+    proof = None
+    try:
+        proc = gh(["api", "repos/%s/actions/runs/%d" % (slug, int(run))])
+        if getattr(proc, "returncode", 1) == 0:
+            data = json.loads(proc.stdout or "{}")
+            if isinstance(data, dict) and data.get("id") == int(run):
+                identity = data.get("workflow_id")
+                if isinstance(identity, bool) or not isinstance(identity, int):
+                    identity = None
+                path = data.get("path")
+                proof = {
+                    "id": int(run),
+                    "status": str(data.get("status") or "").strip().lower(),
+                    "conclusion": str(data.get("conclusion") or "").strip().lower(),
+                    "head_sha": str(data.get("head_sha") or "").strip().lower(),
+                    "workflow_id": identity,
+                    "path": path if isinstance(path, str) else None,
+                }
+    except (ValueError, TypeError, AttributeError, OSError):
+        proof = None
+    if cache is not None:
+        cache[run] = proof
+    return proof
+
+
+def _supersede_cancelled_checks(name: str, entries, provenance, *, slug: str | None,
+                                gh, head: str, cache: dict | None = None,
+                                app: int | None = None):
+    """#9793 : écarter un check requis **négatif** dont l'exécution Actions a
+    été **annulée**, quand un check run plus récent du même nom, de la même
+    application et du même workflow est `SUCCESS` sur la même tête.
+
+    Le constat (04/12, paquet h-20261204-09, PR #7086, tête 8d82f6fbcc3b) :
+    le run 47337934035, annulé, laisse un check `tests` FAILURE ; son
+    remplaçant 47348185472 conclut `tests` SUCCESS sur la même tête et GitHub
+    tient la protection pour satisfaite (`mergeStateStatus=CLEAN`). La porte
+    lisait le rouge périmé et retenait la fusion.
+
+    La preuve est fermée par défaut : l'ancien check doit être un check run
+    (une URL d'exécution), son exécution doit être `completed`/`cancelled` sur
+    la même tête, le remplaçant doit être `SUCCESS`, postérieur (`completed_at`
+    ou identifiant), de la même application et du même workflow (identité ou
+    chemin), et son exécution `completed`/`success`. Une lecture impossible,
+    deux workflows homonymes, un rouge d'un vrai test ou une date absente ne
+    remplacent rien.
+
+    #9793 (B de cx2) : le remplaçant doit être le **dernier** check run
+    pertinent du nom — un rouge plus récent ou un check encore en cours, même
+    du même workflow, ne se masque pas derrière un vert intermédiaire quand le
+    rollup est en retard. `app` borne ce dernier contrôle : l'application
+    imposée du requis, ou None (toutes applications, un nom sans app imposée).
+
+    La lecture des check runs de la tête n'est faite qu'après avoir prouvé
+    qu'un négatif vient d'une exécution annulée : un vrai rouge ne paie qu'une
+    lecture d'exécution. `cache` partage cette lecture entre les noms requis
+    d'un même passage.
+
+    Rend la liste des entrées à classer (l'ancien négatif retiré, le vert
+    ajouté), ou None si aucun remplacement n'est prouvé."""
+    from . import radar
+    negatives = [entry for entry in entries or ()
+                 if radar.check_result(entry) == radar.CI_NEGATIVE_RESULT]
+    if not negatives or not slug or not head or gh is None:
+        return None
+    fresh = provenance
+    run_cache = cache if cache is not None else {}
+    drop: set = set()
+    replacements = []
+    for index, negative in enumerate(entries):
+        if radar.check_result(negative) != radar.CI_NEGATIVE_RESULT:
+            continue
+        old_run = radar.actions_run_id(slug, negative)
+        if old_run is None:
+            continue
+        cancelled = _actions_run_proof(slug, old_run, gh=gh, cache=run_cache)
+        if not cancelled or cancelled["status"] != "completed" \
+                or cancelled["conclusion"] != "cancelled" \
+                or not _same_head(cancelled["head_sha"], head):
+            continue
+        if fresh is None:
+            key = "head-check-runs:%s" % head
+            if key in run_cache:
+                fresh = run_cache[key]
+            else:
+                try:
+                    fresh = _head_check_runs(slug, head, gh=gh)
+                except land.LandError:
+                    fresh = []
+                run_cache[key] = fresh
+        fresh = [run for run in fresh or () if isinstance(run, dict)]
+        if not fresh:
+            return None
+        old = next((run for run in fresh
+                    if run.get("name") == name
+                    and _same_check_run(negative, run)), None)
+        if old is None:
+            continue
+        app_id = old.get("app_id")
+        if type(app_id) is not int:
+            continue
+        newer = [run for run in fresh
+                 if run is not old and run.get("name") == name
+                 and run.get("app_id") == app_id
+                 and radar.check_result(run) == radar.CI_GREEN_RESULT
+                 and _check_run_newer(run, old)]
+        newer.sort(key=lambda run: (_instant(run.get("completed_at")
+                                             or run.get("started_at")) or 0.0,
+                                    _check_run_id(run) or 0), reverse=True)
+        for candidate in newer:
+            # #9793 (B de cx2) : un vert intermédiaire ne remplace pas le rouge
+            # annulé si un check plus récent du même nom — rouge, en attente ou
+            # d'un autre workflow — existe sur la tête : la porte doit lire le
+            # dernier état pertinent, pas le premier vert venu.
+            if not _latest_check_run(candidate, fresh, name, app):
+                continue
+            candidate_run = radar.actions_run_id(slug, candidate)
+            if candidate_run is None:
+                continue
+            replacement = _actions_run_proof(slug, candidate_run, gh=gh,
+                                             cache=run_cache)
+            if not replacement or replacement["status"] != "completed" \
+                    or replacement["conclusion"] != "success" \
+                    or not _same_head(replacement["head_sha"], head):
+                continue
+            # #4549 (B2) : deux workflows homonymes restent distincts ; le
+            # remplaçant doit être le même workflow que l'exécution annulée.
+            if not _same_workflow(cancelled, replacement):
+                continue
+            drop.add(index)
+            replacements.append(candidate)
+            break
+    if not drop:
+        return None
+    kept = [entry for index, entry in enumerate(entries) if index not in drop]
+    for replacement in replacements:
+        if not any(_same_check_run(replacement, entry) for entry in kept):
+            kept.append({"__typename": "CheckRun",
+                         "name": replacement.get("name") or name,
+                         "status": replacement.get("status") or "completed",
+                         "conclusion": replacement.get("conclusion") or "success"})
+    return kept
 
 
 def _check_run_of(slug: str, check: int, *, gh) -> dict | None:
