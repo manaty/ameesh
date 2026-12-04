@@ -25,9 +25,10 @@
 -- `human_effort_state` retient le dernier jour collecté : une passe reprend
 -- de là après une interruption (au plus loin, la borne de conservation).
 --
--- Additif : quatre tables neuves, aucun backfill, rien d'existant modifié.
+-- Additif : quatre tables neuves (CREATE nu : le déclencheur porte sur une
+-- table prouvée neuve), aucun backfill, rien d'existant modifié.
 
-create table if not exists human_effort (
+create table human_effort (
     person       text not null check (person ~ '^human:[^?[:space:]]+$'
                                       and length(person) <= 200),
     work_item_id bigint not null check (work_item_id > 0),
@@ -49,7 +50,7 @@ comment on table human_effort is
 comment on column human_effort.bounded is
   '#9777 : vrai si la durée a été bornée par le calendrier de la personne (#7029)';
 
-create table if not exists human_effort_aggregates (
+create table human_effort_aggregates (
     team      text not null,
     lot_type  text not null,
     month     date not null check (month = date_trunc('month', month)::date),
@@ -61,7 +62,7 @@ create table if not exists human_effort_aggregates (
 comment on table human_effort_aggregates is
   '#9777 : effort humain au-delà de 12 mois, agrégé par équipe, type et mois, sans le nom ni le lot.';
 
-create table if not exists human_effort_state (
+create table human_effort_state (
     singleton          boolean primary key default true check (singleton),
     collected_through  date not null
 );
@@ -69,7 +70,7 @@ create table if not exists human_effort_state (
 comment on table human_effort_state is
   '#9777 : dernier jour UTC collecté ; la collecte suivante reprend la veille de ce jour.';
 
-create table if not exists human_effort_settings (
+create table human_effort_settings (
     singleton           boolean primary key default true check (singleton),
     collection_enabled  boolean not null default false,
     changed_at          timestamptz not null default now()

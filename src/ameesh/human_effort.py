@@ -228,7 +228,8 @@ def profile(cfg, db, *, person: Optional[str] = None,
                      "durations not bounded by a calendar (#7029 absent)"},
         "sources": {"used": list(SOURCES), "missing": list(MISSING_SOURCES)},
         # éteinte jusqu'au déploiement de la frontière SQL (#9801)
-        "collection": {"enabled": store.collection_enabled()},
+        "collection": {"enabled": bool(getattr(cfg, "human_effort_collection", False))
+                       and store.collection_enabled()},
         "retention": {"months": RETENTION_MONTHS, "kept_since": read["cutoff"]},
     }
 

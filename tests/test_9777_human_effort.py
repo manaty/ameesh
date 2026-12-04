@@ -283,14 +283,16 @@ class HumanEffortPgTest(PgTestCase):
         self.assertEqual(written, 0)
 
     # -- visibilité ---------------------------------------------------------
-    def read(self, viewer, *, person=None, project=None, responsible=None, agent=None):
+    def read(self, viewer, *, person=None, project=None, responsible=None, agent=None,
+             host=True):
         """`profile` tel qu'un humain le lance : qui lit vient de l'uid, le
         responsable du canon, la session d'agent de l'ascendance."""
         with mock.patch.object(he, "unix_human", return_value=viewer), \
                 mock.patch.object(he, "canon_responsible",
                                   return_value=responsible or self.responsible), \
                 mock.patch("ameesh.decisions.agent_session_reason", return_value=agent):
-            return he.profile(None, self.db, person=person, project=project)
+            return he.profile(mock.Mock(human_effort_collection=host), self.db,
+                              person=person, project=project)
 
     def test_caller_never_supplies_the_viewer_nor_the_responsible(self):
         params = set(inspect.signature(he.profile).parameters)
@@ -310,6 +312,8 @@ class HumanEffortPgTest(PgTestCase):
         self.assertEqual(out["sources"], {"used": ["journal", "mail", "session"],
                                           "missing": ["commits"]})
         self.assertEqual(out["collection"], {"enabled": True})
+        # les deux interrupteurs sont requis : l'hôte éteint, le profil le dit
+        self.assertEqual(self.read(ANNA, host=False)["collection"], {"enabled": False})
 
     def test_responsible_sees_only_the_project_he_is_responsible_of(self):
         self.seed(ANNA, self.acme, self.months_ago(1), 30)
@@ -373,10 +377,27 @@ class HumanEffortPgTest(PgTestCase):
 
     def test_runner_pass_collects_and_purges_once_an_hour(self):
         self.seed(ANNA, self.acme, self.months_ago(13), 5)
+        self.event(self.acme, ANNA, "20 minutes")
+        self.event(self.acme, ANNA, "10 minutes")
         fake = mock.Mock(dry_run=False, mediated=False, db=self.db, cfg=None,
                          _human_effort_at=None, _human_effort_error=None)
-        done = runner.Runner.human_effort_once.__wrapped__(fake, now=1000.0)
+        shared = self.db
+
+        class Unclosed:  # la connexion du banc, que la passe ne ferme pas
+            def __getattr__(self, name):
+                return getattr(shared, name)
+
+            def close(self):
+                pass
+
+        fake.cfg = mock.Mock(human_effort_collection=True)
+        with mock.patch.object(runner.db_mod, "open_db", return_value=Unclosed()):
+            done = runner.Runner.human_effort_once.__wrapped__(fake, now=1000.0)
+        self.assertTrue(done["enabled"])
+        self.assertGreaterEqual(done["written"], 1)
         self.assertEqual(done["purged"], 1)
+        rows = self.store.detail(person=ANNA)["rows"]
+        self.assertAlmostEqual(sum(r["minutes"] for r in rows), 20.0, places=0)
         self.assertIsNone(runner.Runner.human_effort_once.__wrapped__(fake, now=1500.0))
 
 
