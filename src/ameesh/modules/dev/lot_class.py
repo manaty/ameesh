@@ -377,7 +377,100 @@ def named_repo_paths(cfg, item: dict, slug: str) -> list[str]:
                 paths.append(path)
         except Exception:  # noqa: BLE001 - origin illisible : piste suivante
             continue
+    # #9812 : le miroir que l'hôte a ouvert pour ce dépôt (`ensure_mirror`).
+    mirror = mirror_path(cfg, wanted)
+    if mirror and mirror not in paths and os.path.isdir(mirror):
+        paths.append(mirror)
     return paths
+
+
+#: #9812 : `owner/repo` GitHub, sans chemin relatif ni option déguisée.
+_MIRROR_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$")
+#: #9812 : sous `state_dir` de l'hôte, un miroir nu par dépôt.
+MIRRORS_DIR = "mirrors"
+
+
+def mirror_path(cfg, slug: str) -> str:
+    """Le miroir nu de `slug` sur cet hôte (`<state_dir>/mirrors/<owner>/<repo>.git`),
+    ou "" pour un slug invalide (#9812). Le chemin peut ne pas exister."""
+    wanted = str(slug or "").strip().lower()
+    root = str(getattr(cfg, "state_dir", "") or "") if cfg is not None else ""
+    if not root or not _MIRROR_SLUG.fullmatch(wanted) or wanted.endswith(".git") \
+            or any(part in (".", "..") for part in wanted.split("/")):
+        return ""
+    owner, name = wanted.split("/", 1)
+    return os.path.join(os.path.expanduser(root), MIRRORS_DIR, owner, name + ".git")
+
+
+def _mirror_owners(cfg, item: dict) -> set[str]:
+    """Les propriétaires GitHub que l'hôte ou le lot déclare déjà (#9812).
+
+    Une marque de gel est écrite par l'agent qui gèle : elle ne suffit pas à
+    faire ouvrir un miroir d'un dépôt d'un autre propriétaire. Seuls comptent
+    le dépôt du lot (issue, `github.projects`), ceux que l'hôte déclare pour
+    son app et les clones de canon."""
+    slugs: list[str] = []
+    try:
+        slugs.append(work.lot_repository(dict(item or {}), cfg))
+    except Exception:  # noqa: BLE001 - aucun dépôt de lot : les déclarés
+        pass
+    try:
+        slugs.extend(declared_repo_slugs(cfg, dict(item or {})))
+    except Exception:  # noqa: BLE001 - réglages illisibles : les autres
+        pass
+    try:
+        slugs.extend(slug for _path, slug in canon_clones(cfg))
+    except Exception:  # noqa: BLE001 - canons illisibles : les autres
+        pass
+    return {str(slug).strip().lower().partition("/")[0]
+            for slug in slugs if "/" in str(slug or "")}
+
+
+def ensure_mirror(cfg, item: dict, slug: str) -> str:
+    """Le miroir nu de `slug` sur cet hôte, ouvert au besoin, ou "" (#9812).
+
+    Un gel marqué `ameesh-freeze-repo:` sur un dépôt dont l'hôte n'a aucun
+    clone (manaty/manaty-its lu par le hub) restait « no repository holds the
+    frozen head » : la désignation, le rafraîchissement du canon et la porte
+    ne savaient pas où fetcher. Le miroir est un `git init --bare` avec
+    `origin` sur GitHub, rien d'autre : l'appelant y fetche la **tête exacte**
+    (`plan_git.fetch_frozen`), et seul ce commit relu décide. Le propriétaire
+    du dépôt doit être l'un de ceux que le lot ou l'hôte déclarent déjà
+    ([`_mirror_owners`]) ; tout doute rend "" et l'appelant refuse nommément."""
+    wanted = str(slug or "").strip().lower()
+    path = mirror_path(cfg, wanted)
+    if not path:
+        return ""
+    if os.path.isdir(path):
+        return path if _canon_slug(path) == wanted else ""
+    if wanted.partition("/")[0] not in _mirror_owners(cfg, item):
+        return ""
+    import subprocess
+    import tempfile
+    parent = os.path.dirname(path)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        scratch = tempfile.mkdtemp(prefix=".init-", dir=parent)
+    except OSError:
+        return ""
+    url = "https://github.com/%s.git" % wanted
+    try:
+        for args in (["init", "--quiet", "--bare", scratch],
+                     ["-C", scratch, "remote", "add", "origin", url]):
+            proc = subprocess.run(["git"] + args, capture_output=True, text=True,
+                                  timeout=10)
+            if proc.returncode:
+                raise OSError(proc.stderr.strip() or "git %s failed" % args[0])
+        # Deux lectures concurrentes : la première qui renomme gagne, l'autre
+        # relit le miroir déjà en place.
+        os.rename(scratch, path)
+    except (OSError, subprocess.SubprocessError):
+        import shutil
+        shutil.rmtree(scratch, ignore_errors=True)
+        if not os.path.isdir(path):
+            return ""
+    _CANON_SLUGS.pop(path, None)
+    return path if _canon_slug(path) == wanted else ""
 
 
 def project_target(cfg, app: str) -> str:
@@ -483,6 +576,32 @@ def companion_refusal(cfg, item: dict, repo: str) -> str:
                repo, plan_git.TARGET_GIT_KEY))
 
 
+def _is_companion_slug(cfg, item: dict, slug: str) -> bool:
+    """`slug` est-il un autre dépôt que celui déclaré pour le projet du lot ?
+
+    #9812 : la lecture par slug de [`companion_repository`], pour l'hôte qui
+    n'a pas de clone du compagnon (affichage du hub). Même doute : projet sans
+    dépôt déclaré, même nom de dépôt (fork) ou clone de canon → False."""
+    wanted = str(slug or "").strip().lower()
+    app = str((item or {}).get("app") or "").strip()
+    if cfg is None or not app or "/" not in wanted:
+        return False
+    try:
+        from ... import intake_neighbors, migrations
+        declared = intake_neighbors._project_slug(cfg, app)
+        declared = migrations.repo_key(declared) if declared else ""
+    except Exception:  # noqa: BLE001 - configuration illisible : pas de compagnon
+        return False
+    if not declared or wanted.rpartition("/")[2] == declared.rpartition("/")[2]:
+        return False
+    try:
+        if any((known or "").lower() == wanted for _path, known in canon_clones(cfg)):
+            return False
+    except Exception:  # noqa: BLE001 - canons illisibles : le doute garde le projet
+        return False
+    return True
+
+
 def default_base(cfg, item: dict, repo: str, *, declared_only: bool = False) -> Optional[str]:
     """La cible du lot : `branch_target`, puis la cible du projet, puis celle
     du dépôt (`plan_git.default_target`, `ameesh.target` ou `origin/HEAD`).
@@ -521,17 +640,35 @@ def default_base(cfg, item: dict, repo: str, *, declared_only: bool = False) -> 
         return None
 
 
-def target_warning(cfg, item: dict, repo: Optional[str]) -> str:
+def target_warning(cfg, item: dict, repo: Optional[str], *, named_repo: str = "") -> str:
     """L'alerte d'un lot existant dont la cible explicite est la branche par
     défaut du dépôt alors que son projet en déclare une autre, ou "" (#6525).
 
     La cible explicite n'est jamais réécrite en silence : l'alerte la nomme et
     donne le geste qui la corrige. `repo` peut manquer (affichage hors clone) :
     seul `main`/`master`, les replis connus de `plan_git`, sont alors reconnus.
+
+    #9812 : `named_repo` est le dépôt que nomme la marque du gel. Un dépôt
+    compagnon (manaty/manaty-its d'un lot nexlink) n'hérite pas de la cible du
+    projet (#6769) : sa cible explicite n'est comparée qu'à celle déclarée
+    pour ce dépôt, et rien n'est dit quand il n'en déclare aucune.
     """
     explicit = str(item.get("branch_target") or "").strip()
     if not explicit:
         return ""
+    if _is_companion_slug(cfg, item, named_repo):
+        try:
+            from ... import intake_neighbors
+            declared = intake_neighbors.project_target(cfg, "", slug=named_repo)
+        except Exception:  # noqa: BLE001 - configuration illisible : rien à dire
+            declared = ""
+        if not declared or plan_git.short_branch(declared) == plan_git.short_branch(explicit):
+            return ""
+        return ("lot #%s: branch target %s differs from the target %s declared for"
+                " repository %s; fix it explicitly (`ameesh work branch %s %s"
+                " --target %s`) — nothing was rewritten silently"
+                % (item.get("id") or "?", explicit, declared, named_repo,
+                   item.get("id") or "?", item.get("branch") or "<branch>", declared))
     project = project_target(cfg, str(item.get("app") or "").strip())
     if not project:
         return ""
