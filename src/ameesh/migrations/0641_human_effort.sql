@@ -72,12 +72,11 @@ comment on table human_effort_state is
 create table if not exists human_effort_settings (
     singleton           boolean primary key default true check (singleton),
     collection_enabled  boolean not null default false,
-    changed_at          timestamptz not null default now(),
-    changed_by          text not null default '' check (length(changed_by) <= 200)
+    changed_at          timestamptz not null default now()
 );
 
-insert into human_effort_settings (singleton, collection_enabled, changed_by)
-values (true, false, '0641')
+insert into human_effort_settings (singleton, collection_enabled)
+values (true, false)
 on conflict (singleton) do nothing;
 
 comment on table human_effort_settings is

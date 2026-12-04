@@ -107,7 +107,7 @@ class HumanEffortPgTest(PgTestCase):
         # et la migration pose explicitement la ligne éteinte
         sql = (pathlib.Path(he.__file__).parent / "migrations"
                / "0641_human_effort.sql").read_text()
-        self.assertIn("values (true, false, '0641')", sql)
+        self.assertIn("values (true, false)", sql)
 
     def test_switch_off_collects_and_writes_nothing(self):
         self.switch(False)
