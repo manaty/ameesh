@@ -93,6 +93,17 @@ class LinkBoundaryPostgresTest(limited_login_tests.BureauRoleLimiteTest):
         self.assertEqual(self.db.query(
             "SELECT count(*) AS n FROM roadmap_project_link_events")[0]["n"], 1)
 
+    def test_withdrawn_project_refuses_new_and_replayed_requests(self):
+        first = self.apply(self.decision())
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.db.execute("UPDATE roadmap_projects SET active=false WHERE id=%s", (PROJECT,))
+        new = self.apply(self.decision(request="after-withdrawal", version=1))
+        self.assertNotEqual(new.returncode, 0)
+        self.assertIn("project unavailable", new.stderr)
+        replay = self.apply(self.decision())
+        self.assertNotEqual(replay.returncode, 0)
+        self.assertIn("project unavailable", replay.stderr)
+
     def test_agent_can_detach_its_own_unverified_proposal(self):
         first = self.apply(self.decision())
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -243,6 +254,7 @@ def load_tests(loader, tests, pattern):
     names = ["LinkBoundaryPostgresTest." + name for name in (
         "test_limited_login_proposes_through_the_cli",
         "test_replayed_proposal_returns_the_same_receipt",
+        "test_withdrawn_project_refuses_new_and_replayed_requests",
         "test_agent_can_detach_its_own_unverified_proposal",
         "test_forged_rows_are_refused",
         "test_another_agent_binding_or_host_is_refused",

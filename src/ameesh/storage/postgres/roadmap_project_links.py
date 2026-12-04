@@ -32,10 +32,12 @@ to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS rec
 def lock_project(db, project_id):
     # Same key as the insert guard and canon sync (#9768): the version series
     # and the canonical revision are read under one order. The limited login
-    # only has SELECT on roadmap_projects, so no FOR UPDATE here.
+    # only has SELECT on roadmap_projects, so no FOR UPDATE here. An inactive
+    # project is not returned, as with the former 0632 lock helper, so a
+    # withdrawn project is refused before its journal is read (replays too).
     roadmap_project_lock.acquire(db, project_id)
     rows = db.query("SELECT true AS active, revision, definition FROM roadmap_projects"
-                    " WHERE id = %s", (project_id,))
+                    " WHERE id = %s AND active", (project_id,))
     return rows[0] if rows else None
 
 
