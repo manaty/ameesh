@@ -7,7 +7,8 @@ celles des correcteurs dont le commit est dans ce delta ; un agent qui a écrit
 sous plusieurs familles exclut celles qui sont prouvées sur ses commits du
 delta (#3584).
 
-Les avis B du gel (#50525 auditeur, #50526 cx2) bornent la lecture :
+Les avis B du gel (#50525 auditeur, #50526 cx2, #50543 cx2) bornent la
+lecture :
 
 * un report à contenu identique (squash, re-signature) ne lave pas une
   provenance : la famille reportée reste globale (#2924, #3518). Témoin
@@ -17,6 +18,10 @@ Les avis B du gel (#50525 auditeur, #50526 cx2) bornent la lecture :
   n'est pas une preuve de commit : quand le commit courant porte sa propre
   famille, elle ne s'y attache pas (témoin cx2). Elle reste le repli d'un
   auteur attribué par Git sans reçu, et le nom reste exclu ;
+* la règle de #3584 s'applique **par acteur**, référence comprise : toutes
+  les familles prouvées sur les commits du delta d'un acteur s'attachent à
+  chacun de ses commits (avis cx2 #50543) ; seule la trace historique ne
+  compte pas parmi ces preuves ;
 * une famille dont le contenu est réellement réécrit (aucune ligne propre ne
   survit) n'est plus reportée : l'auteur n'exclut plus, son nom seul restait.
 """
@@ -221,7 +226,7 @@ class MultiFamilyAuthorDeltaTest(_FamiliesFixture, PgTestCase):
 
 
 class HistoricalReferenceFamilyTest(_FamiliesFixture, PgTestCase):
-    """La famille historique de la référence ne s'attache pas au commit courant."""
+    """La référence multi-famille : chaque commit porte toutes ses familles."""
 
     def setUp(self):
         super().setUp()
@@ -236,21 +241,58 @@ class HistoricalReferenceFamilyTest(_FamiliesFixture, PgTestCase):
         self.frozen = self.repo.commit("author: codex", agent="author")
         self.receipts(actor="author", harness="codex", commits=[self.frozen])
 
-    def test_the_historical_family_is_not_attached_to_the_delta_commit(self):
+    def test_the_reference_actor_unions_the_families_of_its_delta_commits(self):
         inputs = self.reread(self.frozen)
         self.assertIsInstance(inputs, act.Inputs, inputs)
-        # #9758 (avis cx2/auditeur) : deux commits de la référence, l'un reçu
-        # deepseek, l'autre reçu codex, avec la trace historique deepseek. La
-        # soustraction par valeur retirait deepseek du commit qui le porte.
-        self.assertEqual(inputs.commit_families[self.first_head], {"deepseek"})
+        # #9758 (avis cx2 #50543) : la règle de #3584 s'applique par acteur,
+        # comme pour un tiers. Deux commits de la référence, reçus deepseek
+        # puis codex : chacun porte les deux familles prouvées. La lecture
+        # par commit laissait deepseek relire le commit codex du même auteur.
+        self.assertEqual(inputs.commit_families[self.first_head],
+                         {"deepseek", "codex"})
+        self.assertEqual(inputs.commit_families[self.frozen],
+                         {"deepseek", "codex"})
+        self.assertEqual(inputs.global_families, set())
+        out = self.designation(inputs)
+        # Les deux deltas n'ont plus que claude : la désignation attend le
+        # second avis au lieu de désigner un relecteur de la famille de
+        # l'auteur.
+        self.assertNotIn("ds-reviewer", self.reviewer_names(out))
+        self.assertNotIn("cx-reviewer", self.reviewer_names(out))
+        self.assertEqual(out["state"], rd.WAITING)
+
+
+class HistoricalReferenceOnlyTest(_FamiliesFixture, PgTestCase):
+    """La famille historique seule ne s'attache pas aux commits du delta."""
+
+    def setUp(self):
+        super().setUp()
+        # Gel antérieur : la référence écrit sous deepseek.
+        self.repo.write("src/ameesh/mail.py", "lot\nancienne ligne deepseek\n")
+        self.old = self.repo.commit("author: deepseek", agent="author")
+        self.receipts(commits=[self.old])
+        self.turn("author", "deepseek", self.old)
+        self.freeze_raw(self.old)
+        # La cible avance au-delà de ce commit : il n'est plus dans le delta.
+        self.repo.write("src/ameesh/mail.py", "lot\nancienne ligne deepseek\n"
+                        "base suivante\n")
+        self.base = self.repo.commit("base après gel")
+        self.db.execute("UPDATE work_items SET branch_target = %s"
+                        " WHERE id = %s", (self.base, self.lot))
+        # Le même agent écrit la tête sous codex, avec un contenu
+        # entièrement différent : le contenu deepseek ne survit pas (#2924).
+        self.repo.write("src/ameesh/mail.py",
+                        "contenu entièrement différent sous codex\n")
+        self.frozen = self.repo.commit("author: codex", agent="author")
+        self.receipts(actor="author", harness="codex", commits=[self.frozen])
+
+    def test_the_historical_family_does_not_exclude(self):
+        inputs = self.reread(self.frozen)
+        self.assertIsInstance(inputs, act.Inputs, inputs)
+        # Le commit de la plage prouve codex ; la trace historique deepseek
+        # du gel antérieur ne s'y ajoute pas (avis cx2 #50526) et ne devient
+        # pas globale.
         self.assertEqual(inputs.commit_families[self.frozen], {"codex"})
-        deltas = review_deltas.delta_families(
-            list(inputs.commit_families), inputs.commit_families,
-            inputs.global_families)
-        index = list(inputs.commit_families).index(self.first_head)
-        self.assertNotIn(
-            "deepseek",
-            review_deltas.eligible_families(deltas[index], list(FAMILIES)))
         self.assertEqual(inputs.global_families, set())
         out = self.designation(inputs)
         self.assertIn("ds-reviewer", self.reviewer_names(out))
