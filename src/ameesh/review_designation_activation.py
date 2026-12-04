@@ -31,7 +31,9 @@ Inputs, all from machine sources (never a note, an assignment or a name):
   §2 threshold only decides whether the correction should have been pushed at
   all (too big or a design change returns to the author). The authors of the
   lot's earlier freezes whose content subsists stay authors (#2924): an
-  identical-content history rewrite does not make their families independent.
+  identical-content history rewrite does not make their family independent.
+  #9758: the reference's historical family does not attach to a current commit
+  that carries its own family (reviewer cx2's finding).
   A commit without a receipt is attributed by its agent committer's session
   family in the turn journal (`review_authors`, #2681): the reference author
   stays the author, a designated reviewer's fix remains their correction and an
@@ -256,8 +258,10 @@ class Inputs:
     #: autres commits de la tête.
     commit_families: dict = field(default_factory=dict)
     #: #7745 : familles qu'aucun commit de la tête ne porte (commit réattribué
-    #: #7324, contenu d'un gel antérieur réécrit #2924) ; exclues de tous les
-    #: deltas, elles ne se lavent pas par un découpage de la tête.
+    #: #7324 sans reçu exact, auteur reporté dont le contenu subsiste #2924) ;
+    #: exclues de tous les deltas, elles ne se lavent pas par un découpage de
+    #: la tête. #9758 : la famille historique de la référence ne s'y attache
+    #: pas quand son commit courant porte sa propre famille (avis cx2).
     global_families: set = field(default_factory=set)
     #: #3948 : marques de charge illisibles, lues avec les entrées. La note
     #: est écrite dans la transaction du gel (hors de la lecture préalable),
@@ -1802,7 +1806,7 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     deltas = _delta_reading(commit_families, global_families)
     if deltas is not None:
         # #7745 : seule une famille qui a écrit **tous** les deltas (ou une
-        # famille globale, #7324/#2924) ne couvre aucun avis. La famille d'un
+        # famille globale, #7324) ne couvre aucun avis. La famille d'un
         # auteur d'un autre delta reste recevable pour celui-ci.
         forbidden_families = set(deltas[0]) if deltas else set()
         for delta in deltas[1:]:

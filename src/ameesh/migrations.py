@@ -1414,8 +1414,9 @@ def _privilege_reasons(sql: str) -> list[str]:
     Seule une migration de forme simple peut prouver un objet neuf (mesh-design,
     #174729) : sans `$` ni DO, sans identifiant cité, sans commentaire bloc dans
     une instruction et sans mot sensible (EXECUTE compris) dans une chaîne.
-    Ailleurs, tout REVOKE et tout ADD de contrainte classent la migration, sans
-    analyse."""
+    Une fonction créée avant sa révocation peut aussi être prouvée neuve si
+    les corps dollar restent inertes et aucun DO ne précède la révocation.
+    Ailleurs, tout REVOKE et tout ADD de contrainte classent la migration."""
     def normal(value: str) -> str:
         return re.sub(r"\s+", " ", value.lower())
 
@@ -1432,8 +1433,18 @@ def _privilege_reasons(sql: str) -> list[str]:
         reasons.append("privilege removed or constraint added in a string (not analysed)")
     for match in _REVOKE.finditer(code):
         kind, name, signature, single = match.groups()
-        if not (simple and name and single
-                and _proven_new(code, kind or "table", name, signature or "")):
+        # Dollar-quoted function bodies are inert at CREATE time.  Prove the
+        # exact function was created before this REVOKE, with no executable DO
+        # or dynamic SQL in the preceding top-level statements.
+        prefix = code[:match.start()]
+        function_new = (sure and kind == "function" and name and single
+                        and not re.search(r'\bdo\b', prefix)
+                        and '"' not in source
+                        and not any(_SENSITIVE.search(value) for value in strings
+                                    if not value.startswith('$'))
+                        and _proven_new(prefix, "function", name, signature or ""))
+        if not (function_new or (simple and name and single
+                and _proven_new(code, kind or "table", name, signature or ""))):
             reasons.append("privilege removed (revoke%s)" % (" on " + name if name else ""))
     if not _CONSTRAINT_MARKER.search(sql):
         for statement in _ALTER_TABLE.finditer(code):
