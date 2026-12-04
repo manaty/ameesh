@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.18, 2 December 2026**. Scope: an
+Contract revision: **1.19, 4 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -80,6 +80,12 @@ now refused before any proposal. A literal target pattern is unchanged; the
 revision is additive to 1.16.
 Revision 1.18 adds the `ameesh portfolio` CLI for canon-defined roadmap projects, versioned
 decisions and portfolio reads (#9655). It is additive to 1.17.
+Revision 1.19 adds owner-signed roadmap decisions (#9747, manaty/ameesh#7038): the optional
+`signed_decision` field of `ameesh-project-decision/1` for `verify` and for a
+date delegate's `accept-target`/`revise-forecast`, applied from the
+storage-owner connection, the `signed_decision` and
+`signed_by` receipt fields, and `ameesh portfolio scope`, which prints the
+clause the signed decision must name; it is additive to 1.18.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -942,7 +948,7 @@ cannot write (an isolated surrogate), refuses the module.
 
 ## Roadmap project portfolio
 
-Use `ameesh portfolio list|get|affected|apply|create|order|move-before` for the `ameesh-portfolio/1`
+Use `ameesh portfolio list|get|affected|apply|scope|create|order|move-before` for the `ameesh-portfolio/1`
 and `ameesh-project-decision/1` contracts. The reference covers the operation
 payloads, named portfolio access, shared ordering, optimistic version checks and retry receipts.
 The `portfolio gantt` snapshot has the separate `ameesh-portfolio-gantt/1` schema.

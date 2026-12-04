@@ -20,6 +20,7 @@ _DEFAULT_CANON = """
 
 _EVENT_COLUMNS = """
 e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor, e.verification, e.binding_id,
+e.signed_decision, e.signed_by,
 CASE WHEN e.lot_id IS NULL THEN 'package' ELSE 'lot' END AS target_kind,
 coalesce(to_jsonb(e.lot_id), to_jsonb(e.package_id)) AS target_id,
 to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS recorded_at
@@ -32,7 +33,8 @@ def lock_project(db, project_id):
     return rows[0] if rows else None
 
 
-def target(db, kind, ident):
+def target(db, kind, ident, *, lock=True):
+    """`lock=False` for read-only callers (`portfolio scope`, #9747)."""
     if kind == "lot":
         return db.query("SELECT id, NULL::text AS canon, true AS present,"
                         " false AS canon_ambiguous FROM work_items WHERE id = %s", (ident,))
@@ -42,7 +44,7 @@ def target(db, kind, ident):
         "        coalesce(canon, (SELECT id FROM default_canon)) IS NULL"
         "        AND EXISTS (SELECT 1 FROM canon_state"
         "                     WHERE canon = '' AND canon_id IS NOT NULL) AS canon_ambiguous"
-        " FROM work_packages WHERE id = %s FOR SHARE", (db.cfg.host, ident))
+        " FROM work_packages WHERE id = %s" + (" FOR SHARE" if lock else ""), (db.cfg.host, ident))
 
 
 def history(db, project_id, request_id=None):
@@ -81,7 +83,8 @@ def attached_canons(db, project_id, relation, lot_id, package_id):
 
 
 def latest_state(db, project_id, relation, lot_id, package_id, canon):
-    rows = db.query("""SELECT action, verification FROM roadmap_project_link_events
+    rows = db.query("""SELECT project_id, version, revision, action, verification, actor, relation,
+               lot_id, package_id, package_canon FROM roadmap_project_link_events
         WHERE project_id=%s AND relation=%s AND lot_id IS NOT DISTINCT FROM %s::bigint
           AND package_id IS NOT DISTINCT FROM %s::text AND package_canon IS NOT DISTINCT FROM %s::text
         ORDER BY version DESC LIMIT 1""", (project_id, relation, lot_id, package_id, canon))
@@ -89,14 +92,16 @@ def latest_state(db, project_id, relation, lot_id, package_id, canon):
 
 
 def append(db, project_id, version, request_id, revision, action, relation,
-           lot_id, package_id, canon, actor, verification, binding_id):
+           lot_id, package_id, canon, actor, verification, binding_id, signed_decision=None):
     return db.query("""
         INSERT INTO roadmap_project_link_events AS e
                (project_id, version, request_id, revision, action, relation,
-                lot_id, package_id, package_canon, actor, verification, binding_id, authority_version)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
+                lot_id, package_id, package_canon, actor, verification, binding_id, signed_decision,
+                authority_version)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
         RETURNING """ + _EVENT_COLUMNS,
-        (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor, verification, binding_id))[0]
+        (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor, verification, binding_id,
+         signed_decision))[0]
 
 
 def work_rows(db, project_ids, *, active_only, lot_id=None):

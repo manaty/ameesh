@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import date as calendar_date
 import re
 
-from . import agent_names
+from . import agent_names, roadmap_signed
 from .storage.postgres import roadmap_project_lifecycle as store
 
 
@@ -273,8 +273,14 @@ def _same_agent(db, recorded, actor):
 
 
 def apply(db, project_id, *, actor, revision, expected_version, decision_id, operation, data,
-          source, reason=None):
-    """Append one decision, or return the original receipt on identical retry."""
+          source, reason=None, signed_decision=None):
+    """Append one decision, or return the original receipt on identical retry.
+
+    A date delegate (`delegates.dates`) other than the responsible human makes
+    `accept-target` or `revise-forecast` effective only with `signed_decision`:
+    an owner-signed decision naming the clause `roadmap_signed.date_scope` of
+    this exact event (#9747). The signed decision is recorded with the event.
+    """
     for field, value in (("actor", actor), ("revision", revision),
                          ("decision ID", decision_id), ("operation", operation)):
         _text(value, field)
@@ -286,6 +292,11 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         raise LifecycleError("operation data must be a JSON object")
     decision = dict(operation=operation, actor=actor, revision=revision, data=data,
                     expected_version=expected_version, source=_ref(source), reason=reason)
+    if signed_decision is not None:
+        if type(signed_decision) is not int or signed_decision <= 0:
+            raise LifecycleError("signed_decision must be a positive decision ID")
+        # Absent otherwise: receipts written before #9747 carry no such key.
+        decision["signed_decision"] = signed_decision
     with db.transaction() as tx:
         project = store.lock_project(tx, project_id)
         if project is None:
@@ -294,8 +305,9 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         for event in events:
             if event["decision_id"] == decision_id:
                 if (not _same_agent(tx, event["actor"], actor)
-                        or any(event[key] != value for key, value in decision.items()
-                               if key != "actor")):
+                        or any(event.get(key) != value for key, value in decision.items()
+                               if key != "actor")
+                        or event.get("signed_decision") != signed_decision):
                     raise LifecycleError("decision ID already used for a different request")
                 return event
         if not project["active"] or revision != project["revision"]:
@@ -304,11 +316,18 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         date_delegate = (operation in {"accept-target", "revise-forecast"}
                          and actor.startswith("human:")
                          and actor in definition.get("delegates", {}).get("dates", []))
-        if date_delegate and actor != definition["responsible"]:
-            raise LifecycleError("signed delegated date decisions are not yet supported")
-        if operation not in _OBSERVATIONS and actor != definition["responsible"]:
+        delegated = date_delegate and actor != definition["responsible"]
+        if signed_decision is not None and not delegated:
+            raise LifecycleError("a signed decision only makes a delegated date effective")
+        if operation not in _OBSERVATIONS and actor != definition["responsible"] and not delegated:
             raise LifecycleError("this decision requires the project's responsible human or an authorized date delegate")
         if len(events) != expected_version:
             raise LifecycleError("project decisions changed, read the project again")
+        if delegated:
+            try:
+                roadmap_signed.check(tx, signed_decision,
+                                     roadmap_signed.date_scope(project_id, len(events) + 1, decision))
+            except roadmap_signed.SignedDecisionError as exc:
+                raise LifecycleError(str(exc)) from exc
         before, after = _changes(_View(events), operation, data, revision, project["definition"], reason)
         return store.append(tx, project_id, len(events) + 1, decision_id, decision, before, after)
