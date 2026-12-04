@@ -349,7 +349,11 @@ FERMEES = {
     # comptable et son instant de pose servent la réparation d'un tour
     # interrompu (identité du marqueur, N-1) et le rapport de coûts local, pas
     # la supervision ; colonnes fermées aux deux rôles, aucun GRANT modifié.
-    "spend_pending": {"resident_usage", "attribution", "attribution_at"},
+    # #9770 (0638) : l'effort porté par le marqueur et son instant de pose
+    # servent la réparation d'un tour interrompu (identité du marqueur, N-1),
+    # pas la supervision ; colonnes fermées aux deux rôles, aucun GRANT modifié.
+    "spend_pending": {"resident_usage", "attribution", "attribution_at",
+                      "effort", "effort_at"},
     # L165 (EP1, 0473) : verdicts de placement par hôte candidat, lus par la
     # condition de réclamation et non par le rôle superviseur ; table interne
     # fermée aux deux rôles, aucun GRANT ajouté. #7048 (0570) : le rang de
