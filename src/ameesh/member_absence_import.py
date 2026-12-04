@@ -52,12 +52,17 @@ def import_csv(card_path, source_path):
     for row in rows:
         if row not in merged:
             merged.append(row)
-    # Replace the top-level field only; preserve every unrelated byte, including
-    # the body. JSON is a YAML subset supported by the canon parser.
+    if merged == existing:
+        return 0
+    # Replace or add the top-level field only; preserve every unrelated byte,
+    # including the body. JSON is a YAML subset supported by the canon parser.
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].lstrip('\ufeff').strip() != '---':
+    if not lines or lines[0].lstrip('\ufeff').rstrip('\r\n \t') != '---':
         raise ValueError('card needs a frontmatter block')
-    end = next((i for i in range(1, len(lines)) if lines[i].strip() == '---'), None)
+    # Mirror canon.split_frontmatter exactly: only an unindented `---` or `...`
+    # closes the block, never a delimiter-looking line inside a scalar.
+    end = next((i for i in range(1, len(lines))
+                if lines[i].rstrip('\r\n \t') in ('---', '...')), None)
     if end is None:
         raise ValueError('card needs a closed frontmatter block')
     starts = [i for i in range(1, end) if re.match(r'^absences\s*:', lines[i])]
@@ -69,11 +74,18 @@ def import_csv(card_path, source_path):
         while stop < end and (not lines[stop].strip() or lines[stop][0].isspace()):
             stop += 1
     else:
-        start = stop = end
-    replacement = 'absences: ' + json.dumps(merged, ensure_ascii=True) + '\n'
+        # Insert before the first field, never after the last one: adding a line
+        # after a trailing block scalar would change its clipped value.
+        start = stop = 1
+    newline = '\r\n' if '\r\n' in text else '\n'
+    replacement = 'absences: ' + json.dumps(merged, ensure_ascii=True) + newline
     updated = ''.join(lines[:start] + [replacement] + lines[stop:])
-    # Check that the generated field round-trips before replacing the file.
-    if member_availability.absences(canon.load_yaml(canon.split_frontmatter(updated)).get('absences')) != merged:
+    # Check that the generated frontmatter round-trips without changing any
+    # other declaration before replacing the file.
+    written = canon.load_yaml(canon.split_frontmatter(updated))
+    expected = dict(data)
+    expected['absences'] = merged
+    if written != expected:
         raise ValueError('generated card could not be verified')
     if updated == text:
         return 0

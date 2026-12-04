@@ -32,6 +32,8 @@ class CalendarTest(unittest.TestCase):
                 member_availability.capacity(value)
         with self.assertRaises(ValueError):
             member_availability.absences([{'start': '2026-12-08', 'end': '2026-12-07'}])
+        self.assertFalse(member_availability.available(
+            'Europe/Paris', dt.datetime.max.replace(tzinfo=dt.timezone.utc), None, []))
 
     def test_canon_checks_and_does_not_publish_calendar(self):
         with tempfile.TemporaryDirectory() as root:
@@ -51,6 +53,30 @@ class CalendarTest(unittest.TestCase):
             loaded = canon.load(root, untrusted=True)
             self.assertIn('member-capacity-invalid', {x.code for x in canon.validate(loaded)})
             self.assertEqual(loaded.members[0].working_hours, {})
+            with open(path, 'w') as f:
+                f.write('---\ntype: Member\ntitle: ada\nworking_hours:\n  monday: ["09:00-17:00"]\n---\n')
+            loaded = canon.load(root, untrusted=True)
+            self.assertIn('member-working-hours-invalid', {x.code for x in canon.validate(loaded)})
+
+    def test_import_respects_real_frontmatter_delimiters(self):
+        with tempfile.TemporaryDirectory() as root:
+            card, source = os.path.join(root, 'member.md'), os.path.join(root, 'absence.csv')
+            body = '# Body\n---\ntext\n'
+            header = '---\ntype: Member\ntitle: ada\ntimezone: UTC\nnote: |\n  ---\n...\n'
+            with open(card, 'w') as f:
+                f.write(header + body)
+            with open(source, 'w') as f:
+                f.write('start,end\n')
+            self.assertEqual(member_absence_import.import_csv(card, source), 0)
+            with open(card) as f:
+                self.assertEqual(f.read(), header + body)
+            with open(source, 'w') as f:
+                f.write('start,end\n2026-12-07,2026-12-08\n')
+            self.assertEqual(member_absence_import.import_csv(card, source), 1)
+            with open(card) as f:
+                text = f.read()
+            self.assertTrue(text.endswith(body))
+            self.assertIn('absences: [{"start": "2026-12-07"', text)
 
     def test_import_idempotent_and_invalid_input_does_not_write(self):
         with tempfile.TemporaryDirectory() as root:

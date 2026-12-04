@@ -79,7 +79,9 @@ def available(timezone, now, hours, dates):
     """Local calendar check. Dates are inclusive; no reason is returned."""
     try:
         local = now.astimezone(ZoneInfo(timezone))
-    except (ValueError, KeyError, TypeError):
+    except Exception:
+        # Match the legacy `in_usual_hours` fail-safe: an unreadable zone or an
+        # out-of-range instant is no availability, never a crash.
         return False
     today = local.date().isoformat()
     if any(item['start'] <= today <= item['end'] for item in dates):
