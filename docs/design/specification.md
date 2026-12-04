@@ -218,6 +218,38 @@ matcher is exactly the declared read tools, calls `agent-mail read-journal`.
 A connector policy also drops `--strict-mcp-config`, which would not load
 connectors; an `mcp:`-only policy keeps it.
 
+**Owner's full harness** (#9737, point 3 of manaty/ameesh#7022). An avatar
+card may declare `avatar: {full_harness: true}` (the boolean `true` only; any
+other value is a canon error). It is accepted only when the card's
+`responsible` resolves to a human Member of its canon and the canon `Host`
+card of the session's host names that same human as the holder of the
+session's account:
+
+```yaml
+type: Host
+title: pc-smichea
+account_holders:                 # #9737: reviewed PR, two families
+  claude:
+    primaire: human:smichea
+```
+
+The host's own `accounts` configuration is never a proof: the agents' Unix
+user can write it. A `holder` there that contradicts the card refuses the
+session. No holder, a different one, or an untrusted canon is refused
+(`avatar-full-harness-unauthorized`); the holder is never inferred from a
+name. A malformed `account_holders` block declares no holder
+(`host-account-holders-invalid`). The card then names its servers (`mcp:`,
+`connector:`) without listing their tools. Every tool of every declared
+server is allowed, and both `PostToolUse` and `PostToolUseFailure` journal
+all of them (identifiers only) as `agent.read`, with
+`AMEESH_AVATAR_READ_SERVERS` as the second guard. Built-in tools stay under
+`--tools`, every other `mcp__` tool is still refused, and `deny_tools` still
+applies. Claude in Chrome is granted only when the card declares
+`connector:claude-in-chrome`. `agent.tools` carries the `full_harness` proof
+(responsible, account, holder, `holder_source`) at every launch, turn and
+attach. A pre-check without the session account (attach) is marked
+unverified and can never be recorded or launched.
+
 Each allowed read is journaled as one `agent.read` event: agent, tool, target
 identifiers (channel, thread, message, file…), outcome and date; the prompt,
 query, message text and response are never recorded. The runner exports the
