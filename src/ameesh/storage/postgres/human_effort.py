@@ -89,11 +89,17 @@ class HumanEffort(Contract):
                  WHERE r.day >= %s::date AND r.day >= """ + _CUTOFF + """
                 RETURNING 1
                 """, (payload, since_day))
+            # Le curseur n'avance que si la fenêtre recalculée part au plus
+            # tard de son point de reprise : une fenêtre explicite plus courte
+            # (`collect --days N`) ne saute jamais des jours non collectés.
             tx.execute(
                 "INSERT INTO human_effort_state (singleton, collected_through)"
-                " VALUES (true, (now() AT TIME ZONE 'UTC')::date)"
+                " SELECT true, (now() AT TIME ZONE 'UTC')::date"
+                "  WHERE %s::date <= greatest(coalesce("
+                "        (SELECT collected_through - 1 FROM human_effort_state),"
+                "        " + _CUTOFF + "), " + _CUTOFF + ")"
                 " ON CONFLICT (singleton) DO UPDATE"
-                " SET collected_through = excluded.collected_through")
+                " SET collected_through = excluded.collected_through", (since_day,))
         return len(written)
 
     def purge(self):

@@ -34,7 +34,10 @@ class HumanEffort(abc.ABC):
         `project`, `team`, `lot_type`, `minutes`, `traces`, `bounded`). Un
         jour antérieur à la conservation n'est jamais écrit : un recalcul ne
         recrée pas un détail purgé. Retient aujourd'hui (UTC) comme dernier
-        jour collecté. Rend le nombre de lignes écrites."""
+        jour collecté, seulement si `since_day` ne dépasse pas le point de
+        reprise (veille du dernier jour collecté, sinon la borne de
+        conservation) : une fenêtre plus courte ne saute aucun jour. Rend le
+        nombre de lignes écrites."""
 
     @abc.abstractmethod
     def purge(self) -> dict:

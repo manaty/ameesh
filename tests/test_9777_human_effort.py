@@ -141,7 +141,7 @@ class HumanEffortPgTest(PgTestCase):
                 "INSERT INTO conversation_log (agent, seq, kind, author, text, project,"
                 " created_at) VALUES ('dev1', %s, 'human_message', %s, 'go', 'beta',"
                 " now() - %s::interval)", (seq, ANNA, ago))
-        he.collect(self.db, days=0)
+        he.collect(self.db, days=1)
         rows = self.store.detail(person=ANNA)["rows"]
         self.assertEqual([(r["lot"], r["traces"]) for r in rows], [(self.beta, 2)])
         self.assertAlmostEqual(rows[0]["minutes"], 20.0, places=0)
@@ -159,6 +159,30 @@ class HumanEffortPgTest(PgTestCase):
         self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(0, 1))
         # le détail hors fenêtre n'est pas touché
         self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
+
+    def cursor_late(self):
+        rows = self.db.query("SELECT (now() AT TIME ZONE 'UTC')::date - collected_through"
+                             " AS late FROM human_effort_state")
+        return rows[0]["late"] if rows else None
+
+    def test_short_explicit_window_never_moves_the_cursor_past_a_gap(self):
+        # Base neuve : `collect --days 7` ne couvre pas la conservation entière.
+        self.event(self.acme, ANNA, "40 days")
+        he.collect(self.db, days=7)
+        self.assertIsNone(self.cursor_late())
+        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(12))
+        self.assertEqual(self.cursor_late(), 0)
+        self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
+
+    def test_resume_after_a_long_interruption_is_not_lost_to_a_short_window(self):
+        self.db.execute("INSERT INTO human_effort_state VALUES"
+                        " (true, (now() AT TIME ZONE 'UTC')::date - 30)")
+        he.collect(self.db, days=7)  # [J-7, J] : [J-31, J-7) reste à faire
+        self.assertEqual(self.cursor_late(), 30)
+        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(0, 31))
+        self.assertEqual(self.cursor_late(), 0)
+        he.collect(self.db, days=40)  # une fenêtre plus large avance aussi
+        self.assertEqual(self.cursor_late(), 0)
 
     def test_recompute_never_recreates_purged_detail(self):
         old = self.months_ago(12, 3)

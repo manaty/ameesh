@@ -43,7 +43,9 @@ The runner collects once an hour (`Runner.human_effort_once`, own
 connection, never in dry-run or mediated mode). Each pass starts the day
 before the last collected day (`human_effort_state`): the first pass covers
 the whole retained history, and a pass after an interruption catches up.
-`ameesh effort collect --days N` recomputes an explicit window. A recompute
+`ameesh effort collect --days N` recomputes an explicit window; it moves
+the cursor only when that window reaches back to the resume point, so a short
+window never skips uncollected days. A recompute
 replaces the detail of those days; it never writes a day older than the
 retention, so purged detail is never recreated.
 
@@ -97,7 +99,7 @@ stay visible to the whole team through the estimation engine.
   "types": [{"type": "evolution", "minutes": 30.0, "lots": 1}],
   "calendar": {"bounded": false, "unbounded_days": 2,
                "note": "durations not bounded by a calendar (#7029 absent)"},
-  "sources": {"used": ["journal", "mail"], "missing": ["commits", "sessions"]},
+  "sources": {"used": ["journal", "mail", "session"], "missing": ["commits"]},
   "retention": {"months": 12, "kept_since": "2025-12-04"}
 }
 ```
