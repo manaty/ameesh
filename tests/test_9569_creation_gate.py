@@ -235,6 +235,17 @@ class DecoupageHoldTest(PgTestCase):
         self.assertEqual(len(self.split_lots()), 2)
 
 
+    def test_the_pilot_hold_only_guards_the_decoupage(self):
+        """#9792 : la veille GitHub et l'intake ne lisent que la chute."""
+        lot = self.make_split()
+        self.hold(lot)
+        self.assertIsNone(creation_gate.refusal(
+            self.db, cfg=self.cfg, now=self.t0))
+        why = creation_gate.refusal(
+            self.db, hold_project="ameesh", cfg=self.cfg, now=self.t0)
+        self.assertIn("creation suspended", why)
+
+
 class GithubWatchGateTest(PgTestCase):
     """La veille GitHub respecte le même gel, sur tous les hôtes."""
 
@@ -263,6 +274,33 @@ class GithubWatchGateTest(PgTestCase):
 
     def cursor(self):
         return storage.of(self.db).github_watch.cursor("app", "acme/app")
+
+    def hold(self):
+        """#9792 : un hold de pilote sur le lot de découpage, sans chute."""
+        lot = int(work.add(
+            self.db, title="Découper la feuille de route de app", app="app",
+            source=fd.source_of("app"), actor="ameesh:file-decoupage",
+            cfg=self.cfg)["id"])
+        work.note(self.db, lot, "hold: découpage en attente",
+                  actor="human:alice")
+        self.assertIsNotNone(creation_gate.project_hold(
+            self.db, "app", cfg=self.cfg, now=NOW))
+        return lot
+
+    def test_a_pilot_hold_does_not_suspend_the_github_watch(self):
+        self.hold()
+        watcher = self.watcher(Api([issue()], [comment()]))
+        out = watcher.tick(self.db, NOW)
+        self.assertEqual([row["events"] for row in out], [2])
+        self.assertEqual(len(mail.unread(self.db, "watcher")), 1)
+        self.assertIn("acme/app#1", mail.unread(self.db, "watcher")[0]["body"])
+        self.assertIsNotNone(self.cursor())
+
+    def test_a_pilot_hold_does_not_suspend_intake(self):
+        self.hold()
+        item = work.add(self.db, title="demande externe sous hold", app="app",
+                        actor="test", cfg=self.cfg)
+        self.assertGreater(int(item["id"]), 0)
 
     def test_a_frozen_watch_delivers_nothing_and_the_lift_restores_it(self):
         self.freeze()
