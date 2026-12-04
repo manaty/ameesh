@@ -254,7 +254,10 @@ class ScriptTest(unittest.TestCase):
             prepared = script._compilation_args(args, {})
         self.assertEqual(prepared[prepared.index("-j") + 1], "1")
         self.assertEqual(args[args.index("-j") + 1], "0")
-        self.assertEqual(script._compilation_args(args, {})[4], "0")
+        # le cas disponible ne dépend pas de l'hôte du test (le guest refuse
+        # AF_UNIX pour de vrai) : la sonde est bouchée, le reste est réel.
+        with mock.patch.object(script, "_serial_compilation", return_value=False):
+            self.assertIs(script._compilation_args(args, {}), args)
 
     def test_compilation_utilise_le_repli_serie(self):
         root = self.tree()
