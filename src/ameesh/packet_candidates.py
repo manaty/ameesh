@@ -1100,6 +1100,15 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
     app = (app or getattr(project, "name", "") or default_app(repo)).strip()
     target_branch, target_source = resolve_target(project, repo, target)
     rows = _items(db, app)
+    # #9754 : un lot du canon (`canon/…`, ou PR d'un canon) vit dans le dépôt
+    # du canon et se livre par la fusion de sa PR de canon, jamais par un
+    # paquet : sa branche n'est pas cherchée sur l'origin du projet (elle y
+    # serait déclarée « branch-not-published »), il n'est ni candidat ni en
+    # attente. Ses ids sont rendus à part (`canon_lots`).
+    clones = lot_class.canon_clones(cfg)
+    canon_lots = sorted(int(row["id"]) for row in rows
+                        if lot_class._canon_lot(row, clones)[0])
+    rows = [row for row in rows if int(row["id"]) not in canon_lots]
     ids = [int(row["id"]) for row in rows]
     marks = _marks(db, ids)
     overrides = _hold_overrides(hold_overrides)
@@ -1308,6 +1317,7 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
                           if not entry["ready"] and not entry["error"]),
         "errors": errors,
         "errors_by_lot": errors_by_lot,
+        "canon_lots": canon_lots,
     }
 
 
