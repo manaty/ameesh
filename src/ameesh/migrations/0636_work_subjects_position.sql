@@ -12,6 +12,10 @@
 
 alter table work_subjects add column if not exists position integer;
 
+-- ameesh: constraint not tightened
+-- La colonne est neuve et nullable : les lignes existantes sont NULL et le
+-- code d'avant ne l'écrit pas ; la contrainte ne refuse donc aucune ligne
+-- existante ni aucune écriture N-1.
 alter table work_subjects
     drop constraint if exists work_subjects_position_valid;
 alter table work_subjects
