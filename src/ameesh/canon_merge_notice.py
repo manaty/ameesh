@@ -120,7 +120,7 @@ def _wakeable(row: dict | None, closed: set) -> bool:
     return True
 
 
-def _pilot(cfg, db) -> str:
+def pilot(cfg, db) -> str:
     """Le pilote du projet du canon, lu au canon (`train_canon`), ou ""."""
     if cfg is None:
         return ""
@@ -157,9 +157,9 @@ def merger(cfg, db, item: dict, listing=None) -> tuple[str, str]:
     rows = _rows(db, listing)
     by_name = _by_name(rows)
     closed = _closed_hosts(db)
-    pilot = _pilot(cfg, db)
-    if pilot and _wakeable(by_name.get(pilot), closed):
-        return pilot, "pilot"
+    canon_pilot = pilot(cfg, db)
+    if canon_pilot and _wakeable(by_name.get(canon_pilot), closed):
+        return canon_pilot, "pilot"
     for name in _avatar_names(cfg, rows, str((item or {}).get("app") or "") or None):
         if _wakeable(by_name.get(name), closed):
             return name, "avatar"

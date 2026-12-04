@@ -1542,6 +1542,15 @@ def _target_names(role: str, alert: dict, by_name: dict, orchestras, teams: set,
         name = alert.get("agent")
         return ([name] if name in by_name and not _external(by_name, name) else [])
     if role == "pilot":
+        # #9755 : une fusion de canon appartient au pilote DU CANON, pas aux
+        # orchestrateurs de l'équipe de l'assigné (relecture cx2 : deux projets
+        # différents, le bon pilote était exclu et un autre recevait le geste).
+        # Le nom est résolu par la passe SLO (`waiting.canon_pilot`) ; absent,
+        # le repli d'équipe garde le comportement d'avant.
+        if (alert.get("waiting") or {}).get("canon"):
+            named = str((alert.get("waiting") or {}).get("canon_pilot") or "")
+            if named in by_name:
+                return [] if _external(by_name, named) else [named]
         return [name for name in _of_teams(orchestras, by_name, teams)
                 if not _external(by_name, name)]
     if role == "avatar":

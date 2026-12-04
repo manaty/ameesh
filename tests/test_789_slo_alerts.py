@@ -1538,6 +1538,61 @@ class AttentePorteurTest(_Base):
             self.assertIn("gh pr merge", text)
             self.assertNotIn("push the pilot/composer", text)
 
+    def test_fusion_canon_vise_le_pilote_du_canon_hors_equipe(self):
+        """#9755 (relecture cx2) : quand l'assigné et le pilote du canon sont
+        de projets différents, l'escalade nomme le pilote du canon, jamais un
+        pilote de l'équipe de l'assigné."""
+        self.qa(verdict_s=50 * 60)
+        work.set_branch(self.db, self.lot["id"], "canon/2511-test")
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch2"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=False):
+            alerts = self.slo()
+        [alert] = alerts
+        self.assertEqual(alert["targets"], ["pilot"])
+        self.assertEqual((alert["waiting"] or {}).get("canon_pilot"), "orch2")
+        listing = [
+            {"name": "dev1", "team": "", "projects": ["projet-a"]},
+            {"name": "orch", "team": "", "projects": ["projet-a"]},
+            {"name": "orch2", "team": "", "projects": ["canon-projet"]},
+            {"name": "bureau", "team": ""},
+            {"name": "auditeur", "team": ""},
+        ]
+        out = alert_briefs.briefs(
+            alert, listing, orchestrator_names=("orch", "orch2"),
+            auditor_names=("auditeur",), avatar_names=("bureau",))
+        self.assertEqual(sorted(out), ["orch2"])
+        self.assertIn("merge it directly", out["orch2"])
+        self.assertIn("gh pr merge", out["orch2"])
+
+    def test_fusion_canon_replie_sur_l_avatar_joignable(self):
+        """#9755 : le pilote du canon est une session externe (non
+        réveillable) ; l'escalade se replie sur l'avatar joignable, jamais sur
+        un pilote de l'équipe de l'assigné."""
+        self.qa(verdict_s=50 * 60)
+        work.set_branch(self.db, self.lot["id"], "canon/2511-test")
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch2"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=True):
+            alerts = self.slo()
+        [alert] = alerts
+        self.assertEqual(alert["targets"], ["pilot"])
+        listing = [
+            {"name": "dev1", "team": "", "projects": ["projet-a"]},
+            {"name": "orch", "team": "", "projects": ["projet-a"]},
+            {"name": "orch2", "team": "", "projects": ["canon-projet"],
+             "mode": "externe"},
+            {"name": "bureau", "team": ""},
+            {"name": "auditeur", "team": ""},
+        ]
+        out = alert_briefs.briefs(
+            alert, listing, orchestrator_names=("orch", "orch2"),
+            auditor_names=("auditeur",), avatar_names=("bureau",))
+        self.assertIn("bureau", out)
+        self.assertNotIn("orch", out)
+        self.assertIn("merge it directly", out["bureau"])
+        self.assertIn("gh pr merge", out["bureau"])
+
     def test_fusion_canon_saute_l_avatar_non_reveillable(self):
         """#9755 : quand le bureau est une session externe (non réveillable),
         la cible du niveau 3 est le pilote et l'auditeur — jamais l'avatar.
