@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Classify a completed CI job for the post-halt runner-loss alert (#9779)."""
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 def runner_loss_reason(job, runner_names, quiesce_started, annotations):
@@ -32,7 +32,8 @@ def runner_loss_reason(job, runner_names, quiesce_started, annotations):
             raise ValueError
     except (KeyError, AttributeError, TypeError, ValueError):
         raise ValueError('invalid completed job') from None
-    if completed <= quiesce_started:
+    # GitHub timestamps have second precision; include the boundary second.
+    if completed + timedelta(seconds=1) <= quiesce_started:
         return None
     if annotations is None:
         return 'annotations unreadable'
@@ -74,8 +75,11 @@ def inspect_run(read, repo, run_id, runner_names, quiesce_started):
             raise ValueError('invalid job')
         # Other jobs need no annotations. Completed jobs must have a known
         # identity even if they do not match, so malformed data is not lost.
-        if job.get('status') != 'completed':
-            raise ValueError('run has incomplete job')
+        status = job.get('status')
+        if status in ('queued', 'in_progress', 'waiting', 'pending', 'requested'):
+            continue  # other jobs in the same workflow may still be running
+        if status != 'completed':
+            raise ValueError('invalid job status')
         job_id = job.get('id')
         if type(job_id) is not int or job_id < 1:
             raise ValueError('invalid job identity')
@@ -108,4 +112,45 @@ def inspect_run(read, repo, run_id, runner_names, quiesce_started):
         if reason:
             events.append({'repo': repo, 'run_id': run_id, 'job_id': job_id,
                            'runner_name': name, 'criterion': reason})
+    return events
+
+
+def inspect_runs(read, repo, runner_names, quiesce_started, *, max_runs=100):
+    """Inspect all live and recently completed runs for named loss events.
+
+    GitHub can retain a run as in progress after one of its jobs finished.
+    The run listing is intentionally bounded: a partial response requires a
+    retry or manual intervention, never a successful empty inspection.
+    """
+    import re
+    if (not isinstance(repo, str)
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
+            or type(max_runs) is not int or max_runs < 1
+            or not isinstance(quiesce_started, datetime)
+            or quiesce_started.utcoffset() is None):
+        raise ValueError('invalid inspection parameters')
+    seen = set()
+    events = []
+    for status in ('queued', 'in_progress', 'requested', 'waiting', 'pending', 'completed'):
+        data = read('repos/%s/actions/runs?status=%s&per_page=100' % (repo, status))
+        if (not isinstance(data, dict) or type(data.get('total_count')) is not int
+                or not isinstance(data.get('workflow_runs'), list)
+                or data['total_count'] != len(data['workflow_runs'])):
+            raise ValueError('incomplete workflow run listing')
+        for run in data['workflow_runs']:
+            if not isinstance(run, dict) or type(run.get('id')) is not int or run['id'] < 1:
+                raise ValueError('invalid workflow run')
+            try:
+                updated = datetime.fromisoformat(run['updated_at'].replace('Z', '+00:00'))
+                if updated.utcoffset() is None:
+                    raise ValueError
+            except (KeyError, AttributeError, TypeError, ValueError):
+                raise ValueError('invalid workflow update timestamp') from None
+            if ((status == 'completed' and updated < quiesce_started.replace(microsecond=0))
+                    or run['id'] in seen):
+                continue
+            seen.add(run['id'])
+            if len(seen) > max_runs:
+                raise ValueError('workflow inspection budget exceeded')
+            events.extend(inspect_run(read, repo, run['id'], runner_names, quiesce_started))
     return events

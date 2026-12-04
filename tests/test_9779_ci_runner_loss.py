@@ -21,13 +21,18 @@ class RunnerLossTest(unittest.TestCase):
         self.assertEqual(self.reason(None), 'annotations unreadable')
         self.assertEqual(self.reason([]), None)
 
+    def test_completion_in_boundary_second_is_inspected(self):
+        self.start = self.start.replace(microsecond=500000)
+        self.job['completed_at'] = '2026-12-04T10:00:00Z'
+        self.assertEqual(self.reason(None), 'annotations unreadable')
+
     def test_no_completed_step(self):
         self.job['steps'] = [{'status': 'in_progress'}]
         self.assertEqual(self.reason([]), 'no completed step')
 
     def test_only_target_runner_failed_after_quiesce(self):
         for change in ({'runner_name': 'ci-2-1'}, {'conclusion': 'success'},
-                       {'completed_at': '2026-12-04T10:00:00Z'}):
+                       {'completed_at': '2026-12-04T09:59:59Z'}):
             self.assertIsNone(self.reason(None, dict(self.job, **change)))
 
     def test_malformed_data_is_not_a_clear_result(self):
@@ -61,3 +66,30 @@ class InspectRunTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect_run(lambda _: {'total_count': 2, 'jobs': []}, 'manaty/ameesh', 7,
                         {'ci-1-1'}, datetime.now(timezone.utc))
+
+
+class InspectRunsTest(unittest.TestCase):
+    def test_running_workflow_can_contain_lost_completed_job(self):
+        from ameesh.ci_runner_loss import inspect_runs
+        start = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+        job = {'id': 42, 'status': 'completed', 'runner_name': 'ci-1-1',
+               'conclusion': 'failure', 'completed_at': '2026-12-04T10:01:00Z',
+               'steps': []}
+        def read(path):
+            if '/annotations?' in path:
+                return []
+            if '/jobs?' in path:
+                return {'total_count': 2, 'jobs': [job, {'status': 'in_progress'}]}
+            if 'status=in_progress' in path:
+                return {'total_count': 1, 'workflow_runs': [
+                    {'id': 7, 'updated_at': '2026-12-04T10:02:00Z'}]}
+            return {'total_count': 0, 'workflow_runs': []}
+        events = inspect_runs(read, 'manaty/ameesh', {'ci-1-1'}, start)
+        self.assertEqual([(e['run_id'], e['job_id'], e['criterion']) for e in events],
+                         [(7, 42, 'no completed step')])
+
+    def test_incomplete_listing_is_not_a_clear_result(self):
+        from ameesh.ci_runner_loss import inspect_runs
+        with self.assertRaises(ValueError):
+            inspect_runs(lambda _: {'total_count': 101, 'workflow_runs': []},
+                         'manaty/ameesh', {'ci-1-1'}, datetime.now(timezone.utc))
