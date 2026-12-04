@@ -125,10 +125,19 @@ et sans drain si le dry-run est propre :
 Arithmétique de capacité, à ne pas confondre avec la prévention : après le
 retrait opérateur des 23 caches, les VM avaient 6,6–7 GiB libres, sous le
 seuil mesh de 15 GiB. Cette politique supprime le pic durable de 5,33 GiB,
-mais ne garantit pas 15 GiB pendant la fenêtre d'un update sur une racine de
-35 GiB. Si le seuil ne tient pas après une journée de mesure, chiffrer la
+mais ne garantit pas 15 GiB pendant la fenêtre d'un update sur la racine
+actuelle. Si le seuil ne tient pas après une journée de mesure, chiffrer la
 capacité avant toute dépense (ordre de grandeur : +8 à +9 GiB, ou une racine
 de 48 GiB) et demander la décision owner.
+
+Mesure du 2026-12-04 (run `menage-disque` 47244829108, lot #9761) : les trois
+racines font 53,08 GiB, avec 6,42–7,07 GiB libres (87–88 %) ; la passe de
+rétention a libéré 0,00 GiB. Les `_work` des huit runners pèsent 20,2 GiB de
+checkouts conservés par conception, les outils 4,5 GiB, `/tmp` 3,3 GiB, et
+aucun cache `_update`, `_temp` ni conteneur n'était éligible. Le seuil mesh
+de 15 GiB libres (28 % du volume) n'est donc pas atteignable par la
+rétention : il manque au moins 8,6 GiB. La décision owner sur la capacité est
+demandée (dépense) ; en attendant, `ci_disk_low` reste levée à juste titre.
 
 ## Surveillance via GitHub, sans identifiant nouveau sur les VM
 
