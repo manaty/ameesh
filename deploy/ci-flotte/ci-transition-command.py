@@ -61,8 +61,17 @@ def execute(verb, epoch, data, journal, watchdog, exclusion, drain, prepare, res
 def _execute(verb, epoch, data, journal, watchdog, exclusion, drain, prepare, resume):
     expected = frozenset(data['units'])
     if verb == 'quiesce':
-        prepare.drain_once(epoch, data['watchdog_seconds'], expected, journal,
-                           watchdog, exclusion, drain, drain.Host())
+        try:
+            prepare.drain_once(epoch, data['watchdog_seconds'], expected, journal,
+                               watchdog, exclusion, drain, drain.Host())
+        except Exception:
+            # A reply may be lost after a completed drain. Accept a retry only
+            # when the complete local proof still holds for this epoch; never
+            # repeat a partial drain or re-arm its recovery deadline.
+            with exclusion.transition_lock():
+                exclusion.ensure_not_stopping()
+                prepare.ready_check(epoch, expected, journal, watchdog, drain,
+                                    drain.Host(), resume.Systemd())
     elif verb == 'resume':
         exclusion.recover_if_safe(lambda: resume.resume(journal, epoch, resume.Systemd()))
     elif verb == 'status':

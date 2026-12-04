@@ -59,6 +59,18 @@ class CommandTest(unittest.TestCase):
         prepare.ready_check.assert_called_once()
         prepare.halt_once.assert_not_called()
 
+    def test_quiesce_retry_requires_complete_local_proof(self):
+        journal, watchdog, exclusion, drain, prepare, resume = [mock.Mock() for _ in range(6)]
+        exclusion.transition_lock.side_effect = contextlib.nullcontext
+        prepare.drain_once.side_effect = RuntimeError('already drained')
+        args = ('quiesce', 7, {'units': [UNIT], 'watchdog_seconds': 90},
+                journal, watchdog, exclusion, drain, prepare, resume, mock.Mock())
+        command.execute(*args)
+        prepare.ready_check.assert_called_once()
+        prepare.ready_check.side_effect = RuntimeError('incomplete proof')
+        with self.assertRaisesRegex(RuntimeError, 'incomplete proof'):
+            command.execute(*args)
+
     def test_main_rejects_invalid_requests_before_loading_any_code(self):
         with mock.patch.object(command.os, 'geteuid', return_value=0), \
              mock.patch.object(command, 'load') as load:
