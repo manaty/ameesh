@@ -140,6 +140,17 @@ def latest_freeze(marks):
     return plan_git.latest_freeze(marks)
 
 
+def canon_clones(cfg):
+    """Les clones lisibles des canons configurés, `(chemin, owner/repo)`.
+
+    L97 : le cœur lit cette route par le registre (``registry.get("dev")``),
+    jamais en important `lot_class` — le noyau nomme les canons par leur
+    `origin`, pas par une implémentation du module `dev`. Lecture pure : un
+    dossier absent ou une origine illisible est écarté, jamais deviné."""
+    from . import lot_class
+    return lot_class.canon_clones(cfg)
+
+
 def _workspace_finding(finding):
     """One ``canon check`` workspace finding, shaped like a module finding.
 

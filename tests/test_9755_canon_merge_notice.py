@@ -69,6 +69,42 @@ class CanonMergeCommandTest(unittest.TestCase):
             "gh pr merge %s --merge --match-head-commit %s" % (BRANCH, SHA))
 
 
+class CanonRepoFallbackTest(unittest.TestCase):
+    """Sans marque de dépôt au gel, le repli lit les clones par le registre (L97).
+
+    Le noyau ne doit jamais importer `modules.dev` : le parcours passe par
+    ``registry.get("dev").canon_clones(cfg)``. Plusieurs canons lisibles sans
+    marque de gel ne se devinent pas ; un profil nu ou une lecture ratée non
+    plus.
+    """
+
+    @staticmethod
+    def _dev(clones):
+        dev = mock.Mock()
+        dev.canon_clones.return_value = clones
+        return dev
+
+    def test_un_seul_canon_lisible_nomme_le_depot(self):
+        cfg = object()
+        dev = self._dev([("/home/ameesh/canon", "manaty/home")])
+        with mock.patch("ameesh.modules.registry.get", return_value=dev):
+            self.assertEqual(canon_merge_notice._repo(cfg, None), "manaty/home")
+        dev.canon_clones.assert_called_once_with(cfg)
+
+    def test_plusieurs_canons_sans_marque_ne_devinent_aucun_depot(self):
+        dev = self._dev([("/a", "manaty/home"), ("/b", "manaty/other")])
+        with mock.patch("ameesh.modules.registry.get", return_value=dev):
+            self.assertEqual(canon_merge_notice._repo(object(), None), "")
+
+    def test_profil_nu_ou_lecture_ratee_ne_devine_aucun_depot(self):
+        with mock.patch("ameesh.modules.registry.get", return_value=None):
+            self.assertEqual(canon_merge_notice._repo(object(), None), "")
+        dev = mock.Mock()
+        dev.canon_clones.side_effect = OSError("clones illisibles")
+        with mock.patch("ameesh.modules.registry.get", return_value=dev):
+            self.assertEqual(canon_merge_notice._repo(object(), None), "")
+
+
 class CanonMergeGoTest(PgTestCase):
     """Le courrier au GO et le choix du fusionneur réveillable."""
 

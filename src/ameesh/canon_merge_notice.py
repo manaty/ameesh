@@ -188,9 +188,10 @@ def _repo(cfg, freeze: dict | None) -> str:
     if cfg is None:
         return ""
     try:
-        from .modules.dev import lot_class
-        slugs = sorted({str(origin) for _path, origin in lot_class.canon_clones(cfg)
-                        if origin})
+        from .modules import registry
+        dev = registry.get("dev")
+        clones = dev.canon_clones(cfg) if dev is not None else ()
+        slugs = sorted({str(origin) for _path, origin in clones if origin})
     except Exception:  # noqa: BLE001 - clones illisibles
         return ""
     # Un seul dépôt de canon lisible : il est celui de la PR. Plusieurs sans
