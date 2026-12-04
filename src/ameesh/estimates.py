@@ -32,6 +32,11 @@ audite le processus d'estimation (qui dépend de l'organisation) et l'ajuste ».
   type, taille, hôte et harnais ; biais de chaque estimateur) ; `work add`
   et `work show` la LISENT pour proposer l'estimation de référence, sans
   calcul ; `estimate_bias` se lit aussi dans cette table.
+* **Profil d'exécutant** (#9770) : le couple modèle + effort de raisonnement
+  d'un agent (un profil par personne pour un humain), lu sur le tour
+  (`turn_costs.effort`) ou sur l'assignation. Un relecteur garde un profil
+  distinct : sa latence et son taux de blocage ne sont pas ceux de l'auteur.
+  Voir :func:`profile_key`.
 
 Le JSON de `work estimates` suit le schéma `ameesh-estimates/1` ; la table
 publiée, `ameesh-estimate-reference/1`.
@@ -43,6 +48,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Mapping
 
 from . import storage
 from . import work as work_mod
@@ -54,6 +60,14 @@ HISTORY_LIMIT = 1000
 MAX_MINUTES = 60 * 24 * 60
 #: ratio réel/estimé au-delà duquel un lot en cours est signalé dépassé
 OVERRUN = 1.0
+
+#: #9770 : rôles du canon qui font d'un agent un relecteur (mêmes alias que
+#: `review_designation.REVIEWER_ROLES`, sans charger la porte de fusion).
+_REVIEWER_ROLES = frozenset(("relecture", "review", "reviewer"))
+#: #9770 : suffixe du profil d'un relecteur. Le couple modèle/effort reste
+#: lisible ; le rôle sépare sa latence et son taux de blocage de ceux de
+#: l'auteur, qui partagent pourtant le même modèle.
+REVIEWER_PROFILE_SUFFIX = "#relecture"
 
 _UNITS = {"m": 1, "min": 1, "mn": 1, "h": 60, "d": 1440, "j": 1440}
 _RE_SIMPLE = re.compile(r"^(\d+(?:[.,]\d+)?)\s*(m|min|mn|h|d|j)?$")
@@ -111,6 +125,122 @@ def compact(minutes) -> str:
 def ratio_text(ratio) -> str:
     """« ×1,33 »."""
     return "×%s" % ("%.2f" % ratio).rstrip("0").rstrip(".")
+
+
+# --------------------------------------------------------------------------
+# profil de l'exécutant (#9770)
+# --------------------------------------------------------------------------
+
+def _profile_field(source, *names):
+    """Le premier champ présent et non vide de `source` (mapping ou objet)."""
+    if source is None:
+        return None
+    for name in names:
+        if isinstance(source, Mapping):
+            value = source.get(name)
+        else:
+            try:
+                value = getattr(source, name)
+            except AttributeError:
+                continue
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return value
+    return None
+
+
+def _profile_text(value) -> str:
+    """Un réglage de profil, ou `?` : jamais une valeur inventée."""
+    if not isinstance(value, str):
+        return "?"
+    text = value.strip()
+    return text or "?"
+
+
+def _reviewer_roles(value) -> list[str]:
+    """Les rôles portés par une colonne `roles` (tableau ou texte)."""
+    if isinstance(value, str):
+        return [part.strip().lower()
+                for part in re.split(r"[,\s]+", value.strip().strip("{}"))
+                if part.strip()]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [str(part).strip().lower() for part in value if part is not None]
+    return []
+
+
+def _is_reviewer(source) -> bool:
+    """Le rôle relecteur, déclaré ou passé par l'appelant (#9770)."""
+    value = _profile_field(source, "reviewer")
+    if isinstance(value, bool):
+        if value:
+            return True
+    elif value is not None and str(value).strip():
+        return True
+    role = _profile_field(source, "role")
+    if isinstance(role, str) and role.strip().lower() in _REVIEWER_ROLES:
+        return True
+    roles = _reviewer_roles(_profile_field(source, "roles"))
+    return any(role in _REVIEWER_ROLES for role in roles)
+
+
+def profile_key(source) -> str:
+    """La clé du profil d'un exécutant (#9770).
+
+    `source` est une ligne de tour (`turn_costs` : `agent`, `model`, `effort`)
+    ou une ligne assignée (registre, `work_items` : `assignee`, `model`,
+    `effort`, `roles`) — un mapping ou un objet qui en porte les champs. La
+    clé rendue est :
+
+    * `human:<id>` pour un humain (`assignee`/`agent` en `human:…`, ou champ
+      `human`) : un profil par personne, jamais un couple modèle/effort ;
+    * `modèle/effort` pour un agent (`deepseek-flash/max`, `opus-5.5/medium`) ;
+    * `modèle/effort#relecture` pour un relecteur : même modèle et même effort,
+      mais un profil distinct, car sa latence et son taux de blocage ne se
+      confondent pas avec ceux de l'auteur.
+
+    Un effort absent rend `modèle/?` : un tour historique n'est **jamais**
+    reconstitué depuis `agent_registry.effort`, qui est la valeur courante et
+    ne prouve pas ce que le tour a reçu. Un modèle absent rend `?/effort`, et
+    les deux absents `?/?` : le trou reste visible, jamais une supposition.
+    """
+    if isinstance(source, str):
+        text = source.strip()
+        if text.lower().startswith("human:"):
+            return _human_key(text)
+        return "?/?"
+
+    human = _profile_field(source, "human", "human_id")
+    if isinstance(human, bool):
+        # Un drapeau `human=True` ne porte pas d'identité : elle vient du
+        # champ voisin, sinon le profil reste `human:?` (jamais `human:True`).
+        human = ((_profile_field(source, "human_id")
+                  or _profile_field(source, "assignee", "agent") or "?")
+                 if human else None)
+    if human is not None:
+        return _human_key(str(human).strip())
+
+    identity = _profile_field(source, "assignee", "agent", "name", "agent_name")
+    if isinstance(identity, str) and identity.strip().lower().startswith("human:"):
+        return _human_key(identity.strip())
+
+    model = _profile_text(_profile_field(source, "model", "model_effective",
+                                         "model_requested"))
+    effort = _profile_text(_profile_field(source, "effort", "effort_effective",
+                                          "effort_requested"))
+    key = "%s/%s" % (model, effort)
+    if _is_reviewer(source):
+        key += REVIEWER_PROFILE_SUFFIX
+    return key
+
+
+def _human_key(value: str) -> str:
+    """`human:<id>` : la forme normalisée, ou `human:?` si l'identité manque."""
+    text = value.strip()
+    if text.lower().startswith("human:"):
+        text = text[6:].strip()
+    return "human:%s" % (text or "?")
 
 
 # --------------------------------------------------------------------------

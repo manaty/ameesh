@@ -949,7 +949,8 @@ class PendingSpend(Domain):
     @abc.abstractmethod
     def put(self, name: str, start_index: int, turn: str | None, model: str | None,
             work_item_id: int | None = None, turn_id: str | None = None,
-            attribution: dict | None = None) -> bool:
+            attribution: dict | None = None,
+            effort: str | None = None) -> bool:
         """Pose (atomiquement) le marqueur du tour, en remplaçant le précédent.
         `work_item_id` (#796, migration 0423) : le lot du tour, pour que la
         ligne écrite à la réparation — par le même exécuteur ou un autre —
@@ -958,7 +959,11 @@ class PendingSpend(Domain):
         pour la même raison ; None = tour inconnu.
         `attribution` (#6005, migration 0551) : l'attribution d'appelant du
         tour hors lot, pour la même raison — la réparation écrit la même
-        ligne ; None = pas d'attribution. Donnée seule, jamais autorité."""
+        ligne ; None = pas d'attribution. Donnée seule, jamais autorité.
+        `effort` (#9770, migration 0638) : l'effort de raisonnement du
+        lancement, pour que la réparation écrive le même profil ; None =
+        inconnu. La colonne `effort_at` borne cette lecture à ce marqueur :
+        un écrivain N-1 qui remplace le marqueur ne lègue pas son effort."""
 
     @abc.abstractmethod
     def set_model(self, name: str, model: str | None) -> bool:
@@ -977,7 +982,7 @@ class PendingSpend(Domain):
 
     @abc.abstractmethod
     def get(self, name: str) -> dict | None:
-        """Le marqueur (agent, start_index, turn, model, created_at,
+        """Le marqueur (agent, start_index, turn, model, effort, created_at,
         created_ts, spend_key, ledger_key, ledger_ambiguous, work_item_id,
         turn_id, attribution, resident_usage), ou None. `created_at` est
         l'identité exacte (#2166) ; `spend_key` est l'identité brute portée par
@@ -996,7 +1001,10 @@ class PendingSpend(Domain):
         l'attribution d'appelant du tour hors lot, telle que la ligne du grand
         livre la portera ; NULL si aucune, ou si un écrivain N-1 a remplacé le
         marqueur sans réécrire l'attribution (sa pose n'est lue que sur
-        l'identité du marqueur)."""
+        l'identité du marqueur). `effort` (#9770, migration 0638) : l'effort
+        de raisonnement du lancement de ce tour ; NULL si inconnu, ou si un
+        écrivain N-1 a remplacé le marqueur sans réécrire l'effort (même
+        borne `effort_at`)."""
 
     @abc.abstractmethod
     def clear(self, name: str) -> bool:
@@ -1118,7 +1126,8 @@ class TurnCosts(Domain):
                turn_id: str | None = None,
                inputs: Sequence[str] | None = None,
                attribution: dict | None = None,
-               service_tier: str | None = None) -> bool:
+               service_tier: str | None = None,
+               effort: str | None = None) -> bool:
         """Écrit la ligne du tour (une instruction) ; une erreur de base remonte
         telle quelle et n'a rien écrit. `account` (L30, migration 0028) : le
         compte qui a porté le tour ; None = colonne non écrite. `spend_key`
@@ -1144,7 +1153,11 @@ class TurnCosts(Domain):
         jamais une admission, un budget ou une autorisation.
         `service_tier` (#8296, migration 0609) : le palier de service effectif
         du tour (`fast`, `default`, …), pour les vues budget ; None = aucun
-        palier connu, colonne non écrite."""
+        palier connu, colonne non écrite.
+        `effort` (#9770, migration 0638) : l'effort de raisonnement du
+        lancement de ce tour (`high`, `max`, …), pour le profil d'exécutant ;
+        None = inconnu, colonne non écrite — jamais la valeur courante du
+        registre, qui ne dit pas le tour passé."""
 
     @abc.abstractmethod
     def spent(self, seconds: float, *, agent: str,
@@ -1221,7 +1234,8 @@ class TurnCosts(Domain):
         migration 0043 n'est pas passée), `source` et `attribution` (#6005 :
         None si la migration 0551 n'est pas passée ou si le tour n'en a pas),
         `service_tier` (#8296 : None avant la migration 0609 ou si le palier
-        n'est pas connu). Lecture seule."""
+        n'est pas connu), `effort` (#9770 : None avant la migration 0638 ou
+        quand l'effort du lancement est inconnu). Lecture seule."""
 
     @abc.abstractmethod
     def correct(self, *, run_id: str, actor: str, corrections: Sequence[dict]) -> int:
@@ -5751,7 +5765,9 @@ class Operations(Domain):
         (#6045) relie la ligne à son événement `turn.context` (None avant la
         migration 0423). `service_tier` (#8296) est le palier de service
         effectif du tour (None avant la migration 0609, ou pour un harnais
-        sans palier). `min_reread` (#6045) ne garde que les tours dont
+        sans palier). `effort` (#9770) est l'effort de raisonnement du
+        lancement (None avant la migration 0638, ou quand il est inconnu).
+        `min_reread` (#6045) ne garde que les tours dont
         l'entrée relue (entrée + cache lu ; Codex : le plus grand des deux)
         dépasse strictement ce nombre, avant la limite.
         `message` (L80b) restreint aux tours qui ont servi ce message

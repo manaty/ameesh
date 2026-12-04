@@ -490,7 +490,8 @@ def pending_spend_put(db: Db, name: str, start_index: int, turn: str | None = No
                       model: str | None = None,
                       work_item_id: int | str | None = None,
                       turn_id: str | None = None,
-                      attribution: dict | None = None) -> bool:
+                      attribution: dict | None = None,
+                      effort: str | None = None) -> bool:
     """Pose (atomiquement) le marqueur comptable d'un tour : une seule ligne.
 
     `work_item_id` (#796) : le lot du tour, écrit avec le marqueur pour que la
@@ -498,42 +499,59 @@ def pending_spend_put(db: Db, name: str, start_index: int, turn: str | None = No
     même attribution. `turn_id` : l'identifiant du tour
     (`turn_resources.turn_id`), pour la même raison. `attribution` (#6005) :
     l'attribution d'appelant du tour hors lot, pour la même raison — donnée
-    seule, jamais une autorité."""
+    seule, jamais une autorité. `effort` (#9770) : l'effort de raisonnement
+    du lancement, pour que la réparation écrive le même profil que le tour ;
+    None = inconnu."""
     from .agent_names import resolve as resolve_agent_name
     name = resolve_agent_name(name, db=db, operation="registry.pending_spend_put")
     api = storage.of(db).pending_spend
     return _pending_spend_call(api, "put", attribution,
-                               name, start_index, turn, model, work_item_id, turn_id)
+                               name, start_index, turn, model, work_item_id, turn_id,
+                               effort=effort)
 
 
-def _pending_spend_call(api, method: str, attribution: dict | None, *args, **kwargs):
-    """Appelle une écriture de marqueur, avec l'attribution quand elle existe.
+def _pending_spend_call(api, method: str, attribution: dict | None, *args,
+                        effort: str | None = None, **kwargs):
+    """Appelle une écriture de marqueur avec ses données facultatives.
 
     #6005 B2 : l'attribution absente n'est **pas** transmise. Le client
     distant transmet ses kwargs tels quels, et un serveur médié d'avant la
     1.12 refuse `attribution=None` comme un paramètre inconnu : le marqueur
     d'un tour ordinaire ne serait jamais posé et le tour ne partirait pas.
-    Si un serveur refuse malgré tout ce paramètre quand l'attribution existe,
-    le marqueur est reposé sans elle (c'est une donnée, jamais une condition
-    du tour). Un autre refus remonte : une panne ou un bail perdu ne se
-    rejoue pas en silence.
+    #9770 : même règle pour `effort` (serveur d'avant la 1.22). Si un serveur
+    refuse un paramètre quand il est présent, le marqueur est reposé sans lui
+    (c'est une donnée, jamais une condition du tour) ; un refus qui ne nomme
+    aucun des deux retire le premier essayé. Un autre refus remonte : une
+    panne ou un bail perdu ne se rejoue pas en silence.
     """
     call = getattr(api, method)
-    if attribution is None:
+    optionals = {}
+    if effort is not None:
+        optionals["effort"] = effort
+    if attribution is not None:
+        optionals["attribution"] = attribution
+    if not optionals:
         return call(*args, **kwargs)
-    try:
-        return call(*args, **kwargs, attribution=attribution)
-    except Exception as exc:  # noqa: BLE001 — repli borné au paramètre inconnu
-        if not _unknown_parameter(exc):
-            raise
-        return call(*args, **kwargs)
+    removable = list(optionals)
+    for _ in range(len(removable) + 1):
+        try:
+            return call(*args, **kwargs, **optionals)
+        except Exception as exc:  # noqa: BLE001 — repli borné au paramètre inconnu
+            if not _unknown_parameter(exc) or not removable:
+                raise
+            rejected = next((name for name in removable if name in str(exc)),
+                            removable[0])
+            optionals.pop(rejected)
+            removable.remove(rejected)
+    raise AssertionError("unreachable: an unknown-parameter refusal always removes one")
 
 
 def pending_spend_begin(db: Db, name: str, start_index: int, turn: str | None = None,
                         model: str | None = None,
                         work_item_id: int | str | None = None,
                         turn_id: str | None = None,
-                        attribution: dict | None = None) -> dict | None:
+                        attribution: dict | None = None,
+                        effort: str | None = None) -> dict | None:
     """Write and capture one marker atomically on PostgreSQL (#1469).
 
     The mediated backend keeps its fenced write; its operations are separate.
@@ -541,7 +559,9 @@ def pending_spend_begin(db: Db, name: str, start_index: int, turn: str | None = 
     `pending_spend_put`. `attribution` (#6005) aussi : la réparation écrit la
     même ligne. Un serveur médié d'avant la 1.12 refuse le paramètre inconnu :
     le marqueur est alors reposé sans attribution (l'attribution est une
-    donnée — elle ne bloque jamais un tour).
+    donnée — elle ne bloque jamais un tour). `effort` (#9770) suit la même
+    règle : un serveur d'avant la 1.22 le refuse, le marqueur est reposé sans
+    lui et le tour part, l'effort seul est perdu.
     """
     from .agent_names import resolve as resolve_agent_name
     name = resolve_agent_name(name, db=db, operation="registry.pending_spend_begin")
@@ -549,10 +569,10 @@ def pending_spend_begin(db: Db, name: str, start_index: int, turn: str | None = 
     if hasattr(api, "put_get"):
         return _pending_spend_row(_pending_spend_call(
             api, "put_get", attribution, name, start_index, turn, model,
-            work_item_id=work_item_id, turn_id=turn_id))
+            work_item_id=work_item_id, turn_id=turn_id, effort=effort))
     written = _pending_spend_call(api, "put", attribution,
                                   name, start_index, turn, model,
-                                  work_item_id, turn_id)
+                                  work_item_id, turn_id, effort=effort)
     if not written:
         return None
     return pending_spend_get(db, name)
@@ -637,6 +657,9 @@ def _pending_spend_row(row: dict | None) -> dict | None:
         # #6005 : l'attribution d'appelant du tour hors lot, portée par le
         # marqueur pour que la réparation écrive la même ligne
         "attribution": row.get("attribution"),
+        # #9770 : l'effort du lancement, porté par le marqueur ; une valeur
+        # périmée d'un écrivain N-1 est déjà rendue NULL par le stockage.
+        "effort": row.get("effort"),
         # L80a : mesure durable d'un tour résident non encore réglé
         "resident_usage": row.get("resident_usage"),
     }
