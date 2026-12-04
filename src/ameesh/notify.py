@@ -757,15 +757,6 @@ def check_url(url: str, what: str) -> str:
 IMPLICIT_CHANNELS = ("desktop", "slack", "app")
 
 
-def _alert_route_channels(alert, route) -> tuple:
-    """#9789 : les canaux que la levée de `alert` a lus pour `route`, ou ()."""
-    alert = alert or {}
-    if (alert.get("type") != app_alerts.ALERT_TYPE or not alert.get("route")
-            or app_alerts.route_id(alert.get("app") or "?", alert["route"]) != route):
-        return ()
-    return tuple(alert.get("route_channels") or ())
-
-
 def _channel(name: str, raw) -> Channel:
     if raw is None:
         raw = {}
@@ -1746,6 +1737,7 @@ class Router:
         self._canon = None
         self._canon_read = False
         self._avatars = None
+        self._app_routes = None
 
     def agents(self) -> dict:
         if self._agents is None:
@@ -1821,6 +1813,29 @@ class Router:
                 self._avatars = {}
         return self._avatars
 
+    def app_routes(self) -> dict:
+        """`{route:<app>/<route>: canaux}` du canon de CE livreur (cache)."""
+        if self._app_routes is None:
+            try:
+                self._app_routes = app_alerts.route_channels(self.cfg)
+            except Exception:  # noqa: BLE001 — un canon illisible ne déclare rien
+                self._app_routes = {}
+        return self._app_routes
+
+    def route_recipient(self, alert: dict) -> str:
+        """#9789 : le destinataire d'une alerte de route.
+
+        La route que le canon de CE livreur déclare reste `route:<app>/<route>`.
+        Sinon, les canaux lus à la levée de CETTE alerte (son épisode, filtré
+        par `app_alerts`) entrent dans l'identité (`…#team,other`) : débit,
+        résumé et registre sont alors par ensemble de canaux, et deux alertes
+        levées sous deux versions du canon ne se mélangent jamais, ni en
+        livraison directe ni dans un résumé (#50724, #50725, #50727)."""
+        base = app_alerts.route_id(alert.get("app") or "?", alert["route"])
+        if self.app_routes().get(base):
+            return base
+        return app_alerts.route_recipient(base, alert.get("route_channels"))
+
     def resolve(self, alert: dict, *, for_avatar: bool = False) -> tuple:
         """(humain, source) ; source ∈ alerte, agent, lot, hote, defaut ; (None, None).
 
@@ -1840,7 +1855,7 @@ class Router:
             # #8344 : une route d'équipe déclarée par la fiche Application ;
             # elle a sa propre limite de débit et son propre registre, et
             # jamais d'avatar.
-            return app_alerts.route_id(alert.get("app") or "?", alert["route"]), "route"
+            return self.route_recipient(alert), "route"
         if alert.get("type") == "module_deviation" and alert.get("project"):
             # A project procedure finding belongs to the lot, even when its
             # assignee (or their host/responsible human) belongs elsewhere.
@@ -2964,8 +2979,7 @@ class Notifier:
                     if state.ends_at is not None else "?"))
         return True
 
-    def _channels_for(self, human, alert: dict | None = None, *,
-                      snapshot=None) -> list:
+    def _channels_for(self, human) -> list:
         """Les canaux d'un destinataire : ceux de l'humain sur cet hôte
         (`notify.routes`, `notify.default`), ou ceux d'une route
         d'application déclarée au canon (`route:<app>/<route>`, #8344).
@@ -2977,10 +2991,9 @@ class Notifier:
         attend (`sans_canal`) et repart quand l'hôte le déclare.
 
         #9789 : une route que le canon de CE livreur ne déclare pas (pas de
-        canon sur disque, ou un autre canon) prend les canaux lus au canon de
-        la levée de CETTE alerte et de son épisode (`route_channels`, déjà
-        écarté par `app_alerts` quand l'épisode diffère), jamais ceux d'une
-        autre alerte suivie (#50724) ; un résumé passe les siens (`snapshot`)."""
+        canon sur disque, ou un autre canon) porte dans son identité les
+        canaux lus à la levée de son alerte (`Router.route_recipient`) ; ils
+        ne servent que si ce canon ne déclare toujours pas la route."""
         if not app_alerts.is_route(human):
             return self.ncfg.channels_for(human)
         if self._app_routes is None:
@@ -2990,12 +3003,9 @@ class Notifier:
                 self.log("application routes unreadable (%s): route alerts wait"
                          % type(exc).__name__)
                 self._app_routes = {}
+        base, carried = app_alerts.split_route(human)
         channels = []
-        declared = self._app_routes.get(human)
-        if not declared:
-            declared = (tuple(snapshot or ()) if snapshot is not None
-                        else _alert_route_channels(alert, human))
-        for name in declared or ():
+        for name in self._app_routes.get(base) or carried:
             channel = self._channel_named(name)
             if channel is not None:
                 channels.append(channel)
@@ -3985,7 +3995,7 @@ class Notifier:
         directe."""
         if entry.get("signal_ts") is not None or self.dry_run:
             return
-        channels = self._channels_for(human, entry.get("alert"))
+        channels = self._channels_for(human)
         if not channels:
             entry["signal_ts"] = now
             return
@@ -4082,7 +4092,7 @@ class Notifier:
                       first: bool) -> None:
         """La route directe historique : les canaux configurés de l'humain."""
         alert = entry["alert"]
-        channels = self._channels_for(human, alert)
+        channels = self._channels_for(human)
         entry.update(human=human)
         if not channels:
             if entry["status"] != "sans_canal":
@@ -5233,9 +5243,7 @@ class Notifier:
                 # #8345 : une alerte urgente freinée par le débit garde son
                 # urgence dans le résumé (une application la porte par ce seul
                 # booléen, son type ne dit rien à `URGENT_TYPES`).
-                "urgent": alert_urgent(alert),
-                # #9789 : les canaux lus à la levée de CE membre (route)
-                "route_channels": list(_alert_route_channels(alert, human)) or None}
+                "urgent": alert_urgent(alert)}
 
     @staticmethod
     def _summary_member_id(member: dict) -> str:
@@ -5318,8 +5326,7 @@ class Notifier:
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
-                              "urgent": bool(member.get("urgent")),
-                              "route_channels": member.get("route_channels")}
+                              "urgent": bool(member.get("urgent"))}
                 if self._summary_forbidden(human, normalized["type"]):
                     self.log("owner rate summary: slo_breach member filtered (#2395)")
                     continue
@@ -5354,8 +5361,7 @@ class Notifier:
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
-                              "urgent": bool(member.get("urgent")),
-                              "route_channels": member.get("route_channels")}
+                              "urgent": bool(member.get("urgent"))}
                 if self._summary_forbidden(human, normalized["type"]):
                     continue
                 out[self._summary_member_id(normalized)] = normalized
@@ -5415,25 +5421,6 @@ class Notifier:
             # #8345 : un résumé qui contient une urgence traverse les heures
             # calmes (l'urgence ne peut pas attendre 07:00).
             bucket["urgent"] = True
-
-    def _summary_route_channels(self, bucket: dict, human):
-        """#9789 : les canaux d'un résumé de route, lus à la levée de ses
-        membres — seulement s'ils les portent tous et s'accordent : deux
-        versions du canon ne se mélangent pas (#50725). None hors route."""
-        if not app_alerts.is_route(human):
-            return None
-        found = set()
-        for source in (bucket, bucket.get("frozen") or {}):
-            for event in ("raised", "resolved"):
-                for member in (source.get(event) or {}).values():
-                    if isinstance(member, dict):
-                        found.add(tuple(member.get("route_channels") or ()))
-        if len(found) == 1:
-            return next(iter(found))
-        if len(found) > 1:
-            self.log("rate summary for %s: members read different or missing "
-                     "route channels at raise time; none is used" % human)
-        return ()
 
     def _mark_member_notified(self, member: dict, now: float) -> None:
         human = member.get("human")
@@ -5599,8 +5586,7 @@ class Notifier:
             last = self.state["last_summary"].get(human)
             if last is not None and now - float(last) < RATE_WINDOW_S:
                 continue
-            channels = self._channels_for(
-                human, snapshot=self._summary_route_channels(bucket, human))
+            channels = self._channels_for(human)
             if not channels:
                 self.log("rate summary for %s lost: no channel left" % human)
                 del self.state["summary"][human]

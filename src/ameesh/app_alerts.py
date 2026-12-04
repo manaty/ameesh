@@ -185,6 +185,24 @@ def is_route(recipient) -> bool:
     return isinstance(recipient, str) and recipient.startswith(ROUTE_PREFIX)
 
 
+#: #9789 : séparateur des canaux portés par un destinataire de route
+#: (`route:<app>/<route>#a,b`) ; ni `#` ni `,` n'entrent dans un nom de route
+#: ou de canal (`ROUTE_RE`, `CHANNEL_RE`).
+CARRIED_SEP = "#"
+
+
+def route_recipient(base: str, channels) -> str:
+    """`base`, suivi des canaux lus à la levée quand il y en a."""
+    names = [str(name) for name in channels or () if CHANNEL_RE.fullmatch(str(name))]
+    return "%s%s%s" % (base, CARRIED_SEP, ",".join(names)) if names else base
+
+
+def split_route(recipient: str) -> tuple:
+    """`(route:<app>/<route>, (canaux portés))` d'un destinataire de route."""
+    base, _, carried = str(recipient).partition(CARRIED_SEP)
+    return base, tuple(name for name in carried.split(",") if name)
+
+
 def route_channels(cfg) -> dict:
     """`{route:<app>/<route>: (channel names)}` of the configured canons."""
     return {route_id(app, name): names

@@ -234,20 +234,52 @@ class RouteSnapshotTest(_NoCanonCase):
         self.assertEqual(sorted(self.sent()), [("other", "ima: triage stalled (b)"),
                                                ("team", "ima: triage stalled (a)")])
 
-    def test_un_resume_de_route_ne_melange_pas_les_canaux(self):
-        notifier = self.deliverer()
-        route = app_alerts.route_id(APP, "triage-team")
-        member = lambda channels: {"route_channels": channels}
-        same = {"raised": {"a": member(["team"]), "b": member(["team"])}}
-        self.assertEqual(notifier._summary_route_channels(same, route), ("team",))
-        self.assertEqual([c.name for c in notifier._channels_for(
-            route, snapshot=notifier._summary_route_channels(same, route))], ["team"])
-        mixed = {"raised": {"a": member(["team"]), "b": member(["other"])}}
-        self.assertEqual(notifier._summary_route_channels(mixed, route), ())
-        missing = {"raised": {"a": member(["team"]), "b": member(None)}}
-        self.assertEqual(notifier._channels_for(
-            route, snapshot=notifier._summary_route_channels(missing, route)), [])
-        self.assertIsNone(notifier._summary_route_channels(same, ALICE))
+    def test_resumes_de_route_par_ensemble_de_canaux_et_reprise(self):
+        """B #50727 (cx2) : débit dépassé sur une route, deux versions du canon.
+        Chaque ensemble de canaux a son débit et son résumé : rien n'est perdu,
+        aucun résumé ne mélange les membres de l'autre ; une reprise depuis
+        l'état persisté ne renvoie rien."""
+        ncfg = {"channels": {"team": {"type": "app"}, "other": {"type": "app"}},
+                "rate_per_minute": 1}
+        notifier = self.deliverer(**ncfg)
+        self.raise_(key="a", route="triage-team")
+        self.raise_(key="b", route="triage-team")
+        t8344._canon(self.root, t8344.ALERTS_BLOCK.replace("[team]", "[other]"))
+        self.raise_(key="c", route="triage-team")
+        self.raise_(key="d", route="triage-team")
+        self.pass_(notifier)
+        by_channel: dict = {}
+        for name, message in self.sender.sent:
+            by_channel.setdefault(name, []).append(message.title)
+        self.assertEqual(sorted(by_channel), ["other", "team"])
+        self.assertIn("ima: triage stalled (a)", by_channel["team"])
+        self.assertIn("ima: triage stalled (c)", by_channel["other"])
+        for name in ("team", "other"):
+            self.assertEqual(len(by_channel[name]), 2, by_channel)   # alerte + résumé
+        self.assertFalse([line for line in self.logs if "lost" in line], self.logs)
+        humans = {e["alert"]["app_key"]: e["human"]
+                  for e in notifier.state["active"].values()}
+        self.assertEqual(humans, {"a": "route:ima/triage-team#team",
+                                  "b": "route:ima/triage-team#team",
+                                  "c": "route:ima/triage-team#other",
+                                  "d": "route:ima/triage-team#other"})
+        self.assertEqual(sorted(notifier.state["last_summary"]), sorted(set(humans.values())))
+        sent = len(self.sender.sent)
+        state = json.loads(json.dumps(notifier.state))
+        self.now += 120
+        self.pass_(notifier.__class__(
+            notifier.cfg, notify.parse_config(ncfg), state, sender=self.sender,
+            log=self.logs.append, clock=lambda: self.now))
+        self.assertEqual(self.sender.sent[sent:], [])
+
+    def test_le_canon_du_livreur_garde_l_identite_de_route(self):
+        self.raise_(route="triage-team")
+        self.pass_()
+        [entry] = self.notifier.state["active"].values()
+        self.assertEqual(entry["human"], "route:ima/triage-team")
+        self.assertEqual(app_alerts.split_route("route:ima/r#team,other"),
+                         ("route:ima/r", ("team", "other")))
+        self.assertEqual(app_alerts.route_recipient("route:ima/r", None), "route:ima/r")
 
 
 class AvatarSnapshotTest(_NoCanonCase):
