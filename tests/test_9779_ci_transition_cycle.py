@@ -10,6 +10,7 @@ class CycleTest(unittest.TestCase):
         self.lease = mock.Mock()
         self.lease.acquire.return_value = 7
         self.lease.renew.return_value = True
+        self.lease.release.return_value = True
         self.remote = mock.Mock()
         self.intent = mock.Mock(return_value=True)
         self.before = mock.patch.object(cycle.ci_transition_guard, 'before_drain', return_value=True)
@@ -46,13 +47,14 @@ class CycleTest(unittest.TestCase):
             self.run_cycle()
         self.remote.assert_not_called()
 
-    def test_failed_checks_and_ambiguous_remote_keep_slot(self):
+    def test_failed_check_recovers_but_ambiguous_quiesce_keeps_slot(self):
         self.after_mock.return_value = False
         with self.assertRaises(cycle.Refused):
             self.run_cycle()
-        self.remote.assert_called_once_with('quiesce', 7)
-        self.lease.release.assert_not_called()
+        self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7), mock.call('resume', 7)])
+        self.lease.release.assert_called_once_with('ci-1', 7)
         self.remote.reset_mock()
+        self.lease.release.reset_mock()
         self.after_mock.return_value = True
         self.remote.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
@@ -64,5 +66,28 @@ class CycleTest(unittest.TestCase):
         self.intent.side_effect = [True, True, True, False]
         with self.assertRaises(cycle.Refused):
             self.run_cycle()
-        self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7), mock.call('status', 7)])
+        self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7), mock.call('status', 7),
+                                                       mock.call('resume', 7)])
+        self.lease.release.assert_called_once_with('ci-1', 7)
+
+    def test_failed_recovery_retains_slot(self):
+        self.after_mock.return_value = False
+        self.remote.side_effect = lambda verb, epoch: (_ for _ in ()).throw(TimeoutError()) if verb == 'resume' else None
+        with self.assertRaises(cycle.RecoveryPending):
+            self.run_cycle()
         self.lease.release.assert_not_called()
+
+    def test_halt_timeout_never_recovers_or_releases(self):
+        self.remote.side_effect = lambda verb, epoch: (_ for _ in ()).throw(TimeoutError()) if verb == 'halt' else None
+        with self.assertRaises(TimeoutError):
+            self.run_cycle()
+        self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7), mock.call('status', 7),
+                                                       mock.call('halt', 7)])
+        self.lease.release.assert_not_called()
+
+    def test_refusal_before_remote_releases_slot(self):
+        self.intent.return_value = False
+        with self.assertRaises(cycle.Refused):
+            self.run_cycle()
+        self.remote.assert_not_called()
+        self.lease.release.assert_called_once_with('ci-1', 7)
