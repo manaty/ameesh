@@ -678,12 +678,12 @@ def deliver(db, sub, events, until, feed, host, *, partial=False,
         agent = st.agents.get(sub.agent)
         if agent is None or agent.get("status") == "stopped":
             raise ValueError("GitHub watcher absent or stopped: %s" % sub.agent)
-        # #9569 : le gel de la création et l'attente motivée du pilote sont
-        # relus dans la transaction qui dépose le digest ; un incident de file
-        # arrête la remise et le curseur ne bouge pas (aucun fait perdu).
+        # #9569 : le gel de la création est relu dans la transaction qui
+        # dépose le digest ; un incident de file arrête la remise et le
+        # curseur ne bouge pas (aucun fait perdu). #9792 : l'attente motivée
+        # du pilote ne suspend que le découpage, jamais la veille GitHub.
         if creation_gate.applies(tx):
-            creation_gate.assert_clear(tx, project=sub.project,
-                                       cfg=getattr(db, "cfg", None), now=now)
+            creation_gate.assert_clear(tx, cfg=getattr(db, "cfg", None), now=now)
         # #8195 : clôt les sujets des épiques fermées, dans la même transaction
         # que le curseur (idempotent : un sujet clos garde sa date).
         for event in events:
@@ -821,8 +821,9 @@ class Watcher:
                 blocked.add(sub.project)
                 continue
             if not self.dry_run and gate_applies:
-                why = creation_gate.refusal(db, project=sub.project,
-                                            cfg=self.cfg, now=now)
+                # #9792 : la veille ne lit que la garde de chute ; un hold de
+                # découpage ne suspend pas la conversion des demandes externes.
+                why = creation_gate.refusal(db, cfg=self.cfg, now=now)
                 if why:
                     blocked.add(sub.project)
                     if key not in self._gated:
