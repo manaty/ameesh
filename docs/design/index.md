@@ -12,5 +12,6 @@
 * [Durable host handoffs](../HOST-HANDOFFS.md) - Planner, lot-boundary fence, journal, simulated adapter contract and recovery (L232a).
 * [Native Process workflow registry](process-workflow-registry.md) - Revision/stage registry, idempotent transactional receipts and the verifier seam (tranche B of #1915).
 * [Statistical estimation engine](estimation-engine.md) - Pure engine for effort, delay and cost at p50/p80, grouped by project/type/size/profile with an explainable fallback ladder and the `ameesh-estimate/1` contract (increment 1 of #7034); similar lots by text, rework cost of superseded/split lots and abandonment rate by profile (#9772).
+* [`ameesh work estimate`](estimation-command.md) - Read-only command for one lot's effort, delay and cost at p50/p80, with the data adapter (observations from delivered lots), `--assignee`, `--explain` and `--json` (increment 4 of #7034, #9773).
 * [Explorations](explorations/index.md) - Ideas off the roadmap: problems, intuitions and open questions, with no delivery commitment.
 * [Pilot: the resident agent](../PILOT-RESIDENT-AGENT.md) - Measurement plan of L76: memory, cost over a day, cache on spaced turns, bounded liveness probe, rollback (T3, #285).

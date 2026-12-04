@@ -5349,7 +5349,9 @@
     "session_total",
     "spent_between",
     "unpriced",
-    "work_item_of_turn"
+    "work_item_of_turn",
+    "work_item_lines",
+    "last_profile"
    ],
    "turn_resources": [
     "record_usage",
@@ -5451,6 +5453,7 @@
     "mark_started",
     "measure",
     "measure_candidates",
+    "measures",
     "migration_holder",
     "migration_landed_holder",
     "landed_slot",

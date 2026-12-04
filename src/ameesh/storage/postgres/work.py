@@ -4211,12 +4211,18 @@ class WorkItems(interface.WorkItems):
         """Les lots livrés (jalon `merged` ou `delivered`, #988), les plus
         récents d'abord : début mesuré, fin (fusion ou livraison), estimation en
         vigueur au début (sinon la première posée après, `late`), nombre
-        d'estimations posées."""
+        d'estimations posées.
+
+        #9773 : `created_ts` (la demande, origine du délai total) et
+        `delivered_ts` (le jalon `delivered`, quand il existe après la fusion ;
+        None quand la fusion EST la livraison, comme sur ameesh staging)."""
         sql = (
             "SELECT w.id, w.type, w.app, w.workstream, w.title, w.state, w.assignee,"
             "       w.change_size,"
+            "       extract(epoch from w.created_at)::float8 AS created_ts,"
             "       extract(epoch from w.started_at)::float8 AS started_ts,"
             "       extract(epoch from fus.at)::float8 AS merged_ts,"
+            "       extract(epoch from fdel.at)::float8 AS delivered_ts,"
             "       coalesce(b.minutes, f.minutes, w.estimate_minutes) AS estimate_minutes,"
             "       coalesce(b.estimated_by, f.estimated_by, w.estimate_by) AS estimate_by,"
             "       coalesce(b.source, f.source, w.estimate_source) AS estimate_source,"
@@ -4235,6 +4241,12 @@ class WorkItems(interface.WorkItems):
             "                   AND (m.kind <> 'merged' OR "
             + _effective_merged("m") + ")) fus"
             "    ON fus.at IS NOT NULL"
+            # #9773 : le jalon de livraison hors cible, pour l'étape `delivery`
+            # du délai (0 quand la fusion est la livraison : pas de jalon, ou
+            # le même instant que `fus`).
+            "  LEFT JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
+            "                 WHERE m.work_item_id = w.id"
+            "                   AND m.kind = 'delivered') fdel ON true"
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e"
             "                      WHERE e.work_item_id = w.id AND w.started_at IS NOT NULL"
@@ -4293,6 +4305,11 @@ class WorkItems(interface.WorkItems):
 
     def measure(self, item_id):
         return self._dev.measure(item_id)
+
+    def measures(self, item_ids):
+        """#9773 : les mesures de ces lots en une lecture (phases, source),
+        pour le corpus du moteur d'estimation."""
+        return self._dev.measures(item_ids=item_ids)
 
     def turn_spans(self, item_id) -> list[dict]:
         """#796 : les tours attribués au lot (grand livre, 0423), dans l'ordre
