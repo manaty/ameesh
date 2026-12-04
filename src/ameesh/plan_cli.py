@@ -204,7 +204,7 @@ def add_parsers(work_sub, func) -> None:
     p_plan.add_argument("--executor", metavar="NAME",
                         help="#6043: with --project, the lots reserved to this external "
                              "executor count as ready for it")
-    p_plan.add_argument("--capacity-plan", metavar="JSON", help="forecast a capacity/graph snapshot (#4201)")
+    p_plan.add_argument("--capacity-plan", metavar="JSON", help="forecast a capacity/graph snapshot: p50/p80, human calendars, budget, milestones (#4201, #9791)")
     p_plan.add_argument("--previous-plan", metavar="JSON", help="previous capacity forecast; report moved lots")
     p_plan.add_argument("--start", dest="debut", default=None,
                         help="planned start: YYYY-MM-DD, tomorrow, monday...; - clears")
@@ -432,7 +432,7 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         canons = canon.load_configured(cfg) if project and cfg is not None else None
         try:
             out = capacity_plan.run_file(capacity_path, previous_path=args.previous_plan,
-                                         db=db, project=project, canons=canons)
+                                         db=db, project=project, canons=canons, cfg=cfg)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise work.WorkError("invalid capacity plan: %s" % exc) from exc
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -453,7 +453,15 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         else:
             print("%s: %s" % (project, out["phase"]))
             if saved:
-                print("capacity forecast: %s" % saved["forecast"]["end"])
+                forecast = saved["forecast"]
+                print("capacity forecast: p50 %s · p80 %s" % (
+                    forecast.get("end"), forecast.get("p80_end") or forecast.get("end")))
+                for milestone in forecast.get("milestones", []):
+                    p50 = (milestone.get("p50") or {}).get("date") or "—"
+                    p80 = (milestone.get("p80") or {}).get("date") or "—"
+                    print("  milestone %s: p50 %s · p80 %s%s" % (
+                        milestone.get("id"), p50, p80,
+                        " (reference table missing)" if forecast.get("reference", {}).get("published") is False else ""))
             projected = {r["id"]: r for r in saved["forecast"]["lots"]} if saved else {}
             for row in out["lots"]:
                 dates = " · ".join("%s %s" % (label, row[key]) for label, key in
