@@ -174,6 +174,7 @@ from ameesh import work_lifecycle as lifecycle
 from .attach_grants import AttachGrants
 from .conversations import Conversations
 from .conversation_moves import ConversationMoves
+from .human_effort import HumanEffort
 from .external_executors import SYSTEM_PREFIX, ExternalExecutors
 from .provenance import Provenance
 from .work_dependencies import WorkDependencies
@@ -7875,6 +7876,7 @@ class Storage(abc.ABC):
     work_footprints: WorkFootprints
     provenance: Provenance
     attach_grants: AttachGrants
+    human_effort: HumanEffort
     migration_reservations: MigrationReservations
     lot_sessions: LotSessions
     packages: WorkPackages

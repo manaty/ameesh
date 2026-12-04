@@ -214,7 +214,8 @@ deterministically. This is the material for the reference table v2 (#9774).
 A `human:<id>` profile makes an observation and an estimate person-identifiable.
 The engine is an internal calculation; it does not enforce visibility or
 retention. The calling layer must apply the visibility rules (the person and
-the project owner only) and the 12-month sliding retention decided by the owner;
+the project owner only) and the 12-month sliding retention decided by the owner
+(both implemented for human effort in [human-effort.md](human-effort.md), #9777);
 agent profiles remain visible to the whole team. The engine never ranks people
 and exposes no name beyond the profile key it was given.
 

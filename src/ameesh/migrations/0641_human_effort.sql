@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- 0641_human_effort — #9777 (manaty/ameesh#7034 §1, §8, §11).
+--
+-- L'effort d'un humain est déduit de ses traces (journal des lots, courrier
+-- rattaché à un lot), jamais saisi : `human_effort` en garde le détail par
+-- personne, lot et jour (UTC). C'est une donnée personnelle :
+--
+-- * lue seulement par la personne et par le responsable du projet du lot
+--   (`ameesh.human_effort.profile`), jamais pour classer ;
+-- * gardée 12 mois glissants ; au-delà, chaque ligne est versée dans
+--   `human_effort_aggregates` (équipe × type × mois, SANS le nom ni le lot)
+--   puis effacée, dans la même instruction (`HumanEffort.purge`).
+--
+-- `bounded` dit si la durée a été bornée par le calendrier de la personne
+-- (#7029) ; faux tant que ce calendrier n'existe pas (signalé à la lecture).
+--
+-- Additif : deux tables neuves, aucun backfill, rien d'existant modifié.
+
+create table if not exists human_effort (
+    person       text not null check (person ~ '^human:[^?[:space:]]+$'
+                                      and length(person) <= 200),
+    work_item_id bigint not null check (work_item_id > 0),
+    day          date not null,
+    project      text not null default '' check (length(project) <= 200),
+    team         text not null default '' check (length(team) <= 200),
+    lot_type     text not null default '' check (length(lot_type) <= 64),
+    minutes      numeric(10, 1) not null check (minutes >= 0),
+    traces       integer not null check (traces > 0),
+    bounded      boolean not null default false,
+    computed_at  timestamptz not null default now(),
+    primary key (person, work_item_id, day)
+);
+
+create index if not exists human_effort_day_idx on human_effort (day);
+
+comment on table human_effort is
+  '#9777 : effort humain déduit des traces, par personne, lot et jour ; visible de la personne et du responsable du projet seulement ; 12 mois glissants puis agrégé sans le nom et effacé.';
+comment on column human_effort.bounded is
+  '#9777 : vrai si la durée a été bornée par le calendrier de la personne (#7029)';
+
+create table if not exists human_effort_aggregates (
+    team      text not null,
+    lot_type  text not null,
+    month     date not null check (month = date_trunc('month', month)::date),
+    minutes   numeric(14, 1) not null check (minutes >= 0),
+    entries   bigint not null check (entries > 0),
+    primary key (team, lot_type, month)
+);
+
+comment on table human_effort_aggregates is
+  '#9777 : effort humain au-delà de 12 mois, agrégé par équipe, type et mois, sans le nom ni le lot.';

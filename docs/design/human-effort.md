@@ -1,0 +1,111 @@
+# Human effort from traces (`ameesh-human-effort/1`)
+
+Increment 1 of the estimation module, part 8/8 ([#7034](https://github.com/manaty/ameesh/issues/7034),
+lot #9777, issue [#7080](https://github.com/manaty/ameesh/issues/7080)). The
+specification is the owner-validated comment
+[#7034](https://github.com/manaty/ameesh/issues/7034#issuecomment-7407479695)
+(§1 effort, §2 one profile per person, §8 privacy, §11 retention).
+
+Module: `ameesh.human_effort`; storage: `storage.human_effort` (migration
+`0641_human_effort.sql`); command: `ameesh effort`.
+
+## Effort deduced from traces
+
+Nobody enters time. A person's effort on a lot is deduced from the traces
+they leave on it:
+
+| Source | Table | Read today |
+|---|---|---|
+| lot journal (notes, gestures, transitions) | `work_item_events`, `actor = human:<id>` | yes |
+| mail tied to a lot (messages, decision answers) | `agent_mailbox`, `sender = human:<id>`, numeric `work_item_id` | yes |
+| commits | no authorship table yet | no, reported in `sources.missing` |
+| sessions (attach, chat) | no lot link yet | no, reported in `sources.missing` |
+
+Only well-formed `human:<id>` identities count; `human:?`, bare names and
+agents are ignored. A trace whose lot, person or time is unreadable is
+skipped and counted, never guessed.
+
+The traces of one person, in time order, form **sessions**: a gap of more
+than `GAP_S` (30 min) starts a new session. The time between two traces of a
+session goes to the lot of the later trace; the first trace of a session
+counts `LEAD_S` (10 min, the time to write it). People never share a
+session. Effort is stored per person × lot × UTC day (the day of the trace
+that closes the interval).
+
+**Calendar.** When a calendar is available (#7029: timezone, working hours,
+part time, absences), each interval is bounded by
+`calendar.working_seconds(person, start, end)` (clamped to the real
+interval). #7029 does not exist yet: durations are **not bounded**, every
+row says so (`bounded = false`) and the profile reports it in
+`calendar.note`.
+
+The runner recomputes yesterday and today once an hour
+(`Runner.human_effort_once`, own connection, never in dry-run or mediated
+mode); `ameesh effort collect --days N` recomputes a longer window. A
+recompute replaces the detail of those days; it never writes a day older than
+the retention, so purged detail is never recreated.
+
+## Visibility (§8)
+
+`profile(db, person=, viewer=, responsible_of=, project=)` is the only read of
+the detail, and it returns **one** person:
+
+* the person sees their whole profile (or one project);
+* the responsible of a project (the `responsible` of its canon
+  `Application` card) sees the person's effort **on that project only**, and
+  must name it (`--project`);
+* anyone else is refused (`Refused`, exit 3) **before** any read, so a
+  refusal does not tell whether the person has data.
+
+There is no list of people, no ranking, no comparison: lots and types are
+listed in id/name order. The command takes the viewer from the process uid
+(not `$USER`) and refuses inside an agent session: an agent never reads a
+human's profile. Agent profiles (`model/effort`) are not personal data and
+stay visible to the whole team through the estimation engine.
+
+## Retention (§11)
+
+* Detail per person: **12 months, sliding** (`RETENTION_MONTHS`), on the
+  database clock (UTC day).
+* Beyond: each row is added to `human_effort_aggregates` — team × lot type ×
+  month, minutes and entry count, **without the name or the lot** — and
+  erased, in one statement under the same advisory lock as the recompute.
+* The purge runs with the hourly runner pass (`ameesh effort purge` by
+  hand). A late purge never exposes expired detail: every read filters on the
+  retention cutoff.
+
+`team` is `work_items.team`, else the lot's project.
+
+## Output: `ameesh-human-effort/1`
+
+```json
+{
+  "schema": "ameesh-human-effort/1",
+  "person": "human:anna",
+  "project": "acme",
+  "total_minutes": 30.0,
+  "lots": [{"lot": 12, "project": "acme", "type": "evolution",
+            "minutes": 30.0, "traces": 2,
+            "first_day": "2026-11-03", "last_day": "2026-11-04"}],
+  "types": [{"type": "evolution", "minutes": 30.0, "lots": 1}],
+  "calendar": {"bounded": false, "unbounded_days": 2,
+               "note": "durations not bounded by a calendar (#7029 absent)"},
+  "sources": {"used": ["journal", "mail"], "missing": ["commits", "sessions"]},
+  "retention": {"months": 12, "kept_since": "2025-12-04"}
+}
+```
+
+## Feeding the estimation engine
+
+A `human:<id>` observation for `estimation_engine` takes its
+`effort_minutes` from the person's total on the lot. The adapter (#9773) must
+read it through `profile`, so the estimate of a human profile is only shown to
+the person and the project's responsible.
+
+## Tests
+
+`tests/test_9777_human_effort.py`: sessions, gap, lead, calendar bound, days,
+skipped traces; collection from journal and mail; visibility (the person,
+the responsible for their project only, a third party refused without a
+read); retention (aggregate without the name, detail erased, no double
+aggregation, no recreation); the hourly runner pass.

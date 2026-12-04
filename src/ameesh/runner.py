@@ -13985,6 +13985,8 @@ class Runner:
         #: L85 : dernière rétention du journal d'événements (monotone), son erreur
         self._events_pruned_at: float | None = None
         self._events_prune_error: str | None = None
+        self._human_effort_at: float | None = None
+        self._human_effort_error: str | None = None
         #: #5217 : purge des empreintes de jetons sandbox (monotone), son erreur
         self._sandbox_token_purge_next: float | None = None
         self._sandbox_token_purge_error: str | None = None
@@ -14986,6 +14988,43 @@ class Runner:
         if gone:
             log_async("event log: %d event(s) past retention deleted" % gone)
         return gone
+    @migrations.writer_tick
+    def human_effort_once(self, now: float | None = None) -> dict | None:
+        """#9777 : au plus une fois par heure, recalcule l'effort humain des
+        derniers jours depuis les traces, puis verse dans l'agrégat anonyme et
+        efface le détail par personne plus vieux que 12 mois. Rien en dry-run
+        ni en exécuteur médié ; une erreur est journalisée une fois, jamais
+        fatale à la passe. Sa propre connexion, comme l'élagage du journal."""
+        from . import human_effort
+
+        now = time.monotonic() if now is None else now
+        last = getattr(self, "_human_effort_at", None)
+        if self.dry_run or getattr(self, "mediated", False) or (
+                last is not None and now - last < EVENTS_PRUNE_EVERY_S):
+            return None
+        self._human_effort_at = now
+        own = None
+        try:
+            db = self.db
+            if getattr(self, "cfg", None) is not None:
+                db = own = db_mod.open_db(self.cfg)
+            done = human_effort.collect(db)
+            done["purged"] = human_effort.purge(db)["deleted"]
+        except (db_mod.DbError, ValueError) as exc:
+            message = "human effort not refreshed (%s)" % exc
+            if message != getattr(self, "_human_effort_error", None):
+                log_async(message)
+            self._human_effort_error = message
+            return None
+        finally:
+            if own is not None:
+                own.close()
+        self._human_effort_error = None
+        if done["purged"]:
+            log_async("human effort: %d detail row(s) past 12 months aggregated"
+                      " without the name and erased" % done["purged"])
+        return done
+
     def report_liveness(self) -> None:
         """#508 : une passe vivante, même sans bail ni admission ; au plus
         une requête par intervalle, indépendamment des réveils de courrier."""
@@ -15337,6 +15376,7 @@ class Runner:
                 log("lease expired: %s (owner %s)"
                     % (row["name"], row.get("lease_owner")))
         self.prune_events_once()   # L85 : après la moisson des baux, bornée
+        self.human_effort_once()   # #9777 : recalcul récent, conservation 12 mois
         finished = []
         with self.lock:
             for name, worker in list(self.workers.items()):

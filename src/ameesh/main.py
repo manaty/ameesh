@@ -579,6 +579,10 @@ def _dispatch(argv: list[str] | None) -> int:
         # L84: read API, local mode
         from . import serve
         return serve.main(rest)
+    if command == "effort":
+        # #9777: human effort deduced from traces (private, 12 months)
+        from . import human_effort
+        return human_effort.main(rest)
     if command == "events":
         # L85: the event log of `GET /api/v1/events`
         from . import events
