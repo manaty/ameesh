@@ -146,22 +146,27 @@ def _drain_refused(db, footprints, listing, controls):
     """#9694: the idle burst hosts `ameesh host drain` would refuse.
 
     The drain replays `release_check` (#8384) and refuses a host while an
-    agent placed there has an open lot. The open lots are read only when a
-    burst host reads idle (rare); an unreadable list keeps the alert."""
+    agent placed there has an open lot that still owes it a gesture. #9797:
+    the same `due` map as the drain (`author_due_lots`, #9696), so that a
+    host whose lots only wait for others (`validated`, a review) is alerted
+    as the drain accepts it. The open lots are read only when a burst host
+    reads idle (rare); an unreadable list keeps the alert."""
     idle = [host for host, fp in footprints.items()
             if fp.get('state') == 'idle' and fp.get('capacity') == 'burst']
     if not idle:
         return {}
     from . import host_release
+    store = storage.of(db)
     try:
-        lots = storage.of(db).operations.open_lots_activity(None)
+        lots = store.operations.open_lots_activity(None)
     except Exception:
         return {}
     by_host = {row['host']: row for row in controls}
     out = {}
     for host in idle:
         check = host_release.release_check(host, listing, lots,
-                                           controls=by_host, holds={})
+                                           controls=by_host, holds={},
+                                           due=host_release.author_due_lots(store, listing, host))
         if not check['ok']:
             out[host] = [lot['id'] for lot in check['blockers']]
     return out

@@ -9,6 +9,8 @@ prêteur) n'est pas une réserve inoccupée : la libération le refuse. Un lot
 ouvert d'un agent placé (en relecture, en attente) laisse l'hôte « idle »
 mais `ameesh host drain` le refuse (`release_check`, #8384) : aucune
 proposition de vidange tant que ce refus dure, même quand le run est fini.
+#9797 : la passe lit la même file de reprise que la vidange (`due`, #9696) ;
+un hôte aux seuls lots `validated` est alerté, la vidange l'acceptant.
 """
 from __future__ import annotations
 
@@ -88,8 +90,11 @@ class DrainRefusedTest(unittest.TestCase):
     def footprint(self, runs):
         return DeclaredRunTest.footprint(self, runs=runs)
 
-    def pass_(self, runs, lots):
+    def pass_(self, runs, lots, due=None):
         store = mock.MagicMock()
+        # #9797: the resume queue of `dev` (`author_due_lots`); by default
+        # every open lot still owes it a gesture.
+        store.lot_sessions.actionable.return_value = lots if due is None else due
         store.host_lifecycle.listing.return_value = [dict(
             host=self.HOST, mode='available', release_state='busy',
             hook_state='busy', claims_open=True)]
@@ -118,6 +123,24 @@ class DrainRefusedTest(unittest.TestCase):
     def test_un_lot_d_un_autre_hote_ne_refuse_pas(self):
         other = [dict(id=2, state='qa', assignee='ailleurs', title='autre')]
         self.assertEqual(self.pass_(0, other), ['host_idle_reserved'])
+
+    def test_hote_aux_seuls_lots_validated_est_alerte(self):
+        # #9797: `host drain` accepts a host whose lots only wait for their
+        # packet (#9696); the alert reads the same `due` map, it speaks.
+        validated = [dict(id=9797, state='validated', assignee='dev', title='paquet')]
+        self.assertEqual(self.pass_(0, validated, due=[]), ['host_idle_reserved'])
+        self.assertEqual(self.pass_(0, validated), [])      # geste dû : refus
+
+    def test_file_de_reprise_illisible_retient(self):
+        # Doubt on the resume queue: every open lot holds, as for the drain.
+        store = mock.MagicMock()
+        store.operations.open_lots_activity.return_value = [
+            dict(id=3, state='validated', assignee='dev', title='paquet')]
+        store.lot_sessions.actionable.side_effect = RuntimeError('db')
+        listing = [dict(name='dev', host=self.HOST, mode='execute')]
+        with mock.patch.object(storage, 'of', return_value=store):
+            self.assertEqual(host_capacity_alerts._drain_refused(
+                'db', {self.HOST: self.footprint(0)}, listing, []), {self.HOST: [3]})
 
     def test_liste_des_lots_illisible_garde_l_alerte(self):
         store = mock.MagicMock()
