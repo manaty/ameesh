@@ -42,7 +42,11 @@ date delegate records `milestone`, `accept-target` and `revise-forecast` with a
 top-level `approval` reference and its active L41 session binding; the event is
 journaled as delegated. The approval names the responsible human, the approval
 instant and the client's external reference. The card is the authority granted
-to that agent; ameesh does not verify the client's external approval.
+to that agent; ameesh does not verify the client's external approval. The SQL
+guard also proves the writer is that agent's enrolled limited login on the
+agent's registered host, not a connection that merely names it, and that the
+L41 binding belongs to that agent and host. Other lifecycle operations remain
+with the responsible human.
 
 ```yaml
 delegates:

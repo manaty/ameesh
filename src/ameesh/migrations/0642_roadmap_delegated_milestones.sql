@@ -39,6 +39,13 @@ DECLARE
     delegated boolean;
     bound boolean;
     allowed boolean;
+    enrolled_agent text;
+    enrolled_host text;
+    registered boolean;
+    latest_milestone jsonb;
+    period jsonb;
+    period_precision text;
+    expected jsonb;
 BEGIN
     IF TG_OP <> 'INSERT' THEN
         RAISE EXCEPTION 'project decision history is append-only';
@@ -147,9 +154,24 @@ BEGIN
         RAISE EXCEPTION 'delegated project decision requires an authorized agent delegate'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
+    -- The writer is the enrolled login of that agent on its host, never a
+    -- connection that merely names it (#9802, review B1). session_user, not
+    -- current_user, so SET ROLE cannot borrow another enrollment.
+    EXECUTE format('SELECT l.agent, l.host FROM %I.limited_logins l'
+                   ' WHERE l.rolname = session_user', TG_TABLE_SCHEMA)
+        INTO enrolled_agent, enrolled_host;
+    EXECUTE format('SELECT true FROM %I.agent_registry a'
+                   ' WHERE a.name = $1 AND a.host = $2 AND a.retired_at IS NULL',
+                   TG_TABLE_SCHEMA) INTO registered USING enrolled_agent, enrolled_host;
+    IF enrolled_agent IS NULL OR registered IS NOT TRUE
+       OR agent_name IS DISTINCT FROM enrolled_agent THEN
+        RAISE EXCEPTION 'delegated project decision requires an authorized bound agent'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.session_bindings b'
-                   ' WHERE b.id = $1 AND b.agent = $2 AND b.revoked_at IS NULL)',
-                   TG_TABLE_SCHEMA) INTO bound USING NEW.binding_id, agent_name;
+                   ' WHERE b.id = $1 AND b.agent = $2 AND b.host = $3'
+                   ' AND b.revoked_at IS NULL)',
+                   TG_TABLE_SCHEMA) INTO bound USING NEW.binding_id, agent_name, enrolled_host;
     IF NOT bound THEN
         RAISE EXCEPTION 'delegated project decision requires an active L41 binding'
             USING ERRCODE = 'insufficient_privilege';
@@ -164,11 +186,27 @@ BEGIN
            OR nullif(trim(payload->>'kind'), '') IS NULL
            OR (payload ? 'scope' AND jsonb_typeof(payload->'scope') IS DISTINCT FROM 'string')
            OR NEW.before_value IS DISTINCT FROM '{"milestone": null}'::jsonb
+           OR NEW.after_value - 'milestone' <> '{}'::jsonb
+           OR (NEW.after_value->'milestone')
+              - 'id' - 'title' - 'kind' - 'scope' - 'initial_target' - 'forecast' - 'actual'
+              <> '{}'::jsonb
            OR jsonb_typeof(NEW.after_value->'milestone') IS DISTINCT FROM 'object'
            OR NEW.after_value->'milestone'->>'id' IS DISTINCT FROM payload->>'id'
            OR NEW.after_value->'milestone'->>'title' IS DISTINCT FROM payload->>'title'
-           OR NEW.after_value->'milestone'->>'kind' IS DISTINCT FROM payload->>'kind' THEN
+           OR NEW.after_value->'milestone'->>'kind' IS DISTINCT FROM payload->>'kind'
+           OR NEW.after_value->'milestone'->'scope'
+              IS DISTINCT FROM coalesce(payload->'scope', 'null'::jsonb)
+           OR NEW.after_value->'milestone'->'initial_target' IS DISTINCT FROM 'null'::jsonb
+           OR NEW.after_value->'milestone'->'forecast' IS DISTINCT FROM 'null'::jsonb
+           OR NEW.after_value->'milestone'->'actual' IS DISTINCT FROM 'null'::jsonb THEN
             RAISE EXCEPTION 'invalid delegated milestone';
+        END IF;
+        EXECUTE format($q$SELECT EXISTS (SELECT 1 FROM %I.roadmap_project_events
+            WHERE project_id = $1 AND decision->>'operation' = 'milestone'
+              AND decision->'data'->>'id' = $2)$q$, TG_TABLE_SCHEMA)
+            INTO known_milestone USING NEW.project_id, payload->>'id';
+        IF known_milestone THEN
+            RAISE EXCEPTION 'milestone ID is already defined';
         END IF;
         RETURN NEW;
     END IF;
@@ -176,33 +214,111 @@ BEGIN
        OR jsonb_typeof(payload->'milestone') IS DISTINCT FROM 'string'
        OR nullif(trim(payload->>'milestone'), '') IS NULL
        OR (payload ? 'date') = (payload ? 'proposal')
+       OR NEW.before_value - 'milestone' <> '{}'::jsonb
+       OR NEW.after_value - 'milestone' <> '{}'::jsonb
        OR jsonb_typeof(NEW.before_value->'milestone') IS DISTINCT FROM 'object'
        OR jsonb_typeof(NEW.after_value->'milestone') IS DISTINCT FROM 'object'
        OR NEW.before_value->'milestone'->>'id' IS DISTINCT FROM payload->>'milestone'
        OR NEW.after_value->'milestone'->>'id' IS DISTINCT FROM payload->>'milestone' THEN
         RAISE EXCEPTION 'invalid delegated date decision';
     END IF;
+    -- The base is the milestone's actual latest folded state, not a caller's
+    -- claim; the date change may not carry any other state (#9802, review B2).
+    EXECUTE format($q$SELECT after_value->'milestone' FROM %I.roadmap_project_events
+        WHERE project_id = $1 AND after_value ? 'milestone'
+          AND after_value->'milestone'->>'id' = $2
+        ORDER BY version DESC LIMIT 1$q$, TG_TABLE_SCHEMA)
+        INTO latest_milestone USING NEW.project_id, payload->>'milestone';
+    IF latest_milestone IS NULL
+       OR NEW.before_value IS DISTINCT FROM jsonb_build_object('milestone', latest_milestone) THEN
+        RAISE EXCEPTION 'delegated date decision does not match the current milestone';
+    END IF;
+    -- The date decision changes a date and nothing else: the milestone keeps
+    -- exactly its keys (values are pinned by the expected-state comparison).
+    IF (SELECT count(*) FROM jsonb_object_keys(NEW.after_value->'milestone'))
+       IS DISTINCT FROM (SELECT count(*) FROM jsonb_object_keys(latest_milestone))
+       OR EXISTS (SELECT FROM jsonb_object_keys(NEW.after_value->'milestone') k
+                  WHERE NOT latest_milestone ? k) THEN
+        RAISE EXCEPTION 'invalid delegated date decision';
+    END IF;
     IF operation = 'revise-forecast' AND nullif(trim(NEW.decision->>'reason'), '') IS NULL THEN
         RAISE EXCEPTION 'a forecast revision requires a reason';
     END IF;
     IF payload ? 'date' THEN
-        IF jsonb_typeof(payload->'date') IS DISTINCT FROM 'object'
-           OR coalesce(payload->'date'->>'precision', '') NOT IN ('day','month','window','unknown') THEN
-            RAISE EXCEPTION 'invalid delegated date';
-        END IF;
+        period := payload->'date';
     ELSE
         EXECUTE format($q$
-            SELECT EXISTS (SELECT 1 FROM %I.roadmap_project_events e
-                            WHERE e.project_id = $1
-                              AND e.decision->>'operation' = 'propose-target'
-                              AND e.decision_id = $2
-                              AND e.decision->>'revision' = $3
-                              AND e.decision->'data'->>'milestone' = $4)$q$, TG_TABLE_SCHEMA)
-            INTO known_milestone USING NEW.project_id, payload->>'proposal',
+            SELECT e.decision->'data'->'date' FROM %I.roadmap_project_events e
+             WHERE e.project_id = $1
+               AND e.decision->>'operation' = 'propose-target'
+               AND e.decision_id = $2
+               AND e.decision->>'revision' = $3
+               AND e.decision->'data'->>'milestone' = $4
+             ORDER BY e.version DESC LIMIT 1$q$, TG_TABLE_SCHEMA)
+            INTO period USING NEW.project_id, payload->>'proposal',
                  NEW.decision->>'revision', payload->>'milestone';
-        IF NOT known_milestone THEN
+        IF period IS NULL THEN
             RAISE EXCEPTION 'delegated date proposal is unknown';
         END IF;
+    END IF;
+    -- The date itself keeps the closed shape Python accepts (`_period`):
+    -- exact keys per precision, real calendar days, a window in order.
+    IF jsonb_typeof(period) IS DISTINCT FROM 'object'
+       OR jsonb_typeof(period->'precision') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION 'invalid delegated date';
+    END IF;
+    period_precision := period->>'precision';
+    IF period_precision = 'unknown' THEN
+        IF period - 'precision' <> '{}'::jsonb THEN
+            RAISE EXCEPTION 'invalid delegated date';
+        END IF;
+    ELSIF period_precision = 'window' THEN
+        IF period - 'precision' - 'start' - 'end' <> '{}'::jsonb
+           OR jsonb_typeof(period->'start') IS DISTINCT FROM 'string'
+           OR jsonb_typeof(period->'end') IS DISTINCT FROM 'string'
+           OR (period->>'start') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+           OR (period->>'end') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN
+            RAISE EXCEPTION 'invalid delegated date';
+        END IF;
+        IF (period->>'end')::date < (period->>'start')::date THEN
+            RAISE EXCEPTION 'invalid delegated date';
+        END IF;
+    ELSIF period_precision IN ('month', 'day') THEN
+        IF period - 'precision' - 'value' <> '{}'::jsonb
+           OR jsonb_typeof(period->'value') IS DISTINCT FROM 'string' THEN
+            RAISE EXCEPTION 'invalid delegated date';
+        END IF;
+        IF period_precision = 'month' THEN
+            IF (period->>'value') !~ '^[0-9]{4}-[0-9]{2}$'
+               OR ((period->>'value') || '-01')::date IS NULL THEN
+                RAISE EXCEPTION 'invalid delegated date';
+            END IF;
+        ELSE
+            IF (period->>'value') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+               OR (period->>'value')::date IS NULL THEN
+                RAISE EXCEPTION 'invalid delegated date';
+            END IF;
+        END IF;
+    ELSE
+        RAISE EXCEPTION 'invalid delegated date';
+    END IF;
+    expected := NEW.before_value;
+    IF operation = 'accept-target' THEN
+        IF NEW.before_value->'milestone'->'initial_target' IS DISTINCT FROM 'null'::jsonb THEN
+            RAISE EXCEPTION 'initial target already accepted, use revise-forecast';
+        END IF;
+        expected := jsonb_set(expected, '{milestone,initial_target}', period, true);
+        IF NEW.before_value->'milestone'->'forecast' IS DISTINCT FROM 'null'::jsonb THEN
+            expected := jsonb_set(expected, '{milestone,forecast}',
+                                  NEW.before_value->'milestone'->'forecast', true);
+        ELSE
+            expected := jsonb_set(expected, '{milestone,forecast}', period, true);
+        END IF;
+    ELSE
+        expected := jsonb_set(expected, '{milestone,forecast}', period, true);
+    END IF;
+    IF NEW.after_value IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'invalid delegated date decision';
     END IF;
     RETURN NEW;
 END $$;

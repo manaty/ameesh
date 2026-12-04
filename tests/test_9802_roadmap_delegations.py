@@ -2,7 +2,9 @@
 """#9802: bound agent project decisions and lot ↔ milestone membership."""
 from __future__ import annotations
 
+import dataclasses
 import json
+import secrets
 import unittest
 import uuid
 
@@ -128,6 +130,17 @@ class DelegatedAgentDecisionTest(_ProjectFixture, PgTestCase):
         self.assertIsNone(event["binding_id"])
         self.assertNotIn("delegated", event)
 
+    def test_agent_date_delegate_cannot_record_owner_only_operations(self):
+        for operation in ("abandon", "deliver", "designate", "target-version"):
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(lifecycle.LifecycleError,
+                                            "requires the project's responsible human"):
+                    self.apply(operation, {}, approval=None, binding=False)
+                with self.assertRaisesRegex(lifecycle.LifecycleError,
+                                            "approval reference"):
+                    self.apply(operation, {}, approval=APPROVAL)
+        self.assertEqual(self.view()["version"], 0)
+
     def test_replay_returns_the_original_delegated_receipt(self):
         data = {"id": "phase-1", "title": "Phase 1", "kind": "phase"}
         first = self.apply("milestone", data, decision_id="same", version=0)
@@ -139,28 +152,45 @@ class DelegatedAgentDecisionTest(_ProjectFixture, PgTestCase):
 
 
 class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
-    """The non-owner guard checks delegation, approval, binding and event shape."""
+    """The non-owner guard checks enrollment, delegation, approval, binding and event shape."""
 
     def setUp(self):
         super().setUp()
-        self.role = "t_9802_" + uuid.uuid4().hex[:10]
-        self.role_quoted = database.quote_ident(self.role)
-        schema = database.quote_ident(self.schema)
-        self.db.execute("CREATE ROLE " + self.role_quoted)
-        self.addCleanup(self.db.execute, "DROP ROLE IF EXISTS " + self.role_quoted)
-        self.addCleanup(self.db.execute, "DROP OWNED BY " + self.role_quoted + " CASCADE")
-        self.db.execute("GRANT USAGE ON SCHEMA %s TO %s" % (schema, self.role_quoted))
-        self.db.execute("GRANT SELECT, UPDATE(id) ON roadmap_projects TO %s"
-                        % self.role_quoted)
-        self.db.execute("GRANT SELECT ON session_bindings, agent_registry,"
-                        " roadmap_project_events TO %s" % self.role_quoted)
-        self.db.execute("GRANT INSERT ON roadmap_project_events TO %s" % self.role_quoted)
+        from .test_6881_bureau_role_limite import _dsn_for
+        self._dsn_for = _dsn_for
+        self.schema_quoted = database.quote_ident(self.schema)
+        self.limited = self._login("p9802")
+        self.other = self._login("p9802-other")
+        self.unenrolled = self._login(None)
 
-    def raw(self, decision, before, after, *, binding=None, version=None):
+    def _login(self, agent):
+        """A real limited login, enrolled for `agent` when it is not None."""
+        role = "t_9802_" + uuid.uuid4().hex[:10]
+        quoted = database.quote_ident(role)
+        password = secrets.token_hex(16)
+        self.db.execute(f"CREATE ROLE {quoted} LOGIN PASSWORD '{password}'")
+        self.addCleanup(self.db.execute, f"DROP ROLE IF EXISTS {quoted}")
+        self.addCleanup(self.db.execute, f"DROP OWNED BY {quoted} CASCADE")
+        if agent is not None:
+            self.db.execute("INSERT INTO limited_logins(rolname, agent, host) VALUES (%s,%s,%s)",
+                            (role, agent, self.cfg.host))
+            self.addCleanup(self.db.execute,
+                            "DELETE FROM limited_logins WHERE rolname=%s", (role,))
+        self.db.execute(f"GRANT USAGE ON SCHEMA {self.schema_quoted} TO {quoted}")
+        self.db.execute(f"GRANT SELECT, UPDATE(id) ON roadmap_projects TO {quoted}")
+        self.db.execute(f"GRANT SELECT ON session_bindings, agent_registry, limited_logins,"
+                        f" roadmap_project_events, schema_migrations,"
+                        f" schema_non_additive_migrations TO {quoted}")
+        self.db.execute(f"GRANT INSERT ON roadmap_project_events TO {quoted}")
+        connection = database.connect(dataclasses.replace(
+            self.cfg, dsn=self._dsn_for(role, password)))
+        self.addCleanup(connection.close)
+        return connection
+
+    def raw(self, decision, before, after, *, binding=None, version=None, db=None):
         version = (lifecycle.read(self.db, self.project)["version"] + 1
                    if version is None else version)
-        with self.db.transaction() as tx:
-            tx.execute("SET LOCAL ROLE " + self.role_quoted)
+        with (db or self.limited).transaction() as tx:
             return lifecycle_store.append(
                 tx, self.project, version, "raw-" + uuid.uuid4().hex, decision,
                 before, after, binding_id=binding)
@@ -217,6 +247,81 @@ class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
                     "accept-target", {"milestone": "other", "date": DATE}, version=2))):
             with self.subTest(label=label), self.assertRaises(database.DbError):
                 self.raw(broken, before, after, binding=self.binding)
+        malformed = {"precision": "day", "value": "2027-01-02", "note": "x"}
+        current = self.view()["milestones"][0]
+        malformed_after = {"milestone": dict(current, initial_target=malformed,
+                                             forecast=malformed)}
+        with self.assertRaisesRegex(database.DbError, "invalid delegated date"):
+            self.raw(self.decision("accept-target",
+                                   {"milestone": "phase-1", "date": malformed}, version=2),
+                     {"milestone": current}, malformed_after, binding=self.binding)
+        self.assertEqual(lifecycle.read(self.db, self.project)["version"], 2)
+
+    def test_guard_requires_the_agents_own_enrolled_login(self):
+        data = {"id": "phase-1", "title": "Phase 1", "kind": "phase"}
+        after = {"milestone": {"id": "phase-1", "title": "Phase 1", "kind": "phase",
+                               "scope": None, "initial_target": None, "forecast": None,
+                               "actual": None}}
+        decision = self.decision("milestone", data, version=0)
+        for label, connection in (("other agent", self.other),
+                                  ("unenrolled", self.unenrolled)):
+            with self.subTest(label=label), self.assertRaisesRegex(
+                    database.DbError, "authorized bound agent"):
+                self.raw(decision, {"milestone": None}, after, binding=self.binding,
+                         db=connection)
+        wrong = self.db.query(
+            "INSERT INTO session_bindings(session_id,harness,host,agent,created_by) "
+            "VALUES ('s9802-away','deepseek','elsewhere','p9802','test') RETURNING id")[0]["id"]
+        self.addCleanup(self.db.execute, "DELETE FROM session_bindings WHERE id=%s", (wrong,))
+        with self.assertRaisesRegex(database.DbError, "active L41 binding"):
+            self.raw(decision, {"milestone": None}, after, binding=wrong)
+        self.assertEqual(lifecycle.read(self.db, self.project)["version"], 0)
+
+    def test_guard_refuses_extra_state_in_a_delegated_milestone(self):
+        data = {"id": "phase-1", "title": "Phase 1", "kind": "phase"}
+        after = {"milestone": {"id": "phase-1", "title": "Phase 1", "kind": "phase",
+                               "scope": None, "initial_target": None, "forecast": None,
+                               "actual": None}}
+        self.raw(self.decision("milestone", data, version=0),
+                 {"milestone": None}, after, binding=self.binding)
+        extra = {"milestone": dict(after["milestone"], state="delivered")}
+        with self.assertRaisesRegex(database.DbError, "invalid delegated milestone"):
+            self.raw(self.decision("milestone", data, version=1),
+                     {"milestone": None}, extra, binding=self.binding)
+        with self.assertRaisesRegex(database.DbError, "already defined"):
+            self.raw(self.decision("milestone", data, version=1),
+                     {"milestone": None}, after, binding=self.binding)
+        self.assertEqual(lifecycle.read(self.db, self.project)["version"], 1)
+
+    def test_guard_refuses_state_and_a_forged_base_in_a_delegated_date(self):
+        self.apply("milestone", {"id": "phase-1", "title": "Phase 1", "kind": "phase"},
+                   actor=self.owner, approval=None, binding=False)
+        milestone = self.view()["milestones"][0]
+        before = {"milestone": milestone}
+        wrong = {"milestone": dict(milestone, initial_target=DATE,
+                                   forecast={"precision": "month", "value": "2028-01"})}
+        with self.assertRaisesRegex(database.DbError, "invalid delegated date decision"):
+            self.raw(self.decision("accept-target", {"milestone": "phase-1", "date": DATE},
+                                   version=1), before, wrong, binding=self.binding)
+        after = {"milestone": dict(milestone, initial_target=DATE, forecast=DATE)}
+        self.raw(self.decision("accept-target", {"milestone": "phase-1", "date": DATE},
+                              version=1), before, after, binding=self.binding)
+        current = self.view()["milestones"][0]
+        base = {"milestone": current}
+        extra = {"milestone": dict(current, state="delivered")}
+        with self.assertRaisesRegex(database.DbError, "invalid delegated date decision"):
+            self.raw(self.decision("accept-target", {"milestone": "phase-1", "date": DATE},
+                                   version=2), base, extra, binding=self.binding)
+        forged = {"milestone": dict(current, forecast={"precision": "month",
+                                                       "value": "2028-01"})}
+        forged_after = {"milestone": dict(forged["milestone"], initial_target=DATE)}
+        with self.assertRaisesRegex(database.DbError, "does not match the current milestone"):
+            self.raw(self.decision("accept-target", {"milestone": "phase-1", "date": DATE},
+                                   version=2), forged, forged_after, binding=self.binding)
+        with self.assertRaisesRegex(database.DbError, "initial target already accepted"):
+            self.raw(self.decision("accept-target", {"milestone": "phase-1", "date": DATE},
+                                   version=2), base,
+                     {"milestone": dict(current, initial_target=DATE)}, binding=self.binding)
         self.assertEqual(lifecycle.read(self.db, self.project)["version"], 2)
 
 

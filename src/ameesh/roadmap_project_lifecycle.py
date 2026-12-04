@@ -387,8 +387,9 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         date_delegate = (
             actor in definition.get("delegates", {}).get("dates", [])
             if human else _agent_delegate(tx, definition, actor))
-        delegated = date_delegate and actor != definition["responsible"]
-        agent_delegated = delegated and not human and operation in DELEGATED_OPERATIONS
+        delegated = (date_delegate and actor != definition["responsible"]
+                     and operation in DELEGATED_OPERATIONS)
+        agent_delegated = delegated and not human
         if agent_delegated:
             if approval is None:
                 raise LifecycleError("an agent date delegate requires an approval reference")
