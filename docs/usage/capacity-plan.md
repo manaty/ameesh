@@ -146,9 +146,15 @@ names the lot. A gate may also carry an inline `calendar` with the same fields.
 `budget.usd_per_hour` bounds the concurrent agent cost. Each run consumes
 `hosts[].cost_usd_hour`, else `budget.slot_cost_usd_hour`, for its whole
 duration; a run that would exceed the sum waits for an overlapping run to end.
-Without a positive per-slot cost the budget is published as `modelled: false`
-with a `budget-unpriced` warning, and it does not delay anything. A single run
-priced above the budget is an error.
+An explicit `cost_usd_hour: 0` marks a deliberately free host. Without any
+per-slot cost the budget is published as `modelled: false` with a
+`budget-unpriced` warning, and it does not delay anything. A *partial* price
+model is refused: a host with no cost while others are priced (and no default
+rate) would otherwise be free under a budget the caller believes enforced. A
+single run priced above the budget is an error. When the budget is modelled
+only through per-host costs, additional capacity for a deadline cannot be
+priced and is not proposed (`deadline.reason` says to set
+`budget.slot_cost_usd_hour`): a new host must never bypass the cap.
 
 A host may publish admission `windows` (same
 `"mon-fri 09:00-17:00 Europe/Paris"` format as `capacity_guard`). Runs start

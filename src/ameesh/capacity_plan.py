@@ -300,8 +300,10 @@ def _budget(snapshot):
 
     `usd_per_hour` is the mesh budget (#L70); `slot_cost_usd_hour` is what one
     concurrent agent costs per hour (a host may override it with
-    `cost_usd_hour`). Without a positive per-slot cost, the budget cannot
-    bound slots: the plan says so instead of inventing a bound.
+    `cost_usd_hour`). Without any per-slot cost, the budget cannot bound slots:
+    the plan says so instead of inventing a bound. A *partial* price model is
+    refused: an unpriced host would otherwise be free, under a budget the
+    caller believes enforced.
     """
     raw = snapshot.get("budget")
     if raw is None and snapshot.get("budget_usd_per_hour") is not None:
@@ -317,11 +319,21 @@ def _budget(snapshot):
     default = raw.get("slot_cost_usd_hour", raw.get("agent_cost_usd_hour"))
     default = number(default, "budget slot_cost_usd_hour", positive=True) \
         if default is not None else 0.0
-    priced = any(host.get("cost_usd_hour") not in (None, 0)
-                 for host in snapshot.get("hosts", []))
+    hosts = snapshot.get("hosts", [])
+    # An explicit cost_usd_hour (including 0 for a deliberately free host)
+    # prices that host; only hosts with no rate and no default are unpriced.
+    missing = [str(host.get("name")) for host in hosts
+               if host.get("cost_usd_hour") is None and default <= 0]
+    priced = any(host.get("cost_usd_hour") is not None for host in hosts)
+    if missing and priced:
+        raise PlanningError(
+            "budget usd_per_hour is configured but host(s) %s have no "
+            "cost_usd_hour and budget.slot_cost_usd_hour is not set: their "
+            "slots cannot be priced" % ", ".join(missing))
+    modelled = default > 0 or priced
     return {"usd_per_hour": limit, "default_slot_cost_usd_hour": default,
-            "modelled": default > 0 or priced,
-            "reason": None if default > 0 or priced else
+            "modelled": modelled,
+            "reason": None if modelled else
             "budget usd_per_hour is configured without a per-slot cost "
             "(budget.slot_cost_usd_hour or hosts[].cost_usd_hour): slots are not bounded"}
 
@@ -975,21 +987,32 @@ def forecast(snapshot, *, previous=None):
                   "required_slots": out["slots"] if cautious <= deadline else None,
                   "additional_slots": 0 if cautious <= deadline else None}
         if not result["met"]:
-            # More slots than unfinished tasks cannot add useful parallelism.
-            for extra in range(1, len(snapshot.get("lots", [])) + 1):
-                candidate = deepcopy(snapshot)
-                names = {h["name"] for h in candidate["hosts"]}
-                name = "additional-capacity"
-                while name in names:
-                    name += "-extra"
-                candidate["hosts"].append({"name": name, "slots": extra})
-                trial = _compute(candidate, "p50")
-                trial_high = _compute(candidate, "p80")
-                if max(trial["end_ts"], trial_high["end_ts"]) <= deadline:
-                    result.update(required_slots=trial["slots"], additional_slots=extra,
-                                  achievable_end_ts=trial["end_ts"])
-                    break
-            if result["required_slots"] is None:
+            # A new host has no per-host cost: it can only be priced by the
+            # default rate. Without one, adding slots would silently bypass
+            # the budget, so the sizing is refused instead of promising it.
+            priced = out.get("budget") or {}
+            if priced.get("modelled") and not priced.get("default_slot_cost_usd_hour"):
+                result["reason"] = (
+                    "additional capacity cannot be priced: set "
+                    "budget.slot_cost_usd_hour (per-host costs do not price a "
+                    "new host, and unpriced slots would bypass the budget)")
+            else:
+                # More slots than unfinished tasks cannot add useful parallelism.
+                for extra in range(1, len(snapshot.get("lots", [])) + 1):
+                    candidate = deepcopy(snapshot)
+                    names = {h["name"] for h in candidate["hosts"]}
+                    name = "additional-capacity"
+                    while name in names:
+                        name += "-extra"
+                    candidate["hosts"].append({"name": name, "slots": extra})
+                    trial = _compute(candidate, "p50")
+                    trial_high = _compute(candidate, "p80")
+                    if max(trial["end_ts"], trial_high["end_ts"]) <= deadline:
+                        result.update(required_slots=trial["slots"],
+                                      additional_slots=extra,
+                                      achievable_end_ts=trial["end_ts"])
+                        break
+            if result["required_slots"] is None and "reason" not in result:
                 result["reason"] = "deadline not reached by adding slots; inspect dependencies, gates, footprints and host pins"
         out["deadline"] = result
     return out

@@ -154,6 +154,46 @@ class BudgetTest(unittest.TestCase):
         with self.assertRaisesRegex(plan.PlanningError, "above the"):
             plan.forecast(data)
 
+    def test_a_partially_priced_budget_is_refused(self):
+        # B (ameesh-cx2): an unpriced host must not be free under a budget.
+        data = snapshot([lot(1)], slots=1,
+                        budget={"usd_per_hour": 2})
+        data["hosts"].append({"name": "priced", "slots": 1,
+                              "cost_usd_hour": 1})
+        with self.assertRaisesRegex(plan.PlanningError, "cannot be priced"):
+            plan.forecast(data)
+
+    def test_an_explicit_zero_cost_host_is_priced(self):
+        data = snapshot([lot(1), lot(2)], slots=2,
+                        budget={"usd_per_hour": 1})
+        data["hosts"][0]["cost_usd_hour"] = 0
+        out = plan.forecast(data)
+        self.assertTrue(out["budget"]["modelled"])
+        self.assertEqual({row["start_ts"] for row in out["lots"]}, {NOW})
+
+    def test_deadline_does_not_add_unpriced_slots(self):
+        # B (ameesh-cx2): extra capacity has no per-host cost; without the
+        # default rate it would bypass the budget, so sizing is refused.
+        data = snapshot([lot(1), lot(2)], slots=1,
+                        budget={"usd_per_hour": 1},
+                        deadline_ts=NOW + 3600)
+        data["hosts"][0]["cost_usd_hour"] = 1
+        out = plan.forecast(data)
+        self.assertFalse(out["deadline"]["met"])
+        self.assertIsNone(out["deadline"]["required_slots"])
+        self.assertIn("slot_cost_usd_hour", out["deadline"]["reason"])
+
+    def test_deadline_sizes_extra_slots_at_the_default_rate(self):
+        data = snapshot([lot(1), lot(2)], slots=1,
+                        budget={"usd_per_hour": 2, "slot_cost_usd_hour": 1},
+                        deadline_ts=NOW + 3600)
+        out = plan.forecast(data)
+        # `met` describes the current capacity; the sizing names what it takes.
+        self.assertFalse(out["deadline"]["met"])
+        self.assertEqual(out["deadline"]["additional_slots"], 1)
+        self.assertEqual(out["deadline"]["required_slots"], 2)
+        self.assertEqual(out["deadline"]["achievable_end_ts"], NOW + 3600)
+
 
 class HostHoursTest(unittest.TestCase):
     def test_host_windows_pause_a_run(self):
