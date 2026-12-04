@@ -2,7 +2,7 @@
 """Explicit project links to execution lots and canonical WorkPackages."""
 from __future__ import annotations
 
-from . import agent_names
+from . import agent_names, roadmap_signed
 from .storage.postgres import roadmap_project_links as store
 
 
@@ -30,11 +30,15 @@ def _same_agent(db, recorded, actor):
 
 
 def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
-                expected_revision, expected_version, request_id, binding_id=None):
+                expected_revision, expected_version, request_id, binding_id=None,
+                signed_decision=None):
     """Record one change and return its receipt. Retries return the original receipt.
 
     The caller supplies the bound actor, current canon revision and link_version
     from its read. A request ID is unique within the project's link journal.
+    `verify` turns a proposed attachment into a verified one and requires
+    `signed_decision`: an owner-signed decision whose answered option names
+    the clause `roadmap_signed.link_scope` of that proposal (#9747).
     """
     if action not in ("attach", "detach", "verify") or relation not in ("contribution", "prerequisite"):
         raise LinkError("expected attach/detach/verify and contribution/prerequisite")
@@ -47,6 +51,8 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         actor = actor.removeprefix("agent:")
     if type(expected_version) is not int or expected_version < 0:
         raise LinkError("expected a nonnegative integer link version")
+    if (signed_decision is not None) != (action == "verify"):
+        raise LinkError("a signed decision is required to verify, and only to verify")
     lot_id = package_id = None
     if target_kind == "lot":
         target_id = lot_id = _lot_id(target_id)
@@ -62,10 +68,12 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         previous = store.history(tx, project_id, request_id)
         if previous:
             receipt = previous[0]
-            command = (expected_revision, expected_version + 1, action, relation, target_kind, target_id)
+            command = (expected_revision, expected_version + 1, action, relation, target_kind, target_id,
+                       signed_decision)
             if (not _same_agent(tx, receipt["actor"], actor)
                     or command != tuple(receipt[k] for k in ("revision", "version", "action",
-                                                             "relation", "target_kind", "target_id"))):
+                                                             "relation", "target_kind", "target_id",
+                                                             "signed_decision"))):
                 raise LinkError("request ID already used for a different change")
             return receipt
         if not project["active"] or project["revision"] != expected_revision:
@@ -79,8 +87,6 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             for delegate in delegates))
         if actor != definition.get("responsible") and not delegated:
             raise LinkError("project link requires the responsible or a declared delegate")
-        if action == "verify":
-            raise LinkError("signed project link decisions are not yet supported")
         if not human and (type(binding_id) is not int or binding_id <= 0):
             raise LinkError("project link requires an active L41 session binding")
         if store.version(tx, project_id) != expected_version:
@@ -108,13 +114,21 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             canon = attached[0]
         if action in ("verify", "detach"):
             previous_state = store.latest_state(tx, project_id, relation, lot_id, package_id, canon)
-            if action == "verify" and (not previous_state or previous_state["verification"] != "proposed"):
+            if action == "verify" and (not previous_state or previous_state["action"] != "attach"
+                                       or previous_state["verification"] != "proposed"):
                 raise LinkError("link is not awaiting verification")
+            if action == "verify":
+                try:
+                    roadmap_signed.check(tx, signed_decision,
+                                         roadmap_signed.link_scope(project_id, previous_state))
+                except roadmap_signed.SignedDecisionError as exc:
+                    raise LinkError(str(exc)) from exc
             if action == "detach" and not human and previous_state and previous_state["verification"] == "verified":
                 raise LinkError("agent cannot detach a verified link without a signed decision")
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor,
-                            "verified" if human else "proposed", binding_id)
+                            "verified" if human or action == "verify" else "proposed", binding_id,
+                            signed_decision)
 
 
 def _path(row):
