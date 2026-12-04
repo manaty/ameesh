@@ -264,3 +264,13 @@ class AvatarCanonCheckTest(unittest.TestCase):
     def test_bad_list_and_unknown_mode_refused(self):
         self.assertIn('avatar-tools-invalid', self.check({'tools': None}, 'enforce'))
         self.assertIn('avatar-tools-policy-invalid', self.check({}, 'unknown'))
+
+    def test_empty_or_scalar_avatar_block_is_not_a_full_harness(self):
+        # #9749 (N of the 2/2 review of #9746): `avatars._section` reads an
+        # empty or scalar `avatar:` block as no avatar. Canon validation reads
+        # every card carrying the key, so it must not turn that block into a
+        # full-harness error and fail the turn.
+        for value in (None, False, 'yes', []):
+            with self.subTest(value=value):
+                errors = self.check({'avatar': value}, 'journal')
+                self.assertNotIn('avatar-full-harness-invalid', errors)

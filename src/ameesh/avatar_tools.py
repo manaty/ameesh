@@ -46,9 +46,11 @@ def full_harness(card) -> bool:
         return False
     section = raw.get('avatar')
     if not isinstance(section, Mapping):
-        raise spawn.SpawnToolsError(
-            'avatar-full-harness-invalid',
-            '`avatar` must be an object to declare `full_harness`')
+        # #9749: an empty or scalar `avatar:` block is not an avatar
+        # declaration (`avatars._section` reads it as none); it must not fail
+        # the whole harness nor the canon check that reads every card with an
+        # `avatar` key. Only a mapping can declare `full_harness`.
+        return False
     value = section.get('full_harness', False)
     if value is False:
         return False
