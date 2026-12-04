@@ -151,6 +151,20 @@ class VmProbeRoleTest(PgTestCase):
             env=dict(os.environ, PGOPTIONS=_pgoptions(cls.schema)),
             capture_output=True, text=True, timeout=PSQL_TIMEOUT)
 
+    def audit_public_function_grant(self, signature):
+        # Keep the deliberately unsafe grant in the audit session transaction.
+        # If psql is killed, PostgreSQL rolls it back instead of leaving PUBLIC
+        # access visible to subsequent tests in this database.
+        result = subprocess.run(['psql', '-X', '-w', TEST_DSN, '-q',
+            '-v', 'ON_ERROR_STOP=1', '-v', 'role=' + self.role,
+            '-v', 'writer=' + self.writer],
+            input='BEGIN;\nGRANT EXECUTE ON FUNCTION ' + signature + ' TO PUBLIC;\n'
+                  + "\\i '" + str(SQL / '_contrat-vm-probe.sql') + "'\nROLLBACK;\n",
+            env=dict(os.environ, PGOPTIONS=_pgoptions(self.schema)),
+            capture_output=True, text=True, timeout=PSQL_TIMEOUT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('contract refused', result.stderr)
+
     def role_sql(self, sql):
         return subprocess.run(['psql', '-X', '-w', TEST_DSN, '-Atq',
             '-v', 'ON_ERROR_STOP=1'], input='SET ROLE "' + self.role + '";\n'
@@ -300,11 +314,7 @@ class VmProbeRoleTest(PgTestCase):
 
     def test_definer_public_execution_is_refused(self):
         signature = 'vm_probe_send(text,text,bigint,bigint,text)'
-        self.db.execute('GRANT EXECUTE ON FUNCTION ' + signature + ' TO PUBLIC')
-        try:
-            self.assertNotEqual(self.script('_contrat-vm-probe.sql').returncode, 0)
-        finally:
-            self.db.execute('REVOKE EXECUTE ON FUNCTION ' + signature + ' FROM PUBLIC')
+        self.audit_public_function_grant(signature)
         self.audit()
 
     def admit(self):
@@ -463,13 +473,7 @@ class VmProbeRoleTest(PgTestCase):
     def test_receipt_definer_public_execution_and_body_drift_refused(self):
         signature = 'vm_probe_receipt(text,text,bigint,bigint,text,bigint)'
         definition = self.db.query('SELECT pg_get_functiondef(%s::regprocedure) AS definition', (signature,))[0]['definition']
-        for grant, revoke in (('GRANT EXECUTE ON FUNCTION ' + signature + ' TO PUBLIC',
-                               'REVOKE EXECUTE ON FUNCTION ' + signature + ' FROM PUBLIC'),):
-            self.db.execute(grant)
-            try:
-                self.assertNotEqual(self.script('_contrat-vm-probe.sql').returncode, 0)
-            finally:
-                self.db.execute(revoke)
+        self.audit_public_function_grant(signature)
         self.db.execute(definition.replace('RETURN QUERY', 'PERFORM 1; RETURN QUERY'))
         try:
             self.assertNotEqual(self.script('_contrat-vm-probe.sql').returncode, 0)
