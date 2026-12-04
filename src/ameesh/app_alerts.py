@@ -34,9 +34,9 @@ unknown application, an undeclared type or route, a recipient that is not a
 flowing.
 
 #9789 (manaty/ameesh#7042): a raise tells whether a live deliverer exists (a
-`notify_liveness` beat fresh within `notify_gap.ALIVE_S`, for the human of
-`--to`, any human for a route) and `--require-live` refuses before any write
-without one. The row keeps what the raise read in the canon (the route's
+`notify_liveness` beat fresh within `notify_gap.ALIVE_S`: for the human of
+`--to`, for one of the route's channels for `--route`) and `--require-live`
+refuses before any write without one. The row keeps what the raise read in the canon (the route's
 channels, the human's avatar), so a deliverer without a filesystem canon still
 delivers. The text keeps its line breaks.
 """
@@ -215,14 +215,17 @@ def normalize_text(text, limit: int = TEXT_MAX) -> str:
     return body
 
 
-def deliverer(db, to: str | None = None, *, now: float | None = None) -> dict:
+def deliverer(db, to: str | None = None, *, channels=(),
+              now: float | None = None) -> dict:
     """Is a live `ameesh notify` there to deliver this alert? (#9789)
 
     `live` is True when a `notify_liveness` beat younger than
-    `notify_gap.ALIVE_S` covers `to` (any human for a route: the `alerts`
-    pass beats only while it delivers), False when none does, None when the
-    table cannot be read (nothing is proven either way). `host` and `seen_ts`
-    name the freshest beat; `last_host`/`last_seen_ts` the last one, stale."""
+    `notify_gap.ALIVE_S` covers `to`, or, for a route, one of its `channels`
+    (`notify_gap.beat_channels`: a human's beat proves none of the route's
+    channels exists on that host). False when none does, None when the table
+    cannot be read (nothing is proven either way). `host` and `seen_ts` (and
+    `channel` for a route) name the freshest beat; `last_host`/`last_seen_ts`
+    the last one, stale."""
     import time as _time
     from . import notify_gap, storage
     now = _time.time() if now is None else float(now)
@@ -230,12 +233,16 @@ def deliverer(db, to: str | None = None, *, now: float | None = None) -> dict:
         rows = storage.of(db).notify_liveness.latest()
     except Exception as exc:  # noqa: BLE001 — unreadable is no proof
         return {"live": None, "error": type(exc).__name__}
-    rows = [row for row in rows or ()
-            if to is None or row.get("human") == to]
+    wanted = ({to} if to is not None
+              else {notify_gap.channel_id(name) for name in channels or ()})
+    rows = [row for row in rows or () if row.get("human") in wanted]
     rows.sort(key=lambda row: float(row.get("seen_ts") or 0.0), reverse=True)
     if rows and float(rows[0].get("seen_ts") or 0.0) >= now - notify_gap.ALIVE_S:
-        return {"live": True, "host": rows[0].get("host"),
-                "seen_ts": float(rows[0]["seen_ts"])}
+        out = {"live": True, "host": rows[0].get("host"),
+               "seen_ts": float(rows[0]["seen_ts"])}
+        if to is None:
+            out["channel"] = str(rows[0]["human"])[len(notify_gap.CHANNEL_PREFIX):]
+        return out
     out: dict = {"live": False}
     if rows:
         out.update(last_host=rows[0].get("host"),
@@ -328,16 +335,16 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
                                   "(`alerts.routes` of its card)" % (route, app))
     urgent = declared.urgent if urgent is None else bool(urgent)
     _native(db)
-    live = deliverer(db, to, now=now)
+    channels = list(policy.routes[route]) if route is not None else None
+    live = deliverer(db, to, channels=channels, now=now)
     if require_live and not live.get("live"):
         raise AppAlertRefused(
             "no_live_deliverer",
             "no `ameesh notify` beat fresh within %ds covers %s%s: the alert would "
             "wait undelivered (nothing written)" % (
-                int(_alive_s()), to or "any human",
+                int(_alive_s()), _covered_text(to, route, channels),
                 "" if live.get("live") is False
                 else " (liveness unreadable: %s)" % live.get("error")))
-    channels = list(policy.routes[route]) if route is not None else None
     if to is not None and avatar is None:
         avatar = _canon_avatar(cfg, to)
     avatar = (str(avatar).strip() or None) if to is not None and avatar else None
@@ -362,6 +369,12 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
     row["state"] = "raised" if rows else "open"
     row["deliverer"] = live
     return row
+
+
+def _covered_text(to, route, channels) -> str:
+    if to is not None:
+        return to
+    return "route %s (channels: %s)" % (route, ", ".join(channels or ()))
 
 
 def _alive_s() -> float:
@@ -563,17 +576,18 @@ def main(argv: list) -> int:
     if args.command == "raise" and not live.get("live"):
         # #9789 : la levée est écrite, mais personne ne la livrera tant
         # qu'aucun `ameesh notify` ne bat pour ce destinataire.
-        print("warning: %s" % _no_deliverer_text(live, args.to), file=sys.stderr)
+        print("warning: %s" % _no_deliverer_text(
+            live, args.to, args.route, row.get("route_channels")), file=sys.stderr)
     return 0
 
 
-def _no_deliverer_text(live: dict, to) -> str:
+def _no_deliverer_text(live: dict, to, route=None, channels=None) -> str:
     import time as _time
     if live.get("live") is None:
         return ("deliverer liveness unreadable (%s): delivery not proven"
                 % live.get("error"))
     text = "no live `ameesh notify` covers %s: the alert waits undelivered" % (
-        to or "any human")
+        _covered_text(to, route, channels))
     if live.get("last_host"):
         text += " (last beat from %s on %s)" % (
             live["last_host"], _time.strftime(

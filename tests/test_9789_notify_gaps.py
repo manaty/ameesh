@@ -62,10 +62,34 @@ class LivenessTest(_PgCase):
         self.assertEqual(caught.exception.code, "no_live_deliverer")
         self.assertEqual(app_alerts.listing(self.db, open_only=False), [])
 
-    def test_require_live_route_tout_battement_frais(self):
-        self.beat(human="human:bob")
+    def test_route_un_battement_humain_ne_prouve_pas_son_canal(self):
+        """B cx2 : un livreur qui bat pour alice (desktop) sans canal `team`."""
+        self.beat()
+        with self.assertRaises(app_alerts.AppAlertRefused) as caught:
+            self.raise_(route="triage-team", require_live=True, now=self.now)
+        self.assertEqual(caught.exception.code, "no_live_deliverer")
+        self.assertIn("route triage-team (channels: team)", str(caught.exception))
+        self.assertEqual(app_alerts.listing(self.db, open_only=False), [])
+
+    def test_route_livreur_de_canal_sans_humain(self):
+        """B cx2, cas inverse : le livreur de la route ne joint aucun humain."""
+        ncfg = notify.parse_config({"channels": {"team": {"type": "app"}}})
+        self.assertEqual(notify_gap.beat(self.cfg, self.db, ncfg, now=self.now), 0)
+        notify_gap.beat_channels(self.cfg, self.db, ncfg, now=self.now)
         row = self.raise_(route="triage-team", require_live=True, now=self.now)
-        self.assertEqual(row["state"], "raised")
+        self.assertEqual((row["state"], row["deliverer"]["channel"]), ("raised", "team"))
+
+    def test_la_passe_bat_ses_canaux_hors_des_ecarts(self):
+        self.pass_()
+        beats = {row["human"] for row in storage.of(self.db).notify_liveness.latest()}
+        self.assertTrue({"channel:team", "channel:app", "channel:desktop",
+                         "channel:slack", ALICE} <= beats, beats)
+        # un battement de canal n'est ni un humain couvert ni un notificateur
+        # vivant pour les écarts de décision (#3007)
+        rows = [{"host": "post", "human": "channel:team", "seen_ts": self.now}]
+        self.assertEqual(notify_gap.gaps_for(
+            [{"id": 1, "owner": "human:bob", "created_ts": self.now - 3600}],
+            rows, self.now), [])
 
     def test_liveness_illisible_refuse_avec_require_live(self):
         with mock.patch.object(type(storage.of(self.db).notify_liveness), "latest",

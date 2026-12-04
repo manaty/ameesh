@@ -54,6 +54,9 @@ GAP_TYPE = "notify_undeliverable"
 #: A notifier silent this long no longer covers its humans. The service loops
 #: every 30 s by default: ten minutes is twenty missed passes, not a restart.
 ALIVE_S = 600.0
+#: #9789 : préfixe des battements de canal (`channel:<nom>`) dans
+#: `notify_liveness.human` ; jamais un humain, ignoré par les écarts.
+CHANNEL_PREFIX = "channel:"
 #: schéma des alertes (le même que `exploitation.ALERT_SCHEMA`, sans cycle).
 ALERT_SCHEMA = "ameesh-alert/1"
 
@@ -112,6 +115,8 @@ def gaps_for(pending, rows, now: float, *, alive_s: float = ALIVE_S) -> list[dic
     `rows` : tout l'instantané `notify_liveness` (`host`, `human`, `seen_ts`),
     périmés compris. Table vide : aucun constat (rien n'a jamais été prouvé).
     """
+    rows = [row for row in rows or ()
+            if not str(row.get("human") or "").startswith(CHANNEL_PREFIX)]
     if not rows:
         return []
     now = float(now)
@@ -233,6 +238,27 @@ def beat(cfg, db, ncfg, now: float | None = None) -> int:
         return 0
     host = str(getattr(cfg, "host", "") or "?")
     return storage.of(db).notify_liveness.beat(host, covered, now=now)
+
+
+def channel_id(name: str) -> str:
+    return CHANNEL_PREFIX + str(name)
+
+
+def beat_channels(cfg, db, ncfg, now: float | None = None) -> int:
+    """#9789 : le battement des canaux que CE livreur sait pousser.
+
+    Une route d'application nomme des canaux de l'hôte qui livre, pas un
+    humain : le battement d'un humain ne prouve pas qu'un de ses canaux
+    existe ici, et un livreur de route peut ne joindre aucun humain. Les
+    canaux déclarés (`notify.channels`) et ceux qui existent sans déclaration
+    (`notify.IMPLICIT_CHANNELS`) battent sous `channel:<nom>`, à part du
+    battement des humains (`beat`), que les écarts et la délégation lisent."""
+    from . import notify, storage
+    now = time.time() if now is None else float(now)
+    names = sorted(set(ncfg.channels or {}) | set(notify.IMPLICIT_CHANNELS))
+    host = str(getattr(cfg, "host", "") or "?")
+    return storage.of(db).notify_liveness.beat(
+        host, [channel_id(name) for name in names], now=now)
 
 
 def brief_body(text: str, previous_ts, since, now: float) -> str:

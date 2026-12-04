@@ -752,6 +752,11 @@ def check_url(url: str, what: str) -> str:
                             % what)
 
 
+#: canaux qui existent sans déclaration dans `notify.channels` (comme dans
+#: `notify.routes`) ; #9789 : battus comme les canaux déclarés.
+IMPLICIT_CHANNELS = ("desktop", "slack", "app")
+
+
 def _channel(name: str, raw) -> Channel:
     if raw is None:
         raw = {}
@@ -3003,7 +3008,7 @@ class Notifier:
         route d'application les nomme seule (#8344 B3) : la levée, les
         reprises et la résolution les retrouvent ici."""
         channel = self.ncfg.channels.get(name)
-        if channel is None and name in ("desktop", "slack", "app"):
+        if channel is None and name in IMPLICIT_CHANNELS:
             channel = _channel(name, {})
         return channel
 
@@ -3085,6 +3090,13 @@ class Notifier:
                 notify_gap.beat(self.cfg, db, self.ncfg, now=now)
             except Exception as exc:  # noqa: BLE001 — un battement ne fait pas le passage
                 self.log("[%s] heartbeat not recorded (%s)"
+                         % (notify_gap.GAP_TYPE, exc))
+            try:
+                # #9789 : les canaux que CE livreur sait pousser, pour qu'une
+                # levée sur une route d'application prouve sa livraison.
+                notify_gap.beat_channels(self.cfg, db, self.ncfg, now=now)
+            except Exception as exc:  # noqa: BLE001
+                self.log("[%s] channel heartbeat not recorded (%s)"
                          % (notify_gap.GAP_TYPE, exc))
         if db is not None and not self.dry_run:
             try:
