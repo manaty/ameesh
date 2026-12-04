@@ -227,10 +227,13 @@ members:
   (`AMEESH_CANON=<home>/ameesh`). When that folder has no `federation.yaml` of
   its own, ameesh reads the repository root manifest **at the same commit**,
   provided its `extensions.ameesh.scope` covers the folder (information
-  `federation-root-inherited`). Modules, roles and review policies then match
-  those of the whole canon. The canon identity and card references stay those
-  of the folder. A canon that has no manifest at all never removes applied
-  project modules on `canon sync`.
+  `federation-root-inherited`), at the revision the whole canon reads (the
+  root member's `ref`). Modules, roles and review policies then match those of
+  the whole canon. The canon identity and card references stay those of the
+  folder. If the folder is only part of the canon (the scope has other
+  folders, or the manifest has other members), `canon sync` from it writes no
+  project module, and neither does a canon with no manifest at all: the whole
+  canon's writer applies them.
 
 ### Module activation
 

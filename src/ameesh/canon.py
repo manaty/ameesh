@@ -1758,6 +1758,10 @@ class Canon:
     #: (`federation.yaml@<commit>`), hérité par ce sous-arbre qu'il délimite
     #: (`extensions.ameesh.scope`) ; vide si le canon porte le sien ou aucun
     federation_root: str = ""
+    #: #9788 : ce sous-arbre n'est qu'une part du canon que décrit le manifeste
+    #: hérité (autre dossier du périmètre, autre membre) : `modules.sync` n'y
+    #: écrit rien, l'écrivain du canon entier fait foi
+    federation_partial: bool = False
     #: constats de lecture (source, fédération, frontmatter, champs)
     load_findings: list[Finding] = field(default_factory=list)
     #: faux si la racine n'a pas pu être lue : aucune donnée n'est utilisable
@@ -4505,7 +4509,37 @@ class _Loader:
             self._check_repository(root, root_entry)
         inherited = None
         if manifest is None and root.mode == "git" and root.prefix:
-            inherited = self._root_manifest(root)
+            inherited, complete = self._root_manifest(root)
+            root_id = str((inherited or {}).get("root") or "canon")
+            root_entry = next((m for m in (inherited or {}).get("members") or ()
+                               if isinstance(m, dict) and str(m.get("id")) == root_id), None)
+            branch = str((root_entry or {}).get("ref") or "")
+            if (inherited is not None and not explicit and branch
+                    and "%s/%s" % (DEFAULT_REMOTE, branch) != root.rev):
+                # #9788 : la révision que lit le canon entier (branche du
+                # membre racine dans son manifeste), comme ci-dessus
+                rev = "%s/%s" % (DEFAULT_REMOTE, branch)
+                self.canon.rev = rev
+                self.findings[:] = [f for f in self.findings
+                                    if f.code not in ("canon-local-divergence",
+                                                      "canon-worktree-dirty")]
+                root = self._source(root.member, self.root, rev, False)
+                if root is None:
+                    return self.canon
+                raw = self._read_manifest(root)
+                manifest = self._parse_manifest(raw, root.member) if raw is not None else None
+                inherited, complete = (None, False) if raw is not None \
+                    else self._root_manifest(root)
+            if inherited is not None:
+                self.canon.federation_root = "federation.yaml@%s" % root.commit
+                self.canon.federation_partial = not complete
+                self.add("federation-root-inherited", INFO,
+                         "%s has no federation.yaml: the repository root manifest at %s "
+                         "scopes it (extensions.%s.scope) and applies%s"
+                         % (root.prefix, root.commit[:12], SCOPE_KEY,
+                            "" if complete else "; partial view of the canon: canon sync "
+                            "writes no project module"),
+                         member=root.member, path="federation.yaml")
         self.canon.federation = manifest if manifest is not None else inherited
         _identify(self.canon, manifest)   # L42 : avant les fiches (préfixe des références)
         self.canon.sources.append(root)
@@ -4519,36 +4553,36 @@ class _Loader:
             self.findings[:] = [dataclasses.replace(f, untrusted=True) for f in self.findings]
         return self.canon
 
-    def _root_manifest(self, root: Source) -> dict | None:
-        """#9788 (manaty/ameesh#7035) : le `federation.yaml` racine du dépôt,
-        au commit lu, quand il délimite ce sous-arbre (`extensions.ameesh.scope`
-        du bundle racine, ou l'ancienne forme `ameesh: {scope}`) : tous les
-        lecteurs d'un même instantané voient les mêmes modules, rôles et
-        règles. L'identité du canon, ses membres et ses fiches ne changent pas
-        (le sous-arbre est déjà le périmètre). Sinon None, sans constat."""
+    def _root_manifest(self, root: Source) -> tuple[dict | None, bool]:
+        """#9788 (manaty/ameesh#7035) : `(manifeste, complet)` — le
+        `federation.yaml` racine du dépôt, au commit lu, quand il délimite ce
+        sous-arbre (`extensions.ameesh.scope` du bundle racine, ou l'ancienne
+        forme `ameesh: {scope}`) : tous les lecteurs d'un même instantané voient
+        les mêmes modules, rôles et règles. L'identité du canon, ses membres et
+        ses fiches ne changent pas (le sous-arbre est déjà le périmètre).
+        `complet` : le sous-arbre est exactement le périmètre, seul, et le
+        manifeste ne déclare aucun autre membre — le canon entier ne lit alors
+        rien de plus ; sinon la vue est partielle. `(None, False)` sinon."""
         raw = git_read(root.repo, root.commit, "federation.yaml", deadline=self.deadline)
         if raw is None:
-            return None
+            return None, False
         try:
             manifest = load_yaml(raw.decode("utf-8"), use_pyyaml=self.use_pyyaml)
         except (UnicodeDecodeError, YamlError):
-            return None
+            return None, False
         if not isinstance(manifest, dict) or not isinstance(manifest.get("members", []), list):
-            return None
+            return None, False
         ext = manifest.get("extensions")
         ext = ext.get(SCOPE_KEY) if isinstance(ext, dict) else None
         if ext is None:
             ext = manifest.get(SCOPE_KEY)
         scope, problem = parse_scope(ext.get("scope") if isinstance(ext, dict) else None)
         if problem or not scope or not in_scope(root.prefix, scope):
-            return None
-        self.canon.federation_root = "federation.yaml@%s" % root.commit
-        self.add("federation-root-inherited", INFO,
-                 "%s has no federation.yaml: the repository root manifest at %s scopes it "
-                 "(extensions.%s.scope) and applies" % (root.prefix, root.commit[:12],
-                                                        SCOPE_KEY),
-                 member=root.member, path="federation.yaml")
-        return manifest
+            return None, False
+        root_id = str(manifest.get("root") or "canon")
+        others = [m for m in manifest.get("members") or ()
+                  if not (isinstance(m, dict) and str(m.get("id")) == root_id)]
+        return manifest, scope == [root.prefix] and not others
 
     def _workspace(self, manifest: dict, root: Source) -> str:
         """Dossier de travail commun : tel que workspace/<workspace_path>/<bundle> = racine."""
