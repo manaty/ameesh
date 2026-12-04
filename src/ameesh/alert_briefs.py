@@ -1647,11 +1647,19 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
             names = _target_names("pilot", alert, by_name, orchestras, teams,
                                   auditor_names, avatar_names)
         else:
-            names = (_target_names("avatar", alert, by_name, orchestras, teams,
+            # #9755 : le repli du dernier palier ne contourne pas la
+            # joignabilité lue par la passe SLO — un avatar que
+            # `canon_merge_notice._wakeable` écarte (externe, arrêté, en pause)
+            # ne reçoit pas de courrier de fusion par cette porte.
+            waiting = alert.get("waiting") or {}
+            avatar_ok = not (waiting.get("canon")
+                             and waiting.get("avatar_reachable") is False)
+            names = ([] if not avatar_ok else
+                     _target_names("avatar", alert, by_name, orchestras, teams,
+                                   auditor_names, avatar_names))
+            names += _target_names(AUDITOR_ROLES[0], alert, by_name, orchestras, teams,
                                    auditor_names, avatar_names)
-                     + _target_names(AUDITOR_ROLES[0], alert, by_name, orchestras, teams,
-                                     auditor_names, avatar_names))
-            if not names:
+            if not names and avatar_ok:
                 names = list(desk)
         candidates = {name: next_text for name in dict.fromkeys(names)}
         live, more = _split_live(candidates, by_name, closed, covered,
@@ -1670,7 +1678,11 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
     # Plus aucun agent au registre ne peut lire : route humaine (fil de
     # l'avatar), en nommant les absents. Sans avatar, rien n'est inventé — le
     # passage suivant réessaiera (l'alerte reste dans `ameesh alerts`).
-    fallback = _fallback_avatar(by_name, _slo_breach(alert, level=3, desk=label), desk)
+    waiting = alert.get("waiting") or {}
+    avatar_ok = not (waiting.get("canon")
+                     and waiting.get("avatar_reachable") is False)
+    fallback = ({} if not avatar_ok else
+                _fallback_avatar(by_name, _slo_breach(alert, level=3, desk=label), desk))
     live, more = _split_live(fallback, by_name, closed, covered, respect_pause=True)
     dead.update(more)
     if live:
