@@ -973,13 +973,16 @@ class ActivationTest(_ActivationFixture, PgTestCase):
         self.assertEqual(out["missing"], 1)
 
     def test_a_freeze_family_different_from_the_commit_turn_excludes_both(self):
-        """#2755 / #2721 N, #3584 : deux familles prouvées sont toutes exclues.
+        """#2755 / #2721 N, #3584 ; #9758 : les preuves du delta, pas l'historique.
 
-        Le commit précède le tour de gel : codex et deepseek sont deux preuves
-        historiques distinctes, pas une divergence avec le registre courant.
-        #3584 : cet ensemble n'est ni inconnu ni ambigu — chacune de ses
-        familles est exclue, et la désignation partielle (#3596) pourvoit le
-        siège claude disponible en attendant l'autre famille.
+        Le commit précède le tour de gel : le tour du commit prouve codex, le
+        tour de gel deepseek. #9758/#243142 : la famille du tour de gel n'est
+        pas une preuve de commit du delta ; elle reste lue sur l'auteur (la
+        lecture porte les deux familles, avec `proof: turn-journal`) mais ne
+        ferme que le delta réellement écrit. Seule codex est donc interdite ;
+        le nom de l'auteur reste exclu, et la désignation partielle (#3596)
+        pourvoit le siège claude disponible en attendant une famille
+        indépendante disponible.
         """
         self.four_families()
         self.repo.git("checkout", "-q", "-B", "rotation", self.base)
@@ -1003,7 +1006,10 @@ class ActivationTest(_ActivationFixture, PgTestCase):
             self.db, "author", float(self.repo.git("log", "-1", "--format=%ct", head)),
             ("claude", "codex", "deepseek")), "codex")
         self.assertEqual(out["state"], rd.WAITING, out)
-        self.assertIn("forbidden author families: codex, deepseek", out["why"])
+        # #9758 : seule la famille prouvée par le commit du delta ferme le
+        # delta ; celle du tour de gel reste une trace d'identité.
+        self.assertIn("forbidden author families: codex;", out["why"])
+        self.assertNotIn("forbidden author families: codex, deepseek", out["why"])
         self.assertNotIn("unknown", out["why"])
         self.assertEqual(out["reviewers"], [{"name": "r1", "family": "claude"}])
         self.assertEqual(out["missing"], 1)
