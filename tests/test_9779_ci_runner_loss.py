@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 from ameesh.ci_runner_loss import runner_loss_reason
+from ameesh import ci_runner_loss
 
 
 class RunnerLossTest(unittest.TestCase):
@@ -14,6 +16,17 @@ class RunnerLossTest(unittest.TestCase):
 
     def reason(self, annotations, job=None):
         return runner_loss_reason(job or self.job, {'ci-1-1'}, self.start, annotations)
+
+    def test_inspection_is_not_acknowledged_if_a_loss_cannot_be_recorded(self):
+        event = {'repo': 'example/project', 'run_id': 1, 'job_id': 2,
+                 'runner_name': 'ci-1-1', 'criterion': 'annotations unreadable'}
+        queue = mock.Mock()
+        queue.ci_runner_loss_emit.side_effect = OSError('database unavailable')
+        with mock.patch.object(ci_runner_loss, 'inspect_runs', return_value=[event]):
+            with self.assertRaises(OSError):
+                ci_runner_loss.inspect_and_record(None, 'example/project', {'ci-1-1'},
+                                                  self.start, 'ci-1', queue)
+        queue.ci_runner_loss_emit.assert_called_once_with('ci-1', event)
 
     def test_loss_annotation_and_unreadable_annotations(self):
         self.assertEqual(self.reason([{'message': 'Runner lost communication with the server.'}]),

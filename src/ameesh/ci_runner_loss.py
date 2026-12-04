@@ -154,3 +154,15 @@ def inspect_runs(read, repo, runner_names, quiesce_started, *, max_runs=100):
                 raise ValueError('workflow inspection budget exceeded')
             events.extend(inspect_run(read, repo, run['id'], runner_names, quiesce_started))
     return events
+
+
+def inspect_and_record(read, repo, runner_names, quiesce_started, host, queue):
+    """Record every detected loss before the caller acknowledges inspection.
+
+    Repeated inspections are safe: the queue deduplicates by repository, run
+    and job. An incomplete read or failed write propagates to the caller.
+    """
+    events = inspect_runs(read, repo, runner_names, quiesce_started)
+    for event in events:
+        queue.ci_runner_loss_emit(host, event)
+    return events

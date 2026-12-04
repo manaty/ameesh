@@ -10,3 +10,16 @@ CREATE TABLE ci_vm_transition_lease (
     CHECK ((host IS NULL) = (expires_at IS NULL))
 );
 INSERT INTO ci_vm_transition_lease(singleton) VALUES (true);
+
+-- Persist each observed loss across adapter restarts. Delivery and attribution
+-- to a lot require the separate CI consumer and its run observation.
+CREATE TABLE ci_vm_runner_loss (
+    repo text NOT NULL,
+    run_id bigint NOT NULL CHECK (run_id > 0),
+    job_id bigint NOT NULL CHECK (job_id > 0),
+    host text NOT NULL,
+    runner_name text NOT NULL,
+    criterion text NOT NULL,
+    detected_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (repo, run_id, job_id)
+);
