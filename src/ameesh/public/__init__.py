@@ -48,7 +48,7 @@ document is the authority for every revision.
 from __future__ import annotations
 
 #: revision of the written contract served by this package
-CONTRACT_VERSION = "1.18"
+CONTRACT_VERSION = "1.19"
 
 from . import connectors, database, fixture, mail  # noqa: E402  (the version is defined before the surface)
 from .database import connect  # noqa: E402
