@@ -1339,6 +1339,7 @@ TRUNCATE_TABLES = (
     "harness_adoptions", "harness_versions", "repository_footprint_policies",
     "external_executors", "pod_requests", "pod_templates", "pod_hosts",
     "human_effort", "human_effort_aggregates", "human_effort_state",
+    "human_effort_settings",
     "conversation_heads", "conversation_log", "persona_sessions",
 )
 

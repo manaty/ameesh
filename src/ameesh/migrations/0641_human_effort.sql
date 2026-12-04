@@ -15,10 +15,17 @@
 -- `bounded` dit si la durée a été bornée par le calendrier de la personne
 -- (#7029) ; faux tant que ce calendrier n'existe pas (signalé à la lecture).
 --
+-- Interrupteur (arbitrage pilote du 04/12, B #50756) : la collecte du
+-- détail nominatif reste ÉTEINTE tant que la frontière SQL de ces tables
+-- (#9801) n'est pas déployée. `human_effort_settings.collection_enabled`
+-- vaut faux par défaut ; un déclencheur refuse toute écriture dans
+-- `human_effort` tant qu'il est faux (ligne absente comprise), quel que soit
+-- l'écrivain. L'allumage appartient à #9801, pas à ce lot.
+--
 -- `human_effort_state` retient le dernier jour collecté : une passe reprend
 -- de là après une interruption (au plus loin, la borne de conservation).
 --
--- Additif : trois tables neuves, aucun backfill, rien d'existant modifié.
+-- Additif : quatre tables neuves, aucun backfill, rien d'existant modifié.
 
 create table if not exists human_effort (
     person       text not null check (person ~ '^human:[^?[:space:]]+$'
@@ -61,3 +68,34 @@ create table if not exists human_effort_state (
 
 comment on table human_effort_state is
   '#9777 : dernier jour UTC collecté ; la collecte suivante reprend la veille de ce jour.';
+
+create table if not exists human_effort_settings (
+    singleton           boolean primary key default true check (singleton),
+    collection_enabled  boolean not null default false,
+    changed_at          timestamptz not null default now(),
+    changed_by          text not null default '' check (length(changed_by) <= 200)
+);
+
+insert into human_effort_settings (singleton, collection_enabled, changed_by)
+values (true, false, '0641')
+on conflict (singleton) do nothing;
+
+comment on table human_effort_settings is
+  '#9777 : interrupteur de la collecte nominative, éteint jusqu''au déploiement de la frontière SQL (#9801).';
+
+create or replace function ameesh_human_effort_switch() returns trigger
+language plpgsql as $$
+begin
+    if not coalesce((select collection_enabled from human_effort_settings
+                      where singleton), false) then
+        raise exception 'human_effort: collecte nominative éteinte (#9777, allumage par #9801)'
+            using errcode = 'insufficient_privilege';
+    end if;
+    return new;
+end
+$$;
+
+drop trigger if exists human_effort_switch on human_effort;
+create trigger human_effort_switch
+    before insert or update on human_effort
+    for each row execute function ameesh_human_effort_switch();

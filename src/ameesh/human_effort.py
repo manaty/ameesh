@@ -132,15 +132,21 @@ def collect(db, *, days: Optional[int] = None, calendar=None) -> dict:
     dernier jour collecté (tout l'historique conservé au premier passage,
     la reprise après une interruption ensuite). Les traces des `GAP_S`
     précédant le premier jour donnent le contexte d'une séance commencée
-    avant minuit."""
+    avant minuit.
+
+    Interrupteur éteint (`human_effort_settings`, défaut jusqu'à #9801) :
+    rien n'est lu ni écrit, `enabled` vaut faux."""
     if days is not None and days < 0:
         raise ValueError("collect: days >= 0")
     store = storage.of(db).human_effort
+    if not store.collection_enabled():
+        return {"enabled": False, "since_day": None, "written": 0,
+                "bounded": calendar is not None, "skipped": 0}
     read = store.traces(days=None if days is None else int(days), margin_s=GAP_S)
     result = effort(read["rows"], calendar=calendar)
     rows = [r for r in result["rows"] if r["day"] >= read["since_day"]]
     written = store.replace(since_day=read["since_day"], rows=rows)
-    return {"since_day": read["since_day"], "written": written,
+    return {"enabled": True, "since_day": read["since_day"], "written": written,
             "bounded": result["bounded"], "skipped": result["skipped"]}
 
 
@@ -185,7 +191,8 @@ def profile(cfg, db, *, person: Optional[str] = None,
     viewer = unix_human()
     person, project = _authorize(person or viewer, viewer, canon_responsible(cfg),
                                  project)
-    read = storage.of(db).human_effort.detail(person=person, project=project)
+    store = storage.of(db).human_effort
+    read = store.detail(person=person, project=project)
     lots: dict[int, dict] = {}
     by_type: dict[str, dict] = {}
     total, unbounded = 0.0, 0
@@ -216,6 +223,8 @@ def profile(cfg, db, *, person: Optional[str] = None,
                      "note": "" if not unbounded else
                      "durations not bounded by a calendar (#7029 absent)"},
         "sources": {"used": list(SOURCES), "missing": list(MISSING_SOURCES)},
+        # éteinte jusqu'au déploiement de la frontière SQL (#9801)
+        "collection": {"enabled": store.collection_enabled()},
         "retention": {"months": RETENTION_MONTHS, "kept_since": read["cutoff"]},
     }
 
@@ -274,6 +283,8 @@ def _render(out: dict) -> str:
         lines.append("  #%-8s %-10s %-12s %8.1f min  %s → %s" % (
             lot["lot"], lot["project"], lot["type"], lot["minutes"],
             lot["first_day"], lot["last_day"]))
+    if not out["collection"]["enabled"]:
+        lines.append("note: per-person collection is off until #9801 (SQL boundary)")
     if out["calendar"]["note"]:
         lines.append("note: %s" % out["calendar"]["note"])
     lines.append("sources: %s (not yet: %s)" % (", ".join(out["sources"]["used"]),

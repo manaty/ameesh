@@ -17,6 +17,11 @@ class HumanEffort(Contract):
     def __init__(self, db):
         self.db = db
 
+    def collection_enabled(self):
+        rows = self.db.query("SELECT collection_enabled FROM human_effort_settings"
+                             " WHERE singleton")
+        return bool(rows and rows[0]["collection_enabled"] in (True, "t", "true"))
+
     def traces(self, *, days, margin_s):
         today = "(now() AT TIME ZONE 'UTC')::date"
         bounds = self.db.query(

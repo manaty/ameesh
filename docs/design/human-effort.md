@@ -49,6 +49,17 @@ window never skips uncollected days. A recompute
 replaces the detail of those days; it never writes a day older than the
 retention, so purged detail is never recreated.
 
+## Collection switch (off until #9801)
+
+Per-person collection is **off** by default (pilot arbitration of 04/12,
+review finding #50756): `human_effort_settings.collection_enabled` is false
+(a missing row counts as false), `collect` then reads no trace and writes
+nothing, and a database trigger refuses any insert or update in
+`human_effort` whatever the writer. The hourly pass still runs the purge.
+Turning the switch on belongs to #9801, once the SQL boundary of these tables
+is deployed in staging; this lot never turns it on. The profile reports the
+state in `collection.enabled`.
+
 ## Visibility (§8)
 
 `profile(cfg, db, person=, project=)` is the only read of the detail, and it
@@ -100,6 +111,7 @@ stay visible to the whole team through the estimation engine.
   "calendar": {"bounded": false, "unbounded_days": 2,
                "note": "durations not bounded by a calendar (#7029 absent)"},
   "sources": {"used": ["journal", "mail", "session"], "missing": ["commits"]},
+  "collection": {"enabled": false},
   "retention": {"months": 12, "kept_since": "2025-12-04"}
 }
 ```

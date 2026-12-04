@@ -15,6 +15,12 @@ class HumanEffort(abc.ABC):
     deux hôtes dont les horloges diffèrent purgent les mêmes lignes."""
 
     @abc.abstractmethod
+    def collection_enabled(self) -> bool:
+        """L'interrupteur de la collecte nominative (`human_effort_settings`) ;
+        faux si la ligne manque. Éteint, la base refuse toute écriture dans
+        `human_effort` (déclencheur de 0641)."""
+
+    @abc.abstractmethod
     def traces(self, *, days: Optional[int], margin_s: int) -> dict:
         """Les traces humaines rattachées à un lot depuis `since_day` moins
         `margin_s` secondes (le contexte d'une séance commencée la veille).

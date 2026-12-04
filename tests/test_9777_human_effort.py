@@ -9,6 +9,7 @@ conservation (au-delà de 12 mois : agrégé sans le nom, détail effacé).
 from __future__ import annotations
 
 import inspect
+import pathlib
 import unittest
 from unittest import mock
 
@@ -87,6 +88,65 @@ class HumanEffortPgTest(PgTestCase):
         self.beta = work.add(self.db, title="beta lot", type="evolution", app="beta")["id"]
         self.store = storage.of(self.db).human_effort
         self.responsible = {"acme": OWNER, "beta": "human:other"}.get
+        self.switch(True)  # éteint par défaut : chaque test qui l'attend l'éteint
+
+    def switch(self, on):
+        self.db.execute(
+            "INSERT INTO human_effort_settings (singleton, collection_enabled)"
+            " VALUES (true, %s) ON CONFLICT (singleton) DO UPDATE"
+            " SET collection_enabled = excluded.collection_enabled", (bool(on),))
+
+    # -- interrupteur (arbitrage pilote, B #50756) ----------------------------
+    def test_migration_leaves_the_collection_off(self):
+        # ligne absente (banc vidé) : éteint
+        self.db.execute("TRUNCATE human_effort_settings")
+        self.assertFalse(self.store.collection_enabled())
+        # la valeur par défaut de la colonne est « éteint »
+        self.db.execute("INSERT INTO human_effort_settings (singleton) VALUES (true)")
+        self.assertFalse(self.store.collection_enabled())
+        # et la migration pose explicitement la ligne éteinte
+        sql = (pathlib.Path(he.__file__).parent / "migrations"
+               / "0641_human_effort.sql").read_text()
+        self.assertIn("values (true, false, '0641')", sql)
+
+    def test_switch_off_collects_and_writes_nothing(self):
+        self.switch(False)
+        self.event(self.acme, ANNA, "20 minutes")
+        self.event(self.acme, ANNA, "10 minutes")
+        with mock.patch.object(type(self.store), "traces",
+                               side_effect=AssertionError("traces read")):
+            for days in (None, 0, 7):
+                done = he.collect(self.db, days=days)
+                self.assertFalse(done["enabled"])
+                self.assertEqual(done["written"], 0)
+        self.assertEqual(self.db.query("SELECT count(*) AS n FROM human_effort"),
+                         [{"n": 0}])
+        self.assertEqual(self.db.query("SELECT count(*) AS n FROM human_effort_state"),
+                         [{"n": 0}])
+
+    def test_switch_off_the_database_refuses_any_nominative_write(self):
+        self.switch(False)
+        with self.assertRaises(Exception) as caught:
+            self.seed(ANNA, self.acme, self.months_ago(1), 30)
+        self.assertIn("éteinte", str(caught.exception))
+        with self.assertRaises(Exception):
+            self.store.replace(since_day=self.months_ago(0, 1), rows=[{
+                "person": ANNA, "lot": self.acme, "day": self.months_ago(0),
+                "minutes": 5, "traces": 1, "bounded": False}])
+        self.db.execute("TRUNCATE human_effort_settings")  # ligne absente : refus
+        with self.assertRaises(Exception):
+            self.seed(ANNA, self.acme, self.months_ago(1), 30)
+        self.assertEqual(self.db.query("SELECT count(*) AS n FROM human_effort"),
+                         [{"n": 0}])
+
+    def test_runner_pass_with_switch_off_still_purges(self):
+        self.seed(ANNA, self.acme, self.months_ago(13), 5)
+        self.switch(False)
+        fake = mock.Mock(dry_run=False, mediated=False, db=self.db, cfg=None,
+                         _human_effort_at=None, _human_effort_error=None)
+        done = runner.Runner.human_effort_once.__wrapped__(fake, now=1000.0)
+        self.assertFalse(done["enabled"])
+        self.assertEqual(done["purged"], 1)
 
     def event(self, lot, actor, ago):
         self.db.execute(
@@ -218,6 +278,7 @@ class HumanEffortPgTest(PgTestCase):
         self.assertIn("#7029", out["calendar"]["note"])
         self.assertEqual(out["sources"], {"used": ["journal", "mail", "session"],
                                           "missing": ["commits"]})
+        self.assertEqual(out["collection"], {"enabled": True})
 
     def test_responsible_sees_only_the_project_he_is_responsible_of(self):
         self.seed(ANNA, self.acme, self.months_ago(1), 30)
