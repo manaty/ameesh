@@ -836,15 +836,22 @@ def _slo_breach(alert: dict, *, level: int | None = None,
     cause = waiting.get("candidate") if isinstance(waiting, dict) else None
     if what in ("merge", "merge-approval", "merge-outcome"):
         if canon:
+            # #9755 : le pilote du projet fusionne la PR du canon (canon §2) ;
+            # l'avatar (bureau, §10) n'est nommé que s'il est réveillable. La
+            # commande est celle du canon, liée à la tête gelée.
+            command = "`gh pr merge --merge --match-head-commit <frozen head>`"
             if level >= 3:
-                move = ("avatar: merge it directly — its `canon/…` branch targets %s, "
-                        "which an ameesh package does not carry; "
-                        "auditor: see that the avatar does it, do not reassign or nudge the "
-                        "holder" % canon_where)
+                move = ("the canon merger (pilot first, or the avatar only when it "
+                        "is reachable): merge it directly with %s — its `canon/…` "
+                        "branch targets %s, which an ameesh package does not carry; "
+                        "auditor: see that the merge is done, do not reassign or "
+                        "nudge the holder" % (command, canon_where))
             else:
-                move = ("avatar: merge it directly — its `canon/…` branch targets %s, "
-                        "outside the ameesh package; the "
-                        "pilot/composer cannot carry it, do not wait for them" % canon_where)
+                move = ("the canon merger (pilot first, or the avatar only when it "
+                        "is reachable): merge it directly with %s — its `canon/…` "
+                        "branch targets %s, outside the ameesh package; do not wait "
+                        "for the pilot/composer of a package"
+                        % (command, canon_where))
         elif cause and cause.get("code") and cause.get("owner") == "author":
             author = who or alert.get("responsible") or "the author"
             code = str(cause["code"])
@@ -1572,6 +1579,18 @@ def _target_names(role: str, alert: dict, by_name: dict, orchestras, teams: set,
         name = alert.get("agent")
         return ([name] if name in by_name and not _external(by_name, name) else [])
     if role == "pilot":
+        # #9755 : une fusion de canon appartient au pilote DU CANON, pas aux
+        # orchestrateurs de l'équipe de l'assigné (relecture cx2 : deux projets
+        # différents, le bon pilote était exclu et un autre recevait le geste).
+        # Le nom est résolu par la passe SLO (`waiting.canon_pilot`) ; pilote
+        # vide, illisible ou hors registre, AUCUN pilote n'est déduit des
+        # équipes : le palier suivant (`_slo_briefs`) passe au relais
+        # joignable, avatar puis auditeur.
+        if (alert.get("waiting") or {}).get("canon"):
+            named = str((alert.get("waiting") or {}).get("canon_pilot") or "")
+            if named in by_name:
+                return [] if _external(by_name, named) else [named]
+            return []
         return [name for name in _of_teams(orchestras, by_name, teams)
                 if not _external(by_name, name)]
     if role == "avatar":
@@ -1665,11 +1684,19 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
             names = _target_names("pilot", alert, by_name, orchestras, teams,
                                   auditor_names, avatar_names)
         else:
-            names = (_target_names("avatar", alert, by_name, orchestras, teams,
+            # #9755 : le repli du dernier palier ne contourne pas la
+            # joignabilité lue par la passe SLO — un avatar que
+            # `canon_merge_notice._wakeable` écarte (externe, arrêté, en pause)
+            # ne reçoit pas de courrier de fusion par cette porte.
+            waiting = alert.get("waiting") or {}
+            avatar_ok = not (waiting.get("canon")
+                             and waiting.get("avatar_reachable") is False)
+            names = ([] if not avatar_ok else
+                     _target_names("avatar", alert, by_name, orchestras, teams,
+                                   auditor_names, avatar_names))
+            names += _target_names(AUDITOR_ROLES[0], alert, by_name, orchestras, teams,
                                    auditor_names, avatar_names)
-                     + _target_names(AUDITOR_ROLES[0], alert, by_name, orchestras, teams,
-                                     auditor_names, avatar_names))
-            if not names:
+            if not names and avatar_ok:
                 names = list(desk)
         candidates = {name: next_text for name in dict.fromkeys(names)}
         live, more = _split_live(candidates, by_name, closed, covered,
@@ -1688,7 +1715,11 @@ def _slo_briefs(alert: dict, by_name: dict, orchestras, teams: set,
     # Plus aucun agent au registre ne peut lire : route humaine (fil de
     # l'avatar), en nommant les absents. Sans avatar, rien n'est inventé — le
     # passage suivant réessaiera (l'alerte reste dans `ameesh alerts`).
-    fallback = _fallback_avatar(by_name, _slo_breach(alert, level=3, desk=label), desk)
+    waiting = alert.get("waiting") or {}
+    avatar_ok = not (waiting.get("canon")
+                     and waiting.get("avatar_reachable") is False)
+    fallback = ({} if not avatar_ok else
+                _fallback_avatar(by_name, _slo_breach(alert, level=3, desk=label), desk))
     live, more = _split_live(fallback, by_name, closed, covered, respect_pause=True)
     dead.update(more)
     if live:

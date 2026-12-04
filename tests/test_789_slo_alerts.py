@@ -1495,39 +1495,168 @@ class AttentePorteurTest(_Base):
             self.assertIn("push the pilot/composer", text)
             self.assertNotIn("reassign it now", text)
 
-    def test_fusion_canon_vise_le_bureau(self):
-        """#2511 : une branche `canon/…` cible manaty/home, qu'un paquet ameesh
-        ne porte pas ; l'alerte va au bureau qui fusionne, pas au pilote."""
+    def test_fusion_canon_vise_le_pilote(self):
+        """#9755 : une branche `canon/…` cible manaty/home, qu'un paquet ameesh
+        ne porte pas ; le pilote du projet fusionne (canon §2). Le bureau
+        `externe` n'est pas nommé : son courrier resterait non remis."""
         self.qa(verdict_s=50 * 60)
         work.set_branch(self.db, self.lot["id"], "canon/2511-test")
-        alerts = self.slo()
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=False):
+            alerts = self.slo()
         self.assertEqual([(a["step"], a["level"], a["targets"]) for a in alerts],
-                         [("verdict_merge", 1, ["avatar"])])
+                         [("verdict_merge", 1, ["pilot"])])
         alert = alerts[0]
         self.assertEqual((alert["waiting"] or {}).get("what"), "merge")
         self.assertTrue((alert["waiting"] or {}).get("canon"))
+        self.assertFalse((alert["waiting"] or {}).get("avatar_reachable"))
         # #7795 : le dépôt nommé au brief est lu à la configuration, pas compilé.
         alert = dict(alert, canon_repo="manaty/home")
         out = self.briefs(alert)
-        self.assertEqual(sorted(out), ["bureau"])
-        self.assertIn("merge it directly", out["bureau"])
-        self.assertIn("manaty/home", out["bureau"])
-        self.assertNotIn("push the pilot/composer", out["bureau"])
-        self.assertNotIn("include it in the next package", out["bureau"])
+        self.assertEqual(sorted(out), ["orch"])
+        self.assertIn("merge it directly", out["orch"])
+        self.assertIn("manaty/home", out["orch"])
+        self.assertIn("gh pr merge", out["orch"])
+        self.assertNotIn("push the pilot/composer", out["orch"])
+        self.assertNotIn("include it in the next package", out["orch"])
 
-    def test_fusion_canon_niveau_3_bureau_et_auditeur(self):
-        """#2511 : au triple, le bureau fusionne (l'auditeur veille) ; le
-        composeur de paquets ameesh n'est plus nommé."""
+    def test_fusion_canon_niveau_3_avec_avatar_reveillable(self):
+        """#9755 : au triple, le pilote fusionne, l'avatar réveillable reçoit
+        sa copie et l'auditeur veille ; le composeur de paquets n'est pas
+        nommé."""
         self.qa(verdict_s=100 * 60)
         work.set_branch(self.db, self.lot["id"], "canon/2511-test")
-        alerts = self.slo()
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=True):
+            alerts = self.slo()
         self.assertEqual([(a["level"], a["targets"]) for a in alerts],
-                         [(3, ["avatar", "auditeur"])])
+                         [(3, ["pilot", "avatar", "auditeur"])])
         out = self.briefs(alerts[0])
-        self.assertEqual(sorted(out), ["auditeur", "bureau"])
+        self.assertEqual(sorted(out), ["auditeur", "bureau", "orch"])
         for text in out.values():
             self.assertIn("merge it directly", text)
+            self.assertIn("gh pr merge", text)
             self.assertNotIn("push the pilot/composer", text)
+
+    def test_fusion_canon_vise_le_pilote_du_canon_hors_equipe(self):
+        """#9755 (relecture cx2) : quand l'assigné et le pilote du canon sont
+        de projets différents, l'escalade nomme le pilote du canon, jamais un
+        pilote de l'équipe de l'assigné."""
+        self.qa(verdict_s=50 * 60)
+        work.set_branch(self.db, self.lot["id"], "canon/2511-test")
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch2"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=False):
+            alerts = self.slo()
+        [alert] = alerts
+        self.assertEqual(alert["targets"], ["pilot"])
+        self.assertEqual((alert["waiting"] or {}).get("canon_pilot"), "orch2")
+        listing = [
+            {"name": "dev1", "team": "", "projects": ["projet-a"]},
+            {"name": "orch", "team": "", "projects": ["projet-a"]},
+            {"name": "orch2", "team": "", "projects": ["canon-projet"]},
+            {"name": "bureau", "team": ""},
+            {"name": "auditeur", "team": ""},
+        ]
+        out = alert_briefs.briefs(
+            alert, listing, orchestrator_names=("orch", "orch2"),
+            auditor_names=("auditeur",), avatar_names=("bureau",))
+        self.assertEqual(sorted(out), ["orch2"])
+        self.assertIn("merge it directly", out["orch2"])
+        self.assertIn("gh pr merge", out["orch2"])
+
+    def test_fusion_canon_replie_sur_l_avatar_joignable(self):
+        """#9755 : le pilote du canon est une session externe (non
+        réveillable) ; l'escalade se replie sur l'avatar joignable, jamais sur
+        un pilote de l'équipe de l'assigné."""
+        self.qa(verdict_s=50 * 60)
+        work.set_branch(self.db, self.lot["id"], "canon/2511-test")
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch2"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=True):
+            alerts = self.slo()
+        [alert] = alerts
+        self.assertEqual(alert["targets"], ["pilot"])
+        listing = [
+            {"name": "dev1", "team": "", "projects": ["projet-a"]},
+            {"name": "orch", "team": "", "projects": ["projet-a"]},
+            {"name": "orch2", "team": "", "projects": ["canon-projet"],
+             "mode": "externe"},
+            {"name": "bureau", "team": ""},
+            {"name": "auditeur", "team": ""},
+        ]
+        out = alert_briefs.briefs(
+            alert, listing, orchestrator_names=("orch", "orch2"),
+            auditor_names=("auditeur",), avatar_names=("bureau",))
+        self.assertIn("bureau", out)
+        self.assertNotIn("orch", out)
+        self.assertIn("merge it directly", out["bureau"])
+        self.assertIn("gh pr merge", out["bureau"])
+
+    def test_fusion_canon_sans_pilote_ne_devine_pas_l_equipe(self):
+        """#9755 (relecture cx2) : pilote du canon vide, hors registre ou rôle
+        illisible, aucun pilote n'est déduit de l'équipe de l'assigné. Le
+        relais joignable prend le geste — avatar seulement si la passe SLO le
+        dit réveillable, l'auditeur sinon."""
+        self.qa(verdict_s=50 * 60)
+        work.set_branch(self.db, self.lot["id"], "canon/2511-test")
+        listing = [
+            {"name": "dev1", "team": "", "projects": ["projet-a"]},
+            {"name": "orch", "team": "", "projects": ["projet-a"]},
+            {"name": "bureau", "team": ""},
+            {"name": "auditeur", "team": ""},
+        ]
+        cases = (
+            ("vide", lambda: mock.patch("ameesh.canon_merge_notice.pilot",
+                                        return_value="")),
+            ("hors registre", lambda: mock.patch("ameesh.canon_merge_notice.pilot",
+                                                 return_value="fantome")),
+            ("illisible", lambda: mock.patch(
+                "ameesh.canon_merge_notice.pilot",
+                side_effect=RuntimeError("canon illisible"))),
+        )
+        for label, pilot_patch in cases:
+            for reachable in (False, True):
+                with self.subTest(label=label, avatar_reachable=reachable), \
+                        pilot_patch(), \
+                        mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                                   return_value=reachable):
+                    [alert] = self.slo()
+                    out = alert_briefs.briefs(
+                        alert, listing, orchestrator_names=("orch",),
+                        auditor_names=("auditeur",), avatar_names=("bureau",))
+                    self.assertNotIn("orch", out)
+                    self.assertIn("auditeur", out)
+                    if reachable:
+                        self.assertIn("bureau", out)
+                        self.assertIn("merge it directly", out["bureau"])
+                    else:
+                        self.assertNotIn("bureau", out)
+                        self.assertIn("merge it directly", out["auditeur"])
+
+    def test_fusion_canon_saute_l_avatar_non_reveillable(self):
+        """#9755 : quand le bureau est une session externe (non réveillable),
+        la cible du niveau 3 est le pilote et l'auditeur — jamais l'avatar.
+
+        `test_9755_canon_merge_notice` prouve qu'une session `mode = externe`
+        rend `avatar_reachable` faux ; ce test prouve la cible qui en découle,
+        le registre de ce module ne déclarant aucun avatar au canon."""
+        self.qa(verdict_s=100 * 60)
+        work.set_branch(self.db, self.lot["id"], "canon/2511-test")
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=False):
+            alerts = self.slo()
+        [alert] = alerts
+        self.assertEqual((alert["level"], alert["targets"]),
+                         (3, ["pilot", "auditeur"]))
+        self.assertNotIn("avatar", alert["targets"])
+        out = self.briefs(alert)
+        self.assertEqual(sorted(out), ["auditeur", "orch"])
+        for text in out.values():
+            self.assertNotIn("avatar: merge", text)
 
     def test_lot_bloque_vise_le_pilote(self):
         self.qa(verdict_s=50 * 60)

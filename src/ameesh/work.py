@@ -5620,6 +5620,15 @@ def move(db: Db, item_id: int, state: str, *, note: str = "", actor: str = "",
         row["assignee_warning"] = stranger
     if unfrozen:
         row["freeze_warning"] = unfrozen
+    if state == lifecycle.VALIDATED:
+        # #9755 : un move explicite vers `validated` est un GO aussi (report de
+        # verdicts, correction de quorum) : le courrier de fusion du canon part
+        # ici. Idempotent par tête, un second passage ne le renvoie pas.
+        from . import canon_merge_notice
+        try:
+            canon_merge_notice.notify(db, int(item_id))
+        except Exception:  # noqa: BLE001 - le move est écrit ; le SLO relaie
+            pass
     return row
 
 
