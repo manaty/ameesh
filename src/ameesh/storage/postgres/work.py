@@ -4273,7 +4273,7 @@ class WorkItems(interface.WorkItems):
             "                        AND " + _effective_merged("m") + ") mg ON true"
             "  LEFT JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
             "                      WHERE m.work_item_id = w.id AND m.kind = 'delivered'"
-            "                        AND m.at >= mg.at) dl ON true"
+            "                        AND m.at > mg.at) dl ON true"
             "  LEFT JOIN work_item_measures m ON m.work_item_id = w.id"
             "  LEFT JOIN LATERAL (SELECT sum(t.usd) AS usd FROM turn_costs t"
             "                      WHERE t.work_item_id = w.id AND t.void_reason IS NULL"

@@ -293,6 +293,12 @@ class ReferenceV2PgTest(PgTestCase):
         ref = shown["estimate_reference_v2"]
         self.assertEqual((ref["effort"]["level"], ref["effort"]["samples"]),
                          ("project,type", 10))
+        # un humain : son profil est résolu, mais son groupe n'est pas publié
+        # (#7034 §8) : repli sur le projet × type
+        ref = estimates.proposal_v2(self.db, app="ameesh", type="evolution",
+                                    assignee="human:ana")
+        self.assertEqual((ref["effort"]["level"], ref["delay"]["level"]),
+                         ("project,type", "project,type"))
 
 
 if __name__ == "__main__":
