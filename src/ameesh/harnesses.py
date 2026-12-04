@@ -424,14 +424,21 @@ def _open_root_dir(root: str) -> int:
     Les **ancêtres** du dossier sont donc protégés comme lui : un lien nulle
     part dans le chemin n'est suivi (`O_NOFOLLOW` à chaque composant). Lève
     `OSError` si un composant est un lien, un non-dossier ou est illisible.
+
+    Les ancêtres ne sont que **traversés** (#9752, comme `acp` #6061) : ouverts
+    en `O_PATH`, ils n'exigent que le droit de recherche ; un ancêtre `--x`
+    (`/srv/ameesh-guest`, un `$HOME` en 711) n'est donc pas un refus. Seul le
+    dossier de descripteurs est ouvert en lecture.
     """
     racine = os.path.abspath(root)
     composants = [c for c in racine.split(os.sep) if c]
-    fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+    traverse = getattr(os, "O_PATH", os.O_RDONLY)
+    fd = os.open(os.sep, (traverse if composants else os.O_RDONLY) | os.O_DIRECTORY)
     try:
-        for composant in composants:
+        for rang, composant in enumerate(composants, 1):
+            mode = os.O_RDONLY if rang == len(composants) else traverse
             suivant = os.open(composant,
-                              os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                              mode | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = suivant
     except OSError:

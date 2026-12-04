@@ -248,6 +248,27 @@ class DescriptorTest(_Tmp):
         with self.assertRaises(harnesses.DescriptorError):
             harnesses._secure_read(os.path.join(lien, "gemini.json"), lien)
 
+    def test_ancetre_lien_refuse_meme_traverse(self):
+        """#9752 : un ancêtre traversé en `O_PATH` reste refusé s'il est un lien."""
+        self.write_host("gemini")
+        lien = os.path.join(self.tmp, "lien-parent")
+        os.symlink(self.tmp, lien)
+        racine = os.path.join(lien, "harnais")
+        with self.assertRaises(harnesses.DescriptorError):
+            harnesses._secure_read(os.path.join(racine, "gemini.json"), racine)
+
+    @unittest.skipIf(os.geteuid() == 0, "root lit tout dossier : pas de refus à observer")
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "traversal of a --x ancestor relies on O_PATH (Linux)")
+    def test_ancetre_traversable_sans_lecture_admis(self):
+        """#9752 : un ancêtre `--x` (`/srv/ameesh-guest` du guest, un `$HOME`
+        en 711) se traverse ; seul le dossier de descripteurs est lu."""
+        path = self.write_host("gemini")
+        os.chmod(self.tmp, 0o311)
+        self.addCleanup(os.chmod, self.tmp, 0o700)
+        self.assertIn(b'"gemini"', harnesses._secure_read(path, self.hosts))
+        self.assertIn("gemini", harnesses.known_ids(host=self.hosts))
+
     def test_secure_read_ne_fuit_pas_de_descripteur(self):
         """Le dossier parent est refermé sur chaque lecture réussie (codex2)."""
         path = self.write_host("gemini")
