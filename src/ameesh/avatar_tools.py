@@ -208,7 +208,8 @@ def prepare(cfg, agent, state_dir, cwd, *, harness=None,
     files = [path, mcp_path]
     if needs_settings:
         settings_path, args = avatar_connectors.apply(
-            block, connectors, mcp, mcp_tools, state_dir, args, full=full)
+            block, connectors, mcp, mcp_tools, state_dir, args, full=full,
+            servers=_written_servers(mcp_path))
         files.append(settings_path)
     else:
         avatar_connectors.remove(state_dir)
@@ -229,6 +230,15 @@ def prepare(cfg, agent, state_dir, cwd, *, harness=None,
         proof['read_servers'] = list(dict.fromkeys(
             avatar_connectors.tool_prefix(name) for name in [*mcp, *connectors]))
     return Applied(args, proof)
+
+
+def _written_servers(mcp_path: str) -> dict:
+    """#9751: the MCP servers just written for the child (their URLs)."""
+    if not mcp_path:
+        return {}
+    with open(mcp_path, encoding='utf-8') as handle:
+        servers = json.load(handle).get('mcpServers')
+    return servers if isinstance(servers, dict) else {}
 
 
 def _digest(args, files) -> str:
