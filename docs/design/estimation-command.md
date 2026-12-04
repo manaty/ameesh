@@ -86,7 +86,11 @@ The command applies that rule before building the model:
 * a human profile outside that circle stays `?` in the corpus and in the
   target, so no per-person group can form and the estimate falls back to the
   team-level groups; the text says the profile is hidden (`--json` keeps the
-  `ameesh-estimate/1` contract unchanged).
+  `ameesh-estimate/1` contract unchanged);
+* that person's delivered lots are also kept out of the **similar lots** list:
+  its text is blanked for the search, so an agent requester never gets the
+  lot's id, title or individual delay through a neighbour (review #50822).
+  Their measures still feed the team-level groups, as before.
 
 The full visibility model and the 12-month retention of human profiles are
 owned by #9777, which also fills human effort from traces. This command never

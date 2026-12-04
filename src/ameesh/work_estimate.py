@@ -306,8 +306,10 @@ def observations(db, *, limit: int = HISTORY_LIMIT, cfg=None,
     Three read-only queries at most (the delivered lots, their measures, the
     attributed turn lines); no write, no clock. A human profile stays `?` when
     the requester may not see that person's performance (§8); the lot still
-    feeds the broader, team-level groups. The responsible of a project is read
-    once per project."""
+    feeds the broader, team-level groups. Its text is blanked too: the engine
+    must not surface it as a similar lot, which would expose the person's lot
+    id, title and individual delay (review #50822). The responsible of a
+    project is read once per project."""
     rows = storage.of(db).work.estimate_history(app=None, limit=limit)
     ids = [int(row["id"]) for row in rows]
     measures = {int(measure["work_item_id"]): measure
@@ -334,6 +336,9 @@ def observations(db, *, limit: int = HISTORY_LIMIT, cfg=None,
         profile = obs["profile"]
         if profile.startswith(work.HUMAN_PREFIX) and not allowed(profile, obs["project"]):
             obs["profile"] = UNKNOWN
+            # §8: no similar-lot entry either (id, title, individual delay).
+            obs["title"] = ""
+            obs["body"] = ""
         corpus.append(obs)
     return corpus
 

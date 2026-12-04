@@ -478,12 +478,40 @@ class EstimateCommandTest(PgTestCase):
         lot = self._delivered("human delivered", assignee="human:smichea")
         hidden = work_estimate.observations(
             self.db, cfg=self.cfg, seen_by="")
-        self.assertEqual([o["profile"] for o in hidden if o["lot"] == lot["id"]],
-                         ["?"])
+        hidden_row = next(o for o in hidden if o["lot"] == lot["id"])
+        self.assertEqual(hidden_row["profile"], "?")
+        # §8: no text either, so the similar-lots search cannot surface it
+        self.assertEqual(hidden_row["title"], "")
+        self.assertEqual(hidden_row["body"], "")
         shown = work_estimate.observations(
             self.db, cfg=self.cfg, seen_by="human:smichea")
         self.assertEqual([o["profile"] for o in shown if o["lot"] == lot["id"]],
                          ["human:smichea"])
+        self.assertEqual(next(o for o in shown
+                              if o["lot"] == lot["id"])["title"],
+                         "human delivered")
+
+    def test_a_hidden_human_lot_is_not_a_similar_neighbour(self):
+        self._responsible_package()
+        human = self._delivered("estimation estimate alpha beta",
+                                assignee="human:smichea", minutes=90.0)
+        self.db.execute(
+            "UPDATE work_items SET title = 'estimation estimate alpha gamma'"
+            " WHERE id = %s", (self.target["id"],))
+        # an agent requester gets no id, title nor individual delay of the
+        # person's lot
+        body = json.loads(self._run("--json").stdout)
+        self.assertEqual(body["similar"]["matches"], 0)
+        self.assertEqual(body["similar"]["lots"], [])
+        explained = self._run("--explain")
+        self.assertEqual(explained.returncode, 0, explained.stderr)
+        self.assertNotIn("#%s" % human["id"], explained.stdout)
+        self.assertNotIn("estimation estimate alpha beta", explained.stdout)
+        # the person sees their own delivered lot as a neighbour
+        shown, _, _, _ = work_estimate.estimate(
+            self.db, self.target["id"], cfg=self.cfg, seen_by="human:smichea")
+        self.assertEqual(shown["similar"]["matches"], 1)
+        self.assertEqual(shown["similar"]["lots"][0]["lot"], human["id"])
 
     def test_an_agent_cannot_borrow_a_human_name(self):
         # AGENT_MAIL_NAME=smichea does not make the session the human: the
