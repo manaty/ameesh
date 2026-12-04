@@ -7,7 +7,12 @@ CREATE TABLE ci_vm_transition_lease (
     host text,
     epoch bigint NOT NULL DEFAULT 0 CHECK (epoch >= 0),
     expires_at timestamptz,
-    CHECK ((host IS NULL) = (expires_at IS NULL))
+    phase text NOT NULL DEFAULT 'idle' CHECK (phase IN
+        ('idle', 'draining', 'halt_authorized', 'halted', 'resuming')),
+    return_requested boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK ((host IS NULL) = (expires_at IS NULL)),
+    CHECK (host IS NOT NULL OR (phase = 'idle' AND NOT return_requested))
 );
 INSERT INTO ci_vm_transition_lease(singleton) VALUES (true);
 

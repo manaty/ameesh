@@ -44,8 +44,9 @@ class Queue:
             raise ValueError('invalid CI transition lease')
         rows = self.db.query(
             "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,"
-            "expires_at=clock_timestamp()+make_interval(secs=>%s) "
-            "WHERE singleton AND host IS NULL RETURNING epoch", (host, ttl_s))
+            "expires_at=clock_timestamp()+make_interval(secs=>%s),"
+            "phase='draining',return_requested=false,updated_at=clock_timestamp() "
+            "WHERE singleton AND host IS NULL AND phase='idle' RETURNING epoch", (host, ttl_s))
         return rows[0]['epoch'] if rows else None
 
     def ci_transition_renew(self, host, epoch, ttl_s):
@@ -69,15 +70,39 @@ class Queue:
         if not isinstance(host, str) or not host or type(epoch) is not int or epoch < 1:
             raise ValueError('invalid CI transition lease')
         return bool(self.db.query(
-            "UPDATE ci_vm_transition_lease SET host=NULL,expires_at=NULL "
-            "WHERE singleton AND host=%s AND epoch=%s RETURNING epoch",
+            "UPDATE ci_vm_transition_lease SET host=NULL,expires_at=NULL,phase='idle',"
+            "return_requested=false,updated_at=clock_timestamp() "
+            "WHERE singleton AND host=%s AND epoch=%s AND phase IN ('idle','halted') RETURNING epoch",
             (host, epoch)))
 
     def ci_transition_current(self):
         """Read the slot, including expired holders needing reconciliation."""
         return self.db.query(
-            "SELECT host,epoch,expires_at,expires_at>clock_timestamp() AS valid "
+            "SELECT host,epoch,phase,return_requested,updated_at,expires_at,"
+            "expires_at>clock_timestamp() AS valid "
             "FROM ci_vm_transition_lease WHERE singleton")[0]
+
+    def ci_transition_phase(self, host, epoch, expected, target):
+        """CAS a legal phase; the caller commits before any remote effect."""
+        allowed = {('draining', 'halt_authorized'), ('draining', 'resuming'),
+                   ('halt_authorized', 'halted'), ('halt_authorized', 'resuming'),
+                   ('resuming', 'idle')}
+        if (not isinstance(host, str) or not host or type(epoch) is not int
+                or epoch < 1 or (expected, target) not in allowed):
+            raise ValueError('invalid CI transition phase change')
+        guard = " AND NOT return_requested AND expires_at>clock_timestamp()" if target == 'halt_authorized' else ''
+        return bool(self.db.query(
+            "UPDATE ci_vm_transition_lease SET phase=%s,updated_at=clock_timestamp() "
+            "WHERE singleton AND host=%s AND epoch=%s AND phase=%s" + guard + " RETURNING epoch",
+            (target, host, epoch, expected)))
+
+    def ci_transition_request_return(self, host):
+        """Serialize return intent with halt authorization on the slot row."""
+        if not isinstance(host, str) or not host:
+            raise ValueError('invalid CI host')
+        return bool(self.db.query(
+            "UPDATE ci_vm_transition_lease SET return_requested=true,updated_at=clock_timestamp() "
+            "WHERE singleton AND host=%s RETURNING epoch", (host,)))
 
     def ci_runner_loss_emit(self, host, event):
         """Record one named loss idempotently; never invoke GitHub here."""
