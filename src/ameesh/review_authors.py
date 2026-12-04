@@ -6482,6 +6482,12 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     #: commit qui porte une autre famille : une ancienne famille héritée d'un
     #: gel ne ferme pas le delta courant (avis cx2 sur #9758).
     reference_added: dict[str, set] = {}
+    #: #9758 (avis cx2/auditeur) : familles que **chaque commit de la plage**
+    #: prouve pour l'auteur de référence (reçu exact, journal, repli de
+    #: `_unreceived_authors`). La trace historique de la référence n'est pas
+    #: une preuve de commit : elle ne complète un commit que sans preuve
+    #: courante. Par commit, jamais par soustraction de valeurs.
+    reference_commit_proof: dict[str, set] = {}
     unknown: list[str] = []
     review_commits: dict[str, list[tuple[str, str]]] = {}
     # #3805 : familles d'une correction reçue sous plusieurs harnais, par
@@ -6569,6 +6575,10 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                     record_actor(actor, sha)
                 else:
                     by_name.setdefault(actor, set()).update(values)
+                    if author_name and actor.casefold() == author_name.casefold():
+                        # #9758 : la famille de CE commit de la référence,
+                        # jamais la trace historique du gel.
+                        reference_commit_proof.setdefault(sha, set()).update(values)
                     if row["role"] == "third":
                         third_commits.setdefault(actor, []).append(sha)
                     record_commit(actor, sha)
@@ -6582,6 +6592,9 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
         proven = _family(receipt.get("harness"), families)
         if actor == author_name:
             by_name.setdefault(actor, set()).add(proven)
+            # #9758 : preuve du commit courant de l'auteur de référence ; la
+            # trace historique ne s'y ajoute que si ce commit n'en a aucune.
+            reference_commit_proof.setdefault(sha, set()).add(proven)
             record_commit(actor, sha)
         elif actor in reviewers:
             # sa correction est un contenu de la tête (#2888) ; le seuil ne
@@ -6753,6 +6766,23 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
         # doit jamais effacer l'autre famille.
         by_name.setdefault(str(row["name"]), set()).update(
             str(value) for value in values if str(value or "").strip())
+    if author_name:
+        # #9758 : la famille reportée d'un commit antérieur de la référence
+        # s'attache à CE commit, pas à toutes les preuves de son nom.
+        carried_families = {
+            str(row.get("name") or "").strip().casefold(): {
+                str(value) for value in (row.get("families")
+                                         or (row.get("family"),))
+                if str(value or "").strip()}
+            for row in carried}
+        for actor, shas in carried_commits.items():
+            if str(actor).casefold() != author_name.casefold():
+                continue
+            values = carried_families.get(str(actor).casefold()) or set()
+            for sha in shas:
+                value = str(sha or "").strip()
+                if value:
+                    reference_commit_proof.setdefault(value, set()).update(values)
     # #8228 : un correctif de relecteur **prouvé réécrit** par l'auteur (§2,
     # reçu exact ou citation) n'est pas un contenu de cette tête. Son acteur
     # sort des auteurs quand aucun **autre** commit de la plage courante ne le
@@ -6837,27 +6867,20 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
         # deltas contigus, un ensemble le rendrait non déterministe.
         current = list(dict.fromkeys(
             str(value).strip() for value in commits or () if str(value).strip()))
-        #: #9758 : familles par acteur attachées aux commits du delta. La
-        #: trace de la référence (gel antérieur, tour) est une preuve
-        #: d'identité, pas une preuve de commit : elle ne s'attache pas au
-        #: commit courant quand celui-ci porte une autre famille (avis cx2).
-        #: Elle reste le seul repli d'un auteur attribué par Git sans reçu.
-        #: Les familles reportées d'un gel antérieur (#2924) restent attachées
-        #: comme avant : leur contenu est dans la tête relue.
+        #: #9758 (avis cx2/auditeur) : la trace historique de la référence
+        #: n'est pas une preuve de commit et ne se soustrait pas par valeur.
+        #: Pour l'acteur de référence, chaque commit porte les familles que
+        #: `reference_commit_proof` lui a prouvées ; la trace historique ne
+        #: complète que les commits sans aucune preuve courante. Pour les
+        #: autres acteurs, la règle par auteur de #3584 s'applique.
         delta_proven: dict[str, set] = {
             str(actor): {str(value) for value in proven
                          if str(value or "").strip()}
             for actor, proven in by_name.items()}
-        for actor, reference_proof in reference_added.items():
-            proven = delta_proven.get(actor)
-            if proven is None:
-                continue
-            # la preuve du commit courant fait foi ; la famille de la
-            # référence ne revient que sans aucune preuve courante, pour ne
-            # pas ouvrir un commit non reçu.
-            proven -= reference_proof
-            if not proven:
-                proven.update(reference_proof)
+        reference_only = {
+            str(actor).casefold(): {str(value) for value in values
+                                    if str(value or "").strip()}
+            for actor, values in reference_added.items()}
         # #7745/#2924 : une famille portée par un acteur sans commit de la
         # plage reste globale — son contenu survit (#2924), on ne lave pas sa
         # provenance en découpant la tête ; son nom reste exclu.
@@ -6868,12 +6891,36 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
             if str(actor).casefold() not in attached:
                 glob.update(str(value).strip().lower() for value in proven
                             if str(value).strip())
+        # #9758 : une famille prouvée par un commit de la référence hors de la
+        # plage courante (#2924) reste globale : son contenu subsiste et aucun
+        # commit de la plage ne la porte. La trace historique n'entre pas dans
+        # `reference_commit_proof` : elle ne devient jamais globale.
+        ref_commit_families = {
+            str(value).strip().lower()
+            for values in reference_commit_proof.values()
+            for value in values if str(value).strip()}
+        ref_attached = set()
+        for sha in current:
+            ref_attached.update(
+                str(value).strip().lower()
+                for value in reference_commit_proof.get(sha, ())
+                if str(value).strip())
+        glob.update(ref_commit_families - ref_attached)
         if commit_families_out is not None:
             for sha in current:
                 if sha in skipped:
                     continue          # composition mécanique, hors delta (#2803)
                 values: set[str] = set()
                 for actor in commit_actors.get(sha, ()):
+                    if (author_name
+                            and str(actor).casefold() == author_name.casefold()):
+                        proven = reference_commit_proof.get(sha) or ()
+                        if not proven:
+                            proven = reference_only.get(
+                                str(actor).casefold(), ())
+                        values.update(str(value) for value in proven
+                                      if str(value).strip())
+                        continue
                     values.update(str(value) for value in
                                   delta_proven.get(actor, ())
                                   if str(value).strip())

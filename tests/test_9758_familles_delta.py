@@ -239,7 +239,18 @@ class HistoricalReferenceFamilyTest(_FamiliesFixture, PgTestCase):
     def test_the_historical_family_is_not_attached_to_the_delta_commit(self):
         inputs = self.reread(self.frozen)
         self.assertIsInstance(inputs, act.Inputs, inputs)
+        # #9758 (avis cx2/auditeur) : deux commits de la référence, l'un reçu
+        # deepseek, l'autre reçu codex, avec la trace historique deepseek. La
+        # soustraction par valeur retirait deepseek du commit qui le porte.
+        self.assertEqual(inputs.commit_families[self.first_head], {"deepseek"})
         self.assertEqual(inputs.commit_families[self.frozen], {"codex"})
+        deltas = review_deltas.delta_families(
+            list(inputs.commit_families), inputs.commit_families,
+            inputs.global_families)
+        index = list(inputs.commit_families).index(self.first_head)
+        self.assertNotIn(
+            "deepseek",
+            review_deltas.eligible_families(deltas[index], list(FAMILIES)))
         self.assertEqual(inputs.global_families, set())
         out = self.designation(inputs)
         self.assertIn("ds-reviewer", self.reviewer_names(out))
