@@ -21,9 +21,13 @@ class Systemd:
         self.states = {R1: 'inactive', R2: 'active'}
         self.started = []
         self.fail = False
+        self.thawed = []
 
     def state(self, unit):
         return self.states[unit]
+
+    def thaw(self, unit, state):
+        self.thawed.append(unit)
 
     def start(self, unit):
         if self.fail:
@@ -45,6 +49,7 @@ class ResumeTest(unittest.TestCase):
     def test_only_inactive_recorded_runner_started_and_journal_cleared(self):
         resume_module.resume(self.journal, 5, self.systemd)
         self.assertEqual(self.systemd.started, [R1])
+        self.assertEqual(self.systemd.thawed, [R1, R2])
         with self.assertRaises(FileNotFoundError):
             self.journal.read()
 
@@ -55,6 +60,23 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(self.journal.read()['units'], [R1, R2])
         self.systemd.fail = False
         resume_module.resume(self.journal, 5, self.systemd)
+
+    def test_real_freezer_is_thawed_before_active_is_accepted(self):
+        group = pathlib.Path(self.tmp.name, 'system.slice', R1)
+        group.mkdir(parents=True)
+        freezer = group / 'cgroup.freeze'
+        freezer.write_text('1')
+        systemd = resume_module.Systemd(cgroup_root=self.tmp.name)
+        systemd._run = lambda *args: '/system.slice/' + R1
+        systemd.thaw(R1, 'active')
+        self.assertEqual(freezer.read_text(), '0')
+
+    def test_active_runner_without_cgroup_is_refused(self):
+        systemd = resume_module.Systemd(cgroup_root=self.tmp.name)
+        systemd._run = lambda *args: ''
+        with self.assertRaises(resume_module.Refused):
+            systemd.thaw(R1, 'active')
+        systemd.thaw(R1, 'inactive')
 
     def test_fenced_epoch_and_transitional_state_refuse(self):
         with self.assertRaises(resume_module.Refused):

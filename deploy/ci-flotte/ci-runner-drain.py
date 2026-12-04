@@ -275,6 +275,15 @@ class Host:
             with open(group + "/cgroup.freeze") as f:
                 if f.read().strip() != "0":
                     raise OSError("runner cgroup is already frozen: " + unit)
+            # Record before freezing: SIGKILL can prevent the finally block
+            # from thawing even when the runner turns out to be busy. The
+            # watchdog must therefore know about every unit we may freeze.
+            if verb == "stop" and self.before_stop is not None:
+                active = self._run(["systemctl", "show", "-p", "ActiveState",
+                                    "--value", unit]).strip()
+                if active != "active":
+                    raise OSError("runner is no longer active: " + unit)
+                self.before_stop(unit)
             kill_attempted = False
             action_attempted = False
             try:
@@ -285,11 +294,6 @@ class Host:
                     self._wait_event(group, "frozen", "1")
                     if busy(self, unit):
                         return False
-                    # A transition can durably record its recovery obligation
-                    # while the unit is still frozen and before any process is
-                    # killed. Failure leaves the runner untouched and thaws it.
-                    if verb == "stop" and self.before_stop is not None:
-                        self.before_stop(unit)
                     kill_attempted = True
                     self._kill_frozen(group)
                 finally:

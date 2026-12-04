@@ -23,16 +23,17 @@ class DrainHookTest(unittest.TestCase):
         self.host = drain.Host(cgroup_root=str(root), lock=str(root / 'lock'),
                                before_stop=lambda unit: self.steps.append(('record', unit)))
         self.host._run = lambda args: {'Restart': 'no', 'RestartForceExitStatus': '',
-                                      'ControlGroup': '/system.slice/' + UNIT}[args[3]]
+                                      'ControlGroup': '/system.slice/' + UNIT,
+                                      'ActiveState': 'active'}[args[3]]
         self.host._set_freezer = lambda group, value: self.steps.append(('freeze', value))
         self.host._wait_event = lambda *args, **kwargs: None
         self.host._kill_frozen = lambda group: self.steps.append(('kill', group))
         self.host.act = lambda verb, unit: self.steps.append((verb, unit))
 
-    def test_records_after_idle_check_before_killing(self):
+    def test_records_before_freezing_and_killing(self):
         with mock.patch.object(drain, 'busy', return_value=False):
             self.assertTrue(self.host.act_if_idle('stop', UNIT))
-        self.assertEqual([x[0] for x in self.steps], ['freeze', 'record', 'kill', 'freeze', 'stop'])
+        self.assertEqual([x[0] for x in self.steps], ['record', 'freeze', 'kill', 'freeze', 'stop'])
 
     def test_record_failure_thaws_without_kill(self):
         def fail(unit):
@@ -41,12 +42,12 @@ class DrainHookTest(unittest.TestCase):
         with mock.patch.object(drain, 'busy', return_value=False):
             with self.assertRaises(OSError):
                 self.host.act_if_idle('stop', UNIT)
-        self.assertEqual(self.steps, [('freeze', '1'), ('freeze', '0')])
+        self.assertEqual(self.steps, [])
 
-    def test_busy_or_restart_does_not_record_stop(self):
+    def test_busy_is_recorded_but_restart_does_not_record_stop(self):
         with mock.patch.object(drain, 'busy', return_value=True):
             self.assertFalse(self.host.act_if_idle('stop', UNIT))
-        self.assertEqual(self.steps, [('freeze', '1'), ('freeze', '0')])
+        self.assertEqual(self.steps, [('record', UNIT), ('freeze', '1'), ('freeze', '0')])
         self.steps.clear()
         with mock.patch.object(drain, 'busy', return_value=False):
             self.assertTrue(self.host.act_if_idle('restart', UNIT))
