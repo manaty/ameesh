@@ -10,6 +10,7 @@ class CycleTest(unittest.TestCase):
         self.lease = mock.Mock()
         self.lease.acquire.return_value = 7
         self.lease.renew.return_value = True
+        self.lease.phase.return_value = True
         self.lease.release.return_value = True
         self.remote = mock.Mock()
         self.intent = mock.Mock(return_value=True)
@@ -30,10 +31,11 @@ class CycleTest(unittest.TestCase):
         self.after_mock.side_effect = lambda *a: calls.append('after') or True
         self.lease.acquire.side_effect = lambda *a: calls.append('acquire') or 7
         self.lease.renew.side_effect = lambda *a: calls.append('renew') or True
+        self.lease.phase.side_effect = lambda *a: calls.append(a[-1]) or True
         self.remote.side_effect = lambda verb, epoch: calls.append(verb)
         self.assertEqual(self.run_cycle(), 7)
         self.assertEqual(calls, ['before', 'acquire', 'renew', 'before', 'renew', 'quiesce',
-                                 'after', 'renew', 'status', 'renew', 'halt'])
+                                 'after', 'renew', 'status', 'renew', 'halt_authorized', 'halt'])
         self.lease.release.assert_not_called()
 
     def test_occupied_or_unreadable_never_drains(self):
@@ -91,3 +93,18 @@ class CycleTest(unittest.TestCase):
             self.run_cycle()
         self.remote.assert_not_called()
         self.lease.release.assert_called_once_with('ci-1', 7)
+
+    def test_return_wins_authorization_and_resumes(self):
+        self.lease.phase.side_effect = [False, True, True]
+        with self.assertRaises(cycle.Refused):
+            self.run_cycle()
+        self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7),
+                         mock.call('status', 7), mock.call('resume', 7)])
+        self.lease.release.assert_called_once_with('ci-1', 7)
+
+    def test_unknown_authorization_retains_slot(self):
+        self.lease.phase.side_effect = TimeoutError()
+        with self.assertRaises(cycle.RecoveryPending):
+            self.run_cycle()
+        self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7), mock.call('status', 7)])
+        self.lease.release.assert_not_called()

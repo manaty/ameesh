@@ -2,8 +2,8 @@
 """Fail-closed sequencing for a CI VM transition (#9779).
 
 The lease operations supplied here must commit independently before returning.
-The caller must serialize this sequence with changes to its stop intent. This
-module does not install or activate the endpoint. A sent halt retains its slot
+The return path must serialize its intent with the phase CAS. This module does
+not install or activate the endpoint. A sent halt retains its slot
 until the caller proves the halt or reconciles a completed recovery.
 """
 from . import ci_transition_guard
@@ -33,7 +33,7 @@ def start(host, repo, runner_names, read, lease, remote, still_requested, *, ttl
         raise Refused('CI transition slot occupied')
     if type(epoch) is not int or epoch < 1:
         raise Refused('invalid transition epoch')
-    quiesce_started = quiesce_done = halt_started = False
+    quiesce_started = quiesce_done = halt_started = authorization_uncertain = False
     try:
         if not still_requested() or not lease.renew(host, epoch, ttl_s):
             raise Refused('CI transition no longer authorized')
@@ -53,19 +53,29 @@ def start(host, repo, runner_names, read, lease, remote, still_requested, *, ttl
         remote('status', epoch)
         if not still_requested() or not lease.renew(host, epoch, ttl_s):
             raise Refused('CI transition no longer authorized')
+        # This committed CAS is the linearization point against return intent.
+        # If its outcome is unknown, recovery must inspect the durable phase.
+        authorization_uncertain = True
+        authorized = lease.phase(host, epoch, 'draining', 'halt_authorized')
+        authorization_uncertain = False
+        if not authorized:
+            raise Refused('CI halt authorization refused')
         halt_started = True
         remote('halt', epoch)
         return epoch
     except Exception:
-        if not quiesce_started:
-            # No remote effect was attempted; this epoch can be released.
-            if not lease.release(host, epoch):
-                raise RecoveryPending('CI transition slot release unconfirmed') from None
-        elif quiesce_done and not halt_started:
+        if authorization_uncertain:
+            raise RecoveryPending('CI halt authorization outcome unknown') from None
+        if not quiesce_started or (quiesce_done and not halt_started):
             # The quiesce command has exited; no halt can be in flight.
             # The remote lock excludes the watchdog and any local halt.
             try:
-                remote('resume', epoch)
+                if not lease.phase(host, epoch, 'draining', 'resuming'):
+                    raise RecoveryPending('CI recovery phase unconfirmed')
+                if quiesce_started:
+                    remote('resume', epoch)
+                if not lease.phase(host, epoch, 'resuming', 'idle'):
+                    raise RecoveryPending('CI recovery completion unconfirmed')
                 released = lease.release(host, epoch)
             except Exception:
                 raise RecoveryPending('CI transition recovery unconfirmed') from None
