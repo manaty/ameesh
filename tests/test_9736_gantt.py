@@ -152,6 +152,8 @@ class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
         template = ("INSERT INTO roadmap_project_link_events "
                     "(project_id,version,request_id,revision,action,relation,lot_id,actor,verification,binding_id,authority_version) "
                     "VALUES ('acme/test',{version},'{request}','r','{action}','contribution',{lot},'{actor}','verified',{binding},1)")
+        legacy_template = template.replace(",authority_version)", ")").replace(",{binding},1)", ",{binding})")
+        self.refused(legacy_template.format(version=1, request="unbound-legacy", action="attach", actor="bureau", binding=999999, lot=lot))
         self.refused("SELECT ameesh_roadmap_link_agent_authorized('pg_catalog','acme/test','bureau',1)",
                      "invalid project link schema")
         self.refused(template.format(version=1, request="unbound", action="attach", actor="bureau", binding=999999, lot=lot))
@@ -169,6 +171,9 @@ class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
         detach_verified = template.replace('acme/test', 'acme/verified').format(
             version=2, request="detach-verified", action="detach", actor="bureau", binding=binding, lot=verified_lot)
         self.refused(detach_verified, "cannot detach a verified link")
+        self.refused(legacy_template.replace("acme/test", "acme/verified").format(
+            version=2, request="detach-verified-legacy", action="detach", actor="bureau", binding=binding, lot=verified_lot))
+        self.refused(legacy_template.format(version=1, request="forgery-legacy", action="attach", actor="human:jo", binding=binding, lot=lot))
         self.assertEqual([item["id"] for item in links.project_work(self.db, "acme/verified")["lots"]], [verified_lot])
         self.refused(template.format(version=1, request="forgery", action="attach", actor="human:jo", binding=binding, lot=lot))
         self.refused(template.format(version=1, request="other", action="attach", actor="other", binding=binding, lot=lot))

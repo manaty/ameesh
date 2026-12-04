@@ -64,15 +64,15 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE revision text; definition jsonb; current_version bigint; prior text; prior_state text;
         allowed boolean; trusted boolean; human boolean; principal text;
 BEGIN
-    -- Legacy inserts remain readable as the audit trail for the N-1 window.
-    IF NEW.authority_version IS NULL THEN
+    -- Only the storage owner may use the legacy N-1 path.
+    trusted := current_user::regrole = (SELECT relowner FROM pg_class WHERE oid = TG_RELID);
+    IF NEW.authority_version IS NULL AND trusted THEN
         RETURN NEW;
     END IF;
-    IF NEW.authority_version <> 1 THEN
+    IF NEW.authority_version IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'unsupported link authority version';
     END IF;
     NEW.created_at := clock_timestamp();
-    trusted := current_user::regrole = (SELECT relowner FROM pg_class WHERE oid = TG_RELID);
     human := starts_with(NEW.actor, 'human:');
     principal := CASE WHEN human THEN NEW.actor ELSE 'agent:' || NEW.actor END;
     EXECUTE format('SELECT revision, definition FROM %I.ameesh_roadmap_link_lock_project($1,$2)', TG_TABLE_SCHEMA)
