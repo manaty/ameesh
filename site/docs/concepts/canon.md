@@ -223,6 +223,14 @@ members:
 - Declaring a scope on a canon already synced **retires** the cards left
   outside it: move the cards under the scope in the **same** pull request as
   the key.
+- A host may point its canon at the scoped folder itself
+  (`AMEESH_CANON=<home>/ameesh`). When that folder has no `federation.yaml` of
+  its own, ameesh reads the repository root manifest **at the same commit**,
+  provided its `extensions.ameesh.scope` covers the folder (information
+  `federation-root-inherited`). Modules, roles and review policies then match
+  those of the whole canon. The canon identity and card references stay those
+  of the folder. A canon that has no manifest at all never removes applied
+  project modules on `canon sync`.
 
 ### Module activation
 

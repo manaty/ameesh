@@ -414,7 +414,9 @@ test (three messages → three notifications) caught the bug.
 * **`canon sync` by the runner (spec §4.4)**: when a canon is configured,
   the runner launches `canon sync` for its host **at startup**, then
   periodically (`AMEESH_CANON_SYNC_INTERVAL`, default 300 s; 0 = only at
-  startup). The sync runs in its own thread with its own connection; a
+  startup). `canon_sync: false` (`AMEESH_CANON_SYNC=0`) turns it off
+  entirely, startup included, for a runner whose canon a supervisor syncs:
+  the runner then reads the canon state from the database. The sync runs in its own thread with its own connection; a
   failure (unreadable canon, git, database) is logged through the bounded queue and
   **never stops the runner or a turn**: an unreadable canon closes
   claiming via `canon_state`, which L2 already does. With no canon configured,

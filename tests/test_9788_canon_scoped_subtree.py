@@ -166,11 +166,10 @@ class ScopedSubtreeSyncTest(test_canon._CanonDbCase):
 
 
 class CanonSyncOffTest(unittest.TestCase):
-    def cfg(self, env=None, raw=None):
+    def cfg(self, env=None, raw="{}"):
         path = os.path.join(self.tmp, "config.json")
-        if raw is not None:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(raw)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(raw)
         env = dict(env or {}, AMEESH_CONFIG=path, AMEESH_STATE=self.tmp)
         with mock.patch.dict(os.environ, env, clear=False):
             return config.load(dict(os.environ), register_credentials=False)
@@ -200,7 +199,8 @@ class CanonSyncOffTest(unittest.TestCase):
         runner_mod.Runner.start_canon_sync(fake)
         self.assertTrue(fake._gate_settled.is_set())
         fake._canon_sync_pass.assert_not_called()
-        self.assertIs(runner_mod.Runner.canon_sync_once(fake), True)
+        # the guard runs before any write: the writer admission is not needed
+        self.assertIs(runner_mod.Runner.canon_sync_once.__wrapped__(fake), True)
 
 
 if __name__ == "__main__":

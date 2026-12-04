@@ -1754,6 +1754,10 @@ class Canon:
     #: `canon check` et lues par `ameesh responder`
     applications: list[Application] = field(default_factory=list)
     federation: dict | None = None
+    #: #9788 : `federation` est le manifeste racine du dépôt englobant
+    #: (`federation.yaml@<commit>`), hérité par ce sous-arbre qu'il délimite
+    #: (`extensions.ameesh.scope`) ; vide si le canon porte le sien ou aucun
+    federation_root: str = ""
     #: constats de lecture (source, fédération, frontmatter, champs)
     load_findings: list[Finding] = field(default_factory=list)
     #: faux si la racine n'a pas pu être lue : aucune donnée n'est utilisable
@@ -4499,7 +4503,10 @@ class _Loader:
                 raw = self._read_manifest(root)
                 manifest = self._parse_manifest(raw, root_id) if raw is not None else None
             self._check_repository(root, root_entry)
-        self.canon.federation = manifest
+        inherited = None
+        if manifest is None and root.mode == "git" and root.prefix:
+            inherited = self._root_manifest(root)
+        self.canon.federation = manifest if manifest is not None else inherited
         _identify(self.canon, manifest)   # L42 : avant les fiches (préfixe des références)
         self.canon.sources.append(root)
         if manifest is not None:
@@ -4511,6 +4518,37 @@ class _Loader:
         if self.canon.untrusted:
             self.findings[:] = [dataclasses.replace(f, untrusted=True) for f in self.findings]
         return self.canon
+
+    def _root_manifest(self, root: Source) -> dict | None:
+        """#9788 (manaty/ameesh#7035) : le `federation.yaml` racine du dépôt,
+        au commit lu, quand il délimite ce sous-arbre (`extensions.ameesh.scope`
+        du bundle racine, ou l'ancienne forme `ameesh: {scope}`) : tous les
+        lecteurs d'un même instantané voient les mêmes modules, rôles et
+        règles. L'identité du canon, ses membres et ses fiches ne changent pas
+        (le sous-arbre est déjà le périmètre). Sinon None, sans constat."""
+        raw = git_read(root.repo, root.commit, "federation.yaml", deadline=self.deadline)
+        if raw is None:
+            return None
+        try:
+            manifest = load_yaml(raw.decode("utf-8"), use_pyyaml=self.use_pyyaml)
+        except (UnicodeDecodeError, YamlError):
+            return None
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("members", []), list):
+            return None
+        ext = manifest.get("extensions")
+        ext = ext.get(SCOPE_KEY) if isinstance(ext, dict) else None
+        if ext is None:
+            ext = manifest.get(SCOPE_KEY)
+        scope, problem = parse_scope(ext.get("scope") if isinstance(ext, dict) else None)
+        if problem or not scope or not in_scope(root.prefix, scope):
+            return None
+        self.canon.federation_root = "federation.yaml@%s" % root.commit
+        self.add("federation-root-inherited", INFO,
+                 "%s has no federation.yaml: the repository root manifest at %s scopes it "
+                 "(extensions.%s.scope) and applies" % (root.prefix, root.commit[:12],
+                                                        SCOPE_KEY),
+                 member=root.member, path="federation.yaml")
+        return manifest
 
     def _workspace(self, manifest: dict, root: Source) -> str:
         """Dossier de travail commun : tel que workspace/<workspace_path>/<bundle> = racine."""
@@ -6308,7 +6346,8 @@ def note_identity(canon: Canon) -> None:
     canons sont configurés : seul, un canon n'a pas besoin d'identité."""
     if canon.id_source == ID_FROM_FEDERATION:
         return
-    raw = (canon.federation or {}).get("id") if isinstance(canon.federation, dict) else None
+    raw = (canon.federation or {}).get("id") \
+        if isinstance(canon.federation, dict) and not canon.federation_root else None
     code = "canon-id-invalid" if raw not in (None, "") else "canon-id-missing"
     canon.load_findings.append(Finding(
         code, WARNING,
