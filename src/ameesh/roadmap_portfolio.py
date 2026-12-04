@@ -76,7 +76,7 @@ def scope(tx, project_id, doc, actor):
         data = doc["data"]
         target = links._lot_id(data["target_id"]) if data["target_kind"] == "lot" else data["target_id"]
         lot_id, package_id = (target, None) if data["target_kind"] == "lot" else (None, target)
-        targets = link_store.target(tx, data["target_kind"], target)
+        targets = link_store.target(tx, data["target_kind"], target, lock=False)
         if not targets:
             raise ValueError("target unavailable")
         attached = link_store.attached_canons(tx, project_id, data["relation"], lot_id, package_id)

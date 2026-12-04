@@ -172,7 +172,10 @@ class SignedLinkTest(_Signed):
             "schema": "ameesh-project-decision/1", "operation": "verify", "decision_id": "v",
             "revision": REV, "expected_version": 2,
             "data": {"relation": "contribution", "target_kind": "package", "target_id": "pkg"}}))
-        scope = roadmap_portfolio.scope(self.db, PROJECT, doc, None)
+        # Through the CLI path: its read-only transaction (avis #50599).
+        from types import SimpleNamespace
+        args = SimpleNamespace(command="scope", project=PROJECT, actor=None)
+        scope = roadmap_portfolio.run(self.db, self.cfg, args, doc)["scope"]
         self.assertTrue(scope.startswith("roadmap-verify:acme/routing#2@"), scope)
         receipt = links.change_link(self.db, PROJECT, target_kind="package", target_id="pkg",
                                     relation="contribution", action="verify", actor="human:alex",

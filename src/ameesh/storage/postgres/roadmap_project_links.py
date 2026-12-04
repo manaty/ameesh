@@ -33,7 +33,8 @@ def lock_project(db, project_id):
     return rows[0] if rows else None
 
 
-def target(db, kind, ident):
+def target(db, kind, ident, *, lock=True):
+    """`lock=False` for read-only callers (`portfolio scope`, #9747)."""
     if kind == "lot":
         return db.query("SELECT id, NULL::text AS canon, true AS present,"
                         " false AS canon_ambiguous FROM work_items WHERE id = %s", (ident,))
@@ -43,7 +44,7 @@ def target(db, kind, ident):
         "        coalesce(canon, (SELECT id FROM default_canon)) IS NULL"
         "        AND EXISTS (SELECT 1 FROM canon_state"
         "                     WHERE canon = '' AND canon_id IS NOT NULL) AS canon_ambiguous"
-        " FROM work_packages WHERE id = %s FOR SHARE", (db.cfg.host, ident))
+        " FROM work_packages WHERE id = %s" + (" FOR SHARE" if lock else ""), (db.cfg.host, ident))
 
 
 def history(db, project_id, request_id=None):
