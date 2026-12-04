@@ -257,6 +257,32 @@ class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
                      {"milestone": current}, malformed_after, binding=self.binding)
         self.assertEqual(lifecycle.read(self.db, self.project)["version"], 2)
 
+    def test_guard_takes_the_date_base_from_the_latest_observation(self):
+        self.apply("milestone", {"id": "phase-1", "title": "Phase 1", "kind": "phase"})
+        evidence = {"date": "2026-12-10", "proof": {"kind": "evidence", "ref": "trial"}}
+        lifecycle.apply(self.db, self.project, actor="p9802", revision=self.rev,
+                        expected_version=1, decision_id="observe-1",
+                        operation="observe", data={"milestone": "phase-1", **evidence},
+                        source=SOURCE)
+        milestone = self.view()["milestones"][0]
+        self.assertEqual(milestone["actual"], evidence)
+        before = {"milestone": milestone}
+        after = {"milestone": dict(milestone, initial_target=DATE, forecast=DATE)}
+        receipt = self.raw(self.decision("accept-target",
+                                         {"milestone": "phase-1", "date": DATE},
+                                         version=2), before, after, binding=self.binding)
+        self.assertTrue(receipt["delegated"])
+        self.assertEqual(self.view()["milestones"][0]["initial_target"], DATE)
+        stale = {"milestone": dict(milestone, actual=None)}
+        with self.assertRaisesRegex(database.DbError,
+                                    "does not match the current milestone"):
+            self.raw(self.decision("accept-target",
+                                   {"milestone": "phase-1", "date": DATE}, version=3),
+                     stale, {"milestone": dict(stale["milestone"], initial_target=DATE,
+                                               forecast=DATE)},
+                     binding=self.binding)
+        self.assertEqual(lifecycle.read(self.db, self.project)["version"], 3)
+
     def test_guard_requires_the_agents_own_enrolled_login(self):
         data = {"id": "phase-1", "title": "Phase 1", "kind": "phase"}
         after = {"milestone": {"id": "phase-1", "title": "Phase 1", "kind": "phase",

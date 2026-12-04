@@ -43,6 +43,8 @@ DECLARE
     enrolled_host text;
     registered boolean;
     latest_milestone jsonb;
+    latest_milestone_version bigint;
+    observation jsonb;
     period jsonb;
     period_precision text;
     expected jsonb;
@@ -224,11 +226,23 @@ BEGIN
     END IF;
     -- The base is the milestone's actual latest folded state, not a caller's
     -- claim; the date change may not carry any other state (#9802, review B2).
-    EXECUTE format($q$SELECT after_value->'milestone' FROM %I.roadmap_project_events
+    EXECUTE format($q$SELECT after_value->'milestone', version FROM %I.roadmap_project_events
         WHERE project_id = $1 AND after_value ? 'milestone'
           AND after_value->'milestone'->>'id' = $2
         ORDER BY version DESC LIMIT 1$q$, TG_TABLE_SCHEMA)
-        INTO latest_milestone USING NEW.project_id, payload->>'milestone';
+        INTO latest_milestone, latest_milestone_version USING NEW.project_id, payload->>'milestone';
+    -- `_View` also folds each observation into the milestone's `actual`; an
+    -- observation newer than the latest milestone-bearing event is part of the
+    -- base a legitimate delegated date sends.
+    EXECUTE format($q$SELECT after_value->'observation' FROM %I.roadmap_project_events
+        WHERE project_id = $1 AND after_value ? 'observation'
+          AND decision->'data'->>'milestone' = $2
+          AND version > coalesce($3, 0)
+        ORDER BY version DESC LIMIT 1$q$, TG_TABLE_SCHEMA)
+        INTO observation USING NEW.project_id, payload->>'milestone', latest_milestone_version;
+    IF observation IS NOT NULL THEN
+        latest_milestone := jsonb_set(latest_milestone, '{actual}', observation, true);
+    END IF;
     IF latest_milestone IS NULL
        OR NEW.before_value IS DISTINCT FROM jsonb_build_object('milestone', latest_milestone) THEN
         RAISE EXCEPTION 'delegated date decision does not match the current milestone';
