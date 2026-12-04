@@ -8,7 +8,10 @@
 --   lecture des lots exécutés (`work show`), liaison L41 (`mail bind`), prise
 --   #6839 (`work claim`) et levée de SA réservation par l'exécutant réservé
 --   (#7870, `work external-executor <lot> --clear`), reçus de provenance
---   (hooks), `agent-mail send|inbox|list`.
+--   (hooks), `agent-mail send|inbox|list` ; propositions de liens de projet
+--   (#9768, `portfolio apply` : lecture du projet et du journal, ajout d'un
+--   événement `proposed` ; la garde 0637 vérifie l'acteur, l'hôte, la
+--   délégation et la liaison L41).
 --   #7565 : `release catchup` lit les attestations via la vue barrière
 --   ameesh_staging_attestations (staging.attested seulement), et les preuves
 --   publiques des décisions approuvées déjà consommées via la vue barrière
@@ -76,6 +79,15 @@ INSERT INTO pg_temp.bureau_spec(rel, priv, cols) VALUES
   -- effacer, jamais à réserver (la pose reste un geste de pilote).
   ('work_items','SELECT',NULL),
   ('work_items','UPDATE',ARRAY['external_executor','external_session','external_claim_session','external_claimed_at','external_claim_actor','external_claim_host','external_claim_proof','updated_at']),
+  -- #9768 : propositions de liens de projet. La garde d'insertion (0637) est
+  -- invoker : elle lit la définition du projet et la délégation, puis borne
+  -- l'acteur à l'agent inscrit et la liaison L41 active. La connexion limitée
+  -- n'a que SELECT sur roadmap_projects (aucun verrou de ligne, la
+  -- sérialisation passe par un verrou consultatif) et l'ajout au journal ;
+  -- `zz_ameesh_limited_login` (0637) y rejoue la garde de connexion limitée.
+  ('roadmap_projects','SELECT',NULL),
+  ('roadmap_project_link_events','SELECT',NULL),
+  ('roadmap_project_link_events','INSERT',NULL),
   ('work_item_events','SELECT',NULL),
   ('work_item_events','INSERT',ARRAY['work_item_id','state','note','actor','evidence']),
   ('work_item_milestones','SELECT',NULL),

@@ -6,6 +6,7 @@ import json
 from collections import Counter
 
 from . import canon as cards
+from . import roadmap_project_lock
 
 
 def _text(value):
@@ -191,6 +192,10 @@ def sync_accepted(tx, canon):
             revision = cards.make_ref(canon, root.member, "federation.yaml", root.commit)
         changes.append((key, revision, previous["definition"], False))
     for key, revision, definition, active in changes:
+        # Same key as the link guard and change_link (#9768): a link proposal
+        # and a canonical revision change are ordered, so a link records a
+        # revision that was current when it was written.
+        roadmap_project_lock.acquire(tx, key)
         payload = json.dumps(definition, ensure_ascii=False)
         tx.execute(
             "INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active)"
