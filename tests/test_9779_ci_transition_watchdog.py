@@ -14,12 +14,13 @@ class WatchdogTest(unittest.TestCase):
         calls = []
         def run(args):
             calls.append(args)
-            return 'active\n' if args[0] == 'systemctl' else ''
+            return 'ActiveState=active\nSubState=waiting\n' if args[0] == 'systemctl' else ''
         self.assertEqual(module.arm(42, 120, run), 'ameesh-ci-resume-42.timer')
         self.assertEqual(calls[0], ['systemd-run', '--unit=ameesh-ci-resume-42',
                                     '--on-active=120s', '--property=DefaultDependencies=yes',
                                     module.RESUME, '42'])
-        self.assertEqual(calls[1], ['systemctl', 'is-active', 'ameesh-ci-resume-42.timer'])
+        self.assertEqual(calls[1], ['systemctl', 'show', '--property=ActiveState,SubState',
+                                    'ameesh-ci-resume-42.timer'])
 
     def test_failure_is_never_an_armed_timer(self):
         with self.assertRaises(module.Refused):
@@ -33,8 +34,11 @@ class WatchdogTest(unittest.TestCase):
                 module.arm(epoch, seconds)
 
     def test_expired_or_unreadable_timer_refuses_subsequent_action(self):
-        module.require_armed(42, lambda argv: 'active\n')
-        for state in ('inactive', 'failed', ''):
+        module.require_armed(42, lambda argv: 'ActiveState=active\nSubState=waiting\n')
+        for state in ('ActiveState=active\nSubState=elapsed\n',
+                      'ActiveState=inactive\nSubState=dead\n',
+                      'ActiveState=active\n',
+                      'ActiveState=active\nActiveState=active\nSubState=waiting\n', ''):
             with self.assertRaises(module.Refused):
                 module.require_armed(42, lambda argv: state)
         def unavailable(argv):

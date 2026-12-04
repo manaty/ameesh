@@ -43,7 +43,16 @@ def require_armed(epoch, run=_run):
     """Refuse a drain or halt when the epoch's recovery timer has fired."""
     name = timer_name(epoch)
     try:
-        if run(['systemctl', 'is-active', name]).strip() != 'active':
+        output = run(['systemctl', 'show', '--property=ActiveState,SubState', name])
+        states = {}
+        for line in output.splitlines():
+            key, sep, value = line.partition('=')
+            if not sep or key in states:
+                raise Refused('unreadable recovery timer state')
+            states[key] = value
+        # A non-repeating timer may remain active (elapsed) after it fires.
+        # Only waiting proves that its recovery service has not been queued.
+        if states != {'ActiveState': 'active', 'SubState': 'waiting'}:
             raise Refused('recovery timer is not active')
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refused('cannot inspect recovery timer') from exc
