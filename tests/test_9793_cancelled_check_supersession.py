@@ -12,13 +12,13 @@ La règle : un check requis négatif dont l'exécution Actions est
 `completed`/`cancelled` est remplacé par le check run **plus récent** du même
 nom, de la même application et du même workflow, `SUCCESS` sur la même tête —
 et dont l'exécution est `completed`/`success`. Le remplaçant doit en outre
-être le **dernier** check run pertinent du nom : un rouge ou une attente plus
-récent, même du même workflow, ne se masque pas derrière un vert intermédiaire
-quand le rollup est en retard (B de cx2). Tout le reste garde la porte fermée :
-un vrai rouge de test, un workflow homonyme, une date absente, un remplaçant
-encore en cours, une lecture impossible. Le témoin couvre aussi le passage
-complet de l'auto-merge d'un paquet, la porte lisant parfois un rollup de PR en
-retard de quelques secondes.
+être le **dernier** check run pertinent du nom : un rouge plus récent ou un
+check encore en cours, même du même workflow, ne se masque pas derrière un
+vert intermédiaire quand le rollup est en retard (B de cx2 et de l'auditeur).
+Tout le reste garde la porte fermée : un vrai rouge de test, un workflow
+homonyme, une date absente, un remplaçant encore en cours, une lecture
+impossible. Le témoin couvre aussi le passage complet de l'auto-merge d'un
+paquet, la porte lisant parfois un rollup de PR en retard de quelques secondes.
 """
 from __future__ import annotations
 
@@ -249,6 +249,21 @@ class CancelledCheckSupersessionTest(unittest.TestCase):
                 LATEST_RUN: run_proof(LATEST_RUN, "", status="in_progress")}
         gh = HeadGh(check_runs=[OLD_CHECK, INTERMEDIATE_CHECK,
                                 LATEST_PENDING_CHECK], runs=runs)
+        self.assertEqual(_gate([rollup(OLD_CHECK)], gh)[0],
+                         ["tests (FAILURE)"])
+
+    def test_a_pending_check_started_before_the_green_finished_masks_it(self):
+        # B de l'auditeur : le vert 13:50:00→13:50:12, l'attente démarre à
+        # 13:50:06 et court encore. Comparer le début de l'attente à la fin du
+        # vert la ferait passer pour antérieure ; GitHub, lui, attend sa
+        # conclusion. Tout check en cours du nom ferme la porte.
+        pending = check(LATEST_RUN, LATEST_JOB, "",
+                        "2026-12-04T13:50:06Z", None, status="in_progress")
+        runs = {OLD_RUN: run_proof(OLD_RUN, "cancelled"),
+                INTERMEDIATE_RUN: run_proof(INTERMEDIATE_RUN, "success"),
+                LATEST_RUN: run_proof(LATEST_RUN, "", status="in_progress")}
+        gh = HeadGh(check_runs=[OLD_CHECK, INTERMEDIATE_CHECK, pending],
+                    runs=runs)
         self.assertEqual(_gate([rollup(OLD_CHECK)], gh)[0],
                          ["tests (FAILURE)"])
 

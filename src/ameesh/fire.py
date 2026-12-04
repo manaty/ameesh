@@ -1332,9 +1332,9 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
     application et du même workflow est vert sur la même tête
     (`_supersede_cancelled_checks`) : un re-run remplace un run annulé, et le
     rollup de la PR peut être en retard de quelques secondes. Le vert doit être
-    le dernier check pertinent du nom : un rouge ou une attente plus récent,
-    même du même workflow, garde la porte fermée (B de cx2). Sans preuve
-    d'annulation, rien n'est remplacé."""
+    le dernier check pertinent du nom : un rouge plus récent ou un check encore
+    en cours, même du même workflow, garde la porte fermée (B de cx2). Sans
+    preuve d'annulation, rien n'est remplacé."""
     from . import radar
     rollup = radar.latest_rollup(rollup)
     pairs = _required_pairs(required)
@@ -1850,13 +1850,21 @@ def _latest_check_run(candidate, runs, name: str, app: int | None) -> bool:
     compte toutes les sources). Tout autre run du même nom dans ce périmètre
     doit être **prouvé antérieur** au candidat ; un run plus récent — rouge,
     en attente, d'un autre workflow — le masque, et une comparaison
-    indécidable garde la porte fermée."""
+    indécidable garde la porte fermée.
+
+    #9793 (B de l'auditeur) : un run encore en cours bloque, quel que soit
+    l'ordre des dates. Comparer son `started_at` à la fin du candidat le
+    ferait passer pour antérieur alors qu'il a démarré après lui et que
+    GitHub attend sa conclusion (cas : vert 10:00→10:40, attente démarrée
+    10:20)."""
     for run in runs or ():
         if not isinstance(run, dict) or run is candidate \
                 or run.get("name") != name:
             continue
         if app is not None and run.get("app_id") != app:
             continue
+        if str(run.get("status") or "").strip().lower() != "completed":
+            return False
         if _check_run_newer(run, candidate) \
                 or not _check_run_newer(candidate, run):
             return False
@@ -1918,10 +1926,10 @@ def _supersede_cancelled_checks(name: str, entries, provenance, *, slug: str | N
     remplacent rien.
 
     #9793 (B de cx2) : le remplaçant doit être le **dernier** check run
-    pertinent du nom — un rouge ou une attente plus récent, même du même
-    workflow, ne se masque pas derrière un vert intermédiaire quand le rollup
-    est en retard. `app` borne ce dernier contrôle : l'application imposée du
-    requis, ou None (toutes applications, un nom sans app imposée).
+    pertinent du nom — un rouge plus récent ou un check encore en cours, même
+    du même workflow, ne se masque pas derrière un vert intermédiaire quand le
+    rollup est en retard. `app` borne ce dernier contrôle : l'application
+    imposée du requis, ou None (toutes applications, un nom sans app imposée).
 
     La lecture des check runs de la tête n'est faite qu'après avoir prouvé
     qu'un négatif vient d'une exécution annulée : un vrai rouge ne paie qu'une
