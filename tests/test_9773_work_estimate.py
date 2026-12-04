@@ -38,7 +38,7 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(obs["size"], "s")
         self.assertEqual(obs["profile"], "m/high")
         self.assertEqual(obs["effort_minutes"], 120.0)
-        self.assertEqual(obs["delay_minutes"], 45.0)
+        self.assertEqual(obs["delay_minutes"], 50.0)      # request → delivery
         self.assertEqual(obs["cost_usd"], 1.5)          # the void line is out
         self.assertAlmostEqual(obs["stages"]["assignment"], 1000.0 / 60.0)
         self.assertEqual(obs["stages"]["work"], 120.0)
@@ -46,7 +46,25 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(obs["stages"]["review"], 60.0)
         self.assertEqual(obs["stages"]["ci"], 20.0)
         self.assertEqual(obs["stages"]["delivery"], 5.0)  # 4000 − 3700
-        self.assertEqual(obs["delivered_ts"], 3700.0)      # the first finish
+        self.assertEqual(obs["delivered_ts"], 4000.0)     # the delivery
+
+    def test_delay_ends_at_delivery_even_after_the_merge(self):
+        row = {"id": 12, "app": "nexlink", "type": "evolution",
+               "change_size": "m", "assignee": "dev-a", "created_ts": 0.0,
+               "merged_ts": 3600.0, "delivered_ts": 7200.0}
+        obs = work_estimate.observation(row)
+        self.assertEqual(obs["delay_minutes"], 120.0)     # 2 h, not 1 h
+        self.assertEqual(obs["stages"]["delivery"], 60.0)  # staging + prod
+        self.assertEqual(obs["delivered_ts"], 7200.0)
+
+    def test_delivery_before_the_merge_never_shortens_the_delay(self):
+        row = {"id": 13, "app": "ameesh", "type": "evolution",
+               "change_size": "s", "assignee": "dev-a", "created_ts": 0.0,
+               "merged_ts": 3600.0, "delivered_ts": 1800.0}
+        obs = work_estimate.observation(row)
+        self.assertEqual(obs["delay_minutes"], 60.0)
+        self.assertEqual(obs["stages"]["delivery"], 0.0)
+        self.assertEqual(obs["delivered_ts"], 3600.0)
 
     def test_profile_is_the_assignees_first_turn_not_another_agent(self):
         row = {"id": 8, "app": "ameesh", "type": "bug", "change_size": "m",
@@ -100,6 +118,22 @@ class ObservationTest(unittest.TestCase):
         obs = work_estimate.observation(row, None, turns)
         self.assertEqual(obs["profile"], "?")
         self.assertIsNone(obs["cost_usd"])
+
+
+class VisibilityTest(unittest.TestCase):
+    def test_human_performance_is_for_the_person_or_the_project_responsible(self):
+        self.assertTrue(work_estimate.visible_to(
+            "human:smichea", seen_by="human:smichea", responsible=None))
+        # the project's responsible sees the people of that project
+        self.assertTrue(work_estimate.visible_to(
+            "human:alice", seen_by="human:smichea", responsible="human:smichea"))
+        # another human, even with a responsible, sees nothing
+        self.assertFalse(work_estimate.visible_to(
+            "human:alice", seen_by="human:other", responsible="human:smichea"))
+        self.assertFalse(work_estimate.visible_to(
+            "human:alice", seen_by="", responsible="human:smichea"))
+        self.assertTrue(work_estimate.visible_to(
+            "deepseek-flash/max", seen_by="", responsible=None))
 
 
 class FormatTest(unittest.TestCase):
@@ -186,6 +220,16 @@ class FormatTest(unittest.TestCase):
         self.assertIn("effort  insufficient data", text)
         self.assertIn("assignee: unassigned", text)
 
+    def test_a_restricted_human_profile_is_said_in_the_text(self):
+        body = self._body()
+        body["target"]["profile"] = "?"
+        text = work_estimate.format_estimate(
+            body, {"id": 7, "title": "a lot"},
+            assignee="human:smichea", restricted=True)
+        self.assertIn("human profile hidden: visible to the person and the "
+                      "project's responsible only", text)
+        self.assertIn("(?)", text.splitlines()[1])
+
 
 class EstimateCommandTest(PgTestCase):
     """End-to-end on the test database: six delivered lots and one target."""
@@ -232,6 +276,12 @@ class EstimateCommandTest(PgTestCase):
         self.db.execute("UPDATE work_items SET assignee = %s WHERE id = %s",
                         (assignee, lot["id"]))
         return lot
+
+    def _responsible_package(self):
+        self.db.execute(
+            "INSERT INTO work_packages (id, kind, title, responsible, team,"
+            " canon_ref) VALUES ('ameesh-test', 'epic', 'ameesh',"
+            " 'human:smichea', 'ameesh', 'test')")
 
     def setUp(self):
         super().setUp()
@@ -305,8 +355,51 @@ class EstimateCommandTest(PgTestCase):
         proc = self._run("--assignee", "human:smichea", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         body = json.loads(proc.stdout)
-        self.assertEqual(body["target"]["profile"], "human:smichea")
+        # an agent requester may not see the person's performance (§8): the
+        # profile stays a hole and the broader team group answers.
+        self.assertEqual(body["target"]["profile"], "?")
         self.assertEqual(body["effort"]["level"], "project,type,size")
+        text = self._run("--assignee", "human:smichea")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("human profile hidden", text.stdout)
+
+    def test_the_person_and_the_responsible_see_the_human_profile(self):
+        self._responsible_package()
+        self.target = self._target(assignee="human:smichea")
+        body, item, label, restricted = work_estimate.estimate(
+            self.db, self.target["id"], cfg=self.cfg, seen_by="human:smichea")
+        self.assertFalse(restricted)
+        self.assertEqual(body["target"]["profile"], "human:smichea")
+        self.assertEqual(label, "human:smichea")
+        hidden, _, _, restricted = work_estimate.estimate(
+            self.db, self.target["id"], cfg=self.cfg, seen_by="human:someone-else")
+        self.assertTrue(restricted)
+        self.assertEqual(hidden["target"]["profile"], "?")
+        self.assertEqual(hidden["effort"]["level"], "project,type,size")
+
+    def test_human_profiles_stay_holes_for_a_plain_requester(self):
+        self._responsible_package()
+        lot = self._delivered("human delivered", assignee="human:smichea")
+        hidden = work_estimate.observations(
+            self.db, cfg=self.cfg, seen_by="")
+        self.assertEqual([o["profile"] for o in hidden if o["lot"] == lot["id"]],
+                         ["?"])
+        shown = work_estimate.observations(
+            self.db, cfg=self.cfg, seen_by="human:smichea")
+        self.assertEqual([o["profile"] for o in shown if o["lot"] == lot["id"]],
+                         ["human:smichea"])
+
+    def test_delay_includes_the_delivery_after_the_merge(self):
+        # six lots merged 1 day ago, delivered (staging/prod) 2 h later: the
+        # total delay is request → delivery, not request → merge.
+        self.db.execute(
+            "INSERT INTO work_item_milestones (work_item_id, kind, at)"
+            " SELECT id, 'delivered', now() - interval '22 hours'"
+            " FROM work_items WHERE state = 'delivered'")
+        explained = self._run("--explain")
+        self.assertEqual(explained.returncode, 0, explained.stderr)
+        self.assertIn("delay   1 d 2 h p50", explained.stdout)
+        self.assertIn("delivery 2 h / 2 h (6)", explained.stdout)
 
     def test_missing_half_of_the_profile_comes_from_the_last_turn(self):
         self.register("dev-c", "deepseek", model="deepseek-flash", cwd=self.tmp)

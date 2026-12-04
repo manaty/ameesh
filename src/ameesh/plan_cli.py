@@ -320,13 +320,14 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
         return _plan(db, args, cfg)
     if command == "estimate":
         from . import work_estimate
-        body, item, assignee = work_estimate.estimate(
+        body, item, assignee, restricted = work_estimate.estimate(
             db, args.id, assignee=args.assignee, cfg=cfg)
         if args.json:
             print(json.dumps(body, ensure_ascii=False, indent=2))
         else:
             print(work_estimate.format_estimate(body, item, assignee=assignee,
-                                                explain=args.explain))
+                                                explain=args.explain,
+                                                restricted=restricted))
         return 0
     if command == "estimates":
         from . import estimates

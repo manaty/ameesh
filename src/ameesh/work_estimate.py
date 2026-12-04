@@ -26,14 +26,21 @@ written and no network is read; the result is the engine's contract, with
   A lot with no attributable turn of its assignee keeps an unknown profile:
   a historical turn is never reconstructed from the current registry;
 * `effort_minutes` = `work_item_measures.agent_minutes` (phase `agent`) for
-  an agent; a human's effort is a hole until #9777. `delay_minutes` = first
-  delivery (merged, or delivered outside target) − creation;
+  an agent; a human's effort is a hole until #9777. `delay_minutes` = the
+  delivery (the `delivered` milestone when it comes after the merge, else the
+  merge) − creation;
 * stages from the measure (`work`, `human`, `review`, `ci`), the start
   (`assignment`) and an explicit `delivered` milestone after the merge
   (`delivery`, 0 when the merge is the delivery);
 * `cost_usd` = sum of the non-void `turn_costs.usd` attributed to the lot,
   a hole when no turn is attributed and for a human profile (a human's cost
   is not an agent's ledger; #9777).
+
+A human profile follows spec #7034 §8: it is visible to the person and to the
+project's responsible only. Any other requester (including every agent
+session) gets `?` for that profile, so no per-person group forms and the
+estimate falls back to the team-level groups; the full visibility model is
+#9777's.
 
 The command is deliberately independent of the reference table (#9774) and
 of the automatic estimate on `work add` (#9775): it is the read-only surface
@@ -114,6 +121,80 @@ def assignee_profile(db, cfg, name, *, option: str = "assignee"):
 
 
 # --------------------------------------------------------------------------
+# who may see a human's performance (spec #7034 §8)
+# --------------------------------------------------------------------------
+
+def requester(cfg, db) -> str:
+    """The identity asking for the estimate: an agent of the session, or
+    `human:<unix user>` for a human terminal.
+
+    An agent session never becomes a human here: `agent_session_reason` also
+    sees an agent ancestor, so unsetting the identity is not a way in. An
+    empty string means "no identified requester", and authorizes nothing.
+    """
+    from . import decisions
+
+    try:
+        agent = decisions.agent_session_reason(cfg, db)
+    except Exception:  # noqa: BLE001 — an unreadable session is not a human
+        return ""
+    if agent:
+        actor, _ = work.resolve_actor(cfg, db)
+        if actor == work.UNKNOWN_ACTOR:
+            return ""
+        # The owner's verified chat session carries the human's name through
+        # the agent channel: a declared Member is that person, not an agent.
+        try:
+            return work.known_human(db, actor, cfg) or actor
+        except Exception:  # noqa: BLE001 — an unreadable canon is not a human
+            return actor
+    try:
+        return decisions.current_human()
+    except Exception:  # noqa: BLE001 — no OS user, no human
+        return ""
+
+
+def project_responsible(db, cfg, project) -> str | None:
+    """The human responsible for `project`: the `responsible` of a WorkPackage
+    of that team (the project's PO rule), else the configured default human,
+    else the only declared human. Read-only; an unreadable source is skipped
+    rather than failing the estimate."""
+    from .notify import normalize_human, parse_config
+
+    try:
+        packages = storage.of(db).packages.all()
+    except Exception:  # noqa: BLE001 — a package read is not the pass
+        packages = []
+    for package in packages:
+        if package.get("team") != project and package.get("id") != project:
+            continue
+        human = normalize_human(package.get("responsible"))
+        if human:
+            return human
+    try:
+        human = normalize_human(parse_config(getattr(cfg, "notify", None)).default_human)
+        if human:
+            return human
+    except Exception:  # noqa: BLE001 — no usable notify configuration
+        pass
+    try:
+        names = sorted(cfg.human_names)
+        if len(names) == 1:
+            return normalize_human(names[0])
+    except Exception:  # noqa: BLE001 — no declared human
+        pass
+    return None
+
+
+def visible_to(human: str, *, seen_by: str, responsible: str | None) -> bool:
+    """§8: a person's performance is visible to that person and to the
+    project's responsible, nobody else. An agent's profile is not gated."""
+    if not human or not human.startswith(work.HUMAN_PREFIX):
+        return True
+    return bool(seen_by) and (seen_by == human or seen_by == responsible)
+
+
+# --------------------------------------------------------------------------
 # observations (pure mapping, then the database adapter)
 # --------------------------------------------------------------------------
 
@@ -174,10 +255,17 @@ def observation(row, measure=None, turns=()) -> dict:
     if valid and not human:
         cost = round(sum(_number(line.get("usd")) or 0.0 for line in valid), 6)
 
+    # §1: the delay runs from the request to the DELIVERY. On a mesh where the
+    # merge is the delivery (ameesh staging) there is no later milestone; on
+    # Nexlink the `delivered` milestone comes after staging/prod, and the delay
+    # must include it (the engine's `delivered_ts` − `created_ts`).
+    end = delivered if (delivered is not None and finished is not None
+                        and delivered > finished) else finished
+
     delay = None
     stages: dict = {}
-    if created is not None and finished is not None:
-        delay = max(0.0, (finished - created) / 60.0)
+    if created is not None and end is not None:
+        delay = max(0.0, (end - created) / 60.0)
     if created is not None and started is not None:
         stages["assignment"] = max(0.0, (started - created) / 60.0)
     if measure is not None:
@@ -202,16 +290,19 @@ def observation(row, measure=None, turns=()) -> dict:
            "cost_usd": cost,
            "stages": stages}
     if finished is not None:
-        out["delivered_ts"] = finished
+        out["delivered_ts"] = end
     return out
 
 
-def observations(db, *, limit: int = HISTORY_LIMIT) -> list[dict]:
+def observations(db, *, limit: int = HISTORY_LIMIT, cfg=None,
+                 seen_by: str = "") -> list[dict]:
     """The corpus: one observation per delivered lot of the mesh.
 
     Three read-only queries at most (the delivered lots, their measures, the
-    attributed turn lines); no write, no clock.
-    """
+    attributed turn lines); no write, no clock. A human profile stays `?` when
+    the requester may not see that person's performance (§8); the lot still
+    feeds the broader, team-level groups. The responsible of a project is read
+    once per project."""
     rows = storage.of(db).work.estimate_history(app=None, limit=limit)
     ids = [int(row["id"]) for row in rows]
     measures = {int(measure["work_item_id"]): measure
@@ -219,9 +310,27 @@ def observations(db, *, limit: int = HISTORY_LIMIT) -> list[dict]:
     lines: dict = defaultdict(list)
     for line in storage.of(db).turn_costs.work_item_lines(ids):
         lines[int(line["work_item_id"])].append(line)
-    return [observation(row, measures.get(int(row["id"])),
-                        lines.get(int(row["id"]), ()))
-            for row in rows]
+    responsibles: dict = {}
+
+    def allowed(human, project):
+        if not seen_by:
+            return False
+        if seen_by == human:
+            return True
+        if project not in responsibles:
+            responsibles[project] = (project_responsible(db, cfg, project)
+                                     if cfg is not None else None)
+        return seen_by == responsibles[project]
+
+    corpus = []
+    for row in rows:
+        obs = observation(row, measures.get(int(row["id"])),
+                          lines.get(int(row["id"]), ()))
+        profile = obs["profile"]
+        if profile.startswith(work.HUMAN_PREFIX) and not allowed(profile, obs["project"]):
+            obs["profile"] = UNKNOWN
+        corpus.append(obs)
+    return corpus
 
 
 def target(item: dict, profile: str | None) -> dict:
@@ -235,16 +344,20 @@ def target(item: dict, profile: str | None) -> dict:
 
 
 def estimate(db, lot, *, assignee: str | None = None, cfg=None,
-             limit: int = HISTORY_LIMIT):
-    """`(ameesh-estimate/1 body, lot item, assignee label)` for `lot`.
+             limit: int = HISTORY_LIMIT, seen_by: str | None = None):
+    """`(ameesh-estimate/1 body, lot item, assignee label, restricted)` for
+    `lot`; `restricted` says the target's human profile was hidden by §8.
 
     `assignee` overrides the lot's actual assignee for the target profile. It
     changes the estimate, never the lot (read-only). Unknown lots and explicit
-    unknown assignees raise :class:`WorkEstimateError`.
+    unknown assignees raise :class:`WorkEstimateError`. `seen_by` defaults to
+    the session's requester (:func:`requester`); tests pass it explicitly.
     """
     item = work.get(db, lot)
     if item is None:
         raise WorkEstimateError("lot %s not found" % lot)
+    if seen_by is None:
+        seen_by = requester(cfg, db)
     if assignee is not None:
         label, profile = assignee_profile(db, cfg, assignee, option="--assignee")
     else:
@@ -254,8 +367,16 @@ def estimate(db, lot, *, assignee: str | None = None, cfg=None,
             # an assignee no longer in the registry keeps the estimate (the
             # profile dimension is unknown, broader groups still apply).
             label, profile = (item.get("assignee") or "").strip() or None, None
-    body = engine.build(observations(db, limit=limit)).estimate(target(item, profile))
-    return body, item, label
+    restricted = False
+    if profile and profile.startswith(work.HUMAN_PREFIX):
+        project = item.get("app") or item.get("workstream") or UNKNOWN
+        responsible = (project_responsible(db, cfg, project)
+                       if cfg is not None else None)
+        if not visible_to(profile, seen_by=seen_by, responsible=responsible):
+            profile, restricted = None, True
+    body = engine.build(observations(db, limit=limit, cfg=cfg,
+                                     seen_by=seen_by)).estimate(target(item, profile))
+    return body, item, label, restricted
 
 
 # --------------------------------------------------------------------------
@@ -319,9 +440,10 @@ def _stages_text(stages: dict, *, explain: bool) -> str:
 
 
 def format_estimate(body: dict, item: dict, *, assignee: str | None = None,
-                    explain: bool = False) -> str:
+                    explain: bool = False, restricted: bool = False) -> str:
     """The human-readable form; `--explain` adds the target, the corpus size,
-    each group and effectif and the full fallback path."""
+    each group and effectif and the full fallback path. `restricted` says the
+    target's human profile was hidden by the privacy rule (§8)."""
     wanted = body.get("target") or {}
     who = assignee or (item.get("assignee") or "").strip() or "unassigned"
     profile = wanted.get("profile") or UNKNOWN
@@ -329,6 +451,10 @@ def format_estimate(body: dict, item: dict, *, assignee: str | None = None,
         item.get("id"), (item.get("title") or "").strip(),
         wanted.get("type") or UNKNOWN, wanted.get("size") or UNKNOWN)]
     lines.append("assignee: %s (%s)" % (who, profile))
+    if restricted:
+        lines.append("human profile hidden: visible to the person and the "
+                     "project's responsible only (spec #7034 §8; full "
+                     "visibility model #9777)")
     if explain:
         lines.append("target: project %s · type %s · size %s · profile %s" % (
             wanted.get("project") or UNKNOWN, wanted.get("type") or UNKNOWN,

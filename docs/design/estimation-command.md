@@ -42,7 +42,7 @@ One observation per lot, never two:
 | `project`, `type`, `size` | `work_items.app` (else `workstream`), `.type`, `.change_size` (declared) |
 | `profile` | `human:<id>` for a human assignee; otherwise the assignee's **first** non-void attributed turn (`turn_costs.model` + `.effort`). No attributed turn of the assignee → unknown (`?`); a historical turn is never reconstructed from the current registry. |
 | `effort_minutes` | `work_item_measures.agent_minutes` (phase `agent`), for an agent. A human's effort stays a hole until #9777. |
-| `delay_minutes` | first delivery (the `merged` milestone, or `delivered` outside target) − `work_items.created_at` |
+| `delay_minutes` | request → **delivery**: `created_at` to the `delivered` milestone when it comes after the merge (Nexlink staging/prod), else to the `merged` milestone (ameesh: the merge is the delivery) |
 | `stages.assignment` | `started_at` − `created_at` |
 | `stages.work`, `human`, `review`, `ci` | the measure's phase minutes |
 | `stages.delivery` | the `delivered` milestone after the merge; `0` when the merge **is** the delivery (ameesh staging), or when no delivered milestone exists |
@@ -68,15 +68,33 @@ command says so explicitly instead of inventing them.
 
 ## Privacy
 
-The engine is an internal calculation. This command is a planning surface: it
-returns the estimate of the target, never a ranking of people and never a
-per-person performance detail. The visibility and the 12-month retention of a
-human profile are owned by #9777, which also fills human effort from traces.
+Spec #7034 §8: a person's performance is visible only to that person and to
+the project's responsible; agents' profiles are visible to the whole team.
+The command applies that rule before building the model:
+
+* the requester is the session's agent, or `human:<unix user>` for a human
+  terminal. An agent session is detected including through an agent ancestor,
+  so unsetting `AGENT_MAIL_NAME` does not turn an agent into a human; an
+  unidentified requester authorizes nothing;
+* the project's responsible is the `responsible` of a WorkPackage of that
+  team (else the configured default human, else the only declared human);
+* a human profile outside that circle stays `?` in the corpus and in the
+  target, so no per-person group can form and the estimate falls back to the
+  team-level groups; the text says the profile is hidden (`--json` keeps the
+  `ameesh-estimate/1` contract unchanged).
+
+The full visibility model and the 12-month retention of human profiles are
+owned by #9777, which also fills human effort from traces. This command never
+ranks people and never exposes a per-person performance detail it is not
+allowed to show.
 
 ## Tests
 
 `tests/test_9773_work_estimate.py` covers the pure mapping (profile from the
 first attributed turn, human profile, void turns excluded from cost, holes
-kept), the text and `--explain` renderings, and an end-to-end run on the test
-database: delivered lots with measures and priced turns, `--json` against the
-contract, `--assignee` falling back to a broader group, and the text form.
+kept, delay ending at the delivery even after the merge), the privacy gate
+(person and responsible allowed, plain requester restricted), the text and
+`--explain` renderings, and an end-to-end run on the test database: delivered
+lots with measures and priced turns, a delivery milestone after the merge,
+`--json` against the contract, `--assignee` falling back to a broader group,
+the hidden human profile, and the text form.
