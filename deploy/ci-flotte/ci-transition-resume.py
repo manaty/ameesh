@@ -114,7 +114,10 @@ def main(argv):
     epoch = int(argv[0])
     exclusion = _sibling('exclusion')
     journal = _sibling('journal').Journal('/run/ameesh-ci-transition')
-    exclusion.recover_if_safe(lambda: resume(journal, epoch, Systemd()))
+    fence = _sibling('epoch').Fence('/var/lib/ameesh-ci-transition')
+    with exclusion.transition_lock('/run/lock/ameesh-ci-transition-command.lock'):
+        fence.apply(epoch, 'close')
+        exclusion.recover_if_safe(lambda: resume(journal, epoch, Systemd()))
 
 
 if __name__ == '__main__':

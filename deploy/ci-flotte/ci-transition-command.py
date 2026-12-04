@@ -15,6 +15,8 @@ import sys
 
 CONFIG = '/etc/ameesh-ci-transition.json'
 RUNTIME = '/run/ameesh-ci-transition'
+EPOCH_DIR = '/var/lib/ameesh-ci-transition'
+COMMAND_LOCK = '/run/lock/ameesh-ci-transition-command.lock'
 DRAIN = '/usr/local/sbin/ameesh-ci-runner-drain'
 
 
@@ -45,7 +47,18 @@ def enrollment(path, unit_re):
     return data
 
 
-def execute(verb, epoch, data, journal, watchdog, exclusion, drain, prepare, resume):
+def execute(verb, epoch, data, journal, watchdog, exclusion, drain, prepare, resume, fence):
+    if verb not in ('quiesce', 'status', 'halt', 'resume'):
+        raise ValueError('invalid operation')
+    # This outer lock spans the remote effect. The inner drain lock remains
+    # shared with the existing periodic drain and systemd recovery checks.
+    with exclusion.transition_lock(COMMAND_LOCK):
+        fence.apply(epoch, {'quiesce': 'open', 'status': 'require',
+                            'halt': 'require', 'resume': 'close'}[verb])
+        return _execute(verb, epoch, data, journal, watchdog, exclusion, drain, prepare, resume)
+
+
+def _execute(verb, epoch, data, journal, watchdog, exclusion, drain, prepare, resume):
     expected = frozenset(data['units'])
     if verb == 'quiesce':
         prepare.drain_once(epoch, data['watchdog_seconds'], expected, journal,
@@ -81,7 +94,8 @@ def main(argv):
     watchdog = load(here / 'ci-transition-watchdog.py', 'ci_watchdog')
     prepare = load(here / 'ci-transition-prepare.py', 'ci_prepare')
     resume = load(here / 'ci-transition-resume.py', 'ci_resume')
-    execute(argv[0], int(argv[1]), data, journal, watchdog, exclusion, drain, prepare, resume)
+    fence = load(here / 'ci-transition-epoch.py', 'ci_epoch').Fence(EPOCH_DIR)
+    execute(argv[0], int(argv[1]), data, journal, watchdog, exclusion, drain, prepare, resume, fence)
 
 
 if __name__ == '__main__':

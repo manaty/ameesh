@@ -108,16 +108,20 @@ class ResumeTest(unittest.TestCase):
 
 class EntryTest(unittest.TestCase):
     def test_entry_runs_recovery_under_shutdown_exclusion(self):
+        import contextlib
         calls = []
         exclusion = mock.Mock()
+        exclusion.transition_lock.return_value = contextlib.nullcontext()
         exclusion.recover_if_safe.side_effect = lambda action: (calls.append('locked'), action())
         journal_module_mock = mock.Mock()
-        with mock.patch.object(resume_module, '_sibling', side_effect=[exclusion, journal_module_mock]), \
+        epoch_module = mock.Mock()
+        with mock.patch.object(resume_module, '_sibling', side_effect=[exclusion, journal_module_mock, epoch_module]), \
              mock.patch.object(resume_module, 'Systemd') as systemd, \
              mock.patch.object(resume_module, 'resume', side_effect=lambda *args: calls.append(args)):
             resume_module.main(['5'])
         self.assertEqual(calls, ['locked', (journal_module_mock.Journal.return_value, 5, systemd.return_value)])
         journal_module_mock.Journal.assert_called_once_with('/run/ameesh-ci-transition')
+        epoch_module.Fence.return_value.apply.assert_called_once_with(5, 'close')
 
     def test_entry_rejects_bad_epoch_before_any_side_effect(self):
         with mock.patch.object(resume_module, '_sibling') as sibling:
