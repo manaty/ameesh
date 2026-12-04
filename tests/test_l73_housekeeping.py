@@ -1484,6 +1484,48 @@ class MenageDbTest(PgTestCase):
         self.assertIn("untracked", alertes[0]["detail"])
         self.assertIn("no archive policy", alertes[0]["detail"])
 
+    def test_retrait_sans_marge_de_budget_reprend_la_ligne_au_passage_suivant(self):
+        """#9761 : quand il reste moins de `GIT_TIMEOUT` à la tranche
+        worktrees, le retrait propre ne démarre pas, la ligne n'est PAS
+        marquée `kept` (« pass budget too short ») et le curseur reste sur la
+        ligne précédente : la tranche suivante reprend le worktree en tête et
+        le retire. Avant, la ligne partait `kept` et le curseur l'abandonnait
+        jusqu'au tour complet suivant."""
+        _sans_processus(self)
+        main = _repo(self.tmp)
+        fini = self._lot("fini")
+        disparu = os.path.join(self.tmp, "deja-parti")
+        premier = storage.of(self.db).housekeeping.register_worktree(
+            host="pc", path=disparu, repo=menage.common_dir(main), agent="a1",
+            lot=None, turn_id="t", branch="", head="")
+        propre = self._suivi(main, "propre", fini)
+        work.close(self.db, fini, abandoned=True)
+        plus_tard = time.time() + 2 * 3600
+        curseurs = []
+        # 15 s < GIT_TIMEOUT (20 s) : de quoi lire l'état, pas de quoi retirer.
+        _entries, plan = menage._worktree_pass(
+            self.db, "pc", dry_run=False, protected=set(), running=set(),
+            now=plus_tard, known_agents=("a1",), budget=menage.PassBudget(15.0),
+            on_cursor=curseurs.append)
+        self.assertTrue(os.path.isdir(propre))
+        ligne = [p for p in plan if p.get("path") == propre]
+        self.assertEqual(ligne[0]["action"], "attend", ligne[0])
+        self.assertIn("pass budget too short", ligne[0]["detail"])
+        statut = {r["path"]: r["status"]
+                  for r in storage.of(self.db).housekeeping.worktrees("pc")}
+        self.assertEqual(statut[propre], "active")   # pas `kept`
+        # le curseur désigne la ligne examinée AVANT le worktree, pas lui
+        self.assertEqual(curseurs, [[float(premier["created_ts"]), int(premier["id"])]])
+        # tranche neuve : le travail reprend à la ligne laissée, et la retire
+        menage._worktree_pass(
+            self.db, "pc", dry_run=False, protected=set(), running=set(),
+            now=plus_tard, known_agents=("a1",), budget=menage.PassBudget(60.0),
+            cursor=curseurs[0])
+        self.assertFalse(os.path.exists(propre))
+        statut = {r["path"]: r["status"]
+                  for r in storage.of(self.db).housekeeping.worktrees("pc")}
+        self.assertEqual(statut[propre], "removed")
+
     def test_unreadable_ok_de_l_hote_est_passe_au_garde_fou_processus(self):
         """L230/#1807 : le plan des worktrees passe `policy.unreadable_ok` à
         `worktree_in_use` — un processus illisible déclaré par l'hôte ne
