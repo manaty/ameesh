@@ -45,16 +45,23 @@ class GanttPostgresTest(project_links_tests.ProjectLinksTest):
                         "'{\"title\":\"A\",\"responsible\":\"human:alex\"}'::jsonb")
         first = self.lot("One")
         second = self.lot("Two")
-        # Historical accepted links existed before the new insert guard.
-        self.db.execute("ALTER TABLE roadmap_project_link_events DISABLE TRIGGER roadmap_project_link_insert_guard")
+        # Historical accepted links existed before the new insert guard and
+        # before the 0634 contract trigger: both are disabled for the fixture.
+        self.db.execute("ALTER TABLE roadmap_project_link_events "
+                        "DISABLE TRIGGER roadmap_project_link_insert_guard")
+        self.db.execute("ALTER TABLE roadmap_project_link_events "
+                        "DISABLE TRIGGER roadmap_project_link_authority_contract")
         try:
             self.db.execute("INSERT INTO roadmap_project_link_events "
-                            "(project_id,version,request_id,revision,action,relation,lot_id,actor) "
-                            "VALUES ('acme/routing',1,'first','main@abc','attach','contribution',%s,'human:alex'), "
-                            "('acme/inspection',1,'second','main@abc','attach','contribution',%s,'human:alex')",
+                            "(project_id,version,request_id,revision,action,relation,lot_id,actor,authority_version) "
+                            "VALUES ('acme/routing',1,'first','main@abc','attach','contribution',%s,'human:alex',NULL), "
+                            "('acme/inspection',1,'second','main@abc','attach','contribution',%s,'human:alex',NULL)",
                             (first, second))
         finally:
-            self.db.execute("ALTER TABLE roadmap_project_link_events ENABLE TRIGGER roadmap_project_link_insert_guard")
+            self.db.execute("ALTER TABLE roadmap_project_link_events "
+                            "ENABLE TRIGGER roadmap_project_link_authority_contract")
+            self.db.execute("ALTER TABLE roadmap_project_link_events "
+                            "ENABLE TRIGGER roadmap_project_link_insert_guard")
         self.db.execute("INSERT INTO work_item_dependencies(work_item_id, blocker_id, created_by) "
                         "VALUES (%s, %s, 'agent')", (first, second))
         with self.db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
@@ -123,16 +130,39 @@ class LinkAuthorityPostgresTest(project_links_tests.ProjectLinksTest):
         with self.assertRaisesRegex(links.LinkError, "signed"):
             self.change("lot", lot, 1, "verify", actor="human:alex", action="verify")
 
-    def test_previous_writer_attachment_remains_visible(self):
+    def test_previous_writer_is_refused_and_historical_rows_stay_visible(self):
+        from ameesh import db as database
         lot = self.lot("N-1")
-        self.previous_insert("roadmap_project_link_events", {
-            "project_id": "acme/routing", "version": 1, "request_id": "previous",
-            "revision": "main@abc", "action": "attach", "relation": "contribution",
-            "lot_id": lot, "actor": "legacy-agent"}, added=("verification", "binding_id", "authority_version"))
-        self.assertIsNone(self.db.query("SELECT authority_version FROM roadmap_project_link_events WHERE request_id='previous'")[0]["authority_version"])
+        # A row recorded before the contraction keeps its null marker: no
+        # historical row is rewritten, and readers still see it. The fixture
+        # disables both the insert guard and the 0634 contract trigger.
+        self.db.execute("ALTER TABLE roadmap_project_link_events "
+                        "DISABLE TRIGGER roadmap_project_link_insert_guard")
+        self.db.execute("ALTER TABLE roadmap_project_link_events "
+                        "DISABLE TRIGGER roadmap_project_link_authority_contract")
+        try:
+            self.db.execute("INSERT INTO roadmap_project_link_events "
+                            "(project_id,version,request_id,revision,action,relation,lot_id,actor,"
+                            " authority_version) VALUES "
+                            "('acme/routing',1,'previous','main@abc','attach','contribution',%s,"
+                            "'legacy-agent',NULL)", (lot,))
+        finally:
+            self.db.execute("ALTER TABLE roadmap_project_link_events "
+                            "ENABLE TRIGGER roadmap_project_link_authority_contract")
+            self.db.execute("ALTER TABLE roadmap_project_link_events "
+                            "ENABLE TRIGGER roadmap_project_link_insert_guard")
+        self.assertEqual(self.db.query("SELECT authority_version FROM roadmap_project_link_events WHERE request_id='previous'")[0]["authority_version"], None)
         view = links.project_work(self.db, "acme/routing")
         self.assertEqual(view["lots"][0]["id"], lot)
         self.assertEqual(view["lots"][0]["paths"][0]["verification"], "verified")
+        # The previous writer itself is no longer accepted, even by the storage owner.
+        with self.assertRaisesRegex(database.DbError, "authority version is required"):
+            self.previous_insert("roadmap_project_link_events", {
+                "project_id": "acme/routing", "version": 2, "request_id": "previous-2",
+                "revision": "main@abc", "action": "detach", "relation": "contribution",
+                "lot_id": lot, "actor": "legacy-agent"},
+                added=("verification", "binding_id", "authority_version"))
+        self.assertEqual(len(links.link_history(self.db, "acme/routing")), 1)
 
 from . import test_6881_bureau_role_limite as limited_login_tests
 
@@ -167,8 +197,10 @@ class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
                         "FROM roadmap_projects WHERE id='acme/test'")
         verified_lot = self.db.query("INSERT INTO work_items(title) VALUES ('verified') RETURNING id")[0]["id"]
         self.db.execute("INSERT INTO roadmap_project_link_events "
-                        "(project_id,version,request_id,revision,action,relation,lot_id,actor) "
-                        "VALUES ('acme/verified',1,'human','r','attach','contribution',%s,'human:jo')", (verified_lot,))
+                        "(project_id,version,request_id,revision,action,relation,lot_id,actor,"
+                        "authority_version) "
+                        "VALUES ('acme/verified',1,'human','r','attach','contribution',%s,'human:jo',1)",
+                        (verified_lot,))
         detach_verified = template.replace('acme/test', 'acme/verified').format(
             version=2, request="detach-verified", action="detach", actor="bureau", binding=binding, lot=verified_lot)
         self.refused(detach_verified, "cannot detach a verified link")
@@ -200,6 +232,6 @@ def load_tests(loader, tests, pattern):
              "GanttPostgresTest.test_snapshot_with_cross_project_edge",
              "DelegatedDatePostgresTest.test_delegate_only_accepts_or_revises_date",
              "LinkAuthorityPostgresTest.test_agent_proposes_human_verifies_and_unauthorized_is_denied",
-             "LinkAuthorityPostgresTest.test_previous_writer_attachment_remains_visible",
+             "LinkAuthorityPostgresTest.test_previous_writer_is_refused_and_historical_rows_stay_visible",
              "LimitedLinkPostgresTest.test_bound_limited_agent_cannot_forge_human_or_verify"]
     return loader.loadTestsFromNames(names, module=__import__(__name__, fromlist=["*"]))
