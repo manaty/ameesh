@@ -196,6 +196,8 @@ KEPT = (
     # #9654 (0626) : le journal append-only conserve l'auteur de la décision
     # de rattachement à sa date, y compris après un renommage de l'agent.
     "roadmap_project_link_events.actor",
+    # #9747 (0635) : signataire de l'approbation owner à sa date, preuve figée.
+    "roadmap_project_link_events.signed_by",
     "work_module_milestones.actor",
     # #9569 (0618): who lifted the creation freeze, validated by
     # `work.corrector` at the time of the gesture — dated audit evidence like
