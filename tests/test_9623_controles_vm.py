@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import glob
 import os
 from pathlib import Path
 import subprocess
@@ -50,7 +51,12 @@ class ControlesVmVmTest(unittest.TestCase):
             'deploy/mise-a-jour/venv-processus.py': b'venv v2\n',
             'deploy/vm-adapter/remote/vm-remote.py': b'remote v2\n',
         }
-        for source, contenu in self.objets.items():
+        # #9794 : modules du venv adaptateur cible, importes par runners/mail.
+        self.modules = {
+            'src/ameesh/db.py': b'db v2\n',
+            'src/ameesh/config.py': b'config v2\n',
+        }
+        for source, contenu in list(self.objets.items()) + list(self.modules.items()):
             ecrire(self.repo / source, contenu)
         self.git('init', '-q')
         self.git('add', '.')
@@ -77,9 +83,25 @@ class ControlesVmVmTest(unittest.TestCase):
             relatif = self.mod_installe(source)
             ecrire(self.adapter / relatif,
                    (contenu or {}).get(source, source_contenu))
+        # #9794 : le venv adaptateur est un lien versionne vers venv-<sha12>.
+        base = self.adapter / ('venv-' + self.sha[:12])
+        for source, source_contenu in self.modules.items():
+            relatif = self.mod_installe_module(source)
+            ecrire(base / 'lib/python3.12/site-packages' / relatif,
+                   (contenu or {}).get(source, source_contenu))
+        lien = self.adapter / 'venv'
+        if not lien.is_symlink():
+            lien.symlink_to(base.name)
+        return base
 
     def mod_installe(self, source: str) -> str:
         for relatif, attendu in self.mod.FICHIERS:
+            if attendu == source:
+                return relatif
+        raise AssertionError(source)
+
+    def mod_installe_module(self, source: str) -> str:
+        for relatif, attendu in self.mod.MODULES:
             if attendu == source:
                 return relatif
         raise AssertionError(source)
@@ -97,15 +119,30 @@ class ControlesVmVmTest(unittest.TestCase):
     def test_chemins_sont_absolus_sous_l_adapter(self):
         p = self.lancer('--chemins', '--adapter', str(self.adapter))
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout.splitlines(), [
+        lignes = p.stdout.splitlines()
+        self.assertEqual(lignes[:3], [
             str(self.adapter / 'checks/health.py'),
             str(self.adapter / 'checks/venv-processus.py'),
             str(self.adapter / 'remote/vm-remote.py'),
+        ])
+        # #9794 : le venv cible est un motif `python3.*` que le shell distant
+        # developpe ; les deux modules sont nommes.
+        self.assertEqual(lignes[3:], [
+            str(self.adapter / 'venv/lib/python3.*/site-packages/ameesh/db.py'),
+            str(self.adapter / 'venv/lib/python3.*/site-packages/ameesh/config.py'),
         ])
         relative = self.lancer('--chemins', '--adapter', 'adapter-relatif')
         self.assertEqual(relative.returncode, 0, relative.stderr)
         self.assertTrue(all(Path(ligne).is_absolute()
                             for ligne in relative.stdout.splitlines()))
+
+    def test_chemin_de_motif_non_sur_refuse(self):
+        """staging.sh passe le motif au shell distant : un adaptateur qui
+        porte un autre metacaractere est refuse, jamais echappe a moitie."""
+        p = self.lancer('--chemins', '--adapter',
+                        str(self.root / 'adaptateur avec espace'))
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn('motif non sur', p.stderr)
 
     def test_lecture_sha256sum_stricte(self):
         bon = 'a' * 64
@@ -136,6 +173,15 @@ class ControlesVmVmTest(unittest.TestCase):
         self.assertTrue(data['lots_complets'])
         self.assertTrue(all(fiche['lots'] == []
                             for fiche in data['fichiers'].values()))
+        # #9794 : les modules du venv cible sont lus a travers le lien versionne
+        # et comparés au commit, comme les copies root.
+        db = data['fichiers'][str(
+            self.adapter / 'venv/lib/python3.12/site-packages/ameesh/db.py')]
+        self.assertEqual(db['verdict'], 'ok', db)
+        self.assertEqual(db['source'], 'src/ameesh/db.py')
+        self.assertEqual(
+            db['resolu'],
+            str(self.adapter / 'venv/lib/python3.12/site-packages/ameesh/db.py'))
 
     def test_copie_ancienne_retard_et_detail(self):
         self.installer({'deploy/vm-adapter/remote/checks/health.py': b'health v1\n'})
@@ -295,10 +341,13 @@ class ControlesVmVmTest(unittest.TestCase):
 
     def test_lecture_distante_et_entree_standard(self):
         self.installer()
-        sortie = ''.join(
-            '%s  %s\n' % (hashlib.sha256((self.adapter / relatif).read_bytes()).hexdigest(),
-                          self.adapter / relatif)
-            for relatif, _ in self.mod.FICHIERS)
+        lignes = []
+        for motif, _ in self.mod.controles(str(self.adapter)):
+            for chemin in sorted(glob.glob(motif)) or [motif]:
+                lignes.append('%s  %s\n' % (
+                    hashlib.sha256(Path(chemin).read_bytes()).hexdigest(),
+                    chemin))
+        sortie = ''.join(lignes)
         fichier = self.root / 'lecture.txt'
         fichier.write_text(sortie)
         for args, entree in ((['--lecture', str(fichier)], None),

@@ -899,8 +899,12 @@ mecanisme autorise ; sans tag, il rapporte « en retard, attend tag ».
 Depuis #9623, l'attestation porte aussi le champ additif `controles_vm` :
 verdict des copies root `/opt/ameesh-vm-adapter` par hote, lots dont le
 correctif n'est pas installe avec leurs hotes et fichiers, et drapeau
-`lots_complets`. `lots` ne contient que les lots actifs : un lot exclu par une
-copie root ancienne, ou par une liste d'attribution incomplete, passe dans
+`lots_complets`. Depuis #9794, la comparaison couvre aussi les modules
+`ameesh/db.py` et `ameesh/config.py` du venv cible (`venv` ->
+`venv-<sha12>`), importes par les verbes forces `runners` et `mail` : un venv
+ancien produit le meme `retard` nomme et la meme exclusion des lots. `lots` ne
+contient que les lots actifs : un lot exclu par une
+copie ancienne, ou par une liste d'attribution incomplete, passe dans
 `lots_inactifs` (`lots_demandes` garde la demande du staging). Les
 consommateurs qui deduisent une livraison (`activation`, observations
 `deployed`, confirmation GitHub de release) ne comptent pas un lot exclu ;
