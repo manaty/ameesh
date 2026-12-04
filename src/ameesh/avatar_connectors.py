@@ -69,10 +69,26 @@ from . import spawn
 SETTINGS_FILE = "avatar-connectors.json"
 PREFIX = "connector:"
 _CONNECTOR_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+#: #9748: Claude's `allowedMcpServers[].serverName` schema (2.1.296) accepts
+#: only these characters and silently ignores any other entry, so a declared
+#: `mcp:` server name outside it would never be loaded. Refuse it at the
+#: card's declaration instead of writing an entry Claude drops.
+SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _TOOL_RE = re.compile(r"mcp__([A-Za-z0-9_-]+?)__([A-Za-z0-9_-]+)")
 REFUSAL = ("echo 'ameesh: tool not in the avatar card (#6085/#7859 read-only allow-list)' >&2; "
            "exit 2")
 JOURNAL = "agent-mail read-journal"
+
+
+def server_name(value: str) -> str:
+    """A declared `mcp:` name Claude can actually admit by name (#9748)."""
+    if not SERVER_NAME.fullmatch(value):
+        raise spawn.SpawnToolsError(
+            'avatar-mcp-name-invalid',
+            'mcp server name %r is invalid: Claude accepts only letters, digits, '
+            '`_` and `-` in allowedMcpServers[].serverName and silently ignores '
+            'any other entry, so the declared server would never load' % value)
+    return value
 
 
 def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False,
@@ -82,8 +98,10 @@ def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False,
     Returns (built-in tools, {mcp server: [exact tools]},
     {connector: [exact tools]}). A connector without a named tool, or an
     `mcp__<server>__<tool>` whose server is not declared, is refused: a
-    declaration never widens to "every tool". In strict (`enforce`) mode an
-    `mcp:` server must name its read tools too.
+    declaration never widens to "every tool". An `mcp:` server whose name
+    Claude cannot admit in `allowedMcpServers[].serverName` is refused too
+    (#9748). In strict (`enforce`) mode an `mcp:` server must name its read
+    tools too.
 
     `full` (#9737) is the owner's-full-harness exception: the declared servers
     are granted whole, so naming their tools is optional. The authorization
@@ -91,6 +109,9 @@ def split(tools: Iterable[str], mcp: Iterable[str], *, strict: bool = False,
     not here; this function only applies the card.
     """
     tools = list(tools)
+    # A name Claude cannot admit by name is refused at the declaration: the
+    # settings entry would be dropped and the server silently absent (#9748).
+    mcp = [server_name(value) for value in mcp]
     connectors: dict[str, list[str]] = {}
     for value in tools:
         if value.startswith(PREFIX):
@@ -167,7 +188,7 @@ def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
     """The private settings document that applies the read-only policy."""
     known = dict(block.connectors_known)
     named = dict(block.connectors_named)
-    mcp = list(mcp)
+    mcp = [server_name(value) for value in mcp]
     allowed = [{'serverName': name} for name in mcp]
     for name in connectors:
         if name in known:
