@@ -247,7 +247,7 @@ def add_parsers(work_sub, func) -> None:
     p_est.add_argument("--actor", default="", help="who publishes (--publish)")
     p_est.add_argument("--mesh", default=None, metavar="NAME",
                        help="name of the publishing mesh, written in the table "
-                            "(--publish; e.g. manaty, tpk)")
+                            "(--publish)")
     p_est.set_defaults(func=func)
 
     p_sched = work_sub.add_parser(
