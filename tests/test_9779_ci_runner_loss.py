@@ -17,6 +17,34 @@ class RunnerLossTest(unittest.TestCase):
     def reason(self, annotations, job=None):
         return runner_loss_reason(job or self.job, {'ci-1-1'}, self.start, annotations)
 
+    def test_fake_github_loss_is_recorded_and_retry_is_idempotent(self):
+        job = dict(self.job, id=42, status='completed')
+        def read(path):
+            if '/annotations?' in path:
+                return [{'message': 'The runner lost communication with the server'}]
+            if '/jobs?' in path:
+                return {'total_count': 1, 'jobs': [job]}
+            runs = ([{'id': 7, 'updated_at': '2026-12-04T10:02:00Z'}]
+                    if 'status=completed' in path else [])
+            return {'total_count': len(runs), 'workflow_runs': runs}
+
+        class Queue:
+            def __init__(self):
+                self.events = {}
+
+            def ci_runner_loss_emit(self, host, event):
+                self.events.setdefault((event['repo'], event['run_id'], event['job_id']),
+                                       (host, event.copy()))
+
+        queue = Queue()
+        for _ in range(2):
+            ci_runner_loss.inspect_and_record(read, 'manaty/ameesh', {'ci-1-1'},
+                                             self.start, 'ci-1', queue)
+        self.assertEqual(list(queue.events.values()), [
+            ('ci-1', {'repo': 'manaty/ameesh', 'run_id': 7, 'job_id': 42,
+                      'runner_name': 'ci-1-1',
+                      'criterion': 'lost communication with the server'})])
+
     def test_inspection_is_not_acknowledged_if_a_loss_cannot_be_recorded(self):
         event = {'repo': 'example/project', 'run_id': 1, 'job_id': 2,
                  'runner_name': 'ci-1-1', 'criterion': 'annotations unreadable'}
