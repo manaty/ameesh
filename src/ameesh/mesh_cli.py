@@ -2270,6 +2270,9 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
         item["estimate_reference"] = estimates.proposal(
             db, type=item.get("type"), size=item.get("change_size"),
             assignee=item.get("assignee"))
+        # #9774 : effort et délai p50/p80 de la table v2 (sans table v2 : None)
+        item["estimate_reference_v2"] = estimates.proposal_v2(
+            db, app=item.get("app"), type=item.get("type"))
         # L160d : résolutions préparées où le lot est l'un des deux côtés
         from . import resolutions
         item["resolutions"], error = resolutions.of_lot_or_error(db, lot_id)
@@ -2596,6 +2599,10 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 ref = estimates.proposal(db, type=item.get("type"), size=item.get("change_size"),
                                          assignee=item.get("assignee"))
                 print("reference: %s" % estimates.proposal_label(ref))
+                ref_v2 = estimates.proposal_v2(db, app=item.get("app"),
+                                               type=item.get("type"))
+                if ref_v2 is not None:
+                    print("reference v2: %s" % estimates.proposal_v2_label(ref_v2))
                 # L157c: planned dates at the p80, in the assignee's queue ordered
                 # at the median (only with a published reference table)
                 from . import lot_schedule
@@ -3091,6 +3098,9 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     estimates.proposal_label(item["estimate_reference"]),
                     " — size %s" % estimates.SIZE_LABELS.get(item["change_size"])
                     if item.get("change_size") else ""))
+                if item.get("estimate_reference_v2"):
+                    print("reference v2: %s" % estimates.proposal_v2_label(
+                        item["estimate_reference_v2"]))
                 if item["measure"]:
                     print("phases   : %s" % lot_measures.describe_phases(item["measure"]))
                     print("size     : %s" % lot_measures.describe_size(item["measure"]))

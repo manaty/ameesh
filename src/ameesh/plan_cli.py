@@ -239,11 +239,15 @@ def add_parsers(work_sub, func) -> None:
     p_est.add_argument("--json", action="store_true", help="schema ameesh-estimates/1")
     p_est.add_argument("--publish", action="store_true",
                        help="auditor pass (L157b): computes and publishes the duration "
-                            "reference table (schema ameesh-estimate-reference/1), which "
-                            "work add and work show read; clears estimate_bias; the "
-                            "auditor (or a human) only, and a table identical to the one "
-                            "in force is not republished (#3501, #3502)")
+                            "reference table of this mesh (schema ameesh-estimate-reference/2: "
+                            "the v1 groups plus effort, delay and cost p50/p80 by type and "
+                            "by executor profile, #9774), which work add and work show read; "
+                            "clears estimate_bias; the auditor (or a human) only, and a table "
+                            "identical to the one in force is not republished (#3501, #3502)")
     p_est.add_argument("--actor", default="", help="who publishes (--publish)")
+    p_est.add_argument("--mesh", default=None, metavar="NAME",
+                       help="name of the publishing mesh, written in the table "
+                            "(--publish; e.g. manaty, tpk)")
     p_est.set_defaults(func=func)
 
     p_sched = work_sub.add_parser(
@@ -307,7 +311,7 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
                 print("error: --publish covers all projects (without --app)",
                       file=sys.stderr)
                 return 2
-            row = estimates.publish(db, actor=args.actor)
+            row = estimates.publish(db, actor=args.actor, mesh_name=args.mesh)
             if args.json:
                 print(json.dumps(row, ensure_ascii=False, indent=2))
             else:

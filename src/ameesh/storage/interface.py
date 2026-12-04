@@ -76,7 +76,7 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
                    mark_delegate_turn due_delegations resolve_delegation
                    overdue_delegations returned_delegations follow_up_watch backlog_add
                    backlog_basket_add backlog auto_takes_since unassigned_lots issue_feed set_issue_ref set_estimate
-                   estimates mark_started estimate_history
+                   estimates mark_started estimate_history estimate_observations
                    (Postgres optional: issue_refs)
    packages       all get upsert retire lock_sync
    actions         get recent attempts events log_event last_event_note
@@ -2867,10 +2867,19 @@ class WorkItems(Domain):
         auteur, source et nombre d'estimations."""
 
     @abc.abstractmethod
+    def estimate_observations(self, *, limit: int) -> list[dict]:
+        """#9774 : les lots livrés, les plus récents d'abord, une ligne par
+        lot pour le moteur d'estimation : projet, type, taille déclarée,
+        assigné, création, début, livraison, minutes d'agent (tours
+        attribués), de relecture, de CI, humaines, de livraison après la
+        fusion, coût des tours attribués, modèle et effort de l'auteur. Un
+        trou reste None."""
+
+    @abc.abstractmethod
     def publish_reference(self, body: dict, *, actor: str) -> dict:
         """L157b : publie une table de référence des durées (schéma
-        `ameesh-estimate-reference/1`) ; rend `{id, published_by,
-        published_ts}`."""
+        `ameesh-estimate-reference/1`, `/2` depuis #9774) ; rend `{id,
+        published_by, published_ts}`."""
 
     @abc.abstractmethod
     def reference(self) -> dict | None:
