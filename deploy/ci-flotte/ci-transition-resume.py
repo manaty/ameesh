@@ -67,7 +67,19 @@ class Systemd:
 
 def resume(journal, epoch, systemd):
     """Keep obligations on any failure; clear only after all runners are active."""
-    data = journal.read()
+    try:
+        data = journal.read()
+    except FileNotFoundError:
+        # A previous resume may have completed while its SSH reply was lost.
+        # Never act on an old receipt when a new transition is present.
+        data = journal.recovered(epoch)
+        if any(systemd.state(unit) != 'active' for unit in data['units']):
+            raise Refused('recovered runner is no longer active')
+        for unit in data['units']:
+            systemd.thaw(unit, 'active')
+        if any(systemd.state(unit) != 'active' for unit in data['units']):
+            raise Refused('recovered runner is no longer active')
+        return
     if type(epoch) is not int or data['epoch'] != epoch:
         raise Refused('transition epoch mismatch')
     for unit in data['units']:

@@ -54,6 +54,23 @@ class ResumeTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.journal.read()
 
+    def test_lost_resume_reply_can_be_retried_with_matching_receipt(self):
+        resume_module.resume(self.journal, 5, self.systemd)
+        resume_module.resume(self.journal, 5, self.systemd)
+        self.assertEqual(self.systemd.started, [R1])
+        with self.assertRaises(journal_module.Refused):
+            resume_module.resume(self.journal, 6, self.systemd)
+        self.systemd.states[R1] = 'inactive'
+        with self.assertRaises(resume_module.Refused):
+            resume_module.resume(self.journal, 5, self.systemd)
+
+    def test_old_receipt_cannot_override_new_transition(self):
+        resume_module.resume(self.journal, 5, self.systemd)
+        self.journal.begin(6)
+        with self.assertRaises(resume_module.Refused):
+            resume_module.resume(self.journal, 5, self.systemd)
+        self.assertEqual(self.journal.read()['epoch'], 6)
+
     def test_failure_retains_all_obligations_for_retry(self):
         self.systemd.fail = True
         with self.assertRaises(OSError):

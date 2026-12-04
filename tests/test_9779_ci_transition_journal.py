@@ -41,6 +41,21 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(self.journal.read()['units'], [UNIT])
         self.assertEqual(os.listdir(self.tmp.name), ['transition.json'])
 
+    def test_recovery_receipt_is_atomic_and_epoch_fenced(self):
+        self.journal.begin(7)
+        self.journal.record(7, UNIT)
+        with mock.patch.object(module.os, 'replace', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.journal.clear(7)
+        self.assertEqual(self.journal.read()['units'], [UNIT])
+        self.journal.clear(7)
+        self.assertEqual(self.journal.recovered(7)['units'], [UNIT])
+        with self.assertRaises(module.Refused):
+            self.journal.recovered(8)
+        self.journal.begin(8)
+        with self.assertRaises(module.Refused):
+            self.journal.recovered(7)
+
     def test_rejects_existing_journal_and_untrusted_inputs(self):
         self.journal.begin(7)
         with self.assertRaises(module.Refused):

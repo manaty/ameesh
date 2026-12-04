@@ -14,6 +14,7 @@ import stat
 
 UNIT = re.compile(r'^actions\.runner\.[A-Za-z0-9_.@-]+\.service$')
 NAME = 'transition.json'
+RECOVERED = 'recovered.json'
 LIMIT = 65536
 
 
@@ -43,8 +44,8 @@ class Journal:
             raise Refused('invalid transition journal')
         return data
 
-    def _read(self, dfd):
-        fd = os.open(NAME, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    def _read(self, dfd, name=NAME):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
@@ -98,6 +99,23 @@ class Journal:
         finally:
             os.close(dfd)
 
+    def recovered(self, epoch):
+        """Read an atomic completion receipt only if no transition is active."""
+        dfd = self._dir()
+        try:
+            try:
+                os.stat(NAME, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Refused('transition journal already exists')
+            data = self._read(dfd, RECOVERED)
+            if type(epoch) is not int or data['epoch'] != epoch:
+                raise Refused('transition epoch mismatch')
+            return data
+        finally:
+            os.close(dfd)
+
     def record(self, epoch, unit):
         dfd = self._dir()
         try:
@@ -118,7 +136,10 @@ class Journal:
             data = self._read(dfd)
             if type(epoch) is not int or data['epoch'] != epoch:
                 raise Refused('transition epoch mismatch')
-            os.unlink(NAME, dir_fd=dfd)
+            # The rename both clears the obligation and leaves a receipt for
+            # an SSH retry whose first reply was lost. It is serialized by
+            # the same lock as drain and halt, and disappears on reboot.
+            os.replace(NAME, RECOVERED, src_dir_fd=dfd, dst_dir_fd=dfd)
             os.fsync(dfd)
         finally:
             os.close(dfd)
