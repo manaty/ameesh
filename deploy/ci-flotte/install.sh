@@ -50,7 +50,7 @@ RECOVER_SERVICE=ameesh-ci-runner-recover.service
 RECOVER_TIMER=ameesh-ci-runner-recover.timer
 RECOVER_TOOL=/usr/local/sbin/ameesh-ci-runner-recover
 TRANSITION_DIR=/usr/local/libexec/ameesh-ci-transition
-TRANSITION_FILES=(ci-transition-exclusion.py ci-transition-journal.py ci-transition-prepare.py ci-transition-resume.py ci-transition-watchdog.py)
+TRANSITION_FILES=(ci-transition-command.py ci-transition-exclusion.py ci-transition-journal.py ci-transition-prepare.py ci-transition-resume.py ci-transition-watchdog.py)
 DRY=0
 MODE=""
 

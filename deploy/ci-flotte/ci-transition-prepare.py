@@ -52,3 +52,33 @@ def drain_once(epoch, delay_s, expected, journal, watchdog, exclusion, drain, ho
             raise RuntimeError('drain journal differs from enrollment')
         if drain.runner_units(host.active_units()):
             raise RuntimeError('runner remains active after drain')
+
+
+def ready_check(epoch, expected, journal, watchdog, drain, host, systemd):
+    """Check local obligations while the caller holds the shared lock."""
+    if (type(epoch) is not int or epoch < 1
+            or not isinstance(expected, (set, frozenset)) or not expected
+            or any(not isinstance(unit, str) or not drain.UNIT_RE.fullmatch(unit)
+                   for unit in expected)):
+        raise ValueError('invalid transition or enrolled runner units')
+
+    data = journal.read()
+    if data['epoch'] != epoch or set(data['units']) != expected:
+        raise RuntimeError('drain journal differs from enrollment')
+    if drain.runner_units(host.active_units()):
+        raise RuntimeError('runner remains active after drain')
+    # state() refuses unloaded units and pending systemd jobs.
+    if any(systemd.state(unit) != 'inactive' for unit in expected):
+        raise RuntimeError('runner stop is not complete')
+    watchdog.require_armed(epoch)
+    return True
+
+
+def halt_once(epoch, expected, journal, watchdog, exclusion, drain, host, systemd):
+    """Enqueue halt under the recovery lock after repeating local proofs.
+
+    The caller must independently hold the durable transition lease and have
+    obtained the final GitHub proof. The watchdog remains armed until shutdown.
+    """
+    exclusion.enqueue_poweroff(lambda: ready_check(epoch, expected, journal,
+                                                   watchdog, drain, host, systemd))

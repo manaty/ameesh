@@ -69,5 +69,41 @@ class PrepareTest(unittest.TestCase):
         journal.clear.assert_not_called()
 
 
+class HaltTest(unittest.TestCase):
+    def setUp(self):
+        self.unit = 'actions.runner.example.service'
+        self.expected = {self.unit}
+        self.journal, self.watchdog = mock.Mock(), mock.Mock()
+        self.exclusion, self.drain, self.host, self.systemd = [mock.Mock() for _ in range(4)]
+        self.drain.UNIT_RE = re.compile(r'^actions\.runner\.[A-Za-z0-9_.@-]+\.service$')
+        self.drain.runner_units.side_effect = lambda units: list(units)
+        self.host.active_units.return_value = []
+        self.systemd.state.return_value = 'inactive'
+        self.journal.read.return_value = {'epoch': 7, 'units': [self.unit]}
+        self.exclusion.enqueue_poweroff.side_effect = lambda check: check()
+
+    def halt(self):
+        module.halt_once(7, self.expected, self.journal, self.watchdog,
+                         self.exclusion, self.drain, self.host, self.systemd)
+
+    def test_halt_checks_journal_runner_states_and_armed_watchdog(self):
+        self.halt()
+        self.systemd.state.assert_called_once_with(self.unit)
+        self.watchdog.require_armed.assert_called_once_with(7)
+
+    def test_stale_epoch_incomplete_stop_and_expired_timer_refuse(self):
+        self.journal.read.return_value['epoch'] = 8
+        with self.assertRaises(RuntimeError):
+            self.halt()
+        self.journal.read.return_value['epoch'] = 7
+        self.systemd.state.return_value = 'deactivating'
+        with self.assertRaises(RuntimeError):
+            self.halt()
+        self.systemd.state.return_value = 'inactive'
+        self.watchdog.require_armed.side_effect = RuntimeError('expired')
+        with self.assertRaises(RuntimeError):
+            self.halt()
+
+
 if __name__ == '__main__':
     unittest.main()
