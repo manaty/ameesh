@@ -49,6 +49,8 @@ TIMER=ameesh-ci-runner-drain.timer
 RECOVER_SERVICE=ameesh-ci-runner-recover.service
 RECOVER_TIMER=ameesh-ci-runner-recover.timer
 RECOVER_TOOL=/usr/local/sbin/ameesh-ci-runner-recover
+TRANSITION_DIR=/usr/local/libexec/ameesh-ci-transition
+TRANSITION_FILES=(ci-transition-exclusion.py ci-transition-journal.py ci-transition-prepare.py ci-transition-resume.py ci-transition-watchdog.py)
 DRY=0
 MODE=""
 
@@ -91,6 +93,12 @@ check() {
     elif ! cmp -s "$src" "$dest"; then echo "KO differs from the checkout: $dest"; ko=1
     else echo "OK $dest"; fi
   done
+  for file in "${TRANSITION_FILES[@]}"; do
+    local dest=$R$TRANSITION_DIR/$file
+    if [ ! -f "$dest" ]; then echo "KO missing: $dest"; ko=1
+    elif ! cmp -s "$HERE/$file" "$dest"; then echo "KO differs from the checkout: $dest"; ko=1
+    else echo "OK $dest"; fi
+  done
   if [ -z "$R" ]; then
     if systemctl is-active --quiet "$TIMER"; then echo "OK $TIMER active"
     else echo "KO $TIMER not active"; ko=1; fi
@@ -117,6 +125,9 @@ case "$MODE" in
     place "$HERE/ci-runner-recover.py" "$RECOVER_TOOL" 0755
     place "$HERE/$RECOVER_SERVICE" "$UNITS/$RECOVER_SERVICE" 0644
     place "$HERE/$RECOVER_TIMER" "$UNITS/$RECOVER_TIMER" 0644
+    for file in "${TRANSITION_FILES[@]}"; do
+      place "$HERE/$file" "$TRANSITION_DIR/$file" 0755
+    done
     if [ -z "$R" ]; then
       run systemctl daemon-reload
       run systemctl enable --now "$TIMER" "$RECOVER_TIMER"
