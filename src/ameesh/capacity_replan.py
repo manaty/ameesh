@@ -38,7 +38,7 @@ def _fingerprint(snapshot):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def live_snapshot(db, project, settings, now):
+def live_snapshot(db, project, settings, now, cfg=None):
     settings = deepcopy(settings)
     settings["now"] = now
     # Settings may retain gate details for a lot that has just merged.
@@ -66,17 +66,19 @@ def live_snapshot(db, project, settings, now):
                 gate.pop("answered_ts", None)
                 if decision.get("state") == "answered":
                     gate["answered_ts"] = decision["answer"]["ts"]
-    return capacity_plan.project_snapshot(db, project, settings)
+    if cfg is None:
+        return capacity_plan.project_snapshot(db, project, settings)
+    return capacity_plan.project_snapshot(db, project, settings, cfg=cfg)
 
 
-def reconcile(db, project, settings, *, now):
+def reconcile(db, project, settings, *, now, cfg=None):
     if storage.is_remote(db):
         raise capacity_plan.PlanningError("automatic planning requires a transactional connection")
     with db.transaction() as tx:
         # Same lock as merge/dependency writes: concurrent projectors cannot
         # publish the same change, or observe half of a merge's graph update.
         work_dependencies.lock(tx)
-        snapshot = live_snapshot(tx, project, settings, now)
+        snapshot = live_snapshot(tx, project, settings, now, cfg)
         st = storage.of(tx)
         plans = {int(p["id"]): p for p in st.roadmap.item_plans(
             [row["id"] for row in snapshot["lots"]])}
@@ -142,7 +144,7 @@ def tick(cfg, db, *, now, dry_run=False, log=lambda message: None):
         started = time.monotonic()
         try:
             settings = json.loads(Path(entry["capacity_plan"]).expanduser().read_text())
-            result = reconcile(db, project, settings, now=now)
+            result = reconcile(db, project, settings, now=now, cfg=cfg)
             log("capacity plan %s: %.3f s, %d lot date publication(s)" % (
                 project, time.monotonic() - started, len(result["published"])))
         except Exception as exc:  # noqa: BLE001 - preserve previous published dates

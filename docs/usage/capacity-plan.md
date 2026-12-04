@@ -5,8 +5,15 @@ forecast (`ameesh-capacity-plan/1`). It computes UTC start/end times, host and
 slot allocation, epic bounds, start waves and a critical chain including
 resource/footprint contention. It does not dispatch runs or change saved dates.
 AI implementation, review and QA consume run slots; only explicit decisions,
-physical checks and external waits add human delays. Durations are elapsed
-minutes, with continuous AI availability, rather than human working days.
+physical checks and external waits add human delays. Agent durations are elapsed
+minutes, with continuous AI availability, rather than human working days; human
+gates and human-executed lots follow the Member calendars described below.
+
+Since #9791 the same command also publishes a p50 and a p80 date, both per
+WorkPackage milestone and for the whole portfolio, the budget bound on slots
+and host admission windows. Dates are deterministic: the p50 schedule is the
+published `lots` list, and the p80 schedule runs the same scheduler with the
+p80 durations.
 
 A standalone snapshot contains the graph and capacity:
 
@@ -100,6 +107,119 @@ existing host can be evaluated by changing its `slots` explicitly. The
 critical chain describes this allocation, rather than a resource-free CPM
 path. Calendar dates and epic delivery bounds inherit these assumptions.
 
+## Human calendars and budget (#9791)
+
+A gate approver or a lot executed by a person is dated on that Member's
+calendar, read from the canon Member card (#9787): `timezone`,
+`working_hours` (weekday to `HH:MM-HH:MM` intervals), `capacity` (percentage
+from 0 to 100) and `absences` (inclusive ISO date ranges). A Member without
+`working_hours` keeps the legacy 08:00-20:00 local day. A standalone snapshot
+carries the same fields, with `HH:MM-HH:MM` or `[start_minute, end_minute]`
+intervals:
+
+```json
+{
+  "members": {
+    "human:smichea": {"timezone": "Europe/Paris",
+                      "working_hours": {"mon": ["09:00-12:00", "14:00-18:00"]},
+                      "capacity": 60,
+                      "absences": [{"start": "2026-12-20", "end": "2027-01-04"}]}
+  },
+  "budget": {"usd_per_hour": 40, "slot_cost_usd_hour": 4},
+  "hosts": [{"name": "worker", "slots": 2,
+             "cost_usd_hour": 5,
+             "windows": ["mon-fri 09:00-17:00 Europe/Paris"]}]
+}
+```
+
+A lot is human when its `executor`, `assignee` or `external_executor` is
+`human:<id>` or a name that resolves to a Member card. Its estimate is then
+working time: the run starts inside the Member's next working interval, pauses
+outside the hours and during absences, and `capacity` scales the required
+working time (50 % takes twice the intervals). A started human lot subtracts
+only the working time already elapsed. A gate whose `approver` has a Member
+calendar treats `response_minutes` as working time from `requested_ts`; an
+unanswered gate still cannot end before its lot is ready. Without a calendar
+the previous flat elapsed delay is kept and a `human-calendar-missing` warning
+names the lot. A gate may also carry an inline `calendar` with the same fields.
+
+`budget.usd_per_hour` bounds the concurrent agent cost. Each run consumes
+`hosts[].cost_usd_hour`, else `budget.slot_cost_usd_hour`, for its whole
+duration; a run that would exceed the sum waits for an overlapping run to end.
+An explicit `cost_usd_hour: 0` marks a deliberately free host. Without any
+per-slot cost the budget is published as `modelled: false` with a
+`budget-unpriced` warning, and it does not delay anything. A *partial* price
+model is refused: a host with no cost while others are priced (and no default
+rate) would otherwise be free under a budget the caller believes enforced. A
+single run priced above the budget is an error. When the budget is modelled
+only through per-host costs, additional capacity for a deadline cannot be
+priced and is not proposed (`deadline.reason` says to set
+`budget.slot_cost_usd_hour`): a new host must never bypass the cap.
+
+A host may publish admission `windows` (same
+`"mon-fri 09:00-17:00 Europe/Paris"` format as `capacity_guard`). Runs start
+and end inside them, and time outside a window does not consume the run's
+duration. No `windows` means 24/7; an empty list means the host never opens.
+Windows are read from the capacity settings file, never from the live Host
+records.
+
+## Milestones, portfolio and p50/p80 (#9791)
+
+The forecast runs the same scheduler twice: once with each lot's p50
+duration, once with its p80. The published `lots`, `end` and `critical_path`
+are the p50 schedule; `p80_end_ts` and `p80_end` are its p80 counterpart. The
+deadline test uses the later of the two ends and reports its `basis` (`p50` or
+`p80`); added slots are accepted only when that cautious end meets the
+deadline.
+
+A lot's duration comes from, in order:
+
+1. `p50_minutes` and `p80_minutes` on the lot (standalone snapshot only);
+2. for a human lot, its `estimate_minutes` (the reference table has no human
+   profile yet), with p80 equal to p50;
+3. the published reference table, when it has a group for the lot's `type`,
+   `change_size`, executor `host` and `harness`: its `median_minutes` is p50
+   and its `p80_minutes` is p80;
+4. otherwise the cohort-calibrated estimate, with p80 equal to p50.
+
+`reference` must carry `schema: "ameesh-estimate-reference/1"`; publish it
+with the normal estimate tooling, not in this file. `reference_meta` may name
+its `id`, `published_ts` and `published_by`. The output `reference` object says
+whether a table was used; a missing table adds a `reference-missing` warning,
+and no dispersion is invented.
+
+A WorkPackage milestone is the package of kind `milestone` reached from a
+lot's `package_id` (or `package`) through `parent`. A standalone snapshot may
+instead set the lot's `milestone` or declare
+`milestones: [{"id": "...", "lots": [1, 2]}]`. `packages` supplies `id`,
+`kind`, `title`, `parent` and `responsible`. Each output milestone row carries
+`p50` and `p80` with `start_ts`, `end_ts`, `start`, `end`, and `date` (the
+local day of `end` in the responsible Member's timezone, else UTC), plus the
+attached `lots`, `basis` (`reference`, `calibrated`, `estimate`, `mixed`,
+`partial`), `reference` (whether the basis is the table) and, when undated, a
+`reason`. `portfolio` spans every open lot of the project.
+
+With `--project`, the live database supplies the lots, the WorkPackage
+hierarchy and the current reference table; Member cards come from the loaded
+canons; recorded actuals come from `estimates.report` as before. Everything
+else (hosts, `now`, budget, windows, policies, gate details, overrides) comes
+from the settings file.
+
+When the settings file names `project_planning.<app>.roadmap_project`, the
+forecast also emits `proposals`: `ameesh-project-decision/1` documents with
+`operation: "propose-target"`, one per roadmap milestone whose capacity
+milestone is dated, `data: {milestone, date}` where `date` is the p50 day
+(`precision: "day"`) or the p50 to p80 window (`precision: "window"`). They
+are published for `revise-forecast` to consume; the forecast never applies
+them. Without a matching or dated capacity milestone, `proposal_notes` says
+why. A standalone snapshot uses `roadmap: {id, revision, version,
+milestones, delivery_milestone}`; the delivery milestone falls back to the
+portfolio span.
+
+Warnings are deduplicated and carry a `code`: `human-calendar-missing`,
+`budget-unpriced`, `reference-missing` and `milestone-undated`. Invalid
+inputs still raise instead of producing a plan.
+
 ## Live reservations (#5601)
 
 A Host record may keep some of its `policy.max_agents` places for a project
@@ -167,9 +287,9 @@ Incomplete inputs leave the previous dates intact and are logged per project.
 The latest checkpoint survives event retention; older checkpoints are pruned.
 
 `ameesh work plan --project acme --json` includes `capacity_forecast`; text
-mode shows its delivery bound alongside the usual lot dates. Scheduler-owned
-start/end dates are updated; dates pinned by a person and manual delivery
-dates remain intact. The journal and forecast still expose the computed ETA
-when a manual date is retained. This pass publishes forecasts and does not
-change dispatch admission; live reservations are enforced by the runner
-(above).
+mode shows its p50 and p80 delivery bounds and one p50/p80 line per milestone,
+flagging a missing reference table. Scheduler-owned start/end dates are updated;
+dates pinned by a person and manual delivery dates remain intact. The journal
+and forecast still expose the computed ETA when a manual date is retained. This
+pass publishes forecasts and does not change dispatch admission; live
+reservations are enforced by the runner (above).
