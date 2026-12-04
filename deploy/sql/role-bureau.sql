@@ -9,10 +9,12 @@
 --     [-v host=bureau-goal] -f deploy/sql/role-bureau.sql
 -- Audit seul (après chaque migration) : même commande sur _contrat-bureau.sql.
 --
--- Ce que la connexion peut faire : lire les lots, le registre et le courrier ;
--- se lier (L41, `mail bind`) comme `agent` sur `host` ; prendre et lever un
--- geste externe réservé à `agent` (#6839) avec une liaison active, et lever
--- SA propre réservation d'exécutant (#7870) ; déposer
+-- Ce que la connexion peut faire : lire les lots, le registre, le courrier et
+-- les projets de la feuille de route ; se lier (L41, `mail bind`) comme
+-- `agent` sur `host` ; prendre et lever un geste externe réservé à `agent`
+-- (#6839) avec une liaison active, et lever SA propre réservation d'exécutant
+-- (#7870) ; proposer un lien de projet (attacher, ou détacher une proposition
+-- non vérifiée) pour cet agent s'il est délégué (#9768) ; déposer
 -- son courrier et ses reçus de provenance ; lire les seules attestations
 -- staging.attested via ameesh_staging_attestations, et les preuves publiques
 -- de décisions approuvées déjà consommées via ameesh_decision_proofs ; écrire
@@ -25,6 +27,8 @@
 --     écriture pour un autre agent ou un autre hôte, la prise d'une autre
 --     session, toute écriture du registre (son droit UPDATE ne sert qu'au
 --     verrou de ligne), tout événement hors trigger sauf la trace staging.catchup du bureau ;
+--     la garde 0637 (`ameesh_roadmap_link_limited_guard`) borne de même les
+--     propositions de liens à l'agent inscrit et à `verification='proposed'` ;
 --   - aucun DDL (ni CREATE sur le schéma, ni propriété), aucun SECURITY
 --     DEFINER exécutable, aucune table de secrets, de clés ni d'approbation.
 -- Limite dite : la lecture du courrier n'est pas bornée au destinataire

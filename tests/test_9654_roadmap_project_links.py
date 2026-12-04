@@ -266,11 +266,12 @@ class ProjectLinksTest(PgTestCase):
                                 (role, self.cfg.host))[0]["id"]
         self.addCleanup(self.db.execute, "DELETE FROM session_bindings WHERE id=%s", (binding,))
         self.db.execute(f'GRANT USAGE ON SCHEMA "{self.schema}" TO {quoted}')
+        # #9768: the invoker guard reads its enrollment and its active binding,
+        # and no longer executes a SECURITY DEFINER helper.
         self.db.execute(f"GRANT SELECT ON roadmap_projects, roadmap_project_link_events, work_items, "
-                        f"work_packages, canon_state, agent_registry, schema_non_additive_migrations TO {quoted}")
+                        f"work_packages, canon_state, agent_registry, limited_logins, session_bindings, "
+                        f"schema_non_additive_migrations TO {quoted}")
         self.db.execute(f"GRANT INSERT ON roadmap_project_link_events TO {quoted}")
-        self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_agent_authorized(text,text,text,bigint), "
-                        f"ameesh_roadmap_link_lock_project(text,text) TO {quoted}")
         limited = db_mod.connect(dataclasses.replace(self.cfg, dsn=_dsn_for(role, password)))
         self.addCleanup(limited.close)
         lot = self.lot("Renamed author")
