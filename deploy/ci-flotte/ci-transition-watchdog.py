@@ -7,7 +7,7 @@ once arming succeeds. The timer is intentionally left armed through halt.
 """
 import subprocess
 
-RESUME = '/usr/local/libexec/ameesh-ci-transition-resume'
+RESUME = '/usr/local/libexec/ameesh-ci-transition/ci-transition-resume.py'
 
 
 class Refused(RuntimeError):

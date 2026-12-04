@@ -8,6 +8,9 @@ normal shutdown dependencies. This helper does not cancel the watchdog.
 """
 import os
 import subprocess
+import importlib.util
+import pathlib
+import sys
 
 
 class Refused(RuntimeError):
@@ -83,3 +86,28 @@ def resume(journal, epoch, systemd):
     if any(systemd.state(unit) != 'active' for unit in data['units']):
         raise Refused('a recovered runner is no longer active')
     journal.clear(epoch)
+
+
+def _sibling(name):
+    path = pathlib.Path(__file__).resolve().with_name('ci-transition-' + name + '.py')
+    spec = importlib.util.spec_from_file_location('ci_transition_' + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main(argv):
+    if len(argv) != 1 or not argv[0].isascii() or not argv[0].isdigit() or int(argv[0]) < 1:
+        raise ValueError('expected a positive transition epoch')
+    epoch = int(argv[0])
+    exclusion = _sibling('exclusion')
+    journal = _sibling('journal').Journal('/run/ameesh-ci-transition')
+    exclusion.recover_if_safe(lambda: resume(journal, epoch, Systemd()))
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except Exception as exc:
+        print('CI transition recovery refused: %s' % exc, file=sys.stderr)
+        sys.exit(1)

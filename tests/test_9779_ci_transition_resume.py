@@ -2,6 +2,7 @@ import importlib.util
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / 'deploy/ci-flotte'
 def load(name, file):
@@ -86,6 +87,27 @@ class ResumeTest(unittest.TestCase):
             resume_module.resume(self.journal, 5, self.systemd)
         self.assertEqual(self.systemd.started, [])
         self.assertEqual(self.journal.read()['epoch'], 5)
+
+
+class EntryTest(unittest.TestCase):
+    def test_entry_runs_recovery_under_shutdown_exclusion(self):
+        calls = []
+        exclusion = mock.Mock()
+        exclusion.recover_if_safe.side_effect = lambda action: (calls.append('locked'), action())
+        journal_module_mock = mock.Mock()
+        with mock.patch.object(resume_module, '_sibling', side_effect=[exclusion, journal_module_mock]), \
+             mock.patch.object(resume_module, 'Systemd') as systemd, \
+             mock.patch.object(resume_module, 'resume', side_effect=lambda *args: calls.append(args)):
+            resume_module.main(['5'])
+        self.assertEqual(calls, ['locked', (journal_module_mock.Journal.return_value, 5, systemd.return_value)])
+        journal_module_mock.Journal.assert_called_once_with('/run/ameesh-ci-transition')
+
+    def test_entry_rejects_bad_epoch_before_any_side_effect(self):
+        with mock.patch.object(resume_module, '_sibling') as sibling:
+            for value in ('0', '-1', '1x', '１２'):
+                with self.assertRaises(ValueError):
+                    resume_module.main([value])
+            sibling.assert_not_called()
 
 
 if __name__ == '__main__':
