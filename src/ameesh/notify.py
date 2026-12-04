@@ -757,6 +757,15 @@ def check_url(url: str, what: str) -> str:
 IMPLICIT_CHANNELS = ("desktop", "slack", "app")
 
 
+def _alert_route_channels(alert, route) -> tuple:
+    """#9789 : les canaux que la levée de `alert` a lus pour `route`, ou ()."""
+    alert = alert or {}
+    if (alert.get("type") != app_alerts.ALERT_TYPE or not alert.get("route")
+            or app_alerts.route_id(alert.get("app") or "?", alert["route"]) != route):
+        return ()
+    return tuple(alert.get("route_channels") or ())
+
+
 def _channel(name: str, raw) -> Channel:
     if raw is None:
         raw = {}
@@ -2955,7 +2964,8 @@ class Notifier:
                     if state.ends_at is not None else "?"))
         return True
 
-    def _channels_for(self, human) -> list:
+    def _channels_for(self, human, alert: dict | None = None, *,
+                      snapshot=None) -> list:
         """Les canaux d'un destinataire : ceux de l'humain sur cet hôte
         (`notify.routes`, `notify.default`), ou ceux d'une route
         d'application déclarée au canon (`route:<app>/<route>`, #8344).
@@ -2968,7 +2978,9 @@ class Notifier:
 
         #9789 : une route que le canon de CE livreur ne déclare pas (pas de
         canon sur disque, ou un autre canon) prend les canaux lus au canon de
-        la levée, gardés par la ligne (`route_channels`)."""
+        la levée de CETTE alerte et de son épisode (`route_channels`, déjà
+        écarté par `app_alerts` quand l'épisode diffère), jamais ceux d'une
+        autre alerte suivie (#50724) ; un résumé passe les siens (`snapshot`)."""
         if not app_alerts.is_route(human):
             return self.ncfg.channels_for(human)
         if self._app_routes is None:
@@ -2979,28 +2991,15 @@ class Notifier:
                          % type(exc).__name__)
                 self._app_routes = {}
         channels = []
-        for name in self._app_routes.get(human) or self._route_snapshot(human):
+        declared = self._app_routes.get(human)
+        if not declared:
+            declared = (tuple(snapshot or ()) if snapshot is not None
+                        else _alert_route_channels(alert, human))
+        for name in declared or ():
             channel = self._channel_named(name)
             if channel is not None:
                 channels.append(channel)
         return channels
-
-    def _route_snapshot(self, route) -> tuple:
-        """Les canaux de `route` gardés par la levée (#9789), lus dans les
-        alertes suivies (actives puis résolues) : la plus récente fait foi."""
-        found, newest = (), None
-        for bucket in ("active", "resolved"):
-            for entry in (self.state.get(bucket) or {}).values():
-                alert = (entry or {}).get("alert") or {}
-                if (alert.get("type") != app_alerts.ALERT_TYPE
-                        or not alert.get("route_channels")
-                        or app_alerts.route_id(alert.get("app") or "?",
-                                               alert.get("route") or "") != route):
-                    continue
-                since = float(alert.get("since") or 0.0)
-                if newest is None or since > newest:
-                    found, newest = tuple(alert["route_channels"]), since
-        return found
 
     def _channel_named(self, name):
         """Le canal `name` de l'hôte ; `desktop`, `slack` et `app` existent
@@ -3986,7 +3985,7 @@ class Notifier:
         directe."""
         if entry.get("signal_ts") is not None or self.dry_run:
             return
-        channels = self._channels_for(human)
+        channels = self._channels_for(human, entry.get("alert"))
         if not channels:
             entry["signal_ts"] = now
             return
@@ -4083,7 +4082,7 @@ class Notifier:
                       first: bool) -> None:
         """La route directe historique : les canaux configurés de l'humain."""
         alert = entry["alert"]
-        channels = self._channels_for(human)
+        channels = self._channels_for(human, alert)
         entry.update(human=human)
         if not channels:
             if entry["status"] != "sans_canal":
@@ -5234,7 +5233,9 @@ class Notifier:
                 # #8345 : une alerte urgente freinée par le débit garde son
                 # urgence dans le résumé (une application la porte par ce seul
                 # booléen, son type ne dit rien à `URGENT_TYPES`).
-                "urgent": alert_urgent(alert)}
+                "urgent": alert_urgent(alert),
+                # #9789 : les canaux lus à la levée de CE membre (route)
+                "route_channels": list(_alert_route_channels(alert, human)) or None}
 
     @staticmethod
     def _summary_member_id(member: dict) -> str:
@@ -5317,7 +5318,8 @@ class Notifier:
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
-                              "urgent": bool(member.get("urgent"))}
+                              "urgent": bool(member.get("urgent")),
+                              "route_channels": member.get("route_channels")}
                 if self._summary_forbidden(human, normalized["type"]):
                     self.log("owner rate summary: slo_breach member filtered (#2395)")
                     continue
@@ -5352,7 +5354,8 @@ class Notifier:
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
-                              "urgent": bool(member.get("urgent"))}
+                              "urgent": bool(member.get("urgent")),
+                              "route_channels": member.get("route_channels")}
                 if self._summary_forbidden(human, normalized["type"]):
                     continue
                 out[self._summary_member_id(normalized)] = normalized
@@ -5412,6 +5415,25 @@ class Notifier:
             # #8345 : un résumé qui contient une urgence traverse les heures
             # calmes (l'urgence ne peut pas attendre 07:00).
             bucket["urgent"] = True
+
+    def _summary_route_channels(self, bucket: dict, human):
+        """#9789 : les canaux d'un résumé de route, lus à la levée de ses
+        membres — seulement s'ils les portent tous et s'accordent : deux
+        versions du canon ne se mélangent pas (#50725). None hors route."""
+        if not app_alerts.is_route(human):
+            return None
+        found = set()
+        for source in (bucket, bucket.get("frozen") or {}):
+            for event in ("raised", "resolved"):
+                for member in (source.get(event) or {}).values():
+                    if isinstance(member, dict):
+                        found.add(tuple(member.get("route_channels") or ()))
+        if len(found) == 1:
+            return next(iter(found))
+        if len(found) > 1:
+            self.log("rate summary for %s: members read different or missing "
+                     "route channels at raise time; none is used" % human)
+        return ()
 
     def _mark_member_notified(self, member: dict, now: float) -> None:
         human = member.get("human")
@@ -5577,7 +5599,8 @@ class Notifier:
             last = self.state["last_summary"].get(human)
             if last is not None and now - float(last) < RATE_WINDOW_S:
                 continue
-            channels = self._channels_for(human)
+            channels = self._channels_for(
+                human, snapshot=self._summary_route_channels(bucket, human))
             if not channels:
                 self.log("rate summary for %s lost: no channel left" % human)
                 del self.state["summary"][human]

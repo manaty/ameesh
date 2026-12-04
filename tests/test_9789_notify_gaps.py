@@ -201,6 +201,54 @@ class RouteSnapshotTest(_NoCanonCase):
         row = self.raise_(route="triage-team")
         self.assertEqual((row["episode"], row["route_channels"]), (3, ["team"]))
 
+    def test_reouverture_n_1_n_emprunte_pas_l_episode_livre_en_etat(self):
+        """B #50724 : l'épisode 1, livré sur `team` et gardé dans l'état du
+        livreur, ne prête pas ses canaux à l'épisode 2 rouvert par l'ancien
+        écrivain sur la même route (canon passé à `other` entre-temps)."""
+        notifier = self.deliverer()
+        self.raise_(route="triage-team")
+        self.pass_(notifier)
+        self.assertEqual(self.sent(), [("team", "ima: triage stalled (q1)")])
+        self.resolve()
+        self.now += 60
+        self.pass_(notifier)
+        self.assertEqual(self.sent()[-1], ("team", "ima: resolved — triage stalled (q1)"))
+        t8344._canon(self.root, t8344.ALERTS_BLOCK.replace("[team]", "[other]"))
+        self.n1_raise(route="triage-team")
+        self.now += 60
+        sent = len(self.sender.sent)
+        self.pass_(notifier)
+        self.assertEqual(self.sender.sent[sent:], [])
+        [entry] = notifier.state["active"].values()
+        self.assertEqual((entry["alert"]["app_episode"], entry["status"]), (2, "sans_canal"))
+
+    def test_deux_alertes_meme_route_deux_versions_du_canon(self):
+        """B #50725 : chaque alerte part sur les canaux de SA levée."""
+        notifier = self.deliverer(channels={"team": {"type": "app"},
+                                            "other": {"type": "app"}})
+        self.raise_(key="a", route="triage-team")
+        t8344._canon(self.root, t8344.ALERTS_BLOCK.replace("[team]", "[other]"))
+        self.assertEqual(self.raise_(key="b", route="triage-team")["route_channels"],
+                         ["other"])
+        self.pass_(notifier)
+        self.assertEqual(sorted(self.sent()), [("other", "ima: triage stalled (b)"),
+                                               ("team", "ima: triage stalled (a)")])
+
+    def test_un_resume_de_route_ne_melange_pas_les_canaux(self):
+        notifier = self.deliverer()
+        route = app_alerts.route_id(APP, "triage-team")
+        member = lambda channels: {"route_channels": channels}
+        same = {"raised": {"a": member(["team"]), "b": member(["team"])}}
+        self.assertEqual(notifier._summary_route_channels(same, route), ("team",))
+        self.assertEqual([c.name for c in notifier._channels_for(
+            route, snapshot=notifier._summary_route_channels(same, route))], ["team"])
+        mixed = {"raised": {"a": member(["team"]), "b": member(["other"])}}
+        self.assertEqual(notifier._summary_route_channels(mixed, route), ())
+        missing = {"raised": {"a": member(["team"]), "b": member(None)}}
+        self.assertEqual(notifier._channels_for(
+            route, snapshot=notifier._summary_route_channels(missing, route)), [])
+        self.assertIsNone(notifier._summary_route_channels(same, ALICE))
+
 
 class AvatarSnapshotTest(_NoCanonCase):
     avatar = True
