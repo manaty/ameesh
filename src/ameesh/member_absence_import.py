@@ -14,8 +14,38 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import canon, member_availability
 
 
+def _sequence_item(line):
+    """True for a YAML block-sequence entry (`- value`) at column zero."""
+    return re.match(r'^-[ \t]', line) is not None
+
+
+def _field_stop(lines, start, end):
+    """Exclusive end of the top-level field opened on line `start`.
+
+    A block sequence value may be indented, or -- as YAML allows -- start in
+    its key's own column ("indentless"). Comments and blank lines between
+    entries belong to the field; trailing ones are left in place.
+    """
+    stop = last = start + 1
+    while stop < end:
+        line = lines[stop]
+        body = line.strip()
+        if not body or body.startswith('#'):
+            stop += 1
+        elif line[0] in ' \t' or _sequence_item(line):
+            stop += 1
+            last = stop
+        else:
+            break
+    return last
+
+
 def import_csv(card_path, source_path):
     """Merge start,end[,reason] CSV records into a card, idempotently.
+
+    An absence is identified by its date range: a row with the same dates as
+    an existing absence is a duplicate even when its reason differs, and the
+    existing entry (with its reason) is kept.
 
     This edits a working file only: the normal canon Git review and publication
     workflow remains responsible for making the change authoritative.
@@ -49,9 +79,12 @@ def import_csv(card_path, source_path):
             rows.append(entry)
     rows = member_availability.absences(rows)
     merged = list(existing)
+    known = {(entry['start'], entry['end']) for entry in merged}
     for row in rows:
-        if row not in merged:
+        range_key = (row['start'], row['end'])
+        if range_key not in known:
             merged.append(row)
+            known.add(range_key)
     if merged == existing:
         return 0
     # Replace or add the top-level field only; preserve every unrelated byte,
@@ -70,9 +103,7 @@ def import_csv(card_path, source_path):
         raise ValueError('duplicate absences fields')
     if starts:
         start = starts[0]
-        stop = start + 1
-        while stop < end and (not lines[stop].strip() or lines[stop][0].isspace()):
-            stop += 1
+        stop = _field_stop(lines, start, end)
     else:
         # Insert before the first field, never after the last one: adding a line
         # after a trailing block scalar would change its clipped value.
