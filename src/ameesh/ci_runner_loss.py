@@ -115,7 +115,7 @@ def inspect_run(read, repo, run_id, runner_names, quiesce_started):
     return events
 
 
-def inspect_runs(read, repo, runner_names, quiesce_started, *, max_runs=100):
+def inspect_runs(read, repo, runner_names, quiesce_started, *, max_runs=100, max_pages=100):
     """Inspect all live and recently completed runs for named loss events.
 
     GitHub can retain a run as in progress after one of its jobs finished.
@@ -126,33 +126,56 @@ def inspect_runs(read, repo, runner_names, quiesce_started, *, max_runs=100):
     if (not isinstance(repo, str)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
             or type(max_runs) is not int or max_runs < 1
+            or type(max_pages) is not int or max_pages < 1
             or not isinstance(quiesce_started, datetime)
             or quiesce_started.utcoffset() is None):
         raise ValueError('invalid inspection parameters')
     seen = set()
     events = []
+    pages_read = 0
     for status in ('queued', 'in_progress', 'requested', 'waiting', 'pending', 'completed'):
-        data = read('repos/%s/actions/runs?status=%s&per_page=100' % (repo, status))
-        if (not isinstance(data, dict) or type(data.get('total_count')) is not int
-                or not isinstance(data.get('workflow_runs'), list)
-                or data['total_count'] != len(data['workflow_runs'])):
-            raise ValueError('incomplete workflow run listing')
-        for run in data['workflow_runs']:
-            if not isinstance(run, dict) or type(run.get('id')) is not int or run['id'] < 1:
-                raise ValueError('invalid workflow run')
-            try:
-                updated = datetime.fromisoformat(run['updated_at'].replace('Z', '+00:00'))
-                if updated.utcoffset() is None:
-                    raise ValueError
-            except (KeyError, AttributeError, TypeError, ValueError):
-                raise ValueError('invalid workflow update timestamp') from None
-            if ((status == 'completed' and updated < quiesce_started.replace(microsecond=0))
-                    or run['id'] in seen):
-                continue
-            seen.add(run['id'])
-            if len(seen) > max_runs:
-                raise ValueError('workflow inspection budget exceeded')
-            events.extend(inspect_run(read, repo, run['id'], runner_names, quiesce_started))
+        path = 'repos/%s/actions/runs?status=%s&per_page=100' % (repo, status)
+        page, count, listed, ids = 1, None, 0, set()
+        while True:
+            pages_read += 1
+            if pages_read > max_pages:
+                raise ValueError('workflow page budget exceeded')
+            data = read(path if page == 1 else path + '&page=%d' % page)
+            if (not isinstance(data, dict) or type(data.get('total_count')) is not int
+                    or data['total_count'] < 0 or not isinstance(data.get('workflow_runs'), list)
+                    or len(data['workflow_runs']) > 100):
+                raise ValueError('incomplete workflow run listing')
+            if count is None:
+                count = data['total_count']
+            if data['total_count'] != count:
+                raise ValueError('workflow run listing changed')
+            runs = data['workflow_runs']
+            listed += len(runs)
+            if listed > count or (listed < count and len(runs) != 100):
+                raise ValueError('incomplete workflow run listing')
+            for run in runs:
+                if not isinstance(run, dict) or type(run.get('id')) is not int or run['id'] < 1 or run['id'] in ids:
+                    raise ValueError('invalid or duplicate workflow run')
+                ids.add(run['id'])
+            for run in runs:
+                if not isinstance(run, dict) or type(run.get('id')) is not int or run['id'] < 1:
+                    raise ValueError('invalid workflow run')
+                try:
+                    updated = datetime.fromisoformat(run['updated_at'].replace('Z', '+00:00'))
+                    if updated.utcoffset() is None:
+                        raise ValueError
+                except (KeyError, AttributeError, TypeError, ValueError):
+                    raise ValueError('invalid workflow update timestamp') from None
+                if ((status == 'completed' and updated < quiesce_started.replace(microsecond=0))
+                        or run['id'] in seen):
+                    continue
+                seen.add(run['id'])
+                if len(seen) > max_runs:
+                    raise ValueError('workflow inspection budget exceeded')
+                events.extend(inspect_run(read, repo, run['id'], runner_names, quiesce_started))
+            if listed == count:
+                break
+            page += 1
     return events
 
 

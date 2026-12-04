@@ -106,3 +106,28 @@ class InspectRunsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect_runs(lambda _: {'total_count': 101, 'workflow_runs': []},
                          'manaty/ameesh', {'ci-1-1'}, datetime.now(timezone.utc))
+
+class PaginatedInspectionTest(unittest.TestCase):
+    def test_completed_history_is_paginated_and_recent_run_is_inspected(self):
+        start = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+        old = [{'id': i, 'updated_at': '2026-12-03T00:00:00Z'} for i in range(1, 101)]
+        recent = {'id': 101, 'updated_at': '2026-12-04T10:01:00Z'}
+        def read(path):
+            if 'status=completed' in path:
+                return {'total_count': 101, 'workflow_runs': [recent] if '&page=2' in path else old}
+            return {'total_count': 0, 'workflow_runs': []}
+        with mock.patch.object(ci_runner_loss, 'inspect_run', return_value=['loss']) as inspect:
+            self.assertEqual(ci_runner_loss.inspect_runs(read, 'manaty/ameesh', {'ci-1-1'}, start), ['loss'])
+        self.assertEqual(inspect.call_args.args[2], 101)
+
+    def test_changed_or_duplicate_pages_refuse_inspection(self):
+        start = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+        old = [{'id': i, 'updated_at': '2026-12-03T00:00:00Z'} for i in range(1, 101)]
+        for second in ({'total_count': 102, 'workflow_runs': [old[0]]},
+                       {'total_count': 101, 'workflow_runs': [old[0]]}):
+            def read(path):
+                if 'status=completed' in path:
+                    return second if '&page=2' in path else {'total_count': 101, 'workflow_runs': old}
+                return {'total_count': 0, 'workflow_runs': []}
+            with self.assertRaises(ValueError):
+                ci_runner_loss.inspect_runs(read, 'manaty/ameesh', {'ci-1-1'}, start)
