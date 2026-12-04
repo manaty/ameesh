@@ -40,6 +40,10 @@ class TransitionLeaseTest(PgTestCase):
         self.assertTrue(q.ci_transition_current()['return_requested'])
         self.assertFalse(q.ci_transition_release('ci-1', epoch))
         self.assertTrue(q.ci_transition_phase('ci-1', epoch, 'halt_authorized', 'halted'))
+        self.assertFalse(q.ci_transition_release('ci-1', epoch))
+        self.assertTrue(q.ci_transition_current()['return_requested'])
+        self.assertTrue(q.ci_transition_phase('ci-1', epoch, 'halted', 'resuming'))
+        self.assertTrue(q.ci_transition_phase('ci-1', epoch, 'resuming', 'idle'))
         self.assertTrue(q.ci_transition_release('ci-1', epoch))
 
     def test_loss_event_is_durable_and_duplicate_does_not_change_evidence(self):

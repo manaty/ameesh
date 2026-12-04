@@ -72,7 +72,8 @@ class Queue:
         return bool(self.db.query(
             "UPDATE ci_vm_transition_lease SET host=NULL,expires_at=NULL,phase='idle',"
             "return_requested=false,updated_at=clock_timestamp() "
-            "WHERE singleton AND host=%s AND epoch=%s AND phase IN ('idle','halted') RETURNING epoch",
+            "WHERE singleton AND host=%s AND epoch=%s AND phase IN ('idle','halted') "
+            "AND (phase <> 'halted' OR NOT return_requested) RETURNING epoch",
             (host, epoch)))
 
     def ci_transition_current(self):
@@ -86,6 +87,7 @@ class Queue:
         """CAS a legal phase; the caller commits before any remote effect."""
         allowed = {('draining', 'halt_authorized'), ('draining', 'resuming'),
                    ('halt_authorized', 'halted'), ('halt_authorized', 'resuming'),
+                   ('halted', 'resuming'),
                    ('resuming', 'idle')}
         if (not isinstance(host, str) or not host or type(epoch) is not int
                 or epoch < 1 or (expected, target) not in allowed):
