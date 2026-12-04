@@ -28,9 +28,10 @@ So the strict flag is replaced by a private settings file (`--settings`, flag
 settings outrank user settings) as soon as the card declares an exact read
 tool or a connector:
 
-1. `allowedMcpServers` admits the declared `mcp:` servers by name and each
-   declared connector by the URL pattern of the harness descriptor; every
-   other server (user, project, plugin, other connectors) is not loaded;
+1. `allowedMcpServers` admits the declared `mcp:` servers by name (and a
+   remote one, http/sse, by its URL too: #9751) and each declared connector
+   by the URL pattern of the harness descriptor; every other server (user,
+   project, plugin, other connectors) is not loaded;
 2. a `PreToolUse` hook, whose matcher is every `mcp__` tool *except* the
    declared read tools, refuses the call (exit 2). The hook runs under bypass
    permissions. A tool that a server or connector adds later is not in the
@@ -63,6 +64,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Mapping
+from urllib.parse import urlsplit
 
 from . import spawn
 
@@ -182,14 +184,82 @@ def _prefix(name: str) -> str:
     return 'mcp__%s__' % re.escape(tool_prefix(name))
 
 
+def _url_pattern(config) -> str | None:
+    """#9751: the `serverUrl` pattern of a remote (http/sse) MCP server.
+
+    Once `allowedMcpServers` holds a `serverUrl` entry (a connector), Claude
+    Code admits a remote server only by URL: `serverName` alone drops it
+    silently. A stdio server has no URL and stays admitted by name.
+    """
+    if not isinstance(config, Mapping):
+        return None
+    url = config.get('url')
+    if not isinstance(url, str) or config.get('command'):
+        return None
+    parts = urlsplit(url.strip())
+    if parts.scheme not in ('http', 'https') or not parts.netloc:
+        return None
+    return '%s://%s/*' % (parts.scheme, parts.netloc)
+
+
+def _url_admitted(pattern: str, url: str) -> bool:
+    """A `serverUrl` pattern (`*` wildcard) matches the whole URL."""
+    regex = '.*'.join(re.escape(part) for part in pattern.split('*'))
+    return re.fullmatch(regex, url) is not None
+
+
+def dropped(document: Mapping | None, servers: Mapping[str, Mapping],
+            mcp: Iterable[str]) -> list[tuple[str, str]]:
+    """#9751: the declared `mcp:` servers this settings document would drop.
+
+    Returns (server, reason) pairs, in card order. Claude Code drops a server
+    outside `allowedMcpServers` without any trace in the session (`/mcp` does
+    not list it), so the attach checks the policy it is about to apply.
+    Without a settings document (no allow-list), only a server missing from
+    the MCP configuration is dropped.
+    """
+    if document is None:
+        return [(name, 'absent from the MCP configuration') for name in mcp
+                if not isinstance(servers.get(name), Mapping)]
+    allowed = [entry for entry in (document.get('allowedMcpServers') or ())
+               if isinstance(entry, Mapping)]
+    names = {entry.get('serverName') for entry in allowed if entry.get('serverName')}
+    patterns = [entry['serverUrl'] for entry in allowed
+                if isinstance(entry.get('serverUrl'), str)]
+    out = []
+    for name in mcp:
+        config = servers.get(name)
+        if not isinstance(config, Mapping):
+            out.append((name, 'absent from the MCP configuration'))
+            continue
+        url = config.get('url')
+        if isinstance(url, str) and not config.get('command') and patterns:
+            if not any(_url_admitted(pattern, url.strip()) for pattern in patterns):
+                out.append((name, 'remote server %s matches no serverUrl entry' % url))
+        elif name not in names:
+            out.append((name, 'not in allowedMcpServers'))
+    return out
+
+
 def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
              mcp: Iterable[str], mcp_tools: Mapping[str, list[str]],
-             *, full: bool = False) -> dict:
-    """The private settings document that applies the read-only policy."""
+             *, full: bool = False,
+             servers: Mapping[str, Mapping] | None = None) -> dict:
+    """The private settings document that applies the read-only policy.
+
+    `servers` is the written MCP configuration (`mcpServers`), the source of
+    each remote server's URL.
+    """
     known = dict(block.connectors_known)
     named = dict(block.connectors_named)
     mcp = [server_name(value) for value in mcp]
-    allowed = [{'serverName': name} for name in mcp]
+    servers = servers or {}
+    allowed = []
+    for name in mcp:
+        allowed.append({'serverName': name})
+        pattern = _url_pattern(servers.get(name))
+        if pattern and {'serverUrl': pattern} not in allowed:
+            allowed.append({'serverUrl': pattern})
     for name in connectors:
         if name in known:
             allowed.append({'serverUrl': known[name]})
@@ -247,14 +317,15 @@ def settings(block: spawn.Support, connectors: Mapping[str, list[str]],
 
 def apply(block: spawn.Support, connectors: Mapping[str, list[str]],
           mcp: Iterable[str], mcp_tools: Mapping[str, list[str]],
-          state_dir: str, args: Iterable[str], *, full: bool = False
-          ) -> tuple[str, list[str]]:
+          state_dir: str, args: Iterable[str], *, full: bool = False,
+          servers: Mapping[str, Mapping] | None = None) -> tuple[str, list[str]]:
     """Write the settings file; return (its path, the harness arguments)."""
     if not block.connectors_flag:
         raise spawn.SpawnToolsError(
             'avatar-tools-unsupported',
             'harness %r cannot apply connector/read-tool settings' % block.harness)
-    document = settings(block, connectors, list(mcp), mcp_tools, full=full)
+    document = settings(block, connectors, list(mcp), mcp_tools, full=full,
+                        servers=servers)
     path = spawn.write_private(
         os.path.join(state_dir, SETTINGS_FILE),
         json.dumps(document, ensure_ascii=False, sort_keys=True, indent=1) + '\n')

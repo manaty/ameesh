@@ -208,7 +208,8 @@ def prepare(cfg, agent, state_dir, cwd, *, harness=None,
     files = [path, mcp_path]
     if needs_settings:
         settings_path, args = avatar_connectors.apply(
-            block, connectors, mcp, mcp_tools, state_dir, args, full=full)
+            block, connectors, mcp, mcp_tools, state_dir, args, full=full,
+            servers=_written_servers(mcp_path))
         files.append(settings_path)
     else:
         avatar_connectors.remove(state_dir)
@@ -231,6 +232,15 @@ def prepare(cfg, agent, state_dir, cwd, *, harness=None,
     return Applied(args, proof)
 
 
+def _written_servers(mcp_path: str) -> dict:
+    """#9751: the MCP servers just written for the child (their URLs)."""
+    if not mcp_path:
+        return {}
+    with open(mcp_path, encoding='utf-8') as handle:
+        servers = json.load(handle).get('mcpServers')
+    return servers if isinstance(servers, dict) else {}
+
+
 def _digest(args, files) -> str:
     """Hash the arguments and the configuration contents, not just names."""
     digest = hashlib.sha256()
@@ -251,6 +261,22 @@ def settings_path(applied: Applied | None) -> str | None:
     except ValueError:
         return None
     return args[index + 1] if index + 1 < len(args) else None
+
+
+def dropped(applied: Applied | None, state_dir: str) -> list[tuple[str, str]]:
+    """#9751: declared `mcp:` servers the applied settings would not load."""
+    if applied is None:
+        return []
+    document = None
+    path = settings_path(applied)
+    if path:
+        with open(path, encoding='utf-8') as handle:
+            document = json.load(handle)
+    try:
+        servers = _written_servers(os.path.join(state_dir, spawn.MCP_FILE))
+    except FileNotFoundError:
+        servers = {}
+    return avatar_connectors.dropped(document, servers, applied.proof.get('mcp') or ())
 
 
 def rehash(applied: Applied, state_dir: str) -> Applied:
