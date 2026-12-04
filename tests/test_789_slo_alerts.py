@@ -1501,8 +1501,9 @@ class AttentePorteurTest(_Base):
         `externe` n'est pas nommé : son courrier resterait non remis."""
         self.qa(verdict_s=50 * 60)
         work.set_branch(self.db, self.lot["id"], "canon/2511-test")
-        with mock.patch("ameesh.canon_merge_notice.avatar_reachable",
-                        return_value=False):
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=False):
             alerts = self.slo()
         self.assertEqual([(a["step"], a["level"], a["targets"]) for a in alerts],
                          [("verdict_merge", 1, ["pilot"])])
@@ -1526,8 +1527,9 @@ class AttentePorteurTest(_Base):
         nommé."""
         self.qa(verdict_s=100 * 60)
         work.set_branch(self.db, self.lot["id"], "canon/2511-test")
-        with mock.patch("ameesh.canon_merge_notice.avatar_reachable",
-                        return_value=True):
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=True):
             alerts = self.slo()
         self.assertEqual([(a["level"], a["targets"]) for a in alerts],
                          [(3, ["pilot", "avatar", "auditeur"])])
@@ -1593,6 +1595,39 @@ class AttentePorteurTest(_Base):
         self.assertIn("merge it directly", out["bureau"])
         self.assertIn("gh pr merge", out["bureau"])
 
+    def test_fusion_canon_sans_pilote_ne_devine_pas_l_equipe(self):
+        """#9755 (relecture cx2) : pilote du canon vide, hors registre ou rôle
+        illisible, aucun pilote n'est déduit de l'équipe de l'assigné ; le
+        relais joignable (avatar puis auditeur) prend le geste."""
+        self.qa(verdict_s=50 * 60)
+        work.set_branch(self.db, self.lot["id"], "canon/2511-test")
+        listing = [
+            {"name": "dev1", "team": "", "projects": ["projet-a"]},
+            {"name": "orch", "team": "", "projects": ["projet-a"]},
+            {"name": "bureau", "team": ""},
+            {"name": "auditeur", "team": ""},
+        ]
+        cases = (
+            ("vide", mock.patch("ameesh.canon_merge_notice.pilot",
+                                return_value="")),
+            ("hors registre", mock.patch("ameesh.canon_merge_notice.pilot",
+                                         return_value="fantome")),
+            ("illisible", mock.patch("ameesh.canon_merge_notice.pilot",
+                                     side_effect=RuntimeError("canon illisible"))),
+        )
+        for label, pilot_patch in cases:
+            with self.subTest(label), pilot_patch, \
+                    mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                               return_value=False):
+                [alert] = self.slo()
+                out = alert_briefs.briefs(
+                    alert, listing, orchestrator_names=("orch",),
+                    auditor_names=("auditeur",), avatar_names=("bureau",))
+                self.assertNotIn("orch", out)
+                self.assertIn("bureau", out)
+                self.assertIn("auditeur", out)
+                self.assertIn("merge it directly", out["bureau"])
+
     def test_fusion_canon_saute_l_avatar_non_reveillable(self):
         """#9755 : quand le bureau est une session externe (non réveillable),
         la cible du niveau 3 est le pilote et l'auditeur — jamais l'avatar.
@@ -1602,8 +1637,9 @@ class AttentePorteurTest(_Base):
         le registre de ce module ne déclarant aucun avatar au canon."""
         self.qa(verdict_s=100 * 60)
         work.set_branch(self.db, self.lot["id"], "canon/2511-test")
-        with mock.patch("ameesh.canon_merge_notice.avatar_reachable",
-                        return_value=False):
+        with mock.patch("ameesh.canon_merge_notice.pilot", return_value="orch"), \
+                mock.patch("ameesh.canon_merge_notice.avatar_reachable",
+                           return_value=False):
             alerts = self.slo()
         [alert] = alerts
         self.assertEqual((alert["level"], alert["targets"]),
