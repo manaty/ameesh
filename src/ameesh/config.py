@@ -408,6 +408,11 @@ class Config:
     #: périodicité de `canon sync` par l'exécuteur (spec §4.4) ; 0 = seulement
     #: au démarrage. Sans canon configuré, rien n'est lancé.
     canon_sync_interval: float = 300.0
+    #: #9788 : `false`/`off` (`AMEESH_CANON_SYNC=0`) : l'exécuteur ne
+    #: synchronise jamais le canon, pas même au démarrage — un superviseur le
+    #: fait pour lui ; il lit l'état en base (`canon_sync_interval: 0` sync
+    #: encore une fois au démarrage)
+    canon_sync: bool = True
     #: garde de budget (0019, R20) : plafond horaire de l'usage payé au token
     #: (somme des tours des 60 dernières minutes) ; 0 = garde désactivée.
     budget_usd_per_hour: float = 10.0
@@ -1324,6 +1329,9 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
         canon_sync_interval=_as_float(
             pick("AMEESH_CANON_SYNC_INTERVAL", "AGENT_MESH_CANON_SYNC_INTERVAL"),
             cfg.canon_sync_interval),
+        canon_sync=bool(_as_bool(pick("AMEESH_CANON_SYNC"),
+                                 _as_bool(cfg.canon_sync, True, "canon_sync (config)"),
+                                 "AMEESH_CANON_SYNC")),
         budget_usd_per_hour=_as_float(
             pick("AMEESH_BUDGET_USD_PER_HOUR", "AGENT_MESH_BUDGET_USD_PER_HOUR"),
             cfg.budget_usd_per_hour),

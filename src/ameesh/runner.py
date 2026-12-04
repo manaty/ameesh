@@ -13582,6 +13582,12 @@ def _admits_nobody(runner) -> bool:
     return flt is not None and not flt
 
 
+def _canon_sync_enabled(runner) -> bool:
+    """#9788 : faux si la configuration dit `canon_sync: off` ; `getattr`,
+    comme `_tenant_runner` : les doublures des tests n'ont pas la clé."""
+    return getattr(getattr(runner, "cfg", None), "canon_sync", True) is not False
+
+
 def _tenant_runner(runner) -> bool:
     """#7106 : cet exécuteur est le runner d'un tenant d'hôte partagé ;
     l'état machine (canon, relevés, cycle de vie, ménage) est alors au
@@ -16663,6 +16669,8 @@ class Runner:
         from . import tenancy
         if tenancy.runner_tenant(self.cfg):
             return True
+        if not _canon_sync_enabled(self):
+            return True  # #9788 : `canon_sync: off`, un superviseur synchronise
         # #7695 (design 7633 §3.3) : sur un hôte pod, seul le détenteur du
         # bail de superviseur synchronise le canon (il écrit `host_tenancy` et
         # `canon_state`). Un second superviseur reste en attente : la base est
@@ -16928,7 +16936,9 @@ class Runner:
             # superviseur ; le runner d'un tenant lit l'état en base
             self._gate_settled.set()
             return
-        if not self.cfg.canon:
+        if not self.cfg.canon or not _canon_sync_enabled(self):
+            # #9788 : `canon_sync: off` : jamais de sync, pas même au
+            # démarrage ; l'état est lu en base, comme le runner d'un tenant
             self._gate_settled.set()
             return
         if self.once:
