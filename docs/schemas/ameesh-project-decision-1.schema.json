@@ -10,12 +10,12 @@
     "decision_id": {"type": "string", "minLength": 1},
     "revision": {"type": "string", "minLength": 1},
     "expected_version": {"type": "integer", "minimum": 0},
-    "operation": {"enum": ["engage", "suspend", "resume", "abandon", "deliver", "reopen", "milestone", "designate", "propose-target", "accept-target", "revise-forecast", "observe", "target-version", "distribute", "attach", "detach"]},
+    "operation": {"enum": ["engage", "suspend", "resume", "abandon", "deliver", "reopen", "milestone", "designate", "propose-target", "accept-target", "revise-forecast", "observe", "target-version", "distribute", "attach", "detach", "verify"]},
     "data": {"type": "object"},
     "reason": {"type": "string", "minLength": 1},
     "source": {"$ref": "#/$defs/reference"}
   },
-  "if": {"properties": {"operation": {"enum": ["attach", "detach"]}}},
+  "if": {"properties": {"operation": {"enum": ["attach", "detach", "verify"]}}},
   "then": {
     "not": {"anyOf": [{"required": ["source"]}, {"required": ["reason"]}]},
     "properties": {

@@ -544,7 +544,7 @@ HORS_CONTRAT = {
     # work_item_links, restent internes et fermés aux deux rôles superviseur.
     "roadmap_project_link_events": {
         "project_id", "version", "request_id", "revision", "action", "relation",
-        "lot_id", "package_id", "package_canon", "actor", "created_at"},
+        "lot_id", "package_id", "package_canon", "actor", "verification", "binding_id", "authority_version", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",
                                     "completed_at"},
