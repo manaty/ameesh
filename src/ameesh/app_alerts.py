@@ -353,13 +353,14 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
     # re-pushes nor moves `raised_at`, the episode identity of the notifier.
     rows = db.query(
         "insert into app_alerts (app, type, key, recipient, route, urgent, text,"
-        " raised_by, route_channels, avatar)"
-        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        " raised_by, route_channels, avatar, snapshot_episode)"
+        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)"
         " on conflict (app, type, key) do update set"
         " recipient = excluded.recipient, route = excluded.route,"
         " urgent = excluded.urgent, text = excluded.text,"
         " raised_by = excluded.raised_by, raised_at = clock_timestamp(),"
         " route_channels = excluded.route_channels, avatar = excluded.avatar,"
+        " snapshot_episode = app_alerts.episode + 1,"
         " episode = app_alerts.episode + 1,"
         " resolved_at = null, resolved_by = null"
         " where app_alerts.resolved_at is not null"
@@ -402,16 +403,30 @@ def resolve_alert(db, *, app: str, type: str, key: str,
 
 
 _COLUMNS = ("select app, type, key, recipient, route, urgent, episode, text, raised_by,"
-            " route_channels, avatar,"
+            " route_channels, avatar, snapshot_episode,"
             " extract(epoch from raised_at)::float8 as raised_ts,"
             " extract(epoch from resolved_at)::float8 as resolved_ts, resolved_by"
             " from app_alerts")
 
 
+def _row(row) -> dict:
+    """A read row; the canon snapshot only for the episode it was read for.
+
+    #9789 (#50707): an N-1 writer reopening a resolved alert bumps `episode`
+    (maybe towards another route or human) without writing the snapshot: the
+    previous episode's channels and avatar must not route the new one."""
+    row = dict(row)
+    if row.get("snapshot_episode") is None or row.get("episode") is None \
+            or int(row["snapshot_episode"]) != int(row["episode"]):
+        row["route_channels"] = None
+        row["avatar"] = None
+    return row
+
+
 def get(db, app: str, kind: str, key: str) -> dict | None:
     rows = db.query(_COLUMNS + " where app = %s and type = %s and key = %s",
                     (app, kind, key))
-    return dict(rows[0]) if rows else None
+    return _row(rows[0]) if rows else None
 
 
 def listing(db, *, app: str | None = None, open_only: bool = True,
@@ -429,7 +444,7 @@ def listing(db, *, app: str | None = None, open_only: bool = True,
     if limit is not None:
         sql += " limit %s"
         params.append(int(limit))
-    return [dict(row) for row in db.query(sql, tuple(params))]
+    return [_row(row) for row in db.query(sql, tuple(params))]
 
 
 def alerts(db) -> list:

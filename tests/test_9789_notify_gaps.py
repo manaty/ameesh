@@ -19,6 +19,22 @@ from ameesh import app_alerts, avatars, notify, notify_gap, registry, storage
 from . import test_8344_app_alerts as t8344
 from .test_8344_app_alerts import ALICE, APP, _PgCase
 
+#: #50707 : la levée de la version N-1 (avant 0639), telle que `raise_alert`
+#: l'écrivait : une alerte résolue est rouverte (épisode + 1), sans instantané.
+N1_RAISE = (
+    "insert into app_alerts (app, type, key, recipient, route, urgent, text,"
+    " raised_by)"
+    " values (%s, %s, %s, %s, %s, %s, %s, %s)"
+    " on conflict (app, type, key) do update set"
+    " recipient = excluded.recipient, route = excluded.route,"
+    " urgent = excluded.urgent, text = excluded.text,"
+    " raised_by = excluded.raised_by, raised_at = clock_timestamp(),"
+    " episode = app_alerts.episode + 1,"
+    " resolved_at = null, resolved_by = null"
+    " where app_alerts.resolved_at is not null"
+    " returning app")
+ADDED_0639 = ("route_channels", "avatar", "snapshot_episode")
+
 
 class TextTest(_PgCase):
     def test_les_retours_a_la_ligne_restent(self):
@@ -144,14 +160,46 @@ class RouteSnapshotTest(_NoCanonCase):
         self.pass_()                                    # livreur AVEC canon
         self.assertEqual(self.sent(), [("team", "ima: triage stalled (q1)")])
 
-    def test_levee_n_1_sans_instantane_attend(self):
-        self.raise_(route="triage-team")
-        self.db.execute("UPDATE app_alerts SET route_channels = NULL")
+    def n1_raise(self, *, to=None, route=None, key="q1"):
+        self.previous_write(N1_RAISE, (APP, "triage_stalled", key, to, route, False,
+                                       "stalled again", "ima-n1"), added=ADDED_0639)
+
+    def test_levee_n_1_neuve_sans_instantane_attend(self):
+        self.n1_raise(route="triage-team")
+        [alert] = app_alerts.alerts(self.db)
+        self.assertIsNone(alert["route_channels"])
         notifier = self.deliverer()
         self.pass_(notifier)
         self.assertEqual(self.sender.sent, [])
         [entry] = notifier.state["active"].values()
         self.assertEqual(entry["status"], "sans_canal")
+
+    def test_reouverture_n_1_vers_une_autre_route_ignore_l_ancien_instantane(self):
+        """B N-1 #50707 : l'épisode 2, rouvert par l'ancien écrivain vers
+        `other`, ne part jamais sur le canal `team` lu pour l'épisode 1."""
+        self.assertEqual(self.raise_(route="triage-team")["route_channels"], ["team"])
+        self.resolve()
+        self.n1_raise(route="other")
+        [alert] = app_alerts.alerts(self.db)
+        self.assertEqual((alert["route"], alert["app_episode"], alert["route_channels"]),
+                         ("other", 2, None))
+        self.assertEqual(self.db.query(
+            "SELECT route_channels, snapshot_episode FROM app_alerts")[0],
+            {"route_channels": ["team"], "snapshot_episode": 1})
+        notifier = self.deliverer()
+        self.pass_(notifier)
+        self.assertEqual(self.sender.sent, [])
+        [entry] = notifier.state["active"].values()
+        self.assertEqual((entry["human"], entry["status"]),
+                         ("route:ima/other", "sans_canal"))
+
+    def test_une_levee_neuve_apres_n_1_reprend_l_instantane(self):
+        self.raise_(route="triage-team")
+        self.resolve()
+        self.n1_raise(route="triage-team")
+        self.resolve()
+        row = self.raise_(route="triage-team")
+        self.assertEqual((row["episode"], row["route_channels"]), (3, ["team"]))
 
 
 class AvatarSnapshotTest(_NoCanonCase):
@@ -183,6 +231,19 @@ class AvatarSnapshotTest(_NoCanonCase):
         self.pass_(self.deliverer())
         self.assertEqual(self.mails(), [])
         self.assertIn("triage queue stalled", self.sender.sent[0][1].body)
+
+    def test_reouverture_n_1_ignore_l_ancien_avatar(self):
+        """B N-1 #50707, côté avatar : l'épisode rouvert par l'ancien écrivain
+        n'hérite pas de l'avatar lu pour l'épisode précédent."""
+        self.assertEqual(self.raise_()["avatar"], "bureau")
+        self.resolve()
+        self.previous_write(N1_RAISE, (APP, "triage_stalled", "q1", "human:bob", None,
+                                       False, "stalled again", "ima-n1"),
+                            added=ADDED_0639)
+        [alert] = app_alerts.alerts(self.db)
+        self.assertEqual((alert["responsible"], alert["avatar"]), ("human:bob", None))
+        self.assertEqual(app_alerts.get(self.db, APP, "triage_stalled", "q1")["avatar"],
+                         None)
 
     def test_pas_d_avatar_pour_une_route(self):
         self.assertIsNone(self.raise_(route="triage-team")["avatar"])
