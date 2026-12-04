@@ -208,14 +208,19 @@ def _url_admitted(pattern: str, url: str) -> bool:
     return re.fullmatch(regex, url) is not None
 
 
-def dropped(document: Mapping, servers: Mapping[str, Mapping],
+def dropped(document: Mapping | None, servers: Mapping[str, Mapping],
             mcp: Iterable[str]) -> list[tuple[str, str]]:
     """#9751: the declared `mcp:` servers this settings document would drop.
 
     Returns (server, reason) pairs, in card order. Claude Code drops a server
     outside `allowedMcpServers` without any trace in the session (`/mcp` does
     not list it), so the attach checks the policy it is about to apply.
+    Without a settings document (no allow-list), only a server missing from
+    the MCP configuration is dropped.
     """
+    if document is None:
+        return [(name, 'absent from the MCP configuration') for name in mcp
+                if not isinstance(servers.get(name), Mapping)]
     allowed = [entry for entry in (document.get('allowedMcpServers') or ())
                if isinstance(entry, Mapping)]
     names = {entry.get('serverName') for entry in allowed if entry.get('serverName')}

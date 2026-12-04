@@ -265,12 +265,17 @@ def settings_path(applied: Applied | None) -> str | None:
 
 def dropped(applied: Applied | None, state_dir: str) -> list[tuple[str, str]]:
     """#9751: declared `mcp:` servers the applied settings would not load."""
-    path = settings_path(applied)
-    if not path:
+    if applied is None:
         return []
-    with open(path, encoding='utf-8') as handle:
-        document = json.load(handle)
-    servers = _written_servers(os.path.join(state_dir, spawn.MCP_FILE))
+    document = None
+    path = settings_path(applied)
+    if path:
+        with open(path, encoding='utf-8') as handle:
+            document = json.load(handle)
+    try:
+        servers = _written_servers(os.path.join(state_dir, spawn.MCP_FILE))
+    except FileNotFoundError:
+        servers = {}
     return avatar_connectors.dropped(document, servers, applied.proof.get('mcp') or ())
 
 

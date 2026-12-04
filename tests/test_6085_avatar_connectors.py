@@ -114,6 +114,9 @@ class ConnectorPolicyTest(unittest.TestCase):
         self.assertEqual(avatar_connectors.dropped(
             {'allowedMcpServers': [{'serverName': 'rails'}]}, {}, ['rails']),
             [('rails', 'absent from the MCP configuration')])
+        self.assertEqual(avatar_connectors.dropped(
+            None, {'memoria': {'url': 'http://x/mcp'}}, ['memoria', 'gone']),
+            [('gone', 'absent from the MCP configuration')])
         self.assertIsNone(policy.settings_path(None))
         self.assertEqual(policy.dropped(None, self.tmp.name), [])
 
