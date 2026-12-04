@@ -3441,7 +3441,8 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             done = work.merged(db, args.id, sha=args.sha or "", note=_note_arg(args.note),
                                actor=args.actor, repo=args.repo,
                                migration_landed=args.migration_landed,
-                               cfg=cfg, announce=_declare_constat, pr=args.pr)
+                               cfg=cfg, announce=_declare_constat, pr=args.pr,
+                               delivery_branch=args.delivery_branch)
             if done["result"] == "already":
                 # #3413 : dire ce qui a été fait (ou pourquoi rien ne l'a été) ;
                 # « nothing to do » cachait la relecture non ouverte et son motif.
@@ -5197,7 +5198,9 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     pw_merged.add_argument("--pr", default=None, metavar="OWNER/REPO#N",
                            help=("#2603: a merged PR outside the %s's repository (canon, home); "
                                 "its head must be the %s's freeze, and its merge commit must be "
-                                "in the repository's default branch") % (v.noun, v.noun))
+                                "in the delivery branch (default: repository default branch)") % (v.noun, v.noun))
+    pw_merged.add_argument("--delivery-branch", default="", metavar="BRANCH",
+                           help="delivery branch of the external PR repository (default: its default branch); requires --pr")
     pw_merged.add_argument("--migration-landed", type=int, default=None, metavar="N",
                            help=("the migration number that actually landed (L122/#1567), when "
                                 "the landing renumbered the reservation; recorded with the "

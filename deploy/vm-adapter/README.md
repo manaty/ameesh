@@ -656,8 +656,10 @@ Déclarer le hook arme deux effets à toute heure :
 Le drainage automatique ne part que sur un hôte `burst` dont le relevé est
 frais et dont la fenêtre de repos est prouvée sans trou depuis
 `idle_after_s` (1800 s par défaut) : `guest_jobs = 0`, aucun tour, aucun bail
-de lot, aucune retenue, et l'hôte n'est ni détenteur ni réserve d'un rôle élu
-(`baseline_guard`). L'hystérésis d'allumage (`min_on_s`) et la durée de
+de lot, aucune retenue, et l'hôte n'est pas protégé par `baseline_guard`.
+Depuis #8421, si un hôte `capacity: services` est déclaré, lui seul est
+protégé ; sinon, le détenteur et la première réserve prête d'un rôle élu
+restent protégés. L'hystérésis d'allumage (`min_on_s`) et la durée de
 drainage native restent celles de l'adaptateur. Un job guest vivant, un
 relevé illisible ou un run non déclaré bloquent le drainage **et** la preuve
 `idle-drained` ; le doute ne vaut jamais zéro.

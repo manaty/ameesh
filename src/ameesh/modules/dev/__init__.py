@@ -249,12 +249,13 @@ def deliver_git_merge(db, item_id, *, evidence, actor="", **options):
         return work.close_merged(
             db, int(item_id), sha=evidence.get("sha") or "", actor=actor, source=source,
             pr_ref=evidence.get("pr"), connector=MERGE_CONNECTOR, **options)
-    extra = set(evidence) - {"sha", "pr"}
+    extra = set(evidence) - {"sha", "pr", "delivery_branch"}
     if extra:
         raise work.WorkError("git-merge: unknown evidence %s (sha, pr, seen or action)"
                              % ", ".join(sorted(extra)))
     return work.record_merge(db, item_id, sha=evidence.get("sha") or "",
-                             pr=evidence.get("pr"), actor=actor, **options)
+                             pr=evidence.get("pr"), delivery_branch=evidence.get("delivery_branch") or "",
+                             actor=actor, **options)
 
 
 #: action connectors this provider declares, by name (`connectors.get`)
