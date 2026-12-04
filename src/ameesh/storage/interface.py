@@ -6453,6 +6453,10 @@ class HostResources(Domain):
     """
 
     @abc.abstractmethod
+    def roster(self) -> dict:
+        """Read host presence and enrollment metadata, without resource contents."""
+
+    @abc.abstractmethod
     def holds(self) -> list[dict]:
         """#254 : les pauses en cours (`until` pas encore passé, heure de la
         base) : host, reason, author, created_ts, until_ts."""

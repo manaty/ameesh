@@ -1009,7 +1009,9 @@ def _check_spawn_connectors(block: Any, path: str) -> list[Finding]:
     `flag` carries a `{path}` placeholder (the private settings file),
     `replaces` lists the arguments it substitutes (Claude: the strict MCP
     flag, which drops claude.ai connectors), `servers` maps each connector
-    name to the HTTPS URL pattern its server is admitted by.
+    name to the HTTPS URL pattern its server is admitted by, or (#9732) to
+    an object with exactly one of `serverUrl` (HTTPS) / `serverName` and an
+    optional `flag` list (arguments that load it, e.g. `--chrome`).
     """
     if block is None:
         return []
@@ -1032,12 +1034,33 @@ def _check_spawn_connectors(block: Any, path: str) -> list[Finding]:
                                 "`ameesh.spawn.connectors.replaces`: list of strings expected",
                                 path))
     servers = block.get("servers")
-    if not isinstance(servers, dict) or any(
-            not isinstance(url, str) or not url.startswith("https://") for url in servers.values()):
+    if not isinstance(servers, dict) or not all(
+            _connector_entry_ok(entry) for entry in servers.values()):
         findings.append(Finding("harness-spawn-invalid", ERROR,
                                 "`ameesh.spawn.connectors.servers`: object of HTTPS URL "
-                                "patterns expected", path))
+                                "patterns or {serverUrl|serverName, flag} expected", path))
     return findings
+
+
+#: #9743: Claude's settings schema refuses any other `serverName` in
+#: `allowedMcpServers` ("claude.ai Claude Docs" fails: admitted by URL)
+SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _connector_entry_ok(entry: Any) -> bool:
+    if isinstance(entry, str):
+        return entry.startswith("https://")
+    if not isinstance(entry, dict) or set(entry) - {"serverUrl", "serverName", "flag"}:
+        return False
+    url, name = entry.get("serverUrl"), entry.get("serverName")
+    if (url is None) == (name is None):
+        return False
+    if url is not None and not (isinstance(url, str) and url.startswith("https://")):
+        return False
+    if name is not None and not (isinstance(name, str) and SERVER_NAME.fullmatch(name)):
+        return False
+    flag = entry.get("flag")
+    return flag is None or (isinstance(flag, list) and all(isinstance(v, str) and v for v in flag))
 
 
 def _check_refusal(value: Any, path: str) -> list[Finding]:

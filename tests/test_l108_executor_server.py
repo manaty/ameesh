@@ -340,6 +340,17 @@ class DoreTest(ServeurExecTest):
 
 
 class PorteeTest(ServeurExecTest):
+    def test_roster_session_exposes_presence_only(self):
+        result = self.op("hosts.roster", token=SESSION)
+        self.assertEqual(result.status, 200, result.body)
+        self.assertEqual(set(result.body["value"]),
+                         {"sessions", "enrolled", "latest", "minimum_version"})
+        for row in result.body["value"]["enrolled"]:
+            self.assertEqual(set(row), {"host"})
+        for row in result.body["value"]["latest"]:
+            self.assertEqual(set(row), {"host", "sampled_ts", "fresh", "ameesh_version", "ameesh_commit"})
+        self.assertNotEqual(self.op("hosts.roster", token=TOKEN, route="/op").status, 200)
+
     def test_background_ownership_read_refuses_empty_admission(self):
         token = "amx1." + "F" * 43
         self.auth.add(token, Principal("executor", EXEC, "m", HOST,

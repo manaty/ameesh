@@ -131,10 +131,10 @@ class TableTest(unittest.TestCase):
         # admet mailbox.unread_probe (lecture exacte du nonce, sans page) ;
         # contrat 1.20 : #9712 ajoute now facultatif à hosts.current (relevé
         # courant à ou avant l'instant jugé).
-        self.assertEqual(len(self.c.operations), 78)
+        self.assertEqual(len(self.c.operations), 79)
         self.assertEqual(sum(o.write for o in ops), 44)
-        self.assertEqual(sum(not o.write for o in ops), 34)
-        self.assertEqual(sum(o.transport == "session/op" for o in ops), 10)
+        self.assertEqual(sum(not o.write for o in ops), 35)
+        self.assertEqual(sum(o.transport == "session/op" for o in ops), 11)
         # contrat 1.1 : lignes de la route op servies aussi par session/op
         self.assertEqual(sorted(o.name for o in ops if o.session),
                          ["agents.resolve_name", "mailbox.deliver", "mailbox.release", "mailbox.reserve",
@@ -142,7 +142,7 @@ class TableTest(unittest.TestCase):
                           "mailbox.unread_human_page", "mailbox.unread_priority",
                           "mailbox.unread_probe",
                           "threads.index", "threads.recount"])
-        self.assertEqual(self.c.version, "1.20.0")
+        self.assertEqual(self.c.version, "1.21.0")
         self.assertEqual([o.name for o in ops if o.transport == "events"], ["wakeups.subscribe"])
         self.assertEqual(self.c.prefix, C.PREFIX)
 

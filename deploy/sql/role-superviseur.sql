@@ -555,6 +555,12 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     ]),
     -- ressources des hôtes (L31, 0029) : des mesures et l'état des ressources
     -- d'un tour, jamais un contenu
+    ('host_sessions', ARRAY[
+        'id', 'host', 'process_id', 'runner_id', 'connected_at', 'last_seen_at',
+        'disconnected_at', 'expires_at', 'ameesh_version', 'ameesh_commit', 'alerted_minimum'
+    ]),
+    ('host_version_alerts', ARRAY['host', 'ameesh_version', 'minimum_version']),
+    ('host_version_policy', ARRAY['singleton', 'minimum_version', 'updated_by', 'updated_at']),
     ('host_resources', ARRAY[
         'id', 'host', 'sampled_at', 'mem_available_bytes', 'swap_used_bytes',
         'load1', 'cpu_count', 'disk_free_bytes', 'disk_path', 'turns_in_progress',
@@ -582,6 +588,8 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         'gate_state', 'gate_seq', 'gate_reason',
         -- #2022 (0455): process and zombie counts, the publishing runner
         'procs_total', 'procs_zombie', 'runner_id', 'runner_procs', 'runner_zombies',
+        -- #9738: identity of the installation publishing the reading
+        'ameesh_version', 'ameesh_commit',
         -- #2814 (0469) : mesures du cgroup v2 du processus (PSI, quota,
         -- compteurs, chemin d'état) — des nombres et un chemin, pas un secret
         'cgroup'

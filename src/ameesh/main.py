@@ -166,6 +166,7 @@
         --replay re-sends notices and the pilot relay, never twice;
   ameesh mcp actions [--project P]   typed MCP tools per admitted action operation,
         a front door to the gate (propose, standing approval, execute) (#9650);
+  ameesh mcp hosts                 read-only MCP host roster;
   ameesh memory status|consolidate|close <persona>   neutral persona memory (L54);
   ameesh migrate [--dry-run [--json] | --additive-only]
         apply schema migrations; `--dry-run --json` is the stable
@@ -481,6 +482,9 @@ def _dispatch(argv: list[str] | None) -> int:
         # #9650: typed MCP front door to the action gate
         from . import mcp_actions
         return mcp_actions.main(rest[1:])
+    if command == "mcp" and rest[:1] == ["hosts"]:
+        from . import mcp_hosts
+        return mcp_hosts.main(rest[1:])
     if command == "modules":
         # L98 (#4308) : lecture du registre, sans import d'implémentation.
         from .modules import registry
