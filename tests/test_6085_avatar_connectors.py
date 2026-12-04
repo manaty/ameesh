@@ -502,6 +502,19 @@ class FullHarnessTest(unittest.TestCase):
             self.prepare()
         self.assertEqual(error.exception.code, 'avatar-tools-missing')
 
+    def test_empty_or_scalar_avatar_block_does_not_fail_the_harness(self):
+        # #9749 (N of the 2/2 review of #9746): only a mapping can declare
+        # `full_harness`; an empty or scalar `avatar:` block is not an avatar
+        # (`avatars._section`) and must fall back to the normal read policy.
+        self.mesh.federation['extensions']['ameesh']['action_gate']['mode'] = 'journal'
+        self.card.fiche.data['tools'] = ['Read', 'mcp:memoria']
+        for value in (None, False, 'yes', []):
+            with self.subTest(value=value):
+                self.card.fiche.data['avatar'] = value
+                applied = self.prepare()
+                self.assertIsNotNone(applied)
+                self.assertNotIn('full_harness', applied.proof)
+
     def test_declaration_is_strict_and_requires_a_canon_member(self):
         self.card.fiche.data['avatar'] = {'full_harness': 'yes'}
         with self.assertRaises(spawn.SpawnToolsError) as error:
