@@ -65,7 +65,11 @@ is not an absence**: the next one is used.
 | `attach` | a live lease in `agent_registry`: local `attach:<local account>`, or distant `attach:<tenant>:<device>` whose device credential is an active `device-es256` authenticator of the member | the lease expiry |
 | `interaction` | ameesh journal: mail sent from one of the member's own devices, or a decision answered from their own device; then Memoria's public interface | 30 min |
 | `presence` | Slack `users.getPresence`: `active` = available, `away` = not available | live, cached 5 min |
-| `timezone` | `Member.timezone` and usual local hours (08:00–20:00) | last resort |
+| `timezone` | `Member.timezone`, the Member's `working_hours` for that local weekday and dated `absences`; the 08:00–20:00 fallback applies only without `working_hours` | last resort |
+
+A Member may also declare `capacity` (part-time percentage); it is recorded
+for forecasting and does not scale the responder's hours. See
+`docs/EXPLOITATION.md` for the calendar fields and their validation.
 
 Only the human's **own activity** is an interaction. A journal row is
 attributed by the exact `user@host` proof (`payload.human_account`, written by

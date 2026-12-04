@@ -357,6 +357,8 @@ class SchemaTest(unittest.TestCase):
                     "insufficient", "fallback"}
             if metric == "delay":
                 keys.add("stages")
+            else:
+                keys.add("rework")  # #9772
             self.assertEqual(set(out[metric]), keys)
         self.assertEqual(out["effort"]["unit"], "minutes")
         self.assertEqual(out["delay"]["unit"], "minutes")

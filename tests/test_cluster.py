@@ -145,12 +145,15 @@ FERMEES = {
     # l'application pousse à l'humain. Table fermée aux deux rôles
     # superviseur, aucun GRANT modifié.
     "app_alerts": {"app", "type", "key", "recipient", "route", "urgent", "episode",
-                   "text", "raised_by", "raised_at", "resolved_at", "resolved_by"},
+                   "text", "raised_by", "raised_at", "resolved_at", "resolved_by",
+                   # #9789 (0639) : canaux de route et avatar lus à la levée
+                   "route_channels", "avatar", "snapshot_episode"},
     # #8193 (0608) : sujets de lots (et `work_items.subject_id`), lus par
     # `ameesh work subject`/`work list --subject` ; aucun lecteur superviseur
     # pour l'instant, aucun GRANT modifié.
     "work_subjects": {"id", "project", "slug", "title", "author", "state", "github_ref",
-                      "created_at", "closed_at", "closed_by"},
+                      "created_at", "closed_at", "closed_by",
+                      "position"},  # #9790 (0636) : rang de la phase
     # #8200 (0607) : série interne de sondes saines d'une credential gardée
     # `failing` (gh/scw), lue par la sonde seule ; aucun lecteur superviseur.
     "credential_health": {"healthy_streak", "healthy_probe_at"},

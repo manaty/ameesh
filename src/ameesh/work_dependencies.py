@@ -773,7 +773,16 @@ def wait_label(wait, plural="lots"):
 
 def add_parser(sub, func):
     parser = sub.add_parser("dependencies", help="inspect or edit explicit blocking prerequisites")
-    parser.add_argument("id", type=int, help="waiting lot")
+    parser.add_argument("id", type=int, nargs="?", help="waiting lot")
+    parser.add_argument("--project", default=None,
+                        help="#9790: read every prerequisite edge, satisfied ones included, "
+                             "of every open lot of the project")
+    parser.add_argument("--since", default=None, metavar="WINDOW",
+                        help="#9790: with --project, also the lots merged, promoted or "
+                             "closed within WINDOW (as work links --since)")
+    parser.add_argument("--ids", default=None, metavar="ID,ID…",
+                        help="#9790: read the prerequisite edges of these lots, whatever "
+                             "their state (at most %d)" % MAX_LINK_IDS)
     edit = parser.add_mutually_exclusive_group()
     edit.add_argument("--add", type=int, metavar="LOT", help="add a prerequisite lot")
     edit.add_argument("--remove", type=int, metavar="LOT", help="remove a prerequisite lot")
@@ -782,7 +791,82 @@ def add_parser(sub, func):
     parser.set_defaults(func=func)
 
 
+def _edge_label(edge):
+    if edge["blocking"] and edge.get("start_on"):
+        # #7760 : démarrage permis sur la tête gelée validée, fusion
+        # toujours retenue (le composeur prend les deux ensemble).
+        return "starts on, frozen %s (merge still waits)" % (
+            (edge.get("blocker_frozen_sha") or "?")[:12])
+    return "blocking" if edge["blocking"] else "satisfied"
+
+
+def bulk(db, *, project=None, closed_since_ts=None, ids=None):
+    """#9790 (manaty/ameesh#7044, point 3) : toutes les arêtes de prérequis,
+    satisfaites comprises, des lots d'un projet (ouverts, plus les fermés
+    depuis `closed_since_ts`) ou des lots `ids` — le même ensemble que
+    `work links --project/--ids`, en deux lectures bornées. Un miroir externe
+    y voit qu'une arête existe déjà, même satisfaite, et ne la renvoie pas."""
+    if project:
+        rows = storage.of(db).work_dependencies.link_lots(
+            project=project, closed_since_ts=closed_since_ts)
+    else:
+        rows = storage.of(db).work_dependencies.link_lots(ids=ids)
+    rows = sorted(rows, key=lambda r: int(r["id"]))
+    edges = grouped(db, [int(r["id"]) for r in rows])
+    out = {"lots": [{"id": int(r["id"]), "state": r["state"],
+                     "dependencies": edges.get(int(r["id"]), [])} for r in rows]}
+    if project:
+        out = dict(project=project, **out)
+        if closed_since_ts is not None:
+            out["closed_since"] = datetime.datetime.fromtimestamp(
+                closed_since_ts, datetime.timezone.utc).isoformat(timespec="seconds")
+    else:
+        known = {int(r["id"]) for r in rows}
+        out = dict(ids=list(ids), **out, missing=[i for i in ids if i not in known])
+    return out
+
+
+def _run_bulk(db, args):
+    project = (args.project or "").strip()
+    if args.id is not None or args.add is not None or args.remove is not None:
+        raise work.WorkError("--project reads every lot's prerequisites; no lot, no edit"
+                             if project else "--ids reads prerequisites; no lot, no edit")
+    if project and args.ids is not None:
+        raise work.WorkError("--project or --ids, not both")
+    if project:
+        out = bulk(db, project=project, closed_since_ts=(
+            since_ts(args.since) if args.since is not None else None))
+        empty = "%s: no explicit prerequisite on its %s" % (
+            project, "open or recently closed lots" if args.since is not None else "open lots")
+    else:
+        out = bulk(db, ids=parse_ids(args.ids))
+        empty = "no explicit prerequisite on these lots"
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    shown = 0
+    for lot in out["lots"]:
+        for edge in lot["dependencies"]:
+            print("#%d depends on #%d (%s, %s)" % (
+                lot["id"], edge["blocker_id"], edge["blocker_state"], _edge_label(edge)))
+            shown += 1
+    for missing in out.get("missing", ()):
+        print("lot #%d: not found" % missing)
+    if not shown:
+        print(empty)
+    return 0
+
+
 def run(db, args):
+    project = (getattr(args, "project", None) or "").strip()
+    since = getattr(args, "since", None)
+    ids = getattr(args, "ids", None)
+    if since is not None and not project:
+        raise work.WorkError("--since goes with --project")
+    if project or ids is not None:
+        return _run_bulk(db, args)
+    if args.id is None:
+        raise work.WorkError("work dependencies needs a lot, or --project P, or --ids")
     _id(args.id)
     if work.get(db, args.id) is None:
         raise work.WorkError("lot #%d not found" % args.id)
@@ -799,15 +883,8 @@ def run(db, args):
         if changed is not None:
             print("lot #%d: dependency %s" % (args.id, "updated" if changed else "unchanged"))
         for edge in edges:
-            if edge["blocking"] and edge.get("start_on"):
-                # #7760 : démarrage permis sur la tête gelée validée, fusion
-                # toujours retenue (le composeur prend les deux ensemble).
-                label = "starts on, frozen %s (merge still waits)" % (
-                    (edge.get("blocker_frozen_sha") or "?")[:12])
-            else:
-                label = "blocking" if edge["blocking"] else "satisfied"
             print("#%d depends on #%d (%s, %s)" % (
-                args.id, edge["blocker_id"], edge["blocker_state"], label))
+                args.id, edge["blocker_id"], edge["blocker_state"], _edge_label(edge)))
         if not edges:
             print("lot #%d: no explicit prerequisites" % args.id)
     return 0

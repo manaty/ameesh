@@ -37,15 +37,38 @@ def check_slug(slug: str) -> str:
     return slug
 
 
-def add(db: Db, slug: str, title: str, *, project: str, actor: str = "") -> tuple[dict, bool]:
-    """Crée le sujet ; idempotent sur (projet, slug) : (sujet, créé ?)."""
+#: #9790 : borne du rang d'une phase (`--order`), une colonne `integer`
+ORDER_MAX = 1_000_000
+
+
+def check_order(order) -> int | None:
+    if order is None:
+        return None
+    if isinstance(order, bool) or not isinstance(order, int) or not 0 <= order <= ORDER_MAX:
+        raise WorkError("--order: an integer from 0 to %d" % ORDER_MAX)
+    return order
+
+
+def add(db: Db, slug: str, title: str, *, project: str, actor: str = "",
+        order: int | None = None) -> tuple[dict, bool]:
+    """Crée le sujet ; idempotent sur (projet, slug) : (sujet, créé ?).
+
+    #9790 : `order` est le rang de la phase dans le projet ; rejoué sur un
+    sujet existant, il le range à ce rang (même rang : rien n'est écrit), pour
+    qu'un planificateur externe resynchronise l'ordre de ses jalons."""
     slug = check_slug(slug)
+    order = check_order(order)
     title = (title or "").strip()
     if not title:
         raise WorkError("subject %s: --title is required" % slug)
     if not (project or "").strip():
         raise WorkError("subject %s: no project (pass --app <project>)" % slug)
-    return storage.of(db).work.subject_add(project.strip(), slug, title, author=actor)
+    work = storage.of(db).work
+    subject, created = work.subject_add(project.strip(), slug, title, author=actor,
+                                        position=order)
+    if not created and order is not None and subject.get("position") != order:
+        subject = work.subject_set_position(subject["id"], order) or subject
+    return subject, created
 
 
 def find(db: Db, slug: str, *, project: str | None = None) -> dict | None:
