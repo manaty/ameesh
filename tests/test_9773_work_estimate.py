@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
-from ameesh import work, work_estimate
+from ameesh import decisions, work, work_estimate
 
 from .support import PgTestCase
 
@@ -143,6 +144,30 @@ class VisibilityTest(unittest.TestCase):
             "human:alice", seen_by="", responsible="human:smichea"))
         self.assertTrue(work_estimate.visible_to(
             "deepseek-flash/max", seen_by="", responsible=None))
+
+    def test_requester_only_trusts_a_verified_human_session(self):
+        # an agent session, an announced name or an invalid binding: nothing
+        with mock.patch.object(decisions, "agent_session_reason",
+                               return_value="agent x (AGENT_MAIL_NAME)"), \
+                mock.patch.object(decisions, "chat_session", return_value=None):
+            self.assertEqual(work_estimate.requester(None, None), "")
+        # a human terminal
+        with mock.patch.object(decisions, "agent_session_reason", return_value=None), \
+                mock.patch.object(decisions, "current_human",
+                                  return_value="human:smichea"):
+            self.assertEqual(work_estimate.requester(None, None), "human:smichea")
+        # the owner's verified chat carries the human
+        verified = decisions.Answerer("human:smichea", "chat", "smichea-chat")
+        with mock.patch.object(decisions, "agent_session_reason",
+                               return_value="chat session"), \
+                mock.patch.object(decisions, "chat_session", return_value=verified):
+            self.assertEqual(work_estimate.requester(None, None), "human:smichea")
+        # a chat claim that fails verification authorizes nothing
+        with mock.patch.object(decisions, "agent_session_reason",
+                               return_value="chat session"), \
+                mock.patch.object(decisions, "chat_session",
+                                  side_effect=decisions.DecisionError("forged")):
+            self.assertEqual(work_estimate.requester(None, None), "")
 
 
 class FormatTest(unittest.TestCase):
