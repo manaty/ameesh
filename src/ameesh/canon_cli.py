@@ -1370,6 +1370,11 @@ def add_parsers(sub) -> None:
                               "control (otherwise radar.projects, then the current "
                               "clone if it is the project's); repeatable")
     p_check.set_defaults(func=cmd_check)
+    from .member_absence_import import cmd_import as cmd_absence_import
+    p_absences = canon_sub.add_parser("import-absences", help="merge dated CSV absences into a local Member card")
+    p_absences.add_argument("card", help="local Member Markdown card")
+    p_absences.add_argument("csv", help="CSV with start,end and optional reason")
+    p_absences.set_defaults(func=cmd_absence_import)
     p_cshow = canon_sub.add_parser("show", help="cards read and their source")
     _canon_options(p_cshow)
     p_cshow.set_defaults(func=cmd_show)

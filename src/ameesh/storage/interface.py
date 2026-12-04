@@ -3322,6 +3322,12 @@ class WorkItems(Domain):
         désigne rien."""
 
     @abc.abstractmethod
+    def by_unique_refs(self, keys: Sequence[str]) -> list[dict]:
+        """#9790 : les lots qui portent exactement l'une de ces clés durables,
+        tous projets et états confondus, par id ; une clé sans lot est absente
+        du résultat. UNE lecture."""
+
+    @abc.abstractmethod
     def lock(self, item_id: int) -> dict | None:
         """Le lot, verrouillé `FOR UPDATE` jusqu'à la fin de la transaction
         courante ; None s'il n'existe pas. #2744 : c'est le verrou commun des
@@ -3876,14 +3882,20 @@ class WorkItems(Domain):
     # -- sujets (#8193, 0608) -------------------------------------------------
     @abc.abstractmethod
     def subject_add(self, project: str, slug: str, title: str, *,
-                    author: str) -> tuple[dict, bool]:
+                    author: str, position: int | None = None) -> tuple[dict, bool]:
         """Crée le sujet `slug` du projet ; idempotent sur (projet, slug) :
-        rend (ligne, True) à la création, (ligne existante, False) sinon."""
+        rend (ligne, True) à la création, (ligne existante, False) sinon.
+        #9790 : `position` est le rang posé à la création seulement."""
 
     @abc.abstractmethod
     def subjects(self, *, project: str | None = None, slug: str | None = None,
                  open_only: bool = False) -> list[dict]:
-        """Les sujets, filtrés par projet, slug et état ouvert ; par projet et slug."""
+        """Les sujets, filtrés par projet, slug et état ouvert ; par projet,
+        rang (#9790, sans rang en dernier) et slug."""
+
+    @abc.abstractmethod
+    def subject_set_position(self, subject_id: int, position: int) -> dict | None:
+        """#9790 : pose le rang du sujet dans son projet ; None s'il n'existe pas."""
 
     @abc.abstractmethod
     def subject_close(self, subject_id: int, *, actor: str) -> dict | None:

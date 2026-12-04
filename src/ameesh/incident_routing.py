@@ -344,7 +344,9 @@ def availability(member: Any, signals: Signals, now: _dt.datetime,
         # have made them available above.
         return Availability(False, "no-timezone", ()), consulted
     consulted.add("timezone")
-    if in_usual_hours(timezone, now):
+    from .member_availability import available as calendar_available
+    if calendar_available(timezone, now, getattr(member, "working_hours", None),
+                          getattr(member, "absences", None) or []):
         return Availability(True, "usual-hours", ("timezone",)), consulted
     return Availability(False, "outside-hours", ("timezone",)), consulted
 

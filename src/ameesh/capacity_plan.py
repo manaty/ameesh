@@ -123,6 +123,28 @@ def _compute(snapshot):
             lots[left]["epic"] = right
         elif kind not in ("duplicates", "supersedes"):
             raise PlanningError("unknown link kind %s" % kind)
+    # #9790 (manaty/ameesh#7044, point 2): a lot with `part_of` children in
+    # the snapshot is a container. It occupies no slot and its own flat
+    # estimate is ignored: it ends with its last part, and its parts wait for
+    # its own prerequisites (an epic blocked by another blocks its parts).
+    children = {}
+    for ident, row in lots.items():
+        parent = row.get("epic")
+        if isinstance(parent, int) and not isinstance(parent, bool) \
+                and parent in lots and parent != ident:
+            children.setdefault(parent, set()).add(ident)
+    containers = {i for i in children if lots[i].get("completed_ts") is None}
+
+    def inherited(ident, seen=()):
+        parent = lots[ident].get("epic")
+        if parent not in containers or parent in seen:
+            return set()
+        return deps[parent] | inherited(parent, (*seen, ident))
+
+    for ident in lots:
+        deps[ident] |= {d for d in inherited(ident) if d != ident}
+    for ident in containers:
+        deps[ident] |= children[ident]
     for ident in lots:
         unknown = (deps[ident] | conflicts[ident]) - lots.keys()
         if unknown or ident in deps[ident] or ident in conflicts[ident]:
@@ -139,7 +161,7 @@ def _compute(snapshot):
         pending.difference_update(roots)
     history = snapshot.get("history", [])
     durations = {i: calibrated_minutes(r, history) for i, r in lots.items()
-                 if r.get("completed_ts") is None}
+                 if r.get("completed_ts") is None and i not in containers}
     policies = snapshot.get("policies", {})
     classes = snapshot.get("project_classes", {})
     scheduled = {}
@@ -179,6 +201,18 @@ def _compute(snapshot):
             scheduled[ident] = dict(id=ident, start_ts=end, end_ts=end, start=_stamp(end),
                                     end=_stamp(end), completed=True,
                                     host=None, slot=None, causes=[], epic=row.get("epic"))
+            continue
+        if ident in containers:
+            # its parts, and its own prerequisites (already done when the
+            # parts started after them, but kept for parts already completed)
+            waits = [scheduled[c] for c in sorted(deps[ident])]
+            end = max(e["end_ts"] for e in waits)
+            start = min(scheduled[c]["start_ts"] for c in children[ident])
+            scheduled[ident] = dict(id=ident, start_ts=start, end_ts=end, start=_stamp(start),
+                                    end=_stamp(end), container=True, completed=False,
+                                    host=None, slot=None, epic=row.get("epic"),
+                                    parts=sorted(children[ident]),
+                                    causes=[e["id"] for e in waits if e["end_ts"] == end])
             continue
         release = max(now, number(row.get("not_before_ts", now), "not_before_ts"))
         causes = []
@@ -220,7 +254,8 @@ def _compute(snapshot):
             # Earliest gap on this slot, plus all cross-slot footprint blockers.
             blockers = list(intervals[index])
             blockers += [entry for entry in scheduled.values()
-                         if not entry.get("completed") and clashing(row, lots[entry["id"]])]
+                         if not entry.get("completed") and not entry.get("container")
+                         and clashing(row, lots[entry["id"]])]
             start, why = gate_end, list(causes)
             for block in sorted(blockers, key=lambda b: (b["start_ts"], b["end_ts"], b["id"])):
                 if start < block["end_ts"] and start + duration > block["start_ts"]:
@@ -261,7 +296,7 @@ def _compute(snapshot):
         group.update(start=_stamp(group["start_ts"]), end=_stamp(group["end_ts"]))
     waves = {}
     for e in entries:
-        if not e.get("completed"):
+        if not e.get("completed") and not e.get("container"):
             waves.setdefault(e["start_ts"], []).append(e["id"])
     return dict(schema=SCHEMA, now=now, end_ts=finish, end=_stamp(finish), lots=entries,
                 epics=epics, critical_path=list(reversed(path)),

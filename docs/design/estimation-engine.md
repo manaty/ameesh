@@ -14,9 +14,10 @@ never queries a backend.
 
 Out of scope here (later lots): the `work estimate` command (#9773), the
 published reference table v2 (#9774), automatic estimation on `work add`
-(#9775), similar lots and rework risk (#9772), human effort from traces (#9777),
-and the daily bias report (#9776). This lot only fixes the input facts, the
-grouping/fallback rules and the output contract those lots consume.
+(#9775), human effort from traces (#9777), and the daily bias report (#9776).
+Lot #9771 fixed the input facts, the grouping/fallback rules and the output
+contract those lots consume; lot #9772 added similar lots, the rework cost and
+the abandonment rate (sections below).
 
 ## Input: one observation per delivered lot
 
@@ -36,6 +37,9 @@ samples, so the adapter must not pass the same lot twice.
 | `cost_usd` | `usd` | USD | Sum of the attributed `turn_costs` of the lot. |
 | `lot` | `work_item_id`, `id` | id | Optional; echoed in the target, used by no computation. |
 | `delivered_ts` | — | epoch s | Optional; kept for callers that apply a retention window. |
+| `title`, `body` | — | text | Optional; the lot's title and statement, read only by the similar-lots search. |
+| `close_reason` | `outcome` | text | `delivered` (default when absent), `superseded`, `split` or `abandoned` (French spellings accepted). Any other value is refused. |
+| `superseded_by` | `replaced_by` | lot ids | The lot(s) that replace or split this one: an id, a list, or `"12, 13"`. A row with successors and no reason is `superseded`. |
 
 Numbers may be ints, floats, `Decimal` or numeric strings. A missing, empty,
 `NaN`, infinite, negative or boolean value is a **hole**, never a zero. Text
@@ -63,6 +67,14 @@ the engine):
   delivery, as in ameesh staging);
 * `sum(turn_costs.usd)` for the lot's non-void turns → `cost_usd`.
 
+Only `delivered` rows are samples. The others are *ended* lots: they feed the
+rework cost and the abandonment rate, never a quantile directly. Adapter
+mapping: `work_items.close_reason`/`superseded_by` (`work close
+--abandoned|--superseded-by`), plus the `supersedes` links (successor →
+ended lot) and, for a lot closed after being cut, the `part_of` links of its
+parts (`close_reason: split`). The adapter passes the delivered lots *and* the
+ended lots of the same window, with `lot` ids, so chains can be followed.
+
 ## Target
 
 A target is a mapping with the same four grouping dimensions (and optionally
@@ -74,7 +86,9 @@ A target is a mapping with the same four grouping dimensions (and optionally
 ```
 
 `app` is accepted for `project`, `change_size`/`declared_size` for `size`; the
-other dimensions have no alias. Missing values become `?`.
+other dimensions have no alias. Missing values become `?`. A target may also
+carry `title` and `body` for the similar-lots search; they are not echoed in
+`target`.
 
 ## Groups and fallback
 
@@ -209,6 +223,73 @@ quantiles; the sample count says how thin the evidence is.
 filters), excludes observations whose dimension is unknown, and sorts rows
 deterministically. This is the material for the reference table v2 (#9774).
 
+## Rework cost (#7034 §11, lot #9772)
+
+The effort and the cost spent on a `superseded` or `split` lot are attached to
+its delivered successors as a **rework cost**, in equal shares
+(`1 / len(superseded_by)`). Chains are followed: if a successor is itself
+superseded, the share it received moves on to its own successors, so
+`X → Y → Z` puts the effort of X and Y on Z. A share that reaches no delivered
+lot — successor absent from the rows, cycle, successor abandoned without
+follow-up, or no successor at all — is kept in `Model.rework_pending`
+(`lot`, `reason`: `unknown_successor`, `cycle`, `abandoned_successor`,
+`no_successor`; `share`, `effort_minutes`, `cost_usd`, `successor`), never
+dropped silently; `estimate()` reports its count as `rework_pending`.
+
+On the delivered successor, `effort_minutes` and `cost_usd` become own +
+rework, so every group, table and quantile that reads them **includes the
+rework risk**. The own values remain as `effort_own_minutes`/`cost_own_usd` and
+the attachment as `rework: {lots, effort_minutes, cost_usd}`. An own hole stays
+a hole (the rework is recorded, not turned into the lot's value). The delay
+receives no rework: it already runs from the successor's request, and the
+replaced lot's elapsed time overlaps it.
+
+`effort.rework` and `cost.rework` (always present) say how many lots of the
+selected group carry rework, and the p50/p80 **without** it
+(`p50_without`, `p80_without`), so the effect on the estimate stays visible.
+
+## Abandonment rate
+
+A lot `abandoned` without successor enters no quantile. It is counted in the
+**abandonment rate of its profile**: `Model.abandonment(profile)` returns
+`{profile, lots, abandoned, rate, insufficient}` where `lots` counts every
+finished lot of that profile (delivered, superseded, split, abandoned) and
+`rate = abandoned / lots` (4 decimals; `null` with no lot; `insufficient`
+below `min_samples`). Without argument it returns the list of all known
+profiles. A superseded or split lot is not an abandonment: its cost already
+sits in its successors. `estimate()` carries the target profile's entry as
+`abandonment`.
+
+## Similar lots (#7034 §3)
+
+`Model.similar(target, limit=5)` (and `estimate()["similar"]`) lists the
+delivered lots close to the target **by their text**, with the criteria of the
+`work add` neighbours (`intake_neighbors`): at least three significant title
+words in common (`significant_words`, the same stop words), or the same file
+cited in the title or statement (`cited_paths`, same path then same basename).
+When the target's project is known, only that project is searched; the
+target's own `lot` is excluded. Order: file and title, file only, title only;
+then the most significant words shared over title and statement; then the most
+recent (highest) lot id.
+
+```json
+"similar": {
+  "matches": 3,
+  "lots": [{"lot": 9771, "title": "…", "motifs": ["même fichier src/…",
+            "titre proche (estimation, lots, profil)"], "common_words": 6,
+            "effort_minutes": 230.0, "delay_minutes": 392.0, "cost_usd": 4.1,
+            "rework": {"lots": [9700], "effort_minutes": 20.0, "cost_usd": 0.3}}],
+  "effort": {"samples": 3, "p50": …, "p80": …, "insufficient": true},
+  "delay": {…}, "cost": {…}
+}
+```
+
+The durations are the real ones (rework included, `rework` shown when
+present). `matches` and the per-metric quantiles cover every match; `lots` is
+the first `limit`. Similar lots are a **signal and displayed grounds**: they
+never select the group nor change the fallback percentiles. Without title nor
+body, `matches` is 0.
+
 ## Published reference table v2 (`ameesh-estimate-reference/2`, #9774)
 
 `ameesh work estimates --publish [--mesh NAME]` (the auditor's nightly pass,
@@ -264,5 +345,7 @@ and exposes no name beyond the profile key it was given.
 `tests/test_9771_estimation_engine.py` covers quantiles, normalization, the
 fallback ladder (including unknown dimensions and per-metric effectifs), stage
 counts, the `ameesh-estimate/1` shape, the group table, input immutability and
-the absence of network/file access. All tests use synthetic observations; no
-database is needed.
+the absence of network/file access. `tests/test_9772_estimation_rework.py`
+covers the rework chains (superseded, two hops, split, pending shares), the
+effect on p50/p80, the abandonment rate and the similar lots. All tests use
+synthetic observations; no database is needed.

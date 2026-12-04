@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#9623: compare the root-installed VM controls with the deployed commit.
+"""#9623/#9794: compare the root-installed VM controls with the deployed commit.
 
 The staging sequence deploys a commit to every host.  A few files of
 ``/opt/ameesh-vm-adapter`` are *not* installed by that sequence: the office
@@ -8,6 +8,14 @@ poses them root:root from the same repository (``pose-AG1-vm-operator.sh``).
 A fix merged into those files therefore stays inactive until the office
 replays that gesture; #9577 was delivered but AG1 kept the old
 ``checks/health.py`` and its health receipt stayed red.
+
+The same gesture builds the adapter's target venv (``venv`` points at
+``venv-<sha12>``).  Its ``ameesh/db.py`` and ``ameesh/config.py`` are what
+the forced ``runners`` and ``mail`` verbs import through
+``remote/vm-remote.py``; a venv left at an older commit keeps those verbs
+red even when the root scripts are current (#9781).  The venv modules are
+therefore compared with the deployed commit too, under the live target and
+its Python version.
 
 This helper reads the expected SHA256 from the deployed commit and compares
 it with the installed copy.  It never writes anything and never runs a
@@ -26,27 +34,47 @@ not a stale proof), 2 for a usage or internal error.
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import glob
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
 SCHEMA = "ameesh-controles-vm/1"
 #: Files the office installs under /opt/ameesh-vm-adapter, with their source
-#: in the repository.  Only regular root copies are listed: the python venv
-#: and src-<sha> tree have their own lifecycle (R3 / pose) and are not
-#: compared byte for byte here.
+#: in the repository.  Only regular root copies are listed: the src-<sha>
+#: tree has its own lifecycle (R3 / pose) and is not compared byte for byte
+#: here; the target venv modules are listed separately below.
 FICHIERS = (
     ("checks/health.py", "deploy/vm-adapter/remote/checks/health.py"),
     ("checks/venv-processus.py", "deploy/mise-a-jour/venv-processus.py"),
     ("remote/vm-remote.py", "deploy/vm-adapter/remote/vm-remote.py"),
 )
+#: Modules of the target adapter venv imported by the forced SSH verbs
+#: ``runners`` and ``mail`` through ``remote/vm-remote.py``.  The venv is a
+#: versioned symlink (``venv -> venv-<sha12>``), so the installed path
+#: depends on the live target and its Python version: ``python3.*`` is
+#: resolved by the local reader or by the remote shell, and two matches are
+#: a doubt, never a pick.
+MODULES = (
+    ("ameesh/db.py", "src/ameesh/db.py"),
+    ("ameesh/config.py", "src/ameesh/config.py"),
+)
+#: Installed prefix of the target venv modules, relative to ``--adapter``.
+VENV_GLOB = "venv/lib/python3.*/site-packages"
 DEFAULT_ADAPTER = "/opt/ameesh-vm-adapter"
 #: A digest is 64 lowercase hex characters, as `sha256sum` prints it.
 HEX = set("0123456789abcdef")
+#: A path carrying the venv's ``*`` is handed to the remote shell unquoted;
+#: keep it a fixed absolute path plus that one metacharacter.  The allowed
+#: characters are the POSIX shell's safe set (a ``~`` inside a path is not
+#: expanded, and the ``*`` is the only glob we emit).
+MOTIF_SUR = re.compile(r"^/[A-Za-z0-9._/+~:@%,*-]+$")
 #: Lot references in a commit subject (`#9577`, `fix(#9577)`); the
 #: first one names the lot, the rest is context (reviews, findings).
 LOT = re.compile(r"#([1-9][0-9]*)\b")
@@ -77,6 +105,12 @@ def lecture_sha256(contenu: str) -> dict[str, str]:
     return out
 
 
+def sources() -> tuple[str, ...]:
+    """Source paths the installed copies are compared with."""
+    return tuple(source for _, source in FICHIERS) + tuple(
+        source for _, source in MODULES)
+
+
 def attendus(repo: str, sha: str) -> tuple[dict[str, str], str | None]:
     """{source path: sha256} read from the commit, or (partial, reason)."""
     out: dict[str, str] = {}
@@ -91,7 +125,7 @@ def attendus(repo: str, sha: str) -> tuple[dict[str, str], str | None]:
         # Un commit inconnu n'a pas « retire » les fichiers : conclure
         # `obsolete` pour chacun ferait passer un doute pour un etat sain.
         return out, "commit %s inconnu de %s" % (sha[:12], repo)
-    for _, source in FICHIERS:
+    for source in sources():
         try:
             proc = subprocess.run(
                 ["git", "-C", repo, "show", sha + ":" + source],
@@ -203,12 +237,63 @@ def installer(adapter: str, relatif: str) -> str:
     return os.path.join(adapter, relatif)
 
 
+def controles(adapter: str) -> list[tuple[str, str]]:
+    """(installed path or glob, source) for every copy the office installs."""
+    out = [(installer(adapter, relatif), source)
+           for relatif, source in FICHIERS]
+    out += [(installer(adapter, VENV_GLOB + "/" + relatif), source)
+            for relatif, source in MODULES]
+    return out
+
+
+def correspondances(motif: str, actuel: dict[str, str]) -> list[str]:
+    """Installed paths matching a control path (exact, or the venv's glob)."""
+    if "*" not in motif:
+        return [motif] if motif in actuel else []
+    return sorted(chemin for chemin in actuel
+                  if fnmatch.fnmatchcase(chemin, motif))
+
+
+def _verifier_venv(adapter: str) -> str | None:
+    """Doubt when ``adapter/venv`` leaves the enrolled installation.
+
+    The bureau's R3 builds ``venv-<sha12>`` and points the ``venv`` link at
+    it; an older real directory is still readable.  A link to anywhere else
+    is a doubt, not a reason to hash an arbitrary tree.
+    """
+    lien = installer(adapter, "venv")
+    if not os.path.islink(lien):
+        return None
+    cible = os.path.realpath(lien)
+    if (os.path.dirname(cible) != os.path.realpath(adapter)
+            or not re.fullmatch(r"venv-[0-9a-f]{7,40}", os.path.basename(cible))):
+        return "venv: lien hors de l'installation (%s)" % cible
+    return None
+
+
 def lire_local(adapter: str) -> tuple[dict[str, str], str | None]:
-    """Read the installed files on this host, never through a symlink."""
+    """Read the installed files on this host, never through a symlinked file.
+
+    The ``venv`` component is the documented versioned symlink; the module
+    file below it is opened with ``O_NOFOLLOW``.  Two ``python3.*`` trees
+    are a doubt (which interpreter the service will use is not known here).
+    """
     out: dict[str, str] = {}
+    probleme = _verifier_venv(adapter)
+    if probleme:
+        return out, probleme
     drapeau = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    for relatif, _ in FICHIERS:
-        chemin = installer(adapter, relatif)
+    for motif, _ in controles(adapter):
+        if "*" in motif:
+            trouves = sorted(glob.glob(motif))
+            if len(trouves) > 1:
+                return out, "%s: %d copies (python3.* ambigu)" % (
+                    motif, len(trouves))
+            if not trouves:
+                continue
+            chemin = trouves[0]
+        else:
+            chemin = motif
         try:
             fd = os.open(chemin, drapeau)
         except FileNotFoundError:
@@ -216,7 +301,15 @@ def lire_local(adapter: str) -> tuple[dict[str, str], str | None]:
         except OSError as exc:
             # Un lien symbolique (ELOOP) n'est pas la copie root attendue :
             # douter, plutot que lire une cible hors de /opt.
-            return out, "%s illisible (%s)" % (relatif, type(exc).__name__)
+            return out, "%s illisible (%s)" % (chemin, type(exc).__name__)
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            return out, "%s illisible (%s)" % (chemin, type(exc).__name__)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            return out, "%s n'est pas un fichier" % chemin
         with os.fdopen(fd, "rb") as flux:
             out[chemin] = hashlib.sha256(flux.read()).hexdigest()
     return out, None
@@ -229,11 +322,18 @@ def rapport(adapter: str, hote: str, sha: str, repo: str, *,
     attendu, doute = attendus(repo, sha)
     probleme = "; ".join(x for x in (probleme, doute) if x) or None
     fichiers: dict[str, dict] = {}
-    for relatif, source in FICHIERS:
-        chemin = installer(adapter, relatif)
-        trouve = actuel.get(chemin)
+    for motif, source in controles(adapter):
+        trouves = correspondances(motif, actuel)
+        ambigu = len(trouves) > 1
+        if ambigu:
+            probleme = "; ".join(x for x in (
+                probleme, "%s: %d copies" % (motif, len(trouves))) if x)
+        chemin = trouves[0] if len(trouves) == 1 else None
+        trouve = actuel.get(chemin) if chemin else None
         voulu = attendu.get(source)
-        if voulu is None:
+        if ambigu:
+            verdict = "non-concluant"
+        elif voulu is None:
             # La cible ne porte plus la source : une copie restee en place est
             # obsolete (aucun geste root attendu), une absence n'est rien.
             verdict = "obsolete"
@@ -244,16 +344,21 @@ def rapport(adapter: str, hote: str, sha: str, repo: str, *,
         else:
             verdict = "retard"
         if verdict in ("retard", "manquant"):
-            # Only a diverging copy can hide a delivered fix; `ok` and
-            # `obsolete` need no history walk (nor a git call).
+            # Only a diverging copy can hide a delivered fix; `ok`,
+            # `obsolete` and a doubt need no history walk (nor a git call).
             lots, baseline, sans_lot, complets = lots_inactifs(
                 repo, sha, source, trouve)
         else:
             lots, baseline, sans_lot, complets = [], None, [], True
-        fichiers[chemin] = {
+        # Keep the concrete path when exactly one copy matched (the usual
+        # report); the pattern only names a missing or ambiguous venv file,
+        # so no bare `*` is ever presented as a hashed path.
+        cle = chemin if chemin is not None else motif
+        fichiers[cle] = {
             "source": source,
             "attendu": voulu,
             "installe": trouve,
+            "resolu": chemin,
             "verdict": verdict,
             "commit_installe": baseline,
             "lots": lots,
@@ -278,15 +383,15 @@ def rapport(adapter: str, hote: str, sha: str, repo: str, *,
         verdict = "ok"
     details = []
     obsoletes = []
-    for chemin, fiche in fichiers.items():
-        if fiche["verdict"] == "ok":
+    for motif, fiche in fichiers.items():
+        if fiche["verdict"] in ("ok", "non-concluant"):
             continue
         if fiche["verdict"] == "obsolete" and fiche["installe"] is None:
             # Rien a retirer : la cible ne porte plus la source et la copie a
             # deja disparu.
             continue
         ligne = "%s: %s (installé %s, attendu %s)" % (
-            chemin, fiche["verdict"],
+            fiche.get("resolu") or motif, fiche["verdict"],
             (fiche["installe"] or "absent")[:12],
             (fiche["attendu"] or "absent")[:12])
         (obsoletes if fiche["verdict"] == "obsolete" else details).append(ligne)
@@ -324,7 +429,8 @@ def rapport(adapter: str, hote: str, sha: str, repo: str, *,
 
 def analyseur() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="compare /opt/ameesh-vm-adapter with the deployed commit (#9623)")
+        description="compare /opt/ameesh-vm-adapter with the deployed commit "
+                    "(#9623, #9794)")
     parser.add_argument("--repo", help="repository holding --sha")
     parser.add_argument("--sha", help="deployed commit (40 hex characters)")
     parser.add_argument("--hote", help="host name carried in the report")
@@ -343,8 +449,14 @@ def main(argv: list[str] | None = None) -> int:
     args = analyseur().parse_args(argv)
     adapter = os.path.abspath(args.adapter)
     if args.chemins:
-        for relatif, _ in FICHIERS:
-            print(installer(adapter, relatif))
+        for motif, _ in controles(adapter):
+            if "*" in motif and not MOTIF_SUR.fullmatch(motif):
+                # staging.sh passes a glob unquoted to the remote shell: a
+                # path with another shell character is refused, not escaped.
+                print("controles-vm: chemin de motif non sur: %s" % motif,
+                      file=sys.stderr)
+                return 2
+            print(motif)
         return 0
     for nom in ("repo", "sha", "hote"):
         if not getattr(args, nom):

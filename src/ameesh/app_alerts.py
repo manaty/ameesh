@@ -32,6 +32,13 @@ Refusals (`AppAlertRefused`, a code and a reason) happen at raise time: an
 unknown application, an undeclared type or route, a recipient that is not a
 `human:<id>`. A refusal never reaches the notifier, so the mesh alerts keep
 flowing.
+
+#9789 (manaty/ameesh#7042): a raise tells whether a live deliverer exists (a
+`notify_liveness` beat fresh within `notify_gap.ALIVE_S`: for the human of
+`--to`, for one of the route's channels for `--route`) and `--require-live`
+refuses before any write without one. The row keeps what the raise read in the canon (the route's
+channels, the human's avatar), so a deliverer without a filesystem canon still
+delivers. The text keeps its line breaks.
 """
 from __future__ import annotations
 
@@ -54,6 +61,8 @@ HUMAN_RE = re.compile(r"^human:[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 #: a deduplication key: printable, no newline, bounded
 KEY_MAX = 200
 TEXT_MAX = 2000
+#: #9789: control characters of a text line (tab and newline excluded)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 class AppAlertRefused(ValueError):
@@ -176,6 +185,24 @@ def is_route(recipient) -> bool:
     return isinstance(recipient, str) and recipient.startswith(ROUTE_PREFIX)
 
 
+#: #9789 : séparateur des canaux portés par un destinataire de route
+#: (`route:<app>/<route>#a,b`) ; ni `#` ni `,` n'entrent dans un nom de route
+#: ou de canal (`ROUTE_RE`, `CHANNEL_RE`).
+CARRIED_SEP = "#"
+
+
+def route_recipient(base: str, channels) -> str:
+    """`base`, suivi des canaux lus à la levée quand il y en a."""
+    names = [str(name) for name in channels or () if CHANNEL_RE.fullmatch(str(name))]
+    return "%s%s%s" % (base, CARRIED_SEP, ",".join(names)) if names else base
+
+
+def split_route(recipient: str) -> tuple:
+    """`(route:<app>/<route>, (canaux portés))` d'un destinataire de route."""
+    base, _, carried = str(recipient).partition(CARRIED_SEP)
+    return base, tuple(name for name in carried.split(",") if name)
+
+
 def route_channels(cfg) -> dict:
     """`{route:<app>/<route>: (channel names)}` of the configured canons."""
     return {route_id(app, name): names
@@ -184,6 +211,71 @@ def route_channels(cfg) -> dict:
 
 
 # -- levée et résolution ------------------------------------------------------
+
+def normalize_text(text, limit: int = TEXT_MAX) -> str:
+    """The alert text, line breaks kept (#9789).
+
+    Each line loses its control characters and its trailing spaces (its
+    indentation stays: a nested list keeps its shape); runs of blank lines
+    become one, leading and trailing ones go. A text over
+    `limit` is cut and ends with `…`, so a list is never silently shortened."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines: list = []
+    for line in raw.split("\n"):
+        line = _CONTROL_RE.sub(" ", line).rstrip()
+        if line.strip() or (lines and lines[-1]):
+            lines.append(line)
+    while lines and not lines[-1]:
+        lines.pop()
+    body = "\n".join(lines)
+    if len(body) > limit:
+        body = body[:limit - 1].rstrip() + "…"
+    return body
+
+
+def deliverer(db, to: str | None = None, *, channels=(),
+              now: float | None = None) -> dict:
+    """Is a live `ameesh notify` there to deliver this alert? (#9789)
+
+    `live` is True when a `notify_liveness` beat younger than
+    `notify_gap.ALIVE_S` covers `to`, or, for a route, one of its `channels`
+    (`notify_gap.beat_channels`: a human's beat proves none of the route's
+    channels exists on that host). False when none does, None when the table
+    cannot be read (nothing is proven either way). `host` and `seen_ts` (and
+    `channel` for a route) name the freshest beat; `last_host`/`last_seen_ts`
+    the last one, stale."""
+    import time as _time
+    from . import notify_gap, storage
+    now = _time.time() if now is None else float(now)
+    try:
+        rows = storage.of(db).notify_liveness.latest()
+    except Exception as exc:  # noqa: BLE001 — unreadable is no proof
+        return {"live": None, "error": type(exc).__name__}
+    wanted = ({to} if to is not None
+              else {notify_gap.channel_id(name) for name in channels or ()})
+    rows = [row for row in rows or () if row.get("human") in wanted]
+    rows.sort(key=lambda row: float(row.get("seen_ts") or 0.0), reverse=True)
+    if rows and float(rows[0].get("seen_ts") or 0.0) >= now - notify_gap.ALIVE_S:
+        out = {"live": True, "host": rows[0].get("host"),
+               "seen_ts": float(rows[0]["seen_ts"])}
+        if to is None:
+            out["channel"] = str(rows[0]["human"])[len(notify_gap.CHANNEL_PREFIX):]
+        return out
+    out: dict = {"live": False}
+    if rows:
+        out.update(last_host=rows[0].get("host"),
+                   last_seen_ts=float(rows[0].get("seen_ts") or 0.0))
+    return out
+
+
+def _canon_avatar(cfg, human: str) -> str | None:
+    """The avatar of `human` in the raiser's canon, or None (never fatal)."""
+    from . import avatars
+    try:
+        return avatars.configured(cfg).get(human)
+    except Exception:  # noqa: BLE001 — an unreadable canon makes no avatar
+        return None
+
 
 def _check_key(key) -> str:
     text = str(key or "").strip()
@@ -214,7 +306,8 @@ def _native(db) -> None:
 def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
                 to: str | None = None, route: str | None = None,
                 urgent: bool | None = None, actor: str | None = None,
-                policy: AlertPolicy | None = None) -> dict:
+                policy: AlertPolicy | None = None, require_live: bool = False,
+                avatar: str | None = None, now: float | None = None) -> dict:
     """Raise (or keep) the alert `(app, type, key)`; return its row.
 
     `state` is `raised` for a new episode, `open` when the same alert was
@@ -222,13 +315,17 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
     recipient is exactly one of `to` (`human:<id>`) and `route` (a route of
     the card). `urgent` defaults to the type's declaration; only an urgent
     alert wakes the human's avatar at once. `policy` replaces the canon read
-    (tests, callers that already hold it)."""
+    (tests, callers that already hold it), `avatar` the avatar read.
+
+    #9789: `deliverer` reports the live deliverer (see `deliverer`);
+    `require_live` refuses (`no_live_deliverer`) before any write when none
+    is proven. The row keeps the route's channels and the human's avatar as
+    read here, for a deliverer without a canon."""
     app, kind = _check_ident(app, type)
     key = _check_key(key)
-    body = " ".join(str(text or "").split())
+    body = normalize_text(text)
     if not body:
         raise AppAlertRefused("bad_text", "alert text: required")
-    body = body[:TEXT_MAX]
     if policy is None:
         policy = policies(cfg).get(app)
     if policy is None:
@@ -256,25 +353,52 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
                                   "(`alerts.routes` of its card)" % (route, app))
     urgent = declared.urgent if urgent is None else bool(urgent)
     _native(db)
+    channels = list(policy.routes[route]) if route is not None else None
+    live = deliverer(db, to, channels=channels, now=now)
+    if require_live and not live.get("live"):
+        raise AppAlertRefused(
+            "no_live_deliverer",
+            "no `ameesh notify` beat fresh within %ds covers %s%s: the alert would "
+            "wait undelivered (nothing written)" % (
+                int(_alive_s()), _covered_text(to, route, channels),
+                "" if live.get("live") is False
+                else " (liveness unreadable: %s)" % live.get("error")))
+    if to is not None and avatar is None:
+        avatar = _canon_avatar(cfg, to)
+    avatar = (str(avatar).strip() or None) if to is not None and avatar else None
     # One statement, atomic: a resolved row is reopened as a new episode; an
     # open row is left as is (no update), so a repeated raise neither
     # re-pushes nor moves `raised_at`, the episode identity of the notifier.
     rows = db.query(
         "insert into app_alerts (app, type, key, recipient, route, urgent, text,"
-        " raised_by)"
-        " values (%s, %s, %s, %s, %s, %s, %s, %s)"
+        " raised_by, route_channels, avatar, snapshot_episode)"
+        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)"
         " on conflict (app, type, key) do update set"
         " recipient = excluded.recipient, route = excluded.route,"
         " urgent = excluded.urgent, text = excluded.text,"
         " raised_by = excluded.raised_by, raised_at = clock_timestamp(),"
+        " route_channels = excluded.route_channels, avatar = excluded.avatar,"
+        " snapshot_episode = app_alerts.episode + 1,"
         " episode = app_alerts.episode + 1,"
         " resolved_at = null, resolved_by = null"
         " where app_alerts.resolved_at is not null"
         " returning app",
-        (app, kind, key, to, route, urgent, body, actor))
+        (app, kind, key, to, route, urgent, body, actor, channels, avatar))
     row = get(db, app, kind, key) or {"app": app, "type": kind, "key": key}
     row["state"] = "raised" if rows else "open"
+    row["deliverer"] = live
     return row
+
+
+def _covered_text(to, route, channels) -> str:
+    if to is not None:
+        return to
+    return "route %s (channels: %s)" % (route, ", ".join(channels or ()))
+
+
+def _alive_s() -> float:
+    from . import notify_gap
+    return notify_gap.ALIVE_S
 
 
 def resolve_alert(db, *, app: str, type: str, key: str,
@@ -297,15 +421,30 @@ def resolve_alert(db, *, app: str, type: str, key: str,
 
 
 _COLUMNS = ("select app, type, key, recipient, route, urgent, episode, text, raised_by,"
+            " route_channels, avatar, snapshot_episode,"
             " extract(epoch from raised_at)::float8 as raised_ts,"
             " extract(epoch from resolved_at)::float8 as resolved_ts, resolved_by"
             " from app_alerts")
 
 
+def _row(row) -> dict:
+    """A read row; the canon snapshot only for the episode it was read for.
+
+    #9789 (#50707): an N-1 writer reopening a resolved alert bumps `episode`
+    (maybe towards another route or human) without writing the snapshot: the
+    previous episode's channels and avatar must not route the new one."""
+    row = dict(row)
+    if row.get("snapshot_episode") is None or row.get("episode") is None \
+            or int(row["snapshot_episode"]) != int(row["episode"]):
+        row["route_channels"] = None
+        row["avatar"] = None
+    return row
+
+
 def get(db, app: str, kind: str, key: str) -> dict | None:
     rows = db.query(_COLUMNS + " where app = %s and type = %s and key = %s",
                     (app, kind, key))
-    return dict(rows[0]) if rows else None
+    return _row(rows[0]) if rows else None
 
 
 def listing(db, *, app: str | None = None, open_only: bool = True,
@@ -323,7 +462,7 @@ def listing(db, *, app: str | None = None, open_only: bool = True,
     if limit is not None:
         sql += " limit %s"
         params.append(int(limit))
-    return [dict(row) for row in db.query(sql, tuple(params))]
+    return [_row(row) for row in db.query(sql, tuple(params))]
 
 
 def alerts(db) -> list:
@@ -346,7 +485,10 @@ def alerts(db) -> list:
             "app_type": row["type"], "app_key": row["key"],
             "app_episode": int(row["episode"]),
             "responsible": row.get("recipient"), "route": row.get("route"),
-            "urgent": bool(row.get("urgent"))})
+            "urgent": bool(row.get("urgent")),
+            # #9789 : ce que la levée a lu au canon, pour un livreur sans canon
+            "route_channels": list(row.get("route_channels") or ()) or None,
+            "avatar": row.get("avatar") or None})
     return out
 
 
@@ -386,7 +528,11 @@ def build_parser():
                    help="default: the type's declaration; only `urgent` wakes "
                         "the avatar at once")
     p.add_argument("--text", required=True,
-                   help="what the human reads; `-` reads standard input")
+                   help="what the human reads, line breaks kept; `-` reads "
+                        "standard input")
+    p.add_argument("--require-live", action="store_true",
+                   help="refuse (exit 2, nothing written) when no live "
+                        "`ameesh notify` covers the recipient")
     p = sub.add_parser("resolve", help="resolve the open alert once")
     common(p)
     p = sub.add_parser("list", help="the application alerts")
@@ -437,7 +583,8 @@ def main(argv: list) -> int:
             urgent = None if args.severity is None else args.severity == "urgent"
             row = raise_alert(db, cfg, app=args.app, type=args.kind, key=args.key,
                               text=text, to=args.to, route=args.route,
-                              urgent=urgent, actor=actor)
+                              urgent=urgent, actor=actor,
+                              require_live=args.require_live)
         else:
             row = resolve_alert(db, app=args.app, type=args.kind, key=args.key,
                                 actor=actor)
@@ -458,4 +605,24 @@ def main(argv: list) -> int:
         verb = {"raised": "raised", "open": "already open: nothing changes",
                 "resolved": "resolved", "not_open": "not open: nothing changes"}
         print("%s/%s %s: %s" % (args.app, args.kind, args.key, verb[row["state"]]))
+    live = row.get("deliverer") or {}
+    if args.command == "raise" and not live.get("live"):
+        # #9789 : la levée est écrite, mais personne ne la livrera tant
+        # qu'aucun `ameesh notify` ne bat pour ce destinataire.
+        print("warning: %s" % _no_deliverer_text(
+            live, args.to, args.route, row.get("route_channels")), file=sys.stderr)
     return 0
+
+
+def _no_deliverer_text(live: dict, to, route=None, channels=None) -> str:
+    import time as _time
+    if live.get("live") is None:
+        return ("deliverer liveness unreadable (%s): delivery not proven"
+                % live.get("error"))
+    text = "no live `ameesh notify` covers %s: the alert waits undelivered" % (
+        _covered_text(to, route, channels))
+    if live.get("last_host"):
+        text += " (last beat from %s on %s)" % (
+            live["last_host"], _time.strftime(
+                "%Y-%m-%d %H:%M", _time.localtime(live["last_seen_ts"])))
+    return text

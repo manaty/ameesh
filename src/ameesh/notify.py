@@ -752,6 +752,11 @@ def check_url(url: str, what: str) -> str:
                             % what)
 
 
+#: canaux qui existent sans déclaration dans `notify.channels` (comme dans
+#: `notify.routes`) ; #9789 : battus comme les canaux déclarés.
+IMPLICIT_CHANNELS = ("desktop", "slack", "app")
+
+
 def _channel(name: str, raw) -> Channel:
     if raw is None:
         raw = {}
@@ -1194,7 +1199,9 @@ def _render_app(alert: dict, event: str, now: float, raised_ts=None) -> Message:
             lines.append("resolved")
         return _identify(Message("%s: resolved — %s (%s)" % (app, label, key),
                                  "\n".join(lines), low=True), alert, event, now)
-    detail = _clean(alert.get("detail"), app_alerts.TEXT_MAX)
+    # #9789 : le texte garde ses retours à la ligne (une liste reste une
+    # liste) ; chaque canal porte le corps tel quel.
+    detail = app_alerts.normalize_text(alert.get("detail"))
     lines = [head]
     if detail:
         lines.append(detail)
@@ -1730,6 +1737,7 @@ class Router:
         self._canon = None
         self._canon_read = False
         self._avatars = None
+        self._app_routes = None
 
     def agents(self) -> dict:
         if self._agents is None:
@@ -1772,8 +1780,14 @@ class Router:
         fiche = canon_mod.find_host(self._canon or [], host)
         return fiche.responsible if fiche is not None else None
 
-    def avatar_for(self, human: str | None) -> str | None:
-        """L'agent avatar de `human`, lu au canon (#7634), ou None."""
+    def avatar_for(self, human: str | None, snapshot: str | None = None) -> str | None:
+        """L'agent avatar de `human`, lu au canon (#7634), ou None.
+
+        #9789 : `snapshot` est l'avatar lu au canon de la levée (alerte
+        d'application). Il ne sert que si le canon de CE livreur n'en déclare
+        aucun, et seulement si le registre dit l'agent admis et responsable
+        de cet humain : une ligne en base ne désigne pas un destinataire
+        que le registre ne reconnaît pas."""
         if not human:
             return None
         if self._avatars is None:
@@ -1781,7 +1795,14 @@ class Router:
                 self._avatars = avatars.configured(self.cfg)
             except Exception:  # noqa: BLE001 — un canon illisible ne fait pas d'avatar
                 self._avatars = {}
-        return self._avatars.get(str(human))
+        found = self._avatars.get(str(human))
+        if found or not snapshot or self.db is None:
+            return found
+        row = self.agents().get(str(snapshot))
+        if (row is None or row.get("responsible") != str(human)
+                or not avatars.is_admitted(str(snapshot), [row])):
+            return None
+        return str(snapshot)
 
     def avatars(self) -> dict:
         """`{human: avatar}` des canons configurés (cache de la passe)."""
@@ -1791,6 +1812,29 @@ class Router:
             except Exception:  # noqa: BLE001
                 self._avatars = {}
         return self._avatars
+
+    def app_routes(self) -> dict:
+        """`{route:<app>/<route>: canaux}` du canon de CE livreur (cache)."""
+        if self._app_routes is None:
+            try:
+                self._app_routes = app_alerts.route_channels(self.cfg)
+            except Exception:  # noqa: BLE001 — un canon illisible ne déclare rien
+                self._app_routes = {}
+        return self._app_routes
+
+    def route_recipient(self, alert: dict) -> str:
+        """#9789 : le destinataire d'une alerte de route.
+
+        La route que le canon de CE livreur déclare reste `route:<app>/<route>`.
+        Sinon, les canaux lus à la levée de CETTE alerte (son épisode, filtré
+        par `app_alerts`) entrent dans l'identité (`…#team,other`) : débit,
+        résumé et registre sont alors par ensemble de canaux, et deux alertes
+        levées sous deux versions du canon ne se mélangent jamais, ni en
+        livraison directe ni dans un résumé (#50724, #50725, #50727)."""
+        base = app_alerts.route_id(alert.get("app") or "?", alert["route"])
+        if self.app_routes().get(base):
+            return base
+        return app_alerts.route_recipient(base, alert.get("route_channels"))
 
     def resolve(self, alert: dict, *, for_avatar: bool = False) -> tuple:
         """(humain, source) ; source ∈ alerte, agent, lot, hote, defaut ; (None, None).
@@ -1811,7 +1855,7 @@ class Router:
             # #8344 : une route d'équipe déclarée par la fiche Application ;
             # elle a sa propre limite de débit et son propre registre, et
             # jamais d'avatar.
-            return app_alerts.route_id(alert.get("app") or "?", alert["route"]), "route"
+            return self.route_recipient(alert), "route"
         if alert.get("type") == "module_deviation" and alert.get("project"):
             # A project procedure finding belongs to the lot, even when its
             # assignee (or their host/responsible human) belongs elsewhere.
@@ -2827,7 +2871,9 @@ _KEPT = ("module", "rule", "project", "declaration_id", "subject", "action",
          # lisible à la résolution (`_deliverable`)
          "human_due", "wake_ts",
          # #8344 : l'identité d'une alerte d'application et sa route
-         "app", "app_type", "app_key", "app_episode", "route")
+         "app", "app_type", "app_key", "app_episode", "route",
+         # #9789 : ce que la levée a lu au canon (livreur sans canon)
+         "route_channels", "avatar")
 
 
 # --------------------------------------------------------------------------
@@ -2942,7 +2988,12 @@ class Notifier:
         (les secrets restent dans sa configuration) ; `desktop`, `slack` et
         `app` n'ont pas besoin d'être déclarés, comme dans `notify.routes`.
         Un canal que l'hôte ne déclare pas est ignoré : sans canal, l'alerte
-        attend (`sans_canal`) et repart quand l'hôte le déclare."""
+        attend (`sans_canal`) et repart quand l'hôte le déclare.
+
+        #9789 : une route que le canon de CE livreur ne déclare pas (pas de
+        canon sur disque, ou un autre canon) porte dans son identité les
+        canaux lus à la levée de son alerte (`Router.route_recipient`) ; ils
+        ne servent que si ce canon ne déclare toujours pas la route."""
         if not app_alerts.is_route(human):
             return self.ncfg.channels_for(human)
         if self._app_routes is None:
@@ -2952,8 +3003,9 @@ class Notifier:
                 self.log("application routes unreadable (%s): route alerts wait"
                          % type(exc).__name__)
                 self._app_routes = {}
+        base, carried = app_alerts.split_route(human)
         channels = []
-        for name in self._app_routes.get(human) or ():
+        for name in self._app_routes.get(base) or carried:
             channel = self._channel_named(name)
             if channel is not None:
                 channels.append(channel)
@@ -2965,7 +3017,7 @@ class Notifier:
         route d'application les nomme seule (#8344 B3) : la levée, les
         reprises et la résolution les retrouvent ici."""
         channel = self.ncfg.channels.get(name)
-        if channel is None and name in ("desktop", "slack", "app"):
+        if channel is None and name in IMPLICIT_CHANNELS:
             channel = _channel(name, {})
         return channel
 
@@ -3047,6 +3099,13 @@ class Notifier:
                 notify_gap.beat(self.cfg, db, self.ncfg, now=now)
             except Exception as exc:  # noqa: BLE001 — un battement ne fait pas le passage
                 self.log("[%s] heartbeat not recorded (%s)"
+                         % (notify_gap.GAP_TYPE, exc))
+            try:
+                # #9789 : les canaux que CE livreur sait pousser, pour qu'une
+                # levée sur une route d'application prouve sa livraison.
+                notify_gap.beat_channels(self.cfg, db, self.ncfg, now=now)
+            except Exception as exc:  # noqa: BLE001
+                self.log("[%s] channel heartbeat not recorded (%s)"
                          % (notify_gap.GAP_TYPE, exc))
         if db is not None and not self.dry_run:
             try:
@@ -4018,7 +4077,8 @@ class Notifier:
         # La passe locale n'a pas de base : sa livraison est directe, sans
         # tenter une boîte avatar qui ne peut pas être écrite (relecture cx1).
         avatar = (None if db is None or entry.get("avatar_fallback")
-                  else router.avatar_for(human))
+                  else router.avatar_for(
+                      human, alert.get("avatar") if _app_alert(alert) else None))
         if (avatar and alert.get("type") == "follow_up_unfollowed"
                 and avatar == alert.get("agent")):
             # #8196 : l'avatar est l'assigné du suivi, déjà briefé ; l'humain

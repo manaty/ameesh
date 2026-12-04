@@ -427,6 +427,10 @@ class StagingTest(unittest.TestCase):
             'deploy/vm-adapter/remote/checks/health.py': 'health fixture\n',
             'deploy/mise-a-jour/venv-processus.py': 'venv fixture\n',
             'deploy/vm-adapter/remote/vm-remote.py': 'remote fixture\n',
+            # #9794 : modules du venv adaptateur cible, importes par runners
+            # et mail ; le staging les compare aussi au commit deploye.
+            'src/ameesh/db.py': 'db fixture\n',
+            'src/ameesh/config.py': 'config fixture\n',
         }
         self.controles_relatifs = {
             'checks/health.py': 'deploy/vm-adapter/remote/checks/health.py',
@@ -439,7 +443,7 @@ class StagingTest(unittest.TestCase):
             chemin.write_text(contenu)
         self.controles = self.root / 'opt-ameesh-vm-adapter'
         source = self.repo / 'src/ameesh'
-        source.mkdir(parents=True)
+        source.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / 'src/ameesh/staging_watch.py', source)
         for name, source in (('vm.sh', STUB), ('poste.sh', STUB)):
             path = self.script_dir / name
@@ -927,13 +931,24 @@ class StagingTest(unittest.TestCase):
         self.assertEqual(list(self.script_dir.glob('staging-*.env')), [])
 
     def installer_controles(self, contenus=None):
-        """Pose les copies root de l'adaptateur VM dans le bac (#9623)."""
+        """Pose les copies root et le venv cible de l'adaptateur (#9623/#9794)."""
         for relatif, source in self.controles_relatifs.items():
             contenu = (contenus or {}).get(relatif,
                                            self.controles_source[source])
             chemin = self.controles / relatif
             chemin.parent.mkdir(parents=True, exist_ok=True)
             chemin.write_text(contenu)
+        base = self.controles / ('venv-' + self.sha[:12])
+        for module in ('ameesh/db.py', 'ameesh/config.py'):
+            relatif = 'venv/lib/python3.12/site-packages/' + module
+            contenu = (contenus or {}).get(
+                relatif, self.controles_source['src/' + module])
+            chemin = base / 'lib/python3.12/site-packages' / module
+            chemin.parent.mkdir(parents=True, exist_ok=True)
+            chemin.write_text(contenu)
+        lien = self.controles / 'venv'
+        if not lien.is_symlink():
+            lien.symlink_to(base.name)
 
     def test_controles_vm_a_jour_traces_sans_demande(self):
         self.installer_controles()
@@ -1018,6 +1033,42 @@ class StagingTest(unittest.TestCase):
                  and t['etape'] == 'controles-vm'][0]
         fiche = trace['rapport']['fichiers'][str(self.controles / 'checks/health.py')]
         self.assertEqual(fiche['lots'], ['#9577'])
+        self.assertIsNotNone(fiche['commit_installe'])
+
+    def test_controles_vm_venv_perime_nomme_le_drift_et_demande_au_bureau(self):
+        """#9794 : un venv adaptateur reste au commit d'avant est un drift
+        nomme ; la demande au bureau nomme le module et le lot inactif."""
+        self.installer_controles()
+        # Un lot suivant change db.py apres la pose du venv : son correctif
+        # reste dans l'ancien module, importe par runners/mail.
+        (self.repo / 'src/ameesh/db.py').write_text('db corrige\n')
+        run = ['git', '-C', str(self.repo)]
+        env = self.git_env()
+        subprocess.run(run + ['add', '.'], check=True, capture_output=True, env=env)
+        subprocess.run(run + ['-c', 'user.email=t@invalid', '-c', 'user.name=t',
+                              'commit', '-qm', '#9794: rafraichit db'],
+                       check=True, capture_output=True, env=env)
+        subprocess.run(run + ['update-ref', 'refs/remotes/origin/main', 'HEAD'],
+                       check=True, capture_output=True, env=env)
+        self.sha = subprocess.run(run + ['rev-parse', 'HEAD'], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        demandes = [l for l in self.calls()
+                    if l.startswith('venv-python - bureau ')]
+        self.assertEqual(len(demandes), 1, self.calls())
+        journal = (self.state / 'calls.log').read_text()
+        corps = journal[journal.index(demandes[0]):]
+        self.assertIn('db.py', corps)
+        self.assertIn('#9794', corps)
+        self.assertIn('venv adaptateur cible', corps)
+        trace = [t for t in self.traces()
+                 if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'controles-vm'][0]
+        fiche = next(f for f in trace['rapport']['fichiers'].values()
+                     if f.get('source') == 'src/ameesh/db.py')
+        self.assertEqual(fiche['verdict'], 'retard', fiche)
+        self.assertEqual(fiche['lots'], ['#9794'])
         self.assertIsNotNone(fiche['commit_installe'])
 
     def test_controles_vm_illisibles_non_concluants_sans_demande(self):
