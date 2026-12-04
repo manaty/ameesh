@@ -10,6 +10,12 @@
 -- un autre contenu, une autre proposition ou une autre version ne vaut pas.
 -- Python revérifie en plus la signature Ed25519 (verify_proof) et l'absence de
 -- remplacement prouvé (require_current) ; Ed25519 n'existe pas dans Postgres.
+-- Frontière (avis ameesh-cx2 #243432) : aucune fonction SECURITY DEFINER. Les
+-- contrats de l'exécutant et de la connexion limitée interdisent d'en exécuter
+-- une ; appliquer une décision signée (verify, date déléguée) est donc un geste
+-- de la connexion propriétaire du stockage, comme toute décision acceptée
+-- (0625). Les agents proposent ; une autre connexion est refusée avant toute
+-- lecture des tables privées.
 -- Additive : deux colonnes nulles, une fonction, deux fonctions de garde
 -- remplacées. Le code N-1 n'écrit jamais `verify` ni de date déléguée (il les
 -- refuse) : ses écritures restent acceptées à l'identique.
@@ -24,11 +30,12 @@ ALTER TABLE roadmap_project_link_events
     ADD CONSTRAINT roadmap_project_link_events_action_check
         CHECK (action IN ('attach', 'detach', 'verify'));
 
--- Lit le courrier de décision, l'approbation et la clé avec les droits du
--- propriétaire : un exécutant n'a pas à lire ces tables privées. Rend le nom
--- du signataire, ou NULL si la décision n'autorise pas exactement `scope`.
+-- Lit le courrier de décision, l'approbation et la clé avec les droits de
+-- l'appelant (les gardes ne l'appellent que pour le propriétaire du stockage).
+-- Rend le nom du signataire, ou NULL si la décision n'autorise pas exactement
+-- `scope`.
 CREATE FUNCTION ameesh_roadmap_signed_decision(s text, decision bigint, scope text)
-RETURNS text LANGUAGE plpgsql SECURITY DEFINER
+RETURNS text LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE signer text;
 BEGIN
@@ -115,6 +122,10 @@ BEGIN
     IF NEW.action <> 'verify' AND NEW.signed_decision IS NOT NULL THEN
         RAISE EXCEPTION 'a signed decision only verifies a proposed link';
     END IF;
+    IF NEW.action = 'verify' AND NOT trusted THEN
+        RAISE EXCEPTION 'project link verification is applied by the storage owner'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     IF NOT human THEN
         EXECUTE format('SELECT %I.ameesh_roadmap_link_agent_authorized($1,$2,$3,$4)', TG_TABLE_SCHEMA)
             INTO allowed USING TG_TABLE_SCHEMA, NEW.project_id, NEW.actor, NEW.binding_id;
@@ -172,6 +183,11 @@ CREATE OR REPLACE FUNCTION ameesh_roadmap_delegated_date_guard() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE definition jsonb; content text; scope text; signer text; signed bigint;
 BEGIN
+    IF NEW.decision->>'operation' IN ('accept-target', 'revise-forecast')
+       AND current_user::regrole IS DISTINCT FROM (SELECT relowner FROM pg_class WHERE oid = TG_RELID) THEN
+        RAISE EXCEPTION 'accepted project decisions require the storage owner'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     IF NEW.decision->>'operation' IN ('accept-target', 'revise-forecast') THEN
         EXECUTE format('SELECT definition FROM %I.roadmap_projects WHERE id=$1', TG_TABLE_SCHEMA)
             INTO definition USING NEW.project_id;

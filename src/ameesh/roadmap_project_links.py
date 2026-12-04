@@ -87,6 +87,11 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             for delegate in delegates))
         if actor != definition.get("responsible") and not delegated:
             raise LinkError("project link requires the responsible or a declared delegate")
+        if action == "verify" and not human:
+            # #9747 : the signed decision is the authority; applying it is the
+            # storage owner's gesture (no SECURITY DEFINER for agents).
+            raise LinkError("a signed verification is applied by the responsible human or a "
+                            "human link delegate, from the storage-owner connection")
         if not human and (type(binding_id) is not int or binding_id <= 0):
             raise LinkError("project link requires an active L41 session binding")
         if store.version(tx, project_id) != expected_version:

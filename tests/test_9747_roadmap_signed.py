@@ -101,6 +101,11 @@ class SignedLinkTest(_Signed):
         other = self.signed(scope.replace("#1@", "#2@"))
         with self.assertRaisesRegex(links.LinkError, "does not approve this change"):
             self.verify(lot, other)
+        good = self.signed(scope)
+        with self.assertRaisesRegex(links.LinkError, "storage-owner connection"):
+            links.change_link(self.db, PROJECT, target_kind="lot", target_id=lot, relation="contribution",
+                              action="verify", actor="p9654-alpha", binding_id=1, expected_revision=REV,
+                              expected_version=1, request_id="agent-verify", signed_decision=good)
         unsigned = self.signed(scope, sign=False)
         with self.assertRaisesRegex(links.LinkError, "not an answered signed decision"):
             self.verify(lot, unsigned)
@@ -247,9 +252,9 @@ from .test_l124_decisions import _IDENTITY
 
 
 class LimitedSignedVerifyTest(limited_login_tests.BureauRoleLimiteTest):
-    """A bound limited-login agent verifies a proposal with an owner-signed decision."""
+    """A bound limited-login agent proposes; it cannot apply a signed verification (avis #243432)."""
 
-    def test_bound_agent_verifies_with_signed_decision(self):
+    def test_bound_agent_cannot_verify_even_with_signed_decision(self):
         env = {k: v for k, v in os.environ.items() if k not in _IDENTITY}
         env["USER"] = "alice"
         with mock.patch.dict(os.environ, env, clear=True):
@@ -265,9 +270,9 @@ class LimitedSignedVerifyTest(limited_login_tests.BureauRoleLimiteTest):
                         "VALUES ('acme/signed', 'acme', 'signed', 'r', "
                         "'{\"responsible\":\"human:jo\",\"delegates\":{\"links\":[\"agent:bureau\"]}}', true)")
         lot = self.db.query("INSERT INTO work_items(title) VALUES ('signed') RETURNING id")[0]["id"]
+        # Only the #9736 link enrollment (docs/api/portfolio-v1.md); nothing for #9747.
         self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_agent_authorized(text,text,text,bigint), "
-                        f"ameesh_roadmap_link_lock_project(text,text), "
-                        f"ameesh_roadmap_signed_decision(text,bigint,text) TO {role}")
+                        f"ameesh_roadmap_link_lock_project(text,text) TO {role}")
         self.db.execute(f"GRANT SELECT, INSERT ON roadmap_project_link_events TO {role}")
         self.bind("signed-session")
         binding = self.db.query("SELECT id FROM session_bindings WHERE session_id='signed-session'")[0]["id"]
@@ -284,19 +289,25 @@ class LimitedSignedVerifyTest(limited_login_tests.BureauRoleLimiteTest):
                              options=["ok=vérifier %s" % scope, "no=refuser"], needs_signature=True,
                              lot=str(lot))
         decisions.answer(self.cfg, self.db, view["id"], "ok", human=ALICE, channel="cli", key_path=private)
-        self.refused(template.format(version=2, request="unsigned", action="verify", decision="NULL"),
-                     "signed owner decision")
-        verified = self.sql(template.format(version=2, request="verify", action="verify", decision=view["id"]))
-        self.assertEqual(verified.returncode, 0, verified.stderr)
-        row = self.db.query("SELECT verification, signed_by FROM roadmap_project_link_events "
-                            "WHERE request_id='verify'")[0]
-        self.assertEqual((row["verification"], row["signed_by"]), ("verified", "alice"))
-        # the limited login cannot read the decision tables it relies on
+        self.refused(template.format(version=2, request="verify", action="verify", decision=view["id"]),
+                     "applied by the storage owner")
+        self.refused(template.replace("'bureau'", "'human:jo'").format(
+            version=2, request="verify-human", action="verify", decision=view["id"]))
+        self.refused("SELECT ameesh_roadmap_signed_decision(current_schema(), %d, '%s')" % (view["id"], scope))
         self.refused("SELECT count(*) FROM mesh_approvals")
+        # The owner connection applies the same decision for the responsible human.
+        receipt = links.change_link(self.db, "acme/signed", target_kind="lot", target_id=lot,
+                                    relation="contribution", action="verify", actor="human:jo",
+                                    expected_revision="r", expected_version=1, request_id="owner-verify",
+                                    signed_decision=view["id"])
+        self.assertEqual((receipt["verification"], receipt["signed_by"]), ("verified", "alice"))
+        # The executor and limited-login contracts: no executable SECURITY DEFINER added.
+        self.assertEqual(self.db.query(
+            "SELECT count(*) AS n FROM pg_proc WHERE proname LIKE 'ameesh_roadmap_signed%%' AND prosecdef")[0]["n"], 0)
 
 
 def load_tests(loader, tests, pattern):
     # Only this module's cases: the inherited fixtures' suites are not replayed.
     names = ["SignedLinkTest", "SignedDateTest",
-             "LimitedSignedVerifyTest.test_bound_agent_verifies_with_signed_decision"]
+             "LimitedSignedVerifyTest.test_bound_agent_cannot_verify_even_with_signed_decision"]
     return loader.loadTestsFromNames(names, module=__import__(__name__, fromlist=["*"]))
