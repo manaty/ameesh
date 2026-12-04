@@ -812,15 +812,22 @@ def _slo_breach(alert: dict, *, level: int | None = None,
     cause = waiting.get("candidate") if isinstance(waiting, dict) else None
     if what in ("merge", "merge-approval", "merge-outcome"):
         if canon:
+            # #9755 : le pilote du projet fusionne la PR du canon (canon §2) ;
+            # l'avatar (bureau, §10) n'est nommé que s'il est réveillable. La
+            # commande est celle du canon, liée à la tête gelée.
+            command = "`gh pr merge --merge --match-head-commit <frozen head>`"
             if level >= 3:
-                move = ("avatar: merge it directly — its `canon/…` branch targets %s, "
-                        "which an ameesh package does not carry; "
-                        "auditor: see that the avatar does it, do not reassign or nudge the "
-                        "holder" % canon_where)
+                move = ("the canon merger (pilot first, or the avatar only when it "
+                        "is reachable): merge it directly with %s — its `canon/…` "
+                        "branch targets %s, which an ameesh package does not carry; "
+                        "auditor: see that the merge is done, do not reassign or "
+                        "nudge the holder" % (command, canon_where))
             else:
-                move = ("avatar: merge it directly — its `canon/…` branch targets %s, "
-                        "outside the ameesh package; the "
-                        "pilot/composer cannot carry it, do not wait for them" % canon_where)
+                move = ("the canon merger (pilot first, or the avatar only when it "
+                        "is reachable): merge it directly with %s — its `canon/…` "
+                        "branch targets %s, outside the ameesh package; do not wait "
+                        "for the pilot/composer of a package"
+                        % (command, canon_where))
         elif cause and cause.get("code") and cause.get("owner") == "author":
             author = who or alert.get("responsible") or "the author"
             code = str(cause["code"])

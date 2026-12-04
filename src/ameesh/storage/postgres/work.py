@@ -2898,6 +2898,14 @@ class WorkItems(interface.WorkItems):
                 validated_hold_notice.notify(self.db, int(item_id))
             except Exception:  # noqa: BLE001 - l'avis ne défait pas le quorum
                 pass
+            # #9755 : au GO d'un lot de canon, le courrier de fusion part au
+            # fusionneur réveillable (pilote, sinon avatar joignable). Une
+            # suite du GO, jamais sa condition.
+            from ... import canon_merge_notice
+            try:
+                canon_merge_notice.notify(self.db, int(item_id))
+            except Exception:  # noqa: BLE001 - le GO est écrit ; le SLO relaie
+                pass
 
     def _validation_snapshot_matches(self, tx, item_id, item, marks) -> bool:
         """#5016/#6466 : l'observation qui a produit la porte tient-elle
