@@ -82,6 +82,15 @@ def _definition(canon, card, counts):
     if not responsible:
         raise ValueError("responsible must resolve to a unique human Member in this canon")
     result["responsible"] = responsible
+    for field in ("first_milestone", "target"):
+        if field not in raw or raw[field] is None:
+            continue
+        value = _text(raw[field])
+        if not value:
+            raise ValueError("%s must be a nonempty string" % field)
+        if len(value) > 200 or "\n" in value or "\r" in value:
+            raise ValueError("%s must be one line of at most 200 characters" % field)
+        result[field] = value
     if "delegates" in raw:
         delegates = raw["delegates"]
         if not isinstance(delegates, dict) or set(delegates) - {"links", "dates"}:

@@ -35,6 +35,12 @@ class DecisionContract(unittest.TestCase):
         self.assertIsNone(row["initial_delivery_target"])
         self.assertEqual(row["next_milestone"]["id"], "due")
         self.assertIsNone(row["last_verified"])
+        self.assertIsNone(row["first_milestone"])
+        self.assertIsNone(row["target"])
+        noted = portfolio._summary(dict(project, first_milestone="Kickoff",
+                                        target="2027-Q1"), status)
+        self.assertEqual((noted["first_milestone"], noted["target"]),
+                         ("Kickoff", "2027-Q1"))
 
 
 class PortfolioAccess(PgTestCase):

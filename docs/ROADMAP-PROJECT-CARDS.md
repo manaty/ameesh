@@ -22,6 +22,34 @@ as WorkPackage IDs. Renaming the title or moving the file keeps this ID.
 All six fields are required. The responsible human resolves to one Member in
 the same canon. The outcome and acceptance criterion are nonempty strings.
 
+Optional `first_milestone` and `target` are one-line planning notes, each at
+most 200 characters. They appear in `portfolio list` and `portfolio get`; they
+do not create a milestone or a commitment. `first_milestone` names the first
+phase the team plans to reach and `target` is the team's own target label.
+
+```yaml
+first_milestone: Field kickoff
+target: 2027-Q1
+```
+
+An optional `delegates` object names the principals allowed to act for the
+responsible human. `links` lists humans or agents allowed to attach and detach
+project links; only a human delegate (or the responsible human) applies a
+signed verification. `dates` lists the humans and agents allowed to record
+milestones and date decisions. A human date delegate still needs an
+owner-signed decision for `accept-target` and `revise-forecast`. A bound agent
+date delegate records `milestone`, `accept-target` and `revise-forecast` with a
+top-level `approval` reference and its active L41 session binding; the event is
+journaled as delegated. The approval names the responsible human, the approval
+instant and the client's external reference. The card is the authority granted
+to that agent; ameesh does not verify the client's external approval.
+
+```yaml
+delegates:
+  links: [agent:field-bot]
+  dates: [human:bruno, agent:field-bot]
+```
+
 Optional `products` and `documents` are lists of opaque references such as
 `{type: document, ref: runbook-17, revision: "4"}`. Each entry requires
 `type` and `ref`; a revision is optional. Local entries of `related_projects`

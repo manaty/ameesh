@@ -11,6 +11,42 @@ from .storage.postgres import roadmap_project_links as link_store
 SCHEMA = "ameesh-portfolio-gantt/1"
 
 
+def _progress(project):
+    """Group each lot under every phase it names and count its advance.
+
+    A lot with one path names one milestone. If it has several paths with
+    different milestones it contributes to each of them; `milestone` stays
+    null so a client cannot silently pick one. A lot resolved to no milestone
+    is left out of the phase counts.
+    """
+    groups = {}
+    for milestone in project["milestones"]:
+        milestone["lots"] = []
+        milestone["progress"] = {"lots": 0, "started": 0, "closed": 0, "states": {}}
+        groups[milestone["id"]] = milestone
+    for item in project["lots"]:
+        named = item.get("milestones")
+        if named is None:
+            named = [] if item.get("milestone") is None else [item["milestone"]]
+        for ident in named:
+            milestone = groups.get(ident)
+            if milestone is None:
+                continue
+            milestone["lots"].append(item["id"])
+            progress = milestone["progress"]
+            progress["lots"] += 1
+            if item.get("started_at") is not None:
+                progress["started"] += 1
+            if item.get("closed_at") is not None:
+                progress["closed"] += 1
+            state = item.get("state")
+            if state is not None:
+                progress["states"][state] = progress["states"].get(state, 0) + 1
+    for milestone in project["milestones"]:
+        milestone["lots"].sort()
+        milestone["progress"]["states"] = dict(sorted(milestone["progress"]["states"].items()))
+
+
 def read(db, project_ids):
     definitions = projects.list_definitions(db, project_ids)
     # Resolve all active project memberships, so edges can identify projects
@@ -47,6 +83,7 @@ def read(db, project_ids):
     for project in by_project.values():
         for item in project["lots"]:
             item.update(details_by_id[item["id"]])
+        _progress(project)
     edges = db.query("""SELECT work_item_id, blocker_id FROM work_item_dependencies
         WHERE work_item_id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)
            OR blocker_id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)

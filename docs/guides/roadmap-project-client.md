@@ -11,8 +11,12 @@
    outcome: Operators can complete a collection while disconnected
    acceptance_criterion: The recorded field trial confirms that all samples survive reconnection
    responsible: human:alice
+   first_milestone: Field kickoff
+   target: 2027-Q1
    ---
    ```
+
+   `first_milestone` and `target` are optional one-line planning notes (at most 200 characters) shown by `portfolio list` and `portfolio get`; they do not commit a date. The card may also declare `delegates` for humans or agents that act for Alice, as described in the [Project card reference](../ROADMAP-PROJECT-CARDS.md).
 
 2. Validate and synchronize the accepted revision using the configured canon and its trusted branch.
 
@@ -25,6 +29,25 @@
 3. Read the project's revision and write version, then submit the engagement from the responsible human's terminal. The contract reference includes an executable request that copies these values from the detail. Persist the request ID and request body in the client before sending. After an uncertain network outcome, replay that exact request. On a concurrent edit, reread the project before presenting a new decision. [Operation reference and engagement example](../api/portfolio-v1.md)
 
 4. Create a field-trial milestone and use `designate` to select the next and delivery milestones. Accept an initial target. Record distribution per platform, then record the observed trial result with its date and proof. The portfolio continues to show the project's accepted state until the responsible human submits a delivery decision.
+
+   A lot can name the phase it contributes to in its attachment decision. The phase is stored on the link, inherited by `verify`, and cleared by `detach`; `portfolio get` returns it on each path and on the lot's `milestones`, and `portfolio gantt` counts each phase's `lots`, `started`, `closed` and lot `states`.
+
+   ```json
+   {"schema":"ameesh-project-decision/1","operation":"attach","decision_id":"attach-123",
+    "revision":"<definition.revision>","expected_version":0,
+    "data":{"target_kind":"lot","target_id":123,"relation":"contribution","milestone":"field-trial"}}
+   ```
+
+   A Project card may name a bound agent in `delegates.dates`. That agent records `milestone`, `accept-target` or `revise-forecast` with a top-level `approval` instead of an owner signature:
+
+   ```json
+   {"schema":"ameesh-project-decision/1","operation":"accept-target","decision_id":"accept-124",
+    "revision":"<definition.revision>","expected_version":1,"source":{"kind":"decision","ref":"plan-2027"},
+    "data":{"milestone":"field-trial","date":{"precision":"day","value":"2027-01-02"}},
+    "approval":{"human":"human:alice","at":"2026-12-04T18:30:00Z","ref":"ima:approval:7"}}
+   ```
+
+   The approval names the responsible human (Alice), the approval instant and the client's external reference. `ameesh portfolio apply` resolves the agent's active L41 session binding from the process ancestry; the event records `binding_id` and `delegated: true`. The client keeps the external approval; ameesh checks its shape and that the card delegates that date to the agent, not the external approval itself.
 
 5. Build a portfolio screen from an explicit selection, open its detail by stable ID, and follow each lot back to affected projects.
 
