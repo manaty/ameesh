@@ -53,6 +53,7 @@ from .progress import Progress
 from .projects import Projects
 from .provenance import Provenance
 from .attach_grants import AttachGrants
+from .human_effort import HumanEffort
 from .agent_columns import AgentColumns
 from .reports import EvaluationReport
 from .reviews import ReviewFindings, ReviewWithdrawals
@@ -106,6 +107,7 @@ class PostgresStorage(interface.Storage):
         self.work_footprints = WorkFootprints(db)
         self.provenance = Provenance(db)
         self.attach_grants = AttachGrants(db)
+        self.human_effort = HumanEffort(db)
         self.migration_reservations = MigrationReservations(db)
         self.lot_sessions = LotSessions(db)
         self.packages = WorkPackages(db)

@@ -178,6 +178,7 @@ class NoClaimAfterStaleTest(unittest.TestCase):
         # L85 (#373) : `sweep` prune le journal d'événements après la moisson
         # des baux — la doublure doit fournir le point d'entrée, borné ici.
         fake.prune_events_once = lambda *args, **kwargs: None
+        fake.human_effort_once = lambda *args, **kwargs: None
         # #1425 (N2, suite #753) : le dessaisissement des agents arrêtés vient
         # APRÈS les gardes — sous code périmé, l'exécuteur ne touche pas la
         # file. Seule la reprise est arrêtée ici, et le dessaisissement aussi.

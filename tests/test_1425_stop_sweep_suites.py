@@ -143,6 +143,7 @@ class SweepAfterGuardsTest(_Base):
         fake._election_free_since = {}
         # L85 (#373) : `sweep` prune aussi le journal d'événements.
         fake.prune_events_once = lambda *args, **kwargs: None
+        fake.human_effort_once = lambda *args, **kwargs: None
         # h-0115 : `sweep` publie aussi la vivacité ; le faux runner de ce
         # témoin ne l'exerce pas, seul l'ordre release/claim compte.
         fake.report_liveness = lambda: None
