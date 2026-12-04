@@ -892,7 +892,8 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     porte ne compare plus seulement à l'assigné : un coauteur — tiers avec
     reçu exact —, tout relecteur qui a poussé une correction, même petite
     (#2888), et les auteurs d'un gel antérieur dont le contenu subsiste (#2924)
-    ne relisent ni eux-mêmes ni leur famille. La famille de l'assigné
+    ne relisent pas eux-mêmes ; #9758 : leur famille n'est exclue que des
+    commits du delta qui la prouvent. La famille de l'assigné
     historique reste celle de la trace du gel (`family_of`) : le reçu d'un
     autre commit du même nom ne la remplace pas. Sans `authors`, la porte garde
     son comportement historique : seul l'assigné est connu.
