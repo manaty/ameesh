@@ -142,7 +142,7 @@ class TableTest(unittest.TestCase):
                           "mailbox.unread_human_page", "mailbox.unread_priority",
                           "mailbox.unread_probe",
                           "threads.index", "threads.recount"])
-        self.assertEqual(self.c.version, "1.21.0")
+        self.assertEqual(self.c.version, "1.22.0")
         self.assertEqual([o.name for o in ops if o.transport == "events"], ["wakeups.subscribe"])
         self.assertEqual(self.c.prefix, C.PREFIX)
 
@@ -211,6 +211,21 @@ class TableTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.c.bind("turn_costs.insert", kwargs=dict(req, service_tier=2))
 
+    def test_turn_costs_insert_accepts_the_optional_effort(self):
+        """Contrat 1.22 (#9770) : effort de raisonnement facultatif."""
+        req = {"agent": "a", "harness": "dsh", "turn": None, "model": None,
+               "session": None, "usd": 0.1, "input_tokens": 1,
+               "cached_input_tokens": 0, "output_tokens": 1, "cum_usd": None,
+               "cum_input_tokens": None, "cum_cached_input_tokens": None,
+               "cum_output_tokens": None}
+        bound = self.c.bind("turn_costs.insert",
+                            kwargs=dict(req, effort="high"))
+        self.assertEqual(bound["effort"], "high")
+        self.assertIsNone(
+            self.c.bind("turn_costs.insert", kwargs=dict(req))["effort"])
+        with self.assertRaises(ValueError):
+            self.c.bind("turn_costs.insert", kwargs=dict(req, effort=3))
+
     def test_pending_spend_put_accepts_the_optional_attribution(self):
         """Contrat 1.12 (#6005) : le marqueur porte aussi l'attribution."""
         bound = self.c.bind("pending_spend.put",
@@ -222,6 +237,18 @@ class TableTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.c.bind("pending_spend.put",
                         args=("a", 1, "tour", "", None, None, "ima"))
+
+    def test_pending_spend_put_accepts_the_optional_effort(self):
+        """Contrat 1.22 (#9770) : le marqueur porte aussi l'effort du tour."""
+        bound = self.c.bind("pending_spend.put",
+                            args=("a", 1, "tour", "", None, None, None, "high"))
+        self.assertEqual(bound["effort"], "high")
+        self.assertIsNone(self.c.bind("pending_spend.put",
+                                      args=("a", 1, "tour", "", None, None,
+                                            None))["effort"])
+        with self.assertRaises(ValueError):
+            self.c.bind("pending_spend.put",
+                        args=("a", 1, "tour", "", None, None, None, 3))
 
     def test_l_interface_entiere_est_classee(self):
         """Toute opération de l'interface est admise OU refusée, jamais les

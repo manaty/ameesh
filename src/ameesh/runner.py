@@ -6278,7 +6278,8 @@ class AgentWorker(threading.Thread):
     def _compta_marque(self, start: int, tour: str, model: str | None,
                        work_item_id: str | None = None,
                        turn_id: str | None = None,
-                       attribution: dict | None = None) -> bool:
+                       attribution: dict | None = None,
+                       effort: str | None = None) -> bool:
         """Pose le marqueur **avant** le tour, atomiquement en base (L13 B5).
 
         Si la pose échoue, le tour ne démarre pas : aucune dépense sans trace
@@ -6289,7 +6290,9 @@ class AgentWorker(threading.Thread):
         d'un autre worker après une panne. `turn_id` (#796) : l'identifiant du
         tour, pour la même raison — il relie la ligne à `turn_resources`.
         `attribution` (#6005) : l'attribution d'appelant d'un tour hors lot,
-        pour la même raison ; donnée seule, jamais une autorité.
+        pour la même raison ; donnée seule, jamais une autorité. `effort`
+        (#9770) : l'effort de raisonnement du lancement, pour que la ligne
+        écrite à la réparation porte le même profil ; None = inconnu.
         """
         self._annonce_ram = ""  # un tour neuf n'a encore rien annoncé
         try:
@@ -6299,7 +6302,7 @@ class AgentWorker(threading.Thread):
                 self.db, self.name, int(start), tour,
                 model if model is not None else "",
                 work_item_id=work_item_id, turn_id=turn_id,
-                attribution=attribution)
+                attribution=attribution, effort=effort)
             return self._compta_travail is not None
         except db_mod.Unavailable:
             raise  # L72 : rien lancé ; la consigne est remise au retour de la base
@@ -6417,7 +6420,11 @@ class AgentWorker(threading.Thread):
                                 # #6005 (0551) : l'attribution d'appelant,
                                 # même provenance que le lot — la réparation
                                 # d'un autre worker écrit la même ligne
-                                attribution=travail.get("attribution"))
+                                attribution=travail.get("attribution"),
+                                # #9770 (0638) : l'effort du lancement, même
+                                # provenance — la réparation écrit le même
+                                # profil, ou NULL si le marqueur n'en porte pas
+                                effort=travail.get("effort"))
             # Mesure du plafond de contexte (L60), lue sur la ligne écrite.
             self.last_turn_reread = usage.reread_tokens
             self.last_turn_reread_session = usage.session
@@ -11438,7 +11445,8 @@ class AgentWorker(threading.Thread):
                                    work_item_id=(str(lot_comptable)
                                                  if lot_comptable else None),
                                    turn_id=turn_id,
-                                   attribution=attribution):
+                                   attribution=attribution,
+                                   effort=effort_passe or None):
             self.fail_turn("accounting unavailable",
                            "accounting marker not written")
             return False

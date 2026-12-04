@@ -3049,16 +3049,18 @@ class CostBook:
                          **(marque if tin or tcache or tout else {}))
 
     def _insert_turn_cost(self, *, inputs=None, attribution=None,
-                          service_tier=None, **kwargs) -> None:
-        """Écrit la ligne du tour ; messages, attribution et palier facultatifs.
+                          service_tier=None, effort=None, **kwargs) -> None:
+        """Écrit la ligne du tour ; messages, attribution, palier et effort
+        facultatifs.
 
         L80b : un exécuteur médié peut parler à un serveur **1.6**, dont la
         table ne connaît pas `inputs` ; #6005 : un serveur **1.11** ne connaît
         pas `attribution` ; #8296 : un serveur **1.16** ne connaît pas
-        `service_tier`. Le refus (`bad_args`) ne doit jamais suspendre la
-        comptabilité : on réessaie sans le paramètre inconnu — le coût du tour
-        reste compté, la donnée est perdue et journalisée. Sans ces paramètres,
-        ils ne sont pas transmis du tout (compatible ancien)."""
+        `service_tier` ; #9770 : un serveur **1.21** ne connaît pas `effort`.
+        Le refus (`bad_args`) ne doit jamais suspendre la comptabilité : on
+        réessaie sans le paramètre inconnu — le coût du tour reste compté, la
+        donnée est perdue et journalisée. Sans ces paramètres, ils ne sont pas
+        transmis du tout (compatible ancien)."""
         insert = dict(kwargs)
         if attribution is not None:
             insert["attribution"] = attribution
@@ -3066,13 +3068,17 @@ class CostBook:
             insert["inputs"] = inputs
         if service_tier is not None:
             insert["service_tier"] = service_tier
+        if effort is not None:
+            insert["effort"] = effort
         labels = {"attribution": "attribution d'appelant",
                   "inputs": "attribution de messages",
-                  "service_tier": "palier de service"}
+                  "service_tier": "palier de service",
+                  "effort": "effort de raisonnement"}
         # Le refus nomme le paramètre inconnu : retirer celui-là, jamais un
         # autre (un serveur 1.16 refuse `service_tier` mais accepte
         # `attribution` et `inputs` ; les perdre serait une régression).
-        removable = [name for name in ("attribution", "inputs", "service_tier")
+        removable = [name for name in ("attribution", "inputs", "service_tier",
+                                       "effort")
                      if name in insert]
         for _ in range(len(removable) + 1):
             try:
@@ -3100,7 +3106,8 @@ class CostBook:
                started_at: float | None = None,
                turn_id: str | None = None,
                attribution: dict | None = None,
-               service_tier: str | None = None) -> TurnUsage:
+               service_tier: str | None = None,
+               effort: str | None = None) -> TurnUsage:
         """Compte le tour qui vient de finir : **une** ligne `turn_costs`.
 
         La ligne porte le cumul brut du harnais, qui sert de repère au tour
@@ -3124,7 +3131,10 @@ class CostBook:
         d'appelant d'un tour hors lot, même provenance (le marqueur) — donnée
         seule, jamais admission, budget ou autorisation. `service_tier` (#8296) :
         le palier de lancement, facultatif ; le flux ou le marqueur du tour le
-        fournissent quand l'appelant ne le passe pas.
+        fournissent quand l'appelant ne le passe pas. `effort` (#9770) :
+        l'effort de raisonnement du lancement, facultatif ; il vient du
+        marqueur du tour (donc la réparation par un autre worker écrit le
+        même profil). None = inconnu, la ligne porte NULL.
         """
         if self.db is None:
             raise CostError("record without a database: the cumulative baseline lives in turn_costs")
@@ -3206,7 +3216,9 @@ class CostBook:
             # côté du lot ; donnée seule, jamais une autorité
             attribution=attribution,
             # #8296 (0609) : le palier de service effectif, pour les vues budget
-            service_tier=usage.service_tier)
+            service_tier=usage.service_tier,
+            # #9770 (0638) : l'effort de raisonnement du lancement
+            effort=effort)
         return usage
 
     def account_at(self, agent: str, start: int, harness: str | None = None,
