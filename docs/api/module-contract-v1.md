@@ -942,7 +942,7 @@ cannot write (an isolated surrogate), refuses the module.
 
 ## Roadmap project portfolio
 
-Use `ameesh portfolio list|get|affected|apply|create|order|move-before` for the `ameesh-portfolio/1`
+Use `ameesh portfolio list|get|affected|apply|scope|create|order|move-before` for the `ameesh-portfolio/1`
 and `ameesh-project-decision/1` contracts. The reference covers the operation
 payloads, named portfolio access, shared ordering, optimistic version checks and retry receipts.
 The `portfolio gantt` snapshot has the separate `ameesh-portfolio-gantt/1` schema.

@@ -74,12 +74,12 @@ class DelegatedDatePostgresTest(lifecycle_tests.ProjectLifecycleTest):
                         (self.project,))
         self.apply("milestone", {"id": "start", "title": "Start", "kind": "start"})
         date = {"precision": "day", "value": "2027-01-02"}
-        with self.assertRaisesRegex(lifecycle.LifecycleError, "signed delegated"):
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "signed owner decision"):
             self.apply("accept-target", {"milestone": "start", "date": date}, actor="human:cto")
         self.assertIsNone(self.view()["milestones"][0]["initial_target"])
         from ameesh import db as database
         from ameesh.storage.postgres import roadmap_project_lifecycle as store
-        with self.assertRaisesRegex(database.DbError, "signed delegated"):
+        with self.assertRaisesRegex(database.DbError, "signed owner decision"):
             store.append(self.db, self.project, 2, "forged-date",
                          {"operation": "accept-target", "actor": "human:cto", "revision": self.rev,
                           "data": {"milestone": "start", "date": date}, "source": self.source,
