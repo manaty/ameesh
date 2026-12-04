@@ -6313,18 +6313,17 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     auteurs. C'est la lecture de l'indépendance **par delta d'auteur** : la
     famille d'un commit n'exclut pas un relecteur des autres commits de la
     tête. Une entrée vide est un commit sans famille d'agent (un humain, une
-    adaptation de tests seule) et n'exclut personne. #9758 : la famille d'un
-    auteur reporté d'un gel antérieur (#2924) n'est attachée à aucun commit de
-    la plage courante ; elle n'interdit donc aucun delta et n'entre pas dans
-    `global_families_out` (arbitrage mesh-design #243142 : seuls les auteurs et
-    correcteurs dont un commit reste dans le delta excluent). `global_families_out`
-    reçoit les familles qu'aucun commit de la tête ne porte **mais qui sont
-    prouvées par un commit du delta** : la famille du gel quand un commit sans
-    reçu exact a été réattribué (#7324), dont l'identité ne dit pas lequel.
-    Ces familles restent exclues de **tous** les deltas : on ne lave pas une
-    provenance en découpant la tête. Un commit de la plage que cette lecture
-    n'attribue pas devient un inconnu : la porte échoue fermé, la désignation
-    attend.
+    adaptation de tests seule) et n'exclut personne. #9758 : la famille de la
+    **référence** (trace du gel antérieur, tour) n'est pas une preuve de
+    commit : quand le commit courant porte sa propre famille, la famille
+    historique de la référence ne s'y attache pas (avis cx2) ; elle reste le
+    repli d'un auteur attribué par Git sans reçu. `global_families_out` reçoit
+    les familles qu'aucun commit de la tête ne porte : celle du gel quand un
+    commit sans reçu exact a été réattribué (#7324), et celles des auteurs
+    reportés d'un gel antérieur dont le contenu subsiste (#2924). Ces familles
+    restent exclues de **tous** les deltas : on ne lave pas une provenance en
+    découpant la tête. Un commit de la plage que cette lecture n'attribue pas
+    devient un inconnu : la porte échoue fermé, la désignation attend.
 
     Un commit sans reçu est attribué au committer d'adresse d'agent : un commit
     du titulaire de référence reste le sien ; un relecteur désigné reste
@@ -6416,10 +6415,11 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     #2924 : les auteurs des **gels antérieurs du même lot** dont le contenu
     subsiste restent auteurs de cette tête. Une réécriture d'histoire à
     contenu identique (consolidation, squash sur une cible avancée) ne doit pas
-    effacer la provenance des correcteurs : ils restent auteurs par leur nom.
-    #9758 : leur famille, elle, n'interdit que les commits où elle est prouvée
-    (arbitrage mesh-design #243142) ; un commit reporté hors du delta ne ferme
-    plus sa famille. `base` (la base de fusion de la tête) et
+    effacer la provenance des correcteurs : ils restent auteurs par leur nom,
+    et leur famille reste exclue de tous les deltas (leur contenu est dans la
+    tête relue). #9758 : la famille **historique de la référence** ne s'attache
+    pas au commit courant qui porte sa propre famille (avis cx2). `base` (la
+    base de fusion de la tête) et
     `head` (la tête lue) permettent la preuve de contenu ; sans eux, le gel le
     plus récent présent dans `commits` tient lieu de tête. Un contenu
     réellement réécrit n'est pas repris ; le doute conserve l'auteur.
@@ -6476,6 +6476,12 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     author_family = str((reference or {}).get("family") or "")
     reviewers = designated_reviewers(db, item, milestone, author_name)
     by_name: dict[str, set] = {}
+    #: #9758 : familles de la **référence** (trace du gel, reçu du jalon),
+    #: séparées des preuves des commits de la plage. Elles restent une preuve
+    #: d'identité pour un commit sans reçu, jamais une preuve attachée à un
+    #: commit qui porte une autre famille : une ancienne famille héritée d'un
+    #: gel ne ferme pas le delta courant (avis cx2 sur #9758).
+    reference_added: dict[str, set] = {}
     unknown: list[str] = []
     review_commits: dict[str, list[tuple[str, str]]] = {}
     # #3805 : familles d'une correction reçue sous plusieurs harnais, par
@@ -6682,11 +6688,15 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                 for sha in written:
                     record_commit(authored, sha)
         if authored:
-            for family in proven_reference.get(author_name.lower()) or ():
-                if family:
-                    by_name[authored].add(family)
+            reference_proof = {
+                str(family) for family in
+                (proven_reference.get(author_name.lower()) or ())
+                if str(family or "").strip()}
             if author_family:
-                by_name[authored].add(author_family)
+                reference_proof.add(str(author_family))
+            by_name[authored].update(reference_proof)
+            if reference_proof:
+                reference_added[authored] = set(reference_proof)
     # #2888 : toute correction d'un relecteur désigné fait de lui un auteur de
     # la tête, quelle que soit sa taille. Le seuil du §2 ne décide que de la
     # recevabilité process (une correction trop grosse revient à l'auteur),
@@ -6716,16 +6726,6 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                 record_commit(actor, sha)
         if actor in test_correctors or (not design and total <= REVIEWER_FIX_LINES):
             small_correctors.add(actor)
-    #: #9758 : les familles **prouvées par la plage courante**, par acteur.
-    #: Un auteur reporté d'un gel antérieur (#2924) reste un auteur par son nom,
-    #: mais sa famille n'est pas attachée aux commits du delta : seul un commit
-    #: présent dans la tête la prouve (arbitrage mesh-design #243142). Le gel
-    #: d'un commit réattribué (#7324) garde sa famille globale à part
-    #: (`freezer_global`) : son commit, lui, est dans le delta.
-    delta_proven: dict[str, set] = {
-        str(actor): {str(value) for value in proven if str(value or "").strip()}
-        for actor, proven in by_name.items()
-        if str(actor).casefold() in authoring}
     # #2924 : les auteurs des gels antérieurs dont le contenu subsiste restent
     # auteurs de cette tête. Une réécriture à contenu identique ne les efface
     # pas ; un contenu réellement réécrit n'est pas repris (le doute conserve).
@@ -6828,17 +6828,46 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                 commits_out.pop(name, None)
     # #7745 : la lecture par delta d'auteur. La famille de chaque commit est
     # celle que la plage courante prouve pour ses acteurs (correcteurs promus
-    # compris) ; #9758 : celle d'un auteur d'un gel antérieur dont le commit
-    # n'est plus dans le delta ne s'y rattache pas et n'est plus globale. Seule
-    # la famille du gel d'un commit réattribué (#7324) reste globale : ce
-    # commit est dans le delta, mais son identité ne dit pas lequel.
+    # compris) ; #9758 : la famille historique de la référence ne s'attache
+    # pas à un commit qui porte sa propre famille. Restent globales la famille
+    # du gel d'un commit réattribué (#7324) et celle d'un auteur reporté dont
+    # le contenu subsiste (#2924).
     if commit_families_out is not None or global_families_out is not None:
         # L'ordre de `commits` est celui de la tête : la porte en dérive les
         # deltas contigus, un ensemble le rendrait non déterministe.
         current = list(dict.fromkeys(
             str(value).strip() for value in commits or () if str(value).strip()))
+        #: #9758 : familles par acteur attachées aux commits du delta. La
+        #: trace de la référence (gel antérieur, tour) est une preuve
+        #: d'identité, pas une preuve de commit : elle ne s'attache pas au
+        #: commit courant quand celui-ci porte une autre famille (avis cx2).
+        #: Elle reste le seul repli d'un auteur attribué par Git sans reçu.
+        #: Les familles reportées d'un gel antérieur (#2924) restent attachées
+        #: comme avant : leur contenu est dans la tête relue.
+        delta_proven: dict[str, set] = {
+            str(actor): {str(value) for value in proven
+                         if str(value or "").strip()}
+            for actor, proven in by_name.items()}
+        for actor, reference_proof in reference_added.items():
+            proven = delta_proven.get(actor)
+            if proven is None:
+                continue
+            # la preuve du commit courant fait foi ; la famille de la
+            # référence ne revient que sans aucune preuve courante, pour ne
+            # pas ouvrir un commit non reçu.
+            proven -= reference_proof
+            if not proven:
+                proven.update(reference_proof)
+        # #7745/#2924 : une famille portée par un acteur sans commit de la
+        # plage reste globale — son contenu survit (#2924), on ne lave pas sa
+        # provenance en découpant la tête ; son nom reste exclu.
+        attached = set(authoring)
         glob = {str(value).strip().lower() for value in freezer_global
                 if str(value).strip()}
+        for actor, proven in by_name.items():
+            if str(actor).casefold() not in attached:
+                glob.update(str(value).strip().lower() for value in proven
+                            if str(value).strip())
         if commit_families_out is not None:
             for sha in current:
                 if sha in skipped:

@@ -1,29 +1,24 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#9758 — les familles exclues viennent des auteurs du delta gelé.
+"""#9758 — familles du delta, familles historiques de la référence.
 
 Arbitrage mesh-design (#243142, 04/12) : sont exclues les familles des auteurs
 du delta gelé (base..tête gelée, commits présents dans le contenu relu) et
-celles des correcteurs dont le commit est dans ce delta. Un auteur — ou un gel
-abandonné — dont aucun commit ne reste dans le delta n'exclut **rien**. Un
-agent qui a écrit sous plusieurs familles exclut toutes celles qui sont
-prouvées sur ses commits du delta (#3584), pas celles de tout son historique.
+celles des correcteurs dont le commit est dans ce delta ; un agent qui a écrit
+sous plusieurs familles exclut celles qui sont prouvées sur ses commits du
+delta (#3584).
 
-Reproduction #9737 : le re-gel d'une tête rebasée où le commit d'un auteur
-antérieur (deepseek) a disparu laissait sa famille globale, interdite pour
-tous les deltas. La tête n'avait plus que deux familles éligibles et le gel
-était refusé (« impasse des familles »). Le commit n'est plus dans le delta :
-sa famille redevient éligible, seul son nom reste exclu.
+Les avis B du gel (#50525 auditeur, #50526 cx2) bornent la lecture :
 
-Témoins :
-
-(1) #9737 : auteur deepseek reporté sans commit dans le delta final ->
-    deepseek admise comme relectrice, le gel passe ;
-(2) un correcteur dont le commit **est** dans le delta garde sa famille
-    interdite pour ce delta ;
-(3) un auteur multi-famille, prouvé sur ses commits du delta, interdit
-    chacune de ces familles (et pas celles de son historique) ;
-(4) une famille portée seulement par un commit antérieur réécrit n'interdit
-    rien.
+* un report à contenu identique (squash, re-signature) ne lave pas une
+  provenance : la famille reportée reste globale (#2924, #3518). Témoin
+  négatif : un correctif codex écrasé sous la signature de l'auteur garde
+  codex interdit ;
+* la famille **historique de la référence** (trace du gel antérieur, tour)
+  n'est pas une preuve de commit : quand le commit courant porte sa propre
+  famille, elle ne s'y attache pas (témoin cx2). Elle reste le repli d'un
+  auteur attribué par Git sans reçu, et le nom reste exclu ;
+* une famille dont le contenu est réellement réécrit (aucune ligne propre ne
+  survit) n'est plus reportée : l'auteur n'exclut plus, son nom seul restait.
 """
 from __future__ import annotations
 
@@ -68,79 +63,96 @@ class _FamiliesFixture(_ActivationFixture):
         self.repo.git("reset", "--hard", sha)
         return sha
 
-    def reread(self, freeze=None):
-        return act.prepare(self.cfg, self.db, self.lot,
-                           freeze=freeze, fetch=False)
+    def freeze_raw(self, sha: str, actor: str = "author"):
+        """Un gel de contexte, sans hook : la désignation est lue à part."""
+        return work.milestone(self.db, self.lot, "frozen", sha=sha,
+                              actor=actor, repo=self.repo.root,
+                              defer_designation=True)
 
-    def freeze(self, *, cfg=None, hook=None):
-        """Le gel du fixture, en nommant le dépôt de la tête.
+    def reread(self, sha: str):
+        """La lecture d'un nouveau gel : l'id suit les jalons déjà écrits.
 
-        Le clone de l'agent est partiel (`blob:none`) : sans le dépôt exact,
-        la preuve du jalon résout le SHA dans le répertoire courant et le
-        clone partiel tente une récupération distante (le témoin se bloque).
+        Un id synthétique égal au gel antérieur le ferait passer pour la tête
+        lue (`prior = id < head_id`) : le report #2924 ne serait pas lu et le
+        témoin ne prouverait rien.
         """
-        threads: list = []
-        outcome: dict = {}
-        hook = hook if hook is not None else act.hook(cfg or self.cfg, outcome)
-        row = work.milestone(self.db, self.lot, "frozen", sha=self.frozen,
-                             actor="author", repo=self.repo.root,
-                             on_frozen=hook, after_commit=threads)
-        for record in threads:
-            record(self.db.cfg, self.db)
-        return row, outcome
+        rows = work.milestones(self.db, self.lot) or []
+        head_id = max([int(row.get("id") or 0) for row in rows] + [0]) + 1
+        return act.prepare(self.cfg, self.db, self.lot,
+                           freeze={"id": head_id, "sha": sha}, fetch=False)
 
-    def deltas_of(self, inputs):
-        return review_deltas.delta_families(
+    def designation(self, inputs):
+        deltas = review_deltas.delta_families(
             list(inputs.commit_families), inputs.commit_families,
             inputs.global_families)
+        return rd.select(required=2, authors=inputs.authors,
+                         candidates=inputs.candidates, families=list(FAMILIES),
+                         already=list(inputs.manual_seats),
+                         fixers=inputs.correctors, deltas=deltas,
+                         global_families=inputs.global_families)
 
-    def reviewer_families(self, out):
-        return [row["family"] for row in out["reviewers"]]
+    def reviewer_names(self, out):
+        return {row["name"] for row in out["reviewers"]}
 
 
-class RewrittenAuthorFamilyTest(_FamiliesFixture, PgTestCase):
-    """#9737 : un auteur antérieur réécrit n'interdit plus sa famille."""
+class RewrittenContentTest(_FamiliesFixture, PgTestCase):
+    """Le contenu de l'ancien auteur est réellement réécrit : sa famille sort."""
 
     def setUp(self):
         super().setUp()
-        self.repo.write("src/ameesh/mail.py", "lot\nif not admitted:\n"
-                        "    return deferred  # auteur deepseek\n")
-        self.first_head = self.repo.commit("author: première tête", agent="author")
+        self.repo.write("src/ameesh/mail.py", "lot\nancienne ligne deepseek\n")
+        self.first_head = self.repo.commit("author: ancienne tête", agent="author")
         self.receipts(commits=[self.first_head])
-        self.frozen = self.first_head
-        self.first_freeze, first_out = self.freeze()
-        self.assertEqual(first_out.get("state"), rd.DESIGNATED, first_out)
-        # La tête finale réécrit le contenu sur une nouvelle signature claude :
-        # le commit deepseek n'est pas dans le delta, son contenu subsiste.
-        tree = self.repo.git("rev-parse", self.first_head + "^{tree}")
+        self.freeze_raw(self.first_head)
+        # La tête finale ne garde aucune ligne propre de l'ancien auteur.
+        self.repo.write("src/ameesh/mail.py", "contenu entièrement différent\n")
+        self.frozen = self.repo.commit("impl2: réécriture", agent="impl2")
+        self.receipts(actor="impl2", harness="claude", commits=[self.frozen])
+
+    def test_the_rewritten_author_family_does_not_exclude(self):
+        inputs = self.reread(self.frozen)
+        self.assertIsInstance(inputs, act.Inputs, inputs)
+        self.assertEqual(inputs.global_families, set())
+        self.assertEqual(inputs.commit_families[self.frozen], {"claude"})
+        out = self.designation(inputs)
+        self.assertIn("ds-reviewer", self.reviewer_names(out))
+        self.assertNotIn("author", self.reviewer_names(out))
+
+
+class IdenticalRewriteTest(_FamiliesFixture, PgTestCase):
+    """Un squash à contenu identique ne lave pas la famille du correcteur."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo.write("src/ameesh/mail.py", "lot\nauteur deepseek\n")
+        self.first_head = self.repo.commit("author: tête gelée", agent="author")
+        self.receipts(commits=[self.first_head])
+        # cx-reviewer est le relecteur désigné : son commit est une
+        # correction de premier tour, pas un auteur ordinaire de la tête.
+        self.db.execute("UPDATE work_items SET reviewers = ARRAY['cx-reviewer']"
+                        " WHERE id = %s", (self.lot,))
+        self.repo.write("src/ameesh/mail.py",
+                        "lot\nauteur deepseek\ncorrectif codex\n")
+        self.fix = self.repo.commit("cx-reviewer: correctif", agent="cx-reviewer")
+        self.receipts(actor="cx-reviewer", harness="codex", commits=[self.fix])
+        self.freeze_raw(self.fix)
+        # Même arbre, signé claude : aucune ligne ne change.
+        tree = self.repo.git("rev-parse", self.fix + "^{tree}")
         self.frozen = self.commit_as("impl2", "impl2: contenu repris",
                                      tree=tree, parent=self.base)
         self.receipts(actor="impl2", harness="claude", commits=[self.frozen])
-        self.rewritten = self.first_head
 
-    def test_the_rewritten_author_family_is_not_global(self):
-        mark, out = self.freeze()
-        self.assertEqual(out.get("state"), rd.DESIGNATED, out)
-        self.assertIn(mark["id"], [row["id"] for row in
-                                   work.milestones(self.db, self.lot)])
-        inputs = self.reread()
+    def test_the_carried_codex_family_stays_forbidden(self):
+        inputs = self.reread(self.frozen)
         self.assertIsInstance(inputs, act.Inputs, inputs)
-        # l'auteur reste connu par son nom (il ne relit pas son propre travail)
-        self.assertIn("author", {row["name"] for row in inputs.authors})
-        self.assertEqual(inputs.global_families, set())
-        self.assertEqual(inputs.commit_families[self.frozen], {"claude"})
-        # sa famille reste lue sur son nom ; elle n'interdit que son nom
-        self.assertEqual({row["family"] for row in inputs.authors
-                          if row["name"] == "author"}, {"deepseek"})
-
-    def test_a_deepseek_reviewer_is_designated(self):
-        _mark, out = self.freeze()
-        self.assertEqual(out.get("state"), rd.DESIGNATED, out)
-        self.assertEqual(set(self.reviewer_families(out)),
-                         {"codex", "deepseek"})
-        self.assertIn("ds-reviewer",
-                      {row["name"] for row in out["reviewers"]})
-        self.assertNotIn("author", {row["name"] for row in out["reviewers"]})
+        # le contenu du correctif codex survit : sa famille reste globale, donc
+        # interdite à tous les deltas, et aucun relecteur codex n'est désigné.
+        self.assertIn("codex", inputs.global_families)
+        self.assertNotIn("codex", inputs.commit_families[self.frozen])
+        out = self.designation(inputs)
+        self.assertNotIn("cx-reviewer", self.reviewer_names(out))
+        self.assertNotIn("codex",
+                         {row["family"] for row in out["reviewers"]})
 
 
 class CorrectorInDeltaTest(_FamiliesFixture, PgTestCase):
@@ -148,7 +160,6 @@ class CorrectorInDeltaTest(_FamiliesFixture, PgTestCase):
 
     def setUp(self):
         super().setUp()
-        # r2 est désigné relecteur : son commit est une correction de la tête.
         self.db.execute("UPDATE work_items SET reviewers = ARRAY['r2']"
                         " WHERE id = %s", (self.lot,))
         self.repo.write("src/ameesh/mail.py", "lot\nr2 correction\n")
@@ -157,17 +168,19 @@ class CorrectorInDeltaTest(_FamiliesFixture, PgTestCase):
         self.frozen = self.correction
 
     def test_the_corrector_commit_keeps_its_family_in_its_delta(self):
-        _mark, out = self.freeze()
+        mark, out = self.freeze()
         self.assertEqual(out.get("state"), rd.DESIGNATED, out)
-        inputs = self.reread()
+        inputs = self.reread(self.frozen)
         self.assertIsInstance(inputs, act.Inputs, inputs)
         self.assertEqual(inputs.commit_families[self.correction], {"codex"})
-        deltas = self.deltas_of(inputs)
+        deltas = review_deltas.delta_families(
+            list(inputs.commit_families), inputs.commit_families,
+            inputs.global_families)
         index = list(inputs.commit_families).index(self.correction)
         eligible = review_deltas.eligible_families(
-            deltas[index], self.reviewer_families(out))
+            deltas[index], [row["family"] for row in out["reviewers"]])
         self.assertEqual(eligible, ["claude", "deepseek"])
-        self.assertNotIn("r2", {row["name"] for row in out["reviewers"]})
+        self.assertNotIn("r2", self.reviewer_names(out))
 
 
 class MultiFamilyAuthorDeltaTest(_FamiliesFixture, PgTestCase):
@@ -207,34 +220,26 @@ class MultiFamilyAuthorDeltaTest(_FamiliesFixture, PgTestCase):
         self.assertIn("forbidden for every delta: deepseek", text)
 
 
-class HistoricalFamilyOnlyTest(_FamiliesFixture, PgTestCase):
-    """Une famille d'un gel antérieur, réécrite, n'interdit plus rien."""
+class HistoricalReferenceFamilyTest(_FamiliesFixture, PgTestCase):
+    """La famille historique de la référence ne s'attache pas au commit courant."""
 
     def setUp(self):
         super().setUp()
-        # Gel antérieur : multi écrit sous deepseek.
-        self.repo.write("src/ameesh/mail.py", "lot\nmulti ancien deepseek\n")
-        self.old = self.repo.commit("multi: ancien deepseek", agent="multi")
-        self.receipts(actor="multi", harness="deepseek", commits=[self.old])
-        self.frozen = self.old
-        self.freeze()
-        # Tête finale : le contenu est repris sous la signature codex de multi,
-        # le commit deepseek n'est plus dans le delta.
-        tree = self.repo.git("rev-parse", self.old + "^{tree}")
-        self.frozen = self.commit_as("multi", "multi: contenu repris",
-                                     tree=tree, parent=self.base)
-        self.receipts(actor="multi", harness="codex", commits=[self.frozen])
+        self.repo.write("src/ameesh/mail.py", "lot\nauteur deepseek\n")
+        self.first_head = self.repo.commit("author: deepseek", agent="author")
+        self.receipts(commits=[self.first_head])
+        self.turn("author", "deepseek", self.first_head)
+        self.freeze_raw(self.first_head)
+        # Le même agent écrit la nouvelle tête sous une autre famille.
+        self.repo.write("src/ameesh/mail.py",
+                        "lot\nauteur deepseek\nauteur codex\n")
+        self.frozen = self.repo.commit("author: codex", agent="author")
+        self.receipts(actor="author", harness="codex", commits=[self.frozen])
 
     def test_the_historical_family_is_not_attached_to_the_delta_commit(self):
-        mark, out = self.freeze()
-        self.assertEqual(out.get("state"), rd.DESIGNATED, out)
-        inputs = self.reread()
+        inputs = self.reread(self.frozen)
         self.assertIsInstance(inputs, act.Inputs, inputs)
         self.assertEqual(inputs.commit_families[self.frozen], {"codex"})
         self.assertEqual(inputs.global_families, set())
-        deltas = self.deltas_of(inputs)
-        index = list(inputs.commit_families).index(self.frozen)
-        self.assertEqual(
-            review_deltas.eligible_families(
-                deltas[index], ["claude", "codex", "deepseek"]),
-            ["claude", "deepseek"])
+        out = self.designation(inputs)
+        self.assertIn("ds-reviewer", self.reviewer_names(out))

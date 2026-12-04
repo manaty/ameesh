@@ -30,10 +30,10 @@ Inputs, all from machine sources (never a note, an assignment or a name):
   head, whatever its size (#2888): it makes their family an author, and the
   §2 threshold only decides whether the correction should have been pushed at
   all (too big or a design change returns to the author). The authors of the
-  lot's earlier freezes whose content subsists stay authors by name (#2924):
-  an identical-content history rewrite does not make them reviewers of their
-  own work; their family only excludes the delta commits that prove it
-  (#9758).
+  lot's earlier freezes whose content subsists stay authors (#2924): an
+  identical-content history rewrite does not make their family independent.
+  #9758: the reference's historical family does not attach to a current commit
+  that carries its own family (reviewer cx2's finding).
   A commit without a receipt is attributed by its agent committer's session
   family in the turn journal (`review_authors`, #2681): the reference author
   stays the author, a designated reviewer's fix remains their correction and an
@@ -257,10 +257,11 @@ class Inputs:
     #: famille n'exclut un relecteur que du delta qu'elle a écrit, pas des
     #: autres commits de la tête.
     commit_families: dict = field(default_factory=dict)
-    #: #7745 : familles qu'un commit **du delta** prouve sans qu'on puisse le
-    #: rattacher à un commit précis (commit réattribué #7324) ; exclues de tous
-    #: les deltas, elles ne se lavent pas par un découpage de la tête. #9758 :
-    #: la famille d'un gel antérieur réécrit n'y entre pas.
+    #: #7745 : familles qu'aucun commit de la tête ne porte (commit réattribué
+    #: #7324 sans reçu exact, auteur reporté dont le contenu subsiste #2924) ;
+    #: exclues de tous les deltas, elles ne se lavent pas par un découpage de
+    #: la tête. #9758 : la famille historique de la référence ne s'y attache
+    #: pas quand son commit courant porte sa propre famille (avis cx2).
     global_families: set = field(default_factory=set)
     #: #3948 : marques de charge illisibles, lues avec les entrées. La note
     #: est écrite dans la transaction du gel (hors de la lecture préalable),

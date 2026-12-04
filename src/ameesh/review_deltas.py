@@ -12,11 +12,11 @@ Ce module porte la règle unique lue par le gel (`freeze_families.assess`), la
 désignation (`review_designation.select`) et la porte de fusion
 (`merge_queue.review_gate`). Il ne lit ni base ni dépôt : les familles par
 commit viennent de `review_authors.reading` (`commit_families_out`), les
-familles « globales » sont celles qu'un commit **du delta** prouve sans qu'on
-puisse le rattacher à un commit précis (un commit réattribué, #7324) : elles
-restent interdites pour **tous** les deltas. #9758 : la famille d'un auteur
-d'un gel antérieur dont le commit n'est plus dans le delta n'est ni attachée à
-un commit ni globale — elle n'interdit rien (arbitrage mesh-design #243142).
+familles « globales » sont celles qu'aucun commit de la tête ne porte : un
+commit réattribué sans reçu exact (#7324) ou un auteur reporté d'un gel
+antérieur dont le contenu subsiste (#2924). Elles restent interdites pour
+**tous** les deltas. #9758 : la famille **historique de la référence** ne
+s'attache pas au commit courant qui porte sa propre famille (avis cx2).
 
 Aucun nombre n'est en dur : `required` est le compte lu dans la politique
 compilée, les familles sont celles qu'elle déclare.

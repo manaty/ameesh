@@ -1114,10 +1114,10 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       élément porte les familles d'auteur d'un commit contigu (`review_deltas.
       delta_families`). Une famille n'est alors exclue que du delta qu'elle a
       écrit ; `required + 1` familles peuvent couvrir une tête à deux familles
-      d'auteurs. `global_families` (commit réattribué #7324, dont l'identité ne
-      dit pas lequel des commits du delta porte la famille) reste exclue de
-      tous les deltas ; #9758 : la famille d'un auteur de gel antérieur dont le
-      commit n'est plus dans le delta n'y entre pas. Sans `deltas`
+      d'auteurs. `global_families` (commit réattribué #7324 sans reçu exact,
+      auteur reporté dont le contenu subsiste #2924) reste exclue de tous les
+      deltas ; #9758 : la famille historique de la référence ne s'attache pas
+      au commit courant qui porte sa propre famille (avis cx2). Sans `deltas`
       (provenance illisible), la règle historique s'applique : la famille de
       tout auteur de la tête est exclue.
 
