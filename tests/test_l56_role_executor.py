@@ -725,6 +725,20 @@ class RoleExecutorTest(PgTestCase):
             self.db.execute('DROP OWNED BY %s' % q(parent))
             self.db.execute('DROP ROLE %s' % q(parent))
 
+    def test_link_definer_revoke_executor_replay(self):
+        signatures = ('ameesh_roadmap_link_agent_authorized(text,text,text,bigint)',
+                      'ameesh_roadmap_link_lock_project(text,text)')
+        role = db_mod.quote_ident(self.role)
+        for fn in signatures:
+            self.db.execute('GRANT EXECUTE ON FUNCTION %s TO %s' % (fn, role))
+        proc = self.run_script(self.role)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for fn in signatures:
+            self.assertFalse(self.db.query('SELECT has_function_privilege(%s, %s, %s) AS allowed',
+                                           (self.role, fn, 'EXECUTE'))[0]['allowed'])
+            self.assertTrue(self.db.query('SELECT has_function_privilege(current_user, %s, %s) AS allowed',
+                                          (fn, 'EXECUTE'))[0]['allowed'])
+
     def test_release_fence_migration_revokes_creation_time_executor_defaults(self):
         import shutil
         from pathlib import Path

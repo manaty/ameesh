@@ -25,6 +25,14 @@ BEGIN
     IF NOT enrolled THEN
         RAISE EXCEPTION 'bureau grants refused: % is not enrolled in %.limited_logins', r, s;
     END IF;
+    -- Repair direct grants inherited from the function owner's defaults in 0632.
+    FOR item IN SELECT p.oid::regprocedure AS fn FROM pg_proc p
+        WHERE p.oid IN (
+            to_regprocedure(format('%I.ameesh_roadmap_link_agent_authorized(text,text,text,bigint)', s)),
+            to_regprocedure(format('%I.ameesh_roadmap_link_lock_project(text,text)', s)))
+    LOOP
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', item.fn, r);
+    END LOOP;
     -- droits DIRECTS remis à zéro, puis la liste exacte
     EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', s, r);
     EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', s, r);

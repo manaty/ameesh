@@ -139,23 +139,24 @@ from . import test_6881_bureau_role_limite as limited_login_tests
 
 class LimitedLinkPostgresTest(limited_login_tests.BureauRoleLimiteTest):
     def test_bound_limited_agent_cannot_forge_human_or_verify(self):
-        from ameesh import db as db_mod
-        role = db_mod.quote_ident(self.login)
         self.db.execute("INSERT INTO roadmap_projects (id, canon, local_id, revision, definition, active) "
                         "VALUES ('acme/test', 'acme', 'test', 'r', "
                         "'{\"responsible\":\"human:jo\",\"delegates\":{\"links\":[\"agent:bureau\"]}}', true)")
         lot = self.db.query("INSERT INTO work_items(title) VALUES ('gantt') RETURNING id")[0]["id"]
-        self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_agent_authorized(text,text,text,bigint) TO {role}")
-        self.db.execute(f"GRANT EXECUTE ON FUNCTION ameesh_roadmap_link_lock_project(text,text) TO {role}")
-        self.db.execute(f"GRANT SELECT, INSERT ON roadmap_project_link_events TO {role}")
+        # #9768: the limited-login contract itself carries the project and link
+        # reads and the append; no SECURITY DEFINER helper is executable.
+        self.assertEqual(self.db.query(
+            "SELECT p.oid::regprocedure::text AS fn FROM pg_proc p"
+            " JOIN pg_namespace n ON n.oid = p.pronamespace"
+            " WHERE n.nspname = %s AND p.prosecdef"
+            "   AND has_function_privilege(%s, p.oid, 'EXECUTE')",
+            (self.schema, self.login)), [])
         self.refused("UPDATE roadmap_projects SET id='acme/changed' WHERE id='acme/test'")
         template = ("INSERT INTO roadmap_project_link_events "
                     "(project_id,version,request_id,revision,action,relation,lot_id,actor,verification,binding_id,authority_version) "
                     "VALUES ('acme/test',{version},'{request}','r','{action}','contribution',{lot},'{actor}','verified',{binding},1)")
         legacy_template = template.replace(",authority_version)", ")").replace(",{binding},1)", ",{binding})")
         self.refused(legacy_template.format(version=1, request="unbound-legacy", action="attach", actor="bureau", binding=999999, lot=lot))
-        self.refused("SELECT ameesh_roadmap_link_agent_authorized('pg_catalog','acme/test','bureau',1)",
-                     "invalid project link schema")
         self.refused(template.format(version=1, request="unbound", action="attach", actor="bureau", binding=999999, lot=lot))
         with self.assertRaisesRegex(Exception, "authorized bound agent"):
             self.db.execute(template.format(version=1, request="owner-unbound", action="attach", actor="bureau", binding=999999, lot=lot))

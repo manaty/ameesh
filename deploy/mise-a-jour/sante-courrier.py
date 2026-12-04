@@ -16,7 +16,13 @@ Read-only checks, then one real delivery probe:
   recipient; the reason is the missing runner, never a delivery delay. The
   fix named is to start the runner or resume the agent, not to widen the
   bound. A ``blocked`` agent without a live lease and outside a budget pause
-  is named with its error, never silently left out (#2899);
+  is named with its error, never silently left out (#2899). Exception
+  (#9781): when the probed host is proven closed (``draining`` or
+  ``returning``, claims closed), no runner may open a turn for those
+  personas before the return (only the admission probe can); that mail is
+  named in ``sans_executeur_vidange`` — with the agent's own reason kept in
+  ``motif_agent`` — and makes the verdict ``non-concluant``, never a KO
+  that would roll a staging back;
 * human profile without executor (``mode=externe`` human sessions, owner key
   holder: ``key_role=owner`` or ``harness=none``, by construction never run):
   its pending mail is reported in ``canal_humain`` with the human it belongs
@@ -367,6 +373,31 @@ def humain_sans_executeur(row: dict) -> bool:
     return ((row.get("mode") or "execute") != "execute"
             or (row.get("key_role") or "") == "owner"
             or (row.get("harness") or "") == "none")
+
+
+def hote_ferme(db, hote: str) -> dict | None:
+    """La ligne de cycle de vie d'un hote dont les prises sont fermees, sinon None.
+
+    #9781 : sur un hote `draining` ou `returning` aux prises fermees, aucun
+    runner ne peut ouvrir de tour pour ces personas avant le retour (seule
+    la sonde d'admission le peut). Leur courrier actif sans bail attend donc
+    le retour de l'hote par construction : ce n'est pas une chaine de remise
+    en panne, et un staging ne doit pas revenir en arriere pour ce courrier.
+    Le doute (ligne illisible, forme inattendue) ne sert
+    jamais d'excuse : seule une ligne fermee prouvee est rendue ; tout le
+    reste garde le KO strict.
+    """
+    try:
+        row = storage.of(db).host_lifecycle.get(hote)
+    except Exception:  # noqa: BLE001 - le doute garde le verdict strict
+        return None
+    if not isinstance(row, dict) or row.get("host") != hote:
+        return None
+    if row.get("mode") not in ("draining", "returning"):
+        return None
+    if row.get("claims_open") is not False:
+        return None
+    return row
 
 
 def toutes_personas(db, hote: str) -> list[dict]:
@@ -949,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
     # sort en JSON KO, jamais en trace vide (#2190).
     rapport = {"hote": args.hote, "verdict": "ko", "personas": 0,
                "sha": args.sha, "souffrance": [], "sans_executeur": [],
+               "sans_executeur_vidange": [], "ferme": None,
                "sans_executeur_desactive": [],
                "boites_mortes": [], "canal_humain": [],
                "sonde": None, "pourquoi": None, "remplacement": None,
@@ -987,6 +1019,25 @@ def main(argv: list[str] | None = None) -> int:
         tolerees = [r for r in rows if r["name"] in desactivees]
         souffrance = sans_retires(conn, stuck(conn, menables, args.souffrance, now))
         sans = sans_retires(conn, sans_executeur(conn, menables, args.souffrance, now))
+        # #9781 : sur un hote a prises fermees (draining/returning), le
+        # courrier actif sans bail attend le retour par construction ; il ne
+        # prouve pas une chaine de remise en panne. Il est nomme a part et ne
+        # fait pas un KO : sans sonde reelle, le verdict est non concluant.
+        ferme = hote_ferme(conn, args.hote)
+        sans_vidange = []
+        if ferme is not None and sans:
+            sans_vidange, sans = sans, []
+            for constat in sans_vidange:
+                # Le motif propre a l'agent (bloque, sans bail) reste lisible :
+                # l'hote ferme explique l'attente, il ne l'efface pas.
+                constat["motif_agent"] = constat.get("motif")
+                constat["motif"] = (
+                    "hote %s en %s, prises fermees : aucun executeur ne peut "
+                    "servir ce courrier avant le retour"
+                    % (args.hote, ferme.get("mode")))
+        rapport["ferme"] = ({"mode": ferme.get("mode"),
+                             "generation": ferme.get("generation")}
+                            if ferme is not None else None)
         sans_desactive = sans_retires(
             conn, courrier_desactive(conn, tolerees, args.souffrance, now))
         for constat in sans_desactive:
@@ -1032,10 +1083,25 @@ def main(argv: list[str] | None = None) -> int:
             verdict = "ko"
         elif resultat is not None and resultat["delai_s"] is None:
             verdict = "non-concluant"
+        elif sans_vidange and not (resultat is not None
+                                   and resultat.get("delai_s") is not None):
+            # #9781 : le courrier en attente du retour n'est pas une preuve de
+            # panne. Non concluant, jamais un KO ; une remise reelle sur une
+            # persona menee reste une preuve et garde le verdict ok.
+            verdict = "non-concluant"
         elif resultat is None:
             verdict = "sans-sonde"
+        if sans_vidange and verdict == "non-concluant":
+            raison_ferme = (
+                "hote %s en %s, prises fermees : %d courrier(s) actif(s) en "
+                "attente du retour"
+                % (args.hote, (ferme or {}).get("mode") or "?",
+                   len(sans_vidange)))
+            pourquoi = ("%s ; %s" % (pourquoi, raison_ferme)
+                        if pourquoi else raison_ferme)
         rapport.update(verdict=verdict, souffrance=souffrance,
                        sans_executeur=sans,
+                       sans_executeur_vidange=sans_vidange,
                        sans_executeur_desactive=sans_desactive,
                        boites_mortes=mortes,
                        canal_humain=canal, sonde=resultat, pourquoi=pourquoi,
@@ -1071,6 +1137,14 @@ def main(argv: list[str] | None = None) -> int:
                           constat["destinataire"], constat["n"],
                           constat["destinataire"])
                       for constat in rapport["sans_executeur_desactive"])))
+        if rapport.get("sans_executeur_vidange"):
+            print("courrier %s : hote %s a prises fermees, courrier en attente "
+                  "du retour (non concluant, pas un KO) : %s"
+                  % (args.hote, (rapport.get("ferme") or {}).get("mode") or "?",
+                     ", ".join("%s (%d message(s), %ss)"
+                               % (constat["destinataire"], constat["n"],
+                                  constat["plus_ancien_s"])
+                               for constat in rapport["sans_executeur_vidange"])))
         if rapport.get("erreur"):
             print("courrier %s : KO sonde (%s)" % (args.hote, rapport["erreur"]))
         elif resultat is None:
