@@ -42,6 +42,15 @@ rather than block execution; omit already deduplicated/superseded work from
 the runnable graph. Unknown prerequisites and cycles are errors. Use the
 `epic` field for an epic that is not itself a runnable lot.
 
+An `epic` that is an integer lot of the snapshot (or the target of a
+`part_of` link) makes that lot a container (#9790), unless it is completed:
+it takes no slot and its own `estimate_minutes` is ignored (it may be
+omitted); its entry carries `container: true`, its `parts`, and spans from
+its first part's start to its last part's end. Its parts wait for its own
+prerequisites, and lots depending on it wait for its last part. A part
+depending on its container is a cycle. A string `epic` only groups lots. In
+`--project` mode, `part_of` links between lots make the same containers.
+
 The duration multiplier is the median recorded actual/estimated ratio in the
 same type/size cohort, falling back to type then all history. Late estimates
 are excluded. Every result includes the ratio and sample count. With no
