@@ -52,11 +52,18 @@ retention, so purged detail is never recreated.
 ## Collection switch (off until #9801)
 
 Per-person collection is **off** by default (pilot arbitration of 04/12,
-review finding #50756): `human_effort_settings.collection_enabled` is false
-(a missing row counts as false), `collect` then reads no trace and writes
-nothing, and a database trigger refuses any insert or update in
-`human_effort` whatever the writer. The hourly pass still runs the purge.
-Turning the switch on belongs to #9801, once the SQL boundary of these tables
+review finding #50756) and needs **two** switches, both off:
+
+* the host's deployed configuration, `human_effort_collection`
+  (`AMEESH_HUMAN_EFFORT_COLLECTION`), out of reach of the database
+  credentials: flipping the database setting alone never makes the shipped
+  code collect;
+* the database setting `human_effort_settings.collection_enabled` (a missing
+  row counts as false), with a trigger refusing any insert or update in
+  `human_effort` while it is false.
+
+Either one off: `collect` reads no trace and writes nothing. The hourly pass still runs the purge.
+Turning the switches on belongs to #9801, once the SQL boundary of these tables
 is deployed in staging; this lot never turns it on. The profile reports the
 state in `collection.enabled`.
 
@@ -77,7 +84,9 @@ an agent session is refused, and the responsible comes from the canon.
 There is no list of people, no ranking, no comparison: lots and types are
 listed in id/name order. An agent never reads a human's profile.
 
-Limit: like every ameesh table, `human_effort` is readable by any process
+Limit: the runtime role `ameesh` owns every table and applies the
+migrations, so nothing inside the database holds against it (it can also
+read the source traces directly). Like every ameesh table, `human_effort` is readable by any process
 holding the mesh database credentials; the rule above is enforced by the only
 code path that reads it. Separating it at the database level (a dedicated
 role) is a SQL-rights change, out of this lot. Agent profiles (`model/effort`) are not personal data and

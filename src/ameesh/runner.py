@@ -15008,7 +15008,8 @@ class Runner:
             db = self.db
             if getattr(self, "cfg", None) is not None:
                 db = own = db_mod.open_db(self.cfg)
-            done = human_effort.collect(db)
+            done = human_effort.collect(db, host_enabled=bool(getattr(
+                getattr(self, "cfg", None), "human_effort_collection", False)))
             done["purged"] = human_effort.purge(db)["deleted"]
         except (db_mod.DbError, ValueError) as exc:
             message = "human effort not refreshed (%s)" % exc

@@ -126,7 +126,8 @@ def effort(traces: Iterable[dict], *, calendar=None, gap_s: int = GAP_S,
     return {"rows": rows, "bounded": calendar is not None, "skipped": skipped}
 
 
-def collect(db, *, days: Optional[int] = None, calendar=None) -> dict:
+def collect(db, *, host_enabled: bool = False, days: Optional[int] = None,
+            calendar=None) -> dict:
     """Recalcule le détail depuis les traces et le remplace : les `days`
     derniers jours (et aujourd'hui), ou, sans `days`, depuis la veille du
     dernier jour collecté (tout l'historique conservé au premier passage,
@@ -134,12 +135,15 @@ def collect(db, *, days: Optional[int] = None, calendar=None) -> dict:
     précédant le premier jour donnent le contexte d'une séance commencée
     avant minuit.
 
-    Interrupteur éteint (`human_effort_settings`, défaut jusqu'à #9801) :
-    rien n'est lu ni écrit, `enabled` vaut faux."""
+    Deux interrupteurs, éteints par défaut jusqu'à #9801, tous deux requis :
+    celui de l'hôte (`host_enabled`, réglage `human_effort_collection` de la
+    configuration déployée, hors de portée des identifiants de la base) et
+    celui de la base (`human_effort_settings`). L'un éteint : rien n'est lu
+    ni écrit, `enabled` vaut faux."""
     if days is not None and days < 0:
         raise ValueError("collect: days >= 0")
     store = storage.of(db).human_effort
-    if not store.collection_enabled():
+    if not host_enabled or not store.collection_enabled():
         return {"enabled": False, "since_day": None, "written": 0,
                 "bounded": calendar is not None, "skipped": 0}
     read = store.traces(days=None if days is None else int(days), margin_s=GAP_S)
@@ -304,7 +308,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         if args.command == "collect":
-            print(json.dumps(collect(db, days=args.days), sort_keys=True))
+            print(json.dumps(collect(db, host_enabled=cfg.human_effort_collection,
+                                     days=args.days), sort_keys=True))
             return 0
         if args.command == "purge":
             print(json.dumps(purge(db), sort_keys=True))

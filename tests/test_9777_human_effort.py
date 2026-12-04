@@ -116,13 +116,44 @@ class HumanEffortPgTest(PgTestCase):
         with mock.patch.object(type(self.store), "traces",
                                side_effect=AssertionError("traces read")):
             for days in (None, 0, 7):
-                done = he.collect(self.db, days=days)
+                done = he.collect(self.db, host_enabled=True, days=days)
                 self.assertFalse(done["enabled"])
                 self.assertEqual(done["written"], 0)
         self.assertEqual(self.db.query("SELECT count(*) AS n FROM human_effort"),
                          [{"n": 0}])
         self.assertEqual(self.db.query("SELECT count(*) AS n FROM human_effort_state"),
                          [{"n": 0}])
+
+    def test_database_switch_alone_never_collects_without_the_host_flag(self):
+        # B ameesh-dev5/cx2 : la base est inscriptible par le rôle applicatif ;
+        # l'allumer ne suffit pas, le réglage déployé de l'hôte reste requis.
+        self.event(self.acme, ANNA, "20 minutes")
+        with mock.patch.object(type(self.store), "traces",
+                               side_effect=AssertionError("traces read")):
+            done = he.collect(self.db, days=1)  # host_enabled : faux par défaut
+            self.assertFalse(done["enabled"])
+            fake = mock.Mock(dry_run=False, mediated=False, db=self.db,
+                             cfg=mock.Mock(human_effort_collection=False),
+                             _human_effort_at=None, _human_effort_error=None)
+            shared = self.db
+
+            class Unclosed:  # la connexion du banc, que la passe ne ferme pas
+                def __getattr__(self, name):
+                    return getattr(shared, name)
+
+                def close(self):
+                    pass
+
+            with mock.patch.object(runner.db_mod, "open_db", return_value=Unclosed()):
+                ran = runner.Runner.human_effort_once.__wrapped__(fake, now=1000.0)
+            self.assertFalse(ran["enabled"])
+        self.assertEqual(self.db.query("SELECT count(*) AS n FROM human_effort"),
+                         [{"n": 0}])
+
+    def test_host_flag_is_off_by_default_in_the_configuration(self):
+        from ameesh import config as config_mod
+        self.assertFalse(config_mod.Config.__dataclass_fields__[
+            "human_effort_collection"].default)
 
     def test_switch_off_the_database_refuses_any_nominative_write(self):
         self.switch(False)
@@ -176,7 +207,7 @@ class HumanEffortPgTest(PgTestCase):
             "INSERT INTO agent_mailbox (sender, recipient, body, work_item_id, created_at)"
             " VALUES (%s, 'mesh-design', 'ok', %s, now() - interval '5 minutes')",
             (ANNA, str(self.beta)))
-        done = he.collect(self.db, days=1)
+        done = he.collect(self.db, host_enabled=True, days=1)
         self.assertGreaterEqual(done["written"], 2)
         self.assertFalse(done["bounded"])
         rows = self.store.detail(person=ANNA)["rows"]
@@ -188,7 +219,7 @@ class HumanEffortPgTest(PgTestCase):
         self.assertEqual({r["project"] for r in rows}, {"acme", "beta"})
         self.assertEqual(self.store.detail(person="human:?")["rows"], [])
         # idempotent : un recalcul remplace, il n'ajoute pas
-        he.collect(self.db, days=1)
+        he.collect(self.db, host_enabled=True, days=1)
         self.assertEqual(self.store.detail(person=ANNA)["rows"], rows)
 
     def test_collect_reads_human_messages_in_an_agent_session_on_a_lot(self):
@@ -201,7 +232,7 @@ class HumanEffortPgTest(PgTestCase):
                 "INSERT INTO conversation_log (agent, seq, kind, author, text, project,"
                 " created_at) VALUES ('dev1', %s, 'human_message', %s, 'go', 'beta',"
                 " now() - %s::interval)", (seq, ANNA, ago))
-        he.collect(self.db, days=1)
+        he.collect(self.db, host_enabled=True, days=1)
         rows = self.store.detail(person=ANNA)["rows"]
         self.assertEqual([(r["lot"], r["traces"]) for r in rows], [(self.beta, 2)])
         self.assertAlmostEqual(rows[0]["minutes"], 20.0, places=0)
@@ -209,14 +240,14 @@ class HumanEffortPgTest(PgTestCase):
     def test_collect_resumes_from_the_last_collected_day(self):
         # Premier passage : tout l'historique conservé, pas seulement hier.
         self.event(self.acme, ANNA, "40 days")
-        first = he.collect(self.db)
+        first = he.collect(self.db, host_enabled=True)
         self.assertEqual(first["since_day"], self.months_ago(12))
         self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
         # Ensuite : la veille du dernier jour collecté (reprise d'interruption).
         self.db.execute("UPDATE human_effort_state SET collected_through ="
                         " (now() AT TIME ZONE 'UTC')::date - 5")
-        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(0, 6))
-        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(0, 1))
+        self.assertEqual(he.collect(self.db, host_enabled=True)["since_day"], self.months_ago(0, 6))
+        self.assertEqual(he.collect(self.db, host_enabled=True)["since_day"], self.months_ago(0, 1))
         # le détail hors fenêtre n'est pas touché
         self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
 
@@ -228,20 +259,20 @@ class HumanEffortPgTest(PgTestCase):
     def test_short_explicit_window_never_moves_the_cursor_past_a_gap(self):
         # Base neuve : `collect --days 7` ne couvre pas la conservation entière.
         self.event(self.acme, ANNA, "40 days")
-        he.collect(self.db, days=7)
+        he.collect(self.db, host_enabled=True, days=7)
         self.assertIsNone(self.cursor_late())
-        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(12))
+        self.assertEqual(he.collect(self.db, host_enabled=True)["since_day"], self.months_ago(12))
         self.assertEqual(self.cursor_late(), 0)
         self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
 
     def test_resume_after_a_long_interruption_is_not_lost_to_a_short_window(self):
         self.db.execute("INSERT INTO human_effort_state VALUES"
                         " (true, (now() AT TIME ZONE 'UTC')::date - 30)")
-        he.collect(self.db, days=7)  # [J-7, J] : [J-31, J-7) reste à faire
+        he.collect(self.db, host_enabled=True, days=7)  # [J-7, J] : [J-31, J-7) reste à faire
         self.assertEqual(self.cursor_late(), 30)
-        self.assertEqual(he.collect(self.db)["since_day"], self.months_ago(0, 31))
+        self.assertEqual(he.collect(self.db, host_enabled=True)["since_day"], self.months_ago(0, 31))
         self.assertEqual(self.cursor_late(), 0)
-        he.collect(self.db, days=40)  # une fenêtre plus large avance aussi
+        he.collect(self.db, host_enabled=True, days=40)  # une fenêtre plus large avance aussi
         self.assertEqual(self.cursor_late(), 0)
 
     def test_recompute_never_recreates_purged_detail(self):
