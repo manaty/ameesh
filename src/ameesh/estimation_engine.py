@@ -39,11 +39,27 @@ sur les valeurs triées (`index = (n − 1) × q`). Les minutes sont arrondies �
 Aucune valeur n'est inventée : une grandeur absente rend `p50`/`p80` nuls et
 `insufficient: true` avec le chemin de repli complet, jamais une estimation
 tirée d'un groupe vide. Les entrées ne sont pas modifiées.
+
+**Reprise et abandon** (#9772, #7034 §11) : une ligne peut aussi être un lot
+clos sans livraison (`close_reason` : `superseded`, `split` ou `abandoned`).
+Le temps et le coût d'un lot remplacé ou découpé sont rattachés à ses
+remplaçants livrés (`superseded_by`), à parts égales, en suivant les chaînes :
+l'effort et le coût d'un remplaçant incluent ce coût de reprise, et ses
+quantiles avec lui. Un lot abandonné sans suite n'entre dans aucun quantile ;
+il compte dans le taux d'abandon de son profil.
+
+**Lots similaires** (#7034 §3) : les lots livrés du même projet dont le titre
+partage au moins trois mots significatifs ou dont le titre et l'énoncé citent
+le même fichier — le calcul des voisins de `work add`
+(`intake_neighbors`) — sont rendus avec leurs durées réelles, comme signal et
+fondement affiché ; ils ne choisissent pas le groupe.
 """
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+
+from . import intake_neighbors
 
 #: Le schéma du contrat rendu par :meth:`Model.estimate`.
 SCHEMA = "ameesh-estimate/1"
@@ -72,12 +88,27 @@ UNKNOWN = "?"
 _SIZES = {"s": "s", "small": "s", "m": "m", "medium": "m",
           "l": "l", "large": "l"}
 
+#: Nombre maximal de lots similaires rendus par une estimation.
+SIMILAR_MAX = 5
+
+#: Les fins d'un lot clos sans livraison, et leurs alias lisibles.
+_OUTCOMES = {"delivered": "delivered", "livré": "delivered", "livre": "delivered",
+             "superseded": "superseded", "replaced": "superseded",
+             "remplacé": "superseded", "remplace": "superseded",
+             "split": "split", "découpé": "split", "decoupe": "split",
+             "abandoned": "abandoned", "abandonné": "abandoned",
+             "abandonne": "abandoned"}
+
 #: Champ d'observation, unité et précision de chaque grandeur.
 _METRICS = {
     "effort": {"field": "effort_minutes", "unit": "minutes", "digits": 1},
     "delay": {"field": "delay_minutes", "unit": "minutes", "digits": 1},
     "cost": {"field": "cost_usd", "unit": "USD", "digits": 6},
 }
+
+
+#: Les grandeurs qui reçoivent le coût de reprise, et leur part propre.
+_REWORK_FIELDS = {"effort": "effort_own_minutes", "cost": "cost_own_usd"}
 
 
 class EstimationError(ValueError):
@@ -241,7 +272,64 @@ def observation(row) -> dict:
     delivered = _number(_field(row, "delivered_ts"))
     if delivered is not None:
         out["delivered_ts"] = delivered
+    for name in ("title", "body"):
+        text = row.get(name)
+        if isinstance(text, str) and text.strip():
+            out[name] = text
+    out["outcome"] = _outcome(row)
+    successors = _lot_ids(_field(row, "superseded_by", "replaced_by"))
+    if successors:
+        out["superseded_by"] = successors
+        if out["outcome"] == "delivered":
+            out["outcome"] = "superseded"
     return out
+
+
+def _outcome(row: Mapping) -> str:
+    """La fin d'un lot : `delivered` par défaut, sinon `superseded`, `split`
+    ou `abandoned` (`close_reason` de `work close`). Une fin illisible est
+    refusée : la compter comme livrée fausserait les quantiles."""
+    value = _field(row, "close_reason", "outcome")
+    if value is None:
+        return "delivered"
+    outcome = _OUTCOMES.get(_key(value))
+    if outcome is None:
+        raise EstimationError("unknown lot outcome %r (known: delivered, "
+                              "superseded, split, abandoned)" % (value,))
+    return outcome
+
+
+def _lot_ids(value) -> tuple:
+    """Les lots remplaçants : un identifiant, une liste ou `\"12, 13\"`."""
+    if value is None or isinstance(value, bool):
+        return ()
+    if isinstance(value, str):
+        items = [part for part in value.replace(",", " ").replace("#", " ").split()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    else:
+        items = [value]
+    out = []
+    for item in items:
+        if isinstance(item, bool):
+            raise EstimationError("unreadable lot id %r" % (item,))
+        try:
+            ident = int(str(item).strip().lstrip("#"))
+        except ValueError:
+            raise EstimationError("unreadable lot id %r" % (item,)) from None
+        if ident not in out:
+            out.append(ident)
+    return tuple(sorted(out))
+
+
+def _lot_id(value):
+    """Un identifiant de lot entier, ou None (le lien reste impossible)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(str(value).strip().lstrip("#"))
+    except ValueError:
+        return None
 
 
 # --------------------------------------------------------------------------
@@ -289,6 +377,45 @@ def _stage_stats(members, stage: str, *, min_samples: int = 0) -> dict:
             "insufficient": len(values) < int(min_samples)}
 
 
+def _rounded(value, digits: int):
+    if value is None:
+        return None
+    value = round(float(value), int(digits))
+    return 0.0 if value == 0 else value
+
+
+def _pending(origin, amounts: dict, share: float, reason: str,
+             successor=None) -> dict:
+    """Une part de reprise sans remplaçant livré : rendue, jamais perdue."""
+    out = {"lot": origin, "reason": reason, "share": round(share, 6),
+           "effort_minutes": _rounded(None if amounts["effort_minutes"] is None
+                                      else amounts["effort_minutes"] * share, 1),
+           "cost_usd": _rounded(None if amounts["cost_usd"] is None
+                                else amounts["cost_usd"] * share, 6)}
+    if successor is not None:
+        out["successor"] = successor
+    return out
+
+
+def _rework_view(members, metric: str) -> dict:
+    """La part de reprise d'un groupe retenu : combien de lots en portent, et
+    les quantiles sans elle, pour que son effet sur p50/p80 reste lisible."""
+    spec = _METRICS[metric]
+    field, own = spec["field"], _REWORK_FIELDS[metric]
+    values = []
+    lots = 0
+    for member in members:
+        if member.get(field) is None:
+            continue
+        if member.get("rework"):
+            lots += 1
+        values.append(member.get(own, member[field])
+                      if "rework" in member else member[field])
+    return {"lots": lots,
+            "p50_without": quantile(values, 0.5, digits=spec["digits"]),
+            "p80_without": quantile(values, 0.8, digits=spec["digits"])}
+
+
 class Model:
     """Les lots livrés et leurs groupes, prêts à estimer une cible.
 
@@ -305,9 +432,203 @@ class Model:
         if observations is None:
             observations = ()
         self.min_samples = min_samples
-        self.observations = tuple(observation(row) for row in observations)
+        rows = [observation(row) for row in observations]
+        #: les lots livrés : eux seuls portent des quantiles
+        self.observations = tuple(row for row in rows
+                                  if row["outcome"] == "delivered")
+        #: les lots clos sans livraison : remplacés, découpés, abandonnés
+        self.ended = tuple(row for row in rows if row["outcome"] != "delivered")
+        #: les parts de reprise sans remplaçant livré connu
+        self.rework_pending: list = []
+        self._carry_rework(rows)
         #: cache des groupes : dimensions -> {clé -> membres}
         self._buckets: dict = {}
+        #: cache du texte des lots livrés : index -> (mots, chemins)
+        self._texts: dict = {}
+
+    # ------------------------------------------------------------------
+    # reprise (#7034 §11)
+    # ------------------------------------------------------------------
+
+    def _carry_rework(self, rows) -> None:
+        """Rattache l'effort et le coût des lots remplacés ou découpés à leurs
+        remplaçants livrés, à parts égales, en suivant les chaînes.
+
+        Un remplaçant lui-même remplacé transmet la part reçue à ses propres
+        remplaçants ; un cycle, un remplaçant absent des lignes fournies ou
+        abandonné sans suite laissent la part en attente (`rework_pending`),
+        jamais perdue en silence. Le temps propre du remplaçant reste lisible
+        (`effort_own_minutes`, `cost_own_usd`) ; un trou propre reste un trou.
+        """
+        index: dict = {}
+        for row in rows:
+            ident = _lot_id(row.get("lot"))
+            if ident is not None and ident not in index:
+                index[ident] = row
+        carried: dict = {}
+        for row in rows:
+            if row["outcome"] == "delivered":
+                continue
+            successors = row.get("superseded_by") or ()
+            if not successors and row["outcome"] == "abandoned":
+                continue
+            amounts = {"effort_minutes": row.get("effort_minutes"),
+                       "cost_usd": row.get("cost_usd")}
+            origin = _lot_id(row.get("lot"))
+            seen = {origin} if origin is not None else set()
+            self._attach(index, carried, origin, amounts, successors, 1.0, seen)
+        for member in self.observations:
+            share = carried.get(id(member))
+            if share is None:
+                continue
+            member["rework"] = {
+                "lots": sorted(share["lots"]),
+                "effort_minutes": _rounded(share["effort_minutes"], 1),
+                "cost_usd": _rounded(share["cost_usd"], 6)}
+            member["effort_own_minutes"] = member["effort_minutes"]
+            member["cost_own_usd"] = member["cost_usd"]
+            for field in ("effort_minutes", "cost_usd"):
+                if member[field] is not None and share[field] is not None:
+                    member[field] = member[field] + share[field]
+
+    def _attach(self, index, carried, origin, amounts, successors, share,
+                seen) -> None:
+        if not successors:
+            self.rework_pending.append(_pending(origin, amounts, share,
+                                                "no_successor"))
+            return
+        part = share / len(successors)
+        for ident in successors:
+            successor = index.get(ident)
+            if successor is None or ident in seen:
+                self.rework_pending.append(_pending(
+                    origin, amounts, part,
+                    "cycle" if ident in seen else "unknown_successor", ident))
+                continue
+            if successor["outcome"] == "delivered":
+                slot = carried.setdefault(id(successor), {
+                    "lots": set(), "effort_minutes": None, "cost_usd": None})
+                if origin is not None:
+                    slot["lots"].add(origin)
+                for field, value in amounts.items():
+                    if value is not None:
+                        slot[field] = (slot[field] or 0.0) + value * part
+                continue
+            nxt = successor.get("superseded_by") or ()
+            if not nxt:
+                self.rework_pending.append(_pending(
+                    origin, amounts, part, "abandoned_successor", ident))
+                continue
+            self._attach(index, carried, origin, amounts, nxt, part,
+                         seen | {ident})
+
+    # ------------------------------------------------------------------
+    # abandon (#7034 §11)
+    # ------------------------------------------------------------------
+
+    def abandonment(self, profile=None):
+        """Le taux d'abandon d'un profil, ou de tous les profils (liste triée).
+
+        `lots` compte les lots finis du profil (livrés, remplacés, découpés,
+        abandonnés) ; `abandoned` ceux abandonnés sans suite. Un remplacé ou
+        un découpé n'est pas un abandon : son coût est déjà dans ses
+        remplaçants. Un profil inconnu ne forme pas de taux.
+        """
+        counts: dict = {}
+        for row in self.observations + self.ended:
+            key = row.get("profile")
+            if not _known_profile(key):
+                continue
+            slot = counts.setdefault(key, [0, 0])
+            slot[0] += 1
+            if row["outcome"] == "abandoned" and not row.get("superseded_by"):
+                slot[1] += 1
+
+        def entry(key):
+            lots, abandoned = counts.get(key, (0, 0))
+            return {"profile": key, "lots": lots, "abandoned": abandoned,
+                    "rate": round(abandoned / lots, 4) if lots else None,
+                    "insufficient": lots < self.min_samples}
+
+        if profile is None:
+            return [entry(key) for key in sorted(counts)]
+        return entry(profile)
+
+    # ------------------------------------------------------------------
+    # lots similaires (#7034 §3)
+    # ------------------------------------------------------------------
+
+    def _text_of(self, position: int, member: dict) -> tuple:
+        cached = self._texts.get(position)
+        if cached is None:
+            title = member.get("title") or ""
+            full = " ".join((title, member.get("body") or ""))
+            cached = (intake_neighbors.significant_words(full),
+                      intake_neighbors.cited_paths(full))
+            self._texts[position] = cached
+        return cached
+
+    def similar(self, target, *, limit: int = SIMILAR_MAX) -> dict:
+        """Les lots livrés proches de `target` par le texte, avec leurs durées.
+
+        Le critère est celui des voisins de `work add` : au moins trois mots
+        significatifs communs dans le titre, ou un même fichier cité dans le
+        titre ou l'énoncé ; le projet doit être le même quand la cible le
+        connaît. Tri : fichier et titre, puis fichier, puis titre ; ensuite le
+        plus de mots communs (titre et énoncé), puis le lot le plus récent.
+        Les quantiles portent sur tous les lots retenus, la liste sur les
+        `limit` premiers. Signal affiché : le groupe reste celui du repli.
+        """
+        row = _mapping(target, "target")
+        wanted = target_key(row)
+        title = row.get("title") if isinstance(row.get("title"), str) else ""
+        body = row.get("body") if isinstance(row.get("body"), str) else ""
+        mine_full = " ".join((title, body))
+        mine_words = intake_neighbors.significant_words(mine_full)
+        mine_paths = intake_neighbors.cited_paths(mine_full)
+        own = _lot_id(wanted.get("lot"))
+        project = wanted["project"] if _known(wanted["project"]) else None
+        found = []
+        if title.strip() or body.strip():
+            for position, member in enumerate(self.observations):
+                if project is not None and member["project"] != project:
+                    continue
+                ident = _lot_id(member.get("lot"))
+                if own is not None and ident == own:
+                    continue
+                words = intake_neighbors._title_match(title,
+                                                      member.get("title") or "")
+                theirs_words, theirs_paths = self._text_of(position, member)
+                path = intake_neighbors._path_match(mine_paths, theirs_paths)
+                if not words and not path:
+                    continue
+                motifs = []
+                if path:
+                    motifs.append("même fichier %s"
+                                  % (path.get("display") or path["path"]))
+                if words:
+                    motifs.append("titre proche (%s)" % ", ".join(words))
+                common = len(mine_words & theirs_words)
+                rank = 0 if (path and words) else (1 if path else 2)
+                found.append(((rank, -common, -(ident if ident is not None else -1)),
+                              member, motifs, common))
+        found.sort(key=lambda item: item[0])
+        members = [item[1] for item in found]
+        lots = []
+        for _key_, member, motifs, common in found[:max(0, int(limit))]:
+            entry = {"lot": member.get("lot"), "title": member.get("title") or "",
+                     "motifs": motifs, "common_words": common,
+                     "effort_minutes": member["effort_minutes"],
+                     "delay_minutes": member["delay_minutes"],
+                     "cost_usd": member["cost_usd"]}
+            if member.get("rework"):
+                entry["rework"] = dict(member["rework"])
+            lots.append(entry)
+        out = {"matches": len(members), "lots": lots}
+        for metric in _METRICS:
+            stats = _metric_stats(members, metric, min_samples=self.min_samples)
+            out[metric] = stats
+        return out
 
     def __len__(self) -> int:
         return len(self.observations)
@@ -376,15 +697,21 @@ class Model:
                 entry["selected"] = True
                 entry["reason"] = "selected"
                 path.append(entry)
-                return {"unit": spec["unit"], "p50": stats["p50"],
-                        "p80": stats["p80"], "samples": stats["samples"],
-                        "level": entry["level"], "group": group,
-                        "insufficient": False, "fallback": path}
+                out = {"unit": spec["unit"], "p50": stats["p50"],
+                       "p80": stats["p80"], "samples": stats["samples"],
+                       "level": entry["level"], "group": group,
+                       "insufficient": False, "fallback": path}
+                if metric in _REWORK_FIELDS:
+                    out["rework"] = _rework_view(members, metric)
+                return out
             entry["reason"] = "below_min_samples"
             path.append(entry)
-        return {"unit": spec["unit"], "p50": None, "p80": None, "samples": 0,
-                "level": None, "group": None, "insufficient": True,
-                "fallback": path}
+        out = {"unit": spec["unit"], "p50": None, "p80": None, "samples": 0,
+               "level": None, "group": None, "insufficient": True,
+               "fallback": path}
+        if metric in _REWORK_FIELDS:
+            out["rework"] = _rework_view((), metric)
+        return out
 
     def _stages_in(self, target: dict, delay: dict) -> dict:
         """Les étapes du délai, lues dans le groupe retenu pour le délai."""
@@ -412,6 +739,9 @@ class Model:
         for metric in _METRICS:
             out[metric] = self._resolve(wanted, metric)
         out["delay"]["stages"] = self._stages_in(wanted, out["delay"])
+        out["abandonment"] = self.abandonment(wanted["profile"])
+        out["rework_pending"] = len(self.rework_pending)
+        out["similar"] = self.similar(target)
         if now is not None:
             out["generated_ts"] = round(float(now), 3)
         return out
