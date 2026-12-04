@@ -72,10 +72,11 @@ Spec #7034 §8: a person's performance is visible only to that person and to
 the project's responsible; agents' profiles are visible to the whole team.
 The command applies that rule before building the model:
 
-* the requester is the session's agent, or `human:<unix user>` for a human
-  terminal. An agent session is detected including through an agent ancestor,
-  so unsetting `AGENT_MAIL_NAME` does not turn an agent into a human; an
-  unidentified requester authorizes nothing;
+* the requester is `human:<unix user>` for a human terminal, or the owner's
+  verified chat session. An agent session is detected through `AGENT_MAIL_NAME`,
+  the runner lease, a session binding and an agent ancestor: naming a Member in
+  `AGENT_MAIL_NAME` (or carrying an unverified binding) never makes it that
+  human, and an unidentified requester authorizes nothing;
 * the project's responsible is the `responsible` of a WorkPackage of that
   team (else the configured default human, else the only declared human);
 * a human profile outside that circle stays `?` in the corpus and in the

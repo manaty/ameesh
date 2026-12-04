@@ -125,12 +125,14 @@ def assignee_profile(db, cfg, name, *, option: str = "assignee"):
 # --------------------------------------------------------------------------
 
 def requester(cfg, db) -> str:
-    """The identity asking for the estimate: an agent of the session, or
-    `human:<unix user>` for a human terminal.
+    """The identity asking for the estimate: a human terminal, or the owner's
+    verified chat session. An agent session is never a human.
 
-    An agent session never becomes a human here: `agent_session_reason` also
-    sees an agent ancestor, so unsetting the identity is not a way in. An
-    empty string means "no identified requester", and authorizes nothing.
+    `agent_session_reason` includes the runner lease, a session binding and an
+    agent ancestor: an agent that merely sets `AGENT_MAIL_NAME=smichea` is
+    still an agent, and an unverified binding does not make a human. The only
+    human behind an agent-shaped environment is a chat session verified by
+    :func:`decisions.chat_session`; an empty string authorizes nothing.
     """
     from . import decisions
 
@@ -139,15 +141,11 @@ def requester(cfg, db) -> str:
     except Exception:  # noqa: BLE001 — an unreadable session is not a human
         return ""
     if agent:
-        actor, _ = work.resolve_actor(cfg, db)
-        if actor == work.UNKNOWN_ACTOR:
-            return ""
-        # The owner's verified chat session carries the human's name through
-        # the agent channel: a declared Member is that person, not an agent.
         try:
-            return work.known_human(db, actor, cfg) or actor
-        except Exception:  # noqa: BLE001 — an unreadable canon is not a human
-            return actor
+            chat = decisions.chat_session(cfg)
+        except Exception:  # noqa: BLE001 — an unverified chat is not a human
+            return ""
+        return chat.human if chat is not None else ""
     try:
         return decisions.current_human()
     except Exception:  # noqa: BLE001 — no OS user, no human
@@ -258,9 +256,13 @@ def observation(row, measure=None, turns=()) -> dict:
     # §1: the delay runs from the request to the DELIVERY. On a mesh where the
     # merge is the delivery (ameesh staging) there is no later milestone; on
     # Nexlink the `delivered` milestone comes after staging/prod, and the delay
-    # must include it (the engine's `delivered_ts` − `created_ts`).
-    end = delivered if (delivered is not None and finished is not None
-                        and delivered > finished) else finished
+    # must include it (the engine's `delivered_ts` − `created_ts`). A lot
+    # delivered outside the target carries no merge milestone at all: its
+    # delivery is the end.
+    if delivered is not None and (finished is None or delivered > finished):
+        end = delivered
+    else:
+        end = finished
 
     delay = None
     stages: dict = {}
@@ -289,7 +291,7 @@ def observation(row, measure=None, turns=()) -> dict:
            "delay_minutes": delay,
            "cost_usd": cost,
            "stages": stages}
-    if finished is not None:
+    if end is not None:
         out["delivered_ts"] = end
     return out
 

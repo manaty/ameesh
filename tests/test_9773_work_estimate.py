@@ -66,6 +66,15 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(obs["stages"]["delivery"], 0.0)
         self.assertEqual(obs["delivered_ts"], 3600.0)
 
+    def test_a_lot_delivered_without_a_merge_keeps_the_delay(self):
+        row = {"id": 14, "app": "ameesh", "type": "evolution",
+               "change_size": "s", "assignee": "dev-a", "created_ts": 0.0,
+               "merged_ts": None, "delivered_ts": 3600.0}
+        obs = work_estimate.observation(row)
+        self.assertEqual(obs["delay_minutes"], 60.0)
+        self.assertEqual(obs["delivered_ts"], 3600.0)
+        self.assertNotIn("delivery", obs["stages"])  # no merge to subtract
+
     def test_profile_is_the_assignees_first_turn_not_another_agent(self):
         row = {"id": 8, "app": "ameesh", "type": "bug", "change_size": "m",
                "assignee": "dev-b", "created_ts": 0.0, "started_ts": 60.0,
@@ -388,6 +397,18 @@ class EstimateCommandTest(PgTestCase):
             self.db, cfg=self.cfg, seen_by="human:smichea")
         self.assertEqual([o["profile"] for o in shown if o["lot"] == lot["id"]],
                          ["human:smichea"])
+
+    def test_an_agent_cannot_borrow_a_human_name(self):
+        # AGENT_MAIL_NAME=smichea does not make the session the human: the
+        # agent session stays restricted (finding #50770/#50771).
+        proc = self.mesh(
+            "work", "estimate", str(self.target["id"]),
+            "--assignee", "human:smichea", "--json",
+            env=self.env(AGENT_MAIL_NAME="smichea"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        body = json.loads(proc.stdout)
+        self.assertEqual(body["target"]["profile"], "?")
+        self.assertEqual(body["effort"]["level"], "project,type,size")
 
     def test_delay_includes_the_delivery_after_the_merge(self):
         # six lots merged 1 day ago, delivered (staging/prod) 2 h later: the
