@@ -566,8 +566,8 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- The trigger keeps its name so #9762's tests and an operator's diagnosis
--- still find it; it calls the invoker guard, not the former definer helper.
-DROP TRIGGER IF EXISTS roadmap_project_link_insert_guard ON roadmap_project_link_events;
-CREATE TRIGGER roadmap_project_link_insert_guard BEFORE INSERT ON roadmap_project_link_events
-    FOR EACH ROW EXECUTE FUNCTION ameesh_roadmap_link_invoker_guard();
+-- 0637's trigger already calls this function by name. Replacing the function
+-- updates it in place: no trigger is dropped or recreated here, so the
+-- migration stays additive for the code that writes links before #9802.
+-- That old path is unchanged (its proposals carry no milestone) and the
+-- trigger name #9762's tests disable stays the one 0637 created.
