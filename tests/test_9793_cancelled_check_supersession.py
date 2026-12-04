@@ -11,11 +11,14 @@ lisait le rouge périmé et retenait la fusion.
 La règle : un check requis négatif dont l'exécution Actions est
 `completed`/`cancelled` est remplacé par le check run **plus récent** du même
 nom, de la même application et du même workflow, `SUCCESS` sur la même tête —
-et dont l'exécution est `completed`/`success`. Tout le reste garde la porte
-fermée : un vrai rouge de test, un workflow homonyme, une date absente, un
-remplaçant encore en cours, une lecture impossible. Le témoin couvre aussi le
-passage complet de l'auto-merge d'un paquet, la porte lisant parfois un rollup
-de PR en retard de quelques secondes.
+et dont l'exécution est `completed`/`success`. Le remplaçant doit en outre
+être le **dernier** check run pertinent du nom : un rouge ou une attente plus
+récent, même du même workflow, ne se masque pas derrière un vert intermédiaire
+quand le rollup est en retard (B de cx2). Tout le reste garde la porte fermée :
+un vrai rouge de test, un workflow homonyme, une date absente, un remplaçant
+encore en cours, une lecture impossible. Le témoin couvre aussi le passage
+complet de l'auto-merge d'un paquet, la porte lisant parfois un rollup de PR en
+retard de quelques secondes.
 """
 from __future__ import annotations
 
@@ -54,6 +57,38 @@ NEW_CHECK = {
     "details_url": "https://github.com/%s/actions/runs/%d/job/%d"
                    % (SLUG, NEW_RUN, NEW_JOB),
 }
+INTERMEDIATE_RUN = 47344000000
+LATEST_RUN = 47347000000
+INTERMEDIATE_JOB = 145105000000
+LATEST_JOB = 145110000000
+
+
+def check(run, job, conclusion, started, completed, *, status="completed"):
+    """Un check run de la tête, dans la forme REST de `_head_check_runs`."""
+    return {
+        "name": "tests", "id": job, "status": status,
+        "conclusion": conclusion, "head_sha": SHA, "app": {"id": APP},
+        "check_suite": {"id": job},
+        "started_at": started,
+        "completed_at": completed,
+        "details_url": "https://github.com/%s/actions/runs/%d/job/%d"
+                       % (SLUG, run, job),
+    }
+
+
+# Le vert intermédiaire du B de cx2 : postérieur au rouge annulé, mais pas le
+# dernier état du nom sur la tête.
+INTERMEDIATE_CHECK = check(INTERMEDIATE_RUN, INTERMEDIATE_JOB, "success",
+                           "2026-12-04T13:50:00Z", "2026-12-04T13:50:12Z")
+# Le dernier rouge, même workflow : sans la règle du dernier check, il serait
+# masqué par le vert intermédiaire quand le rollup ne montre que le rouge annulé.
+LATEST_RED_CHECK = check(LATEST_RUN, LATEST_JOB, "failure",
+                         "2026-12-04T14:00:00Z", "2026-12-04T14:00:12Z")
+LATEST_GREEN_CHECK = check(LATEST_RUN, LATEST_JOB, "success",
+                           "2026-12-04T14:00:00Z", "2026-12-04T14:00:12Z")
+LATEST_PENDING_CHECK = check(LATEST_RUN, LATEST_JOB, "",
+                             "2026-12-04T14:00:00Z", None,
+                             status="in_progress")
 RUN = {
     OLD_RUN: {"id": OLD_RUN, "status": "completed", "conclusion": "cancelled",
               "head_sha": SHA, "workflow_id": WORKFLOW,
@@ -62,6 +97,12 @@ RUN = {
               "head_sha": SHA, "workflow_id": WORKFLOW,
               "path": ".github/workflows/tests.yml"},
 }
+
+
+def run_proof(run, conclusion, *, status="completed"):
+    return {"id": run, "status": status, "conclusion": conclusion,
+            "head_sha": SHA, "workflow_id": WORKFLOW,
+            "path": ".github/workflows/tests.yml"}
 
 
 def rollup(check, *, suite=None):
@@ -187,6 +228,52 @@ class CancelledCheckSupersessionTest(unittest.TestCase):
         runs = dict(RUN)
         runs[NEW_RUN] = dict(RUN[NEW_RUN], conclusion="failure")
         self.assertEqual(_gate([rollup(OLD_CHECK)], HeadGh(runs=runs))[0],
+                         ["tests (FAILURE)"])
+
+    def test_a_latest_red_masks_an_intermediate_green(self):
+        # B de cx2 : le rollup en retard ne montre que le rouge annulé ; la
+        # provenance porte l'ancien rouge, un vert intermédiaire et le dernier
+        # rouge du même workflow. Le vert intermédiaire ne doit pas ouvrir la
+        # porte à la place du dernier état.
+        runs = {OLD_RUN: run_proof(OLD_RUN, "cancelled"),
+                INTERMEDIATE_RUN: run_proof(INTERMEDIATE_RUN, "success"),
+                LATEST_RUN: run_proof(LATEST_RUN, "failure")}
+        gh = HeadGh(check_runs=[OLD_CHECK, INTERMEDIATE_CHECK, LATEST_RED_CHECK],
+                    runs=runs)
+        self.assertEqual(_gate([rollup(OLD_CHECK)], gh)[0],
+                         ["tests (FAILURE)"])
+
+    def test_a_latest_pending_check_masks_an_intermediate_green(self):
+        runs = {OLD_RUN: run_proof(OLD_RUN, "cancelled"),
+                INTERMEDIATE_RUN: run_proof(INTERMEDIATE_RUN, "success"),
+                LATEST_RUN: run_proof(LATEST_RUN, "", status="in_progress")}
+        gh = HeadGh(check_runs=[OLD_CHECK, INTERMEDIATE_CHECK,
+                                LATEST_PENDING_CHECK], runs=runs)
+        self.assertEqual(_gate([rollup(OLD_CHECK)], gh)[0],
+                         ["tests (FAILURE)"])
+
+    def test_the_latest_green_is_the_replacement(self):
+        # Le dernier état vert, lui, remplace bien l'ancien rouge annulé.
+        runs = {OLD_RUN: run_proof(OLD_RUN, "cancelled"),
+                INTERMEDIATE_RUN: run_proof(INTERMEDIATE_RUN, "success"),
+                LATEST_RUN: run_proof(LATEST_RUN, "success")}
+        gh = HeadGh(check_runs=[OLD_CHECK, INTERMEDIATE_CHECK,
+                                LATEST_GREEN_CHECK], runs=runs)
+        self.assertEqual(_gate([rollup(OLD_CHECK)], gh), ([], []))
+
+    def test_a_later_green_of_another_app_does_not_mask_a_latest_red(self):
+        # Sans app imposée, le dernier check pertinent se lit toutes
+        # applications confondues : un vert d'une autre source ne masque pas un
+        # rouge plus récent du nom.
+        other = dict(LATEST_PENDING_CHECK, app={"id": 999},
+                     conclusion="failure", status="completed",
+                     completed_at="2026-12-04T14:10:00Z")
+        runs = {OLD_RUN: run_proof(OLD_RUN, "cancelled"),
+                INTERMEDIATE_RUN: run_proof(INTERMEDIATE_RUN, "success"),
+                LATEST_RUN: run_proof(LATEST_RUN, "success")}
+        gh = HeadGh(check_runs=[OLD_CHECK, INTERMEDIATE_CHECK,
+                                LATEST_GREEN_CHECK, other], runs=runs)
+        self.assertEqual(_gate([rollup(OLD_CHECK)], gh)[0],
                          ["tests (FAILURE)"])
 
     def test_an_unreadable_head_keeps_the_gate_closed(self):

@@ -1331,7 +1331,9 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
     est écarté quand un check run plus récent du même nom, de la même
     application et du même workflow est vert sur la même tête
     (`_supersede_cancelled_checks`) : un re-run remplace un run annulé, et le
-    rollup de la PR peut être en retard de quelques secondes. Sans preuve
+    rollup de la PR peut être en retard de quelques secondes. Le vert doit être
+    le dernier check pertinent du nom : un rouge ou une attente plus récent,
+    même du même workflow, garde la porte fermée (B de cx2). Sans preuve
     d'annulation, rien n'est remplacé."""
     from . import radar
     rollup = radar.latest_rollup(rollup)
@@ -1398,7 +1400,7 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
             # récent ne retient pas la fusion.
             superseded = _supersede_cancelled_checks(
                 name, entries, provenance, slug=slug, gh=gh, head=head,
-                cache=supersede_cache)
+                cache=supersede_cache, app=None)
             if superseded is not None:
                 entries = superseded
             classify(name, entries)
@@ -1411,7 +1413,7 @@ def _required_gate(required, rollup, provenance=None, *, strict: bool = False,
                                         head=head, target=target)
         superseded = _supersede_cancelled_checks(
             name, runs, provenance, slug=slug, gh=gh, head=head,
-            cache=supersede_cache)
+            cache=supersede_cache, app=app_id)
         if superseded is not None:
             runs = superseded
         if not runs:
@@ -1839,6 +1841,28 @@ def _check_run_newer(new, old) -> bool:
     return False
 
 
+def _latest_check_run(candidate, runs, name: str, app: int | None) -> bool:
+    """#9793 (B de cx2) : `candidate` est-il le dernier check run pertinent du
+    nom sur la tête ?
+
+    `runs` porte les check runs frais de la tête. `app` borne le périmètre :
+    une application imposée, ou None pour toutes (un requis sans app imposée
+    compte toutes les sources). Tout autre run du même nom dans ce périmètre
+    doit être **prouvé antérieur** au candidat ; un run plus récent — rouge,
+    en attente, d'un autre workflow — le masque, et une comparaison
+    indécidable garde la porte fermée."""
+    for run in runs or ():
+        if not isinstance(run, dict) or run is candidate \
+                or run.get("name") != name:
+            continue
+        if app is not None and run.get("app_id") != app:
+            continue
+        if _check_run_newer(run, candidate) \
+                or not _check_run_newer(candidate, run):
+            return False
+    return True
+
+
 def _actions_run_proof(slug: str, run: int, *, gh, cache: dict | None = None):
     """#9793 : l'état d'une exécution Actions — `{status, conclusion,
     head_sha, workflow_id, path}` — ou None (lecture impossible).
@@ -1873,7 +1897,8 @@ def _actions_run_proof(slug: str, run: int, *, gh, cache: dict | None = None):
 
 
 def _supersede_cancelled_checks(name: str, entries, provenance, *, slug: str | None,
-                                gh, head: str, cache: dict | None = None):
+                                gh, head: str, cache: dict | None = None,
+                                app: int | None = None):
     """#9793 : écarter un check requis **négatif** dont l'exécution Actions a
     été **annulée**, quand un check run plus récent du même nom, de la même
     application et du même workflow est `SUCCESS` sur la même tête.
@@ -1890,7 +1915,13 @@ def _supersede_cancelled_checks(name: str, entries, provenance, *, slug: str | N
     ou identifiant), de la même application et du même workflow (identité ou
     chemin), et son exécution `completed`/`success`. Une lecture impossible,
     deux workflows homonymes, un rouge d'un vrai test ou une date absente ne
-    remplacent rien. Sans check négatif ou sans lecteur, la fonction rend None.
+    remplacent rien.
+
+    #9793 (B de cx2) : le remplaçant doit être le **dernier** check run
+    pertinent du nom — un rouge ou une attente plus récent, même du même
+    workflow, ne se masque pas derrière un vert intermédiaire quand le rollup
+    est en retard. `app` borne ce dernier contrôle : l'application imposée du
+    requis, ou None (toutes applications, un nom sans app imposée).
 
     La lecture des check runs de la tête n'est faite qu'après avoir prouvé
     qu'un négatif vient d'une exécution annulée : un vrai rouge ne paie qu'une
@@ -1949,6 +1980,12 @@ def _supersede_cancelled_checks(name: str, entries, provenance, *, slug: str | N
                                              or run.get("started_at")) or 0.0,
                                     _check_run_id(run) or 0), reverse=True)
         for candidate in newer:
+            # #9793 (B de cx2) : un vert intermédiaire ne remplace pas le rouge
+            # annulé si un check plus récent du même nom — rouge, en attente ou
+            # d'un autre workflow — existe sur la tête : la porte doit lire le
+            # dernier état pertinent, pas le premier vert venu.
+            if not _latest_check_run(candidate, fresh, name, app):
+                continue
             candidate_run = radar.actions_run_id(slug, candidate)
             if candidate_run is None:
                 continue
