@@ -647,9 +647,10 @@ class Model:
         self._buckets[dims] = buckets
         return buckets
 
-    def _members(self, target: dict, dims) -> list:
+    def _members(self, target: dict, dims, window=None) -> list:
         dims = _dims(dims)
-        return self._bucket(dims).get(tuple(target[dim] for dim in dims), [])
+        members = self._bucket(dims).get(tuple(target[dim] for dim in dims), [])
+        return members if window is None else _within(members, window)
 
     def table(self, level) -> list:
         """Tous les groupes d'un niveau, triés, avec leurs effectifs.
@@ -675,7 +676,7 @@ class Model:
             rows.append(row)
         return rows
 
-    def _resolve(self, target: dict, metric: str) -> dict:
+    def _resolve(self, target: dict, metric: str, window=None) -> dict:
         """Le premier groupe du repli qui porte assez de valeurs pour `metric`."""
         spec = _METRICS[metric]
         path = []
@@ -689,7 +690,7 @@ class Model:
                 entry["missing"] = missing
                 path.append(entry)
                 continue
-            members = self._members(target, dims)
+            members = self._members(target, dims, window)
             stats = _metric_stats(members, metric,
                                   min_samples=self.min_samples)
             entry["samples"] = stats["samples"]
@@ -713,38 +714,59 @@ class Model:
             out["rework"] = _rework_view((), metric)
         return out
 
-    def _stages_in(self, target: dict, delay: dict) -> dict:
+    def _stages_in(self, target: dict, delay: dict, window=None) -> dict:
         """Les étapes du délai, lues dans le groupe retenu pour le délai."""
         if delay.get("insufficient") or not delay.get("level"):
             return {stage: {"p50": None, "p80": None, "samples": 0,
                             "insufficient": True}
                     for stage in STAGES}
-        members = self._members(target, _dims(delay["level"]))
+        members = self._members(target, _dims(delay["level"]), window)
         return {stage: _stage_stats(members, stage,
                                     min_samples=self.min_samples)
                 for stage in STAGES}
 
-    def estimate(self, target, *, now=None) -> dict:
+    def estimate(self, target, *, now=None, delivered_since=None,
+                 delivered_before=None) -> dict:
         """L'estimation `ameesh-estimate/1` d'une cible.
 
         `now` n'est écrit que s'il est fourni : sans lui, le résultat ne
         dépend d'aucune horloge. Chaque grandeur porte son groupe, son
         effectif et son chemin de repli ; le délai porte en plus ses étapes,
         lues dans le même groupe que son total.
+
+        `delivered_since`/`delivered_before` (#9776, le rejeu à l'aveugle) :
+        les groupes et les étapes ne retiennent que les lots livrés dans
+        `[since, before[` ; un lot sans `delivered_ts` en sort. Un seul modèle
+        rejoue ainsi chaque lot comme l'aurait estimé le moteur à sa création,
+        sans le reconstruire. Les lots similaires, le taux d'abandon et la
+        reprise ne sont pas bornés : ils ne fixent aucun quantile.
         """
+        window = None
+        if delivered_since is not None or delivered_before is not None:
+            window = (None if delivered_since is None else float(delivered_since),
+                      None if delivered_before is None else float(delivered_before))
         wanted = target_key(target)
         out = {"schema": SCHEMA, "target": wanted,
                "min_samples": self.min_samples,
                "observations": len(self.observations)}
         for metric in _METRICS:
-            out[metric] = self._resolve(wanted, metric)
-        out["delay"]["stages"] = self._stages_in(wanted, out["delay"])
+            out[metric] = self._resolve(wanted, metric, window)
+        out["delay"]["stages"] = self._stages_in(wanted, out["delay"], window)
         out["abandonment"] = self.abandonment(wanted["profile"])
         out["rework_pending"] = len(self.rework_pending)
         out["similar"] = self.similar(target)
         if now is not None:
             out["generated_ts"] = round(float(now), 3)
         return out
+
+
+def _within(members, window) -> list:
+    """Les membres livrés dans `[since, before[` (bornes None : ouvertes)."""
+    since, before = window
+    return [member for member in members
+            if member.get("delivered_ts") is not None
+            and (since is None or member["delivered_ts"] >= since)
+            and (before is None or member["delivered_ts"] < before)]
 
 
 def build(observations=(), *, min_samples: int = MIN_SAMPLES) -> Model:

@@ -261,7 +261,13 @@ def add_parsers(work_sub, func) -> None:
                             "the v1 groups plus effort, delay and cost p50/p80 by type and "
                             "by executor profile, #9774), which work add and work show read; "
                             "clears estimate_bias; the auditor (or a human) only, and a table "
-                            "identical to the one in force is not republished (#3501, #3502)")
+                            "identical to the one in force is not republished (#3501, #3502); "
+                            "carries the bias report (engine.replay, #9776)")
+    p_est.add_argument("--bias", action="store_true",
+                       help="bias report of the estimation engine (#9776): the lots delivered "
+                            "in the last 30 days replayed blind (engine fed only with the lots "
+                            "delivered before each one), p80 coverage and median error against "
+                            "the hand estimates; schema ameesh-estimate-replay/1 with --json")
     p_est.add_argument("--actor", default="", help="who publishes (--publish)")
     p_est.add_argument("--mesh", default=None, metavar="NAME",
                        help="name of the publishing mesh, written in the table "
@@ -340,11 +346,26 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
                 print("error: --publish covers all projects (without --app)",
                       file=sys.stderr)
                 return 2
+            if args.bias:
+                print("error: --bias is a reading; the published table already carries "
+                      "it (engine.replay)", file=sys.stderr)
+                return 2
             row = estimates.publish(db, actor=args.actor, mesh_name=args.mesh)
             if args.json:
                 print(json.dumps(row, ensure_ascii=False, indent=2))
             else:
                 print(estimates.format_published(row))
+            return 0
+        if args.bias:
+            import time
+            from . import estimate_replay
+            if args.app:
+                print("error: --bias covers the whole mesh (without --app)",
+                      file=sys.stderr)
+                return 2
+            report = estimate_replay.report(db, now=time.time())
+            print(json.dumps(report, ensure_ascii=False, indent=2) if args.json
+                  else estimate_replay.format_report(report))
             return 0
         report = estimates.report(db, app=args.app)
         if args.json:
