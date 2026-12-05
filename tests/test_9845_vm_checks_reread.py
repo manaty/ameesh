@@ -128,13 +128,36 @@ class OverlayAlertTest(unittest.TestCase):
             for h in ('ameesh-agents-1', 'ameesh-agents-2')])
         self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
 
-    def test_meme_seconde_nouvelle_attestation_puis_relecture_efface(self):
-        # The other order: a read taken against that new run, in the same
-        # second, is a fresh read of it and clears the alert.
+    def test_meme_seconde_que_l_attestation_la_relecture_ne_compte_pas(self):
+        # A read in the run's own second is ignored (conservative): it cannot
+        # be ordered against another run of the same commit and second.
         rows = [attestation(5, self.rows[0]['data']['controles_vm'],
                             date='2026-12-05T13:00:00Z')]
         found = staging_watch.vm_checks_findings(rows, [
             reread(h, 'ok', date='2026-12-05T13:00:00Z',
+                   bound='2026-12-05T13:00:00Z')
+            for h in ('ameesh-agents-1', 'ameesh-agents-2')])
+        self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
+
+    def test_deux_attestations_meme_seconde_relecture_liee_a_la_premiere(self):
+        # #9845 B (impl-11): run A at 13:00:00, ok read bound to A at
+        # 13:00:00, then stale run B of the same commit at 13:00:00: B keeps
+        # its alert (same sha and date, the binding cannot tell A from B).
+        ctrl = self.rows[0]['data']['controles_vm']
+        rows = [attestation(5, ctrl, date='2026-12-05T13:00:00Z'),
+                attestation(6, ctrl, date='2026-12-05T13:00:00Z')]
+        found = staging_watch.vm_checks_findings(rows, [
+            reread(h, 'ok', date='2026-12-05T13:00:00Z',
+                   bound='2026-12-05T13:00:00Z')
+            for h in ('ameesh-agents-1', 'ameesh-agents-2')])
+        self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
+
+    def test_relecture_posterieure_a_la_seconde_du_run_efface(self):
+        # A read one second later was taken after every run of 13:00:00.
+        rows = [attestation(5, self.rows[0]['data']['controles_vm'],
+                            date='2026-12-05T13:00:00Z')]
+        found = staging_watch.vm_checks_findings(rows, [
+            reread(h, 'ok', date='2026-12-05T13:00:01Z',
                    bound='2026-12-05T13:00:00Z')
             for h in ('ameesh-agents-1', 'ameesh-agents-2')])
         self.assertEqual(found, [])

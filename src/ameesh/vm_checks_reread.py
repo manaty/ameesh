@@ -17,11 +17,12 @@ the attestation's `controles_vm`, for the alert and for the activation view:
 - only a read of the attested commit counts, never another one (a read can
   neither lower nor raise the deployed commit);
 - a read counts only for the very attestation it was taken against: it
-  records that attestation's date (`attestation`) and must match it exactly.
-  Dates are rounded to the second, so comparing them cannot order a read and
-  a new attestation of the same second; the binding does.  A later staging
-  run, even within the same second, is never cleared by an earlier read, and
-  the newest read of each host bound to it wins;
+  records that attestation's date (`attestation`) and must match it exactly,
+  so a later staging run is never cleared by an earlier read;
+- dates are rounded to the second and two runs of the same commit in the same
+  second cannot be told apart: a read counts only if it is strictly later
+  than the run (a read in the run's own second is ignored, never trusted);
+  the newest read of each host bound to the run wins;
 - an inconclusive read changes nothing: the alert is never cleared without a
   fresh conclusive read; a host still behind stays in the alert.
 """
@@ -152,6 +153,13 @@ def overlay(controles, sha, since, rereads) -> dict | None:
         # undated attestation, or a read without its binding, proves nothing.
         bound = stamp(data.get("attestation"))
         if since is None or bound is None or bound != since:
+            continue
+        # #9845 B (impl-11): two runs of the same commit in the same second
+        # share sha and date, so the binding alone cannot tell them apart.
+        # Only a read strictly later than the run counts: it was taken after
+        # every run of that second, whichever it was bound to.  A read in the
+        # very second of the run proves nothing; a new read is needed.
+        if at <= since:
             continue
         # stored() is newest first: on a tie, the first read seen is the newest.
         if hote not in latest or at > latest[hote][0]:
