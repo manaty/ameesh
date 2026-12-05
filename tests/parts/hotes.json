@@ -1,0 +1,18 @@
+{
+ "_generated": "2026-12-05T15:59:50Z",
+ "_source": "#9847 : vitesse relative des hôtes de CI, médiane du rapport durée de part / estimation statique sur 10 runs de paquet (47531249713, 47523062656, 47515656202, 47508827880, 47500303933, 47461757747, 47451394977, 47429367764, 47391464957, 47406242118), 2026-12-05 ; ameesh-ci-3 normalisé à 1,0 (mesuré ~1,8x plus rapide), ameesh-ci-1 et ameesh-ci-2 à 0,54 et 0,56.",
+ "hosts": {
+  "ameesh-ci-1": {
+   "runners": 8,
+   "speed": 0.54
+  },
+  "ameesh-ci-2": {
+   "runners": 8,
+   "speed": 0.56
+  },
+  "ameesh-ci-3": {
+   "runners": 8,
+   "speed": 1.0
+  }
+ }
+}

@@ -1780,13 +1780,20 @@ def psql_full_target_s() -> float:
 #: dans le pool prioritaire). Variable absente ou illisible : parts égales,
 #: sans étiquette, comme avant.
 HOSTS_VAR = "AMEESH_CI_HOSTS"
+#: #9847 — le fichier de vitesses livré avec le dépôt : sans variable de
+#: dépôt, le routage s'active sur ces mesures (paquet, release, main
+#: prioritaire) ; la variable `AMEESH_CI_HOSTS` le remplace quand elle est
+#: posée (réglage sans PR, retour arrière immédiat).
+HOSTS_FILE = REPO / "tests" / "parts" / "hotes.json"
 _HOST_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
-def host_slots(raw: str | None) -> tuple[list[tuple[str, float]], str]:
+def host_slots(raw: str | None,
+               name: str = HOSTS_VAR) -> tuple[list[tuple[str, float]], str]:
     """#8549 — les places de runner `(étiquette, vitesse)`, les plus rapides
     d'abord, lues de `AMEESH_CI_HOSTS` ; `[]` et la raison si la valeur est
-    illisible (vide : `[]` sans raison)."""
+    illisible (vide : `[]` sans raison). `name` nomme la source dans la
+    raison (la variable, ou le fichier livré #9847)."""
     raw = (raw or "").strip()
     if not raw:
         return [], ""
@@ -1806,8 +1813,27 @@ def host_slots(raw: str | None) -> tuple[list[tuple[str, float]], str]:
                 raise ValueError(f"host {label!r}: {spec!r}")
             slots += [(label, float(speed))] * runners
     except ValueError as exc:
-        return [], f"{HOSTS_VAR} unreadable ({exc}): equal parts, no host label"
+        return [], f"{name} unreadable ({exc}): equal parts, no host label"
     return sorted(slots, key=lambda s: (-s[1], s[0])), ""
+
+
+def hosts_from_file(path: str | os.PathLike) -> tuple[str, str]:
+    """#9847 — la spec d'hôtes du fichier livré (`{"hosts": {...}}`).
+
+    Rend `(json des hôtes, raison)` : le JSON vide et la raison quand le
+    fichier est illisible ou n'a pas d'objet `hosts` ; `("", "")` quand il
+    est absent (pas de routage, comme avant). Le fichier ne remplace jamais
+    la variable `AMEESH_CI_HOSTS`, seulement son absence."""
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except OSError:
+        return "", ""
+    except ValueError as exc:
+        return "", f"{pathlib.Path(path).name} unreadable ({exc}): equal parts, no host label"
+    spec = data.get("hosts") if isinstance(data, dict) else None
+    if not isinstance(spec, dict) or not spec:
+        return "", f"{pathlib.Path(path).name}: no hosts object: equal parts, no host label"
+    return json.dumps(spec), ""
 
 
 def deal_slots(slots: list[tuple[str, float]],
@@ -2139,7 +2165,8 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
               mode: str = "auto", psql_full: bool = False,
               reuse: bool = False, reuse_detail: str = "",
               contract_policy="configured", project: str = "ameesh",
-              hosts: str = "") -> dict:
+              hosts: str = "", hosts_file: str | os.PathLike | None = None,
+              priority: bool | None = None) -> dict:
     """The plan of one run; `mode` says which CI this is (canon §3).
 
     `auto` (default): inferred from the event, as before — a pull request
@@ -2360,18 +2387,35 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: main, nocturne), parts égales sans étiquette.
     dealt: dict[str, list[tuple[str, float]]] = {}
     slots, routing_why = host_slots(hosts)
+    source = "variable" if (hosts or "").strip() else ""
+    if not source and hosts_file is not None:
+        spec, file_why = hosts_from_file(hosts_file)
+        if spec:
+            slots, routing_why = host_slots(spec, name=pathlib.Path(hosts_file).name)
+            source = "file"
+        elif file_why:
+            routing_why = file_why
+    prio = (os.environ.get("AMEESH_CI_PRIO", "").strip().lower() == "on"
+            if priority is None else bool(priority))
     branches = (_branch(ref), base_ref or "", head_ref or "")
+    #: #9847 — la poussée sur main qui refait la suite complète (arbre non
+    #: qualifié) prend le pool prioritaire de 24 runners, comme un paquet :
+    #: sans cela, 24 parts attendent sur les 21 runners généraux et le mur
+    #: dépasse 30 min. Le routage ne s'active que si `AMEESH_CI_PRIO` est on,
+    #: puisque l'étiquette d'hôte n'est lue que dans ce pool.
+    prio_main = prio and event == "push" and _branch(ref) == "main"
     if slots and not lot and chosen_set is None and not psql_full and pending:
         counts = {d: n for d, (_, n, _) in pending.items()}
-        if not any(b.startswith(RELEASE_PREFIXES) for b in branches):
-            routing_why = "not a package or release run: equal parts, no host label"
+        if not any(b.startswith(RELEASE_PREFIXES) for b in branches) and not prio_main:
+            routing_why = ("not a package, release or priority main push: "
+                           "equal parts, no host label")
         elif len(slots) < sum(counts.values()):
             routing_why = (f"{HOSTS_VAR}: {len(slots)} runner(s) for "
                            f"{sum(counts.values())} parts: equal parts, no host label")
         else:
             dealt = deal_slots(slots, counts)
     if slots or routing_why:
-        plan["routing"] = {"routed": bool(dealt), "why": routing_why}
+        plan["routing"] = {"routed": bool(dealt), "why": routing_why, "source": source}
     for driver, (selected, n, weighed) in pending.items():
         plan["parts"][driver] = split(selected, driver, n, card, classes,
                                       weighed=weighed, slots=dealt.get(driver))
@@ -2613,10 +2657,11 @@ def summary(plan: dict) -> str:
                          "the whole suite under psql runs at night (psql-nocturne.yml)")
     routing = plan.get("routing")
     if routing and routing.get("routed"):
+        source = routing.get("source") or "?"
         for driver, ps in sorted(plan["parts"].items()):
             per_host = collections.Counter(p["host"] for p in ps if p.get("host"))
             if per_host:
-                lines.append(f"* host routing (#8549), {driver}: " + ", ".join(
+                lines.append(f"* host routing (#8549, {source}), {driver}: " + ", ".join(
                     f"`{h}` ×{k}" for h, k in sorted(per_host.items()))
                     + f"; heaviest ~{max(p['estimate_s'] / p['speed'] for p in ps):.0f}"
                     " s of tests at host speed")
@@ -2803,6 +2848,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="#8549: runner hosts, JSON {label: {runners, speed}} "
                         "(default: $AMEESH_CI_HOSTS); a package or release run "
                         "weighs its parts by host speed and labels them")
+    p.add_argument("--hosts-file", default=str(HOSTS_FILE),
+                   help="#9847: committed host speeds ({hosts: {...}}), read "
+                        "when $AMEESH_CI_HOSTS is empty (default: tests/parts/hotes.json)")
     p.add_argument("--github-output", help="appends the job outputs to this file")
     p.add_argument("--summary", help="appends the Markdown summary to this file")
     p.add_argument("--annotations", action="store_true",
@@ -2854,7 +2902,8 @@ def main(argv: list[str] | None = None) -> int:
                              base_ref=args.base_ref, head_ref=args.head_ref,
                              mode=args.mode, psql_full=psql_full,
                              reuse=reuse, reuse_detail=args.reuse_detail,
-                             project=args.project, hosts=args.hosts)
+                             project=args.project, hosts=args.hosts,
+                             hosts_file=args.hosts_file)
         except Exception as exc:  # planning must never block the suite
             print(f"plan: {type(exc).__name__}: {exc}; fallback plan", file=sys.stderr)
             plan = fallback_plan(args.event, f"{type(exc).__name__}: {exc}",

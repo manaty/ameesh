@@ -59,6 +59,11 @@ def run_class(run: dict, prio_prs: frozenset[int] = frozenset()) -> str:
     if event in ("push", "workflow_dispatch", "workflow_call") \
             and branch.startswith(PRIO_BRANCHES):
         return "prio"
+    #: #9847 : une poussée sur main qui refait la suite complète prend le
+    #: pool prioritaire (24 runners) comme un paquet ; un lancement à la main
+    #: sur main reste ordinaire.
+    if event == "push" and branch == "main":
+        return "prio"
     if event == "pull_request":
         if branch.startswith(PRIO_BRANCHES):
             return "prio"
