@@ -5947,6 +5947,7 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
                                          match[3].lower(), old_id))
         carried: dict[str, dict] = {}
         cited: dict[str, str] = {}
+        previously_proven: set[tuple[str, str]] = set()
         for record in str(text).split("\x1e"):
             fields = record.strip("\n").split("\x1f", 5)
             if len(fields) != 6:
@@ -5984,8 +5985,9 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
                         "name": name, "family": "", "families": [],
                         "rewritten": old_fix, "cited": citing, "freeze": old_id}
             for token in tokens:
-                if token.lower() not in matched:
-                    cited.setdefault(token.lower(), citing)
+                cited.setdefault(token.lower(), citing)
+                if token.lower() in matched:
+                    previously_proven.add((token.lower(), citing))
         if not cited:
             return carried
         check()
@@ -6025,6 +6027,8 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
             full = (_read_local_commit(repo, token) if present is None
                     else present.get(token))
             if not full:
+                if (token, citing) in previously_proven and token not in non_commits:
+                    continue  # la désignation antérieure atteste cet objet absent
                 # #7618 : un objet explicitement non commit ne prouve aucun
                 # correctif. Toute citation absente reste à résoudre, même
                 # numérique : un abrégé Git peut ne contenir que des chiffres.

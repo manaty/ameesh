@@ -743,6 +743,23 @@ class CitedRewrittenCorrectorTest(_Fixture, PgTestCase):
         self.assertIn("r2", names)
         self.assertNotIn("cx3", names)
 
+    def test_previous_mark_preserves_full_proof_for_present_carried_commit(self):
+        from ameesh import review_designation_activation as activation
+
+        fix, head = self._rewrite()
+        self._freeze_fix(fix)
+        previous = self._milestone("frozen", head)
+        mark = (1, "designation", {
+            "freeze": previous,
+            "why": "(rewritten correction: cx3 %s cited by %s)" %
+                   (fix[:12], head[:12]),
+        }, 0)
+        with mock.patch.object(activation, "_marks", return_value=[mark]):
+            authors, correctors, out = self._select(head, fetch=False)
+        self.assertEqual([row["name"] for row in authors], ["author"])
+        self.assertIn("cx3", [row["name"] for row in correctors])
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
+
     def test_a_frozen_correction_with_an_exact_receipt_leaves_the_authors(self):
         # #8244 : le correctif de cx3 a un reçu exact (#4457) **et** a été gelé
         # comme tête (#8224). La ligne du reçu exact n'a pas `cited` ; la
