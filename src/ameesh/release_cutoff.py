@@ -4097,7 +4097,7 @@ def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: 
     """
     fetch(project.repo, project.remote, project.target)
     ref = "%s/%s" % (project.remote, project.target)
-    merge = last_packet_merge(project.repo, ref)
+    merge = last_packet_merge(project.repo, ref, _merge_patterns(project))
     if merge is None:
         return {"result": "not-due", "trigger": "packet-merge",
                 "reason": "no packet merge on %s" % project.target}
@@ -4235,8 +4235,10 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
                 "project": project.name, "cutoff_at": at, "label": label,
                 "target_head": plan.head, "selected_head": packet_head,
                 "completed_at": time.time()}
+    # review #51223 B3: without any green ancestor the base is the head
+    # itself; the head's own proof (or its packet's tree) is what is checked
     if packet_trigger(rules) and not force and not plan.kept_active \
-            and plan.base != plan.head:
+            and (plan.base != plan.head or not plan.green):
         return packet_head_wait(cfg, db, project, head=plan.head, reading=plan.ci,
                                 at=at, label=label, state=state, state_slot=state_slot,
                                 started=started, canon_commit=plan.canon_commit,

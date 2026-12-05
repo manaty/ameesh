@@ -814,16 +814,29 @@ def _release_tick(cfg, args, declared) -> int:
                 print("%s: %s%s" % (name, report.get("result"),
                                     " (%s)" % report.get("version")
                                     if report.get("version") else ""))
-            if report.get("result") not in ("released", "reconciled", "nothing-new",
-                                            "already-recorded", "not-due", "missed",
-                                            "kept-active", "waiting-ci", "waiting-staging",
-                                            "empty", "skipped", "waiting-attestation",
-                                            "held-attestation", "staging-unattested",
-                                            "waiting-quota"):
+            if not tick_ok(report):
                 status = 1
         return status
     finally:
         db.close()
+
+
+#: results of a tick that are not failures (exit 0)
+TICK_OK = ("released", "reconciled", "nothing-new", "already-recorded", "not-due",
+           "missed", "kept-active", "waiting-ci", "waiting-staging", "empty", "skipped",
+           "waiting-attestation", "held-attestation", "staging-unattested",
+           "waiting-quota")
+#: #9861 (review #51223 B2): the waits of `release.trigger: packet-merge`;
+#: each is read again at the next tick, already said once when it alerts
+PACKET_WAITS = ("debounce", "waiting-packet", "already-released", "refused-red",
+                "refused-push", "head-moved")
+
+
+def tick_ok(report: dict) -> bool:
+    """A tick report the timer must not count as a failure."""
+    result = report.get("result")
+    return result in TICK_OK or (report.get("trigger") == "packet-merge"
+                                 and result in PACKET_WAITS)
 
 
 def _stable(cfg, args) -> int:

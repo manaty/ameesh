@@ -481,7 +481,10 @@ def tree_proof_text(sha, proof):
             % (sha[:12], proof["head"][:12], runs or "no run on the head"))
 
 
-def snapshot(project):
+def snapshot(project, *, fallback=True):
+    """`(head, base, main, reading, proof)` of develop. `fallback=False`
+    (#9861, review #51223: `packet-merge`): no release of an older green
+    commit, `base` is None unless the head is green itself or by its tree."""
     fetch(project)
     fetch(project, "main")
     head = rc.commit_of(project.repo, "%s/develop" % project.remote)
@@ -492,7 +495,12 @@ def snapshot(project):
         base = head
     else:
         proof = tree_green(project, head, reading)
-        base = head if proof is not None else rc.last_green(project.repo, head, project)
+        if proof is not None:
+            base = head
+        elif not fallback:
+            return head, None, main, reading, proof
+        else:
+            base = rc.last_green(project.repo, head, project)
     if base is None:
         raise rc.ReleaseError("Nexlink develop has no green first-parent commit")
     return head, base, main, reading, proof
@@ -2140,7 +2148,7 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
                 debounce = float(getattr(rules, "release_debounce_seconds", 0) or 0)
                 return {"trigger": "packet-merge", "result": "debounce",
                         "cutoff_at": at, "label": label, "resume_at": at + debounce}
-        head, base, main, reading, proof = snapshot(project)
+        head, base, main, reading, proof = snapshot(project, fallback=not packet)
         if packet and base != head:
             return rc.packet_head_wait(cfg, db, project, head=head, reading=reading,
                                        at=at, label=label, state=state, state_slot=slot,

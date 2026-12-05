@@ -184,6 +184,22 @@ class PacketMergeReleaseTest(ReleaseFixtureMixin, unittest.TestCase):
         released = self.run_tick(_paris(10, 30))
         self.assertEqual(released["result"], "released", released)
 
+    def test_a_red_head_without_any_green_ancestor_keeps_the_slot(self):
+        # review #51223 B3: no green ancestor, base = head; still a wait
+        red = {"green": False, "negative": ["tests (unit)"]}
+        with mock.patch.object(release_cutoff, "last_green", return_value=None), \
+                mock.patch.object(release_cutoff, "ci_reading", return_value=red), \
+                mock.patch.object(release_cutoff, "tree_green", return_value=None):
+            report = release_cutoff.execute(self.cfg, None, self.project,
+                                            now=_paris(10, 6))
+        self.assertEqual(report["result"], "refused-red", report)
+        self.assertEqual(self.remote_head(), self.head)
+        self.assertNotIn("last_cutoff",
+                         release_cutoff.load_state(self.cfg)["projects"]["ameesh"])
+        released = self.run_tick(_paris(10, 30))
+        self.assertEqual(released["result"], "released", released)
+        self.assertEqual(released["label"], "paquet #100")
+
     def test_a_running_head_ci_waits(self):
         running = {"green": False, "pending": ["tests (unit)"]}
         report = self.run_tick(_paris(10, 6), reading=running, green=self.base_sha)
@@ -304,6 +320,21 @@ class PacketMergeReleaseTest(ReleaseFixtureMixin, unittest.TestCase):
                          (_paris(10), "paquet #100"))
 
 
+class TickExitTest(unittest.TestCase):
+
+    def test_packet_waits_are_not_failures(self):
+        # review #51223 B2: the timer must not mark the unit failed
+        from ameesh import release
+        for result in ("debounce", "waiting-packet", "already-released", "refused-red",
+                       "refused-push", "head-moved", "waiting-ci", "released"):
+            with self.subTest(result=result):
+                self.assertTrue(release.tick_ok({"trigger": "packet-merge",
+                                                 "result": result}))
+        # a cutoff's refused push stays a failure
+        self.assertFalse(release.tick_ok({"result": "refused-push"}))
+        self.assertFalse(release.tick_ok({"result": "refused-no-green"}))
+
+
 class NexlinkPacketCutTest(unittest.TestCase):
     """Review #51223: the Nexlink model cuts under the develop lease, and only
     a develop head green itself; `snapshot`'s `last_green` fallback is never
@@ -369,6 +400,24 @@ class NexlinkPacketCutTest(unittest.TestCase):
         snap.assert_not_called()
         self.merge.assert_not_called()
         self.assertNotIn("last_cutoff", self.slot())
+
+    def test_a_red_develop_without_any_green_waits(self):
+        # review #51223 B3: `snapshot` no longer falls back nor raises
+        report, snap = self.tick("b" * 40, None, {"green": False, "negative": ["x"]})
+        self.assertEqual(report["result"], "refused-red", report)
+        self.assertEqual(snap.call_args.kwargs, {"fallback": False})
+        self.assertNotIn("last_cutoff", self.slot())
+
+    def test_snapshot_without_fallback_never_reads_an_older_green(self):
+        with mock.patch.object(self.nx, "fetch"), \
+                mock.patch.object(release_cutoff, "commit_of", side_effect=["h", "m"]), \
+                mock.patch.object(release_cutoff, "ci_reading", return_value={}), \
+                mock.patch.object(release_cutoff, "commit_is_green", return_value=False), \
+                mock.patch.object(self.nx, "tree_green", return_value=None), \
+                mock.patch.object(release_cutoff, "last_green") as older:
+            self.assertEqual(self.nx.snapshot(self.project, fallback=False),
+                             ("h", None, "m", {}, None))
+        older.assert_not_called()
 
     def test_a_green_develop_is_cut_under_the_lease(self):
         order = []
