@@ -14,9 +14,10 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 import unittest
 
-from ameesh import capacity_plan as plan, storage, work, work_subjects
+from ameesh import capacity_plan as plan, estimates, storage, work, work_subjects
 from ameesh import work_dependencies as dependencies
 from tests.support import PgTestCase, scaled
 
@@ -213,6 +214,86 @@ class UniqueRefLookupTest(PgTestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout)
         proc = self.mesh("work", "show", str(a["id"]), "--json")
         self.assertEqual(json.loads(proc.stdout)["id"], a["id"])
+
+
+class ImaRoundTripTest(PgTestCase):
+    """#9798 : l'aller-retour d'IMA chaîne les quatre gestes (Fini quand de
+    manaty/ameesh#7044) : epic GitHub → phases ordonnées, lot conteneur,
+    dépendances lues en masse, lien inter-projets par unique-ref ; rejoué,
+    il ne crée rien."""
+    HOME, OTHER = "t9798", "t9798-autre"
+
+    def setUp(self):
+        self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
+        self.db.execute("TRUNCATE work_subjects RESTART IDENTITY")
+
+    def mirror(self):
+        """Une passe du miroir : ce qu'IMA écrit depuis l'epic GitHub."""
+        created = []
+        for slug, order in (("phase-2", 2), ("phase-1", 1)):
+            _, new = work_subjects.add(self.db, slug, slug.title(), project=self.HOME,
+                                       order=order, actor="ima")
+            created.append(new)
+        ids = {}
+        for key, app, phase, minutes in (("epic", self.HOME, "phase-1", "10h"),
+                                         ("part-a", self.HOME, "phase-1", "1h"),
+                                         ("part-b", self.HOME, "phase-1", "1h"),
+                                         ("suite", self.HOME, "phase-2", "1h"),
+                                         ("amont", self.OTHER, None, "1h")):
+            ref = "ima:gh#%s" % key
+            existing = work.existing_by_unique_ref(self.db, ref)
+            row = existing or work.add(self.db, title=key, app=app, unique_ref=ref,
+                                       footprint=["src/%s" % key])
+            created.append(existing is None)
+            ids[key] = row["id"]
+            if existing is None:
+                estimates.set_estimate(self.db, row["id"], minutes, actor="ima")
+                if phase:
+                    work_subjects.attach(self.db, row["id"], phase, actor="ima")
+        # le prérequis inter-projets se résout par sa clé, pas par un numéro
+        found = work.by_unique_refs(self.db, ["ima:gh#amont"])
+        self.assertEqual([(r["id"], r["project"]) for r in found["lots"]],
+                         [(ids["amont"], self.OTHER)])
+        edges = dependencies.bulk(self.db, ids=sorted(ids.values()))
+        known = {(row["id"], e["blocker_id"]) for row in edges["lots"]
+                 for e in row["dependencies"]}
+        for key in ("part-a", "part-b"):  # un lien rejoué n'est pas recréé
+            created.append(dependencies.add_link(self.db, ids[key], ids["epic"],
+                                                 "part_of", actor="ima"))
+        # un prérequis rejoué sur un lot fermé serait refusé : le miroir lit
+        # d'abord toutes les arêtes, satisfaites comprises
+        for lot_, blocker in ((ids["suite"], ids["epic"]), (ids["part-a"], ids["amont"])):
+            if (lot_, blocker) not in known:
+                created.append(dependencies.add(self.db, lot_, blocker, actor="ima"))
+        return ids, created, edges
+
+    def test_round_trip_then_replay(self):
+        ids, created, _ = self.mirror()
+        self.assertTrue(all(created), created)
+        # l'amont livré : l'arête reste lue (satisfaite), le miroir ne la renvoie pas
+        work.close(self.db, ids["amont"], abandoned=True)
+        again, created, edges = self.mirror()
+        self.assertEqual(again, ids)
+        self.assertFalse(any(created), created)
+        deps = {row["id"]: [(e["blocker_id"], e["blocking"]) for e in row["dependencies"]]
+                for row in edges["lots"]}
+        self.assertEqual(deps[ids["part-a"]], [(ids["amont"], False)])
+        self.assertEqual(deps[ids["suite"]], [(ids["epic"], True)])
+        # phases dans l'ordre du jalon GitHub
+        self.assertEqual([s["slug"] for s in work_subjects.list_subjects(self.db, project=self.HOME)],
+                         ["phase-1", "phase-2"])
+        # prévision lue en base : l'epic est un conteneur, sa charge plate ignorée
+        now = time.time() + 60
+        out = plan.forecast(plan.project_snapshot(
+            self.db, self.HOME, {"now": now, "hosts": [{"name": "worker", "slots": 2}]}))
+        entries = {r["id"]: r for r in out["lots"]}
+        epic = entries[ids["epic"]]
+        self.assertTrue(epic["container"])
+        self.assertEqual(epic["parts"], sorted([ids["part-a"], ids["part-b"]]))
+        self.assertIsNone(epic["host"])
+        self.assertGreaterEqual(entries[ids["suite"]]["start_ts"], epic["end_ts"])
+        # deux parts d'une heure en parallèle puis la suite : deux heures, pas douze
+        self.assertEqual(out["end_ts"] - out["now"], 2 * 3600)
 
 
 if __name__ == "__main__":

@@ -286,6 +286,15 @@ FERMEES = {
     "attach_grant_events": {"id", "at", "outcome", "code", "reason", "human", "agent",
                             "host", "tenant", "device_key", "attach_id", "nonce", "exp",
                             "checked_by"},
+    # #9777 (0641): human effort per person is private (the person and the
+    # project's responsible only, through `ameesh effort profile`); the
+    # anonymous aggregate and the collection marker are not supervision
+    # material either: closed to both roles, no GRANT added.
+    "human_effort": {"person", "work_item_id", "day", "project", "team", "lot_type",
+                     "minutes", "traces", "bounded", "computed_at"},
+    "human_effort_aggregates": {"team", "lot_type", "month", "minutes", "entries"},
+    "human_effort_state": {"singleton", "collected_through"},
+    "human_effort_settings": {"singleton", "collection_enabled", "changed_at"},
     # #373 (L85) : rôles des agents dans la vue d'ensemble — fermés tant que le
     # contrat des rôles superviseur ne les accorde pas (paquet horaire du 15/10)
     "agent_mesh_overview": {"roles", "aliases"},  # #423 : 0418 avant 0428 sur un schéma neuf
@@ -536,7 +545,9 @@ HORS_CONTRAT = {
     "pre_act_audit_runs": {"repo", "run_id", "attempt", "workflow", "pregeste_id", "reason"},
     # #9657 (0625) : décisions et preuves de livraison conservées pour les clients du projet.
     "roadmap_project_events": {"project_id", "version", "decision_id", "at", "decision",
-                               "before_value", "after_value"},
+                               "before_value", "after_value",
+                               # #9802 (0642) : liaison L41 d'une décision déléguée.
+                               "binding_id"},
     # #7565 (0583): narrow bureau catch-up views, closed to both supervisor
     # roles. Decision proofs include signature material; no GRANT added.
     "ameesh_staging_attestations": {"id", "type", "object", "project", "data",
@@ -552,6 +563,9 @@ HORS_CONTRAT = {
     "roadmap_project_link_events": {
         "project_id", "version", "request_id", "revision", "action", "relation",
         "lot_id", "package_id", "package_canon", "actor", "verification", "binding_id", "authority_version",
+        # #9802 (0642) : jalon d'un rattachement, lu par le portefeuille, fermé
+        # au rôle superviseur comme le reste de la table.
+        "milestone",
         "signed_decision", "signed_by", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",

@@ -180,6 +180,11 @@ class RedemarrageServeurDrainTest(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.home), BASCULE_ENV=str(self.config),
                         FAKE_STATE=str(self.state),
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
+        # #9804 : sous charge, les 24 relectures de la fenêtre de bail (24 × 5 s
+        # en production, #502) d'un registre volontairement vide dépassaient le
+        # délai de 120 s du banc. Comme test_503 (#5734), le banc ramène la
+        # fenêtre à un essai : ce module ne teste pas la reprise du bail.
+        self.env.update(BAIL_ESSAIS='1', BAIL_ECART='0')
 
     def run_vm(self, action='redemarrer'):
         return subprocess.run(['bash', str(SCRIPT), action], env=self.env,

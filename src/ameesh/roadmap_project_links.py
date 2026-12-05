@@ -2,7 +2,7 @@
 """Explicit project links to execution lots and canonical WorkPackages."""
 from __future__ import annotations
 
-from . import agent_names, roadmap_signed
+from . import agent_names, roadmap_project_lifecycle as lifecycle, roadmap_signed
 from .storage.postgres import roadmap_project_links as store
 
 
@@ -44,7 +44,7 @@ def open_canon(current, attached):
 
 def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
                 expected_revision, expected_version, request_id, binding_id=None,
-                signed_decision=None):
+                signed_decision=None, milestone=None):
     """Record one change and return its receipt. Retries return the original receipt.
 
     The caller supplies the bound actor, current canon revision and link_version
@@ -66,6 +66,15 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         raise LinkError("expected a nonnegative integer link version")
     if (signed_decision is not None) != (action == "verify"):
         raise LinkError("a signed decision is required to verify, and only to verify")
+    if milestone is not None:
+        if (not isinstance(milestone, str) or not milestone.strip()
+                or "\x00" in milestone):
+            raise LinkError("milestone must be a nonempty string")
+        milestone = milestone.strip()
+        if len(milestone) > 200:
+            raise LinkError("milestone ID is too long")
+        if action != "attach":
+            raise LinkError("only an attachment names a milestone")
     lot_id = package_id = None
     if target_kind == "lot":
         target_id = lot_id = _lot_id(target_id)
@@ -86,7 +95,8 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             if (not _same_agent(tx, receipt["actor"], actor)
                     or command != tuple(receipt[k] for k in ("revision", "version", "action",
                                                              "relation", "target_kind", "target_id",
-                                                             "signed_decision"))):
+                                                             "signed_decision"))
+                    or (action == "attach" and receipt.get("milestone") != milestone)):
                 raise LinkError("request ID already used for a different change")
             return receipt
         if not project["active"] or project["revision"] != expected_revision:
@@ -109,6 +119,10 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             raise LinkError("project link requires an active L41 session binding")
         if store.version(tx, project_id) != expected_version:
             raise LinkError("project links changed since the last read")
+        if action == "attach" and milestone is not None:
+            known = {item["id"] for item in lifecycle.read(tx, project_id)["milestones"]}
+            if milestone not in known:
+                raise LinkError("unknown project milestone %s" % milestone)
         targets = store.target(tx, target_kind, target_id)
         if not targets or (action == "attach" and not targets[0]["present"]):
             raise LinkError("target unavailable")
@@ -139,17 +153,23 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
                     raise LinkError(str(exc)) from exc
             if action == "detach" and not human and previous_state and previous_state["verification"] == "verified":
                 raise LinkError("agent cannot detach a verified link")
+        effective_milestone = None
+        if action == "attach":
+            effective_milestone = milestone
+        elif action == "verify" and previous_state:
+            effective_milestone = previous_state.get("milestone")
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor,
                             "verified" if human or action == "verify" else "proposed", binding_id,
-                            signed_decision)
+                            signed_decision, effective_milestone)
 
 
 def _path(row):
     is_package = row["package_id"] is not None
     return {"target_kind": "package" if is_package else "lot",
             "target_id": row["package_id"] if is_package else row["direct_id"],
-            "relation": row["relation"], "packages": row["path"], "verification": row["verification"]}
+            "relation": row["relation"], "packages": row["path"],
+            "verification": row["verification"], "milestone": row.get("milestone")}
 
 
 def project_work(db, project_id):
@@ -168,15 +188,23 @@ def project_work(db, project_id):
             continue
         path = _path(row)
         if not path["packages"]:
-            link = {key: path[key] for key in ("target_kind", "target_id", "relation", "verification")}
+            link = {key: path[key] for key in ("target_kind", "target_id", "relation", "verification",
+                                               "milestone")}
             if row["package_kind"]:
                 link["package_kind"] = row["package_kind"]
             links.append(link)
         lot = row["lot_id"]
         if lot is not None:
             lots = groups[row["relation"]]
-            item = lots.setdefault(lot, {"id": lot, "title": row["title"], "state": row["state"], "paths": []})
+            item = lots.setdefault(lot, {"id": lot, "title": row["title"], "state": row["state"],
+                                         "paths": [], "milestones": []})
             item["paths"].append(path)
+            if path["milestone"] is not None and path["milestone"] not in item["milestones"]:
+                item["milestones"].append(path["milestone"])
+    for role in ("contribution", "prerequisite"):
+        for item in groups[role].values():
+            milestones = item["milestones"]
+            item["milestone"] = milestones[0] if len(milestones) == 1 else None
     return {"link_version": rows[0]["version"], "links": links,
             "lots": list(groups["contribution"].values()),
             "prerequisites": list(groups["prerequisite"].values())}

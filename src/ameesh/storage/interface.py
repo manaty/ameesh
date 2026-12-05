@@ -58,6 +58,7 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
    pending_spend   put set_model set_resident_usage get clear
                    (Postgres optional: put_get clear_if)
    turn_costs      last_reading insert spent ledger correct last_before first_after
+                   work_item_of_turn work_item_lines last_profile
    mailbox         send unread unread_active unread_priority unread_probe unread_urgent get
                    mark_delivered reserve deliver release unread_counts history
                    pending_recipients pending_recipients_sorted unread_total
@@ -76,7 +77,7 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
                    mark_delegate_turn due_delegations resolve_delegation
                    overdue_delegations returned_delegations follow_up_watch backlog_add
                    backlog_basket_add backlog auto_takes_since unassigned_lots issue_feed set_issue_ref set_estimate
-                   estimates mark_started estimate_history
+                   estimates mark_started estimate_history measures
                    (Postgres optional: issue_refs)
    packages       all get upsert retire lock_sync
    actions         get recent attempts events log_event last_event_note
@@ -174,6 +175,7 @@ from ameesh import work_lifecycle as lifecycle
 from .attach_grants import AttachGrants
 from .conversations import Conversations
 from .conversation_moves import ConversationMoves
+from .human_effort import HumanEffort
 from .external_executors import SYSTEM_PREFIX, ExternalExecutors
 from .provenance import Provenance
 from .work_dependencies import WorkDependencies
@@ -1097,6 +1099,23 @@ class TurnCosts(Domain):
         reçu d'un autre lot. Aucune ligne, identifiant vide, ou plusieurs lots
         distincts pour le même tour : None — un doute, jamais une attribution
         devinée."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def work_item_lines(self, work_item_ids: Sequence[int]) -> list[dict]:
+        """#9773 : les lignes du grand livre attribuées à ces lots, pour le
+        corpus du moteur d'estimation : `{id, work_item_id, agent, harness,
+        model, effort, usd, void_reason, at_ts}` (`at_ts` = `started_at`, sinon
+        l'écriture de la ligne), dans l'ordre du début. Lecture seule, bornée
+        par la liste ; liste vide sans identifiant."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def last_profile(self, agent: str) -> dict | None:
+        """#9773 : le profil du dernier tour non écarté de `agent` qui porte un
+        modèle ou un effort : `{model, effort, recorded_ts}`, ou None. Lecture
+        seule ; sert à compléter le couple courant du registre quand un des
+        deux manque, jamais à reconstituer un tour ancien."""
         raise NotImplementedError
 
     @abc.abstractmethod
@@ -2864,7 +2883,8 @@ class WorkItems(Domain):
     def estimate_history(self, *, app: str | None, limit: int) -> list[dict]:
         """L157 : les lots livrés, les plus récents d'abord, avec début mesuré,
         fusion, estimation en vigueur au début (`late` si posée après),
-        auteur, source et nombre d'estimations."""
+        auteur, source et nombre d'estimations ; `title`/`body` pour les lots
+        similaires (#9772)."""
 
     @abc.abstractmethod
     def publish_reference(self, body: dict, *, actor: str) -> dict:
@@ -2900,6 +2920,13 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def measure(self, item_id: int) -> dict | None:
         """L157c: the measure of a lot (phases, diff), or None."""
+
+    @abc.abstractmethod
+    def measures(self, item_ids: Sequence[int]) -> list[dict]:
+        """#9773 : les mesures de ces lots en une lecture (mêmes colonnes que
+        `measure`), pour le corpus du moteur d'estimation. Les lots sans mesure
+        sont absents ; liste vide sans identifiant."""
+        raise NotImplementedError
 
     @abc.abstractmethod
     def turn_spans(self, item_id: int) -> list[dict]:
@@ -7887,6 +7914,7 @@ class Storage(abc.ABC):
     work_footprints: WorkFootprints
     provenance: Provenance
     attach_grants: AttachGrants
+    human_effort: HumanEffort
     migration_reservations: MigrationReservations
     lot_sessions: LotSessions
     packages: WorkPackages

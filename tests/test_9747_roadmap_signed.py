@@ -183,6 +183,36 @@ class SignedLinkTest(_Signed):
                                     signed_decision=self.signed(scope))
         self.assertEqual((receipt["action"], receipt["verification"]), ("verify", "verified"))
 
+    def test_signed_verification_covers_the_phase(self):
+        from ameesh import roadmap_project_lifecycle as lifecycle
+        lifecycle.apply(self.db, PROJECT, actor="human:alex", revision=REV,
+                        expected_version=0, decision_id="phase", operation="milestone",
+                        data={"id": "phase-1", "title": "Phase 1", "kind": "phase"},
+                        source={"kind": "decision", "ref": "plan"})
+        lot = self.db.query("INSERT INTO work_items (title) VALUES ('phase lot') RETURNING id")[0]["id"]
+        self.db.execute("ALTER TABLE roadmap_project_link_events DISABLE TRIGGER roadmap_project_link_insert_guard")
+        try:
+            self.db.execute(
+                "INSERT INTO roadmap_project_link_events (project_id,version,request_id,revision,action,"
+                "relation,lot_id,actor,verification,binding_id,authority_version,milestone) "
+                "VALUES (%s,1,'phase-proposal',%s,'attach','contribution',%s,"
+                "'p9654-alpha','proposed',1,1,'phase-1')",
+                (PROJECT, REV, lot))
+        finally:
+            self.db.execute("ALTER TABLE roadmap_project_link_events ENABLE TRIGGER roadmap_project_link_insert_guard")
+        proposal = link_store.latest_state(self.db, PROJECT, "contribution", lot, None, None)
+        self.assertEqual(proposal["milestone"], "phase-1")
+        self.assertTrue(roadmap_signed.link_content(PROJECT, proposal).endswith("|phase-1"))
+        scope = roadmap_signed.link_scope(PROJECT, proposal)
+        # A signature for the same proposal without its phase does not verify it.
+        wrong = self.signed(roadmap_signed.link_scope(
+            PROJECT, dict(proposal, milestone=None)))
+        with self.assertRaisesRegex(links.LinkError, "does not approve"):
+            self.verify(lot, wrong, request="wrong-phase")
+        receipt = self.verify(lot, self.signed(scope))
+        self.assertEqual((receipt["verification"], receipt["milestone"]),
+                         ("verified", "phase-1"))
+
     def test_human_attachment_unchanged(self):
         lot = self.db.query("INSERT INTO work_items (title) VALUES ('direct') RETURNING id")[0]["id"]
         receipt = links.change_link(self.db, PROJECT, target_kind="lot", target_id=lot,

@@ -12,8 +12,9 @@ observations passed to it, opens no file, socket or database, writes nothing,
 and reads no clock. Callers gather delivered lots and pass them in; the engine
 never queries a backend.
 
-Out of scope here (later lots): the `work estimate` command (#9773), the
-published reference table v2 (#9774), automatic estimation on `work add`
+Out of scope here (later lots): the command itself (#9773; its data adapter and
+text output are described in [estimation-command.md](estimation-command.md)),
+the published reference table v2 (#9774), automatic estimation on `work add`
 (#9775), human effort from traces (#9777), and the daily bias report (#9776).
 Lot #9771 fixed the input facts, the grouping/fallback rules and the output
 contract those lots consume; lot #9772 added similar lots, the rework cost and
@@ -295,7 +296,8 @@ body, `matches` is 0.
 A `human:<id>` profile makes an observation and an estimate person-identifiable.
 The engine is an internal calculation; it does not enforce visibility or
 retention. The calling layer must apply the visibility rules (the person and
-the project owner only) and the 12-month sliding retention decided by the owner;
+the project owner only) and the 12-month sliding retention decided by the owner
+(both implemented for human effort in [human-effort.md](human-effort.md), #9777);
 agent profiles remain visible to the whole team. The engine never ranks people
 and exposes no name beyond the profile key it was given.
 
