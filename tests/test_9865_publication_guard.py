@@ -292,6 +292,14 @@ class ChokePointTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             real, record = _fake_gh(d)
             shim = github_identity.write_shim(os.path.join(d, "bin"))
+            # ni l'interpréteur ni le dépôt de l'auteur du gh ne voient la
+            # garde : la racine embarquée pointe nulle part
+            root = os.path.dirname(os.path.dirname(os.path.abspath(github_identity.__file__)))
+            with open(shim, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn(repr(root), text)
+            with open(shim, "w", encoding="utf-8") as fh:
+                fh.write(text.replace(repr(root), repr(os.path.join(d, "nowhere"))))
             # ameesh introuvable : un paquet `ameesh` vide masque le vrai
             fake = os.path.join(d, "py", "ameesh")
             os.makedirs(fake)
@@ -316,6 +324,75 @@ class ChokePointTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(len(_records(record)), 1)
 
+    def test_agent_shim_prefers_its_writer_over_an_older_ameesh(self):
+        """Venv partagé plus ancien que la garde : le gh prend l'ameesh qui
+        l'a écrit, et la garde refuse au lieu de bloquer toute écriture."""
+        with tempfile.TemporaryDirectory() as d:
+            real, record = _fake_gh(d)
+            shim = github_identity.write_shim(os.path.join(d, "bin"))
+            old = os.path.join(d, "py", "ameesh")
+            os.makedirs(old)
+            open(os.path.join(old, "__init__.py"), "w").close()
+            env = dict(os.environ, PYTHONPATH=os.path.dirname(old), AMEESH_GH_REAL=real,
+                       AMEESH_GITHUB_STATE=os.path.join(d, "state"))
+            env.pop("AMEESH_TURN_ID", None)
+            proc = subprocess.run([shim, "issue", "comment", "1", "--repo", PUBLIC,
+                                   "--body", "see acme/secret-app#5"], capture_output=True,
+                                  text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("acme/secret-app#5", proc.stderr)
+            proc = subprocess.run([shim, "issue", "comment", "1", "--repo", PUBLIC,
+                                   "--body", "all good"], capture_output=True, text=True,
+                                  env=env, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(_records(record)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from ameesh import work as _work  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from .fake_github import FakeGh  # noqa: E402
+from .support import PgTestCase  # noqa: E402
+
+
+class _DoubtfulIndex(gp.Index):
+    """Un index dont les titres privés sont illisibles (API en 502)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.incomplete = ["acme-private/*"]
+
+    def findings(self, text, *, target=None):
+        return []
+
+
+class MirrorDoubtTest(PgTestCase):
+    """Revue dev3 sur d57da7a8 : un doute de lecture ne vide jamais le corps."""
+
+    def test_unverified_private_titles_defer_the_lot_and_keep_the_body(self):
+        repo = "acme/web"
+        gh = FakeGh()
+        gh.repo(repo)["visibility"] = "public"
+        settings = plan_github.parse_settings({"projects": {"web": repo}, "host": "atelier"})
+        lot = _work.add(self.db, title="Export CSV", app="web",
+                        body="Résumé public : l'export perd des lignes")
+        plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
+        before = gh.issue(repo, "Export CSV")
+        self.assertIn("l'export perd des lignes", before["body"])
+        self.db.execute("UPDATE work_items SET body = %s WHERE id = %s",
+                        ("Résumé public : nouveau résumé", lot["id"]))
+        gh.reset_calls()
+        with mock.patch.object(gp, "Index", _DoubtfulIndex):
+            report = plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
+        self.assertEqual(gh.writes(), [])
+        self.assertEqual([(r["work_item"], r["action"]) for r in report["issues"]],
+                         [(lot["id"], "deferred")])
+        after = gh.issue(repo, "Export CSV")
+        self.assertEqual((after["title"], after["body"]), (before["title"], before["body"]))
+        # le doute levé, le passage suivant écrit le nouveau résumé
+        plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
+        self.assertIn("nouveau résumé", gh.issue(repo, "Export CSV")["body"])

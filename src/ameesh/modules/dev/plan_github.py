@@ -2812,6 +2812,11 @@ PUBLIC_PATTERNS = tuple((label, re.compile(rx)) for label, rx in (
 _URL_HOST_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://(?:[^\s/@]*@)?([^\s/:?#\[\]]+)")
 
 
+#: #9865 : raison d'un doute (titres privés illisibles), jamais d'un défaut du
+#: texte ; le miroir reporte alors le lot entier au lieu d'écrire un champ vide
+PRIVATE_UNVERIFIED = "private titles unverified"
+
+
 @functools.lru_cache(maxsize=512)
 def _term_re(term: str):
     """Un terme entier, sans casse : ni lettre ni chiffre accolé."""
@@ -2863,7 +2868,7 @@ class Guard:
                 add("private repository reference")
             elif self.private.incomplete:
                 # titres privés illisibles : le doute retient le champ
-                add("private titles unverified")
+                add(PRIVATE_UNVERIFIED)
         return found
 
 
@@ -3417,6 +3422,13 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                                       "reasons": view.refused,
                                       "number": int(issue["number"]) if issue else None,
                                       "title_digest": _digest(item.get("title") or "")})
+        if PRIVATE_UNVERIFIED in view.refused or any(
+                PRIVATE_UNVERIFIED in part["reasons"] for part in view.withheld):
+            # #9865 : un doute de lecture n'efface rien ; l'issue garde son
+            # titre et son corps, le passage suivant reprend
+            entry["action"] = "deferred"
+            stage_closings.pop(lot_id, None)
+            continue
         if issue is None:
             if view.refused:
                 entry["action"] = "refused"

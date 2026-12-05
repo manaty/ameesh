@@ -646,8 +646,13 @@ try:
     try:
         from ameesh.github_publication import refusal
     except ImportError:
-        # l'interpréteur ne voit pas ameesh : celui qui a écrit ce gh
-        sys.path.append({package_root!r})
+        # l'interpréteur ne voit pas ameesh, ou un ameesh plus ancien que la
+        # garde (venv partagé pendant un déploiement) : celui qui a écrit ce
+        # gh passe devant, et l'ancien paquet chargé est oublié
+        sys.path.insert(0, {package_root!r})
+        for _name in [m for m in sys.modules
+                      if m == "ameesh" or m.startswith("ameesh.")]:
+            del sys.modules[_name]
         from ameesh.github_publication import refusal
 except Exception as exc:  # garde absente : aucune écriture ne part (fail closed)
     refusal = None
