@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Classify a completed CI job for the post-halt runner-loss alert (#9779)."""
+"""Classify a completed CI job for the post-halt runner-loss alert (#9779) and
+consume the persisted losses from the CI watcher (#9818)."""
 from datetime import datetime, timedelta
+import re
+
+_REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+
+#: States the CI watcher still decides on (#9818). `rerun_requested` is the
+#: durable marker spent before the GitHub request; `failed` and `superseded`
+#: are terminal for the consumer (the alert collector keeps `failed` visible).
+CONSUMER_STATES = ('pending', 'rerun_requested')
 
 
 def runner_loss_reason(job, runner_names, quiesce_started, annotations):
@@ -217,7 +226,10 @@ def alerts(db):
                        row['runner_name'], row['job_id'], row['repo'], row['run_id'],
                        row['run_attempt'], row['state']),
                    host=row['host'], repo=row['repo'], run_id=row['run_id'],
-                   run_attempt=row['run_attempt'], job_id=row['job_id']) for row in rows]
+                   run_attempt=row['run_attempt'], job_id=row['job_id'],
+                   # #9818: a refused rerun is a new episode, not the pending
+                   # loss already acknowledged (see exploitation.alert_key).
+                   state=row['state']) for row in rows]
     inspections = db.query(
         "SELECT epoch,host,repo,EXTRACT(EPOCH FROM deadline_at) AS since "
         "FROM ci_vm_loss_inspection WHERE state='indeterminate'")
@@ -226,3 +238,192 @@ def alerts(db):
                       (row['host'], row['epoch']), host=row['host'], repo=row['repo'],
                       epoch=row['epoch']) for row in inspections)
     return out
+
+
+def _repos(repos):
+    """Valid, de-duplicated repository slugs of the CI watcher's perimeter."""
+    return sorted({repo for repo in repos or ()
+                   if isinstance(repo, str) and _REPO.fullmatch(repo)})
+
+
+def due(db, repos):
+    """Open losses of the watched repositories, grouped per run attempt (#9818).
+
+    A group is ``(repo, run_id, run_attempt)``: GitHub's
+    ``rerun-failed-jobs`` reruns the whole attempt, so one request covers every
+    lost job of that attempt. Terminal rows of the attempt are returned with
+    the group: a `failed` request already spent the one request, and a late
+    loss must not replay it. Rows of an unwatched repository stay pending and
+    remain visible through :func:`alerts`.
+    """
+    repos = _repos(repos)
+    if not repos:
+        return []
+    rows = db.query(
+        "SELECT l.repo,l.run_id,l.run_attempt,l.head_sha,l.state,l.job_id,l.host,"
+        "l.runner_name,l.criterion FROM ci_vm_runner_loss l "
+        "WHERE l.repo = ANY(%s) AND EXISTS ("
+        "SELECT 1 FROM ci_vm_runner_loss o WHERE o.repo=l.repo "
+        "AND o.run_id=l.run_id AND o.run_attempt=l.run_attempt "
+        "AND o.state IN ('pending','rerun_requested')) "
+        "ORDER BY l.detected_at, l.repo, l.run_id, l.run_attempt, l.job_id", (repos,))
+    groups: dict = {}
+    for row in rows:
+        key = (row['repo'], int(row['run_id']), int(row['run_attempt']))
+        groups.setdefault(key, []).append(row)
+    return list(groups.values())
+
+
+def _transition(db, repo, run_id, run_attempt, state, expected):
+    """CAS one attempt's loss states; returns the changed rows (job ids)."""
+    return db.query(
+        "UPDATE ci_vm_runner_loss SET state=%s "
+        "WHERE repo=%s AND run_id=%s AND run_attempt=%s AND state=ANY(%s) "
+        "RETURNING job_id", (state, repo, run_id, run_attempt, list(expected)))
+
+
+def _run_step(run, run_id, run_attempt, head_sha):
+    """Decide one attempt group from the current GitHub run (#9818).
+
+    ``settle`` when the following attempt already covers the demand, or the
+    head moved; ``wait`` while the run cannot answer (still running, or an
+    older attempt); ``rerun`` only for a completed run on the loss's own
+    attempt and head. An incomplete reading raises ValueError: it must never
+    authorize a rerun.
+    """
+    if not isinstance(run, dict) or run.get('id') != run_id:
+        raise ValueError('invalid run response')
+    current, status, head = run.get('run_attempt'), run.get('status'), run.get('head_sha')
+    if (type(current) is not int or current < 1 or not isinstance(status, str)
+            or not isinstance(head, str) or not head):
+        raise ValueError('invalid run response')
+    if current > run_attempt:
+        return 'settle'          # the following attempt was observed
+    if head != head_sha:
+        return 'settle'          # the head moved: this loss cannot be re-run here
+    if current < run_attempt or status != 'completed':
+        return 'wait'
+    return 'rerun'
+
+
+def _claim(db, repo, run_id, run_attempt):
+    """Atomically claim the one request of a (run, attempt) (#9818).
+
+    The per-attempt advisory lock serializes concurrent watchers; under it the
+    durable ``rerun_requested`` rows are the marker. The marker is committed
+    before the caller sends the request. A loss inserted late is never a second
+    claim: the next claimant reads the marker. Returns the claimed rows, or an
+    empty list when a request was already spent (or the attempt is terminal).
+    """
+    key = 'ci-runner-rerun:%s:%s:%d' % (repo, run_id, run_attempt)
+    with db.transaction() as tx:
+        tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (key,))
+        rows = tx.query(
+            "SELECT state FROM ci_vm_runner_loss "
+            "WHERE repo=%s AND run_id=%s AND run_attempt=%s FOR UPDATE",
+            (repo, run_id, run_attempt))
+        states = {row['state'] for row in rows}
+        if not rows or states & {'rerun_requested', 'failed', 'superseded'}:
+            return []
+        return tx.query(
+            "UPDATE ci_vm_runner_loss SET state='rerun_requested' "
+            "WHERE repo=%s AND run_id=%s AND run_attempt=%s AND state='pending' "
+            "RETURNING job_id", (repo, run_id, run_attempt))
+
+
+def consume(db, repos, *, read, rerun, log=None, dry_run=False):
+    """Consume #9779's persisted runner losses from the CI watcher (#9818).
+
+    At most one ``rerun-failed-jobs`` request per (run, attempt): the
+    ``pending -> rerun_requested`` transition is committed before the request,
+    so a watcher restart, or a second watcher, never replays it. A refused or
+    failed request moves the demand to ``failed`` -- the standard alert
+    collector keeps exposing it, and no automatic replay is attempted. The
+    demand is settled (``superseded``) by the following attempt observed, or by
+    a run whose head has moved. Only a completed run on the loss's own attempt
+    and head is rerun; every other reading waits or settles.
+
+    ``read`` is the watcher's GitHub read function (``path -> JSON``) and
+    ``rerun`` the Actions-write channel ``(repo, run_id)``. Both belong to the
+    mesh's gh identity; the VM adapter token stays read-only. Returns the
+    actions taken, for the caller's log.
+    """
+    if dry_run:
+        return []
+    log = log or (lambda _text: None)
+    records = []
+    for losses in due(db, repos):
+        repo = losses[0]['repo']
+        run_id = int(losses[0]['run_id'])
+        attempt = int(losses[0]['run_attempt'])
+        heads = {row['head_sha'] for row in losses}
+        states = {row['state'] for row in losses}
+        if len(heads) != 1:
+            _transition(db, repo, run_id, attempt, 'failed', CONSUMER_STATES)
+            log('runner loss %s run %s attempt %s: inconsistent heads; demand kept'
+                % (repo, run_id, attempt))
+            continue
+        if 'failed' in states:
+            # The one request of this (run, attempt) was already attempted and
+            # refused: a late loss is kept as an alert, never a second request.
+            if _transition(db, repo, run_id, attempt, 'failed', CONSUMER_STATES):
+                log('runner loss %s run %s attempt %s: request already failed; '
+                    'late loss kept' % (repo, run_id, attempt))
+            continue
+        try:
+            run = read('repos/%s/actions/runs/%d' % (repo, run_id))
+        except Exception as exc:  # noqa: BLE001 - une lecture ratée ne relance rien
+            from . import plan_github
+            if isinstance(exc, plan_github.GithubRateLimited):
+                log('runner loss consumer: GitHub quota exhausted; losses kept')
+                break
+            if getattr(exc, 'status', None) in (404, 410):
+                _transition(db, repo, run_id, attempt, 'failed', CONSUMER_STATES)
+                log('runner loss %s run %s attempt %s: run disappeared; demand kept'
+                    % (repo, run_id, attempt))
+            else:
+                log('runner loss %s run %s attempt %s: unreadable (%s); kept'
+                    % (repo, run_id, attempt, type(exc).__name__))
+            continue
+        try:
+            step = _run_step(run, run_id, attempt, next(iter(heads)))
+        except ValueError:
+            log('runner loss %s run %s attempt %s: invalid run response; kept'
+                % (repo, run_id, attempt))
+            continue
+        if step == 'settle':
+            if _transition(db, repo, run_id, attempt, 'superseded', CONSUMER_STATES):
+                log('runner loss %s run %s attempt %s: settled by the following '
+                    'attempt or a moved head' % (repo, run_id, attempt))
+            continue
+        if step == 'wait':
+            continue
+        if 'rerun_requested' in states:
+            # One request per (run, attempt): a loss recorded after the request
+            # is covered by it, never a second rerun.
+            if _transition(db, repo, run_id, attempt, 'rerun_requested', ('pending',)):
+                log('runner loss %s run %s attempt %s: covered by the request '
+                    'already sent' % (repo, run_id, attempt))
+            continue
+        claimed = _claim(db, repo, run_id, attempt)
+        if not claimed:
+            # Another watcher spent the attempt's one request (or a terminal
+            # row appeared): never send a second POST, even for a loss that
+            # joined the group after this pass read it.
+            continue
+        try:
+            rerun(repo, run_id)
+        except Exception as exc:  # noqa: BLE001 - refus : demande gardée, alerte
+            _transition(db, repo, run_id, attempt, 'failed', CONSUMER_STATES)
+            log('runner loss %s run %s attempt %s: rerun refused (%s); demand kept'
+                % (repo, run_id, attempt, ' '.join(str(exc).split())[:200]))
+            records.append({'action': 'rerun_refused', 'repo': repo, 'run_id': run_id,
+                            'run_attempt': attempt,
+                            'jobs': [int(row['job_id']) for row in claimed]})
+            continue
+        log('runner loss %s run %s attempt %s: %d lost job(s), one rerun requested'
+            % (repo, run_id, attempt, len(claimed)))
+        records.append({'action': 'rerun', 'repo': repo, 'run_id': run_id,
+                        'run_attempt': attempt,
+                        'jobs': [int(row['job_id']) for row in claimed]})
+    return records
