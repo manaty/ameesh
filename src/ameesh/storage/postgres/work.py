@@ -3457,6 +3457,7 @@ class WorkItems(interface.WorkItems):
     _SUBJECT_COLUMNS = (
         "id, project, slug, title, author, state, github_ref, closed_by, position,"
         " major, major_lot,"
+        " extract(epoch from major_settled_at)::float8 AS major_settled_ts,"
         " extract(epoch from created_at)::float8 AS created_ts,"
         " extract(epoch from closed_at)::float8 AS closed_ts")
 
@@ -3498,16 +3499,33 @@ class WorkItems(interface.WorkItems):
         # Ne pose que sur un sujet sans plancher ou au même plancher : un
         # plancher déclaré n'est jamais déplacé ni abaissé ici (#9836).
         rows = self.db.query(
-            "UPDATE work_subjects SET major = %%s, major_lot = %%s WHERE id = %%s"
+            "UPDATE work_subjects SET major = %%s, major_lot = %%s,"
+            " major_settled_at = coalesce(major_settled_at, now()) WHERE id = %%s"
             " AND (major IS NULL OR (major = %%s AND major_lot = %%s))"
             " RETURNING %s" % self._SUBJECT_COLUMNS,
             (int(major), int(lot), int(subject_id), int(major), int(lot)))
+        return rows[0] if rows else None
+
+    def subject_settle_no_major(self, subject_id) -> dict | None:
+        rows = self.db.query(
+            "UPDATE work_subjects SET major_settled_at = coalesce(major_settled_at, now())"
+            " WHERE id = %%s AND major IS NULL RETURNING %s" % self._SUBJECT_COLUMNS,
+            (int(subject_id),))
         return rows[0] if rows else None
 
     def major_subjects(self, *, project) -> list[dict]:
         return self.db.query(
             "SELECT %s FROM work_subjects WHERE project = %%s AND major IS NOT NULL"
             " ORDER BY slug" % self._SUBJECT_COLUMNS, (project,))
+
+    def major_unsettled(self, *, project) -> list[dict]:
+        # Créé avant 0646, sans plancher ni geste : son plancher n'a pu vivre
+        # que dans la configuration d'un hôte (#9836).
+        return self.db.query(
+            "SELECT %s FROM work_subjects WHERE project = %%s AND major IS NULL"
+            " AND major_settled_at IS NULL AND created_at <= (SELECT applied_at"
+            " FROM schema_migrations WHERE version = 646) ORDER BY slug"
+            % self._SUBJECT_COLUMNS, (project,))
 
     def subject_close(self, subject_id, *, actor) -> dict | None:
         rows = self.db.query(

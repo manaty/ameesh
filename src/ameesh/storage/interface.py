@@ -3915,9 +3915,19 @@ class WorkItems(Domain):
         None s'il n'existe pas ou porte déjà un autre plancher."""
 
     @abc.abstractmethod
+    def subject_settle_no_major(self, subject_id: int) -> dict | None:
+        """#9836 : tranche le sujet sans plancher majeur (`--none`) ; None s'il
+        n'existe pas ou porte un plancher."""
+
+    @abc.abstractmethod
     def major_subjects(self, *, project: str) -> list[dict]:
         """#9836 : les sujets du projet qui portent un plancher majeur, par slug,
         ouverts ou clos."""
+
+    @abc.abstractmethod
+    def major_unsettled(self, *, project: str) -> list[dict]:
+        """#9836 : les sujets du projet créés avant 0646, sans plancher ni
+        `--none` : la coupure qui porte un de leurs lots refuse, par slug."""
 
     @abc.abstractmethod
     def subject_close(self, subject_id: int, *, actor: str) -> dict | None:

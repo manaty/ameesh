@@ -242,9 +242,12 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
     state = (release_cutoff.load_state(cfg)
              if getattr(provider, "STATEFUL", False) else None)
     # #9742: a major subject is read in the registry, without asking the go;
-    # #9836: its floor too, configured on this host or not.
-    from .db import open_db
-    db = open_db(cfg)
+    # #9836: its floor too, configured on this host or not. A module provider
+    # plans without the registry: no database for it.
+    db = None
+    if provider is None:
+        from .db import open_db
+        db = open_db(cfg)
     try:
         plan = release_cutoff.build_plan(cfg, project, now=now, version=version,
                                          state=state, db=db, ask=False)

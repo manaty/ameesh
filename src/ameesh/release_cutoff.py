@@ -963,6 +963,35 @@ def major_floors(db, project: "ProjectRelease") -> tuple:
     return tuple(registry[slug] for slug in sorted(registry))
 
 
+def unsettled_subjects(db, project: "ProjectRelease", lots, unsettled) -> None:
+    """#9836: refuse the cutoff when its range carries a lot of an
+    `unsettled` subject (`major_unsettled`: created before 0646, its major
+    floor neither declared in the registry nor settled with `--none`).
+
+    Between the deployment of 0646 and the declaration gesture, such a floor
+    may still live only in one host's configuration: a host without the key
+    would cut 1.x (the 05/12 incident). The refusal is the registry's, so it
+    holds on every host that can take the release lease.
+    """
+    carried = {int(lot) for lot in lots}
+    work_store = storage.of(db).work
+    held = []
+    for row in unsettled:
+        hit = sorted(carried & {int(item["id"]) for item in
+                                work_store.subject_items(subject_id=int(row["id"]))})
+        if hit:
+            held.append("%s (%s)" % (row["slug"], ", ".join("#%d" % n for n in hit)))
+    if held:
+        raise ReleaseError(
+            "subject(s) %s carry lots in the range but their major floor is not "
+            "settled in the registry (created before 0646): declare it (%s) or "
+            "settle it without one (ameesh work subject major <subject> --none "
+            "--app %s): no release"
+            % ("; ".join(held),
+               "ameesh work subject major <subject> --major N --lot L --app %s"
+               % project.name, project.name))
+
+
 def subject_major(db, project: "ProjectRelease", lots, previous_version: str,
                   majors=None) -> dict | None:
     """The first subject with a major floor (`major_floors`) with a lot in the
@@ -2291,12 +2320,18 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
     go = None
     waiting = None
     subject = None
-    # #9836: the floors are the registry's, whichever host holds the lease.
+    # #9836: the floors are the registry's, whichever host holds the lease;
+    # a subject whose floor is not settled yet holds every host's cutoff.
     majors = major_floors(db, project) if previous else ()
-    if majors:
-        subject = subject_major(db, project, lots_between(
-            project.repo, previous["commit"], base, db=db,
-            target_branch=project.target), previous["version"], majors=majors)
+    unsettled = (storage.of(db).work.major_unsettled(project=project.name)
+                 if previous and db is not None else [])
+    if majors or unsettled:
+        lots = lots_between(project.repo, previous["commit"], base, db=db,
+                            target_branch=project.target)
+        unsettled_subjects(db, project, lots, unsettled)
+        if majors:
+            subject = subject_major(db, project, lots, previous["version"],
+                                    majors=majors)
     if subject is not None:
         # #9742: the subject's first cutoff is its major, on the owner's go.
         floor, floor_reason = "major", subject["reason"]

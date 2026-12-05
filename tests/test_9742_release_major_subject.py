@@ -41,7 +41,8 @@ class FakeStore:
                 [{"id": n} for n in self.members],
             # #9836: the floor is the registry's
             major_subjects=lambda project=None:
-                [{"slug": "v2-gestion-projet", "major": 2, "major_lot": 9742}])
+                [{"slug": "v2-gestion-projet", "major": 2, "major_lot": 9742}],
+            major_unsettled=lambda project=None: [])
         self.decisions = types.SimpleNamespace(for_work_item=lambda lot: list(self.rows))
 
 

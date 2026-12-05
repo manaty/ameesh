@@ -62,10 +62,13 @@ def add_parsers(work_sub, func) -> None:
     p_major = sub.add_parser("major", help="#9836: the subject's major floor in the registry "
                                            "(its first lot opens N.0.0, on the owner's go)")
     p_major.add_argument("slug")
-    p_major.add_argument("--major", type=int, required=True, metavar="N",
+    p_major.add_argument("--major", type=int, default=None, metavar="N",
                          help="the major the subject's first released lot opens (N.0.0)")
-    p_major.add_argument("--lot", type=int, required=True, metavar="L",
+    p_major.add_argument("--lot", type=int, default=None, metavar="L",
                          help="the lot the signed owner go is asked and read on")
+    p_major.add_argument("--none", action="store_true",
+                         help="a subject created before 0646 has no major floor: its "
+                              "lots stop holding the cutoff")
     p_major.add_argument("--app", default=None)
     p_major.add_argument("--json", action="store_true")
     for parser in (p_add, p_list, p_show, p_close, p_attach, p_project, p_major):
@@ -189,9 +192,19 @@ def run(cfg, db, args: argparse.Namespace) -> int:
             print(lot_line(row))
         return 0
     if command == "major":
-        subject = work_subjects.set_major(db, args.slug, args.major, args.lot, project=args.app)
+        if args.none == (args.major is not None or args.lot is not None):
+            raise work_subjects.WorkError("subject major: either --major N --lot L, or --none")
+        if args.none:
+            subject = work_subjects.settle_no_major(db, args.slug, project=args.app)
+        else:
+            if args.major is None or args.lot is None:
+                raise work_subjects.WorkError("subject major: --major N and --lot L together")
+            subject = work_subjects.set_major(db, args.slug, args.major, args.lot,
+                                              project=args.app)
         if args.json:
             print(json.dumps(subject, ensure_ascii=False, indent=2, default=str))
+        elif args.none:
+            print("subject %s (%s): no major floor" % (subject["slug"], subject["project"]))
         else:
             print("subject %s (%s): its first released lot opens %s.0.0, owner go on lot #%s"
                   % (subject["slug"], subject["project"], subject["major"],
