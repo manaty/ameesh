@@ -22,6 +22,14 @@
       "checksum": "25417ce2c34be1d93859f373f99de9df8bc233d9d201a5f8818b1cc23933f475",
       "lot": 7870,
       "restore": "src/ameesh/migrations/rollback/0598_restore.sql"
+    },
+    "src/ameesh/migrations/0634_roadmap_link_authority_contract.sql": {
+      "checksum": "0836ce0b093974e34654e53bedbff1bb7ad23a478c419305f14da564ff9a00a4",
+      "lot": 9762,
+      "rejects_previous_writes": true,
+      "previous_writes_justification": "#9762: la fenêtre N-1 est fermée ; tout nouvel insert sans authority_version est refusé (défaut refusant + déclencheur dédié). Les lignes historiques NULL restent lisibles et ne sont jamais réécrites ; l'écrivain API pose la version 1 depuis 1.87.0.",
+      "decision": 244690,
+      "approval_option": "a"
     }
   },
   "exceptions": {
