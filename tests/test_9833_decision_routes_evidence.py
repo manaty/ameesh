@@ -373,6 +373,56 @@ class ExternalEvidenceTest(PgTestCase):
             self.ask(external=self.spec, due_ts=self.now + 3600)
         self.assertEqual(decisions.pending(self.db, now=self.now), [])
 
+    def two_step_route(self):
+        self.cfg.project_planning["acme"]["validations"]["domains"]["ready"] = [
+            {"human": "human:tpm", "timezone": "UTC"},
+            {"human": "human:po", "timezone": "UTC", "after": "1h"},
+        ]
+        self.cfg.project_planning["acme"]["validations"]["external_evidence"][
+            "domains"]["ready"]["identities"]["gh-po"] = "human:po"
+
+    def test_comment_before_its_author_was_solicited_does_not_close(self):
+        self.two_step_route()
+        spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
+                "issue": 42, "marker": "Approved", "option": "a"}
+        view = self.ask(external=spec, due_ts=self.now + 60)
+        early = self._iso(float(view["created_ts"]) + 2)
+        with self.github(comments=[self.comment("gh-po", "Approved",
+                                                created_at=early)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        with self.github(comments=[self.comment("gh-po", "Approved",
+                                                created_at=early)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 61),
+                             [{"id": view["id"], "status": "escalated"}])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        late = self._iso(self.now + 120)
+        with self.github(comments=[self.comment("gh-po", "Approved",
+                                                created_at=late)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 130),
+                             [{"id": view["id"], "status": "external"}])
+        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["by"],
+                         "external:github:gh-po")
+
+    def test_label_before_its_author_was_solicited_does_not_close(self):
+        self.two_step_route()
+        view = self.ask(external=self.spec, due_ts=self.now + 60)
+        early = self._iso(float(view["created_ts"]) + 2)
+        with self.github(labels=("ready",),
+                         events=[self.label_event("gh-po", created_at=early)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        with self.github(labels=("ready",),
+                         events=[self.label_event("gh-po", created_at=early)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 61),
+                             [{"id": view["id"], "status": "escalated"}])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        late = self._iso(self.now + 120)
+        with self.github(labels=("ready",),
+                         events=[self.label_event("gh-po", created_at=late)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 130),
+                             [{"id": view["id"], "status": "external"}])
+        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["by"],
+                         "external:github:label:gh-po")
+
     def test_shared_or_agent_login_is_refused_by_config(self):
         domains = self.cfg.project_planning["acme"]["validations"]["external_evidence"]
         domains["domains"]["ready"]["identities"]["shared-agent"] = "human:tpm"
@@ -402,13 +452,22 @@ class ExternalEvidenceTest(PgTestCase):
 
     def test_only_a_solicited_human_can_close_after_escalation(self):
         view = self.ask(external=self.spec, due_ts=self.now + 60)
-        with self.github(events=[self.label_event("gh-owner")]):
-            # The owner is configured but only reaches the route at escalation.
+        early = self._iso(self.now + 2)
+        with self.github(events=[self.label_event("gh-owner",
+                                                  created_at=early)]):
+            # The owner is configured but only reaches the route at escalation;
+            # a label applied before that point proves nothing.
             self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
             self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 61),
-                             [{"id": view["id"], "status": "escalated"},
-                              {"id": view["id"], "status": "external"}])
+                             [{"id": view["id"], "status": "escalated"}])
         self.assertEqual(decisions.get(self.db, view["id"], self.now + 62)["state"],
+                         "pending")
+        late = self._iso(self.now + 63)
+        with self.github(events=[self.label_event("gh-owner",
+                                                  created_at=late)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 70),
+                             [{"id": view["id"], "status": "external"}])
+        self.assertEqual(decisions.get(self.db, view["id"], self.now + 71)["state"],
                          "answered")
 
     def test_human_race_closes_once_and_opens_a_typed_followup(self):

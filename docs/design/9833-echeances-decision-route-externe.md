@@ -103,16 +103,22 @@ mapped, and only on a domain whose route is configured.
   carries no credential at all: the connector reads GitHub through the host's
   existing shared read path (`ameesh github read`, #848/#860), with its token
   and its cache.
-- **Bound to this request and this issue.** The predicate must watch the work
-  item's own `issue_ref` (`owner/name#number`, case-insensitive on the
-  repository): a work item without one, or a predicate naming another
-  repository or issue, is refused at filing. At read time the proof must also
-  be **newer than the request**: the latest label event (`labeled`) or the
-  comment must have been created at or after the decision's `created_ts`; an
-  edited comment's `updated_at` must also be at or after it, and a missing or
-  unreadable timestamp is not evidence. A pre-existing label that is still
-  applied, or an old approval comment on the issue, therefore cannot close a
-  new decision; only a fresh act by a configured, solicited human can.
+- **Bound to this request, this issue and this human's step.** The predicate
+  must watch the work item's own `issue_ref` (`owner/name#number`,
+  case-insensitive on the repository): a work item without one, or a predicate
+  naming another repository or issue, is refused at filing. At read time the
+  proof must also be **newer than the request**: the latest label event
+  (`labeled`) or the comment must have been created at or after the decision's
+  `created_ts`; an edited comment's `updated_at` must also be at or after it,
+  and a missing or unreadable timestamp is not evidence. It must also be newer
+  than **its author's own solicitation**: the routing snapshot records each
+  route human's request time, and a validator who only reaches the route at
+  escalation cannot prove the decision with a comment or label written before
+  that step was reached — including when the late contradiction probe
+  re-examines the decision. A pre-existing label that is still applied, an old
+  approval comment on the issue, or a comment by a future step's validator
+  written for another reason therefore cannot close the decision; only a fresh
+  act by a configured human, after that human was solicited, can.
 - **Evidence accepted.** `label` is true only when the label is present and
   the **actor of its latest label event** is a configured personal login of a
   human actually solicited for this decision; mere presence is not proof,

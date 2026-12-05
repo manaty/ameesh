@@ -153,11 +153,15 @@ actually solicited for this decision; `kind: "comment"` matches a whole line
 of a comment by such a human. The proof must postdate the request: the label
 event or comment `created_at` (and an edited comment's `updated_at`) at or
 after the decision's `created_ts`; a missing or unreadable timestamp is not
-evidence. An old label still applied or an old approval comment therefore
-cannot close a new decision. There is no requester-supplied `author`. The
-optional `option` names the request option the proof closes; without it the
-closure is free text. Unknown fields, control characters, arbitrary URLs, code
-and regular expressions are refused, and the predicate has no field for a
+evidence. It must also postdate the instant that human was **solicited**: the
+routing snapshot keeps each step's request time, so a validator who only
+reaches the route at escalation cannot prove the decision with something
+written earlier, at the late probe as well. An old label still applied, an old
+approval comment, or a future step's comment written for another reason
+therefore cannot close a new decision. There is no requester-supplied `author`.
+The optional `option` names the request option the proof closes; without it
+the closure is free text. Unknown fields, control characters, arbitrary URLs,
+code and regular expressions are refused, and the predicate has no field for a
 credential: the connector reads through `ameesh github read` and the host's
 shared cache. Signature-required requests always refuse external evidence.
 

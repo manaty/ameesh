@@ -175,6 +175,15 @@ def _route_state(route):
         except (TypeError, ValueError):
             dues.append(None)
     dues = (dues + [None] * len(solicited))[:len(solicited)]
+    solicited_since = []
+    for value in route.get("solicited_since") or []:
+        try:
+            solicited_since.append(float(value))
+        except (TypeError, ValueError):
+            solicited_since.append(None)
+    # Older snapshots have no per-step solicitation time: ``None`` lets the
+    # evidence check fall back to the decision's own creation time.
+    solicited_since = (solicited_since + [None] * len(solicited))[:len(solicited)]
     steps = list(nodes)
     if total > len(steps) and owner:
         # The historical fallback: the configured owner names a substitute,
@@ -183,7 +192,8 @@ def _route_state(route):
     total = max(1, min(total, len(steps))) if steps else 1
     return {"nodes": nodes, "owner": owner, "owner_timezone": owner_tz,
             "steps": steps, "step": max(0, min(step, total - 1)), "total": total,
-            "solicited": solicited, "dues": dues}
+            "solicited": solicited, "dues": dues,
+            "solicited_since": solicited_since}
 
 
 def _step_due(state, human, view_due):
@@ -213,6 +223,11 @@ def register(db, decision_id, route, *, now, due, defaulted, links):
     store = storage.of(db).decisions
     snapshot = dict(route)
     snapshot["dues"] = [round(float(due), 3)]
+    # #9833: the instant each route human was solicited. External evidence is
+    # only valid for its author from that instant on, never retroactively.
+    if not snapshot.get("solicited"):
+        snapshot["solicited"] = [route["nodes"][0]["human"]]
+    snapshot["solicited_since"] = [round(float(now), 3)] * len(snapshot["solicited"])
     store.validation_register(decision_id, routing=snapshot)
     store.validation_event(decision_id, person=route["nodes"][0]["human"],
                            kind="requested", now=now,
@@ -311,12 +326,27 @@ def _sweep_routes(decisions, db, *, now):
                 while len(dues) < len(state["solicited"]):
                     dues.append(previous_due)
                 dues = dues[:len(state["solicited"])] + [round(float(next_due), 3)]
+                since_by_human = dict(zip(state["solicited"],
+                                          state.get("solicited_since") or []))
+                new_since = round(float(now), 3)
+                solicited_since = []
+                for human in solicited:
+                    if human in since_by_human:
+                        value = since_by_human[human]
+                        # A snapshot written before this field existed: the
+                        # decision's creation is the oldest safe fallback.
+                        solicited_since.append(
+                            value if value is not None
+                            else round(float(row["created_ts"]), 3))
+                    else:
+                        solicited_since.append(new_since)
                 store.validation_escalate(
                     view["id"], recipient=target["human"], decision=decision, body=body,
                     now=now,
                     routing_update={"step": step, "total": state["total"],
                                     "current": target["human"],
                                     "solicited": solicited, "dues": dues,
+                                    "solicited_since": solicited_since,
                                     "escalated_to": target["human"]})
                 store.validation_event(
                     view["id"], person=target["human"], kind="requested", now=now,
@@ -549,27 +579,39 @@ def external_authority(cfg, project, domain, route):
     """The GitHub logins that may prove *this* decision, from its own route.
 
     Only humans actually solicited (current or earlier steps) can carry the
-    proof, and only through their configured personal login. Labels and comment
-    markers are admitted per domain by the project, like the identities.
-    Returns ``(logins, admitted_labels, admitted_markers, unavailable_reason)``.
+    proof, and only through their configured personal login. Each login also
+    carries the instant its human was solicited, so a proof written before
+    that human's own step was reached is never accepted retroactively. Labels
+    and comment markers are admitted per domain by the project, like the
+    identities. Returns ``(logins, solicited_since_by_login, admitted_labels,
+    admitted_markers, unavailable_reason)``.
     """
     try:
         policy = external_policy(cfg, project)
     except ValueError:
-        return {}, set(), set(), "invalid-config"
+        return {}, {}, set(), set(), "invalid-config"
     if not policy.get("enabled"):
-        return {}, set(), set(), "disabled"
+        return {}, {}, set(), set(), "disabled"
     node = (policy.get("domains") or {}).get(domain)
     if node is None:
-        return {}, set(), set(), "domain-not-configured"
+        return {}, {}, set(), set(), "domain-not-configured"
     if not route:
-        return {}, set(), set(), "no-route"
-    solicited = set(_route_state(route)["solicited"])
-    allowed = {login: human for login, human in node["identities"].items()
-               if human in solicited}
+        return {}, {}, set(), set(), "no-route"
+    state = _route_state(route)
+    since_by_human = dict(zip(state["solicited"],
+                              state.get("solicited_since") or []))
+    allowed = {}
+    allowed_since = {}
+    for login, human in node["identities"].items():
+        if human not in since_by_human:
+            continue
+        allowed[login] = human
+        value = since_by_human[human]
+        allowed_since[login] = None if value is None else float(value)
     if not allowed:
-        return {}, set(), set(), "no-authority"
-    return (allowed, set(node["labels_fold"]), set(node["markers_fold"]), "")
+        return {}, {}, set(), set(), "no-authority"
+    return (allowed, allowed_since, set(node["labels_fold"]),
+            set(node["markers_fold"]), "")
 
 
 def _clean_text(value, *, what, limit, allow_space=True):
@@ -713,8 +755,20 @@ def _github_time(value):
     return parsed.timestamp()
 
 
+def _evidence_since(allowed_since, login, default):
+    """The earliest instant this login can prove, never before the request."""
+    value = (allowed_since or {}).get(str(login).casefold())
+    if value is None:
+        return default
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(default, value) if math.isfinite(value) else default
+
+
 def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None,
-                      allowed_markers=None, since=None):
+                      allowed_markers=None, since=None, allowed_since=None):
     """Read the predicate through the host's shared GitHub cache (#848/#860).
 
     ``allowed_logins`` maps a case-folded GitHub login to the route human it
@@ -724,11 +778,13 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None,
     are paginated to their end: an approval after the first pages must still
     be found.
 
-    The proof must also be *newer than the request* (``since``): a configured
+    The proof must also be *newer than the request* (``since``) and newer than
+    its author's own solicitation (``allowed_since``, per login): a configured
     validator's old label event or comment cannot close a later decision, and a
-    pre-existing label is not evidence merely because it is still applied. A
-    timestamp that is missing or unreadable is not evidence. Comment markers
-    are admitted per domain by the project, exactly like labels.
+    human who only reaches the route at escalation cannot prove it with a
+    comment written before they were solicited. A timestamp that is missing or
+    unreadable is not evidence. Comment markers are admitted per domain by the
+    project, exactly like labels.
 
     Never raises: an unavailable or unauthorised read is a factual
     result. The caller journals only public identifiers and a digest of the
@@ -782,12 +838,13 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None,
                 _event_order(pair[1]), pair[0]))[1]
             if str(last.get("event") or "").casefold() != "labeled":
                 return _evidence_result(true=False)
-            applied_ts = _github_time(last.get("created_at"))
-            if applied_ts is None or applied_ts < since_ts:
-                return _evidence_result(true=False)
             login = str(((last.get("actor") or {}).get("login")) or "")
             human = allowed_logins.get(login.casefold())
             if not human:
+                return _evidence_result(true=False)
+            applied_ts = _github_time(last.get("created_at"))
+            threshold = _evidence_since(allowed_since, login, since_ts)
+            if applied_ts is None or applied_ts < threshold:
                 return _evidence_result(true=False)
             return _evidence_result(
                 true=True,
@@ -818,12 +875,13 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None,
                 if not any(line.strip().casefold() == marker
                            for line in body.splitlines()):
                     continue
+                threshold = _evidence_since(allowed_since, login, since_ts)
                 created_ts = _github_time(comment.get("created_at"))
-                if created_ts is None or created_ts < since_ts:
+                if created_ts is None or created_ts < threshold:
                     continue
                 if comment.get("updated_at") is not None:
                     updated_ts = _github_time(comment.get("updated_at"))
-                    if updated_ts is None or updated_ts < since_ts:
+                    if updated_ts is None or updated_ts < threshold:
                         continue
                 return _evidence_result(
                     true=True,
@@ -916,7 +974,7 @@ def _sweep_external(cfg, decisions, db, *, now):
             route = store.validation_route(decision_id)
             domain = ((route or {}).get("domain")
                       or (view.get("validation") or {}).get("domain"))
-            allowed, labels, markers, why = external_authority(
+            allowed, allowed_since, labels, markers, why = external_authority(
                 cfg, view.get("project"), domain, route)
             if why:
                 result = _evidence_result(true=False, unavailable=why)
@@ -927,7 +985,8 @@ def _sweep_external(cfg, decisions, db, *, now):
             result = evaluate_external(cfg, spec, allowed_logins=allowed,
                                        allowed_labels=labels,
                                        allowed_markers=markers,
-                                       since=view.get("created_ts"))
+                                       since=view.get("created_ts"),
+                                       allowed_since=allowed_since)
             _journal_external(db, decision_id, spec, result, digest, now,
                               kind="external_checked", key_prefix="external_checked")
             if not result["true"]:
@@ -994,14 +1053,15 @@ def _sweep_external(cfg, decisions, db, *, now):
             route = store.validation_route(decision_id)
             domain = ((route or {}).get("domain")
                       or (view.get("validation") or {}).get("domain"))
-            allowed, labels, markers, why = external_authority(
+            allowed, allowed_since, labels, markers, why = external_authority(
                 cfg, view.get("project"), domain, route)
             if why:
                 continue
             result = evaluate_external(cfg, spec, allowed_logins=allowed,
                                        allowed_labels=labels,
                                        allowed_markers=markers,
-                                       since=view.get("created_ts"))
+                                       since=view.get("created_ts"),
+                                       allowed_since=allowed_since)
             _journal_external(db, decision_id, spec, result, digest, now,
                               kind="external_probe", key_prefix="external_probe")
             if result["true"]:
