@@ -3254,12 +3254,19 @@ class AgentWorker(threading.Thread):
         autre harnais que le dernier tour, et les surcharges
         `session.max_tokens_by_harness` peuvent diverger d'un harnais à
         l'autre.
+
+        #9852 : le seuil se relit à chaque appel, comme avant le contrat de
+        mesure : le bloc gardé au tour (`canon_session`, #6046) ne sert qu'aux
+        budgets de relecture. Un canon devenu illisible en cours de tour
+        retombe donc sur le seuil commun (#4448), jamais sur un seuil de
+        harnais périmé.
         """
+        from . import mechanics
         from .exploitation import session_max_tokens_source
         harnais = self._ledger_harness() if harness is None else harness
         return session_max_tokens_source(
             self.agent or {}, harnais or "", self.runner.session_max_tokens,
-            AgentWorker.canon_session(self))[0]
+            mechanics.session_block(self.cfg))[0]
 
     def _restore_session_counters(self) -> None:
         """#4448 : reprendre les compteurs de la session depuis le grand livre.
