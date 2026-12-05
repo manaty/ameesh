@@ -17,6 +17,17 @@ class RunnerLossTest(unittest.TestCase):
     def reason(self, annotations, job=None):
         return runner_loss_reason(job or self.job, {'ci-1-1'}, self.start, annotations)
 
+    def test_pending_loss_is_exposed_as_an_alert(self):
+        db = mock.Mock()
+        db.query.return_value = [dict(repo='manaty/ameesh', run_id=7, run_attempt=2,
+                                      job_id=42, host='ci-1', runner_name='ci-1-1',
+                                      state='pending', since=123)]
+        alert = ci_runner_loss.alerts(db)[0]
+        self.assertEqual((alert['type'], alert['run_attempt'], alert['job_id']),
+                         ('ci_runner_lost', 2, 42))
+        from ameesh.exploitation import alert_key
+        self.assertNotEqual(alert_key(alert), alert_key(dict(alert, job_id=43)))
+
     def test_fake_github_loss_is_recorded_and_retry_is_idempotent(self):
         job = dict(self.job, id=42, status='completed')
         def read(path):
@@ -24,7 +35,7 @@ class RunnerLossTest(unittest.TestCase):
                 raise AssertionError('Checks access must not be used')
             if '/jobs?' in path:
                 return {'total_count': 1, 'jobs': [job]}
-            runs = ([{'id': 7, 'updated_at': '2026-12-04T10:02:00Z'}]
+            runs = ([{'id': 7, 'run_attempt': 1, 'head_sha': 'a' * 40, 'updated_at': '2026-12-04T10:02:00Z'}]
                     if 'status=completed' in path else [])
             return {'total_count': len(runs), 'workflow_runs': runs}
 
@@ -33,7 +44,7 @@ class RunnerLossTest(unittest.TestCase):
                 self.events = {}
 
             def ci_runner_loss_emit(self, host, event):
-                self.events.setdefault((event['repo'], event['run_id'], event['job_id']),
+                self.events.setdefault((event['repo'], event['run_id'], event['run_attempt'], event['job_id']),
                                        (host, event.copy()))
 
         queue = Queue()
@@ -42,7 +53,7 @@ class RunnerLossTest(unittest.TestCase):
                                              self.start, 'ci-1', queue)
         self.assertEqual(list(queue.events.values()), [
             ('ci-1', {'repo': 'manaty/ameesh', 'run_id': 7, 'job_id': 42,
-                      'runner_name': 'ci-1-1',
+                      'runner_name': 'ci-1-1', 'run_attempt': 1, 'head_sha': 'a' * 40,
                       'criterion': 'annotations unreadable'})])
 
     def test_inspection_is_not_acknowledged_if_a_loss_cannot_be_recorded(self):
@@ -123,7 +134,7 @@ class InspectRunsTest(unittest.TestCase):
                 return {'total_count': 2, 'jobs': [job, {'id': 43, 'status': 'in_progress'}]}
             if 'status=in_progress' in path:
                 return {'total_count': 1, 'workflow_runs': [
-                    {'id': 7, 'updated_at': '2026-12-04T10:02:00Z'}]}
+                    {'id': 7, 'run_attempt': 1, 'head_sha': 'a' * 40, 'updated_at': '2026-12-04T10:02:00Z'}]}
             return {'total_count': 0, 'workflow_runs': []}
         events = inspect_runs(read, 'manaty/ameesh', {'ci-1-1'}, start)
         self.assertEqual([(e['run_id'], e['job_id'], e['criterion']) for e in events],
@@ -156,13 +167,13 @@ class PaginatedInspectionTest(unittest.TestCase):
     def test_completed_history_is_paginated_and_recent_run_is_inspected(self):
         start = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
         old = [{'id': i, 'updated_at': '2026-12-03T00:00:00Z'} for i in range(1, 101)]
-        recent = {'id': 101, 'updated_at': '2026-12-04T10:01:00Z'}
+        recent = {'id': 101, 'run_attempt': 1, 'head_sha': 'a' * 40, 'updated_at': '2026-12-04T10:01:00Z'}
         def read(path):
             if 'status=completed' in path:
                 return {'total_count': 101, 'workflow_runs': [recent] if '&page=2' in path else old}
             return {'total_count': 0, 'workflow_runs': []}
-        with mock.patch.object(ci_runner_loss, 'inspect_run', return_value=['loss']) as inspect:
-            self.assertEqual(ci_runner_loss.inspect_runs(read, 'manaty/ameesh', {'ci-1-1'}, start), ['loss'])
+        with mock.patch.object(ci_runner_loss, 'inspect_run', return_value=[{'job_id': 9}]) as inspect:
+            self.assertEqual(ci_runner_loss.inspect_runs(read, 'manaty/ameesh', {'ci-1-1'}, start), [{'job_id': 9, 'run_attempt': 1, 'head_sha': 'a' * 40}])
         self.assertEqual(inspect.call_args.args[2], 101)
 
     def test_changed_or_duplicate_pages_refuse_inspection(self):

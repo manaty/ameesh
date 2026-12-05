@@ -34,3 +34,5 @@ Tester les états runner libre, occupé, log absent ou illisible, cgroup et conf
 ## Credential de lecture confirmé
 
 Le bureau confirme le 05/12 (#244223) le fichier `/home/agent/.config/ameesh-vm-adapter/github-ci.env` sur BG, lisible par le compte du worker, avec `GH_TOKEN` et les seules permissions Actions et Administration en lecture. Ce chemin convient comme source de `LoadCredential` sous le nom `github-ci.env` ; le lecteur parse strictement la valeur sans exécuter le fichier. Les lectures runners et runs ont répondu 200 ; le rerun renvoie 403 et nécessite donc un canal distinct. La disponibilité du jeton ne constitue pas une qualification du cycle ni une autorisation d'activation.
+
+Contrat mesh-design du 05/12 (#244233) : le worker persiste chaque perte sous la clé dépôt, run, tentative et job, avec SHA, runner et date, dans l'état `pending`, et produit une alerte « runner perdu ». Il ne demande aucune relance à GitHub. La veille CI, lot #9818, consomme les demandes et gère les états `rerun_requested`, `superseded` et `failed` ; son identité possède les droits d'écriture. La persistance et l'alerte doivent être raccordées au worker avant gel de #9779.

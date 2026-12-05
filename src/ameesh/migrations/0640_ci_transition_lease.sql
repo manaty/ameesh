@@ -21,10 +21,14 @@ INSERT INTO ci_vm_transition_lease(singleton) VALUES (true);
 CREATE TABLE ci_vm_runner_loss (
     repo text NOT NULL,
     run_id bigint NOT NULL CHECK (run_id > 0),
+    run_attempt integer NOT NULL CHECK (run_attempt > 0),
     job_id bigint NOT NULL CHECK (job_id > 0),
+    head_sha text NOT NULL CHECK (head_sha ~ '^[0-9a-f]{40}$'),
     host text NOT NULL,
     runner_name text NOT NULL,
     criterion text NOT NULL,
     detected_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (repo, run_id, job_id)
+    state text NOT NULL DEFAULT 'pending' CHECK (state IN
+        ('pending', 'rerun_requested', 'superseded', 'failed')),
+    PRIMARY KEY (repo, run_id, run_attempt, job_id)
 );

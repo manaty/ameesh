@@ -48,7 +48,8 @@ class TransitionLeaseTest(PgTestCase):
 
     def test_loss_event_is_durable_and_duplicate_does_not_change_evidence(self):
         q = Queue(self.db)
-        event = {'repo': 'example/project', 'run_id': 12, 'job_id': 34,
+        event = {'repo': 'example/project', 'run_id': 12, 'run_attempt': 1,
+                 'head_sha': 'a' * 40, 'job_id': 34,
                  'runner_name': 'ci-1-1', 'criterion': 'annotations unreadable'}
         self.assertTrue(q.ci_runner_loss_emit('ci-1', event))
         self.assertFalse(q.ci_runner_loss_emit('ci-1', dict(event, criterion='no completed step')))
@@ -56,5 +57,7 @@ class TransitionLeaseTest(PgTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['criterion'], 'annotations unreadable')
         self.assertEqual(rows[0]['host'], 'ci-1')
+        self.assertEqual(rows[0]['state'], 'pending')
+        self.assertTrue(q.ci_runner_loss_emit('ci-1', dict(event, run_attempt=2)))
         with self.assertRaises(ValueError):
             q.ci_runner_loss_emit('ci-1', dict(event, run_id=True))

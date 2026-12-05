@@ -121,10 +121,13 @@ class Queue:
         import re
         if (not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', host)
                 or not isinstance(event, dict)
-                or set(event) != {'repo', 'run_id', 'job_id', 'runner_name', 'criterion'}
+                or set(event) != {'repo', 'run_id', 'run_attempt', 'head_sha', 'job_id', 'runner_name', 'criterion'}
                 or not isinstance(event['repo'], str)
                 or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', event['repo'])
                 or type(event['run_id']) is not int or event['run_id'] < 1
+                or type(event['run_attempt']) is not int or event['run_attempt'] < 1
+                or not isinstance(event['head_sha'], str)
+                or not re.fullmatch(r'[0-9a-f]{40}', event['head_sha'])
                 or type(event['job_id']) is not int or event['job_id'] < 1
                 or not isinstance(event['runner_name'], str)
                 or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', event['runner_name'])
@@ -133,9 +136,9 @@ class Queue:
                                                'annotations unreadable', 'no completed step')):
             raise ValueError('invalid CI runner loss')
         return bool(self.db.query(
-            'INSERT INTO ci_vm_runner_loss(repo,run_id,job_id,host,runner_name,criterion) '
-            'VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING job_id',
-            (event['repo'], event['run_id'], event['job_id'], host,
+            'INSERT INTO ci_vm_runner_loss(repo,run_id,run_attempt,head_sha,job_id,host,runner_name,criterion) '
+            'VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING job_id',
+            (event['repo'], event['run_id'], event['run_attempt'], event['head_sha'], event['job_id'], host,
              event['runner_name'], event['criterion'])))
 
     def lock(self, host):

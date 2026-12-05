@@ -51,7 +51,7 @@ def runner_loss_reason(job, runner_names, quiesce_started, annotations):
     return None
 
 
-def inspect_run(read, repo, run_id, runner_names, quiesce_started):
+def inspect_run(read, repo, run_id, runner_names, quiesce_started, *, run_attempt=None):
     """Return named loss events for a complete run; unreadable jobs fail closed.
 
     Annotation reads are intentionally different: failure to read them is
@@ -64,7 +64,10 @@ def inspect_run(read, repo, run_id, runner_names, quiesce_started):
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
             or type(run_id) is not int or run_id < 1):
         raise ValueError('invalid repository or run')
-    path = 'repos/%s/actions/runs/%d/jobs?per_page=100' % (repo, run_id)
+    if run_attempt is not None and (type(run_attempt) is not int or run_attempt < 1):
+        raise ValueError('invalid run attempt')
+    path = ('repos/%s/actions/runs/%d/attempts/%d/jobs?per_page=100' % (repo, run_id, run_attempt)
+            if run_attempt is not None else 'repos/%s/actions/runs/%d/jobs?per_page=100' % (repo, run_id))
     jobs, ids, count = [], set(), None
     for page in range(1, 101):
         data = read(path if page == 1 else path + '&page=%d' % page)
@@ -175,7 +178,16 @@ def inspect_runs(read, repo, runner_names, quiesce_started, *, max_runs=100, max
                 seen.add(run['id'])
                 if len(seen) > max_runs:
                     raise ValueError('workflow inspection budget exceeded')
-                events.extend(inspect_run(read, repo, run['id'], runner_names, quiesce_started))
+                attempt, head = run.get('run_attempt'), run.get('head_sha')
+                if (type(attempt) is not int or attempt < 1 or not isinstance(head, str)
+                        or not re.fullmatch(r'[0-9a-f]{40}', head)):
+                    raise ValueError('invalid workflow attempt or head')
+                losses = inspect_run(read, repo, run['id'], runner_names, quiesce_started,
+                                     run_attempt=attempt)
+                if losses:
+                    for loss in losses:
+                        loss.update(run_attempt=attempt, head_sha=head)
+                    events.extend(losses)
             if listed == count:
                 break
             page += 1
@@ -186,9 +198,23 @@ def inspect_and_record(read, repo, runner_names, quiesce_started, host, queue):
     """Record every detected loss before the caller acknowledges inspection.
 
     Repeated inspections are safe: the queue deduplicates by repository, run
-    and job. An incomplete read or failed write propagates to the caller.
+    attempt and job. An incomplete read or failed write propagates to the caller.
     """
     events = inspect_runs(read, repo, runner_names, quiesce_started)
     for event in events:
         queue.ci_runner_loss_emit(host, event)
     return events
+
+
+def alerts(db):
+    """Expose durable losses to the standard alert collector until resolved."""
+    from .exploitation import _alert
+    rows = db.query("SELECT repo,run_id,run_attempt,job_id,host,runner_name,state,"
+                    "EXTRACT(EPOCH FROM detected_at) AS since FROM ci_vm_runner_loss "
+                    "WHERE state IN ('pending','failed')")
+    return [_alert('ci_runner_lost', None, row['since'], None, None,
+                   'Runner %s lost job %s for %s run %s attempt %s (%s).' % (
+                       row['runner_name'], row['job_id'], row['repo'], row['run_id'],
+                       row['run_attempt'], row['state']),
+                   host=row['host'], repo=row['repo'], run_id=row['run_id'],
+                   run_attempt=row['run_attempt'], job_id=row['job_id']) for row in rows]
