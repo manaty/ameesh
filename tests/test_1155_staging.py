@@ -1040,17 +1040,41 @@ class StagingTest(unittest.TestCase):
                           and ('root@10.77.0.2 ' in l or 'pc-smichea' in l)],
                          self.calls())
 
-    def test_controles_vm_sans_etiquette_trace_et_garde_la_demande(self):
-        """#9837 : sans etiquette de release unique, aucun contenu non
-        atteste n'est installe ; le retard et sa demande restent."""
+    def test_controles_vm_rattrapage_tete_sans_etiquette_efface_le_retard(self):
+        """#9837 : une tete verte hors creneau, sans etiquette, suit le commit
+        staging sur main et efface le retard quand la copie est reposee."""
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        self.rattrapage_repose_health()
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        traces = self.traces()
+        controles = [t for t in traces if t['hote'] == 'ameesh-agents-1'
+                     and t['etape'] == 'controles-vm'][0]
+        self.assertEqual(controles['verdict'], 'ok', controles)
+        trace = [t for t in traces if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'adapter-rattrapage'][0]
+        self.assertEqual(trace['verdict'], 'ok', trace)
+        appels = [l for l in self.calls()
+                  if l.startswith('adapter-rattrapage ')
+                  and 'ameesh-vm-adapter-catchup --staging ' + self.sha in l]
+        self.assertEqual(len(appels), 1, self.calls())
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('venv-python - bureau ')], self.calls())
+
+    def test_controles_vm_sans_etiquette_suit_la_tete_staging(self):
+        """#9837 : sans etiquette unique, le helper suit le commit staging
+        atteste ; sans copie reposee le retard et sa demande restent."""
         self.installer_controles({'checks/health.py': 'health ancien\n'})
         p = self.run_staging()
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         trace = [t for t in self.traces()
                  if t['hote'] == 'ameesh-agents-1'
                  and t['etape'] == 'adapter-rattrapage'][0]
-        self.assertEqual(trace['verdict'], 'non-concluant')
-        self.assertIn('aucune etiquette de release', trace['detail'])
+        self.assertEqual(trace['verdict'], 'ok')
+        appels = [l for l in self.calls()
+                  if l.startswith('adapter-rattrapage ')
+                  and 'ameesh-vm-adapter-catchup --staging ' + self.sha in l]
+        self.assertEqual(len(appels), 3, self.calls())
         controles = [t for t in self.traces()
                      if t['hote'] == 'ameesh-agents-1'
                      and t['etape'] == 'controles-vm'][0]

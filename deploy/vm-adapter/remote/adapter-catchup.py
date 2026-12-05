@@ -6,33 +6,39 @@ Every staging deploys a commit to the agent VMs, but the root copy of the VM
 adapter (``/opt/ameesh-vm-adapter``) used to follow only through a manual
 office gesture.  This helper is that gesture, bounded and idempotent: the
 staging sequence calls it over its existing root SSH channel once per host,
-only for a stale copy and only when the deployed commit is a release tag.
-The helper verifies the release itself against the protected forge, refuses
-any downgrade, installs the runtime, the fixed root files and the target venv,
-and publishes a health receipt.
+only for a stale copy.  The deployed commit is either a release tag or an
+untagged green head on the protected ``main`` branch (staging outside a
+release slot).  The helper verifies that anchor itself against the protected
+forge, refuses any downgrade, installs the runtime, the fixed root files and
+the target venv, and publishes a health receipt.
 
 Install this file root:root 0755 as
-``/usr/local/sbin/ameesh-vm-adapter-catchup``.  It takes exactly two
-arguments::
+``/usr/local/sbin/ameesh-vm-adapter-catchup``.  It takes two arguments in
+either form::
 
     ameesh-vm-adapter-catchup vX.Y.Z <full-deployed-commit>
+    ameesh-vm-adapter-catchup --staging <full-deployed-commit>
 
 The caller's environment, stdin, current directory, checkout and paths are
-never used.  The tag must resolve to the given full commit, and that commit
-must be an ancestor of the forge's ``main``, carry the release engine marker,
-match ``[project] version`` and have its release notes.  These are the same
-anchors as the office R3 reinstall (``adapter-reinstall.py``); unlike R3 this
-helper is not a sudo rule and has no expiry: its one-time pose is the bureau's
-root gesture, and removing the file revokes it.
+never used.  In the release form the tag must resolve to the given full
+commit, and that commit must be an ancestor of the forge's ``main``, carry
+the release engine marker, match ``[project] version`` and have its release
+notes.  In the staging form the commit must be an ancestor of the forge's
+``main`` and its ``[project] version`` must be readable.  Both forms refuse a
+version lower than the live one and, for an untagged commit at the same
+version, a commit that is not a descendant of the installed one.  The release
+anchors are the same as the office R3 reinstall (``adapter-reinstall.py``);
+unlike R3 this helper is not a sudo rule and has no expiry: its one-time pose
+is the bureau's root gesture, and removing the file revokes it.
 
 What it does, in order, under a non-blocking lock:
 
 1. reads the version of the live ``venv`` symlink and refuses a lower release;
-2. fetches the tag and ``main`` into a private root-owned bare repository
-   under ``/opt/ameesh-vm-adapter`` and checks the anchor above;
+2. fetches the tag (release form) and ``main`` into a private root-owned bare
+   repository under ``/opt/ameesh-vm-adapter`` and checks the anchor above;
 3. extracts ``src-<sha12>`` and builds ``venv-<sha12>`` (isolated pip, binary
    wheels only), or reuses an existing pair only after proving it belongs to
-   this tag/commit;
+   this commit;
 4. replaces each of the three fixed root files atomically (``checks/health.py``,
    ``checks/venv-processus.py``, ``remote/vm-remote.py``), then switches the
    ``venv`` symlink (``venv-previous`` keeps the old target);
@@ -142,13 +148,15 @@ def read_file(path, limit=MAX_JSON):
 
 
 def request(args):
-    """Exactly one release tag and the full commit the staging attested."""
+    """A release tag (or --staging) and the full commit the staging attested."""
     if len(args) != 2:
-        raise Refused('one release tag and one full commit required')
+        raise Refused('one release tag or --staging and one full commit required')
     tag, commit = args
+    if tag == '--staging':
+        tag = None
+    elif len(tag) > 64 or not TAG.fullmatch(tag):
+        raise Refused('release tag vX.Y.Z or --staging required')
     commit = commit.lower()
-    if len(tag) > 64 or not TAG.fullmatch(tag):
-        raise Refused('release tag vX.Y.Z required')
     if len(commit) != 40 or not SHA.fullmatch(commit):
         raise Refused('full deployed commit required')
     return tag, commit
@@ -190,15 +198,56 @@ def fetch(tag, expected, work):
     version = tag[1:]
     if ('ameesh-release: ' + version) not in message.splitlines():
         raise Refused('tag is not a release engine commit')
-    metadata = run(git + ['show', sha + ':pyproject.toml'], cwd=work).decode()
-    project = re.search(r'(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)', metadata)
-    if not project or not re.search(
-            r'^version\s*=\s*"' + re.escape(version) + r'"\s*$',
-            project[1], re.MULTILINE):
+    if pyproject_version(git, sha, work) != version:
         raise Refused('package version differs from release tag')
     run(git + ['cat-file', '-e', sha + ':docs/versions/' + version + '.md'],
         cwd=work)
     return sha, git
+
+
+def pyproject_version(git, sha, work):
+    """The X.Y.Z [project] version committed at ``sha``."""
+    metadata = run(git + ['show', sha + ':pyproject.toml'], cwd=work).decode()
+    project = re.search(r'(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)', metadata)
+    found = (re.search(r'^version\s*=\s*"([^"]+)"\s*$', project[1], re.MULTILINE)
+             if project else None)
+    if not found or not TAG.fullmatch('v' + found[1]):
+        raise Refused('package version X.Y.Z required')
+    return found[1]
+
+
+def fetch_staging(expected, work):
+    """Fetch protected main; return (commit, git argv, version) for a head.
+
+    An off-schedule staging deploys a green head without a release tag.  The
+    authorization is then the protected ``main`` branch itself: the commit the
+    staging attests must be one of its commits, fetched from the forge, never
+    from the caller's checkout.
+    """
+    repo = work / 'repository.git'
+    run(['/usr/bin/git', '-c', 'init.templateDir=', 'init', '--bare', repo],
+        cwd=work)
+    git = ['/usr/bin/git', '--git-dir=' + str(repo),
+           '-c', 'core.hooksPath=/dev/null']
+    run(git + ['fetch', '--no-tags', ORIGIN,
+               'refs/heads/main:refs/remotes/origin/main'], cwd=work)
+    try:
+        sha = run(git + ['rev-parse', '--verify', expected + '^{commit}'],
+                  cwd=work).decode().strip().lower()
+    except Refused:
+        raise Refused('staging commit absent from the forge main history') from None
+    if not SHA.fullmatch(sha):
+        raise Refused('full staging commit required')
+    if sha != expected:
+        # The staging passed the commit it deployed; a forged object must not
+        # substitute another one.
+        raise Refused('staging commit is not the forge commit')
+    try:
+        run(git + ['merge-base', '--is-ancestor', sha,
+                   'refs/remotes/origin/main'], cwd=work)
+    except Refused:
+        raise Refused('staging commit is not on the protected main') from None
+    return sha, git, pyproject_version(git, sha, work)
 
 
 def unpack(archive, destination):
@@ -300,6 +349,53 @@ def no_downgrade(tag, previous):
     if requested < installed:
         raise Refused('release downgrade refused')
     return version
+
+
+def installed_commit(previous, git):
+    """Full commit named by ``venv-<sha12>``, resolved in the fetched history.
+
+    The live commit is only a twelve-hex prefix.  It is resolved inside the
+    already fetched protected main; an unknown or ambiguous prefix returns
+    None and the caller falls back to the version comparison only.
+    """
+    prefix = previous.name[len('venv-'):]
+    if not re.fullmatch(r'[0-9a-f]{%d}' % COURT, prefix):
+        return None
+    try:
+        names = run(git + ['rev-parse', '--disambiguate=' + prefix],
+                    cwd='/').decode().split()
+    except Refused:
+        return None
+    commits = []
+    for name in names:
+        try:
+            kind = run(git + ['cat-file', '-t', name], cwd='/').decode().strip()
+        except Refused:
+            continue
+        if kind == 'commit':
+            commits.append(name.lower())
+    return commits[0] if len(commits) == 1 else None
+
+
+def no_downgrade_staging(sha, previous, git, version, installed_version):
+    """Refuse a lower version, or an untagged head behind the live commit."""
+    requested = tuple(map(int, version.split('.')))
+    current = tuple(map(int, installed_version.split('.')))
+    if requested < current:
+        raise Refused('release downgrade refused')
+    installed = installed_commit(previous, git)
+    if installed is None:
+        if requested == current:
+            raise Refused('cannot prove non-regression: installed commit '
+                          'unknown and version unchanged')
+        return installed_version
+    if installed == sha:
+        return installed_version
+    try:
+        run(git + ['merge-base', '--is-ancestor', installed, sha], cwd='/')
+    except Refused:
+        raise Refused('staging head is not a descendant of the installed commit') from None
+    return installed_version
 
 
 def point(link, target, work):
@@ -518,7 +614,7 @@ def existing(source, venv, *, version, sha):
 
 
 def catchup(tag, sha):
-    """Install one verified release and publish the bounded result."""
+    """Install one verified release or staging head and publish the result."""
     trusted(BASE, directory=True)
     fd = os.open(LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                  0o600)
@@ -526,11 +622,20 @@ def catchup(tag, sha):
         trusted(LOCK)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         previous = previous_venv()
-        installed_version = no_downgrade(tag, previous)
-        version = tag[1:]
+        if tag is None:
+            installed_version = metadata(previous)[0]
+        else:
+            installed_version = no_downgrade(tag, previous)
+        version = ''
         with tempfile.TemporaryDirectory(prefix='.catchup-', dir=BASE) as directory:
             work = Path(directory)
-            resolved, git = fetch(tag, sha, work)
+            if tag is None:
+                resolved, git, version = fetch_staging(sha, work)
+                no_downgrade_staging(resolved, previous, git, version,
+                                     installed_version)
+            else:
+                resolved, git = fetch(tag, sha, work)
+                version = tag[1:]
             source = BASE / ('src-' + resolved[:COURT])
             venv = BASE / ('venv-' + resolved[:COURT])
             created = False
@@ -569,9 +674,10 @@ def catchup(tag, sha):
                 verdict = {'ok': 'ok',
                            'red': 'sante-ko'}.get(state['verdict'],
                                                  'sante-non-concluante')
-                receipt = {'schema': SCHEMA, 'verdict': verdict, 'tag': tag,
-                           'sha': resolved, 'version': version,
-                           'previous': installed_version,
+                receipt = {'schema': SCHEMA, 'verdict': verdict,
+                           'anchor': 'release' if tag else 'staging',
+                           'tag': tag or '', 'sha': resolved,
+                           'version': version, 'previous': installed_version,
                            'venv': venv.name, 'files': files,
                            'health': state, 'health_started': started_ok,
                            'already': not created and not switched}

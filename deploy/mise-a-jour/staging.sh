@@ -1712,9 +1712,10 @@ controles_vm_hote() {  # nom -> rapport JSON, code 0 (ok/absent) | 1 (retard) | 
 }
 
 # #9837 : le staging est le moment qui possede a la fois le commit deploye et
-# l'acces root a la VM. Une etiquette de release unique sur ce commit autorise
-# le helper root a rattraper /opt/ameesh-vm-adapter ; sans etiquette, aucun
-# contenu non atteste n'est installe (le retard reste un fait, pas une panne).
+# l'acces root a la VM. Une etiquette de release unique sur ce commit fait
+# verifier la release par le helper root ; sans etiquette unique (tete verte
+# hors creneau), le helper suit le commit staging atteste, ancetre de main sur
+# la forge. Un refus laisse le retard en fait durable, jamais une panne.
 etiquette_release() {  # sha -> vX.Y.Z, code 1 si aucune ou plusieurs
   local sha=$1 tag obj peeled tags=""
   while IFS=' ' read -r tag obj peeled; do
@@ -1731,17 +1732,22 @@ etiquette_release() {  # sha -> vX.Y.Z, code 1 si aucune ou plusieurs
   printf '%s\n' "$tags"
 }
 
-# Le helper verifie lui-meme l'etiquette contre la forge, refuse toute
-# descente de version et publie un recu ; ici, seul son rapport borne est lu.
-rattrapage_vm() {  # nom tag sha -> rapport JSON normalise
-  local nom=$1 tag=$2 sha=$3 sortie rc=0
-  if ! [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
-     || ! [[ $sha =~ ^[0-9a-f]{40}$ ]]; then
+# Le helper verifie lui-meme l'etiquette ou l'ancetre main contre la forge,
+# refuse toute descente de version et publie un recu ; ici, seul son rapport
+# borne est lu. Un tag vide demande la forme --staging (tete non etiquetee).
+rattrapage_vm() {  # nom tag-ou-vide sha -> rapport JSON normalise
+  local nom=$1 tag=$2 sha=$3 sortie rc=0 commande
+  if ! [[ $sha =~ ^[0-9a-f]{40}$ ]] \
+     || { [ -n "$tag" ] && ! [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }; then
     printf '{"schema": "ameesh-vm-adapter-catchup/1", "verdict": "non-concluant", "detail": "parametres de rattrapage invalides"}\n'
     return 0
   fi
-  sortie=$(ssh_lire "${CIBLE[$nom]}" \
-    "/usr/local/sbin/ameesh-vm-adapter-catchup $tag $sha" 2>/dev/null) || rc=$?
+  if [ -n "$tag" ]; then
+    commande="/usr/local/sbin/ameesh-vm-adapter-catchup $tag $sha"
+  else
+    commande="/usr/local/sbin/ameesh-vm-adapter-catchup --staging $sha"
+  fi
+  sortie=$(ssh_lire "${CIBLE[$nom]}" "$commande" 2>/dev/null) || rc=$?
   printf '%s' "$sortie" | python3 -c '
 import json, sys
 rc = int(sys.argv[1])
@@ -1850,9 +1856,10 @@ print("%s%s" % (etat, ": " + raison if raison else ""))
   # #9837 / #9623 / #9794 : comparer les copies root et le venv cible de
   # l'adaptateur VM au commit deploye, apres l'activation des runners et
   # avant la sante. Une difference est un fait, pas une panne de l'hote. Sur
-  # une VM d'agents, un `retard` et une etiquette de release unique sur le
-  # commit declenchent le rattrapage root ; le helper re-verifie la forge et
-  # refuse toute descente de version. Le rapport final est la preuve tracee.
+  # une VM d'agents, un `retard` declenche le rattrapage root : le helper
+  # verifie l'etiquette de release unique ou, a defaut, l'ancetre du commit
+  # staging sur main, contre la forge, et refuse toute descente de version.
+  # Le rapport final est la preuve tracee.
   controles_json=""
   controles_json=$(controles_vm_hote "$nom") || true
   controles_verdict=""
@@ -1876,9 +1883,11 @@ print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
   rattrapage_verdict=""
   rattrapage_detail=""
   if [ "$(mode_de "$nom")" = agents ] && [ "$controles_verdict" = retard ]; then
-    if tag_rattrapage=$(etiquette_release "$SHA"); then
-      rattrapage_json=$(rattrapage_vm "$nom" "$tag_rattrapage" "$SHA")
-      IFS=$'\t' read -r rattrapage_verdict rattrapage_detail < <(printf '%s' "$rattrapage_json" | python3 -c '
+    # Une etiquette unique fait verifier la release ; son absence (tete verte
+    # hors creneau) fait suivre le commit staging atteste sur main.
+    tag_rattrapage=$(etiquette_release "$SHA") || tag_rattrapage=""
+    rattrapage_json=$(rattrapage_vm "$nom" "$tag_rattrapage" "$SHA")
+    IFS=$'\t' read -r rattrapage_verdict rattrapage_detail < <(printf '%s' "$rattrapage_json" | python3 -c '
 import json, sys
 try:
     data = json.loads(sys.stdin.read() or "{}")
@@ -1889,11 +1898,11 @@ if not isinstance(data, dict):
 print("%s\t%s" % (data.get("verdict") or "non-concluant",
                   data.get("detail") or "rapport illisible"))
 ' 2>/dev/null) || true
-      [ -n "$rattrapage_verdict" ] || rattrapage_verdict="non-concluant"
-      [ -n "$rattrapage_detail" ] || rattrapage_detail="rapport illisible"
-      # Relire apres le geste root : seule cette lecture finale est tracee.
-      controles_json=$(controles_vm_hote "$nom") || true
-      IFS=$'\t' read -r controles_verdict controles_detail controles_lots < <(printf '%s' "$controles_json" | python3 -c '
+    [ -n "$rattrapage_verdict" ] || rattrapage_verdict="non-concluant"
+    [ -n "$rattrapage_detail" ] || rattrapage_detail="rapport illisible"
+    # Relire apres le geste root : seule cette lecture finale est tracee.
+    controles_json=$(controles_vm_hote "$nom") || true
+    IFS=$'\t' read -r controles_verdict controles_detail controles_lots < <(printf '%s' "$controles_json" | python3 -c '
 import json, sys
 try:
     data = json.loads(sys.stdin.read() or "{}")
@@ -1905,13 +1914,8 @@ print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
                       data.get("detail") or "rapport illisible",
                       ",".join(data.get("lots") or [])))
 ' 2>/dev/null) || true
-      [ -n "$controles_verdict" ] || controles_verdict="non-concluant"
-      [ -n "$controles_detail" ] || controles_detail="rapport illisible"
-    else
-      rattrapage_json='{"schema": "ameesh-vm-adapter-catchup/1", "verdict": "non-concluant", "detail": "aucune etiquette de release vX.Y.Z unique sur ce commit"}'
-      rattrapage_verdict="non-concluant"
-      rattrapage_detail="aucune etiquette de release vX.Y.Z unique sur ce commit"
-    fi
+    [ -n "$controles_verdict" ] || controles_verdict="non-concluant"
+    [ -n "$controles_detail" ] || controles_detail="rapport illisible"
     trace "$nom" adapter-rattrapage "$rattrapage_verdict" "$rattrapage_detail" "$rattrapage_json"
   fi
   trace "$nom" controles-vm "$controles_verdict" "$controles_detail" "$controles_json"
@@ -1978,7 +1982,7 @@ if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ] \
       controles_texte+=$'\n'"Lots dont le correctif reste inactif tant que la copie root n'est pas reposee (ne pas les declarer faits) : ${controles_lots_texte% }."
     fi
     controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh) et le venv adaptateur cible (/opt/ameesh-vm-adapter/venv -> venv-<sha12>, etape 2 du README vm-adapter), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
-    controles_texte+=$'\n\n'"Rattrapage automatique : poser une fois l'outil deploy/vm-adapter/remote/adapter-catchup.py en /usr/local/sbin/ameesh-vm-adapter-catchup, root:root 0755 (README vm-adapter) ; il vérifie l'étiquette de release et refuse toute descente de version. Le staging suivant rattrape alors seul."
+    controles_texte+=$'\n\n'"Rattrapage automatique : poser une fois l'outil deploy/vm-adapter/remote/adapter-catchup.py en /usr/local/sbin/ameesh-vm-adapter-catchup, root:root 0755 (README vm-adapter) ; il vérifie l'étiquette de release ou, à défaut, que le commit staging est un ancêtre de main sur la forge, et refuse toute descente de version. Le staging suivant rattrape alors seul."
   fi
   if [ "${#CONTROLES_VM_SANTE[@]}" -gt 0 ]; then
     [ -z "$controles_texte" ] || controles_texte+=$'\n\n'

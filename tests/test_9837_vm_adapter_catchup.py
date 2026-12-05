@@ -29,12 +29,15 @@ SHA = '9f106ed084e0' + 'a' * 28
 
 
 class BoundariesTest(unittest.TestCase):
-    def test_request_is_exactly_one_tag_and_one_full_commit(self):
+    def test_request_is_one_tag_or_staging_and_one_full_commit(self):
         self.assertEqual(catchup.request([TAG, SHA]), (TAG, SHA.lower()))
+        self.assertEqual(catchup.request(['--staging', SHA]), (None, SHA.lower()))
         for args in ([], [TAG], [TAG, SHA, 'extra'], ['1.89.0', SHA],
                      ['v01.89.0', SHA], ['v1.89.0-rc1', SHA],
                      [TAG + '\n', SHA], [TAG, SHA[:39]], [TAG, SHA + 'a'],
-                     [TAG, 'g' * 40], ['--help', SHA]):
+                     [TAG, 'g' * 40], ['--help', SHA], ['--staging'],
+                     ['--staging', SHA, 'extra'], ['--staging', SHA[:39]],
+                     ['--staging', 'g' * 40], ['--staging', TAG]):
             with self.subTest(args=args), self.assertRaises(catchup.Refused):
                 catchup.request(args)
 
@@ -225,6 +228,66 @@ class FetchTest(unittest.TestCase):
                     catchup.fetch(TAG, SHA, work)
 
 
+    def test_fetch_staging_follows_an_untagged_commit_on_main(self):
+        forge = self.make_forge()
+        (forge / 'marker').write_text('green head\n')
+        self.git(forge, 'add', '.')
+        self.git(forge, 'commit', '-qm', '#9999: green head without tag')
+        head = self.git(forge, 'rev-parse', 'HEAD')
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temp:
+            work = Path(temp)
+            with mock.patch.object(catchup, 'ORIGIN', str(forge)):
+                sha, command, version = catchup.fetch_staging(head, work)
+                self.assertEqual((sha, version), (head, '1.89.0'))
+                source = work / 'source'
+                source.mkdir()
+                catchup.extract(sha, command, source, work)
+                self.assertEqual((source / 'marker').read_text(), 'green head\n')
+            # A commit outside main never installs.
+            self.git(forge, 'checkout', '-q', '-b', 'outside')
+            (forge / 'marker').write_text('outside\n')
+            self.git(forge, 'add', '.')
+            self.git(forge, 'commit', '-qm', 'outside')
+            outside = self.git(forge, 'rev-parse', 'HEAD')
+            other = work / 'outside'
+            other.mkdir()
+            with self.assertRaisesRegex(catchup.Refused, 'absent'):
+                catchup.fetch_staging(outside, other)
+
+    def test_staging_downgrade_uses_installed_commit_ancestry(self):
+        forge = self.make_forge()
+        first = self.git(forge, 'rev-parse', 'HEAD')
+        for text in ('second\n', 'third\n'):
+            (forge / 'marker').write_text(text)
+            self.git(forge, 'add', '.')
+            self.git(forge, 'commit', '-qm', text.strip())
+        third = self.git(forge, 'rev-parse', 'HEAD')
+        second = self.git(forge, 'rev-parse', 'HEAD~1')
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temp:
+            work = Path(temp)
+            with mock.patch.object(catchup, 'ORIGIN', str(forge)):
+                _, git, version = catchup.fetch_staging(third, work)
+            previous = work / ('venv-' + second[:12])
+            previous.mkdir()
+            self.assertEqual(
+                catchup.no_downgrade_staging(third, previous, git, version,
+                                             '1.89.0'), '1.89.0')
+            with self.assertRaisesRegex(catchup.Refused, 'descendant'):
+                catchup.no_downgrade_staging(first, previous, git, version,
+                                             '1.89.0')
+            with self.assertRaisesRegex(catchup.Refused, 'downgrade'):
+                catchup.no_downgrade_staging(third, previous, git, '1.88.0',
+                                             '1.89.0')
+            unknown = work / ('venv-' + 'f' * 12)
+            unknown.mkdir()
+            with self.assertRaisesRegex(catchup.Refused, 'non-regression'):
+                catchup.no_downgrade_staging(third, unknown, git, version,
+                                             '1.89.0')
+            self.assertEqual(
+                catchup.no_downgrade_staging(third, unknown, git, '1.90.0',
+                                             '1.89.0'), '1.89.0')
+
+
 class FakeInstallTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
@@ -245,7 +308,9 @@ class FakeInstallTest(unittest.TestCase):
                                 side_effect=lambda: (
                                     self.new if (self.base / 'venv').resolve() == self.new
                                     else self.old))),
-                            ('no_downgrade', mock.Mock(return_value='1.88.0'))):
+                            ('no_downgrade', mock.Mock(return_value='1.88.0')),
+                            ('no_downgrade_staging',
+                             mock.Mock(return_value='1.88.0'))):
             patch = mock.patch.object(catchup, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -262,8 +327,10 @@ class FakeInstallTest(unittest.TestCase):
     def metadata(self, venv):
         return '1.89.0', self.source.as_uri()
 
-    def install(self, **overrides):
+    def install(self, tag=TAG, **overrides):
         defaults = {'fetch': mock.Mock(return_value=(SHA, [])),
+                    'fetch_staging': mock.Mock(
+                        return_value=(SHA, [], '1.89.0')),
                     'extract': self.extract, 'build': self.build,
                     'install_files': mock.Mock(return_value={}),
                     'metadata': self.metadata,
@@ -273,7 +340,7 @@ class FakeInstallTest(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.multiple(catchup, **defaults), \
                 mock.patch('sys.stdout', output):
-            code = catchup.catchup(TAG, SHA)
+            code = catchup.catchup(tag, SHA)
         self.last_output = output.getvalue()
         return code
 
@@ -290,6 +357,14 @@ class FakeInstallTest(unittest.TestCase):
         self.assertEqual(self.receipt()['sha'], SHA)
         self.assertFalse(self.receipt()['already'])
         self.assertEqual(self.receipt()['files'], {})
+
+    def test_untagged_staging_head_installs_through_the_staging_anchor(self):
+        fetch_release = mock.Mock()
+        self.assertEqual(self.install(tag=None, fetch=fetch_release), 0)
+        fetch_release.assert_not_called()
+        self.assertEqual((self.base / 'venv').resolve(), self.new)
+        self.assertEqual(self.receipt()['anchor'], 'staging')
+        self.assertEqual(self.receipt()['tag'], '')
 
     def test_second_run_reuses_the_proven_pair_and_writes_already(self):
         self.install()
