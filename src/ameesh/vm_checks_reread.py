@@ -147,7 +147,8 @@ def overlay(controles, sha, since, rereads) -> dict | None:
         # An undated attestation cannot prove a read fresher than itself.
         if since is None or at < since:
             continue
-        if hote not in latest or at >= latest[hote][0]:
+        # stored() is newest first: on a tie, the first read seen is the newest.
+        if hote not in latest or at > latest[hote][0]:
             latest[hote] = (at, report)
     changed = {hote: host_sheet(report) for hote, (_, report) in latest.items()
                if report.get("verdict") in CONCLUSIVE}

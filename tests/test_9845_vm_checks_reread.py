@@ -54,6 +54,14 @@ class OverlayAlertTest(unittest.TestCase):
             'ameesh-agents-2': stale(['#9801'], CONFIG),
             'ameesh-agents-3': {'verdict': 'ok', 'detail': ''}}))]
 
+    def test_a_la_meme_seconde_la_relecture_la_plus_recente_l_emporte(self):
+        # stored() rend les relectures de la plus récente à la plus ancienne.
+        rows = [reread('ameesh-agents-1', 'retard', lots=['#9900']),
+                reread('ameesh-agents-1', 'ok')]
+        found = staging_watch.vm_checks_findings(self.rows, rows)
+        self.assertIn('ameesh-agents-1', found[0]['hosts'])
+        self.assertIn('#9900', found[0]['lots'])
+
     def test_sans_relecture_l_alerte_reste(self):
         found = staging_watch.vm_checks_findings(self.rows)
         self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
