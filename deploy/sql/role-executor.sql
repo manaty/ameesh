@@ -76,6 +76,12 @@ SELECT format('REVOKE EXECUTE ON FUNCTION %I.ameesh_module_agent(text) FROM %I',
  WHERE EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                WHERE n.nspname = :'schema' AND p.proname = 'ameesh_module_agent'
                  AND p.prosecdef) \gexec
+-- Repair grants made by 0632 under the owner's function default privileges.
+SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM %I', p.oid::regprocedure, :'role')
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = :'schema' AND p.prosecdef
+   AND p.oid IN (to_regprocedure(format('%I.ameesh_roadmap_link_agent_authorized(text,text,text,bigint)', :'schema')),
+                 to_regprocedure(format('%I.ameesh_roadmap_link_lock_project(text,text)', :'schema'))) \gexec
 -- Module policy writes belong exclusively to isolated canon synchronization.
 SELECT format('REVOKE INSERT, UPDATE, DELETE ON %I.project_modules FROM %I',
               :'schema', :'role') WHERE to_regclass(format('%I.project_modules', :'schema')) IS NOT NULL \gexec

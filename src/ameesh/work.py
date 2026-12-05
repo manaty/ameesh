@@ -645,6 +645,34 @@ def existing_by_unique_ref(db: Db, key) -> dict | None:
     return dict(row, existing=True) if row is not None else None
 
 
+#: #9790 : borne de la recherche en vrac par clé durable (`work show --unique-ref`)
+MAX_UNIQUE_REFS = 1000
+
+
+def by_unique_refs(db: Db, keys) -> dict:
+    """#9790 (manaty/ameesh#7044, point 4) : les lots qui portent ces clés
+    durables, tous projets et états confondus, en une lecture. La clé est
+    globale au mesh (index unique de 0555) : un planificateur externe y
+    retrouve le lot d'un autre dépôt pour écrire un lien `part_of` ou un
+    prérequis inter-projets. Rend `unique_refs` (ordre d'appel, doublons
+    retirés), `lots` (par clé demandée, avec `project`) et `missing`."""
+    wanted = list(dict.fromkeys(normalize_unique_ref(key) for key in keys))
+    if not wanted:
+        raise WorkError("--unique-ref: at least one key")
+    if len(wanted) > MAX_UNIQUE_REFS:
+        raise WorkError("--unique-ref: at most %d keys per read" % MAX_UNIQUE_REFS)
+    found = {row["unique_ref"]: row for row in storage.of(db).work.by_unique_refs(wanted)}
+    lots = []
+    for key in wanted:
+        row = found.get(key)
+        if row is not None:
+            project = ((row.get("app") or "").strip() or (row.get("team") or "").strip()
+                       or (row.get("workstream") or "").strip() or None)
+            lots.append(dict(row, project=project))
+    return {"unique_refs": wanted, "lots": lots,
+            "missing": [key for key in wanted if key not in found]}
+
+
 def normalize_external_session(session) -> str | None:
     """#6839 : la session qui porte (ou que le feu nomme pour) un geste
     d'exécutant externe, ou None.
@@ -4167,14 +4195,14 @@ def _declared_merge_commit(item: dict, sha: str, *, repo: str | None = None,
 
 
 def _merged_pr(item: dict, ref: str, *, sha: str = "", db=None, announce=None,
-               gh=None) -> tuple[str, str, int | None]:
+               gh=None, delivery_branch: str = "") -> tuple[str, str, int | None]:
     """#2603 : preuve d'une PR fusionnée hors du dépôt du lot (canon, home).
 
     `--pr owner/repo#N` : lit la PR par `gh`, exige l'état MERGED et rend
     `(commit de fusion, référence de la PR, id du gel vérifié)`. La tête de
     la PR doit être le gel du lot (ou, sans gel, sa branche) : une PR
     quelconque ne ferme pas un lot. GitHub doit rendre le commit de fusion,
-    et ce commit doit être entré dans la branche par défaut du dépôt de la PR
+    et ce commit doit être entré dans la branche de livraison déclarée ou, à défaut, la branche par défaut du dépôt de la PR
     (`compare` `behind`/`identical`) : une PR fusionnée sur une base morte
     n'est pas livrée (home#112/#113). `--sha` n'est qu'un contrôle d'égalité.
     Aucune écriture."""
@@ -4247,22 +4275,24 @@ def _merged_pr(item: dict, ref: str, *, sha: str = "", db=None, announce=None,
     # défaut reste livrée (le commit y est alors ancêtre) ; une base morte qui
     # n'y est pas entrée ne ferme pas le lot (home#112/#113).
     base = str(data.get("baseRefName") or "").strip()
-    try:
-        proc = reader(["repo", "view", slug, "--json", "defaultBranchRef"])
-    except OSError as exc:
-        raise WorkError("--pr %s: `gh repo view` unavailable: %s" % (pr_ref, exc)) from exc
-    if proc.returncode != 0:
-        raise WorkError("--pr %s: cannot read the default branch of %s: %s: nothing declared"
-                        % (pr_ref, slug, (proc.stderr or proc.stdout or "").strip()[:300]))
-    try:
-        repo_view = land._json(proc, "gh repo view", dict)
-    except Exception as exc:  # noqa: BLE001 - a malformed view proves nothing
-        raise WorkError("--pr %s: unreadable repository view: %s" % (pr_ref, exc)) from exc
-    default = str(((repo_view.get("defaultBranchRef") or {}) or {}).get("name")
-                  or "").strip()
+    default = delivery_branch
     if not default:
-        raise WorkError("--pr %s: %s reports no default branch: nothing declared"
-                        % (pr_ref, slug))
+        try:
+            proc = reader(["repo", "view", slug, "--json", "defaultBranchRef"])
+        except OSError as exc:
+            raise WorkError("--pr %s: `gh repo view` unavailable: %s" % (pr_ref, exc)) from exc
+        if proc.returncode != 0:
+            raise WorkError("--pr %s: cannot read the default branch of %s: %s: nothing declared"
+                            % (pr_ref, slug, (proc.stderr or proc.stdout or "").strip()[:300]))
+        try:
+            repo_view = land._json(proc, "gh repo view", dict)
+        except Exception as exc:  # noqa: BLE001 - a malformed view proves nothing
+            raise WorkError("--pr %s: unreadable repository view: %s" % (pr_ref, exc)) from exc
+        default = str(((repo_view.get("defaultBranchRef") or {}) or {}).get("name")
+                      or "").strip()
+        if not default:
+            raise WorkError("--pr %s: %s reports no default branch: nothing declared"
+                            % (pr_ref, slug))
     try:
         proc = reader(["api", "repos/%s/compare/%s...%s"
                        % (slug, quote(default, safe=""), quote(merge, safe=""))])
@@ -4330,7 +4360,7 @@ def _merge_proof_repo(item: dict, repo: str | None, cfg=None, *,
 
 def merged(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: str = "",
            repo: str | None = None, migration_landed: int | None = None, cfg=None,
-           announce=None, pr: str | None = None) -> dict:
+           announce=None, pr: str | None = None, delivery_branch: str = "") -> dict:
     """`ameesh work merged` : la livraison `git-merge` de `deliver` (L99 T2),
     preuve `{sha, pr}` ; voir `record_merge`."""
     # #7795 : le libellé d'un numéro atterri se lit à la configuration de
@@ -4339,6 +4369,8 @@ def merged(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: str = 
     evidence = {"sha": sha}
     if pr is not None:
         evidence["pr"] = pr
+    if delivery_branch:
+        evidence["delivery_branch"] = delivery_branch
     return deliver(db, item_id, connector=merge_connector(), evidence=evidence,
                    actor=actor, note=note, repo=repo, migration_landed=migration_landed,
                    cfg=cfg, announce=announce)
@@ -4346,7 +4378,7 @@ def merged(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: str = 
 
 def record_merge(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: str = "",
                  repo: str | None = None, migration_landed: int | None = None, cfg=None,
-                 announce=None, pr: str | None = None) -> dict:
+                 announce=None, pr: str | None = None, delivery_branch: str = "") -> dict:
     """`ameesh work merged <id> --sha S | --pr owner/repo#N` : une fusion faite
     hors PR et sans gel (fusion locale sur la branche cible), ou une PR
     fusionnée hors du dépôt du lot (#2603), se déclare en une fois.
@@ -4362,8 +4394,8 @@ def record_merge(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: 
     `pr="owner/repo#N"` (#2603) : la preuve est la PR fusionnée d'un AUTRE
     dépôt que celui du lot (une PR du canon pour un lot d'ameesh) ; sa tête
     doit être le gel du lot, GitHub doit rendre son commit de fusion, et ce
-    commit doit être entré dans la branche par défaut du dépôt de la PR
-    (`compare` `behind`/`identical`, un doute refuse) ; `--sha` n'est qu'un
+    commit doit être entré dans la branche de livraison déclarée, ou à défaut
+    dans la branche par défaut du dépôt de la PR (`compare` `behind`/`identical`, un doute refuse) ; `--sha` n'est qu'un
     contrôle d'égalité avec ce commit. La lecture de la PR passe par `gh` ;
     aucune écriture avant le constat.
 
@@ -4400,6 +4432,9 @@ def record_merge(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: 
     balayage, sinon l'avertissement « aucun dépôt lisible » conseillerait un
     geste qui répond « already merged: nothing to do ». La borne d'activation
     du rattrapage (fusion antérieure non relue) reste appliquée."""
+    delivery_branch = (delivery_branch or "").strip()
+    if delivery_branch and not pr:
+        raise WorkError("--delivery-branch requires --pr")
     pr_text = (pr or "").strip()
     retry_review = bool((repo or "").strip() or pr_text)
     text = (sha or "").strip().lower()
@@ -4428,7 +4463,8 @@ def record_merge(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: 
                                    project=(item.get("app") or None))
         if pr_text:
             text, pr_ref, frozen_id = _merged_pr(
-                item, pr_text, sha=text, db=db, announce=announce)
+                item, pr_text, sha=text, db=db, announce=announce,
+                delivery_branch=delivery_branch)
             proof_guard = {"frozen_id": frozen_id, "unfrozen": frozen_id is None}
             proof_repo = _merge_proof_repo(item, repo, cfg, pr_ref=pr_ref)
         else:
@@ -4455,6 +4491,8 @@ def record_merge(db: Db, item_id: int, *, sha: str = "", note: str = "", actor: 
         if repaired is not None:
             return repaired
     extra = (note or "").strip()
+    if delivery_branch and pr_ref:
+        extra = (extra + " — " if extra else "") + "delivery branch %s" % delivery_branch
     if landed is not None:
         mention = "migration %s landed" % migration_layout(
             item, cfg, repo=landed[1]).label(landed[0])

@@ -682,6 +682,7 @@ class Operations(interface.Operations):
                " input_tokens, cached_input_tokens, output_tokens, work_item_id,"
                " inputs, to_jsonb(turn_costs)->'attribution' AS attribution,"
                " to_jsonb(turn_costs)->'service_tier' AS service_tier,"
+               " to_jsonb(turn_costs)->>'effort' AS effort,"
                " extract(epoch from recorded_at)::float8 AS recorded_ts,"
                " extract(epoch from started_at)::float8 AS started_ts"
                " FROM turn_costs WHERE recorded_at >= now() - make_interval(secs => %s)"

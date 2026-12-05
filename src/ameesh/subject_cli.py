@@ -27,6 +27,9 @@ def add_parsers(work_sub, func) -> None:
     p_add.add_argument("--title", required=True)
     p_add.add_argument("--app", default=None,
                        help="project; default: the creating agent's project")
+    p_add.add_argument("--order", type=int, default=None, metavar="N",
+                       help="#9790: rank of this phase in its project (0 first); replayed "
+                            "on an existing subject, moves it to that rank")
     p_add.add_argument("--github", default=None, metavar="OWNER/REPO#N",
                        help="#8195: adopt this existing GitHub issue as the subject's epic "
                             "(it must be readable by the mesh's GitHub identity)")
@@ -66,7 +69,8 @@ def _ts(value) -> str:
 
 
 def _subject_line(row: dict) -> str:
-    return "%-20s %-12s %-7s %-16s %s" % (
+    return "%-5s %-20s %-12s %-7s %-16s %s" % (
+        "—" if row.get("position") is None else row["position"],
         row["slug"][:20], (row.get("project") or "—")[:12], row["state"],
         _ts(row.get("created_ts")), row["title"])
 
@@ -113,7 +117,7 @@ def run(cfg, db, args: argparse.Namespace) -> int:
             subject_github.check_adoptable(
                 db, ctx.gh, args.github, subject=known)
         subject, created = work_subjects.add(db, args.slug, args.title, project=project,
-                                             actor=args.actor)
+                                             actor=args.actor, order=args.order)
         if ctx is not None:
             subject = subject_github.adopt(db, ctx, subject, args.github)
         if args.json:
@@ -143,7 +147,8 @@ def run(cfg, db, args: argparse.Namespace) -> int:
         if not rows:
             print("no subjects")
             return 0
-        print("%-20s %-12s %-7s %-16s %s" % ("SLUG", "PROJECT", "STATE", "CREATED", "TITLE"))
+        print("%-5s %-20s %-12s %-7s %-16s %s" % ("ORDER", "SLUG", "PROJECT", "STATE",
+                                                 "CREATED", "TITLE"))
         for row in rows:
             print(_subject_line(row))
         return 0
@@ -155,6 +160,8 @@ def run(cfg, db, args: argparse.Namespace) -> int:
                              ensure_ascii=False, indent=2, default=str))
             return 0
         print("subject  : %s (%s) — %s" % (subject["slug"], subject["project"], subject["title"]))
+        if subject.get("position") is not None:
+            print("order    : %s" % subject["position"])
         if subject.get("github_ref"):
             print("epic     : %s" % subject["github_ref"])
         print("state    : %s   author: %s   created: %s%s" % (

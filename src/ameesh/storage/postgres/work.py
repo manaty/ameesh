@@ -3440,6 +3440,14 @@ class WorkItems(interface.WorkItems):
             % item_columns(self.db), (text,))
         return rows[0] if rows else None
 
+    def by_unique_refs(self, keys) -> list[dict]:
+        wanted = sorted({str(k).strip() for k in keys if str(k or "").strip()})
+        if not wanted:
+            return []
+        return self.db.query(
+            "SELECT %s FROM work_items WHERE unique_ref IN (%s) ORDER BY id"
+            % (item_columns(self.db), ", ".join(["%s"] * len(wanted))), tuple(wanted))
+
     def by_package(self, package_id) -> list[dict]:
         return self.db.query(
             "SELECT %s FROM work_items WHERE package_id = %%s ORDER BY id" % item_columns(self.db),
@@ -3447,18 +3455,20 @@ class WorkItems(interface.WorkItems):
 
     # -- sujets (#8193, 0608) -------------------------------------------------
     _SUBJECT_COLUMNS = (
-        "id, project, slug, title, author, state, github_ref, closed_by,"
+        "id, project, slug, title, author, state, github_ref, closed_by, position,"
         " extract(epoch from created_at)::float8 AS created_ts,"
         " extract(epoch from closed_at)::float8 AS closed_ts")
 
-    def subject_add(self, project, slug, title, *, author) -> tuple[dict, bool]:
+    def subject_add(self, project, slug, title, *, author,
+                    position=None) -> tuple[dict, bool]:
         # ON CONFLICT DO NOTHING : deux créations concurrentes du même slug
         # rendent la même ligne, la seconde sans la réécrire.
         rows = self.db.query(
-            "INSERT INTO work_subjects (project, slug, title, author)"
-            " VALUES (%%s, %%s, %%s, %%s) ON CONFLICT (project, slug) DO NOTHING"
+            "INSERT INTO work_subjects (project, slug, title, author, position)"
+            " VALUES (%%s, %%s, %%s, %%s, %%s) ON CONFLICT (project, slug) DO NOTHING"
             " RETURNING %s" % self._SUBJECT_COLUMNS,
-            (project, slug, title, author or ""))
+            (project, slug, title, author or "",
+             None if position is None else int(position)))
         if rows:
             return rows[0], True
         return self.subjects(project=project, slug=slug)[0], False
@@ -3474,8 +3484,14 @@ class WorkItems(interface.WorkItems):
         if open_only:
             where += " AND state = 'open'"
         return self.db.query(
-            "SELECT %s FROM work_subjects%s ORDER BY project, slug"
+            "SELECT %s FROM work_subjects%s ORDER BY project, position NULLS LAST, slug"
             % (self._SUBJECT_COLUMNS, where), tuple(params))
+
+    def subject_set_position(self, subject_id, position) -> dict | None:
+        rows = self.db.query(
+            "UPDATE work_subjects SET position = %%s WHERE id = %%s RETURNING %s"
+            % self._SUBJECT_COLUMNS, (int(position), int(subject_id)))
+        return rows[0] if rows else None
 
     def subject_close(self, subject_id, *, actor) -> dict | None:
         rows = self.db.query(
@@ -4195,12 +4211,19 @@ class WorkItems(interface.WorkItems):
         """Les lots livrés (jalon `merged` ou `delivered`, #988), les plus
         récents d'abord : début mesuré, fin (fusion ou livraison), estimation en
         vigueur au début (sinon la première posée après, `late`), nombre
-        d'estimations posées."""
+        d'estimations posées.
+
+        #9773 : `created_ts` (la demande, origine du délai total) et
+        `delivered_ts` (le jalon `delivered`, quand il existe après la fusion ;
+        None quand la fusion EST la livraison, comme sur ameesh staging) ;
+        `title` et `body` nourrissent les lots similaires (#9772)."""
         sql = (
-            "SELECT w.id, w.type, w.app, w.workstream, w.title, w.state, w.assignee,"
-            "       w.change_size,"
+            "SELECT w.id, w.type, w.app, w.workstream, w.title, w.body,"
+            "       w.state, w.assignee, w.change_size,"
+            "       extract(epoch from w.created_at)::float8 AS created_ts,"
             "       extract(epoch from w.started_at)::float8 AS started_ts,"
             "       extract(epoch from fus.at)::float8 AS merged_ts,"
+            "       extract(epoch from fdel.at)::float8 AS delivered_ts,"
             "       coalesce(b.minutes, f.minutes, w.estimate_minutes) AS estimate_minutes,"
             "       coalesce(b.estimated_by, f.estimated_by, w.estimate_by) AS estimate_by,"
             "       coalesce(b.source, f.source, w.estimate_source) AS estimate_source,"
@@ -4219,6 +4242,12 @@ class WorkItems(interface.WorkItems):
             "                   AND (m.kind <> 'merged' OR "
             + _effective_merged("m") + ")) fus"
             "    ON fus.at IS NOT NULL"
+            # #9773 : le jalon de livraison hors cible, pour l'étape `delivery`
+            # du délai (0 quand la fusion est la livraison : pas de jalon, ou
+            # le même instant que `fus`).
+            "  LEFT JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
+            "                 WHERE m.work_item_id = w.id"
+            "                   AND m.kind = 'delivered') fdel ON true"
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e"
             "                      WHERE e.work_item_id = w.id AND w.started_at IS NOT NULL"
@@ -4277,6 +4306,11 @@ class WorkItems(interface.WorkItems):
 
     def measure(self, item_id):
         return self._dev.measure(item_id)
+
+    def measures(self, item_ids):
+        """#9773 : les mesures de ces lots en une lecture (phases, source),
+        pour le corpus du moteur d'estimation."""
+        return self._dev.measures(item_ids=item_ids)
 
     def turn_spans(self, item_id) -> list[dict]:
         """#796 : les tours attribués au lot (grand livre, 0423), dans l'ordre

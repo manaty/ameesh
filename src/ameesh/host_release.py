@@ -693,6 +693,14 @@ def return_targets(control, listing, controls, *, known_hosts, holds,
     agent mapped to None is doubt and wakes; an agent absent from `due` keeps
     the historical `actionable_lots` reading. `due=None` keeps the old
     reading for every agent (callers without the per-lot view).
+
+    #9781: an agent admitted on another open host is normally left to the
+    handoff path. That only holds while some host can actually serve it: with
+    no live lease, its active mail (or a pending prompt/restart) has no
+    executor anywhere, and waking this host is the only automatic way to run
+    that turn. Mail then wakes the withdrawn host even when the agent is
+    admitted elsewhere and unleased; a live lease keeps the handoff reading
+    (the running turn will read its mail).
     """
     if not control or control.get("mode") not in ("draining", "returning"):
         return []
@@ -736,7 +744,14 @@ def return_targets(control, listing, controls, *, known_hosts, holds,
             # admitted nowhere: not a host to wake for it
             continue
         if any(h in open_hosts and h != host for h in admitted):
-            continue
+            # #9781: a turn-requiring signal (mail, pending prompt, restart)
+            # with no live lease has no executor anywhere: the other admitted
+            # host only holds it by name. Wake this host for it; a live lease
+            # means the turn is already running, so the handoff reading stays.
+            waiting_turn = bool(row.get(mail_key) or row.get("has_pending_prompt")
+                                or row.get("restart_requested_ts"))
+            if not waiting_turn or row.get("lease_live"):
+                continue
         out.append(row.get("name"))
     return sorted(out)
 

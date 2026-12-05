@@ -8,7 +8,8 @@ import sys
 
 from . import config, db as database, roadmap, roadmap_gantt, roadmap_project_lifecycle as lifecycle
 from . import roadmap_portfolio_order as ordering, roadmap_project_identity as identity
-from . import roadmap_project_links as links, roadmap_projects as projects, work
+from . import roadmap_project_links as links, roadmap_projects as projects, roadmap_signed, work
+from .storage.postgres import roadmap_project_links as link_store
 
 SCHEMA = "ameesh-portfolio/1"
 DECISION_SCHEMA = "ameesh-project-decision/1"
@@ -38,17 +39,30 @@ def parse_decision(text):
         raise ValueError("expected_version must be a nonnegative integer")
     if not isinstance(doc.get("data"), dict):
         raise ValueError("data must be an object")
+    if "signed_decision" in doc and (type(doc["signed_decision"]) is not int or doc["signed_decision"] <= 0):
+        raise ValueError("signed_decision must be a positive decision ID")
     if doc["operation"] in ("attach", "detach", "verify"):
-        if set(doc["data"]) != {"relation", "target_kind", "target_id"}:
+        data_fields = set(doc["data"])
+        if (not {"relation", "target_kind", "target_id"} <= data_fields
+                or data_fields - {"relation", "target_kind", "target_id", "milestone"}):
             raise ValueError("attach/detach/verify need relation, target_kind and target_id")
-        optional = set()
+        if "milestone" in data_fields and doc["operation"] != "attach":
+            raise ValueError("only attach names a milestone")
+        optional = {"signed_decision"} if doc["operation"] == "verify" else set()
     else:
         required.add("source")
         optional = {"reason"}
+        if doc["operation"] in ("accept-target", "revise-forecast"):
+            optional.add("signed_decision")
+        if doc["operation"] in lifecycle.DELEGATED_OPERATIONS:
+            optional.add("approval")
     if missing := required - doc.keys():
         raise ValueError("missing fields: " + ", ".join(sorted(missing)))
     if unknown := doc.keys() - required - optional:
         raise ValueError("unknown fields: " + ", ".join(sorted(unknown)))
+    if "approval" in doc:
+        if not isinstance(doc["approval"], dict) or set(doc["approval"]) != {"human", "at", "ref"}:
+            raise ValueError("approval needs human, at and ref")
     return doc
 
 
@@ -57,11 +71,35 @@ def apply(db, project_id, doc, actor, binding_id=None):
         return links.change_link(db, project_id, target_kind=doc["data"]["target_kind"],
                                  target_id=doc["data"]["target_id"], relation=doc["data"]["relation"],
                                  action=doc["operation"], actor=actor, expected_revision=doc["revision"],
-                                 request_id=doc["decision_id"], expected_version=doc["expected_version"], binding_id=binding_id)
+                                 request_id=doc["decision_id"], expected_version=doc["expected_version"], binding_id=binding_id,
+                                 signed_decision=doc.get("signed_decision"),
+                                 milestone=doc["data"].get("milestone"))
     return lifecycle.apply(db, project_id, actor=actor, revision=doc["revision"],
                            expected_version=doc["expected_version"], decision_id=doc["decision_id"],
                            operation=doc["operation"], data=doc["data"], source=doc["source"],
-                           reason=doc.get("reason"))
+                           reason=doc.get("reason"), signed_decision=doc.get("signed_decision"),
+                           approval=doc.get("approval"), binding_id=binding_id)
+
+
+def scope(tx, project_id, doc, actor):
+    """The clause an owner-signed decision must name to approve this document (#9747)."""
+    if doc["operation"] == "verify":
+        data = doc["data"]
+        target = links._lot_id(data["target_id"]) if data["target_kind"] == "lot" else data["target_id"]
+        lot_id, package_id = (target, None) if data["target_kind"] == "lot" else (None, target)
+        targets = link_store.target(tx, data["target_kind"], target, lock=False)
+        if not targets:
+            raise ValueError("target unavailable")
+        attached = link_store.attached_canons(tx, project_id, data["relation"], lot_id, package_id)
+        canon = links.open_canon(targets[0]["canon"], attached)
+        proposal = link_store.latest_state(tx, project_id, data["relation"], lot_id, package_id, canon)
+        if not proposal or proposal["action"] != "attach" or proposal["verification"] != "proposed":
+            raise ValueError("link is not awaiting verification")
+        return roadmap_signed.link_scope(project_id, proposal)
+    if doc["operation"] in ("accept-target", "revise-forecast"):
+        decision = dict(operation=doc["operation"], actor=actor, revision=doc["revision"], data=doc["data"])
+        return roadmap_signed.date_scope(project_id, doc["expected_version"] + 1, decision)
+    raise ValueError("only verify, accept-target and revise-forecast take a signed decision")
 
 
 def _summary(definition, status):
@@ -70,6 +108,8 @@ def _summary(definition, status):
     return {
         "id": definition["id"], "title": definition["title"], "outcome": definition["outcome"],
         "responsible": definition["responsible"], "revision": definition["revision"],
+        "first_milestone": definition.get("first_milestone"),
+        "target": definition.get("target"),
         "state": status["state"], "initial_delivery_target": delivery and delivery["initial_target"],
         "delivery_forecast": delivery and delivery["forecast"],
         "next_milestone": milestones.get(status["next_milestone"]), "last_verified": status["last_verified"],
@@ -125,6 +165,11 @@ def build_parser():
     change = sub.add_parser("apply", help="apply or replay one versioned decision")
     change.add_argument("project")
     change.add_argument("file", help="UTF-8 JSON file, or - for stdin")
+    clause = sub.add_parser("scope", help="print the clause an owner-signed decision must name "
+                                          "to verify a link or make a delegated date effective")
+    clause.add_argument("project")
+    clause.add_argument("file", help="UTF-8 JSON decision file, or - for stdin")
+    clause.add_argument("--actor", help="human:<id> who will apply a delegated date")
     for command in (change, create, ordered, move):
         command.add_argument("--actor", help="verified human:<id>, or use the bound agent identity")
     return parser
@@ -135,15 +180,25 @@ def run(db, cfg, args, doc=None):
         # Canon, milestones and epic membership share one read snapshot.
         with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
             return read(tx, args)
+    if args.command == "scope":
+        if doc["operation"] != "verify" and not (args.actor or "").startswith("human:"):
+            raise ValueError("a delegated date clause names its delegate: --actor human:<id>")
+        with db.transaction(isolation="REPEATABLE READ", read_only=True) as tx:
+            return {"schema": SCHEMA, "project": args.project, "operation": doc["operation"],
+                    "scope": scope(tx, args.project, doc, args.actor)}
     canon_id = args.project.partition("/")[0] if args.command == "apply" else None
     actor = identity.actor(cfg, db, args.actor, canon_id=canon_id)
     if args.command == "apply":
         binding_id = None
-        if doc["operation"] in ("attach", "detach") and not actor.startswith("human:"):
+        if not actor.startswith("human:") and (
+                doc["operation"] in ("attach", "detach")
+                or doc["operation"] in lifecycle.DELEGATED_OPERATIONS):
             from . import session_bindings
             row = session_bindings.by_ancestry(cfg, db)
             if not row or row.get("agent") != actor:
-                raise ValueError("project link requires this agent's active L41 session binding")
+                what = ("project link" if doc["operation"] in ("attach", "detach")
+                        else "delegated project decision")
+                raise ValueError("%s requires this agent's active L41 session binding" % what)
             binding_id = row["id"]
         return {"schema": SCHEMA, "project": args.project,
                 "event": apply(db, args.project, doc, actor, binding_id=binding_id)}
@@ -163,7 +218,7 @@ def run(db, cfg, args, doc=None):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
-        doc = parse_decision(roadmap._read_plan_text(args.file)) if args.command == "apply" else None
+        doc = parse_decision(roadmap._read_plan_text(args.file)) if args.command in ("apply", "scope") else None
         cfg = config.load()
         db = database.connect(cfg)
         try:

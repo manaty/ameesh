@@ -119,6 +119,12 @@ KEPT = (
     # who raised or resolved it. Nothing looks a row up by these spellings
     # (the identity is app, type, key), so a rename leaves them as written.
     "app_alerts.recipient", "app_alerts.raised_by", "app_alerts.resolved_by",
+    # #9789 (0639): `avatar` is the spelling the raiser read in its canon. The
+    # deliverer uses it only when the registry row under that exact name is
+    # admitted and responsible for the recipient: after a rename the old
+    # spelling matches no row and the alert takes the direct route (fails
+    # closed); the next raise episode records the new spelling.
+    "app_alerts.avatar",
     # #8553 (0619): the pending drain's `actor` is the dated attribution of
     # the deferred drain (the row lives 10 min, refreshed by each retry and
     # deleted when the drain proceeds). Nothing looks it up by this spelling
@@ -196,6 +202,8 @@ KEPT = (
     # #9654 (0626) : le journal append-only conserve l'auteur de la décision
     # de rattachement à sa date, y compris après un renommage de l'agent.
     "roadmap_project_link_events.actor",
+    # #9747 (0635) : signataire de l'approbation owner à sa date, preuve figée.
+    "roadmap_project_link_events.signed_by",
     "work_module_milestones.actor",
     # #9569 (0618): who lifted the creation freeze, validated by
     # `work.corrector` at the time of the gesture — dated audit evidence like

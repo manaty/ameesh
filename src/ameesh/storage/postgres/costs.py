@@ -81,6 +81,39 @@ class TurnCosts(interface.TurnCosts):
                 return None
         return None
 
+    def work_item_lines(self, work_item_ids) -> list[dict]:
+        """#9773 : les lignes du grand livre attribuées à ces lots, pour le
+        corpus du moteur d'estimation — agent, modèle, effort, coût et
+        validité de chaque tour, dans l'ordre du début (`started_at`, sinon
+        l'écriture de la ligne). Lecture seule, bornée par la liste ; liste
+        vide sans identifiant."""
+        ids = sorted({int(item) for item in work_item_ids or ()})
+        if not ids:
+            return []
+        return self.db.query(
+            "SELECT id, work_item_id, agent, harness, model, effort,"
+            "       usd::float8 AS usd, void_reason,"
+            "       extract(epoch from coalesce(started_at, recorded_at))::float8"
+            "         AS at_ts"
+            "  FROM turn_costs"
+            " WHERE work_item_id = ANY(%s::bigint[])"
+            " ORDER BY work_item_id, coalesce(started_at, recorded_at), id",
+            (ids,))
+
+    def last_profile(self, agent) -> dict | None:
+        """#9773 : le profil du dernier tour non écarté de `agent` qui porte
+        un modèle ou un effort : `{model, effort, recorded_ts}`, ou None. Sert
+        à compléter le couple courant du registre quand un des deux manque ;
+        un tour ancien n'est jamais reconstitué depuis le registre."""
+        rows = self.db.query(
+            "SELECT model, effort,"
+            "       extract(epoch from recorded_at)::float8 AS recorded_ts"
+            "  FROM turn_costs"
+            " WHERE agent = %s AND void_reason IS NULL"
+            "   AND (coalesce(model, '') <> '' OR coalesce(effort, '') <> '')"
+            " ORDER BY recorded_at DESC, id DESC LIMIT 1", (str(agent),))
+        return rows[0] if rows else None
+
     def provider_usage(self, agent, turn_id) -> dict:
         return self.db.query(
             "select coalesce(sum(greatest(input_tokens - cached_input_tokens, 0)), 0)::bigint as input_tokens,"
@@ -172,7 +205,7 @@ class TurnCosts(interface.TurnCosts):
                lease_epoch=None, void_reason=None, price_fallback=None,
                cache_write_tokens=None, work_item_id=None, started_at=None,
                turn_id=None, inputs=None, relay_call_id=None,
-               attribution=None, service_tier=None) -> bool:
+               attribution=None, service_tier=None, effort=None) -> bool:
         cols = ["agent", "harness", "turn", "model", "session", "usd",
                 "input_tokens", "cached_input_tokens", "output_tokens",
                 "cum_usd", "cum_input_tokens", "cum_cached_input_tokens",
@@ -232,6 +265,11 @@ class TurnCosts(interface.TurnCosts):
             # vues budget. None = aucun palier connu, colonne laissée NULL.
             cols.append("service_tier")
             values.append(str(service_tier))
+        if effort is not None:
+            # #9770 (0638) : l'effort de raisonnement du lancement du tour.
+            # None = inconnu, colonne laissée NULL (aucune reconstitution).
+            cols.append("effort")
+            values.append(str(effort))
         if source == "relay" and turn_id:
             reservations = self.db.query(
                 "select r.billing_account from tranche_reservations r"
@@ -377,6 +415,7 @@ class TurnCosts(interface.TurnCosts):
                " to_jsonb(t)->>'source' AS source,"
                " to_jsonb(t)->'attribution' AS attribution,"
                " to_jsonb(t)->>'service_tier' AS service_tier,"
+               " to_jsonb(t)->>'effort' AS effort,"
                " (to_jsonb(t)->>'cache_write_tokens')::bigint AS cache_write_tokens,"
                " extract(epoch from t.recorded_at)::float8 AS recorded_ts"
                " FROM turn_costs t")

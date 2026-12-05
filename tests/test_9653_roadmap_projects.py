@@ -162,6 +162,34 @@ class ProjectCanonTest(PgTestCase):
                 tx.execute("UPDATE roadmap_projects SET active=false")
         self.assertTrue(projects.get_definition(self.db, "acme/mobile")["active"])
 
+    def test_planning_notes_are_optional_and_bounded(self):
+        self.put("projects/mobile.md", project(first_milestone="Field kickoff",
+                                               target="2027-Q1"))
+        self.sync()
+        definition = projects.get_definition(self.db, "acme/mobile")
+        self.assertEqual((definition["first_milestone"], definition["target"]),
+                         ("Field kickoff", "2027-Q1"))
+        for field, value in (("first_milestone", "''"), ("target", "x" * 201),
+                             ("first_milestone", '"two\\nlines"'), ("target", 12)):
+            with self.subTest(field=field):
+                self.put("projects/mobile.md", project(**{field: value}))
+                report = self.sync().to_dict()
+                errors = [f for f in report["findings"] if f.get("roadmap_project") == "mobile"]
+                self.assertEqual([f["code"] for f in errors], ["project-invalid"])
+
+    def test_agent_date_delegate_resolves_in_the_canon(self):
+        card = project().replace(
+            "responsible: human:alice",
+            "responsible: human:alice\ndelegates:\n  dates: [agent:ouvrier]")
+        self.put("projects/mobile.md", card)
+        self.sync()
+        definition = projects.get_definition(self.db, "acme/mobile")
+        self.assertEqual(definition["delegates"]["dates"], ["agent:ouvrier"])
+        self.put("projects/mobile.md", card.replace("agent:ouvrier", "agent:missing"))
+        report = self.sync().to_dict()
+        errors = [f for f in report["findings"] if f.get("roadmap_project") == "mobile"]
+        self.assertEqual([f["code"] for f in errors], ["project-invalid"])
+
     def test_invalid_fields_and_independent_origins(self):
         self.put("projects/one.md", project())
         snapshot = canon.load(self.root)

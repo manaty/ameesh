@@ -111,7 +111,7 @@ class PorteFermee(unittest.TestCase):
         runner.host_gate.holds_turns.return_value = True
         for nom in ("report_liveness", "role_evaluation_once", "expire_delegations_once",
                     "expire_operator_pauses_once", "lift_device_gates_once",
-                    "prune_events_once", "_note_gate_wait"):
+                    "prune_events_once", "human_effort_once", "_note_gate_wait"):
             setattr(runner, nom, mock.Mock())
         with mock.patch.object(runner_mod.registry, "reap", return_value=[]), \
                 mock.patch.object(runner_mod.migrations, "require_compatible_writer"):

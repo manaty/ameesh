@@ -592,7 +592,7 @@ def _create(cfg, db, project: str, item: Measure, since_ts: float, now: float, *
         # #9569 : le gel de la file et l'attente motivée du pilote sont relus
         # sous le verrou de la porte, dans la transaction qui écrit le lot :
         # aucune création ne se glisse entre l'aperçu de la passe et l'INSERT.
-        creation_gate.assert_clear(tx, project=project, cfg=cfg, now=now)
+        creation_gate.assert_clear(tx, hold_project=project, cfg=cfg, now=now)
         created = storage.of(tx).work.add(
             type="evolution", source=source, app=project,
             title=title_of(project, len(item.idle)),
@@ -1957,7 +1957,8 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                 state.setdefault(REFUSED_KEY, {}).pop(project, None)
                 continue
             if dry_run:
-                if creation_gate.refusal(db, project=project, cfg=cfg, now=now):
+                if creation_gate.refusal(db, hold_project=project, cfg=cfg,
+                                         now=now):
                     continue
                 out.append({"kind": "split", "project": project, "lot": None,
                             "measure": item.to_dict()})

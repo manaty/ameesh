@@ -7,7 +7,10 @@ Deux gardes, une seule porte :
   découpage d'un projet suspend le découpage automatique et son repli vers
   l'auditeur jusqu'à sa levée. Une *fenêtre* (`hold: fenêtre : …`, #4235)
   suspend jusqu'à son échéance seulement, comme le repli de #8199 ; un hold
-  ordinaire suspend jusqu'à `unhold:`.
+  ordinaire suspend jusqu'à `unhold:`. Cette garde ne vaut que pour le
+  découpage : seul l'appelant qui la demande explicitement (`hold_project`)
+  y est soumis. La veille GitHub et l'intake ne la lisent pas (#9792) ; ils
+  ne subissent que la garde de chute.
 * **chute brutale de `work_items`** : le dernier relevé sain (`max(id)` et
   `count(*)`) vit dans `work_creation_gate`, **hors de `work_items`** : un
   TRUNCATE de la file ne l'emporte pas. Une lecture inférieure est un
@@ -250,9 +253,15 @@ def hold_message(project: str, hold: dict) -> str:
         " (hold since %s: %s)" % (by, project, tail, since, note))
 
 
-def refusal(db, *, project: str | None = None, cfg=None, now: float | None = None,
-            lock: str | None = None) -> str | None:
-    """La raison du refus, ou None : gel global puis attente du projet.
+def refusal(db, *, hold_project: str | None = None, cfg=None,
+            now: float | None = None, lock: str | None = None) -> str | None:
+    """La raison du refus, ou None : gel global, puis attente du découpage.
+
+    Le gel de chute couvre toute création (découpage, repli, veille GitHub,
+    intake). L'attente motivée du pilote ne suspend que le découpage
+    automatique et son repli : elle n'est lue que sur demande explicite
+    (`hold_project`, le projet dont le lot de découpage est tenu), jamais par
+    la veille GitHub ni par l'intake (#9792).
 
     `lock` est passé à la lecture de la porte (`"share"` ou `"update"`) ;
     une lecture d'aperçu n'en prend aucun."""
@@ -277,24 +286,28 @@ def refusal(db, *, project: str | None = None, cfg=None, now: float | None = Non
                     " fail closed until it is readable" % _one_line(exc))
         if current_max < state["max_id"] or current_count < state["item_count"]:
             return fallen_message(state, current_max, current_count)
-    if project:
+    if hold_project:
         try:
-            hold = project_hold(db, project, cfg=cfg, now=now)
+            hold = project_hold(db, hold_project, cfg=cfg, now=now)
         except CreationRefused as exc:
             return str(exc)
         if hold:
-            return hold_message(project, hold)
+            return hold_message(hold_project, hold)
     return None
 
 
-def assert_clear(db, *, project: str | None = None, cfg=None, now: float | None = None,
-                 share: bool = True) -> None:
-    """Refuse si la porte est gelée.
+def assert_clear(db, *, hold_project: str | None = None, cfg=None,
+                 now: float | None = None, share: bool = True) -> None:
+    """Refuse si la porte est gelée, ou si le découpage est tenu.
+
+    Le gel de chute vaut pour toute création. L'attente du pilote n'est lue
+    que par le découpage automatique et son repli, qui passent `hold_project`
+    (#9792).
 
     `share=True` (le défaut) prend `FOR SHARE` dans la transaction de
     création ; `share=False` prend `FOR UPDATE` (une passe qui gèle). Une
     lecture d'aperçu passe par `refusal`, sans verrou."""
-    why = refusal(db, project=project, cfg=cfg, now=now,
+    why = refusal(db, hold_project=hold_project, cfg=cfg, now=now,
                   lock="share" if share else "update")
     if why:
         raise CreationRefused(why)

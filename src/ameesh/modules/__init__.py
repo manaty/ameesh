@@ -575,6 +575,15 @@ def declarations(federation, canon=None, *, discovery=None):
 def sync(db, canon):
     """Called only inside successful, trusted canon application."""
     from .storage import ModuleStore
+    if (not isinstance(canon.federation, dict)
+            or getattr(canon, "federation_partial", False)):
+        # #9788 (manaty/ameesh#7035): a canon without any federation manifest,
+        # or a subtree that is only part of the canon its inherited manifest
+        # describes, is a partial view: its resolution misses projects and
+        # team links, and would delete or rewrite the rows the whole canon's
+        # writer applied for the same key. A reviewed withdrawal arrives with
+        # the whole canon, so nothing is written here.
+        return
     resolution = resolve(canon.federation, canon)
     # #7860: a host without a module never removes the rows another host
     # applied for it; a removed declaration is no longer missing, so it goes.

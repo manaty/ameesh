@@ -7,10 +7,10 @@ durable state, so no separate projection can diverge on failure or retry.
 """
 from __future__ import annotations
 
-from datetime import date as calendar_date
+from datetime import date as calendar_date, datetime
 import re
 
-from . import agent_names
+from . import agent_names, roadmap_signed
 from .storage.postgres import roadmap_project_lifecycle as store
 
 
@@ -28,6 +28,11 @@ _TRANSITIONS = {
 }
 _DATE_OPERATIONS = {"propose-target", "accept-target", "revise-forecast"}
 _OBSERVATIONS = {"observe", "distribute", "propose-target"}
+#: Operations a declared date delegate may record for its responsible. A human
+#: date delegate still needs an owner-signed decision for the two date changes;
+#: a bound agent delegate records all three with an approval reference and an
+#: active L41 session binding (#9802).
+DELEGATED_OPERATIONS = {"milestone", "accept-target", "revise-forecast"}
 _VERSION_ROLES = {"target-version": "targeted", "distribute": "distributed",
                   "deliver": "accepted"}
 
@@ -89,6 +94,56 @@ def _ref(value):
 
 def _reason(reason):
     return _text(reason, "reason for change")
+
+
+def _agent_name(actor):
+    """The registry spelling of a decision actor, without the `agent:` prefix."""
+    if actor.startswith("human:"):
+        return None
+    return actor[len("agent:"):] if actor.startswith("agent:") else actor
+
+
+def _approval(value):
+    """The approval reference an agent delegate attaches to its decision.
+
+    It names the approving human, the approval instant and the external
+    reference kept by the client. The human must be the project's responsible:
+    an agent acts on that human's behalf, never on another principal's.
+    """
+    _fields(value, ["human", "at", "ref"])
+    human = _text(value["human"], "approval human")
+    if not human.startswith("human:"):
+        raise LifecycleError("approval human must be a human principal")
+    at = _text(value["at"], "approval instant")
+    if len(at) > 64:
+        raise LifecycleError("approval instant is too long")
+    try:
+        instant = datetime.fromisoformat(at[:-1] + "+00:00" if at.endswith("Z") else at)
+    except ValueError as exc:
+        raise LifecycleError("approval instant must be an ISO 8601 instant") from exc
+    if instant.tzinfo is None:
+        raise LifecycleError("approval instant must carry a timezone")
+    ref = _text(value["ref"], "approval reference")
+    if len(ref) > 500:
+        raise LifecycleError("approval reference is too long")
+    return {"human": human, "at": at, "ref": ref}
+
+
+def _binding(tx, binding_id, agent):
+    if type(binding_id) is not int or binding_id <= 0:
+        raise LifecycleError("a delegated agent decision requires an active L41 session binding")
+    rows = tx.query("SELECT agent, revoked_at FROM session_bindings WHERE id=%s", (binding_id,))
+    if not rows or rows[0]["agent"] != agent or rows[0]["revoked_at"] is not None:
+        raise LifecycleError("a delegated agent decision requires an active L41 session binding")
+
+
+def _agent_delegate(db, definition, actor):
+    agent = _agent_name(actor)
+    if not agent:
+        return False
+    return any(
+        delegate.startswith("agent:") and _same_agent(db, delegate[len("agent:"):], agent)
+        for delegate in definition.get("delegates", {}).get("dates", []))
 
 
 class _View:
@@ -267,14 +322,29 @@ def _changes(view, operation, data, revision, definition, reason):
 
 def _same_agent(db, recorded, actor):
     """#9655 : the journal keeps the spelling of its time; a rename keeps the author."""
-    return recorded == actor or (
-        agent_names.resolve(recorded, db=db, operation="roadmap.project.replay")
-        == agent_names.resolve(actor, db=db, operation="roadmap.project.replay"))
+    if recorded == actor:
+        return True
+    recorded = recorded[len("agent:"):] if recorded.startswith("agent:") else recorded
+    actor = actor[len("agent:"):] if actor.startswith("agent:") else actor
+    return (agent_names.resolve(recorded, db=db, operation="roadmap.project.replay")
+            == agent_names.resolve(actor, db=db, operation="roadmap.project.replay"))
 
 
 def apply(db, project_id, *, actor, revision, expected_version, decision_id, operation, data,
-          source, reason=None):
-    """Append one decision, or return the original receipt on identical retry."""
+          source, reason=None, signed_decision=None, approval=None, binding_id=None):
+    """Append one decision, or return the original receipt on identical retry.
+
+    A date delegate (`delegates.dates`) other than the responsible human makes
+    `accept-target` or `revise-forecast` effective only with `signed_decision`:
+    an owner-signed decision naming the clause `roadmap_signed.date_scope` of
+    this exact event (#9747). The signed decision is recorded with the event.
+
+    A bound agent date delegate records `milestone`, `accept-target` or
+    `revise-forecast` with an `approval` reference and its active L41
+    `binding_id` (#9802). The approval names the responsible human, the
+    approval instant and the client's external reference; the event is
+    journaled with `delegated: true`.
+    """
     for field, value in (("actor", actor), ("revision", revision),
                          ("decision ID", decision_id), ("operation", operation)):
         _text(value, field)
@@ -284,8 +354,19 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         _text(reason, "reason")
     if not isinstance(data, dict):
         raise LifecycleError("operation data must be a JSON object")
+    if approval is not None:
+        approval = _approval(approval)
+    if binding_id is not None and (type(binding_id) is not int or binding_id <= 0):
+        raise LifecycleError("binding_id must be a positive integer")
     decision = dict(operation=operation, actor=actor, revision=revision, data=data,
                     expected_version=expected_version, source=_ref(source), reason=reason)
+    if signed_decision is not None:
+        if type(signed_decision) is not int or signed_decision <= 0:
+            raise LifecycleError("signed_decision must be a positive decision ID")
+        # Absent otherwise: receipts written before #9747 carry no such key.
+        decision["signed_decision"] = signed_decision
+    if approval is not None:
+        decision["approval"] = approval
     with db.transaction() as tx:
         project = store.lock_project(tx, project_id)
         if project is None:
@@ -294,21 +375,53 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         for event in events:
             if event["decision_id"] == decision_id:
                 if (not _same_agent(tx, event["actor"], actor)
-                        or any(event[key] != value for key, value in decision.items()
-                               if key != "actor")):
+                        or any(event.get(key) != value for key, value in decision.items()
+                               if key != "actor")
+                        or event.get("signed_decision") != signed_decision):
                     raise LifecycleError("decision ID already used for a different request")
                 return event
         if not project["active"] or revision != project["revision"]:
             raise LifecycleError("project is retired or its canonical revision has changed")
         definition = project["definition"]
-        date_delegate = (operation in {"accept-target", "revise-forecast"}
-                         and actor.startswith("human:")
-                         and actor in definition.get("delegates", {}).get("dates", []))
-        if date_delegate and actor != definition["responsible"]:
-            raise LifecycleError("signed delegated date decisions are not yet supported")
-        if operation not in _OBSERVATIONS and actor != definition["responsible"]:
+        human = actor.startswith("human:")
+        date_delegate = (
+            actor in definition.get("delegates", {}).get("dates", [])
+            if human else _agent_delegate(tx, definition, actor))
+        delegated = (date_delegate and actor != definition["responsible"]
+                     and operation in DELEGATED_OPERATIONS)
+        agent_delegated = delegated and not human
+        if agent_delegated:
+            if approval is None:
+                raise LifecycleError("an agent date delegate requires an approval reference")
+            if approval["human"] != definition["responsible"]:
+                raise LifecycleError(
+                    "the approval reference must name the project's responsible human")
+            if signed_decision is not None:
+                raise LifecycleError(
+                    "an agent date delegate records an approval reference, not a signed decision")
+            _binding(tx, binding_id, _agent_name(actor))
+            decision["delegated"] = True
+        elif approval is not None:
+            raise LifecycleError(
+                "an approval reference only makes a delegated agent decision effective")
+        if binding_id is not None and not agent_delegated:
+            raise LifecycleError(
+                "a session binding only makes a delegated agent decision effective")
+        if delegated and human and operation == "milestone":
+            raise LifecycleError(
+                "a milestone is recorded by the responsible human or a bound agent delegate")
+        if signed_decision is not None and not delegated:
+            raise LifecycleError("a signed decision only makes a delegated date effective")
+        if operation not in _OBSERVATIONS and actor != definition["responsible"] and not delegated:
             raise LifecycleError("this decision requires the project's responsible human or an authorized date delegate")
         if len(events) != expected_version:
             raise LifecycleError("project decisions changed, read the project again")
+        if delegated and human:
+            try:
+                roadmap_signed.check(tx, signed_decision,
+                                     roadmap_signed.date_scope(project_id, len(events) + 1, decision))
+            except roadmap_signed.SignedDecisionError as exc:
+                raise LifecycleError(str(exc)) from exc
         before, after = _changes(_View(events), operation, data, revision, project["definition"], reason)
-        return store.append(tx, project_id, len(events) + 1, decision_id, decision, before, after)
+        return store.append(tx, project_id, len(events) + 1, decision_id, decision, before, after,
+                            binding_id=binding_id)

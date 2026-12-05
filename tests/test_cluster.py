@@ -145,12 +145,15 @@ FERMEES = {
     # l'application pousse à l'humain. Table fermée aux deux rôles
     # superviseur, aucun GRANT modifié.
     "app_alerts": {"app", "type", "key", "recipient", "route", "urgent", "episode",
-                   "text", "raised_by", "raised_at", "resolved_at", "resolved_by"},
+                   "text", "raised_by", "raised_at", "resolved_at", "resolved_by",
+                   # #9789 (0639) : canaux de route et avatar lus à la levée
+                   "route_channels", "avatar", "snapshot_episode"},
     # #8193 (0608) : sujets de lots (et `work_items.subject_id`), lus par
     # `ameesh work subject`/`work list --subject` ; aucun lecteur superviseur
     # pour l'instant, aucun GRANT modifié.
     "work_subjects": {"id", "project", "slug", "title", "author", "state", "github_ref",
-                      "created_at", "closed_at", "closed_by"},
+                      "created_at", "closed_at", "closed_by",
+                      "position"},  # #9790 (0636) : rang de la phase
     # #8200 (0607) : série interne de sondes saines d'une credential gardée
     # `failing` (gh/scw), lue par la sonde seule ; aucun lecteur superviseur.
     "credential_health": {"healthy_streak", "healthy_probe_at"},
@@ -283,6 +286,15 @@ FERMEES = {
     "attach_grant_events": {"id", "at", "outcome", "code", "reason", "human", "agent",
                             "host", "tenant", "device_key", "attach_id", "nonce", "exp",
                             "checked_by"},
+    # #9777 (0641): human effort per person is private (the person and the
+    # project's responsible only, through `ameesh effort profile`); the
+    # anonymous aggregate and the collection marker are not supervision
+    # material either: closed to both roles, no GRANT added.
+    "human_effort": {"person", "work_item_id", "day", "project", "team", "lot_type",
+                     "minutes", "traces", "bounded", "computed_at"},
+    "human_effort_aggregates": {"team", "lot_type", "month", "minutes", "entries"},
+    "human_effort_state": {"singleton", "collected_through"},
+    "human_effort_settings": {"singleton", "collection_enabled", "changed_at"},
     # #373 (L85) : rôles des agents dans la vue d'ensemble — fermés tant que le
     # contrat des rôles superviseur ne les accorde pas (paquet horaire du 15/10)
     "agent_mesh_overview": {"roles", "aliases"},  # #423 : 0418 avant 0428 sur un schéma neuf
@@ -349,7 +361,11 @@ FERMEES = {
     # comptable et son instant de pose servent la réparation d'un tour
     # interrompu (identité du marqueur, N-1) et le rapport de coûts local, pas
     # la supervision ; colonnes fermées aux deux rôles, aucun GRANT modifié.
-    "spend_pending": {"resident_usage", "attribution", "attribution_at"},
+    # #9770 (0638) : l'effort porté par le marqueur et son instant de pose
+    # servent la réparation d'un tour interrompu (identité du marqueur, N-1),
+    # pas la supervision ; colonnes fermées aux deux rôles, aucun GRANT modifié.
+    "spend_pending": {"resident_usage", "attribution", "attribution_at",
+                      "effort", "effort_at"},
     # L165 (EP1, 0473) : verdicts de placement par hôte candidat, lus par la
     # condition de réclamation et non par le rôle superviseur ; table interne
     # fermée aux deux rôles, aucun GRANT ajouté. #7048 (0570) : le rang de
@@ -529,7 +545,9 @@ HORS_CONTRAT = {
     "pre_act_audit_runs": {"repo", "run_id", "attempt", "workflow", "pregeste_id", "reason"},
     # #9657 (0625) : décisions et preuves de livraison conservées pour les clients du projet.
     "roadmap_project_events": {"project_id", "version", "decision_id", "at", "decision",
-                               "before_value", "after_value"},
+                               "before_value", "after_value",
+                               # #9802 (0642) : liaison L41 d'une décision déléguée.
+                               "binding_id"},
     # #7565 (0583): narrow bureau catch-up views, closed to both supervisor
     # roles. Decision proofs include signature material; no GRANT added.
     "ameesh_staging_attestations": {"id", "type", "object", "project", "data",
@@ -544,7 +562,11 @@ HORS_CONTRAT = {
     # work_item_links, restent internes et fermés aux deux rôles superviseur.
     "roadmap_project_link_events": {
         "project_id", "version", "request_id", "revision", "action", "relation",
-        "lot_id", "package_id", "package_canon", "actor", "verification", "binding_id", "authority_version", "created_at"},
+        "lot_id", "package_id", "package_canon", "actor", "verification", "binding_id", "authority_version",
+        # #9802 (0642) : jalon d'un rattachement, lu par le portefeuille, fermé
+        # au rôle superviseur comme le reste de la table.
+        "milestone",
+        "signed_decision", "signed_by", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",
                                     "completed_at"},

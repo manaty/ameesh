@@ -636,7 +636,10 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         'work_item_id', 'started_at', 'turn_id',
         -- #8296 (0609) : palier de service facturé (fast, default, …), non secret
         -- et nécessaire à la lecture du grand livre et des budgets
-        'service_tier'
+        'service_tier',
+        -- #9770 (0638) : effort de raisonnement du tour (high, max, …), non
+        -- secret et nécessaire au profil d'exécutant des estimations
+        'effort'
     ]),
     -- corrections du grand livre (L95, 0043) : copie d'une ligne de
     -- turn_costs et valeurs écrites, de l'ÉTAT comptable, aucun contenu

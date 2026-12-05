@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.18, 2 December 2026**. Scope: an
+Contract revision: **1.20, 4 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -80,6 +80,18 @@ now refused before any proposal. A literal target pattern is unchanged; the
 revision is additive to 1.16.
 Revision 1.18 adds the `ameesh portfolio` CLI for canon-defined roadmap projects, versioned
 decisions and portfolio reads (#9655). It is additive to 1.17.
+Revision 1.19 adds owner-signed roadmap decisions (#9747, manaty/ameesh#7038): the optional
+`signed_decision` field of `ameesh-project-decision/1` for `verify` and for a
+date delegate's `accept-target`/`revise-forecast`, applied from the
+storage-owner connection, the `signed_decision` and
+`signed_by` receipt fields, and `ameesh portfolio scope`, which prints the
+clause the signed decision must name; it is additive to 1.18.
+Revision 1.20 adds `ameesh-portfolio/1` planning notes and bound-agent roadmap decisions
+(#9802, manaty/ameesh#7003): the optional `first_milestone` and `target`
+Project-card notes in every summary and detail, the top-level `approval`
+reference of a bound agent date delegate in `ameesh-project-decision/1`, and
+an attachment's optional `milestone` with the Gantt `lots` and `progress` per
+phase; all additive to 1.19.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -893,8 +905,12 @@ mecanisme autorise ; sans tag, il rapporte « en retard, attend tag ».
 Depuis #9623, l'attestation porte aussi le champ additif `controles_vm` :
 verdict des copies root `/opt/ameesh-vm-adapter` par hote, lots dont le
 correctif n'est pas installe avec leurs hotes et fichiers, et drapeau
-`lots_complets`. `lots` ne contient que les lots actifs : un lot exclu par une
-copie root ancienne, ou par une liste d'attribution incomplete, passe dans
+`lots_complets`. Depuis #9794, la comparaison couvre aussi les modules
+`ameesh/db.py` et `ameesh/config.py` du venv cible (`venv` ->
+`venv-<sha12>`), importes par les verbes forces `runners` et `mail` : un venv
+ancien produit le meme `retard` nomme et la meme exclusion des lots. `lots` ne
+contient que les lots actifs : un lot exclu par une
+copie ancienne, ou par une liste d'attribution incomplete, passe dans
 `lots_inactifs` (`lots_demandes` garde la demande du staging). Les
 consommateurs qui deduisent une livraison (`activation`, observations
 `deployed`, confirmation GitHub de release) ne comptent pas un lot exclu ;
@@ -942,11 +958,39 @@ cannot write (an isolated surrogate), refuses the module.
 
 ## Roadmap project portfolio
 
-Use `ameesh portfolio list|get|affected|apply|create|order|move-before` for the `ameesh-portfolio/1`
+Use `ameesh portfolio list|get|affected|apply|scope|create|order|move-before` for the `ameesh-portfolio/1`
 and `ameesh-project-decision/1` contracts. The reference covers the operation
 payloads, named portfolio access, shared ordering, optimistic version checks and retry receipts.
 The `portfolio gantt` snapshot has the separate `ameesh-portfolio-gantt/1` schema.
 [Roadmap portfolio v1](portfolio-v1.md)
+
+## Roadmap planning and delegated phases (#9802)
+
+A Project card may carry `first_milestone` and `target`, one-line planning
+notes of at most 200 characters. They appear as `first_milestone` and `target`
+in `portfolio list` and `portfolio get`; an absent note is `null`. They create
+neither a milestone nor a commitment.
+
+A card's `delegates.dates` may name an `agent:` principal. When that bound
+agent records `milestone`, `accept-target` or `revise-forecast`, the decision
+document carries a top-level `approval` object with `human`, `at` and `ref`:
+the responsible human, an ISO 8601 instant with a timezone, and the client's
+external reference (at most 500 characters). `ameesh portfolio apply` resolves
+the agent's active L41 session binding from the process ancestry; the receipt
+records `binding_id` and the event records `delegated: true` with the approval.
+The SQL guard rechecks the delegation, the binding and the approval shape; it
+does not verify the external approval. It also proves the writer is that
+agent's enrolled limited login on the agent's registered host, never a
+connection that merely names it, and that the L41 binding belongs to that agent
+and host. A human date delegate still needs an owner-signed `signed_decision`
+for the two date operations. Other lifecycle operations remain with the
+responsible human.
+
+An `attach` decision may name an existing project `milestone`. The phase is
+stored on the attachment, inherited by `verify` and cleared by `detach`; it
+appears on each attachment path and explicit link, and in the lot's
+`milestones` list. The Gantt view adds `lots` and `progress` (`lots`,
+`started`, `closed`, counts by lot `states`) to each milestone.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor

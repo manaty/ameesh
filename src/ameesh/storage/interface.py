@@ -58,6 +58,7 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
    pending_spend   put set_model set_resident_usage get clear
                    (Postgres optional: put_get clear_if)
    turn_costs      last_reading insert spent ledger correct last_before first_after
+                   work_item_of_turn work_item_lines last_profile
    mailbox         send unread unread_active unread_priority unread_probe unread_urgent get
                    mark_delivered reserve deliver release unread_counts history
                    pending_recipients pending_recipients_sorted unread_total
@@ -76,7 +77,7 @@ Non implémenté ; liste de contrôle pour qui l'écrira.
                    mark_delegate_turn due_delegations resolve_delegation
                    overdue_delegations returned_delegations follow_up_watch backlog_add
                    backlog_basket_add backlog auto_takes_since unassigned_lots issue_feed set_issue_ref set_estimate
-                   estimates mark_started estimate_history
+                   estimates mark_started estimate_history measures
                    (Postgres optional: issue_refs)
    packages       all get upsert retire lock_sync
    actions         get recent attempts events log_event last_event_note
@@ -174,6 +175,7 @@ from ameesh import work_lifecycle as lifecycle
 from .attach_grants import AttachGrants
 from .conversations import Conversations
 from .conversation_moves import ConversationMoves
+from .human_effort import HumanEffort
 from .external_executors import SYSTEM_PREFIX, ExternalExecutors
 from .provenance import Provenance
 from .work_dependencies import WorkDependencies
@@ -949,7 +951,8 @@ class PendingSpend(Domain):
     @abc.abstractmethod
     def put(self, name: str, start_index: int, turn: str | None, model: str | None,
             work_item_id: int | None = None, turn_id: str | None = None,
-            attribution: dict | None = None) -> bool:
+            attribution: dict | None = None,
+            effort: str | None = None) -> bool:
         """Pose (atomiquement) le marqueur du tour, en remplaçant le précédent.
         `work_item_id` (#796, migration 0423) : le lot du tour, pour que la
         ligne écrite à la réparation — par le même exécuteur ou un autre —
@@ -958,7 +961,11 @@ class PendingSpend(Domain):
         pour la même raison ; None = tour inconnu.
         `attribution` (#6005, migration 0551) : l'attribution d'appelant du
         tour hors lot, pour la même raison — la réparation écrit la même
-        ligne ; None = pas d'attribution. Donnée seule, jamais autorité."""
+        ligne ; None = pas d'attribution. Donnée seule, jamais autorité.
+        `effort` (#9770, migration 0638) : l'effort de raisonnement du
+        lancement, pour que la réparation écrive le même profil ; None =
+        inconnu. La colonne `effort_at` borne cette lecture à ce marqueur :
+        un écrivain N-1 qui remplace le marqueur ne lègue pas son effort."""
 
     @abc.abstractmethod
     def set_model(self, name: str, model: str | None) -> bool:
@@ -977,7 +984,7 @@ class PendingSpend(Domain):
 
     @abc.abstractmethod
     def get(self, name: str) -> dict | None:
-        """Le marqueur (agent, start_index, turn, model, created_at,
+        """Le marqueur (agent, start_index, turn, model, effort, created_at,
         created_ts, spend_key, ledger_key, ledger_ambiguous, work_item_id,
         turn_id, attribution, resident_usage), ou None. `created_at` est
         l'identité exacte (#2166) ; `spend_key` est l'identité brute portée par
@@ -996,7 +1003,10 @@ class PendingSpend(Domain):
         l'attribution d'appelant du tour hors lot, telle que la ligne du grand
         livre la portera ; NULL si aucune, ou si un écrivain N-1 a remplacé le
         marqueur sans réécrire l'attribution (sa pose n'est lue que sur
-        l'identité du marqueur)."""
+        l'identité du marqueur). `effort` (#9770, migration 0638) : l'effort
+        de raisonnement du lancement de ce tour ; NULL si inconnu, ou si un
+        écrivain N-1 a remplacé le marqueur sans réécrire l'effort (même
+        borne `effort_at`)."""
 
     @abc.abstractmethod
     def clear(self, name: str) -> bool:
@@ -1092,6 +1102,23 @@ class TurnCosts(Domain):
         raise NotImplementedError
 
     @abc.abstractmethod
+    def work_item_lines(self, work_item_ids: Sequence[int]) -> list[dict]:
+        """#9773 : les lignes du grand livre attribuées à ces lots, pour le
+        corpus du moteur d'estimation : `{id, work_item_id, agent, harness,
+        model, effort, usd, void_reason, at_ts}` (`at_ts` = `started_at`, sinon
+        l'écriture de la ligne), dans l'ordre du début. Lecture seule, bornée
+        par la liste ; liste vide sans identifiant."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def last_profile(self, agent: str) -> dict | None:
+        """#9773 : le profil du dernier tour non écarté de `agent` qui porte un
+        modèle ou un effort : `{model, effort, recorded_ts}`, ou None. Lecture
+        seule ; sert à compléter le couple courant du registre quand un des
+        deux manque, jamais à reconstituer un tour ancien."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
     def provider_usage(self, agent: str, turn_id: str) -> dict:
         """#7534: tokens of this turn's durable dsh provider-response rows.
 
@@ -1118,7 +1145,8 @@ class TurnCosts(Domain):
                turn_id: str | None = None,
                inputs: Sequence[str] | None = None,
                attribution: dict | None = None,
-               service_tier: str | None = None) -> bool:
+               service_tier: str | None = None,
+               effort: str | None = None) -> bool:
         """Écrit la ligne du tour (une instruction) ; une erreur de base remonte
         telle quelle et n'a rien écrit. `account` (L30, migration 0028) : le
         compte qui a porté le tour ; None = colonne non écrite. `spend_key`
@@ -1144,7 +1172,11 @@ class TurnCosts(Domain):
         jamais une admission, un budget ou une autorisation.
         `service_tier` (#8296, migration 0609) : le palier de service effectif
         du tour (`fast`, `default`, …), pour les vues budget ; None = aucun
-        palier connu, colonne non écrite."""
+        palier connu, colonne non écrite.
+        `effort` (#9770, migration 0638) : l'effort de raisonnement du
+        lancement de ce tour (`high`, `max`, …), pour le profil d'exécutant ;
+        None = inconnu, colonne non écrite — jamais la valeur courante du
+        registre, qui ne dit pas le tour passé."""
 
     @abc.abstractmethod
     def spent(self, seconds: float, *, agent: str,
@@ -1221,7 +1253,8 @@ class TurnCosts(Domain):
         migration 0043 n'est pas passée), `source` et `attribution` (#6005 :
         None si la migration 0551 n'est pas passée ou si le tour n'en a pas),
         `service_tier` (#8296 : None avant la migration 0609 ou si le palier
-        n'est pas connu). Lecture seule."""
+        n'est pas connu), `effort` (#9770 : None avant la migration 0638 ou
+        quand l'effort du lancement est inconnu). Lecture seule."""
 
     @abc.abstractmethod
     def correct(self, *, run_id: str, actor: str, corrections: Sequence[dict]) -> int:
@@ -2850,7 +2883,8 @@ class WorkItems(Domain):
     def estimate_history(self, *, app: str | None, limit: int) -> list[dict]:
         """L157 : les lots livrés, les plus récents d'abord, avec début mesuré,
         fusion, estimation en vigueur au début (`late` si posée après),
-        auteur, source et nombre d'estimations."""
+        auteur, source et nombre d'estimations ; `title`/`body` pour les lots
+        similaires (#9772)."""
 
     @abc.abstractmethod
     def publish_reference(self, body: dict, *, actor: str) -> dict:
@@ -2886,6 +2920,13 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def measure(self, item_id: int) -> dict | None:
         """L157c: the measure of a lot (phases, diff), or None."""
+
+    @abc.abstractmethod
+    def measures(self, item_ids: Sequence[int]) -> list[dict]:
+        """#9773 : les mesures de ces lots en une lecture (mêmes colonnes que
+        `measure`), pour le corpus du moteur d'estimation. Les lots sans mesure
+        sont absents ; liste vide sans identifiant."""
+        raise NotImplementedError
 
     @abc.abstractmethod
     def turn_spans(self, item_id: int) -> list[dict]:
@@ -3291,6 +3332,12 @@ class WorkItems(Domain):
         durable, **quel que soit son état**, ou None. La comparaison est à la
         casse près : la clé est opaque, fournie par l'appelant. Une clé vide ne
         désigne rien."""
+
+    @abc.abstractmethod
+    def by_unique_refs(self, keys: Sequence[str]) -> list[dict]:
+        """#9790 : les lots qui portent exactement l'une de ces clés durables,
+        tous projets et états confondus, par id ; une clé sans lot est absente
+        du résultat. UNE lecture."""
 
     @abc.abstractmethod
     def lock(self, item_id: int) -> dict | None:
@@ -3847,14 +3894,20 @@ class WorkItems(Domain):
     # -- sujets (#8193, 0608) -------------------------------------------------
     @abc.abstractmethod
     def subject_add(self, project: str, slug: str, title: str, *,
-                    author: str) -> tuple[dict, bool]:
+                    author: str, position: int | None = None) -> tuple[dict, bool]:
         """Crée le sujet `slug` du projet ; idempotent sur (projet, slug) :
-        rend (ligne, True) à la création, (ligne existante, False) sinon."""
+        rend (ligne, True) à la création, (ligne existante, False) sinon.
+        #9790 : `position` est le rang posé à la création seulement."""
 
     @abc.abstractmethod
     def subjects(self, *, project: str | None = None, slug: str | None = None,
                  open_only: bool = False) -> list[dict]:
-        """Les sujets, filtrés par projet, slug et état ouvert ; par projet et slug."""
+        """Les sujets, filtrés par projet, slug et état ouvert ; par projet,
+        rang (#9790, sans rang en dernier) et slug."""
+
+    @abc.abstractmethod
+    def subject_set_position(self, subject_id: int, position: int) -> dict | None:
+        """#9790 : pose le rang du sujet dans son projet ; None s'il n'existe pas."""
 
     @abc.abstractmethod
     def subject_close(self, subject_id: int, *, actor: str) -> dict | None:
@@ -5751,7 +5804,9 @@ class Operations(Domain):
         (#6045) relie la ligne à son événement `turn.context` (None avant la
         migration 0423). `service_tier` (#8296) est le palier de service
         effectif du tour (None avant la migration 0609, ou pour un harnais
-        sans palier). `min_reread` (#6045) ne garde que les tours dont
+        sans palier). `effort` (#9770) est l'effort de raisonnement du
+        lancement (None avant la migration 0638, ou quand il est inconnu).
+        `min_reread` (#6045) ne garde que les tours dont
         l'entrée relue (entrée + cache lu ; Codex : le plus grand des deux)
         dépasse strictement ce nombre, avant la limite.
         `message` (L80b) restreint aux tours qui ont servi ce message
@@ -7859,6 +7914,7 @@ class Storage(abc.ABC):
     work_footprints: WorkFootprints
     provenance: Provenance
     attach_grants: AttachGrants
+    human_effort: HumanEffort
     migration_reservations: MigrationReservations
     lot_sessions: LotSessions
     packages: WorkPackages

@@ -183,6 +183,57 @@ def _merge_wait(actions: list[dict], responsible, assignee, *,
     return _waiting("merge", responsible)
 
 
+def outside_train(item: dict, milestones, cfg, *, memo: dict | None = None) -> str:
+    """#9813 : le dépôt `owner/repo` du lot quand sa cible est **déclarée** hors
+    train (`radar.projects.<p>.packets = false`, `packet_guard.without_packet`),
+    sinon "".
+
+    Le dépôt est celui que nomme la marque machine du gel courant
+    (`ameesh-freeze-repo`, #6735 : un lot nexlink dont la PR vit dans
+    manaty-its), sinon celui du lot (`work.lot_repository`). Sans configuration,
+    cible ou dépôt lisibles : "" (le doute garde l'attente générique)."""
+    if cfg is None:
+        return ""
+    from . import packet_guard, plan_git, review_authors, work
+    repo = review_authors.freeze_repository(plan_git.latest_freeze(list(milestones or ())))
+    if not repo:
+        try:
+            repo = work.lot_repository(item, cfg)
+        except Exception:  # noqa: BLE001 - dépôt illisible : aucune preuve
+            return ""
+    target = str(item.get("branch_target") or "").strip()
+    if not repo or not target:
+        return ""
+    key = (repo, target)
+    if memo is not None and key in memo:
+        return memo[key]
+    try:
+        found = repo if packet_guard.without_packet(repo, target, cfg) else ""
+    except Exception:  # noqa: BLE001 - une vue ne tombe pas sur la déclaration
+        found = ""
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def outside_train_merge(detail: dict | None, item: dict, repo: str) -> dict | None:
+    """#9813 : l'attente « merge » sans exécutant d'un lot dont le dépôt est
+    hors train nomme son exécutant : l'auteur (l'assigné), au feu du pilote
+    (§2 sensible). Sans assigné, l'attente le dit au lieu de rester muette.
+    Une autre attente, ou un exécutant déjà nommé, est rendue telle quelle."""
+    if not repo or not detail or detail.get("what") != "merge" \
+            or detail.get("who") or detail.get("canon"):
+        return detail
+    assignee = item.get("assignee") or None
+    if assignee:
+        label = ("merge by %s (repository %s outside the train: "
+                 "the author merges at the pilot's fire)" % (assignee, repo))
+    else:
+        label = ("merge (repository %s outside the train: merged by the lot's "
+                 "author at the pilot's fire; no author assigned)" % repo)
+    return dict(detail, who=assignee, label=label, outside_train=repo)
+
+
 def waiting(item: dict, jalons: dict, actions: Iterable[dict] = (), *,
             responsible: str | None = None,
             review_class: str | None = None) -> dict | None:
@@ -458,6 +509,7 @@ def describe(db, rows: list[dict], *, now: float | None = None,
         holds=planned_waits.pilot_holds(db, hold_events))
     out: dict[int, dict] = {}
     classes: dict = {}
+    outside: dict = {}
     known = review_class or {}
     for row in rows:
         rid = int(row["id"])
@@ -478,6 +530,11 @@ def describe(db, rows: list[dict], *, now: float | None = None,
                     detail = waiting(row, jalons, acts,
                                      responsible=package.get("responsible"),
                                      review_class=cls)
+            if detail is not None and detail.get("what") == "merge" and not detail.get("who"):
+                # #9813 : un dépôt compagnon hors train (packets = false) a un
+                # exécutant déclaré ; « executor not designated » était muet.
+                detail = outside_train_merge(detail, row, outside_train(
+                    row, milestones.get(rid), cfg, memo=outside))
             detail = with_availability(detail, states, externals)
             wait = waits.get(rid)
             if wait is not None and wait.get("what") == "packet":

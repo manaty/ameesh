@@ -1,6 +1,6 @@
 {
  "schema": "ameesh-exec-contract/1",
- "version": "1.21.0",
+ "version": "1.22.0",
  "prefix": "/api/exec/v1",
  "description": "Contrat de l'API d'exécuteur médiée (L107) : la liste FERMÉE des opérations de storage.interface qu'un exécuteur d'appareil peut appeler, leur portée et leur fencing. Référence : docs/EXECUTEUR-MEDIEE.md.",
  "scopes": {
@@ -2142,6 +2142,18 @@
      },
      "required": false,
      "default": null
+    },
+    {
+     "name": "effort",
+     "kind": "positional",
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "required": false,
+     "default": null
     }
    ],
    "result": {
@@ -2574,6 +2586,18 @@
     },
     {
      "name": "service_tier",
+     "kind": "keyword",
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "required": false,
+     "default": null
+    },
+    {
+     "name": "effort",
      "kind": "keyword",
      "schema": {
       "type": [
@@ -5325,7 +5349,9 @@
     "session_total",
     "spent_between",
     "unpriced",
-    "work_item_of_turn"
+    "work_item_of_turn",
+    "work_item_lines",
+    "last_profile"
    ],
    "turn_resources": [
     "record_usage",
@@ -5370,6 +5396,7 @@
     "by_package",
     "by_source",
     "by_unique_ref",
+    "by_unique_refs",
     "claim_external",
     "claim_review_proposal",
     "close",
@@ -5418,6 +5445,7 @@
     "follow_ups",
     "subject_set_github",
     "subjects_by_github",
+    "subject_set_position",
     "lock",
     "lock_deep_analysis",
     "lock_workflow_activation",
@@ -5425,6 +5453,7 @@
     "mark_started",
     "measure",
     "measure_candidates",
+    "measures",
     "migration_holder",
     "migration_landed_holder",
     "landed_slot",

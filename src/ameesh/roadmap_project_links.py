@@ -2,7 +2,7 @@
 """Explicit project links to execution lots and canonical WorkPackages."""
 from __future__ import annotations
 
-from . import agent_names
+from . import agent_names, roadmap_project_lifecycle as lifecycle, roadmap_signed
 from .storage.postgres import roadmap_project_links as store
 
 
@@ -29,12 +29,29 @@ def _same_agent(db, recorded, actor):
         == agent_names.resolve(actor, db=db, operation="roadmap.project.link.replay"))
 
 
+def open_canon(current, attached):
+    """The open attachment a detach or verify addresses: the target's current
+    canon when it is attached, else the single attachment left under a former
+    canon. `portfolio scope` resolves it the same way (#9747)."""
+    if current in attached:
+        return current
+    if not attached:
+        raise LinkError("link is absent")
+    if len(attached) > 1:
+        raise LinkError("ambiguous attachment across former package canons")
+    return attached[0]
+
+
 def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
-                expected_revision, expected_version, request_id, binding_id=None):
+                expected_revision, expected_version, request_id, binding_id=None,
+                signed_decision=None, milestone=None):
     """Record one change and return its receipt. Retries return the original receipt.
 
     The caller supplies the bound actor, current canon revision and link_version
     from its read. A request ID is unique within the project's link journal.
+    `verify` turns a proposed attachment into a verified one and requires
+    `signed_decision`: an owner-signed decision whose answered option names
+    the clause `roadmap_signed.link_scope` of that proposal (#9747).
     """
     if action not in ("attach", "detach", "verify") or relation not in ("contribution", "prerequisite"):
         raise LinkError("expected attach/detach/verify and contribution/prerequisite")
@@ -47,6 +64,17 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         actor = actor.removeprefix("agent:")
     if type(expected_version) is not int or expected_version < 0:
         raise LinkError("expected a nonnegative integer link version")
+    if (signed_decision is not None) != (action == "verify"):
+        raise LinkError("a signed decision is required to verify, and only to verify")
+    if milestone is not None:
+        if (not isinstance(milestone, str) or not milestone.strip()
+                or "\x00" in milestone):
+            raise LinkError("milestone must be a nonempty string")
+        milestone = milestone.strip()
+        if len(milestone) > 200:
+            raise LinkError("milestone ID is too long")
+        if action != "attach":
+            raise LinkError("only an attachment names a milestone")
     lot_id = package_id = None
     if target_kind == "lot":
         target_id = lot_id = _lot_id(target_id)
@@ -62,10 +90,13 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         previous = store.history(tx, project_id, request_id)
         if previous:
             receipt = previous[0]
-            command = (expected_revision, expected_version + 1, action, relation, target_kind, target_id)
+            command = (expected_revision, expected_version + 1, action, relation, target_kind, target_id,
+                       signed_decision)
             if (not _same_agent(tx, receipt["actor"], actor)
                     or command != tuple(receipt[k] for k in ("revision", "version", "action",
-                                                             "relation", "target_kind", "target_id"))):
+                                                             "relation", "target_kind", "target_id",
+                                                             "signed_decision"))
+                    or (action == "attach" and receipt.get("milestone") != milestone)):
                 raise LinkError("request ID already used for a different change")
             return receipt
         if not project["active"] or project["revision"] != expected_revision:
@@ -79,12 +110,19 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             for delegate in delegates))
         if actor != definition.get("responsible") and not delegated:
             raise LinkError("project link requires the responsible or a declared delegate")
-        if action == "verify":
-            raise LinkError("signed project link decisions are not yet supported")
+        if action == "verify" and not human:
+            # #9747 : the signed decision is the authority; applying it is the
+            # storage owner's gesture (no SECURITY DEFINER for agents).
+            raise LinkError("a signed verification is applied by the responsible human or a "
+                            "human link delegate, from the storage-owner connection")
         if not human and (type(binding_id) is not int or binding_id <= 0):
             raise LinkError("project link requires an active L41 session binding")
         if store.version(tx, project_id) != expected_version:
             raise LinkError("project links changed since the last read")
+        if action == "attach" and milestone is not None:
+            known = {item["id"] for item in lifecycle.read(tx, project_id)["milestones"]}
+            if milestone not in known:
+                raise LinkError("unknown project milestone %s" % milestone)
         targets = store.target(tx, target_kind, target_id)
         if not targets or (action == "attach" and not targets[0]["present"]):
             raise LinkError("target unavailable")
@@ -100,28 +138,38 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             raise LinkError("default canon unresolved for WorkPackage %s: recorded hosts "
                             "disagree; synchronise this host's default canon before attaching"
                             % package_id)
-        if action in ("detach", "verify") and canon not in attached:
-            if not attached:
-                raise LinkError("link is absent")
-            if len(attached) > 1:
-                raise LinkError("ambiguous attachment across former package canons")
-            canon = attached[0]
+        if action in ("detach", "verify"):
+            canon = open_canon(canon, attached)
         if action in ("verify", "detach"):
             previous_state = store.latest_state(tx, project_id, relation, lot_id, package_id, canon)
-            if action == "verify" and (not previous_state or previous_state["verification"] != "proposed"):
+            if action == "verify" and (not previous_state or previous_state["action"] != "attach"
+                                       or previous_state["verification"] != "proposed"):
                 raise LinkError("link is not awaiting verification")
+            if action == "verify":
+                try:
+                    roadmap_signed.check(tx, signed_decision,
+                                         roadmap_signed.link_scope(project_id, previous_state))
+                except roadmap_signed.SignedDecisionError as exc:
+                    raise LinkError(str(exc)) from exc
             if action == "detach" and not human and previous_state and previous_state["verification"] == "verified":
-                raise LinkError("agent cannot detach a verified link without a signed decision")
+                raise LinkError("agent cannot detach a verified link")
+        effective_milestone = None
+        if action == "attach":
+            effective_milestone = milestone
+        elif action == "verify" and previous_state:
+            effective_milestone = previous_state.get("milestone")
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor,
-                            "verified" if human else "proposed", binding_id)
+                            "verified" if human or action == "verify" else "proposed", binding_id,
+                            signed_decision, effective_milestone)
 
 
 def _path(row):
     is_package = row["package_id"] is not None
     return {"target_kind": "package" if is_package else "lot",
             "target_id": row["package_id"] if is_package else row["direct_id"],
-            "relation": row["relation"], "packages": row["path"], "verification": row["verification"]}
+            "relation": row["relation"], "packages": row["path"],
+            "verification": row["verification"], "milestone": row.get("milestone")}
 
 
 def project_work(db, project_id):
@@ -140,15 +188,23 @@ def project_work(db, project_id):
             continue
         path = _path(row)
         if not path["packages"]:
-            link = {key: path[key] for key in ("target_kind", "target_id", "relation", "verification")}
+            link = {key: path[key] for key in ("target_kind", "target_id", "relation", "verification",
+                                               "milestone")}
             if row["package_kind"]:
                 link["package_kind"] = row["package_kind"]
             links.append(link)
         lot = row["lot_id"]
         if lot is not None:
             lots = groups[row["relation"]]
-            item = lots.setdefault(lot, {"id": lot, "title": row["title"], "state": row["state"], "paths": []})
+            item = lots.setdefault(lot, {"id": lot, "title": row["title"], "state": row["state"],
+                                         "paths": [], "milestones": []})
             item["paths"].append(path)
+            if path["milestone"] is not None and path["milestone"] not in item["milestones"]:
+                item["milestones"].append(path["milestone"])
+    for role in ("contribution", "prerequisite"):
+        for item in groups[role].values():
+            milestones = item["milestones"]
+            item["milestone"] = milestones[0] if len(milestones) == 1 else None
     return {"link_version": rows[0]["version"], "links": links,
             "lots": list(groups["contribution"].values()),
             "prerequisites": list(groups["prerequisite"].values())}

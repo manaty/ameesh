@@ -408,6 +408,11 @@ class Config:
     #: périodicité de `canon sync` par l'exécuteur (spec §4.4) ; 0 = seulement
     #: au démarrage. Sans canon configuré, rien n'est lancé.
     canon_sync_interval: float = 300.0
+    #: #9788 : `false`/`off` (`AMEESH_CANON_SYNC=0`) : l'exécuteur ne
+    #: synchronise jamais le canon, pas même au démarrage — un superviseur le
+    #: fait pour lui ; il lit l'état en base (`canon_sync_interval: 0` sync
+    #: encore une fois au démarrage)
+    canon_sync: bool = True
     #: garde de budget (0019, R20) : plafond horaire de l'usage payé au token
     #: (somme des tours des 60 dernières minutes) ; 0 = garde désactivée.
     budget_usd_per_hour: float = 10.0
@@ -571,6 +576,10 @@ class Config:
     host_gate_drain: float = 0.0
     #: L159i: require the Linux guard heartbeat in a mediated VM's file gate.
     host_gate_lending: bool = False
+    #: #9777 : collecte nominative de l'effort humain sur cet hôte, éteinte par
+    #: défaut ; allumée par le déploiement de #9801 (frontière SQL), jamais
+    #: par la base (le réglage de la base seul ne suffit pas)
+    human_effort_collection: bool = False
     #: politique de session par défaut d'un agent sans réglage (0025, L26) :
     #: `par-lot` (rotation au changement de lot, plus la rotation sur la
     #: taille), `taille` (rotation sur la taille seulement), `jamais`
@@ -1324,6 +1333,9 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
         canon_sync_interval=_as_float(
             pick("AMEESH_CANON_SYNC_INTERVAL", "AGENT_MESH_CANON_SYNC_INTERVAL"),
             cfg.canon_sync_interval),
+        canon_sync=bool(_as_bool(pick("AMEESH_CANON_SYNC"),
+                                 _as_bool(cfg.canon_sync, True, "canon_sync (config)"),
+                                 "AMEESH_CANON_SYNC")),
         budget_usd_per_hour=_as_float(
             pick("AMEESH_BUDGET_USD_PER_HOUR", "AGENT_MESH_BUDGET_USD_PER_HOUR"),
             cfg.budget_usd_per_hour),
@@ -1503,6 +1515,9 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
                                     False, "AMEESH_HOST_MEDIATED")),
         host_gate_lending=bool(_as_bool(pick("AMEESH_HOST_GATE_LENDING", default=cfg.host_gate_lending),
                                        False, "AMEESH_HOST_GATE_LENDING")),
+        human_effort_collection=bool(_as_bool(
+            pick("AMEESH_HUMAN_EFFORT_COLLECTION", default=cfg.human_effort_collection),
+            False, "AMEESH_HUMAN_EFFORT_COLLECTION")),
         host_gate_drain=float(_as_count(pick("AMEESH_HOST_GATE_DRAIN"),
                                         int(cfg.host_gate_drain))),
     )

@@ -2308,6 +2308,30 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
         return db_mod.batched(db, lire)
 
 
+def _show_unique_refs(db, args) -> int:
+    """#9790 : `work show --unique-ref KEY…` — les lots de ces clés durables,
+    tous projets confondus (manaty/ameesh#7044, point 4)."""
+    if args.id is not None:
+        raise work.WorkError("work show: a lot or --unique-ref, not both")
+    keys = []
+    for key in args.unique_ref:
+        if key == "-":
+            keys.extend(line for line in sys.stdin.read().splitlines() if line.strip())
+        else:
+            keys.append(key)
+    out = work.by_unique_refs(db, keys)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+        return 0
+    for lot in out["lots"]:
+        print("%s → #%d %s (%s, %s)" % (lot["unique_ref"], int(lot["id"]),
+                                         lot.get("title") or "", lot.get("project") or "—",
+                                         lot["state"]))
+    for key in out["missing"]:
+        print("%s → not found" % key)
+    return 0
+
+
 def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
     if args.work_command == "add" and getattr(args, "json", False):
         # #6043 : un exécutant externe (adaptateur IMA) lit le lot créé sans
@@ -2985,7 +3009,13 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 if notes:
                     print("      %s" % " · ".join(notes))
             return 0
+        if args.work_command == "show" and getattr(args, "unique_ref", None):
+            return _show_unique_refs(db, args)
         if args.work_command == "show":
+            if args.id is None:
+                print(USAGE_HINT % "work show needs a lot, or --unique-ref KEY",
+                      file=sys.stderr)
+                return 2
             from . import estimates, lot_measures, packet_link, resolutions
             item = work_detail(cfg, db, args.id,
                                repo=getattr(args, "git_dir", None),
@@ -3127,7 +3157,12 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     checkout = (getattr(args, "git_dir", None)
                                 or intake_neighbors.resolve_clone(
                                     cfg, item.get("app") or ""))
-                    warning = lot_class.target_warning(cfg, item, checkout)
+                    # #9812 : le dépôt que nomme le dernier gel (compagnon).
+                    from . import plan_git as _freeze_git, review_authors
+                    named = review_authors.freeze_repository(
+                        _freeze_git.latest_freeze(item.get("milestones") or ()) or {})
+                    warning = lot_class.target_warning(cfg, item, checkout,
+                                                       named_repo=named)
                 except Exception:  # noqa: BLE001 - l'affichage ne casse pas le lot
                     project_target, warning = "", ""
                 shown = item.get("branch_target") or (
@@ -3411,7 +3446,8 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             done = work.merged(db, args.id, sha=args.sha or "", note=_note_arg(args.note),
                                actor=args.actor, repo=args.repo,
                                migration_landed=args.migration_landed,
-                               cfg=cfg, announce=_declare_constat, pr=args.pr)
+                               cfg=cfg, announce=_declare_constat, pr=args.pr,
+                               delivery_branch=args.delivery_branch)
             if done["result"] == "already":
                 # #3413 : dire ce qui a été fait (ou pourquoi rien ne l'a été) ;
                 # « nothing to do » cachait la relecture non ouverte et son motif.
@@ -4988,7 +5024,11 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                               "target, else origin/main)") % v.noun)
     pw_list.set_defaults(func=cmd_work)
     pw_show = work_sub.add_parser("show")
-    pw_show.add_argument("id", type=int)
+    pw_show.add_argument("id", type=int, nargs="?")
+    pw_show.add_argument("--unique-ref", action="append", default=None, metavar="KEY",
+                         help="#9790: the lots carrying these durable keys, across "
+                              "projects (repeat it; `-` reads one key per line on stdin; "
+                              "at most %d keys)" % work.MAX_UNIQUE_REFS)
     pw_show.add_argument("--json", action="store_true")
     pw_show.add_argument("--git-dir", default=None, metavar="D",
                          help="#1905: local repository used to carry a verdict across a "
@@ -5163,7 +5203,9 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     pw_merged.add_argument("--pr", default=None, metavar="OWNER/REPO#N",
                            help=("#2603: a merged PR outside the %s's repository (canon, home); "
                                 "its head must be the %s's freeze, and its merge commit must be "
-                                "in the repository's default branch") % (v.noun, v.noun))
+                                "in the delivery branch (default: repository default branch)") % (v.noun, v.noun))
+    pw_merged.add_argument("--delivery-branch", default="", metavar="BRANCH",
+                           help="delivery branch of the external PR repository (default: its default branch); requires --pr")
     pw_merged.add_argument("--migration-landed", type=int, default=None, metavar="N",
                            help=("the migration number that actually landed (L122/#1567), when "
                                 "the landing renumbered the reservation; recorded with the "

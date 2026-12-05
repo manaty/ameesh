@@ -30,7 +30,19 @@ fenêtre de sonde d'un retour lisible par le runner médié (#8552, version
 `1.18.0`, compatible : voir « Contrat 1.18 »), puis par la lecture exacte du
 courrier de sonde (#8552, version `1.19.0`, compatible : voir
 « Contrat 1.19 »), puis par le relevé courant daté de l'instant jugé (#9712,
-version `1.21.0`, compatible : voir « Contrat 1.21 »).
+version `1.20.0`, compatible : voir « Contrat 1.20 »), puis par l'effort de
+raisonnement du tour (#9770, version `1.22.0`, compatible : voir
+« Contrat 1.22 »).
+
+### Contrat 1.22 — effort de raisonnement du tour
+
+`turn_costs.insert` et `pending_spend.put` admettent un `effort` facultatif
+(chaîne ou nulle). L'exécuteur y porte l'effort de raisonnement du lancement,
+celui qu'il a réellement remis au harnais ; il reste nul quand il est inconnu
+et n'est jamais reconstitué depuis le réglage courant du registre. Le marqueur
+le porte pour qu'une réparation par un autre worker écrive la même ligne
+(`effort_at` borne la lecture à l'identité du marqueur). Le profil d'exécutant
+qui en dérive est `profile_key` (`ameesh.estimates`).
 
 ### Contrat 1.21 — roster d'hôtes
 

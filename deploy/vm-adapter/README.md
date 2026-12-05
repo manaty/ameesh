@@ -485,12 +485,20 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    (`checks/health.py`, `checks/venv-processus.py`, `remote/vm-remote.py`) au
    commit que le staging déploie : chaque hôte porte une trace `controles-vm`,
    l'attestation partagée et son courrier reprennent le verdict, et un
-   `retard` envoie une demande idempotente au bureau. L'outil remonte
-   l'historique du fichier jusqu'au commit dont le contenu est installé : il
-   nomme les lots dont le correctif livré n'est pas sous `/opt`, avec leurs
-   hôtes et fichiers. Ces lots ne sont **pas actifs** tant que la copie root
-   n'est pas reposée (canon §5) : l'attestation et le courrier le disent, et
-   l'alerte `vm_checks_stale` les nomme. La preuve par lot du staging
+   `retard` envoie une demande idempotente au bureau. Depuis #9794, il compare
+   aussi les modules du venv cible que les verbes forcés `runners` et `mail`
+   importent via `remote/vm-remote.py`, au premier chef `ameesh/db.py` et
+   `ameesh/config.py`, lus sous `venv/lib/python3.*/site-packages` à travers
+   le lien `venv` -> `venv-<sha12>`. Un venv resté au commit d'avant est donc
+   un `retard` nommé, comme une copie root ancienne, et redemande le geste
+   root du bureau (étape 2, puis reçu de santé) ; deux arbres `python3.*` ou
+   un lien `venv` hors de l'installation rendent la comparaison non
+   concluante. L'outil remonte l'historique du fichier jusqu'au commit dont le
+   contenu est installé : il nomme les lots dont le correctif livré n'est pas
+   sous `/opt`, avec leurs hôtes et fichiers. Ces lots ne sont **pas actifs**
+   tant que la copie n'est pas reposée (canon §5) : l'attestation et le
+   courrier le disent, et l'alerte `vm_checks_stale` les nomme. La preuve par
+   lot du staging
    (`lots`) ne les porte donc pas : ils passent dans `lots_inactifs`, et
    `activation` ne les compte pas « faits » tant que la copie reste ancienne.
    Le collecteur d'observations ne fabrique aucune observation `deployed`
@@ -499,8 +507,8 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    aucun lot demandé par le staging ne peut être déclaré actif. Un `retard`
    n'arrête pas le staging
    et ne retient pas l'activation de l'hôte (canon §3) ; le geste root reste
-   celui du bureau, qui repose les fichiers depuis le commit fusionné puis
-   vérifie le reçu de santé.
+   celui du bureau, qui repose les fichiers et le venv depuis le commit
+   fusionné puis vérifie le reçu de santé.
 3. Créer uniquement `/var/lib/ameesh-vm-remote` sous le compte VM, 0700.
    Le compte y écrit ses reçus et son verrou, jamais dans le dépôt ni dans
    les répertoires des agents. Archiver les anciens reçus hors activation
@@ -648,8 +656,10 @@ Déclarer le hook arme deux effets à toute heure :
 Le drainage automatique ne part que sur un hôte `burst` dont le relevé est
 frais et dont la fenêtre de repos est prouvée sans trou depuis
 `idle_after_s` (1800 s par défaut) : `guest_jobs = 0`, aucun tour, aucun bail
-de lot, aucune retenue, et l'hôte n'est ni détenteur ni réserve d'un rôle élu
-(`baseline_guard`). L'hystérésis d'allumage (`min_on_s`) et la durée de
+de lot, aucune retenue, et l'hôte n'est pas protégé par `baseline_guard`.
+Depuis #8421, si un hôte `capacity: services` est déclaré, lui seul est
+protégé ; sinon, le détenteur et la première réserve prête d'un rôle élu
+restent protégés. L'hystérésis d'allumage (`min_on_s`) et la durée de
 drainage native restent celles de l'adaptateur. Un job guest vivant, un
 relevé illisible ou un run non déclaré bloquent le drainage **et** la preuve
 `idle-drained` ; le doute ne vaut jamais zéro.

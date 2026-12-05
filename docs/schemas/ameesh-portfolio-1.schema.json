@@ -63,10 +63,12 @@
   "$defs": {
     "summary": {
       "type": "object",
-      "required": ["id", "title", "outcome", "responsible", "revision", "state", "initial_delivery_target", "delivery_forecast", "next_milestone", "last_verified"],
+      "required": ["id", "title", "outcome", "responsible", "revision", "first_milestone", "target", "state", "initial_delivery_target", "delivery_forecast", "next_milestone", "last_verified"],
       "properties": {
         "id": {"type": "string"}, "title": {"type": "string"}, "outcome": {"type": "string"},
         "responsible": {"type": "string"}, "revision": {"type": "string"},
+        "first_milestone": {"type": ["string", "null"], "maxLength": 200},
+        "target": {"type": ["string", "null"], "maxLength": 200},
         "state": {"enum": ["proposed", "engaged", "suspended", "abandoned", "delivered"]},
         "initial_delivery_target": {"type": ["object", "null"]}, "delivery_forecast": {"type": ["object", "null"]},
         "next_milestone": {"type": ["object", "null"]}, "last_verified": {"type": ["string", "null"], "format": "date"}

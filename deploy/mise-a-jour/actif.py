@@ -800,9 +800,10 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
                           "touchant ces fichiers n'est actif (canon §5).")
         if controles.get("verdict") in ("retard", "non-concluant"):
             lignes.append("  Geste root attendu (bureau) : reposer les fichiers "
-                          "/opt/ameesh-vm-adapter depuis le commit deploye "
-                          "(pose-AG1-vm-operator.sh), puis verifier le recu de "
-                          "sante ; l'activation des hotes n'est pas retenue.")
+                          "/opt/ameesh-vm-adapter et son venv cible depuis le "
+                          "commit deploye (pose-AG1-vm-operator.sh, etape 2 du "
+                          "README vm-adapter), puis verifier le recu de sante ; "
+                          "l'activation des hotes n'est pas retenue.")
     demandes = attestation.get("lots_demandes") or []
     exclus = attestation.get("lots_inactifs") or []
     if demandes:
