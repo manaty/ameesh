@@ -593,7 +593,10 @@ ameesh work add --title TITLE [--type bug|evolution] [--source S] [--app APP]
                 [--estimate 90m|2h|1h30|1,5h|2d|MINUTES] [--estimate-source S]
 ameesh work plan <id|record> [--start DAY] [--end DAY] [--delivery DAY] [--source S]
                 [--estimate DURATION] [--estimate-source S]
-ameesh work estimates [--app PROJECT] [--json]   # actual/estimated ratios (ameesh-estimates/1)
+ameesh work estimate <id> [--assignee NAME] [--explain] [--json]   # p50/p80 effort, delay, cost (ameesh-estimate/1, #9773)
+ameesh work estimates [--app PROJECT] [--json] [--publish] [--bias] [--mesh NAME]
+                # actual/estimated ratios (ameesh-estimates/1); --publish writes the
+                # reference table v2 (auditor), --bias replays the last 30 days (#9774)
 ameesh work list [--state S] [--assignee A] [--limit N] [--stale-after S] [--json]
 ameesh work show <id> [--json]
 ameesh work move <id> <state> [--note N] [--actor A]
@@ -710,6 +713,19 @@ gap. `work estimates` gives, over delivered lots, the actual/estimated ratio
 (median, p80) per lot type and per estimate author, using the estimate in
 force when work started: the internal auditor audits it and adjusts the
 estimation process (`docs/AUDITEUR.md`).
+
+**Estimates from the engine** (2.0, #9775). The estimation engine estimates
+every lot at creation and at each assignment, for the real assignee; its value
+is stored next to the human estimate in `work_item_estimates` (`kind =
+module`) and never over it. A human estimate prevails in the plan; `work show`
+and the plans show a divergence when the human value is outside the engine's
+p50–p80 or more than 50% below its p50, and the correction feeds the bias
+report. For an agent, the engine's estimate satisfies the mandatory estimate.
+`work estimate <id> [--explain] [--json]` reads the prediction (schema
+`ameesh-estimate/1`); the reference table it uses is published by
+`work estimates --publish` (schema `ameesh-estimate-reference/2`, #9774) and
+audited by `work estimates --bias` (schema `ameesh-estimate-replay/1`). See
+[Project management](../guides/project-management.md).
 
 **Continuous-improvement backlog** (L119, decision 0037). `work backlog add`
 queues a lot of type `improvement` (in `intake`, unassigned); the expected
@@ -884,6 +900,34 @@ exception on the lot (canon §11 bis); `--force` replaces a red or cancelled
 request of the same composition. `ci status` shows the latest runs and their
 failing tests, and `ci cancel` cancels the open runs of the lot that do not
 carry its frozen commit (`--all` also cancels the frozen-head run).
+
+## Human effort: `ameesh effort`
+
+```
+ameesh effort collect [--days N]                 # recompute from the traces (#9777)
+ameesh effort profile [--person human:ID] [--project P] [--json]
+ameesh effort purge                              # aggregate without the name, then erase, after 12 months
+ameesh effort enroll --login LOGIN --person human:ID [--passfile FILE]   # SCRAM verifier for the DBA (#9801)
+```
+
+Effort is deduced from traces — commits, comments, gestures, sessions — never
+from a timer or a timesheet. It is bounded by the person's calendar when one is
+known, otherwise reported unbounded. `profile` shows your own profile; another
+person's profile is readable only by the responsible human of the project it is
+restricted to, and there is no ranking command. The detail is kept for twelve
+rolling months, then aggregated without the name (team × type) and erased;
+`purge` applies that retention.
+
+`enroll` draws the person's database secret into a `0600` passfile and prints
+only its SCRAM verifier; the bureau, as a PostgreSQL superuser, runs
+`deploy/sql/role-human-effort.sql` with `-v login=… -v person=… -v
+verifier=…` to create the LOGIN role (it is not a `droits_roles` replay), and
+`-v collection=on` to switch collection on. The host setting
+`human_effort_collection` is also required. `profile` reads through the
+personal `human_effort_dsn` (`AMEESH_HUMAN_EFFORT_DSN`), never the mesh DSN;
+the table has an owner role and its reads go through a `SECURITY DEFINER`
+function that checks the human caller (SCRAM proof, PostgreSQL 16+). See
+[Project management](../guides/project-management.md#4-human-effort-without-a-timesheet).
 
 ## Decisions: `ameesh decide`
 
@@ -1110,13 +1154,18 @@ nothing exits 1. `mcp actions` serves the same operations as typed MCP tools
 that go through propose, standing approval and execute (#9650, v1.83; see
 [Actions and the gate](../concepts/actions-and-gate.md#typed-operations-and-the-mcp-front-door)).
 
-## Roadmap projects: `ameesh portfolio`
+## Roadmap: `ameesh plan` and `ameesh portfolio`
 
 ```
+ameesh plan add|list|get|update|accept|done|cancel|propose|show
+                # dated commitments, planned dates at p50/p80 and the text Gantt (L96)
+ameesh plan show [--project P] [--width N] [--json]   # ameesh-roadmap/1, planned vs actual
 ameesh portfolio list [--id ID]…                 # active projects, distinct lot counts
 ameesh portfolio get ID                          # definition, lifecycle, work, history (retired cards too)
 ameesh portfolio affected LOT                    # active projects a lot contributes to
+ameesh portfolio gantt [--id ID]…                # milestone forecasts, human calendars, agent budget (#9791)
 ameesh portfolio apply ID FILE|- [--actor human:ID]   # apply or replay one versioned decision
+ameesh portfolio scope PROJECT FILE|- [--actor human:ID]   # clause of an owner-signed delegated date or link (#9802)
 ameesh portfolio create NAME [--id ID]… [--editor P]… [--reader P]… [--actor human:ID]
 ameesh portfolio order NAME [--actor human:ID]   # a named portfolio, its version and history
 ameesh portfolio move-before NAME PROJECT BEFORE --if-version N --decision-id KEY [--actor human:ID]
@@ -1125,11 +1174,22 @@ ameesh portfolio move-before NAME PROJECT BEFORE --if-version N --decision-id KE
 Every command writes one `ameesh-portfolio/1` JSON object on stdout. A project
 is defined by a `type: Project` card in the canon and identified by
 `<canon>/<id>`; decisions (`engage`, `milestone`, `designate`, `accept-target`,
-`observe`, `deliver`, `attach`/`detach` a lot or package…) are
-`ameesh-project-decision/1` documents with a stable `decision_id` and the
+`revise-forecast`, `observe`, `deliver`, `attach`/`detach` a lot or package…)
+are `ameesh-project-decision/1` documents with a stable `decision_id` and the
 expected version, so a lost response is retried by replaying the same file.
-`move-before` exits **3** when another editor advanced the order. See
-[Roadmap projects](../guides/roadmap-projects.md) (#6884, v1.84).
+`move-before` exits **3** when another editor advanced the order.
+
+A Project card may declare `delegates: {links, dates}`. A bound agent named in
+`delegates.dates` records `milestone`, `accept-target` or `revise-forecast` with
+an `approval` naming the responsible human (`delegated: true` in the history);
+every other lifecycle operation stays with that human. A human date delegate
+other than the responsible human needs an owner-signed decision whose exact
+clause (`roadmap-date:<project>#<version>@<sha256>`) is printed by
+`portfolio scope`. Agents may propose a link but never verify it: `verify`
+needs an owner-signed `roadmap-verify:…` decision, also printed by
+`portfolio scope`. See [Roadmap projects](../guides/roadmap-projects.md)
+(#6884, v1.84) and
+[Project management](../guides/project-management.md#6-delegated-roadmap-decisions).
 
 ## Receipts and authenticators
 

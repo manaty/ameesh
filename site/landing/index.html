@@ -799,11 +799,11 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
     <div>
     <ul class="eyebrow" aria-label="Facts">
       <li>Open source · AGPL-3.0-only</li>
-      <li>v1.4.0</li>
+      <li>v2.0.0</li>
       <li>Python 3 · Postgres</li>
     </ul>
     <h1>Humans and AI agents, working as <em>one accountable team</em>.</h1>
-    <p class="lead">ameesh coordinates mixed teams of humans and AI agents across agent harnesses. Every agent has a <strong>human responsible for it</strong>, runs <strong>where its humans decided</strong>, talks in <strong>threads anyone can read</strong>, and cannot merge, send or spend anything irreversible <strong>without a receipt a human signed on their phone</strong>.</p>
+    <p class="lead">ameesh coordinates mixed teams of humans and AI agents across agent harnesses. Every agent has a <strong>human responsible for it</strong>, runs <strong>where its humans decided</strong>, talks in <strong>threads anyone can read</strong>, and cannot merge, send or spend anything irreversible <strong>without a receipt a human signed on their phone</strong>. 2.0 adds <strong>project management</strong>: estimates, human effort, milestone forecasts and delegated roadmap dates.</p>
     <div class="buttons">
       <a class="btn primary" href="docs/getting-started/">Get started</a>
       <a class="btn" href="docs/">Read the documentation</a>
@@ -971,6 +971,20 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
   </div>
 </section>
 
+<section id="planning" aria-labelledby="planning-h">
+  <div class="wrap">
+    <h2 id="planning-h">Project management, in 2.0</h2>
+    <p class="section-lead">Plan the work with measured distributions and signed authority: what a lot will cost, how much human effort it took, when a milestone will land, and who may date it.</p>
+    <div class="grid two">
+      <article class="card idea"><span class="tag">2.0 · Estimates</span><h3>Know the cost before the lot starts</h3><p>Every lot gets p50/p80 effort, delay and cost from the delivered work of the same mesh, type and executor profile. The engine estimates at creation and assignment; a human estimate prevails and both stay on record, so a correction teaches the engine instead of erasing the measurement.</p><p class="cmd"><code>ameesh work estimate &lt;lot&gt; --explain</code></p></article>
+      <article class="card idea"><span class="tag">2.0 · Human effort</span><h3>Effort without a timesheet</h3><p>Effort is deduced from traces, never from a timer. It is visible to the person and the project's responsible human only, never ranked, and the detail is erased after twelve months. Each mesh publishes its own reference table daily.</p><p class="cmd"><code>ameesh effort profile</code> · <code>ameesh work estimates --publish</code></p></article>
+      <article class="card idea"><span class="tag">2.0 · Forecasts</span><h3>Milestones on a timeline</h3><p>Planned dates on lots and packages, a text Gantt of planned versus actual, and projects with their milestone forecasts, human calendars and agent budget at p50/p80 — a range, not a false date.</p><p class="cmd"><code>ameesh plan show</code> · <code>ameesh portfolio gantt</code></p></article>
+      <article class="card idea"><span class="tag">2.0 · Delegated dates</span><h3>Agents date milestones, humans keep authority</h3><p>A Project card can name date delegates. A bound agent records a milestone, target or forecast with an approval naming the responsible human; a human delegate needs an owner-signed decision whose exact clause ameesh prints. Agents may propose a link, never verify it.</p><p class="cmd"><code>ameesh portfolio scope</code> · <code>ameesh portfolio apply</code></p></article>
+    </div>
+    <p class="note">Read the <a href="docs/guides/project-management/">project management guide</a> and the <a href="docs/releases/2.0.0/">2.0.0 release notes</a>.</p>
+  </div>
+</section>
+
 <section class="alt" id="architecture" aria-labelledby="arch-h">
   <div class="wrap">
     <h2 id="arch-h">Architecture</h2>
@@ -1130,34 +1144,27 @@ footer h2 { font-size: 1rem; margin: 0 0 .4rem; color: var(--fg); }
 <section class="alt road" id="status" aria-labelledby="status-h">
   <div class="wrap">
     <h2 id="status-h">Status and roadmap</h2>
-    <p class="section-lead">v1 runs on a test bench today; the switch of a real team is documented step by step. No dates are promised.</p>
+    <p class="section-lead">The test bench runs <strong>2.0.0</strong> today; the switch of a real team is documented step by step. No dates are promised.</p>
     <div class="grid three">
       <article class="card">
-        <h3><span class="badge done">Done</span> v1.0.0</h3>
+        <h3><span class="badge done">Done</span> v2.0.0</h3>
         <ul>
-          <li>Canon reading, validation and sync; responsible humans; ephemeral agents</li>
-          <li>Governed placement in the claim predicate</li>
-          <li>Readable threads</li>
-          <li>Actions, gate, reconciliation, <code>git-merge</code></li>
-          <li>Receipts (WebAuthn, device ES256; Ed25519 for tests and agent provenance, refused for human approval by default) and ameesh-approve</li>
-          <li>Events, coalescing, <code>ameesh attach</code></li>
-          <li>Storage interface; suite green on two drivers</li>
+          <li>Project management: <code>work estimate</code> p50/p80 effort, delay and cost, and the per-mesh reference table</li>
+          <li>Automatic estimates at creation and assignment; the human estimate kept beside the engine's</li>
+          <li>Human effort deduced from traces, private and kept twelve months</li>
+          <li>Milestone forecasts, text Gantt and portfolio timeline at p50/p80</li>
+          <li>Delegated roadmap dates, with an owner-signed clause for human delegates</li>
+          <li>Coordination foundation: canon, leases, readable threads, the gate and signed receipts</li>
         </ul>
       </article>
       <article class="card">
         <h3><span class="badge built">Built</span> since v1.0.0</h3>
         <ul>
-          <li>Turn interruption, session rotation with summary</li>
-          <li>Per-turn cost accounting and budget guard</li>
-          <li>Review classes by file scope, delay metrics per lot</li>
-          <li>Model catalogue and discovery</li>
-          <li>Real-time progress view</li>
-          <li>Cluster hosting profile</li>
-          <li>Operations: session per lot, alerts, restart on a brief, provider balance</li>
+          <li>Turn interruption, session rotation with summary, per-turn cost and budget guard</li>
+          <li>Review classes, model catalogue, real-time progress view, cluster profile</li>
+          <li>Roadmap projects: Project cards, versioned decisions, shared portfolios</li>
+          <li>Host resources and back-pressure, admissions, several canons on one host</li>
           <li>ameesh-approve per team: strict profile, <code>approve-check</code>, local TLS</li>
-          <li>v1.3: host resources and back-pressure, admissions, working directories from the host</li>
-          <li>v1.4: no work without a way to wake the agent (agent mode, guarded assignment, adopt and resume, pushed alerts with <code>ameesh notify</code>, explicit session bindings)</li>
-          <li>v1.4: several canons on one host</li>
         </ul>
       </article>
       <article class="card">
