@@ -311,7 +311,7 @@ class RunsOnTest(unittest.TestCase):
 
     def test_package_and_release_runs_take_the_pool(self):
         for ctx in (push("integration/paquet-2", ON), push("release/1.12", ON),
-                    dispatch("release/1.12", ON),
+                    push("main", ON), dispatch("release/1.12", ON),
                     pr("integration/paquet-2", vars_=ON), pr("release/1.12", vars_=ON),
                     pr("lot/1500-x", base="integration/paquet-2", vars_=ON),
                     pr("hotfix", base="release/1.12", vars_=ON)):
@@ -319,7 +319,9 @@ class RunsOnTest(unittest.TestCase):
                 self.assertEqual(self.route(ctx), POOL)
 
     def test_ordinary_runs_never_take_the_pool(self):
-        for ctx in (push("main", ON), dispatch("main", ON), pr("lot/1500-x", vars_=ON),
+        # #9847 : une poussée main est prioritaire ; un lancement à la main
+        # sur main reste ordinaire (aucune part de paquet à protéger).
+        for ctx in (dispatch("main", ON), pr("lot/1500-x", vars_=ON),
                     pr("lot/integration-fix", vars_=ON),
                     pr("lot/1500-x", vars_=dict(ON, AMEESH_CI_PRIO_PRS="[1460, 1462]"))):
             with self.subTest(ref=ctx["github"]["ref"], head=ctx["github"]["head_ref"]):
@@ -367,7 +369,8 @@ class RunsOnTest(unittest.TestCase):
             expr = self.linux[driver]
             self.assertEqual(evaluate(expr, part(push("integration/p", {}), driver, 1, hosts)),
                              ORDINARY)
-            self.assertEqual(evaluate(expr, part(push("main", ON), driver, 1, hosts)), ORDINARY)
+            self.assertEqual(evaluate(expr, part(push("main", ON), driver, 1, hosts)),
+                             POOL + ["ameesh-ci-1"])
             self.assertEqual(evaluate(expr, part(pr("lot/x", vars_=ON), driver, 1, hosts)),
                              ORDINARY)
             self.assertEqual(evaluate(expr, part(pr("release/1", fork=True, vars_=ON),
@@ -377,7 +380,10 @@ class RunsOnTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         for line in text.splitlines():
             if "AMEESH_CI_PRIO" in line and not line.lstrip().startswith("#"):
-                self.assertRegex(line, r"^    runs-on: ", line)
+                # #9847 : le job `plan` lit aussi la variable (env), pour
+                # savoir que la poussée main est prioritaire ; aucun `if:` ne
+                # la lit, le routage ne décide ni d'un saut ni d'un check.
+                self.assertNotRegex(line, r"^\s+if:", line)
 
 
 def _load_queue_wait():
@@ -400,7 +406,9 @@ class QueueWaitTest(unittest.TestCase):
         c = self.q.run_class
         self.assertEqual(c({"event": "push", "head_branch": "integration/p2"}), "prio")
         self.assertEqual(c({"event": "push", "head_branch": "release/1.12"}), "prio")
-        self.assertEqual(c({"event": "push", "head_branch": "main"}), "ordinary")
+        self.assertEqual(c({"event": "push", "head_branch": "main"}), "prio")
+        self.assertEqual(c({"event": "workflow_dispatch", "head_branch": "main"}),
+                         "ordinary")
         self.assertEqual(c({"event": "pull_request", "head_branch": "release/1.12"}), "prio")
         lot = {"event": "pull_request", "head_branch": "lot/1500-x",
                "pull_requests": [{"number": 1500, "base": {"ref": "main"}}]}
@@ -411,7 +419,7 @@ class QueueWaitTest(unittest.TestCase):
 
     def test_waits_and_summary(self):
         runs = [{"id": 1, "event": "push", "head_branch": "integration/p2"},
-                {"id": 2, "event": "push", "head_branch": "main"}]
+                {"id": 2, "event": "push", "head_branch": "lot/x"}]
         sh = ["self-hosted", "linux"]
         jobs = {
             1: [{"name": "a", "labels": sh + ["ameesh-ci-pool"], "runner_name": "ameesh-ci-3-1",
