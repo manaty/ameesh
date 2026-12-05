@@ -13,7 +13,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from ameesh import estimates, storage, work
+from ameesh import estimates, storage, work, work_estimate
 
 from .support import PgTestCase
 
@@ -54,6 +54,22 @@ class DivergenceTest(unittest.TestCase):
     def test_no_module_means_no_divergence(self):
         self.assertIsNone(estimates.divergence(self._view(10), None))
         self.assertIsNone(estimates.divergence(self._view(None), self._module()))
+
+
+class AutomaticPrivacyTest(unittest.TestCase):
+    def test_persisted_estimate_never_uses_visible_human_profile(self):
+        engine = mock.Mock()
+        engine.estimate.return_value = {"effort": {"p50": 120, "p80": 180}}
+        with (mock.patch.object(work_estimate, "assignee_profile",
+                                return_value=("human:alice", "human:alice")),
+              mock.patch.object(work_estimate, "observations", return_value=[]) as corpus,
+              mock.patch.object(work_estimate.engine, "build", return_value=engine)):
+            result = work_estimate.automatic(
+                object(), project="team", assignee="human:alice",
+                seen_by="human:alice")
+        self.assertEqual(result["minutes"], 120)
+        self.assertEqual(engine.estimate.call_args.args[0]["profile"], "?")
+        self.assertEqual(corpus.call_args.kwargs["seen_by"], "")
 
 
 class AutoEstimateTest(PgTestCase):

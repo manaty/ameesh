@@ -92,12 +92,12 @@ nothing to show.
 
 ## Privacy
 
-A `human:<id>` assignee's profile is used only when the requester may see that
-person's performance (the person or the project's responsible, spec #7034 §8);
-otherwise the estimate falls back to the broader profile-less groups, exactly
-like `work estimate`. The module line displays durations only: it names no
-person and exposes no individual history. The same retention and visibility
-rules as the engine apply.
+Automatic estimates are persisted and visible to all lot readers. They therefore
+exclude individual human profiles even when the requester is authorized to see
+them: a human assignee uses broader profile-less groups, and the corpus hides
+human profiles. The read-only `work estimate` command retains its per-requester
+visibility rules. Existing module estimates produced before this rule may need
+separate remediation.
 
 ## Tests
 
