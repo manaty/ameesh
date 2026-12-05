@@ -10,6 +10,8 @@ le composeur (`scripts/paquet-horaire.py`) et `ameesh debit` partagent :
 * [`daily_waits`] : pour chaque lot composé dans un paquet, le temps écoulé
   entre son dernier verdict `ok` sur la tête gelée et l'ouverture de son paquet
   (la création du porteur), agrégé par jour local du canon (Europe/Paris) ;
+  #9821 : la même section rend aussi `to_merge`, mesurée jusqu'à la fusion
+  effective, avec les exclusions et recompositions ;
 * [`partition`] : les lots relus sont répartis en deux groupes **indépendants**
   — un lot ne figure que dans un groupe, et deux lots qui touchent un même
   fichier modifié, ou dont l'un dépend de l'autre, restent dans le même
@@ -27,6 +29,8 @@ import re
 import statistics
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+
+from . import work_lifecycle
 
 SCHEMA = "ameesh-packet-parallel/1"
 #: fenêtre des jours rendus par `daily_waits` (le seuil lit la veille)
@@ -156,9 +160,10 @@ def daily_waits(packets, milestones, *, zone, now: float,
     d'attente ne se rallonge pas d'une recomposition).
 
     Rend `{days: [{day, count, median_s, p90_s, max_s}], yesterday, count,
-    unmatched}` ; `median_s` vaut `None` sans lot mesuré. Les jours vont du
-    plus ancien au plus récent ; `yesterday` est le jour local précédant
-    `now`, même sans mesure (`count: 0`).
+    unmatched, to_merge}` (`to_merge` : [`merge_waits`], #9821) ; `median_s`
+    vaut `None` sans lot mesuré. Les jours vont du plus ancien au plus récent ;
+    `yesterday` est le jour local précédant `now`, même sans mesure
+    (`count: 0`).
     """
     zone = _zone(zone)
     now = float(now)
@@ -199,9 +204,20 @@ def daily_waits(packets, milestones, *, zone, now: float,
             unmatched += 1
             continue
         waits.append((row["composed_ts"], wait))
+    out = _by_day(waits, zone=zone, today=today, window_days=window_days)
+    out.update({"schema": SCHEMA, "zone": str(zone), "count": len(waits),
+                "window_days": window_days, "unmatched": unmatched,
+                "to_merge": merge_waits(packets, milestones, zone=zone,
+                                        now=now, days=window_days)})
+    return out
+
+
+def _by_day(waits, *, zone: ZoneInfo, today, window_days: int) -> dict:
+    """`{days, yesterday}` des attentes `(instant, durée)`, par jour local."""
+    start_day = today - timedelta(days=window_days - 1)
     grouped: dict[str, list[float]] = {}
-    for composed, wait in waits:
-        day = _local_day(composed, zone)
+    for when, wait in waits:
+        day = _local_day(when, zone)
         grouped.setdefault(day, []).append(wait)
     out_days = []
     for offset in range(window_days):
@@ -218,9 +234,85 @@ def daily_waits(packets, milestones, *, zone, now: float,
     yesterday_row = next((row for row in out_days if row["day"] == yesterday),
                          {"day": yesterday, "count": 0, "median_s": None,
                           "p90_s": None, "max_s": None})
-    return {"schema": SCHEMA, "zone": str(zone), "days": out_days,
-            "yesterday": yesterday_row, "count": len(waits),
-            "window_days": window_days, "unmatched": unmatched}
+    return {"days": out_days, "yesterday": yesterday_row}
+
+
+#: lots les plus longs nommés par `merge_waits`
+WORST = 10
+
+
+def merge_waits(packets, milestones, *, zone, now: float,
+                days: int = DAYS) -> dict:
+    """#9821 : l'attente `qa_merge` jusqu'à la **fusion effective**.
+
+    `daily_waits` s'arrête à la première composition : un paquet long, un lot
+    écarté puis recomposé n'y paraissent pas. Ici l'attente court du dernier
+    passage en validé (dernier verdict `ok`, au plus tard à la fusion, sur la
+    tête gelée de la composition livrée) jusqu'au premier jalon `merged` du
+    lot qui suit sa première composition, et chaque lot fusionné compte
+    ses compositions jusqu'à la fusion : `recompositions` (compositions - 1)
+    et `exclusions` (porteurs antérieurs livrés sans lui). Le jour est celui
+    de la fusion. N'alimente pas `trigger`, qui garde la mesure à la
+    composition du §11 bis. `packets` doit porter **toutes** les compositions
+    des lots fusionnés dans la fenêtre (`packet_members_merged_since`), même
+    antérieures à elle.
+
+    Rend `{days, yesterday, count, unmatched, recompositions, exclusions,
+    worst: [{lot, wait_s, merged_ts, compositions, exclusions}]}`.
+    """
+    zone = _zone(zone)
+    now = float(now)
+    window_days = max(1, int(days))
+    today = datetime.fromtimestamp(now, zone).date()
+    start_day = today - timedelta(days=window_days - 1)
+    window_start = datetime.combine(start_day, datetime.min.time(),
+                                    tzinfo=zone).timestamp()
+    rows_by_lot: dict[int, list[dict]] = {}
+    for row in packets or ():
+        lot = int(row.get("work_item_id") or 0)
+        if lot <= 0 or row.get("composed_ts") is None:
+            continue
+        rows_by_lot.setdefault(lot, []).append(row)
+    marks_by_lot: dict[int, list[dict]] = {}
+    for mark in milestones or ():
+        marks_by_lot.setdefault(int(mark.get("work_item_id") or 0), []).append(mark)
+    waits: list[tuple[float, float]] = []
+    lots: list[dict] = []
+    unmatched = 0
+    for lot, rows in rows_by_lot.items():
+        rows = sorted(rows, key=lambda row: float(row["composed_ts"]))
+        first_ts = float(rows[0]["composed_ts"])
+        marks = marks_by_lot.get(lot, ())
+        merged = min((float(mark["at_ts"]) for mark in marks
+                      if mark.get("kind") == "merged"
+                      and mark.get("at_ts") is not None
+                      and first_ts <= float(mark["at_ts"]) <= now),
+                     default=None)
+        if merged is None or merged < window_start:
+            continue
+        composed = [row for row in rows if float(row["composed_ts"]) <= merged]
+        # le dernier passage en validé : verdict `ok` de la tête livrée (celle
+        # de la dernière composition), au plus tard à la fusion
+        verdict = _verdict_ok(
+            marks, str(composed[-1].get("frozen_sha") or "").strip(), merged)
+        if verdict is None:
+            unmatched += 1
+            continue
+        exclusions = sum(
+            1 for row in composed[:-1]
+            if str(row.get("package_state") or "") in work_lifecycle.DELIVERED)
+        waits.append((merged, merged - verdict))
+        lots.append({"lot": lot, "wait_s": merged - verdict,
+                     "merged_ts": merged, "compositions": len(composed),
+                     "exclusions": exclusions})
+    out = _by_day(waits, zone=zone, today=today, window_days=window_days)
+    out.update({
+        "count": len(waits), "unmatched": unmatched,
+        "recompositions": sum(row["compositions"] - 1 for row in lots),
+        "exclusions": sum(row["exclusions"] for row in lots),
+        "worst": sorted(lots, key=lambda row: (-row["wait_s"], row["lot"]))[:WORST],
+    })
+    return out
 
 
 def trigger(measure, threshold_s, *, now: float, zone) -> dict:
