@@ -184,7 +184,9 @@ def due_roles(cfg, db, *, now, horizon):
     for name, project in projects.items():
         try:
             rules, _ = release_cutoff.compiled_rules(cfg, name)
-            imminent = rules.next_cutoff(now - 0.001) <= now + horizon
+            # #9861: under packet-merge, unpublished content is due now
+            imminent = (getattr(rules, 'on_packet_merge', False)
+                        or rules.next_cutoff(now - 0.001) <= now + horizon)
         except Exception as exc:
             due.add(role)
             unknown.append((name, 'release rules unreadable: %s: %s'

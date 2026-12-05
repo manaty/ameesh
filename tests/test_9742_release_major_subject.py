@@ -43,7 +43,14 @@ class FakeStore:
             major_subjects=lambda project=None:
                 [{"slug": "v2-gestion-projet", "major": 2, "major_lot": 9742}],
             major_unsettled=lambda project=None: [])
-        self.decisions = types.SimpleNamespace(for_work_item=lambda lot: list(self.rows))
+        # #9861: a go is also read by its scope among the open and recent
+        # requests (filed on a substitute lot when the anchor was delivered)
+        self.elsewhere = []
+        self.decisions = types.SimpleNamespace(
+            for_work_item=lambda lot: list(self.rows),
+            pending=lambda limit: [r for r in self.elsewhere if r["state"] == "pending"],
+            history=lambda limit: [r for r in self.elsewhere if r["state"] != "pending"])
+        self.anchor_state = "intake"
 
 
 class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
@@ -56,7 +63,7 @@ class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
         self.db = object()
 
     def plan(self, store, *, version=None, verify=(True, ""), preview=False):
-        views = {row["id"]: row for row in store.rows}
+        views = {row["id"]: row for row in store.rows + store.elsewhere}
         real = release_cutoff.packets_between
 
         def packets(repo, since, target, *, db=None, target_branch=None):
@@ -70,7 +77,10 @@ class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
                            side_effect=lambda db, i, now=None: views.get(int(i))), \
                 mock.patch("ameesh.decisions.require_current"), \
                 mock.patch("ameesh.decisions.verify_proof", return_value=verify), \
-                mock.patch("ameesh.decisions.ask", return_value={"id": 555}) as asked:
+                mock.patch("ameesh.decisions.ask", return_value={"id": 555}) as asked, \
+                mock.patch.object(release_cutoff.work, "get",
+                                  side_effect=lambda db, n: {"id": n,
+                                                             "state": store.anchor_state}):
             self.ask = asked
             return release_cutoff.build_plan(self.cfg, self.project, now=_paris(11, 5),
                                              version=version, db=self.db, ask=not preview)
@@ -122,6 +132,30 @@ class MajorSubjectTest(ReleaseFixtureMixin, unittest.TestCase):
         other = dict(_view(47), project="nexlink")
         with self.assertRaisesRegex(release_cutoff.MajorGoPending, "for project nexlink"):
             self.plan(FakeStore(decisions=[other]))
+
+    def test_a_delivered_anchor_gets_the_request_on_a_new_lot(self):
+        # #9861 (05/12: #9742 delivered, the request was refused)
+        store = FakeStore()
+        store.anchor_state = "delivered"
+        with self.assertRaisesRegex(release_cutoff.MajorGoPending, "#555 requested"):
+            self.plan(store)
+        kwargs = self.ask.call_args.kwargs
+        self.assertNotIn("lot", kwargs)
+        self.assertEqual(kwargs["parent_lot"], "9742")
+        self.assertIn("ameesh 2.0.0", kwargs["new_lot"])
+        self.assertIn("#9742 delivered", kwargs["new_lot"])
+
+    def test_a_request_filed_away_from_the_anchor_is_found_by_its_scope(self):
+        store = FakeStore()
+        store.anchor_state = "delivered"
+        store.elsewhere = [_view(61, state="pending")]
+        with self.assertRaisesRegex(release_cutoff.MajorGoPending, "decision #61"):
+            self.plan(store)
+        self.ask.assert_not_called()
+        store.elsewhere = [_view(62)]
+        plan = self.plan(store)
+        self.assertEqual(plan.major_go, 62)
+        self.ask.assert_not_called()
 
     def test_a_pending_request_is_not_asked_again(self):
         with self.assertRaisesRegex(release_cutoff.MajorGoPending, "decision #41"):

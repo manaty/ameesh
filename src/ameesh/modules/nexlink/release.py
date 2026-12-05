@@ -46,6 +46,9 @@ STAGING_DATABASES = {"hub": "krbuozsvvodmrpixdinc", "content": "ewvfhdihqgoipmsb
 # GitHub's own subject (`Merge pull request #N from owner/integration/…`) is
 # read by release_cutoff.
 _PACKET_MERGE = re.compile(r"^Merge #(\d+) « .* » \((integration/[^\s()]+)\)\s*$")
+#: #9861: read by `release_cutoff.release_slot` under `release.trigger:
+#: packet-merge`, the slot being the newest packet merge on develop
+PACKET_MERGE_PATTERNS = (_PACKET_MERGE,)
 
 
 def ci_plan(project, pending):
@@ -504,7 +507,8 @@ def plan(cfg, project, *, now, version=None, state=None):
     keeps that cut and only names the pending.
     """
     rules, source = rc.compiled_rules(cfg, project.name)
-    at, label = rc.cutoff_slot(rules, now)
+    # #9861: a compiled cutoff, or the newest packet merge on develop
+    at, label = rc.release_slot(project, rules, now)
     head, base, main, reading, proof = snapshot(project)
     previous = previous_release(project, main)
     skipped = already_cut(project, base, previous)
@@ -2122,7 +2126,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         state = rc.load_state(cfg)
         slot = rc.project_state(state, project.name)
         rules, source = rc.compiled_rules(cfg, project.name)
-        at, label = rc.cutoff_slot(rules, now)
+        at, label = rc.release_slot(project, rules, now)
         save = lambda: rc.save_state(cfg, state)
         # #6039 N4: the handoff name is part of the release configuration;
         # resolve its alias and refuse an unknown agent before any tag, so
@@ -2179,7 +2183,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         if pending is None:
             if not force and float(slot.get("last_cutoff") or 0) >= at:
                 return passed or {"result": "already-recorded", "cutoff_at": at}
-            due = rc.due(rules, now, slot, project.window_s)
+            due = rc.due(rules, now, slot, project.window_s, slot=(at, label))
             if not (force or passed) and due is None:
                 return {"result": "not-due", "cutoff_at": at}
             if not (force or passed) and due.get("missed"):

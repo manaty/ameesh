@@ -45,6 +45,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -1244,6 +1245,12 @@ def _cutoff_seconds(cfg, project: str, now: float, rules=None) -> float:
     if rules is None:
         from . import release_cutoff
         rules, _source = release_cutoff.compiled_rules(cfg, project)
+    if getattr(rules, "on_packet_merge", False):
+        # #9861: no cutoff to keep clear of; a release in progress holds
+        # the canary instead (`release_in_progress`).
+        from . import release_cutoff
+        busy = cfg is not None and release_cutoff.release_in_progress(cfg)
+        return 0.0 if busy else math.inf
     return float(rules.next_cutoff(float(now)) - float(now))
 
 

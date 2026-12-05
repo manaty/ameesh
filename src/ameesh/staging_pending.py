@@ -407,8 +407,22 @@ def waiting(db, project, *, active=None) -> dict:
             "lots": sorted({r["lot"] for r in needed})}
 
 
-def _window(rules, now):
+def _window(rules, now, cfg=None):
+    """The staging window outside the release slot (#3291).
+
+    #9861: without cutoffs (`release.trigger: packet-merge`), the margin
+    before the next cutoff becomes "no release in progress" on this host;
+    the packet margin stays while a packet cadence is declared.
+    """
     policy = rules.staging
+    if getattr(rules, "on_packet_merge", False):
+        from . import release_cutoff as rc
+        packet = (rules.next_packet(now) - now
+                  if getattr(rules, "packet_cutoffs", None) else None)
+        busy = cfg is not None and rc.release_in_progress(cfg)
+        return {"release_in_progress": busy, "before_packet_seconds": packet,
+                "window_ok": not busy and (packet is None
+                                           or packet > policy.before_packet_seconds)}
     cutoff = rules.next_cutoff(now) - now
     packet = rules.next_packet(now) - now
     return {"before_cutoff_seconds": cutoff, "before_packet_seconds": packet,
@@ -501,7 +515,7 @@ def inspect(cfg, db, project, *, now: float) -> dict:
              or rc.packet_release_green(project.repo, project, head))
     candidate = head if green else rc.last_green(project.repo, head, project)
     report["candidate"] = candidate
-    report.update(_window(rules, now))
+    report.update(_window(rules, now, cfg))
     unresolved = []
     report["regressions"] = (
         regressions(project, candidate, report["active"],
@@ -546,7 +560,7 @@ def apply(cfg, db, project, *, now: float, actor=None) -> dict:
         if report["result"] != "needed" or not _ready(report):
             return report
         rules, _source = rc.compiled_rules(cfg, project.name)
-        report.update(_window(rules, now + time.monotonic() - started))
+        report.update(_window(rules, now + time.monotonic() - started, cfg))
         if not report["window_ok"]:
             return report
         if storage.of(db).work.land_lock(key, owner, ttl, epoch=epoch) is None:

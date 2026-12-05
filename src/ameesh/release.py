@@ -532,7 +532,10 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
         text = str(exc)
         try:
             rules, _source = release_cutoff.compiled_rules(cfg, project.name)
-            cutoff_at, _label = release_cutoff.cutoff_slot(rules, now)
+            # #9861: under packet-merge, the slot of the failure is the
+            # newest packet merge, read in the local clone (no fetch here).
+            cutoff_at, _label = release_cutoff.release_slot(project, rules, now,
+                                                            fetched=True)
         except release_cutoff.ReleaseError:
             # A missing calendar can itself be the failure being reported.
             # Keep the previous once-per-error behavior until it is readable.
@@ -1364,6 +1367,16 @@ def run(cfg, args) -> int:
         for name, project in sorted(declared.items()):
             try:
                 rules, source = release_cutoff.compiled_rules(cfg, name)
+                if release_cutoff.packet_trigger(rules):
+                    # #9861: no calendar, the release follows the packets
+                    at, label = release_cutoff.release_slot(project, rules, now)
+                    print("%s: canon %s, release à la fusion de paquet (délai %ss), "
+                          "dernière fusion %s, cible %s"
+                          % (name, source.commit[:12], rules.release_debounce_seconds,
+                             "%s du %s" % (label, _dt.datetime.fromtimestamp(
+                                 at, rules.zone()).strftime("%d/%m %H:%M"))
+                             if at else "aucune", project.target))
+                    continue
                 at, label = release_cutoff.cutoff_slot(rules, now)
                 nxt = rules.next_cutoff(now)
                 print("%s: canon %s, coupures %s, dernière %s, prochaine %s, cible %s"
