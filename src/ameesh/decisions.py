@@ -789,7 +789,9 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
     `external` (#9833): a strict read-only GitHub predicate that can close the
     request with its evidence URL. It is refused for a signature-required
     request and when the project has not enabled external evidence; the
-    predicate is validated by ``validation_deadlines.parse_external``."""
+    predicate must watch the work item's own `issue_ref`, and only a proof
+    created after the request can close it; the predicate is validated by
+    ``validation_deadlines.parse_external``."""
     now = time.time() if now is None else float(now)
     if supersedes is not None:
         if type(supersedes) is not int or supersedes <= 0:
@@ -947,6 +949,22 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                     domain=domain)
             except ValueError as exc:
                 raise DecisionError("external evidence refused: %s" % exc) from exc
+            # #9833: the proof must be about *this* work item's issue. Letting a
+            # requester watch an arbitrary repository would let old or foreign
+            # evidence (a label or comment already there) close the decision.
+            bound_ref = str(item.get("issue_ref") or "").strip()
+            bound = False
+            if bound_ref and "#" in bound_ref:
+                ref_repo, ref_number = bound_ref.rsplit("#", 1)
+                bound = (ref_number.isdigit()
+                         and ref_repo.casefold() == external_spec["repo"].casefold()
+                         and int(ref_number) == external_spec["issue"])
+            if not bound:
+                raise DecisionError(
+                    "external evidence refused: the predicate must watch this "
+                    "work item's own issue (%s), not %s#%d"
+                    % (bound_ref or "no issue_ref",
+                       external_spec["repo"], external_spec["issue"]))
         lot_id = int(item["id"])
         previous = work_lifecycle.phase(item)
         if previous == "waiting_human":

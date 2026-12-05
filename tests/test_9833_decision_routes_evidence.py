@@ -6,6 +6,7 @@ import dataclasses
 import datetime as dt
 import json
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -136,38 +137,56 @@ class ExternalEvidenceTest(PgTestCase):
                 "shared_logins": ["shared-agent"],
                 "domains": {"ready": {
                     "labels": ["ready", "approved"],
+                    "markers": ["Approved"],
                     "identities": {"gh-tpm": "human:tpm",
                                    "gh-owner": "human:owner"},
                 }},
             },
             "domains": {"ready": [{"human": "human:tpm", "timezone": "UTC"}]}}}})
         self.lot = work.add(self.db, title="Evidence fixture", assignee="requester",
-                            app="acme")
+                            app="acme", issue_ref="acme/web#42")
         work.move(self.db, self.lot["id"], "build")
-        self.now = ts("2026-10-29T09:00:00+00:00")
+        self.now = time.time()
+        # Evidence must be created after the request (DB-stamped `created_ts`).
+        self.evidence_ts = None
         self.spec = {"connector": "github", "kind": "label", "repo": "acme/web",
                      "issue": 42, "label": "ready", "option": "a"}
 
     def ask(self, *, external=None, domain="ready", **kwargs):
-        return decisions.ask(self.cfg, self.db, requester="requester",
+        view = decisions.ask(self.cfg, self.db, requester="requester",
                              lot=str(self.lot["id"]), question="Is the change ready?",
                              options=["a=Approve", "b=Revise"], domain=domain,
                              now=self.now, external=external, **kwargs)
+        self.evidence_ts = int(float(view["created_ts"])) + 2
+        return view
+
+    @staticmethod
+    def _iso(when):
+        return dt.datetime.fromtimestamp(float(when), dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
 
     @staticmethod
     def label_payload(*labels):
         return {"html_url": "https://github.com/acme/web/issues/42",
                 "labels": [{"name": name} for name in labels]}
 
-    @staticmethod
-    def label_event(login, label="ready", event="labeled", ident=1):
+    def label_event(self, login, label="ready", event="labeled", ident=1,
+                    created_at=None):
         return {"id": ident, "event": event, "actor": {"login": login},
                 "label": {"name": label},
-                "created_at": "2026-10-29T08:00:%02dZ" % min(int(ident) % 60, 59)}
+                "created_at": (self._iso(self.evidence_ts)
+                               if created_at is None else created_at)}
 
-    @staticmethod
-    def comment(login, body, url="https://github.com/acme/web/issues/42#issuecomment-9"):
-        return {"user": {"login": login}, "body": body, "html_url": url}
+    def comment(self, login, body,
+                url="https://github.com/acme/web/issues/42#issuecomment-9",
+                created_at=None, updated_at=None):
+        data = {"user": {"login": login}, "body": body, "html_url": url}
+        if created_at is not None or self.evidence_ts is not None:
+            data["created_at"] = (self._iso(self.evidence_ts)
+                                  if created_at is None else created_at)
+        if updated_at is not None:
+            data["updated_at"] = updated_at
+        return data
 
     def github(self, *, labels=("ready",), events=(), comments=()):
         def read(cfg, path):
@@ -292,6 +311,67 @@ class ExternalEvidenceTest(PgTestCase):
                              [{"id": view["id"], "status": "external"}])
         self.assertEqual(decisions.get(self.db, view["id"])["answer"]["by"],
                          "external:github:gh-tpm")
+
+    def test_old_label_event_cannot_close_a_new_request(self):
+        view = self.ask(external=self.spec, due_ts=self.now + 3600)
+        old = self._iso(float(view["created_ts"]) - 3600)
+        with self.github(labels=("ready",),
+                         events=[self.label_event("gh-tpm", created_at=old)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        events = storage.of(self.db).decisions.validation_history(
+            person="external:github")
+        self.assertEqual([e["kind"] for e in events], ["external_checked"])
+        self.assertEqual(events[0]["facts"]["result"], "false")
+
+    def test_old_approval_comment_cannot_close_a_new_request(self):
+        spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
+                "issue": 42, "marker": "Approved", "option": "a"}
+        view = self.ask(external=spec, due_ts=self.now + 3600)
+        old = self._iso(float(view["created_ts"]) - 3600)
+        with self.github(comments=[self.comment("gh-tpm", "Approved",
+                                                created_at=old)]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+    def test_editing_an_old_comment_does_not_make_it_new_evidence(self):
+        spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
+                "issue": 42, "marker": "Approved", "option": "a"}
+        view = self.ask(external=spec, due_ts=self.now + 3600)
+        old = self._iso(float(view["created_ts"]) - 3600)
+        with self.github(comments=[self.comment(
+                "gh-tpm", "Approved", created_at=old,
+                updated_at=self._iso(self.evidence_ts))]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+    def test_label_event_without_a_readable_timestamp_is_not_evidence(self):
+        view = self.ask(external=self.spec, due_ts=self.now + 3600)
+        with self.github(labels=("ready",),
+                         events=[self.label_event("gh-tpm",
+                                                  created_at="not-a-date")]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+    def test_comment_marker_must_be_admitted_by_the_project(self):
+        spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
+                "issue": 42, "marker": "LGTM", "option": "a"}
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=spec, due_ts=self.now + 3600)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+
+    def test_external_predicate_must_match_the_work_items_issue(self):
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=dict(self.spec, issue=7), due_ts=self.now + 3600)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+
+    def test_external_predicate_requires_a_work_item_issue(self):
+        self.lot = work.add(self.db, title="No issue fixture", assignee="requester",
+                            app="acme")
+        work.move(self.db, self.lot["id"], "build")
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=self.spec, due_ts=self.now + 3600)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
 
     def test_shared_or_agent_login_is_refused_by_config(self):
         domains = self.cfg.project_planning["acme"]["validations"]["external_evidence"]

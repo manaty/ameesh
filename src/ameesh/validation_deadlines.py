@@ -20,6 +20,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 from zoneinfo import ZoneInfo
@@ -426,6 +427,22 @@ def _disabled_policy():
     return {"enabled": False, "repos": [], "shared": frozenset(), "domains": {}}
 
 
+def _admitted_texts(node, key, domain, *, limit=200):
+    raw = node.get(key, [])
+    if not isinstance(raw, list):
+        raise ValueError("external_evidence.domains.%s.%s must be a list"
+                         % (domain, key))
+    values = []
+    folded = set()
+    for item in raw:
+        text = _clean_text(item, what="external_evidence %s" % key, limit=limit)
+        if text.casefold() in folded:
+            continue
+        folded.add(text.casefold())
+        values.append(text)
+    return values, folded
+
+
 def external_policy(cfg, project):
     """The project's owner-controlled trust policy for external evidence.
 
@@ -482,7 +499,7 @@ def external_policy(cfg, project):
             raise ValueError("external_evidence.domains needs named domains")
         if not isinstance(node, dict):
             raise ValueError("external_evidence.domains.%s must be an object" % domain)
-        unknown = set(node) - {"labels", "identities"}
+        unknown = set(node) - {"labels", "markers", "identities"}
         if unknown:
             raise ValueError("external_evidence.domains.%s carries unknown field(s): %s"
                              % (domain, ", ".join(sorted(unknown))))
@@ -500,17 +517,8 @@ def external_policy(cfg, project):
             route_humans.add(fallback_owner)
         if not route_humans:
             raise ValueError("external_evidence domain %s has no human route" % domain)
-        labels_raw = node.get("labels", [])
-        if not isinstance(labels_raw, list):
-            raise ValueError("external_evidence.domains.%s.labels must be a list" % domain)
-        labels = []
-        labels_fold = set()
-        for item in labels_raw:
-            label = _clean_text(item, what="external_evidence label", limit=200)
-            if label.casefold() in labels_fold:
-                continue
-            labels_fold.add(label.casefold())
-            labels.append(label)
+        labels, labels_fold = _admitted_texts(node, "labels", domain)
+        markers, markers_fold = _admitted_texts(node, "markers", domain, limit=120)
         identities_raw = node.get("identities")
         if not isinstance(identities_raw, dict) or not identities_raw:
             raise ValueError("external_evidence.domains.%s.identities must map personal "
@@ -531,6 +539,7 @@ def external_policy(cfg, project):
                 raise ValueError("external_evidence identity %s is declared twice" % login)
             identities[login.casefold()] = human
         domains[domain] = {"labels": labels, "labels_fold": labels_fold,
+                           "markers": markers, "markers_fold": markers_fold,
                            "identities": identities}
     return {"enabled": True, "repos": [repo.lower() for repo in repos],
             "shared": shared, "domains": domains}
@@ -540,26 +549,27 @@ def external_authority(cfg, project, domain, route):
     """The GitHub logins that may prove *this* decision, from its own route.
 
     Only humans actually solicited (current or earlier steps) can carry the
-    proof, and only through their configured personal login. Returns
-    ``(logins, admitted_labels, unavailable_reason)``.
+    proof, and only through their configured personal login. Labels and comment
+    markers are admitted per domain by the project, like the identities.
+    Returns ``(logins, admitted_labels, admitted_markers, unavailable_reason)``.
     """
     try:
         policy = external_policy(cfg, project)
     except ValueError:
-        return {}, set(), "invalid-config"
+        return {}, set(), set(), "invalid-config"
     if not policy.get("enabled"):
-        return {}, set(), "disabled"
+        return {}, set(), set(), "disabled"
     node = (policy.get("domains") or {}).get(domain)
     if node is None:
-        return {}, set(), "domain-not-configured"
+        return {}, set(), set(), "domain-not-configured"
     if not route:
-        return {}, set(), "no-route"
+        return {}, set(), set(), "no-route"
     solicited = set(_route_state(route)["solicited"])
     allowed = {login: human for login, human in node["identities"].items()
                if human in solicited}
     if not allowed:
-        return {}, set(), "no-authority"
-    return allowed, set(node["labels_fold"]), ""
+        return {}, set(), set(), "no-authority"
+    return (allowed, set(node["labels_fold"]), set(node["markers_fold"]), "")
 
 
 def _clean_text(value, *, what, limit, allow_space=True):
@@ -633,6 +643,9 @@ def parse_external(spec, *, option_keys=(), policy=None, domain=None):
         marker = _clean_text(spec.get("marker"), what="marker", limit=120)
         if "\n" in marker or "\r" in marker:
             raise ValueError("marker must be a single line")
+        if marker.casefold() not in node["markers_fold"]:
+            raise ValueError("marker %s is not admitted for domain %s"
+                             % (marker, domain))
         clean["marker"] = marker
     if option is not None:
         clean["option"] = option
@@ -684,7 +697,24 @@ def _event_order(event):
             event["id"] if isinstance(event.get("id"), int) else 0)
 
 
-def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None):
+def _github_time(value):
+    """Parse a GitHub ISO-8601 timestamp; ``None`` when absent or unreadable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None,
+                      allowed_markers=None, since=None):
     """Read the predicate through the host's shared GitHub cache (#848/#860).
 
     ``allowed_logins`` maps a case-folded GitHub login to the route human it
@@ -692,7 +722,15 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None):
     *actor of the latest label event* is checked, not mere presence: adding a
     label is a write any shared token could perform. Comment and event lists
     are paginated to their end: an approval after the first pages must still
-    be found. Never raises: an unavailable or unauthorised read is a factual
+    be found.
+
+    The proof must also be *newer than the request* (``since``): a configured
+    validator's old label event or comment cannot close a later decision, and a
+    pre-existing label is not evidence merely because it is still applied. A
+    timestamp that is missing or unreadable is not evidence. Comment markers
+    are admitted per domain by the project, exactly like labels.
+
+    Never raises: an unavailable or unauthorised read is a factual
     result. The caller journals only public identifiers and a digest of the
     evidence object, never a comment body.
     """
@@ -700,6 +738,12 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None):
     allowed_logins = allowed_logins or {}
     if not allowed_logins:
         return _evidence_result(true=False, unavailable="no-authority")
+    try:
+        since_ts = float(since)
+    except (TypeError, ValueError):
+        return _evidence_result(true=False, unavailable="invalid-since")
+    if not math.isfinite(since_ts) or since_ts <= 0:
+        return _evidence_result(true=False, unavailable="invalid-since")
     repo, issue = spec["repo"], int(spec["issue"])
     try:
         if spec["kind"] == "label":
@@ -738,6 +782,9 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None):
                 _event_order(pair[1]), pair[0]))[1]
             if str(last.get("event") or "").casefold() != "labeled":
                 return _evidence_result(true=False)
+            applied_ts = _github_time(last.get("created_at"))
+            if applied_ts is None or applied_ts < since_ts:
+                return _evidence_result(true=False)
             login = str(((last.get("actor") or {}).get("login")) or "")
             human = allowed_logins.get(login.casefold())
             if not human:
@@ -751,6 +798,8 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None):
                 detail="label `%s` applied by `%s`" % (spec["label"], login),
                 payload_digest=_github_payload_digest(last))
         marker = str(spec["marker"]).casefold()
+        if marker not in (allowed_markers or set()):
+            return _evidence_result(true=False, unavailable="marker-not-admitted")
         page = 1
         while True:
             batch = github_cli.read_path(
@@ -766,15 +815,24 @@ def evaluate_external(cfg, spec, *, allowed_logins=None, allowed_labels=None):
                 if not human:
                     continue
                 body = str(comment.get("body") or "")
-                if any(line.strip().casefold() == marker for line in body.splitlines()):
-                    return _evidence_result(
-                        true=True,
-                        url=comment.get("html_url") or
-                        "https://github.com/%s/issues/%d" % (repo, issue),
-                        actor="external:github:%s" % login,
-                        human=human,
-                        detail="comment by `%s`" % login,
-                        payload_digest=_github_payload_digest(comment))
+                if not any(line.strip().casefold() == marker
+                           for line in body.splitlines()):
+                    continue
+                created_ts = _github_time(comment.get("created_at"))
+                if created_ts is None or created_ts < since_ts:
+                    continue
+                if comment.get("updated_at") is not None:
+                    updated_ts = _github_time(comment.get("updated_at"))
+                    if updated_ts is None or updated_ts < since_ts:
+                        continue
+                return _evidence_result(
+                    true=True,
+                    url=comment.get("html_url") or
+                    "https://github.com/%s/issues/%d" % (repo, issue),
+                    actor="external:github:%s" % login,
+                    human=human,
+                    detail="comment by `%s`" % login,
+                    payload_digest=_github_payload_digest(comment))
             if len(batch) < 100:
                 return _evidence_result(true=False)
             page += 1
@@ -858,7 +916,7 @@ def _sweep_external(cfg, decisions, db, *, now):
             route = store.validation_route(decision_id)
             domain = ((route or {}).get("domain")
                       or (view.get("validation") or {}).get("domain"))
-            allowed, labels, why = external_authority(
+            allowed, labels, markers, why = external_authority(
                 cfg, view.get("project"), domain, route)
             if why:
                 result = _evidence_result(true=False, unavailable=why)
@@ -867,7 +925,9 @@ def _sweep_external(cfg, decisions, db, *, now):
                                   key_prefix="external_checked")
                 continue
             result = evaluate_external(cfg, spec, allowed_logins=allowed,
-                                       allowed_labels=labels)
+                                       allowed_labels=labels,
+                                       allowed_markers=markers,
+                                       since=view.get("created_ts"))
             _journal_external(db, decision_id, spec, result, digest, now,
                               kind="external_checked", key_prefix="external_checked")
             if not result["true"]:
@@ -934,12 +994,14 @@ def _sweep_external(cfg, decisions, db, *, now):
             route = store.validation_route(decision_id)
             domain = ((route or {}).get("domain")
                       or (view.get("validation") or {}).get("domain"))
-            allowed, labels, why = external_authority(
+            allowed, labels, markers, why = external_authority(
                 cfg, view.get("project"), domain, route)
             if why:
                 continue
             result = evaluate_external(cfg, spec, allowed_logins=allowed,
-                                       allowed_labels=labels)
+                                       allowed_labels=labels,
+                                       allowed_markers=markers,
+                                       since=view.get("created_ts"))
             _journal_external(db, decision_id, spec, result, digest, now,
                               kind="external_probe", key_prefix="external_probe")
             if result["true"]:

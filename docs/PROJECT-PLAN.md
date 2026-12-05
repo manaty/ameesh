@@ -123,34 +123,41 @@ recipient's configured timezone. A route without a timezone uses UTC.
 A request may be closed by a strict, read-only GitHub predicate instead of a
 mesh answer. The project's owner-controlled configuration opts in and names,
 per validation domain, the personal GitHub logins of the route humans, the
-labels it admits, and the logins it refuses as shared/agent accounts:
+labels and comment markers it admits, and the logins it refuses as
+shared/agent accounts:
 
 ```json
 {"validations":{"external_evidence":{
   "enabled":true, "repos":["acme/web"], "shared_logins":["shared-agent"],
   "domains":{"ready":{
-    "labels":["ready","approved"],
+    "labels":["ready","approved"], "markers":["Approved"],
     "identities":{"gh-tpm":"human:tpm","gh-owner":"human:owner"}}}}}}
 ```
 
-A domain without a configured route, a login listed as shared, and a mapping
-to a human outside the route are refused. `external_evidence: true` (an
-anonymous mode) is refused. `shared_logins` is mandatory: the project names
-its agent/shared-token account, or declares an empty list. The request then
-carries one predicate:
+A domain without a configured route, a login listed as shared, a mapping to a
+human outside the route, and a label or comment marker the domain does not
+admit are refused. `external_evidence: true` (an anonymous mode) is refused.
+`shared_logins` is mandatory: the project names its agent/shared-token
+account, or declares an empty list. The request then carries one predicate:
 
 ```json
 {"connector":"github","kind":"label","repo":"acme/web","issue":42,
  "label":"ready","option":"a"}
 ```
 
-`kind: "label"` is true only when the label is present and the actor of its
-latest label event is a configured personal login of a human actually
-solicited for this decision; `kind: "comment"` matches a whole line of a
-comment by such a human. There is no requester-supplied `author`. The optional
-`option` names the request option the proof closes; without it the closure is
-free text. Unknown fields, control characters, arbitrary URLs, code and
-regular expressions are refused, and the predicate has no field for a
+The predicate must watch the work item's own `issue_ref` (repository
+case-insensitive); another repository or issue, or a missing `issue_ref`, is
+refused at filing. `kind: "label"` is true only when the label is present and
+the actor of its latest label event is a configured personal login of a human
+actually solicited for this decision; `kind: "comment"` matches a whole line
+of a comment by such a human. The proof must postdate the request: the label
+event or comment `created_at` (and an edited comment's `updated_at`) at or
+after the decision's `created_ts`; a missing or unreadable timestamp is not
+evidence. An old label still applied or an old approval comment therefore
+cannot close a new decision. There is no requester-supplied `author`. The
+optional `option` names the request option the proof closes; without it the
+closure is free text. Unknown fields, control characters, arbitrary URLs, code
+and regular expressions are refused, and the predicate has no field for a
 credential: the connector reads through `ameesh github read` and the host's
 shared cache. Signature-required requests always refuse external evidence.
 

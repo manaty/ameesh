@@ -79,14 +79,14 @@ mapped, and only on a domain whose route is configured.
 
 - **Trust model.** The project's owner-controlled configuration opts in and
   names, per validation domain, the personal GitHub logins of the route's
-  humans, the labels it admits, and the logins it refuses as shared/agent
-  accounts:
+  humans, the labels and comment markers it admits, and the logins it refuses
+  as shared/agent accounts:
 
   ```json
   {"external_evidence":{
     "enabled":true, "repos":["acme/web"], "shared_logins":["shared-agent"],
     "domains":{"ready":{
-      "labels":["ready","approved"],
+      "labels":["ready","approved"], "markers":["Approved"],
       "identities":{"gh-tpm":"human:tpm","gh-owner":"human:owner"}}}
   }}
   ```
@@ -96,17 +96,29 @@ mapped, and only on a domain whose route is configured.
   anonymous mode. `shared_logins` is mandatory: the project names the account
   its agents or shared token use (an empty list says there is none). Such a
   login cannot be mapped to a human, and a mapping to a human outside the
-  domain's route is refused. Unknown keys, control characters, arbitrary
+  domain's route is refused. A label or comment marker not admitted by the
+  domain is refused, so the requester cannot choose a free-form passphrase that
+  an old comment already carries. Unknown keys, control characters, arbitrary
   URLs, code, regular expressions and redirects are refused. The predicate
   carries no credential at all: the connector reads GitHub through the host's
   existing shared read path (`ameesh github read`, #848/#860), with its token
   and its cache.
+- **Bound to this request and this issue.** The predicate must watch the work
+  item's own `issue_ref` (`owner/name#number`, case-insensitive on the
+  repository): a work item without one, or a predicate naming another
+  repository or issue, is refused at filing. At read time the proof must also
+  be **newer than the request**: the latest label event (`labeled`) or the
+  comment must have been created at or after the decision's `created_ts`; an
+  edited comment's `updated_at` must also be at or after it, and a missing or
+  unreadable timestamp is not evidence. A pre-existing label that is still
+  applied, or an old approval comment on the issue, therefore cannot close a
+  new decision; only a fresh act by a configured, solicited human can.
 - **Evidence accepted.** `label` is true only when the label is present and
   the **actor of its latest label event** is a configured personal login of a
   human actually solicited for this decision; mere presence is not proof,
   because any shared token could add a label. `comment` is true when a
-  comment by such a configured, solicited human carries a line equal to the
-  declared marker (case-insensitive, surrounding whitespace ignored); there is
+  comment by such a configured, solicited human carries a line equal to an
+  admitted marker (case-insensitive, surrounding whitespace ignored); there is
   no requester-supplied `author`. Comment and event lists are paginated to
   their end: an approval after the first 500 comments is still found, and the
   full event history is read before the latest label actor is trusted. Both
