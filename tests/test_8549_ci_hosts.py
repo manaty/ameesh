@@ -49,6 +49,11 @@ class HostSlotsTest(unittest.TestCase):
         self.assertEqual(plan.host_slots(""), ([], ""))
         self.assertEqual(plan.host_slots(None), ([], ""))
 
+    def test_off_is_a_silent_kill_switch(self):
+        for raw in ("off", " OFF "):
+            with self.subTest(raw=raw):
+                self.assertEqual(plan.host_slots(raw), ([], ""))
+
     def test_unreadable_value_is_refused(self):
         for raw in ("{", "[]", "{}", '{"a": 1}',
                     '{"a\\"]": {"runners": 8, "speed": 1}}',
@@ -108,6 +113,9 @@ class MakePlanTest(unittest.TestCase):
         # explicit refs: a CI pull request sets GITHUB_BASE_REF/GITHUB_HEAD_REF
         kw.setdefault("base_ref", "")
         kw.setdefault("head_ref", "")
+        # Le job `plan` lit `AMEESH_CI_PRIO` dans son environnement : les
+        # témoins de routage se placent dans le pool, sauf mention contraire.
+        kw.setdefault("priority", True)
         nature = {"version_only": False, "docs_only": False, "why": "", "files": []}
         with mock.patch.object(plan, "classify", return_value=dict(self.state)), \
                 mock.patch.object(plan, "nature", return_value=nature):
@@ -136,14 +144,14 @@ class MakePlanTest(unittest.TestCase):
                 routed = max(p["estimate_s"] / p["speed"] for p in ps)
                 equal = max(p["estimate_s"] for p in before["parts"][driver]) / 0.66
                 self.assertLess(routed, equal * 0.9)
-        self.assertIn("host routing (#8549), psql", plan.summary(after))
+        self.assertIn("host routing (#8549, variable), psql", plan.summary(after))
 
     def test_release_pr_is_routed(self):
         p = self._plan("pull_request", base_ref="main", head_ref="release/1.40", hosts=HOSTS)
         self.assertTrue(p["routing"]["routed"])
 
     def test_other_runs_keep_equal_parts(self):
-        for kw in ({"ref": "refs/heads/main", "hosts": HOSTS},
+        for kw in ({"ref": "refs/heads/lot/1500-x", "hosts": HOSTS},
                    {"ref": "refs/heads/integration/p", "psql_full": True, "hosts": HOSTS},
                    {"ref": "refs/heads/integration/p", "hosts": ""}):
             with self.subTest(kw=kw):
@@ -152,6 +160,49 @@ class MakePlanTest(unittest.TestCase):
                 for driver, ps in p["parts"].items():
                     self.assertFalse(any("host" in part for part in ps))
                     self.assertEqual(out[f"{driver}_hosts"], "{}")
+
+    def test_committed_hosts_file_is_read_when_the_variable_is_empty(self):
+        p = self._plan("push", ref="refs/heads/integration/p",
+                       hosts_file=plan.HOSTS_FILE)
+        self.assertTrue(p["routing"]["routed"])
+        self.assertEqual(p["routing"]["source"], "file")
+        hosts = json.loads(plan.outputs(p)["psql_hosts"])
+        self.assertEqual(sorted(set(hosts.values())),
+                         ["ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"])
+
+    def test_variable_overrides_the_committed_file(self):
+        p = self._plan("push", ref="refs/heads/integration/p", hosts=HOSTS,
+                       hosts_file=plan.HOSTS_FILE)
+        self.assertTrue(p["routing"]["routed"])
+        self.assertEqual(p["routing"]["source"], "variable")
+
+    def test_priority_off_never_weights_even_the_committed_file(self):
+        p = self._plan("push", ref="refs/heads/integration/p",
+                       hosts_file=plan.HOSTS_FILE, priority=False)
+        self.assertIn("priority pool off", p["routing"]["why"])
+        self.assertFalse(p["routing"]["routed"])
+        for driver, ps in p["parts"].items():
+            with self.subTest(driver=driver):
+                self.assertFalse(any("host" in part for part in ps))
+
+    def test_off_kill_switch_beats_the_committed_file(self):
+        p = self._plan("push", ref="refs/heads/integration/p", hosts="off",
+                       hosts_file=plan.HOSTS_FILE)
+        self.assertNotIn("routing", p)
+        for driver, ps in p["parts"].items():
+            with self.subTest(driver=driver):
+                self.assertFalse(any("host" in part for part in ps))
+
+    def test_main_push_is_routed_only_with_the_priority_switch(self):
+        ref = "refs/heads/main"
+        on = self._plan("push", ref=ref, hosts=HOSTS, priority=True)
+        self.assertTrue(on["routing"]["routed"])
+        off = self._plan("push", ref=ref, hosts=HOSTS, priority=False)
+        self.assertFalse(off["routing"]["routed"])
+        self.assertIn("priority pool off", off["routing"]["why"])
+        for driver, ps in on["parts"].items():
+            with self.subTest(driver=driver):
+                self.assertTrue(any("host" in part for part in ps))
 
     def test_too_few_runners_keep_equal_parts(self):
         few = json.dumps({"ameesh-ci-1": {"runners": 8, "speed": 1.0}})
@@ -167,12 +218,34 @@ class MakePlanTest(unittest.TestCase):
         self.assertEqual(out["psycopg_hosts"], "{}")
 
 
+class HostsFileTest(unittest.TestCase):
+    def test_committed_file_has_three_hosts_and_24_slots(self):
+        spec, why = plan.hosts_from_file(plan.HOSTS_FILE)
+        self.assertEqual(why, "")
+        slots, why = plan.host_slots(spec)
+        self.assertEqual(why, "")
+        self.assertEqual(len(slots), 24)
+        self.assertEqual(slots[0][0], "ameesh-ci-3")
+        self.assertEqual(slots[-1][0], "ameesh-ci-1")
+
+    def test_missing_or_unreadable_file_never_routes(self):
+        self.assertEqual(plan.hosts_from_file("/nonexistent/hotes.json"), ("", ""))
+        with mock.patch.object(pathlib.Path, "read_text", return_value="{broken"):
+            spec, why = plan.hosts_from_file(plan.HOSTS_FILE)
+        self.assertEqual(spec, "")
+        self.assertIn("unreadable", why)
+
+
 class WorkflowTest(unittest.TestCase):
     def test_plan_reads_the_variable_and_publishes_the_hosts(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("AMEESH_CI_HOSTS: ${{ vars.AMEESH_CI_HOSTS }}", text)
+        self.assertIn("AMEESH_CI_PRIO: ${{ vars.AMEESH_CI_PRIO }}", text)
         for driver in ("psql", "psycopg"):
             self.assertIn(f"{driver}_hosts: ${{{{ steps.plan.outputs.{driver}_hosts }}}}", text)
+            line = next(l for l in text.splitlines()
+                        if f"{driver}_hosts" in l and l.lstrip().startswith("runs-on:"))
+            self.assertIn("github.ref == 'refs/heads/main'", line)
 
 
 if __name__ == "__main__":
