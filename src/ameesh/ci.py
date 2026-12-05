@@ -1565,6 +1565,15 @@ class Watcher:
                                           hashlib.sha256(repo.encode()).hexdigest(), failure["since"]))
                     except Exception as alert_exc:  # never prevent the other repositories
                         self.log("CI %s: check failure alert failed (%s)" % (repo, alert_exc))
+            # #9818 : les pertes de runners persistées par #9779 sont
+            # consommées après le relevé, avec l'identité gh du mesh (Actions
+            # en écriture) : un seul rerun par (exécution, tentative). Une
+            # lecture ratée ou un quota épuisé ne rend jamais le passage fatal.
+            try:
+                self._consume_runner_losses(db, repos)
+            except Exception as exc:  # noqa: BLE001 - jamais fatal au passage
+                self.log("CI: runner loss consumer failed (%s)"
+                         % " ".join(str(exc).split())[:200])
             # #2957 : le périmètre actif est la configuration de l'hôte
             # désigné. Un dépôt qui en sort ne doit pas laisser sa ligne de
             # file : le repli de `github_observation` sur un hôte sans
@@ -3259,15 +3268,31 @@ class Watcher:
         except FileExistsError:
             return
         try:
-            if self.rerun_failed_jobs is not None:
-                self.rerun_failed_jobs(repo, int(row["run_id"]))
-            else:
-                from . import plan_github
-                plan_github._json(plan_github.Gh(), ["api", "-X", "POST",
-                    "repos/%s/actions/runs/%s/rerun-failed-jobs" % (repo, row["run_id"])])
+            self._rerun_failed_jobs(repo, int(row["run_id"]))
             self.log("CI %s: infrastructure action download, run %s failed jobs rerun once" % (repo, row["run_id"]))
         except Exception as exc:
             self.log("CI: action download retry failed (request consumed): %s" % exc)
+
+    def _rerun_failed_jobs(self, repo, run_id):
+        """#9818: the mesh gh identity's Actions-write rerun channel.
+
+        The VM adapter keeps its read-only token; this watcher runs on the
+        designated notify host with the mesh identity. Tests inject
+        `rerun_failed_jobs`.
+        """
+        if self.rerun_failed_jobs is not None:
+            self.rerun_failed_jobs(repo, int(run_id))
+            return
+        from . import plan_github
+        plan_github._json(plan_github.Gh(), ["api", "-X", "POST",
+            "repos/%s/actions/runs/%s/rerun-failed-jobs" % (repo, int(run_id))])
+
+    def _consume_runner_losses(self, db, repos):
+        """#9818: rerun the jobs #9779 found lost, once per (run, attempt)."""
+        from . import ci_runner_loss
+        return ci_runner_loss.consume(
+            db, repos, read=self.api, rerun=self._rerun_failed_jobs,
+            log=lambda text: self.log("CI: " + text), dry_run=self.dry_run)
 
     def _record_failed_jobs(self, st, repo: str, row: dict,
                             bases=BASE_BRANCHES) -> None:
