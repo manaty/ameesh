@@ -2994,16 +2994,23 @@ def read_attestation(sha: str, db=None, topology=None) -> dict | None:
     if local is not None and len(local.get("hotes") or {}) == len(topology.hosts):
         return local
     best = local
-    for data in stored_attestations(db, sha):
+    best_id = None
+    for item in stored_attestations(db, sha, with_ids=True):
+        event_id, data = item if isinstance(item, tuple) else (None, item)
         if not _attestation_valid(data, sha, topology):
             continue
         if best is None or len(data.get("hotes") or {}) > len(best.get("hotes") or {}):
-            best = data
+            best, best_id = data, event_id
     if best is None:
         return None
     if best is not local:
         try:
-            _write_attestation_file(best)
+            # #9845: the local copy names the shared event it is; without it
+            # the activation view keeps the copy against its own event.
+            _write_attestation_file(
+                dict(best, evenement_id=best_id)
+                if isinstance(best_id, int) and not isinstance(best_id, bool)
+                else best)
         except OSError:
             # the proof is still returned; only the local cache is missing
             pass

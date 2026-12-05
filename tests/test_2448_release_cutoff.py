@@ -423,6 +423,28 @@ class ReleaseFixture(ReleaseFixtureMixin, unittest.TestCase):
         self.assertNotIn("reportes", attestation)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), shared)
 
+    def test_materialised_copy_names_its_shared_event(self):
+        """#9845 B (dev5 on aadf902a0): the copy of a shared attestation
+        carries `evenement_id`, so at the same date the activation view keeps
+        that event (and its id) instead of the anonymous copy."""
+        from ameesh import staging_pending
+        sha = self.git(self.clone, "rev-parse", "origin/main")
+        path = (self.home / ".local/state/ameesh/mise-a-jour"
+                / ("actif-%s.json" % sha[:12]))
+        shared = {"sha": sha, "date": "2026-10-18T10:00:00Z", "reportes": {},
+                  "hotes": {hote: {"actif": sha} for hote in canon_staging.HOSTS}}
+        with mock.patch.object(release_cutoff, "stored_attestations",
+                               return_value=[(77, shared)]):
+            attestation = release_cutoff.read_attestation(
+                sha, db=object(), topology=canon_staging.topology())
+            self.assertEqual(attestation, shared)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                             dict(shared, evenement_id=77))
+            with mock.patch("ameesh.release_cutoff.attestation_path",
+                            return_value=str(path)):
+                hosts = staging_pending.active_hosts(db=object())
+        self.assertEqual({e.get("event_id") for e in hosts.values()}, {77})
+
     def test_reported_server_attestation_is_complete(self):
         """#147558 : sans acces root, le serveur peut etre reporte ; les deux
         VM d'agents restent requises et le poste prouve fait sauter la relance."""
