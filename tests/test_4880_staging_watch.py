@@ -948,10 +948,14 @@ class HostRepairTest(unittest.TestCase):
 
     def test_declared_clone_comes_first_and_alerts_use_the_configuration(self):
         with tempfile.TemporaryDirectory() as folder:
-            with mock.patch("ameesh.migrations.checkout_for",
-                            return_value=folder) as checkout:
+            # The checkout under test need not have an origin (or even be a
+            # Git checkout); discovery of the package repository is separate.
+            with mock.patch("ameesh.migrations.package_repo",
+                            return_value="example/project"), \
+                    mock.patch("ameesh.migrations.checkout_for",
+                               return_value=folder) as checkout:
                 repos = staging_watch.ancestry_repos(cfg="cfg")
-            checkout.assert_called_once_with("manaty/ameesh", "cfg")
+            checkout.assert_called_once_with("example/project", "cfg")
             self.assertEqual(repos[0], folder)
         with mock.patch.object(staging_watch.storage, "of") as factory, \
                 mock.patch.object(staging_watch, "ancestry_repos",

@@ -217,8 +217,25 @@ def is_auditor(cfg, db, name: str) -> bool:
         return False
 
 
+def _avatar_of_human(cfg, db, name: str) -> bool:
+    """#9831 : ``name`` est l'avatar d'un humain (bloc ``avatar`` de sa fiche).
+
+    La fiche est lue dans le canon du registre de l'agent, jamais par son nom :
+    aucun nom d'avatar n'est connu du cœur. Une autorité illisible ne fait pas
+    un avatar (refus, comme avant)."""
+    from . import avatars, canon, registry
+
+    try:
+        canons = canon.load_configured(cfg) if cfg is not None else []
+        row = registry.get(db, name)
+        return avatars.is_avatar_in(canons, name,
+                                    row_canon=(row or {}).get("canon"))
+    except Exception:  # noqa: BLE001 - autorité illisible : refus, comme avant
+        return False
+
+
 def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
-              history: bool = True, auditor: bool = False,
+              history: bool = True, auditor: bool = False, avatar: bool = False,
               declared_system: str | None = None) -> str:
     """Qui corrige un état posé par erreur (`work move … --correct`) ; WorkError
     si la correction lui est refusée. `what` (#705) nomme le geste dans les
@@ -237,6 +254,13 @@ def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
     `auditor=True` (#3324) ajoute l'auditeur aux autorités : la désignation et
     le retrait d'un relecteur lui sont ouverts (fiche du 24/10, niveau 1), pas
     le plancher d'avis (`review_floor.set_floor` garde le défaut).
+
+    `avatar=True` (#9831) ajoute l'avatar d'un humain aux autorités : les
+    gestes d'exploitation d'un hôte (`hosts --hold/--release`, `host drain`,
+    `undrain`, `wake`, `reconcile`) sont ouverts à l'avatar que le canon
+    déclare (bloc `avatar` de sa fiche Agent, `responsible` Member). Un agent
+    lié n'agit toujours qu'en son nom, et l'avatar ne reçoit aucun autre
+    geste de correction.
 
     `declared_system` (#8468) est le nom du système non-agent déclaré
     (`system:…`, #6091) auquel un `work.add` réserve le lot. Un acteur
@@ -263,6 +287,10 @@ def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
     refus = ("%s refused: %%s is neither a human, an orchestrator nor a design agent "
              "(orchestrator or design role on its Agent card in the canon, "
              "AMEESH_ALERT_ORCHESTRATORS); ask the orchestrator or the owner" % what)
+    if avatar:
+        refus = ("%s refused: %%s is neither a human, an orchestrator, a design "
+                 "agent nor the avatar of a human (an `avatar` block on the Agent "
+                 "card of its canon); ask the orchestrator or the owner" % what)
     if auditor:
         refus = ("%s refused: %%s is neither a human, an orchestrator, a design "
                  "agent nor the auditor (orchestrator, design or auditor role on "
@@ -276,6 +304,8 @@ def corrector(cfg, db, explicit: str | None = None, *, what: str = "correction",
                                        history=history):
             return binding.name
         if auditor and is_auditor(cfg, db, binding.name):
+            return binding.name
+        if avatar and _avatar_of_human(cfg, db, binding.name):
             return binding.name
         raise WorkError(refus % binding.name)
     if not text:

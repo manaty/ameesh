@@ -448,6 +448,10 @@ def _load_borne(part: list[str], tests: list[str] | None,
         if reste <= 0 and not interrompu:
             charge = _saute(module, "module %s au-delà de sa part de %g s à "
                             "l'import (#8533)" % (module, borne.secondes))
+        if interrompu or reste <= 0:
+            # #9843 : le module n'a plus que son saut à jouer ; sous une
+            # alarme de 1 ms, une CI chargée y ajoutait `test_part_epuisee`
+            reste = MODULE_GRACE_S
         suite = classe([charge])
         suite.module, suite.reste = module, max(reste, 0.001)
         suites.append(suite)
