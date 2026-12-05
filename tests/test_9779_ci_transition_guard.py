@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import unittest
-from ameesh.ci_transition_guard import Unreadable, before_drain, after_drain
+from ameesh.ci_transition_guard import Unreadable, before_drain, after_drain, runners_online
 
 
 class BeforeDrainTest(unittest.TestCase):
@@ -26,6 +26,13 @@ class BeforeDrainTest(unittest.TestCase):
         self.assertFalse(self.guard())
         self.runners['runners'][0].update(busy=False, status='offline')
         self.assertFalse(self.guard())
+
+    def test_return_requires_every_named_runner_online(self):
+        self.assertTrue(runners_online(self.read, 'manaty/ameesh', {'ci-1-1'}))
+        self.runners['runners'][0]['status'] = 'offline'
+        self.assertFalse(runners_online(self.read, 'manaty/ameesh', {'ci-1-1'}))
+        with self.assertRaises(Unreadable):
+            runners_online(self.read, 'manaty/ameesh', {'ci-1-1', 'ci-1-2'})
 
     def test_queued_or_running_job_refuses(self):
         self.runs = {'total_count': 1, 'workflow_runs': [{'id': 42}]}

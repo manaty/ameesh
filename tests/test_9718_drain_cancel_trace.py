@@ -160,7 +160,7 @@ class DrainCancelTraceTest(_Lots):
         self.assertIsNotNone(epoch)
         api.note_return_request(host, actor="human:test")
         self.assertTrue(queue.ci_transition_current()['return_requested'])
-        self.assertFalse(queue.ci_transition_phase(host, epoch, 'draining', 'halt_authorized'))
+        self.assertFalse(queue.ci_transition_authorize(host, epoch, 'example/project', [], 7200))
         self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
         self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
         self.assertTrue(queue.ci_transition_release(host, epoch))
@@ -183,6 +183,28 @@ class DrainCancelTraceTest(_Lots):
         self.assertTrue(queue.ci_transition_release(host, epoch))
         self.assertTrue(api.open_claims(host, generation, require_busy=False))
         self.assertIsNone(queue.ci_transition_acquire(host, 60))
+
+    def test_return_does_not_open_claims_while_a_ci_resume_is_owed(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        host = 'vmci-debt'
+        self.agent('worker-' + host, team='ameesh', host=host)
+        self.drain(host)
+        self.db.execute('UPDATE host_lifecycle SET claims_open=false WHERE host=%s', (host,))
+        api = storage.of(self.db).host_lifecycle
+        queue = Queue(self.db)
+        epoch = queue.ci_transition_acquire(host, 60)
+        self.assertTrue(queue.ci_transition_authorize(host, epoch, 'example/project', [], 7200))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'halt_authorized', 'halted'))
+        self.assertTrue(queue.ci_transition_release(host, epoch))
+        result = api.undrain(host, actor='human:test')
+        self.assertEqual(result['mode'], 'returning')
+        self.assertFalse(result['claims_open'])
+        self.assertFalse(api.open_claims(host, result['generation'], require_busy=False))
+        guard = queue.ci_resume_acquire(host, epoch, 60)
+        self.assertIsNotNone(guard)
+        self.assertFalse(api.open_claims(host, result['generation'], require_busy=False))
+        self.assertTrue(queue.ci_resume_complete(host, guard, epoch))
+        self.assertTrue(api.open_claims(host, result['generation'], require_busy=False))
 
     def test_a_scheduled_return_is_journaled_once(self):
         host = "vmsched"
@@ -220,7 +242,7 @@ class DrainCancelTraceTest(_Lots):
             self.assertEqual(result['mode'], 'returning')
             self.assertFalse(result['claims_open'])
             self.assertTrue(queue.ci_transition_current()['return_requested'])
-            self.assertFalse(queue.ci_transition_phase(host, epoch, 'draining', 'halt_authorized'))
+            self.assertFalse(queue.ci_transition_authorize(host, epoch, 'example/project', [], 7200))
             self.db.execute("UPDATE host_lifecycle SET hook_state='busy' WHERE host=%s", (host,))
             reopen = dict(generation=result['generation'], release_epoch=result['release_epoch'],
                           actor='human:test')

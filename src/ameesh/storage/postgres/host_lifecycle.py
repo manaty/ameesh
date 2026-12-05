@@ -695,7 +695,7 @@ class HostLifecycle(interface.HostLifecycle):
                                  "(`ameesh host reconcile`); a heartbeat does not reopen it")
             rows = tx.query(
                 "UPDATE host_lifecycle SET mode='returning',actor=%s,return_at=NULL, "
-                "release_epoch=release_epoch+1, claims_open=(%s AND NOT EXISTS "
+                "release_epoch=release_epoch+1, claims_open=(%s AND ci_resume_epoch IS NULL AND NOT EXISTS "
                 "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s)), "
                 "return_requested_at=NULL,return_requested_by=NULL, "
                 # #5932: the return supersedes any adapter wait of the old wave.
@@ -703,7 +703,7 @@ class HostLifecycle(interface.HostLifecycle):
                 "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
                 # the release state follows the opened gate; a closed return
                 # keeps saying `draining` until the busy hook answers.
-                "release_state=CASE WHEN %s AND NOT EXISTS "
+                "release_state=CASE WHEN %s AND ci_resume_epoch IS NULL AND NOT EXISTS "
                 "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
                 "THEN 'busy' ELSE release_state END, "
                 "updated_at=clock_timestamp() WHERE host=%s "
@@ -772,10 +772,10 @@ class HostLifecycle(interface.HostLifecycle):
                     # #5932: the scheduled return supersedes any adapter wait.
                     "hook_wait_at=NULL,hook_wait_state=NULL,"
                     "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
-                    "claims_open=CASE WHEN %s AND NOT EXISTS "
+                    "claims_open=CASE WHEN %s AND ci_resume_epoch IS NULL AND NOT EXISTS "
                     "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
                     "THEN true ELSE claims_open END, "
-                    "release_state=CASE WHEN %s AND NOT EXISTS "
+                    "release_state=CASE WHEN %s AND ci_resume_epoch IS NULL AND NOT EXISTS "
                     "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
                     "THEN 'busy' ELSE release_state END, "
                     "updated_at=clock_timestamp() WHERE host=%s AND generation=%s "
@@ -1099,7 +1099,7 @@ class HostLifecycle(interface.HostLifecycle):
                 "AND (%s::bigint IS NULL OR release_epoch=%s) "
                 "AND (%s::float8 IS NULL OR hook_attempt_at IS NULL "
                 "     OR hook_attempt_at <= clock_timestamp()-make_interval(secs=>%s)) "
-                "AND NOT claims_open AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l "
+                "AND NOT claims_open AND ci_resume_epoch IS NULL AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l "
                 "WHERE l.singleton AND l.host=host_lifecycle.host) RETURNING host",
                 (host, generation, bool(require_busy), release_epoch, release_epoch,
                  attempt_stale_after, attempt_stale_after))
@@ -1190,7 +1190,7 @@ class HostLifecycle(interface.HostLifecycle):
                 "release_epoch=c.release_epoch+1,updated_at=clock_timestamp() "
                 "WHERE c.host=%s AND c.generation=%s AND c.release_epoch=%s "
                 "AND c.mode IN ('draining','returning') "
-                "AND c.hook_state='busy' AND NOT c.claims_open "
+                "AND c.hook_state='busy' AND NOT c.claims_open AND c.ci_resume_epoch IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l "
                 "WHERE l.singleton AND l.host=c.host) "
                 # No reopen while an external adapter call is in flight, even
@@ -1537,7 +1537,9 @@ class HostLifecycle(interface.HostLifecycle):
                 "UPDATE host_lifecycle c SET mode='available',"
                 "claims_open=true,release_state='busy',hook_state='busy',"
                 "updated_at=clock_timestamp() "
-                "WHERE c.host=%s AND c.mode='returning' AND NOT EXISTS ("
+                "WHERE c.host=%s AND c.mode='returning' AND c.ci_resume_epoch IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=c.host) "
+                "AND NOT EXISTS ("
                 " SELECT 1 FROM host_lifecycle_agents a JOIN agent_registry r ON r.name=a.agent "
                 " WHERE a.host=c.host AND a.generation=c.generation AND ((r.host<>c.host "
                 " AND NOT " + _MANUAL_MOVE + " AND NOT " + _DRAIN_MOVE + ") OR r.handoff_fenced OR EXISTS (SELECT 1 FROM host_handoffs h WHERE h.agent=r.name "

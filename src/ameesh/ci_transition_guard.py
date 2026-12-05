@@ -185,3 +185,22 @@ def halt_candidates(read, repo, runner_names, quiesce_started):
         if not in_progress:
             raise Unreadable('busy runner has no in-progress runs to inspect')
     return candidates
+
+
+def runners_online(read, repo, runner_names):
+    """Prove every enrolled runner is online after an epoch-fenced resume."""
+    if (not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
+            or not isinstance(runner_names, (set, frozenset)) or not runner_names
+            or any(not isinstance(n, str) or not n for n in runner_names)):
+        raise ValueError('invalid runner identities')
+    runners = _listing(read('repos/%s/actions/runners?per_page=100' % repo), 'runners')
+    found = {}
+    for runner in runners:
+        name = runner.get('name')
+        if name in runner_names:
+            if name in found or runner.get('status') not in ('online', 'offline'):
+                raise Unreadable('invalid target runner')
+            found[name] = runner['status']
+    if set(found) != runner_names:
+        raise Unreadable('target runners missing')
+    return all(status == 'online' for status in found.values())

@@ -83,6 +83,29 @@ class ReconcileTest(unittest.TestCase):
             self.run_reconcile()
         self.lease.release.assert_not_called()
 
+    def test_return_reserves_new_guard_and_replays_old_epoch_after_crash(self):
+        self.lease.acquire_resume.return_value = 9
+        self.assertEqual(reconciliation.reserve_return(self.lease, 'ci-1', 7, self.provider,
+                                                       ttl_s=600), 9)
+        self.lease.current.return_value.update(epoch=9, phase='recovering', resume_epoch=7)
+        self.remote.side_effect = TimeoutError()
+        with self.assertRaises(reconciliation.Pending):
+            reconciliation.reconcile(self.lease, self.remote, self.provider, lambda _: True)
+        self.lease.complete_resume.assert_not_called()
+        self.remote.side_effect = None
+        self.lease.complete_resume.return_value = True
+        self.assertEqual(reconciliation.reconcile(self.lease, self.remote, self.provider,
+                                                   lambda _: True), 'resumed')
+        self.assertEqual(self.remote.call_args_list, [mock.call('ci-1', 'resume', 7),
+                                                      mock.call('ci-1', 'resume', 7)])
+        self.lease.complete_resume.assert_called_once_with('ci-1', 9, 7)
+
+    def test_return_refuses_reservation_until_provider_running(self):
+        self.provider.return_value = 'starting'
+        with self.assertRaises(reconciliation.Pending):
+            reconciliation.reserve_return(self.lease, 'ci-1', 7, self.provider, ttl_s=600)
+        self.lease.acquire_resume.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

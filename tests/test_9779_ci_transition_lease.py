@@ -74,6 +74,17 @@ class TransitionLeaseTest(PgTestCase):
         self.assertTrue(q.ci_transition_phase('ci-1', epoch, 'halt_authorized', 'halted'))
         self.assertTrue(q.ci_transition_release('ci-1', epoch))
         self.assertEqual([row['epoch'] for row in q.ci_resume_debts('ci-1')], [epoch])
+        from ameesh.storage.postgres.host_lifecycle import HostLifecycle
+        generation = q.control('ci-1')['generation']
+        self.assertFalse(HostLifecycle(self.db).open_claims('ci-1', generation, require_busy=False))
+        self.assertIsNone(q.ci_transition_acquire('ci-1', 60))
+        guard = q.ci_resume_acquire('ci-1', epoch, 60)
+        self.assertGreater(guard, epoch)
+        self.assertFalse(q.ci_resume_complete('ci-1', guard + 1, epoch))
+        self.assertEqual(q.ci_transition_current()['phase'], 'recovering')
+        self.assertTrue(q.ci_resume_complete('ci-1', guard, epoch))
+        self.assertEqual(q.ci_resume_debts('ci-1'), [])
+        self.db.execute("UPDATE host_lifecycle SET mode='draining' WHERE host='ci-1'")
 
     def test_expired_slot_requires_reconciliation_and_fences_old_epoch(self):
         q = Queue(self.db)

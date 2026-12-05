@@ -31,3 +31,9 @@ class Lease:
 
     def current(self):
         return self.queue.ci_transition_current()
+
+    def acquire_resume(self, host, epoch, ttl_s):
+        return self.queue.ci_resume_acquire(host, epoch, ttl_s)
+
+    def complete_resume(self, host, guard_epoch, epoch):
+        return self.queue.ci_resume_complete(host, guard_epoch, epoch)

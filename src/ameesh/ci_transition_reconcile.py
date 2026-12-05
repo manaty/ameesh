@@ -10,7 +10,21 @@ class Pending(RuntimeError):
     """The transition could not be proved complete; keep the slot."""
 
 
-def reconcile(lease, remote, provider_state):
+def reserve_return(lease, host, resume_epoch, provider_state, *, ttl_s):
+    """Reserve a new guard only after the provider proves this VM running."""
+    try:
+        state = provider_state(host)
+    except Exception as exc:
+        raise Pending('provider state unavailable') from exc
+    if state != 'running':
+        raise Pending('VM is not proven running')
+    guard = lease.acquire_resume(host, resume_epoch, ttl_s)
+    if guard is None:
+        raise Pending('CI recovery slot unavailable')
+    return guard
+
+
+def reconcile(lease, remote, provider_state, runners_online=None):
     """Advance at most one observed transition using fresh provider evidence.
 
     ``remote(host, verb, epoch)`` must implement the VM epoch fence. Provider
@@ -30,7 +44,7 @@ def reconcile(lease, remote, provider_state):
         if not lease.release(host, epoch):
             raise Pending('slot release unconfirmed')
         return 'released'
-    if phase not in ('draining', 'halt_authorized', 'halted', 'resuming'):
+    if phase not in ('draining', 'halt_authorized', 'halted', 'resuming', 'recovering'):
         raise Pending('unknown transition phase')
     try:
         state = provider_state(host)
@@ -46,6 +60,19 @@ def reconcile(lease, remote, provider_state):
         return 'halted'
     if state != 'running':
         raise Pending('VM is not proven running or halted')
+    if phase == 'recovering':
+        resume_epoch = slot.get('resume_epoch')
+        if type(resume_epoch) is not int or resume_epoch < 1:
+            raise Pending('recovery epoch unavailable')
+        try:
+            remote(host, 'resume', resume_epoch)
+            if runners_online is None or runners_online(host) is not True:
+                raise Pending('runners not proven online')
+        except Exception as exc:
+            raise Pending('CI recovery proof unavailable') from exc
+        if not lease.complete_resume(host, epoch, resume_epoch):
+            raise Pending('CI recovery completion unconfirmed')
+        return 'resumed'
     if phase == 'halt_authorized' and not slot['return_requested']:
         try:
             remote(host, 'status', epoch)
