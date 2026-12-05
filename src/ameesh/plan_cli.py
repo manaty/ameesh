@@ -540,9 +540,11 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         out["estimate"] = estimates.view(estimated, estimates=history)
     else:
         out = roadmap.plan(db, args.target, source=args.source, actor=args.actor, **kwargs)
-        if out.get("kind") == "task":
+        if db is not None and out.get("kind") == "task":
             # #9775 : le plan affiche l'estimation du module en regard quand
-            # l'estimation humaine en diverge.
+            # l'estimation humaine en diverge. Sans base (test de la délégation
+            # à roadmap.plan), cette lecture facultative est sautée plutôt que
+            # de faire échouer le plan.
             from . import storage
             item = work.get(db, int(out["target"]))
             if item is not None:
