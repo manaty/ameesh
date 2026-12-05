@@ -1797,6 +1797,10 @@ def host_slots(raw: str | None,
     raw = (raw or "").strip()
     if not raw:
         return [], ""
+    #: #9847 — interrupteur explicite, sans PR ni avertissement : `off`
+    #: éteint le routage par hôte et le fichier livré (`hosts_from_file`).
+    if raw.lower() == "off":
+        return [], ""
     try:
         hosts = json.loads(raw)
         if not isinstance(hosts, dict) or not hosts:
@@ -2386,9 +2390,11 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: ses parts par la vitesse de l'hôte de chaque place ; ailleurs (lot,
     #: main, nocturne), parts égales sans étiquette.
     dealt: dict[str, list[tuple[str, float]]] = {}
+    raw_hosts = (hosts or "").strip()
+    hosts_off = raw_hosts.lower() == "off"
     slots, routing_why = host_slots(hosts)
-    source = "variable" if (hosts or "").strip() else ""
-    if not source and hosts_file is not None:
+    source = "variable" if raw_hosts and not hosts_off else ""
+    if not source and not hosts_off and hosts_file is not None:
         spec, file_why = hosts_from_file(hosts_file)
         if spec:
             slots, routing_why = host_slots(spec, name=pathlib.Path(hosts_file).name)
@@ -2397,6 +2403,12 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
             routing_why = file_why
     prio = (os.environ.get("AMEESH_CI_PRIO", "").strip().lower() == "on"
             if priority is None else bool(priority))
+    #: #8549/#9847 — hors du pool prioritaire, `runs-on` ignore l'étiquette
+    #: d'hôte : peser les parts par vitesse les enverrait au hasard et
+    #: allongerait le mur. Aucun routage, aucune inégalité hors du pool.
+    if slots and not prio:
+        routing_why = ("priority pool off (AMEESH_CI_PRIO): "
+                       "equal parts, no host label")
     branches = (_branch(ref), base_ref or "", head_ref or "")
     #: #9847 — la poussée sur main qui refait la suite complète (arbre non
     #: qualifié) prend le pool prioritaire de 24 runners, comme un paquet :
@@ -2404,7 +2416,8 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
     #: dépasse 30 min. Le routage ne s'active que si `AMEESH_CI_PRIO` est on,
     #: puisque l'étiquette d'hôte n'est lue que dans ce pool.
     prio_main = prio and event == "push" and _branch(ref) == "main"
-    if slots and not lot and chosen_set is None and not psql_full and pending:
+    if (slots and prio and not lot and chosen_set is None
+            and not psql_full and pending):
         counts = {d: n for d, (_, n, _) in pending.items()}
         if not any(b.startswith(RELEASE_PREFIXES) for b in branches) and not prio_main:
             routing_why = ("not a package, release or priority main push: "
