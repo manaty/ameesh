@@ -1295,8 +1295,12 @@ class Watcher:
         `bases_for_repo` (`bases`), comme pour tout dépôt.
 
         Une lecture impossible du journal ne change pas le relevé des dépôts
-        déclarés : elle est journalisée et rend la liste vide."""
+        déclarés : elle est journalisée et rend la liste vide. Un passage sans
+        base (banc de quota de #848) n'a pas de journal à lire : aucun
+        compagnon, et aucune erreur."""
         from . import lot_class, plan_git, review_authors, work
+        if db is None:
+            return []
         st = storage.of(db)
         try:
             lots = st.work.open_for_ci()
