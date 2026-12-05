@@ -37,13 +37,15 @@ def attestation(ident, ctrl, *, date='2026-12-05T10:00:00Z', sha=SHA):
                           controles_vm=ctrl))
 
 
-def reread(hote, verdict, *, date='2026-12-05T13:00:00Z', sha=SHA, lots=()):
+def reread(hote, verdict, *, date='2026-12-05T13:00:00Z', sha=SHA, lots=(),
+           bound='2026-12-05T10:00:00Z'):
     rapport = stale(lots) if verdict == 'retard' else {
         'verdict': verdict, 'detail': '', 'fichiers': {
             HEALTH: {'verdict': 'ok', 'lots': []}}, 'lots': [],
         'lots_complets': True}
     return {'schema': vm_checks_reread.SCHEMA, 'sha': sha, 'hote': hote,
-            'date': date, 'declencheur': '#9841', 'rapport': rapport}
+            'date': date, 'attestation': bound, 'declencheur': '#9841',
+            'rapport': rapport}
 
 
 class OverlayAlertTest(unittest.TestCase):
@@ -89,8 +91,11 @@ class OverlayAlertTest(unittest.TestCase):
 
     def test_jamais_efface_sans_relecture_fraiche(self):
         for relues in (
-                # older than the attestation: the staging run supersedes it
-                [reread(h, 'ok', date='2026-12-05T09:00:00Z')
+                # bound to an earlier staging run: this one supersedes it
+                [reread(h, 'ok', bound='2026-12-05T08:00:00Z')
+                 for h in ('ameesh-agents-1', 'ameesh-agents-2')],
+                # a read without its binding (never written by reread())
+                [dict(reread(h, 'ok'), attestation=None)
                  for h in ('ameesh-agents-1', 'ameesh-agents-2')],
                 # another commit: never below (nor above) the deployed one
                 [reread(h, 'ok', sha='c' * 40)
@@ -111,6 +116,28 @@ class OverlayAlertTest(unittest.TestCase):
                    date='2026-12-05T14:00:00Z'),
             reread('ameesh-agents-2', 'ok')])
         self.assertEqual(found[0]['hosts'], ['ameesh-agents-1'])
+
+    def test_meme_seconde_relecture_puis_nouvelle_attestation_garde(self):
+        # #9845 B (cx2): ok read at 13:00:00 against the 10:00 run, then a new
+        # stale run attested within the same second: the read proves nothing
+        # about the new run.
+        rows = [attestation(5, self.rows[0]['data']['controles_vm'],
+                            date='2026-12-05T13:00:00Z')]
+        found = staging_watch.vm_checks_findings(rows, [
+            reread(h, 'ok', date='2026-12-05T13:00:00Z')
+            for h in ('ameesh-agents-1', 'ameesh-agents-2')])
+        self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
+
+    def test_meme_seconde_nouvelle_attestation_puis_relecture_efface(self):
+        # The other order: a read taken against that new run, in the same
+        # second, is a fresh read of it and clears the alert.
+        rows = [attestation(5, self.rows[0]['data']['controles_vm'],
+                            date='2026-12-05T13:00:00Z')]
+        found = staging_watch.vm_checks_findings(rows, [
+            reread(h, 'ok', date='2026-12-05T13:00:00Z',
+                   bound='2026-12-05T13:00:00Z')
+            for h in ('ameesh-agents-1', 'ameesh-agents-2')])
+        self.assertEqual(found, [])
 
     def test_attestation_non_datee_jamais_effacee(self):
         rows = [dict(self.rows[0], data=dict(self.rows[0]['data'], date=None))]
@@ -210,7 +237,9 @@ class ReadLocalTest(unittest.TestCase):
         cfg = mock.Mock(host='ameesh-agents-1')
         events = mock.Mock()
         events.record.return_value = 42
-        active = {'ameesh-agents-1': {'sha': self.sha, 'absent': False}}
+        active = {'ameesh-agents-1': {
+            'sha': self.sha, 'absent': False,
+            'at': vm_checks_reread.stamp('2026-12-05T10:00:00Z')}}
         with mock.patch.object(staging_pending, 'active_hosts', return_value=active), \
                 mock.patch.object(staging_watch, 'ancestry_repos',
                                   return_value=[self.repo]), \
@@ -224,6 +253,13 @@ class ReadLocalTest(unittest.TestCase):
                                        'vm-checks:ameesh-agents-1'))
         self.assertEqual(payload['sha'], self.sha)
         self.assertEqual(payload['rapport']['verdict'], 'ok')
+        self.assertEqual(payload['attestation'], '2026-12-05T10:00:00Z')
+
+    def test_attestation_non_datee_refuse(self):
+        active = {'x': {'sha': self.sha, 'absent': False, 'at': None}}
+        with mock.patch.object(staging_pending, 'active_hosts', return_value=active):
+            with self.assertRaises(ValueError):
+                vm_checks_reread.reread(object(), mock.Mock(host='x'), reason='r')
 
     def test_hote_sans_attestation_refuse(self):
         with mock.patch.object(staging_pending, 'active_hosts', return_value={}):

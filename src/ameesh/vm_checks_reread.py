@@ -16,8 +16,12 @@ the attestation's `controles_vm`, for the alert and for the activation view:
 
 - only a read of the attested commit counts, never another one (a read can
   neither lower nor raise the deployed commit);
-- only a read newer than the attestation counts (a later staging supersedes
-  it), and the newest read of each host wins;
+- a read counts only for the very attestation it was taken against: it
+  records that attestation's date (`attestation`) and must match it exactly.
+  Dates are rounded to the second, so comparing them cannot order a read and
+  a new attestation of the same second; the binding does.  A later staging
+  run, even within the same second, is never cleared by an earlier read, and
+  the newest read of each host bound to it wins;
 - an inconclusive read changes nothing: the alert is never cleared without a
   fresh conclusive read; a host still behind stays in the alert.
 """
@@ -127,7 +131,7 @@ def _aggregate(hotes: dict) -> dict:
 
 def overlay(controles, sha, since, rereads) -> dict | None:
     """`controles` (an attestation's `controles_vm` for commit `sha`, dated
-    `since` in epoch seconds) updated by the newer conclusive rereads.
+    `since` in epoch seconds) updated by the conclusive rereads bound to it.
 
     `rereads`: event data of `EVENT`.  Unchanged when no read applies.
     """
@@ -144,8 +148,10 @@ def overlay(controles, sha, since, rereads) -> dict | None:
         if (not isinstance(hote, str) or hote not in controles["hotes"]
                 or not isinstance(report, dict) or at is None):
             continue
-        # An undated attestation cannot prove a read fresher than itself.
-        if since is None or at < since:
+        # #9845 B (cx2): strict order proof, not a date comparison.  An
+        # undated attestation, or a read without its binding, proves nothing.
+        bound = stamp(data.get("attestation"))
+        if since is None or bound is None or bound != since:
             continue
         # stored() is newest first: on a tie, the first read seen is the newest.
         if hote not in latest or at > latest[hote][0]:
@@ -221,6 +227,9 @@ def reread(db, cfg, *, reason: str, adapter: str = ADAPTER,
         raise ValueError("no staging attestation for host %r: nothing to re-read"
                          % host)
     sha = str(entry["sha"]).lower()
+    if entry.get("at") is None:
+        raise ValueError("staging attestation for host %r is undated: a "
+                         "re-read could not be bound to it" % host)
     report = read_local(sha, host, staging_watch.ancestry_repos(cfg),
                         adapter=adapter)
     data = {
@@ -230,6 +239,9 @@ def reread(db, cfg, *, reason: str, adapter: str = ADAPTER,
         "date": datetime.datetime.fromtimestamp(
             now if now is not None else time.time(),
             datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        #: the attestation this read is taken against (see `overlay`)
+        "attestation": datetime.datetime.fromtimestamp(
+            entry["at"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "declencheur": reason,
         "rapport": report,
     }
