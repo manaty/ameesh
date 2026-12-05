@@ -16,15 +16,15 @@ the attestation's `controles_vm`, for the alert and for the activation view:
 
 - only a read of the attested commit counts, never another one (a read can
   neither lower nor raise the deployed commit);
-- a read counts only for the very attestation it was taken against: it
-  records that attestation's date (`attestation`) and must match it exactly,
-  so a later staging run is never cleared by an earlier read;
-- dates are rounded to the second and two runs of the same commit in the same
-  second cannot be told apart: a read counts only if it STARTED (`debut`,
-  taken before the files are read) at least SKEW_S after the run, so its
-  files were read after every run of that second, clocks included; an
-  earlier read is ignored, never trusted; the newest read of each host bound
-  to the run wins;
+- the order proof is the shared event sequence, never a clock (dates are
+  rounded to the second and hosts' clocks differ, #9845 B of cx2, impl-11,
+  cx1): before reading the files, the read records a start event
+  (`START_EVENT`) and keeps its id (`debut_id`).  A read counts for an
+  attestation only if `debut_id` is greater than that attestation's event
+  id: the attestation was inserted, hence its own controls read, before the
+  read started.  A later staging run (greater id) is never cleared by an
+  earlier read; an attestation known only from a local file has no id and
+  is never cleared; the newest read of each host (greatest `debut_id`) wins;
 - an inconclusive read changes nothing: the alert is never cleared without a
   fresh conclusive read; a host still behind stays in the alert.
 """
@@ -51,9 +51,8 @@ ADAPTER = "/opt/ameesh-vm-adapter"
 #: `absent` after an attested copy is one too (wrong host, removed tree):
 #: only "everything matches" clears.
 CONCLUSIVE = ("ok", "retard")
-#: #9845 B (cx1): a read must have STARTED at least this long after the run
-#: it is bound to (clocks of the launcher and of the host may differ).
-SKEW_S = 60
+#: Recorded before the files are read: its id is the read's order proof.
+START_EVENT = "staging.vm_checks_reread_start"
 
 
 def _same_commit(a, b) -> bool:
@@ -135,50 +134,44 @@ def _aggregate(hotes: dict) -> dict:
     }
 
 
-def overlay(controles, sha, since, rereads) -> dict | None:
-    """`controles` (an attestation's `controles_vm` for commit `sha`, dated
-    `since` in epoch seconds) updated by the conclusive rereads bound to it.
+def overlay(controles, sha, attestation_id, rereads) -> dict | None:
+    """`controles` (an attestation's `controles_vm` for commit `sha`, event
+    `attestation_id` of the shared history) updated by the conclusive rereads
+    started after it.
 
     `rereads`: event data of `EVENT`.  Unchanged when no read applies.
     """
     if not isinstance(controles, dict) or not isinstance(
             controles.get("hotes"), dict):
         return controles
-    latest: dict[str, tuple[float, dict]] = {}
+    # No shared id (attestation read from a local file only): no proof.
+    if isinstance(attestation_id, bool) or not isinstance(attestation_id, int):
+        return controles
+    latest: dict[str, tuple[int, dict, object]] = {}
     for data in rereads or ():
         if not isinstance(data, dict) or not _same_commit(data.get("sha"), sha):
             continue
         hote = data.get("hote")
         report = data.get("rapport")
-        # The start of the read, not its end: the files are read after it.
-        at = stamp(data.get("debut"))
+        debut = data.get("debut_id")
         if (not isinstance(hote, str) or hote not in controles["hotes"]
-                or not isinstance(report, dict) or at is None):
+                or not isinstance(report, dict)
+                or isinstance(debut, bool) or not isinstance(debut, int)):
             continue
-        # #9845 B (cx2): strict order proof, not a date comparison.  An
-        # undated attestation, or a read without its binding, proves nothing.
-        bound = stamp(data.get("attestation"))
-        if since is None or bound is None or bound != since:
+        # #9845 B (cx2, impl-11, cx1): the order proof is the event sequence.
+        # The read started (START_EVENT inserted) after the attestation was
+        # inserted; its files were read after the attestation's own.
+        if debut <= attestation_id:
             continue
-        # #9845 B (impl-11, cx1): two runs of the same commit in the same
-        # second share sha and date, so the binding alone cannot tell them
-        # apart.  Only a read that STARTED at least SKEW_S after the run
-        # counts: its files were read after every run of that second,
-        # whichever it was bound to, even with clocks SKEW_S apart.  A read
-        # started earlier proves nothing; a new read is needed.
-        if at < since + SKEW_S:
-            continue
-        # stored() is newest first: on a tie, the first read seen is the newest.
-        if hote not in latest or at > latest[hote][0]:
-            latest[hote] = (at, report)
-    changed = {hote: host_sheet(report) for hote, (_, report) in latest.items()
+        if hote not in latest or debut > latest[hote][0]:
+            latest[hote] = (debut, report, data.get("date"))
+    changed = {hote: host_sheet(report) for hote, (_, report, _) in latest.items()
                if report.get("verdict") in CONCLUSIVE}
     if not changed:
         return controles
     hotes = dict(controles["hotes"])
     for hote, fiche in changed.items():
-        fiche["relu"] = datetime.datetime.fromtimestamp(
-            latest[hote][0], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fiche["relu"] = latest[hote][2]
         hotes[hote] = fiche
     return _aggregate(hotes)
 
@@ -242,29 +235,33 @@ def reread(db, cfg, *, reason: str, adapter: str = ADAPTER,
         raise ValueError("no staging attestation for host %r: nothing to re-read"
                          % host)
     sha = str(entry["sha"]).lower()
-    if entry.get("at") is None:
-        raise ValueError("staging attestation for host %r is undated: a "
-                         "re-read could not be bound to it" % host)
+    attestation_id = entry.get("event_id")
+    if isinstance(attestation_id, bool) or not isinstance(attestation_id, int):
+        raise ValueError("staging attestation for host %r is not in the shared "
+                         "history: a re-read could not be ordered after it" % host)
+
     def iso(ts):
         return datetime.datetime.fromtimestamp(
             ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    # Taken BEFORE the files are read: the proof of order (see `overlay`).
-    started = now if now is not None else time.time()
+    events = storage.of(db).events
+    # Recorded BEFORE the files are read: its id is the order proof (overlay).
+    debut_id = events.record(START_EVENT, "vm-checks:%s" % host, "ameesh",
+                             {"sha": sha, "hote": host,
+                              "attestation_id": attestation_id,
+                              "declencheur": reason})
     report = read_local(sha, host, staging_watch.ancestry_repos(cfg),
                         adapter=adapter)
     data = {
         "schema": SCHEMA,
         "sha": sha,
         "hote": host,
-        #: start of the read (before the files are read) and its end
-        "debut": iso(started),
+        "debut_id": int(debut_id),
+        "attestation_id": attestation_id,
         "date": iso(now if now is not None else time.time()),
-        #: the attestation this read is taken against (see `overlay`)
-        "attestation": iso(entry["at"]),
         "declencheur": reason,
         "rapport": report,
     }
-    data["id"] = storage.of(db).events.record(
+    data["id"] = events.record(
         EVENT, "vm-checks:%s" % host, "ameesh", data)
     return data
 

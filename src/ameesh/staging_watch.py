@@ -1340,7 +1340,7 @@ def vm_checks_findings(attested, rereads=()) -> list[dict]:
         return []
     # A callable is read only here: no history read while nothing is stale.
     controles = vm_checks_reread.overlay(
-        controles, data.get('sha'), vm_checks_reread.stamp(data.get('date')),
+        controles, data.get('sha'), newest.get('id'),
         rereads() if callable(rereads) else rereads)
     if not isinstance(controles, dict) or controles.get('verdict') != 'retard':
         return []

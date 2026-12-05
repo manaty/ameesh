@@ -121,7 +121,8 @@ def _deployment_refs(note) -> tuple[set[int], set[int]]:
     return lots, migrations
 
 
-def _merge_attestation(out: dict, data, at: float, source: str) -> None:
+def _merge_attestation(out: dict, data, at: float, source: str,
+                       event_id: int | None = None) -> None:
     """Merge one attestation into the latest-state-per-host view."""
     if not isinstance(data, dict):
         return
@@ -152,6 +153,9 @@ def _merge_attestation(out: dict, data, at: float, source: str) -> None:
         if host not in out or at >= out[host]["at"]:
             entry = {"sha": sha, "absent": False, "at": at,
                      "attestation": source}
+            #: #9845: the shared event id, the order proof of a re-read.
+            if event_id is not None:
+                entry["event_id"] = event_id
             if controles is not None:
                 entry["controles_vm"] = controles
             out[host] = entry
@@ -192,10 +196,12 @@ def active_hosts(db=None) -> dict[str, dict]:
                                str(path))
         except (OSError, ValueError, TypeError, AttributeError):
             continue
-    for data in rc.stored_attestations(db):
+    for item in rc.stored_attestations(db, with_ids=True):
+        event_id, data = item if isinstance(item, tuple) else (None, item)
         try:
             _merge_attestation(out, data, _stamp(data, 0.0),
-                               "ameesh_events:%s" % (data.get("sha") or "?"))
+                               "ameesh_events:%s" % (data.get("sha") or "?"),
+                               event_id)
         except (TypeError, AttributeError):
             continue
     _apply_rereads(out, db)
@@ -220,7 +226,7 @@ def _apply_rereads(out: dict, db) -> None:
     for entry in out.values():
         if entry.get("controles_vm"):
             entry["controles_vm"] = vm_checks_reread.overlay(
-                entry["controles_vm"], entry.get("sha"), entry.get("at"),
+                entry["controles_vm"], entry.get("sha"), entry.get("event_id"),
                 rereads)
 
 

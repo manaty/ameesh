@@ -3073,13 +3073,16 @@ def _write_attestation_file(data: dict) -> str:
     return path
 
 
-def stored_attestations(db, sha: str | None = None, *, strict: bool = False) -> list[dict]:
+def stored_attestations(db, sha: str | None = None, *, strict: bool = False,
+                        with_ids: bool = False) -> list:
     """The shared staging proofs of `ameesh_events`, newest first (#3981).
 
     A read failure never removes the local proof: the caller falls back to the
     file. Explicit gestures use `strict=True` to report an unreadable history.
     `object` is the exact commit key `actif.py` writes; without `sha`,
     every recent staging proof is returned (the active-content view).
+    `with_ids` (#9845): `(event id, data)` pairs, the id being the order proof
+    of a VM controls re-read.
     """
     if db is None:
         if strict:
@@ -3097,7 +3100,7 @@ def stored_attestations(db, sha: str | None = None, *, strict: bool = False) -> 
     for row in rows or ():
         data = row.get("data") if isinstance(row, dict) else None
         if isinstance(data, dict):
-            out.append(data)
+            out.append((row.get("id"), data) if with_ids else data)
     return out
 
 
