@@ -2,13 +2,13 @@
 
 | Champ | Valeur |
 |---|---|
-| **Version** | `ameesh-context/1`, révision 6 |
-| **Statut** | révision 6 revalidée au head 1.89.0 ; proposition soumise à relecture, stable à la fusion après verdict |
-| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) |
+| **Version** | `ameesh-context/1`, révision 7 |
+| **Statut** | révision 7 (mesure CTX-02) ; stable à la fusion après verdict |
+| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) ; révision 7 du 2026-12-05 (#9852 : provenance de tous les réglages et réserves publiées, cumul Codex du tour, version de harnais/partiel/sous-agents au corpus) |
 | **Source** | plan `e18` (CTX-01), `conversation:smichea:2026-10-17:roadmap-gestion-contexte` ; découpage #4510 ; relance par la décision owner #244783 a du 2026-12-05 |
 | **Base de code** | `main` `a897089de` (release 1.89.0, 2026-12-05 10:01) ; canon appliqué `home @ 96217b9e9b11` |
-| **Classe** | documentation/contrat ; lot classé **sensible** (runner, reprise de session, comptabilité) : avis d'une autre famille, aucune configuration appliquée |
-| **Portée** | spécification et revalidation seulement : aucun seuil, aucune configuration, aucun comportement d'exécution n'est modifié par ce lot |
+| **Classe** | documentation/contrat ; lots classés **sensible** (runner, reprise de session, comptabilité) : avis d'une autre famille, aucune configuration appliquée |
+| **Portée** | spécification, revalidation (r6) et instrumentation de mesure (r7, #9852) : aucun seuil, aucune configuration, aucun comportement de décision n'est modifié |
 
 Ce document fixe le **sens** des mesures de contexte avant toute modification de
 seuil. Il ne remplace ni les décisions 0018 (rotation), 0025 (session par lot)
@@ -361,12 +361,13 @@ Tout override porte : portée, clé, valeur, **auteur**, **date**, **source**,
 sans source ni date n'est pas traçable : il est refusé ou signalé, jamais
 appliqué silencieusement.
 
-**Source publiée.** `turn.context.policy.sources` publie déjà la source des
-réglages **actifs** `turn_reread_budget` et `compact_tokens` (`agent`,
-`role:<classe>`, `host` ou `default`, #6046). Les autres clés publient leur
-**valeur** mais pas encore leur source ; c'est un écart nommé au §10.4, à
-combler avant toute mesure qui veut attribuer un effet à une fiche, à un rôle
-ou à un hôte.
+**Source publiée.** `turn.context.policy.sources` publie la source des
+réglages publiés : `turn_reread_budget` et `compact_tokens` (`agent`,
+`role:<classe>`, `host` ou `default`, #6046), plus, depuis #9852 (r7),
+`context_max_tokens`, `session_max_tokens`, `turn_max_seconds`,
+`session_policy` et les deux réserves (`canon`, `canon:harness`, `agent`,
+`harness:<nom>`, `host`, `default`). Une mesure attribue donc un effet à une
+fiche, un rôle ou un hôte sans le déduire de la valeur.
 
 Un override **ne survit pas** à un changement d'identité de profil s'il était
 dérivé de l'ancien profil (fenêtre, seuil natif, marge, réserve). Il est
@@ -677,9 +678,10 @@ exactement la somme `input_tokens + output_tokens` et l'inclusion du cache.
   (#5250) ; ces trois faits changent la lecture d'un seuil.
 * Les tableaux d'alertes qui citeraient l'ancien sens de `session_too_big`
   (relectures d'un tour) doivent être relus ; le code, lui, est aligné.
-* `turn.context.policy.sources` ne publie que deux sources (§10.4) : la
-  documentation de la politique de contexte ne peut pas encore attribuer
-  `context_max_tokens` ou `session_max_tokens` à une fiche, un rôle ou un hôte.
+
+L'écart « sources partielles » de la révision 6 est fermé par #9852 (r7),
+qui publie aussi `context_max_tokens`, `session_max_tokens`,
+`turn_max_seconds`, `session_policy` et les réserves.
 
 ---
 
@@ -721,7 +723,7 @@ exécutés le 2026-12-05 et sont verts.
 | **Tour de résumé** | mesure `C_last` par appel si le flux en publie ; sinon repli `R_turn` du dernier tour, nommé `fallback`, **jamais** pour Codex | EX-05 |
 | **Session reprise après redémarrage** | `S_hist` relu du grand livre ; `C_last`/`R_turn` non rechargés ; la mesure de rotation du contexte survit au redémarrage (#7825) ; la décision de fenêtre attend le tour suivant | EX-04, EX-05 |
 | **Fenêtre absente** | `W=null` ; pas de compaction en pourcentage ; plafond absolu et rotation legacy seulement | EX-07 |
-| **Fiche du canon / réglage d'agent** | la fiche l'emporte pour `context_max_tokens` et `session_policy` (#7674) ; l'agent l'emporte pour `session_max_tokens` (#5250) ; la source n'est pas encore publiée (§10.4) | EX-06, EX-10 |
+| **Fiche du canon / réglage d'agent** | la fiche l'emporte pour `context_max_tokens` et `session_policy` (#7674) ; l'agent l'emporte pour `session_max_tokens` (#5250) ; la source est publiée dans `policy.sources` depuis #9852 (r7) | EX-06, EX-10 |
 | **Rotation à 95 %** | clôture du tour en vol au plafond entier ; rotation entre deux tours dès le plafond moins 5 % (#7825) ; `session_policy=jamais` désactive les deux | EX-09, EX-10 |
 | **Bloc `adapter` absent** | événement antérieur à M4 : modèle/effort/compte restent `null` + `unknown`, sans backfill depuis le registre courant ; `profile` et `W` restent lisibles | EX-06 |
 | **Budget de relecture opt-in** | `R_turn`/`R_session` au-delà du budget → clôture au point sûr, même session ; aucun effet sur `C_last`, `W` ou la rotation | EX-09, EX-12 |
@@ -772,16 +774,20 @@ exécutés le 2026-12-05 et sont verts.
 
 ### 7.3 Vérification attendue des lots suivants
 
-La décision owner #244783 a (2026-12-05) retient **CTX-02** comme prochaine
-étape de mesure ; CTX-03 à CTX-06 sont livrés (modules et tests, §10) et
-n'attendent qu'une décision d'activation.
+La décision owner #244783 a (2026-12-05) a retenu **CTX-02** comme étape de
+mesure ; #9852 (r7) l'instrumente. CTX-03 à CTX-06 sont livrés (modules et
+tests, §10) et n'attendent qu'une décision d'activation.
 
-* **CTX-02 (mesure)** : comparer les grandeurs du contrat sur des tours
+* **CTX-02 (r7, #9852)** : comparer les grandeurs du contrat sur des tours
   réels, par harnais et par profil, avec `context_metrics`,
   `context_corpus`, `context_replay` et les compteurs legacy ; vérifier `W`
   publié, `model_quality`, `C_last`/`C_peak`/`O_last`, cache écrit, cumuls
-  Codex, sous-agents et interruption. Nommer les sources de réglages absentes
-  (§10.4) au lieu de les deviner.
+  Codex, sous-agents et interruption. Le lot publie la provenance de tous les
+  réglages et des réserves (§10.4), le cumul Codex du tour, la version de
+  harnais, le drapeau partiel et les sous-agents au corpus ; mesure réelle,
+  budget de performance et invariance dans
+  [`ctx-02-mesures-contexte.md`](ctx-02-mesures-contexte.md). Observation
+  seule, aucun seuil ni décision changés.
 * **CTX-03** (déjà livré) : `modelUsage` avec auxiliaire en premier ; alias ;
   bascule de modèle ; `post_tokens` absent ; fenêtre `null` ; bloc `adapter`
   absent.
@@ -805,13 +811,12 @@ n'attendent qu'une décision d'activation.
   `window_output_reserve`), mais une réserve non déclarée (`< 0`) interdit la
   projection, elle ne vaut pas zéro ;
 * table d'alias de modèles et de fenêtres, si elle est nécessaire ;
-* valeurs cibles par rôle (CTX-04/CTX-06) ;
-* source publiée des réglages `context_max_tokens` / `session_max_tokens` et
-  des réserves (§10.4) : aujourd'hui la valeur est publiée, pas sa provenance ;
-* version de harnais dans le corpus : `profile.harness_version` la porte dans
-  `turn.context`, mais la liste blanche du corpus ne la recopie pas encore ;
-  toute mesure qui dépend d'une version de binaire doit la lire à la source ou
-  la faire ajouter par CTX-02.
+* valeurs cibles par rôle (CTX-04/CTX-06).
+
+Deux inconnues de la révision 6 sont fermées par #9852 (r7) : la provenance des
+réglages et des réserves est publiée (`policy.sources`, §10.4), et le corpus
+recopie `profile.harness_version`. Les seuils natifs, la politique native de
+compactage et les valeurs cibles restent, eux, inconnus.
 
 Toute inconnue qui bloque une décision est nommée dans la télémétrie ; elle ne
 devient jamais une valeur par défaut silencieuse.
@@ -830,6 +835,8 @@ devient jamais une valeur par défaut silencieuse.
 | `ameesh-context/1` r5 | 2026-11-15 | #7463/#7468 : bloc additif `counts` (tailles textuelles sans contenu, `steps`, `context_first_chars`) documenté au §2 et recopié au corpus (§8.1) ; `codex app-server` résident alimente le normalisateur ; `context_first_chars` reste mesuré pour un harnais hors des trois conventions |
 | `ameesh-context-corpus/1` r4 | 2026-11-15 | #7463/#7468 : `counts` recopié sur liste blanche (compteurs entiers et noms d'outil bornés/filtrés), optionnel en lecture |
 | `ameesh-context/1` r6 | 2026-12-05 | revalidation au head 1.89.0 : précédence de la fiche canon (#7674), surcharge d'agent `session_max_tokens` (#5250), marge de rotation de 5 % (#7825), profil publié CTX-03b (#5146) et bloc `adapter` (#6662) ; couverture, deltas et inconnues au §10. Aucune valeur ni aucun seuil changé |
+| `ameesh-context/1` r7 | 2026-12-05 | #9852 (CTX-02) : `policy.contract_revision`, `turn_max_seconds`, réserves et `policy.sources` complets ; cumul Codex du tour (`usage_total`) pour `R_turn`/`O`/cache lu sans base cumulée ; observation seule, aucun seuil ni décision changés |
+| `ameesh-context-corpus/1` r5 | 2026-12-05 | #9852 : `harness_version`, `partial`, `subagents`, `policy.sources`/`contract_revision`/`turn_max_seconds`/réserves recopiés sur liste blanche ; optionnels en lecture, jamais `0` par défaut |
 
 ---
 
@@ -853,7 +860,7 @@ raison, jamais `0` (§2.4).
 |---|---|
 | `schema` | `ameesh-context-corpus/1` |
 | `turn_id`, `agent`, `started_ts`, `ended_ts`, `duration_s` | identité et fenêtre du tour ; `started_ts`/`ended_ts` viennent de la publication |
-| `harness`, `model`, `model_quality`, `mode`, `role` | profil effectif du tour ; `model_quality` vaut `measured` quand le flux a annoncé le modèle, `requested` quand seul le nom demandé au lancement est connu, `unknown` sans nom |
+| `harness`, `harness_version`, `model`, `model_quality`, `mode`, `role` | profil effectif du tour ; `model_quality` vaut `measured` quand le flux a annoncé le modèle, `requested` quand seul le nom demandé au lancement est connu, `unknown` sans nom ; `harness_version` vient de `profile.harness_version` (#9852), `null` si le profil ne la publie pas |
 | `session` | identifiant **opaque** : `sha256:` + 32 hex, lié à l'agent ; jamais l'identifiant brut |
 | `session_seq` | rang du tour dans sa session (1..N), stable et suffisant au rejeu |
 | `W` | fenêtre du modèle effectif : `value`, `quality`, `reasons`, `granularity`, `source` (provenance runtime) |
@@ -862,7 +869,9 @@ raison, jamais `0` (§2.4).
 | `series` | série par étape du fil principal (#6433) : `steps` (entier ou `null`), `C_first` et `dC_max` (mesures au même format), `dC_max_rank` (entier ≥ 2 ou `null`) ; **optionnel**, un corpus antérieur le laisse `null` avec `not_published` |
 | `counts` | compteurs de tailles textuelles sans contenu (#7463, contrat r5) : `tool_calls`, `tool_output_chars`, `tool_output_max_chars`, `tool_output_chars_by_tool` (noms d'outil bornés et filtrés, `unknown`/`other`), `assistant_chars`, `steps`, `context_first_chars` ; chaque compteur absent reste `null`, jamais `0` (un harnais hors des trois conventions ne publie pas les tailles de flux, sauf `context_first_chars`) ; **optionnel**, un corpus antérieur le laisse `null` |
 | `decision` | décision **observée** : `observed` ∈ `none`/`close`/`rotation`/`compaction`, `cause` normalisée, `compacted` (vrai si une compaction est publiée, `null` sinon), et les blocs `close`, `rotation`, `compaction`, `window` ; `compaction.observed`/`requested` séparent la réussite de la demande, `compaction.count` donne le nombre de compactions du tour (#6044) |
-| `policy` | politique en vigueur au tour : `session`, `context_max_tokens`, `session_max_tokens`, budgets opt-in, part d'entretien, seuil de compaction native `compact_tokens` (#6040). La liste blanche ne recopie ni `contract` ni `sources`, ni les réserves `window_input_reserve`/`window_output_reserve` : la provenance d'un réglage et une réserve d'entrée ne se lisent pas dans le corpus (écart nommé §10.4) |
+| `policy` | politique en vigueur au tour : `contract_revision`, `session`, `context_max_tokens`, `session_max_tokens`, `turn_max_seconds`, budgets opt-in, part d'entretien, seuil de compaction native `compact_tokens` (#6040), réserves `window_input_reserve`/`window_output_reserve` (une réserve non déclarée reste `< 0`, jamais `0`) et `sources` (provenance de chaque réglage : `canon`, `canon:harness`, `agent`, `harness:<nom>`, `host`, `default`) (#9852) |
+| `partial` | drapeau du producteur : une mesure du tour est partielle (#9852) ; absent sur un événement antérieur, jamais `false` par défaut |
+| `subagents` | mesures du fil des sous-agents, séparées du fil principal (#9852) : `calls`, `C_last`, `O_last`, `R_turn`, `O` et `cache.{read_tokens,write_tokens}` ; optionnel, `null` sur un événement antérieur |
 | `legacy` | les onze compteurs legacy publiés à côté des mesures |
 | `quality`, `reasons` | qualité d'ensemble (mesures principales) et raisons, triées |
 | `source` | `event_id`, `observation_id`, `ledger_id`, schéma source, hôte |
@@ -882,9 +891,15 @@ portent, elles, une fenêtre observée. `C_next_input`/`C_next` restent `null`
 hors opt-in CTX-04b (`projection_not_published`). Aucune valeur n'est supposée
 pour combler ces absences.
 
-Le corpus ne recopie pas `profile.harness_version` ni `policy.sources` : une
-mesure qui a besoin de la version du binaire ou de la provenance d'un réglage
-doit les lire dans l'événement source ou les faire ajouter par CTX-02 (§10.4).
+Depuis #9852 (contrat r7), le corpus recopie `profile.harness_version`,
+`policy.sources`, `policy.contract_revision`, `policy.turn_max_seconds`, les
+deux réserves, le drapeau `partial` et le bloc `subagents` sur liste blanche ;
+un corpus antérieur les laisse `null` (ou `{}` pour `sources`). Une mesure par
+version de binaire ou par provenance de réglage se lit donc directement dans
+le corpus. Le cumul du tour lu au journal Codex (`usage_total`) alimente
+`R_turn`/`O`/cache lu quand le flux n'a pas de point de départ cumulé, sans
+jamais s'additionner à un total de flux ; `C_last`/`C_peak` restent au dernier
+appel et au pic, et un cumul incomplet reste `partial`.
 
 `S_hist` est reconstruit du grand livre : somme des `input_tokens +
 output_tokens` des lignes `turn_costs` de la session jusqu'au tour inclus.
@@ -1084,7 +1099,7 @@ restent. Aucune valeur, aucun seuil ni aucune configuration n'a été modifié.
 |---|---|---|---|---|
 | Contrat versionné des grandeurs, unité, périmètre, source, cache, remise à zéro, déduplication, absence | §2.1, §2.2, §2.4 | `context_metrics.py` (CTX-02a #4829) ; publication `turn.context` (CTX-02b #4870) | `test_4829_context_metrics`, `test_4870_context_publication` | couvert |
 | Entrée du dernier appel vs occupation projetée, réserves de sortie, protocole/outils, marges du harnais | §2.3, §5.2 | `runner._window_decision` (CTX-04b #4971) ; `resident_runner.window_maintenance` | `test_ctx04b_entretien_fenetre` | couvert en opt-in ; réserves numériques non déclarées par défaut |
-| Profils par modèle effectif + harnais/version + mode + rôle ; override traçable, revalidation à chaque bascule | §3 | `context_profile.py` (CTX-03 #4871/#5146) ; `adapter_snapshot` (M4 #6662) ; `exploitation.declared_policy` (#7674) | `test_4871_model_window`, `test_4892_model_window_hardening`, `test_5146_profile_publication`, `test_6662_adapter_snapshot` | couvert ; sources de réglages partiellement publiées (§10.4 A) |
+| Profils par modèle effectif + harnais/version + mode + rôle ; override traçable, revalidation à chaque bascule | §3 | `context_profile.py` (CTX-03 #4871/#5146) ; `adapter_snapshot` (M4 #6662) ; `exploitation.declared_policy` (#7674) | `test_4871_model_window`, `test_4892_model_window_hardening`, `test_5146_profile_publication`, `test_6662_adapter_snapshot` | couvert ; sources de réglages publiées (r7, §10.4) |
 | Politique native de compactage et overrides : support, seuil/condition, événements avant/après, échec, délai, limites du contrôle | §4 | `context_profile.compaction*`, `runner` (journal Codex), `resident_runner.maintenance` ; #6040/#6044 | `test_5148_codex_context_journal`, `test_ctx04b_entretien_fenetre` | couvert ; seuils natifs inconnus (§7.4) |
 | Table de décision : budget cumulé → clôture sûre ; fenêtre → compactage/renouvellement ; lot/identité → dédié ; sécurité prioritaire | §5.1, §5.2 | `runner.reread_budget_due` (CTX-04a #4970), `runner.turn_close_due`, `_window_decision` (CTX-04b) | `test_ctx04_budget_tour`, `test_ctx04b_entretien_fenetre` | couvert, opt-in éteint ; mode legacy inchangé |
 | `context_max_tokens` vs `session_max_tokens=150000`, métriques différentes, convention cible sans changer les valeurs | §5.3 | `runner.context_max_tokens`/`session_max_tokens`, `mechanics`, `exploitation.alerts` | `test_4448_rotation_par_harnais`, `test_2932_rotation_codex`, `test_l60_rotation_deepseek` | couvert ; précédence et marge corrigées en §5.3 |
@@ -1112,7 +1127,7 @@ CTX-02 est la **mesure** sur des tours réels, pas la spécification.
 | Identité de compte | dans la clé de profil, non publiée | bloc additif `turn.context.adapter` (M4 #6662) : nom, identifiant de facturation, mode ; aucun secret |
 | Rôles | mapping dans `context_profile` | même mapping, source `roles.py` (#7792) ; premier rôle déclaré, sinon `other` |
 | CTX-04/05/06 | « cible » ou non livré | modules livrés (`reread_budget_due`, `window_maintenance`, `context_corpus`, `context_replay`, `context_pilot`), éteints par défaut |
-| Documentation | écarts site/config/V1 | clos au head ; restent la précédence, la marge et la source des réglages (§5.4, §10.4) |
+| Documentation | écarts site/config/V1 | clos au head ; restent la précédence et la marge ; source des réglages publiée (r7, §5.4, §10.4) |
 
 ### 10.3 Tests exécutés le 2026-12-05
 
@@ -1139,28 +1154,27 @@ que le contrat décrit.
 
 ### 10.4 Écarts et inconnues à porter à CTX-02
 
-1. **Sources de réglages partiellement publiées.** `turn.context.policy.sources`
-   ne porte que `turn_reread_budget` et `compact_tokens` (#6046). La source de
-   `context_max_tokens`, `session_max_tokens`, `turn_max_seconds`,
-   `session_policy` et des réserves n'est pas publiée. Une mesure qui veut
-   attribuer un effet à la fiche du canon, à l'agent ou à l'hôte doit ajouter
-   ces sources (additif, sans changer la décision) ou lire l'état du registre
-   au moment du tour — jamais la déduire de la valeur.
+1. **Sources de réglages — fermé par #9852 (r7).** `turn.context.policy.sources`
+   porte désormais la provenance de `context_max_tokens`, `session_max_tokens`,
+   `turn_max_seconds`, `session_policy`, des deux réserves, plus
+   `turn_reread_budget` et `compact_tokens` (#6046). La précédence publiée suit
+   la décision : `canon` / `canon:harness`, `agent`, `harness:<nom>`, `host`,
+   `default` ; une mesure ne déduit jamais la source de la valeur.
 2. **Profil et compaction native.** `profile` publie le modèle, le harnais, sa
    version, le mode, le rôle et `W` ; il ne publie pas la politique native de
    compactage (support, seuil, source). La compaction **observée** est dans
    `turn.context.compaction` ; le seuil natif reste inconnu. Si CTX-02 a besoin
    de la capacité déclarée par profil, elle doit être ajoutée comme champ
    additif et qualifiée, pas supposée.
-3. **Corpus et version de harnais.** Le corpus recopie `harness` mais pas
-   `profile.harness_version` ; il ne recopie pas non plus `policy.sources`.
-   Une mesure par version de binaire doit lire `turn.context` ou faire ajouter
-   ces clés à la liste blanche.
-4. **Réserves de fenêtre.** `window_input_reserve`/`window_output_reserve` ne
-   sont pas dans `policy` ni dans le corpus ; seule la projection publiée
-   (`decision.window.C_next_input`/`C_next`) porte leur effet. Un rejeu qui
-   recalcule la projection doit recevoir les réserves en entrée, jamais les
-   supposer à zéro : une réserve non déclarée (`< 0`) interdit la décision.
+3. **Corpus et version de harnais — fermé par #9852 (r7).** Le corpus recopie
+   `harness_version`, `partial`, `subagents`, `policy.sources`,
+   `policy.contract_revision`, `policy.turn_max_seconds` et les réserves sur
+   liste blanche ; un corpus antérieur laisse ces clés `null` (ou `{}`).
+4. **Réserves de fenêtre — fermé par #9852 (r7).** Les deux réserves sont
+   publiées dans `turn.context.policy` et recopiées au corpus, une réserve non
+   déclarée restant `< 0`. Un rejeu qui recalcule la projection les reçoit du
+   tour observé quand le candidat les omet, et refuse la projection si elles
+   manquent : jamais supposées zéro.
 5. **Décision résidente legacy vs profil.** Le profil CTX-03 résout correctement
    le modèle principal (R1), mais le chemin de décision résident legacy
    `resident._on_result` lit encore la première entrée `modelUsage` pour `W`.

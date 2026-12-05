@@ -403,12 +403,13 @@ class TurnContextCodexTest(PgTestCase):
         return worker
 
     def _tour(self, worker, prompt: str = "travail", *,
-              journal: bool = True, compact: str | None = None) -> bool:
+              journal: bool = True, compact: str | None = None,
+              usage: dict | None = None) -> bool:
         env = {
             "AMEESH_BIN_DIR": FAKEBIN,
             "AMEESH_TEST_LOG": self.turns_log,
             "AMEESH_CODEX_SESSIONS": self.sessions,
-            "AMEESH_TEST_CODEX_USAGE": json.dumps({
+            "AMEESH_TEST_CODEX_USAGE": json.dumps(usage or {
                 "input_tokens": 600_000, "cached_input_tokens": 590_000,
                 "output_tokens": 900}),
         }
@@ -444,6 +445,26 @@ class TurnContextCodexTest(PgTestCase):
         # Le legacy lit le même journal et garde sa valeur : rien ne change
         # pour la rotation.
         self.assertEqual(data["legacy"]["context_tokens"], 61_000)
+
+    def test_r_turn_du_journal_quand_le_flux_n_a_pas_de_base(self):
+        """#9852 : le cumul des appels du journal donne R_turn/O au tour."""
+        worker = self._worker("cx-r-turn")
+        self.assertTrue(self._tour(worker, usage={
+            "input_tokens": 61_000, "cached_input_tokens": 60_000,
+            "output_tokens": 500}))
+        data = self._published("cx-r-turn")
+        measures = data["context"]["measures"]
+        self.assertEqual(measures["R_turn"]["value"], 61_000)
+        self.assertEqual(measures["R_turn"]["quality"], "measured")
+        self.assertEqual(measures["R_turn"]["source"], "journal")
+        self.assertEqual(measures["R_turn"]["granularity"], "turn")
+        self.assertEqual(measures["O"]["value"], 500)
+        self.assertNotIn("cumulative_baseline_unknown",
+                         measures["R_turn"]["reasons"])
+        # Le grand livre du tour est la même mesure : aucune décision ni
+        # compteur legacy ne bouge.
+        self.assertEqual(data["legacy"]["reread_tokens"], 61_000)
+        self.assertFalse(data["context"]["partial"])
 
     def test_tour_de_resume_publie_c_last_sans_context_legacy(self):
         # `plafonne=False` : le legacy n'appelle pas le journal, mais

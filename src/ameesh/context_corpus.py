@@ -81,11 +81,12 @@ REASON_EVENT_INVALID = "event_invalid"
 #: liste blanche du schéma, vérifiée à la lecture comme à l'écriture
 LINE_KEYS = frozenset({
     "schema", "turn_id", "agent", "started_ts", "ended_ts", "duration_s",
-    "harness", "model", "model_quality", "mode", "role", "session",
-    "session_seq", "W", "auxiliary_models",
+    "harness", "harness_version", "model", "model_quality", "mode", "role",
+    "session", "session_seq", "W", "auxiliary_models",
     "C_last", "C_peak", "O_last", "C_next_input", "C_next", "R_turn", "R_session",
     "R_session_base", "O", "S_hist", "cache_read_tokens", "cache_write_tokens",
-    "counts", "series", "decision", "policy", "legacy", "quality", "reasons", "source",
+    "counts", "series", "subagents", "partial", "decision", "policy",
+    "legacy", "quality", "reasons", "source",
 })
 REQUIRED_LINE_KEYS = frozenset({
     "schema", "turn_id", "agent", "harness", "model", "model_quality",
@@ -120,9 +121,20 @@ COMPACTION_KEYS = frozenset({"pre_tokens", "post_tokens", "quality", "reasons",
 WINDOW_KEYS = frozenset({"C_last", "O_last", "W", "C_next_input", "C_next",
                          "O_reserve_next", "share", "near", "decision",
                          "unknowns"})
-POLICY_KEYS = frozenset({"session", "context_max_tokens", "session_max_tokens",
+POLICY_KEYS = frozenset({"contract_revision", "session", "context_max_tokens",
+                         "session_max_tokens", "turn_max_seconds",
+                         "window_input_reserve", "window_output_reserve",
                          "turn_reread_budget", "session_reread_budget",
-                         "window_maintenance_share", "compact_tokens"})
+                         "window_maintenance_share", "compact_tokens",
+                         "sources"})
+#: #9852 : clés dont la provenance est publiée avec la politique du tour
+POLICY_SOURCE_KEYS = frozenset({"turn_reread_budget", "compact_tokens",
+                                "context_max_tokens", "session_max_tokens",
+                                "turn_max_seconds", "session_policy",
+                                "window_input_reserve", "window_output_reserve"})
+#: #9852 : bloc optionnel des mesures de sous-agents (fil séparé)
+SUBAGENT_KEYS = frozenset({"calls", "C_last", "O_last", "R_turn", "O",
+                           "cache_read_tokens", "cache_write_tokens"})
 SOURCE_KEYS = frozenset({"event_id", "observation_id", "ledger_id", "schema",
                          "host"})
 _OPAQUE_SESSION_RE = re.compile(r"^sha256:[0-9a-f]{32,64}$")
@@ -326,6 +338,27 @@ def _series(raw) -> dict:
     }
 
 
+def _subagents(raw) -> dict:
+    """#9852 : mesures du fil séparé des sous-agents, sans contenu.
+
+    Le fil principal garde ses mesures ; le corpus conserve les sous-agents
+    à part, avec le même format de mesure et la même règle d'absence. Un
+    événement antérieur à ce bloc le laisse ``None``, jamais ``0``.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    cache = raw.get("cache") if isinstance(raw.get("cache"), Mapping) else {}
+    result = {"calls": _count(raw.get("calls"))}
+    for key in ("C_last", "O_last", "R_turn", "O"):
+        result[key] = _copy_measure(
+            raw.get(key), context_metrics.REASON_NO_CALL)
+    result["cache_read_tokens"] = _copy_measure(
+        cache.get("read_tokens"), context_metrics.REASON_CACHE_READ_UNKNOWN)
+    result["cache_write_tokens"] = _copy_measure(
+        cache.get("write_tokens"), context_metrics.REASON_CACHE_WRITE_UNKNOWN)
+    return result
+
+
 # --------------------------------------------------------------------------
 # lecture du grand livre
 # --------------------------------------------------------------------------
@@ -407,16 +440,30 @@ def _policy(payload: Mapping) -> dict:
         decision = payload.get("decision")
         raw = decision.get("policy") if isinstance(decision, Mapping) \
             and isinstance(decision.get("policy"), Mapping) else {}
+    sources = raw.get("sources")
+    clean_sources = {}
+    if isinstance(sources, Mapping):
+        for key, value in sources.items():
+            source = _trigger(value)
+            if key in POLICY_SOURCE_KEYS and source is not None:
+                clean_sources[str(key)] = source
     return {
+        "contract_revision": _number(raw.get("contract_revision")),
         "session": _trigger(raw.get("session")),
         "context_max_tokens": _number(raw.get("context_max_tokens")),
         "session_max_tokens": _number(raw.get("session_max_tokens")),
+        "turn_max_seconds": _number(raw.get("turn_max_seconds")),
+        # une réserve non déclarée vaut < 0, jamais zéro par défaut
+        "window_input_reserve": _number(raw.get("window_input_reserve")),
+        "window_output_reserve": _number(raw.get("window_output_reserve")),
         "turn_reread_budget": _number(raw.get("turn_reread_budget")),
         "session_reread_budget": _number(raw.get("session_reread_budget")),
         "window_maintenance_share": _number(
             raw.get("window_maintenance_share")),
         # #6040 : seuil de compaction native passé au harnais, s'il y en a un
         "compact_tokens": _number(raw.get("compact_tokens")),
+        # #9852 : provenance de chaque réglage (agent, canon, hôte…)
+        "sources": clean_sources,
     }
 
 
@@ -820,6 +867,9 @@ def corpus_line(payload: Mapping, *, event_id: int | None = None,
         "ended_ts": _number(payload.get("ended_ts")),
         "duration_s": None,
         "harness": harness,
+        # #9852 : version du harnais effectif, telle que publiée par le profil
+        "harness_version": _text(profile.get("harness_version"))
+        if profile is not None else None,
         "model": model,
         "model_quality": model_quality,
         "mode": _trigger(payload.get("mode")) or _trigger(context.get("mode")),
@@ -859,6 +909,11 @@ def corpus_line(payload: Mapping, *, event_id: int | None = None,
         # antérieur, alors dite `not_published`.
         "series": _series(context.get("series")),
         "counts": _counts(context.get("counts")),
+        # #9852 : le drapeau de mesure partielle du producteur et les mesures
+        # du fil de sous-agents restent lisibles séparément du fil principal.
+        "partial": context.get("partial")
+        if isinstance(context.get("partial"), bool) else None,
+        "subagents": _subagents(context.get("subagents")),
     }
     started, ended = result["started_ts"], result["ended_ts"]
     if isinstance(started, (int, float)) and isinstance(ended, (int, float)) \
@@ -1115,13 +1170,37 @@ def _validate_decision(raw) -> None:
             _validate_window(mapping[key], "decision.window")
 
 
+def _validate_subagents(raw) -> None:
+    mapping = _mapping(raw, "subagents")
+    _extra(mapping, SUBAGENT_KEYS, "subagents")
+    calls = mapping.get("calls")
+    if calls is not None and (isinstance(calls, bool)
+                              or not isinstance(calls, int) or calls < 0):
+        raise CorpusError("subagents.calls must be a non-negative integer or null")
+    for key in SUBAGENT_KEYS - {"calls"}:
+        _validate_measure(mapping.get(key), "subagents." + key)
+
+
 def _validate_policy(raw) -> None:
     mapping = _mapping(raw, "policy")
     _extra(mapping, POLICY_KEYS, "policy")
     session = mapping.get("session")
     if session is not None and not isinstance(session, str):
         raise CorpusError("policy.session must be a string or null")
-    for key in POLICY_KEYS - {"session"}:
+    revision = mapping.get("contract_revision")
+    if revision is not None and (isinstance(revision, bool)
+                                 or not isinstance(revision, int) or revision < 0):
+        raise CorpusError("policy.contract_revision must be a non-negative integer or null")
+    sources = mapping.get("sources")
+    if sources is not None:
+        if not isinstance(sources, Mapping):
+            raise CorpusError("policy.sources must be an object")
+        for key, value in sources.items():
+            if key not in POLICY_SOURCE_KEYS:
+                raise CorpusError("policy.sources: unknown setting %s" % key)
+            if not isinstance(value, str) or _trigger(value) is None:
+                raise CorpusError("policy.sources.%s must be a source token" % key)
+    for key in POLICY_KEYS - {"session", "sources", "contract_revision"}:
         value = mapping.get(key)
         if value is not None and (isinstance(value, bool)
                                   or not isinstance(value, (int, float))):
@@ -1193,6 +1272,12 @@ def validate_line(line) -> dict:
     model = mapping.get("model")
     if model is not None and not isinstance(model, str):
         raise CorpusError("line.model must be a string or null")
+    version = mapping.get("harness_version")
+    if version is not None and not isinstance(version, str):
+        raise CorpusError("line.harness_version must be a string or null")
+    if mapping.get("partial") is not None \
+            and not isinstance(mapping.get("partial"), bool):
+        raise CorpusError("line.partial must be a boolean or null")
     if mapping.get("model_quality") not in MODEL_QUALITIES:
         raise CorpusError("line.model_quality must be one of %s"
                           % ", ".join(MODEL_QUALITIES))
@@ -1217,6 +1302,8 @@ def validate_line(line) -> dict:
         _validate_series(mapping["series"])
     if "counts" in mapping:
         _validate_counts(mapping["counts"])
+    if mapping.get("subagents") is not None:
+        _validate_subagents(mapping["subagents"])
     auxiliary = mapping.get("auxiliary_models")
     if not isinstance(auxiliary, list) or any(not _text(item) for item in auxiliary):
         raise CorpusError("line.auxiliary_models must be a list of strings")

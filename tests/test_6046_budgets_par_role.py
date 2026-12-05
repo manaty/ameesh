@@ -128,14 +128,33 @@ class LectureParTourTest(unittest.TestCase):
     """Le budget se relit à chaque usage du flux : le canon, une fois par tour."""
 
     def test_un_bloc_par_tour(self):
-        worker = SimpleNamespace(cfg=HOTE, agent={"roles": ["relecture"]})
+        # #9852 : la politique publie aussi la provenance des réglages toujours
+        # publiés (plafonds, durée, politique de session, réserves).
+        worker = SimpleNamespace(
+            cfg=SimpleNamespace(turn_reread_budget=777.0,
+                                context_max_tokens=15_000_000,
+                                context_max_tokens_by_harness={},
+                                turn_max_seconds=3600,
+                                session_policy="par-lot",
+                                window_input_reserve=-1,
+                                window_output_reserve=-1),
+            agent={"roles": ["relecture"]},
+            runner=SimpleNamespace(session_max_tokens=150_000),
+            _ledger_harness=lambda: "codex")
         with mock.patch.object(mechanics, "session_block", return_value=_bloc()) as lu:
             for _ in range(5):
                 self.assertEqual(AgentWorker.turn_reread_budget(worker), 1500000)
             self.assertEqual(AgentWorker.compact_tokens(worker), 100000)
-            self.assertEqual(AgentWorker.context_setting_sources(worker),
-                             {"turn_reread_budget": "role:review",
-                              "compact_tokens": "role:review"})
+            self.assertEqual(AgentWorker.context_setting_sources(worker), {
+                "turn_reread_budget": "role:review",
+                "compact_tokens": "role:review",
+                "context_max_tokens": "host",
+                "session_max_tokens": "canon",
+                "turn_max_seconds": "host",
+                "session_policy": "host",
+                "window_input_reserve": "default",
+                "window_output_reserve": "default",
+            })
             self.assertEqual(lu.call_count, 1)
             worker._canon_session = _SESSION_UNREAD  # ce que fait `_run_turn`
             AgentWorker.turn_reread_budget(worker)
@@ -188,10 +207,16 @@ class TourTest(_Base):
         data = json.loads(data) if isinstance(data, str) else data
         self.assertEqual(data["policy"]["compact_tokens"], 120000)
         self.assertEqual(data["policy"]["turn_reread_budget"], 1000000)
-        self.assertEqual(data["policy"]["sources"], {"turn_reread_budget": "role:build",
-                                                     "compact_tokens": "role:build"})
+        sources = data["policy"]["sources"]
+        self.assertEqual(sources["turn_reread_budget"], "role:build")
+        self.assertEqual(sources["compact_tokens"], "role:build")
+        # #9852 : les réglages toujours publiés disent aussi leur provenance
+        self.assertEqual(set(sources), {
+            "turn_reread_budget", "compact_tokens", "context_max_tokens",
+            "session_max_tokens", "turn_max_seconds", "session_policy",
+            "window_input_reserve", "window_output_reserve"})
 
-    def test_tour_sans_bloc_ne_publie_pas_de_source(self):
+    def test_tour_sans_reglage_de_role_publie_les_sources_par_defaut(self):
         from ameesh.runner import Runner
         runner = Runner(self.cfg, self.db, once=True)
         cwd = os.path.join(self.tmp, "work", "cdx-sans")
@@ -210,8 +235,17 @@ class TourTest(_Base):
             " order by id desc limit 1", (cost.CONTEXT_EVENT,))
         data = rows[0]["data"]
         data = json.loads(data) if isinstance(data, str) else data
-        self.assertNotIn("sources", data["policy"])
+        # #9852 : sans réglage de rôle, les réglages toujours publiés disent
+        # leur provenance (hôte, canon, défaut) ; aucun seuil de compaction.
         self.assertNotIn("compact_tokens", data["policy"])
+        self.assertEqual(data["policy"]["sources"], {
+            "context_max_tokens": "host",
+            "session_max_tokens": "canon",
+            "turn_max_seconds": "host",
+            "session_policy": "host",
+            "window_input_reserve": "default",
+            "window_output_reserve": "default",
+        })
 
 
 if __name__ == "__main__":

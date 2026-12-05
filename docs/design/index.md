@@ -4,6 +4,7 @@
 * [ameesh v1 specification](specification.md) - Scope, architecture, canon, actions, receipts, lot plan.
 * [Harness descriptors](descripteurs-de-harnais.md) - ACP manifest + `ameesh` keys, generic ACP adapter, end of the closed list (L16, R22).
 * [Context counters contract](ctx-01-compteurs-contexte.md) - Versioned `ameesh-context/1` contract: counters, profiles per model/harness/mode/role, native compaction, decision table, legacy reading, five reproductions, revalidation at 1.89.0 (CTX-01, plan e18).
+* [Context measurement (CTX-02)](ctx-02-mesures-contexte.md) - Observation-only instrumentation: policy sources and window reserves, Codex turn totals, harness version/partial/sub-agent fields in the corpus, declared performance budget and a real read-only corpus run (#9852, plan e19).
 * [Cutover to ameesh v1 (draft)](bascule-v1.md) - Reversible plan: bootstrap canon, ameesh-approve, turn-based orchestrators.
 * [Requirements (R1–R23)](exigences.md) - The original requirements, generalized, and those added on 2026-10-03.
 * [Open questions](questions-ouvertes.md) - What awaits an owner decision or a study.
