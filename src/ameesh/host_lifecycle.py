@@ -246,12 +246,21 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
 
 
 def undrain(cfg, db, host, *, actor=None, runner=None, clock=None):
-    """#4148: return a withdrawn host in the strict order (`busy` first)."""
+    """#4148: return a withdrawn host in the strict order (`busy` first).
+
+    #9832: the same authority as `drain` — the bound session's corrector (a
+    human, an orchestrator or a design agent) when no actor is given, or an
+    authenticated human named explicitly (L87); an explicit agent name is
+    refused. The automatic return (`--for`, the adapter, `reconcile`) does not
+    go through this entry and is unchanged.
+    """
     from . import host_release
     if not isinstance(host, str) or not NAME_RE.fullmatch(host):
         raise ValueError("invalid host name")
     if actor is None:
         actor = work.corrector(cfg, db)
+    elif not actor.startswith(work.HUMAN_PREFIX):
+        raise ValueError("undrain: an explicit actor is a human (human:<id>)")
     kwargs = {} if clock is None else {"clock": clock}
     return host_release.request_return(cfg, db, host, actor=actor,
                                        runner=runner, reason="operator undrain",
@@ -587,8 +596,11 @@ def main(argv=None):
                                     actor=(actor or result.get("actor") or "ameesh")) or result
         elif args.command == "undrain":
             # #4148: the `busy` hook answers before any claim reopens.
-            result = undrain(cfg, db, args.host,
-                             actor=work.corrector(cfg, db, args.actor))
+            # #9832: an explicit --actor is a human at an unbound terminal;
+            # without it, `undrain` resolves the session's own authority (a
+            # human, an orchestrator or a design agent), as `drain` does.
+            actor = work.corrector(cfg, db, args.actor) if args.actor else None
+            result = undrain(cfg, db, args.host, actor=actor)
             if result is None:
                 raise ValueError("host has no drain request")
         elif args.command == "wake":
@@ -596,10 +608,12 @@ def main(argv=None):
                 raise ValueError("host wake: name a host or --all, not both")
             if not args.all_hosts and not args.host:
                 raise ValueError("host wake: name a host or --all")
-            actor = work.corrector(cfg, db, args.actor)
             if args.all_hosts:
+                actor = work.corrector(cfg, db, args.actor)
                 result = wake_automatic(cfg, db, actor=actor)
             else:
+                # #9832: same explicit-actor rule as `undrain`.
+                actor = work.corrector(cfg, db, args.actor) if args.actor else None
                 result = undrain(cfg, db, args.host, actor=actor)
                 if result is None:
                     raise ValueError("host has no drain request")
