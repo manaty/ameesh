@@ -926,15 +926,85 @@ class MajorGoPending(ReleaseError):
     """The cutoff carries a lot of a major subject: it waits for the go."""
 
 
-def subject_major(db, project: "ProjectRelease", lots, previous_version: str) -> dict | None:
-    """The first configured subject with a lot in the range, if its major is
-    not released yet: `{"slug", "major", "lot", "lots", "reason"}`.
+#: #9836: the gesture that puts a subject's major floor in the registry
+MAJOR_DECLARE = "ameesh work subject major %s --major %d --lot %d --app %s"
+
+
+def major_floors(db, project: "ProjectRelease") -> tuple:
+    """#9836: the project's major floors, `((slug, major, lot), ...)`, read in
+    the registry (`work_subjects.major`, 0646) by whichever host runs the
+    cutoff — never from that host's configuration alone.
+
+    A `major_subjects` entry of the host configuration must be in the
+    registry, same major and lot: otherwise the cutoff refuses, loudly,
+    naming the gesture (the 05/12 cutoff ran on a host without the key and
+    1.88.0/1.89.0 shipped in 1.x). Without a registry (`db is None`, a test
+    or a preview), only the configuration is known.
+    """
+    configured = tuple(project.major_subjects)
+    if db is None:
+        return configured
+    registry = {str(row["slug"]): (str(row["slug"]), int(row["major"]), int(row["major_lot"]))
+                for row in storage.of(db).work.major_subjects(project=project.name)}
+    for slug, major, lot in configured:
+        declared = registry.get(slug)
+        if declared is None:
+            raise ReleaseError(
+                "release.projects.%s.major_subjects.%s is only in this host's "
+                "configuration: the other release hosts would cut %s without its "
+                "floor; declare it in the registry (%s): no release"
+                % (project.name, slug, project.name,
+                   MAJOR_DECLARE % (slug, major, lot, project.name)))
+        if declared != (slug, major, lot):
+            raise ReleaseError(
+                "subject %s: the host configuration says %d.0.0 on lot #%d, the "
+                "registry %d.0.0 on lot #%d: no release"
+                % (slug, major, lot, declared[1], declared[2]))
+    return tuple(registry[slug] for slug in sorted(registry))
+
+
+def unsettled_subjects(db, project: "ProjectRelease", lots, unsettled) -> None:
+    """#9836: refuse the cutoff when its range carries a lot of an
+    `unsettled` subject (`major_unsettled`: created before 0646, its major
+    floor neither declared in the registry nor settled with `--none`).
+
+    Between the deployment of 0646 and the declaration gesture, such a floor
+    may still live only in one host's configuration: a host without the key
+    would cut 1.x (the 05/12 incident). The refusal is the registry's, so it
+    holds on every host that can take the release lease.
+    """
+    carried = {int(lot) for lot in lots}
+    work_store = storage.of(db).work
+    held = []
+    for row in unsettled:
+        hit = sorted(carried & {int(item["id"]) for item in
+                                work_store.subject_items(subject_id=int(row["id"]))})
+        if hit:
+            held.append("%s (%s)" % (row["slug"], ", ".join("#%d" % n for n in hit)))
+    if held:
+        raise ReleaseError(
+            "subject(s) %s carry lots in the range but their major floor is not "
+            "settled in the registry (created before 0646): declare it (%s) or "
+            "settle it without one (ameesh work subject major <subject> --none "
+            "--app %s): no release"
+            % ("; ".join(held),
+               "ameesh work subject major <subject> --major N --lot L --app %s"
+               % project.name, project.name))
+
+
+def subject_major(db, project: "ProjectRelease", lots, previous_version: str,
+                  majors=None) -> dict | None:
+    """The first subject with a major floor (`major_floors`) with a lot in the
+    range, if its major is not released yet: `{"slug", "major", "lot",
+    "lots", "reason"}`.
 
     A subject whose major is already the previous tag's (2.x after 2.0.0)
     raises nothing: its remaining lots arrive in 2.x.
     """
+    if majors is None:
+        majors = major_floors(db, project)
     released = version_tuple(previous_version)[0]
-    open_majors = [row for row in project.major_subjects if row[1] > released]
+    open_majors = [row for row in majors if row[1] > released]
     if not open_majors or not lots:
         # 2.x after 2.0.0: the subject's remaining lots need no registry.
         return None
@@ -2250,10 +2320,18 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
     go = None
     waiting = None
     subject = None
-    if previous and project.major_subjects:
-        subject = subject_major(db, project, lots_between(
-            project.repo, previous["commit"], base, db=db,
-            target_branch=project.target), previous["version"])
+    # #9836: the floors are the registry's, whichever host holds the lease;
+    # a subject whose floor is not settled yet holds every host's cutoff.
+    majors = major_floors(db, project) if previous else ()
+    unsettled = (storage.of(db).work.major_unsettled(project=project.name)
+                 if previous and db is not None else [])
+    if majors or unsettled:
+        lots = lots_between(project.repo, previous["commit"], base, db=db,
+                            target_branch=project.target)
+        unsettled_subjects(db, project, lots, unsettled)
+        if majors:
+            subject = subject_major(db, project, lots, previous["version"],
+                                    majors=majors)
     if subject is not None:
         # #9742: the subject's first cutoff is its major, on the owner's go.
         floor, floor_reason = "major", subject["reason"]
