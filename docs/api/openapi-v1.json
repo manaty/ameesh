@@ -2147,6 +2147,7 @@
               "agent.tools",
               "agent.read",
               "host.memory_unavailable",
+              "host.canon_sync_incomplete",
               "cost.recorded",
               "thread.entry",
               "decision.created",

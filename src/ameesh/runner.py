@@ -16650,24 +16650,100 @@ class Runner:
             self._pod_lease = None
 
     # -- canon sync (spec §4.4) --------------------------------------------
-    def _canon_incomplete(self, ident: str, why: str | None) -> None:
+    def _canon_incomplete(self, ident: str, why: str | None, *, db=None,
+                          now: float | None = None) -> None:
         """#9816 (manaty/ameesh#7113) : une passe incomplète du canon `ident`
         est journalisée une fois par raison, pas à chaque passe (30 s) ; la
-        reprise (`why` None) réarme le journal. Une porte qui reste fermée
-        alors que l'exécuteur vit est l'affaire de `notify` (host_gate_closed,
-        #9660), pas de ce journal."""
+        reprise (`why` None) réarme le journal.
+
+        L'épisode est aussi publié dans le journal d'événements
+        (`host_canon_alerts.EVENT`) : ouvert, renouvelé toutes les `RENEW_S`,
+        résolu à la première passe complète ; `notify` en fait
+        `host_canon_diverged` après le délai de grâce (B cx2 #9816 : la
+        divergence elle-même, pas la seule porte fermée sans bail). Une
+        publication refusée est retentée à la passe suivante ; elle ne fait
+        jamais échouer la passe."""
+        from . import host_canon_alerts as hca
+        now = time.time() if now is None else float(now)
         seen = getattr(self, "_canon_incomplete_seen", None)
         if seen is None:
             seen = self._canon_incomplete_seen = {}
+        episode = seen.get(ident)
+        checked = getattr(self, "_canon_episode_checked", None)
+        if checked is None:
+            checked = self._canon_episode_checked = set()
         if why is None:
-            seen.pop(ident, None)
+            if episode is not None:
+                seen.pop(ident, None)
+                # toujours : l'épisode a pu être ouvert par un processus précédent
+                Runner._canon_episode_publish(self, db, ident, "resolved", episode)
+            elif ident not in checked and db is not None:
+                # un exécuteur redémarré après la fin d'une divergence clôt
+                # l'épisode qu'un processus précédent a laissé ouvert
+                open_ = Runner._canon_episode_open(self, db, ident, now)
+                if open_ is not None and not Runner._canon_episode_publish(
+                        self, db, ident, "resolved", open_):
+                    return              # retentée à la passe suivante
+            checked.add(ident)
             return
+        checked.add(ident)
         # l'âge d'un résultat trop ancien change à chaque passe, pas la raison
         key = re.sub(r"age [0-9.]+s", "age", why)
-        if seen.get(ident) == key:
-            return
-        seen[ident] = key
-        log_async("host gate: canon sync incomplete: %s" % why)
+        if episode is None:
+            episode = {"since": Runner._canon_episode_since(self, db, ident, why, now)}
+            seen[ident] = episode
+        if episode.get("key") != key:
+            episode["key"] = key
+            episode["published"] = None
+            log_async("host gate: canon sync incomplete: %s" % why)
+        episode["kind"] = hca.incomplete_kind(why)
+        episode["detail"] = " ".join(why.split())[:600]
+        published = episode.get("published")
+        if published is None or now - published >= hca.RENEW_S:
+            if Runner._canon_episode_publish(self, db, ident, "open", episode):
+                episode["published"] = now
+
+    def _canon_episode_since(self, db, ident: str, why: str, now: float) -> float:
+        """Début d'un épisode : celui encore ouvert dans le journal (un
+        exécuteur redémarré ne refait pas un courrier), sinon maintenant."""
+        from . import host_canon_alerts as hca
+        item = Runner._canon_episode_open(self, db, ident, now)
+        if item is not None and item.get("kind") == hca.incomplete_kind(why):
+            return min(float(item["since"]), now)
+        return now
+
+    def _canon_episode_open(self, db, ident: str, now: float) -> dict | None:
+        """L'épisode encore ouvert de ce canon dans le journal, sinon None."""
+        from . import host_canon_alerts as hca
+        if db is None:
+            return None
+        try:
+            rows = storage.of(db).events.recent_type(
+                hca.EVENT, None, 1, object=Runner._canon_episode_object(self, ident))
+        except Exception:  # noqa: BLE001 - un journal illisible : rien d'ouvert connu
+            return None
+        found = hca.open_divergences(rows, now)
+        return found[0] if found else None
+
+    def _canon_episode_object(self, ident: str) -> str:
+        from . import host_canon_alerts as hca
+        return hca.object_key(self.host or "", ident,
+                              getattr(getattr(self, "cfg", None), "runner", None) or "")
+
+    def _canon_episode_publish(self, db, ident: str, state: str, episode: dict) -> bool:
+        from . import events, host_canon_alerts as hca
+        if db is None:
+            return False
+        try:
+            events.record(db, hca.EVENT, Runner._canon_episode_object(self, ident),
+                          host=self.host or "", canon=ident, state=state,
+                          runner=getattr(self.cfg, "runner", None) or None,
+                          kind=episode.get("kind"), since=episode.get("since"),
+                          detail=episode.get("detail"))
+            return True
+        except Exception as exc:  # noqa: BLE001 - une publication ne coupe pas la passe
+            log_async("host gate: canon sync episode not recorded (%s)" % type(exc).__name__)
+            return False
 
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def canon_sync_once(self) -> bool:
@@ -16777,7 +16853,8 @@ class Runner:
                     report = (canon_sync.periodic_sync(
                         db, canon, self.host, interval,
                         on_incomplete=functools.partial(
-                            Runner._canon_incomplete, self, getattr(canon, "id", "")),
+                            Runner._canon_incomplete, self, getattr(canon, "id", ""),
+                            db=db),
                         # #5493: a runner without a gate yet may take over
                         # a completed sync of another signature
                         unsettled=not getattr(self, "_gate_settled", None)
@@ -16787,7 +16864,7 @@ class Runner:
                         # Another executor is syncing, or this snapshot differs
                         # from its completed one: do not open the host gate.
                         continue
-                    Runner._canon_incomplete(self, getattr(canon, "id", ""), None)
+                    Runner._canon_incomplete(self, getattr(canon, "id", ""), None, db=db)
                     actually_synced |= not getattr(report, "shared", False)
                     synced.append(canon)
                     status = getattr(report, "status", None)
@@ -16819,6 +16896,11 @@ class Runner:
             # réclamables (seulement si tous les canons configurés sont chargés :
             # jamais de fermeture sur une configuration lue en partie)
             if len(loaded) == len(entries) and all(hasattr(c, "is_default") for c in loaded):
+                # #9816 : un canon retiré de la configuration clôt son épisode
+                kept = {getattr(c, "id", "") for c in loaded}
+                for ident in [i for i in getattr(self, "_canon_incomplete_seen", {})
+                              if i not in kept]:
+                    Runner._canon_incomplete(self, ident, None, db=db)
                 try:
                     canon_sync.close_unconfigured(db, self.host, loaded)
                 except Exception as exc:

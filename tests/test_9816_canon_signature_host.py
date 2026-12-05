@@ -9,6 +9,11 @@ then differed (a fast-forward of the checkout changed the signature) and the
 host gate logged a snapshot mismatch every pass while `canon check` was
 green. Those observations are no longer signed; a content finding still is.
 
+B cx2 on fbe53d94c: the divergence itself must reach `notify`, not only a
+gate with no lease for 24 h (the incident had every lease held). The runner
+records the episode in the event log; the host-canon pass raises
+`host_canon_diverged` after the grace period.
+
 Sensitive class (canon, host gate): review by another family.
 """
 from __future__ import annotations
@@ -18,8 +23,11 @@ import types
 import unittest
 from unittest import mock
 
-from ameesh import canon, canon_sync
+from ameesh import canon, canon_sync, exploitation, notify, storage
+from ameesh import host_canon_alerts as hca
 from ameesh import runner as runner_mod
+
+from .support import PgTestCase
 
 from .test_canon import EXAMPLE, _TmpMixin, commit_all, fiche, git, publish, write
 
@@ -118,6 +126,175 @@ class IncompleteLogTest(unittest.TestCase):
             self.assertEqual(log_async.call_count, 5)
         self.assertIn("host gate: canon sync incomplete: canon team",
                       log_async.call_args.args[0])
+
+
+
+MISMATCH = "canon team at /c: snapshot mismatch: local signature a, shared signature b"
+NOW = 2_000_000.0
+
+
+class _Events:
+    """The event log, in memory (newest first, as `recent_type`)."""
+
+    def __init__(self, rows=()):
+        self.rows = list(rows)
+
+    def record(self, type, object, project, data):
+        self.rows.insert(0, {"type": type, "object": object, "data": dict(data),
+                             "ts": self.now})
+        return len(self.rows)
+
+    def recent_type(self, type, days, limit, object=None):
+        return [r for r in self.rows if r["type"] == type
+                and (object is None or r["object"] == object)][:limit]
+
+
+def _runner():
+    return types.SimpleNamespace(host="mac", cfg=types.SimpleNamespace(runner="r1"))
+
+
+class EpisodePublicationTest(unittest.TestCase):
+    """The runner publishes the episode: opened, renewed, resolved."""
+
+    def setUp(self):
+        self.log = _Events()
+        self.db = object()
+        patch = mock.patch.object(storage, "of",
+                                  return_value=types.SimpleNamespace(events=self.log))
+        patch.start()
+        self.addCleanup(patch.stop)
+        quiet = mock.patch.object(runner_mod, "log_async")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def call(self, runner, why, now):
+        self.log.now = now
+        runner_mod.Runner._canon_incomplete(runner, "team", why, db=self.db, now=now)
+
+    def states(self):
+        return [(r["data"]["state"], r["data"]["kind"], r["data"]["since"])
+                for r in reversed(self.log.rows)]
+
+    def test_open_once_renewed_then_resolved(self):
+        runner = _runner()
+        for i in range(5):                      # every 30 s: one record
+            self.call(runner, MISMATCH, NOW + 30 * i)
+        self.assertEqual(self.states(), [("open", "snapshot-mismatch", NOW)])
+        self.call(runner, MISMATCH, NOW + hca.RENEW_S + 1)
+        self.assertEqual(len(self.log.rows), 2)
+        self.call(runner, None, NOW + hca.RENEW_S + 31)
+        self.assertEqual(self.states()[-1], ("resolved", "snapshot-mismatch", NOW))
+        self.assertEqual(self.log.rows[0]["object"], hca.object_key("mac", "team", "r1"))
+        self.assertEqual(hca.open_divergences(self.log.rows, NOW + hca.RENEW_S + 60), [])
+
+    def test_a_restarted_runner_keeps_the_episode_start(self):
+        self.call(_runner(), MISMATCH, NOW)
+        self.call(_runner(), MISMATCH, NOW + 600)  # a new process, same episode
+        self.assertEqual([s[2] for s in self.states()], [NOW, NOW])
+
+    def test_a_runner_restarted_after_the_divergence_closes_it(self):
+        self.call(_runner(), MISMATCH, NOW)
+        restarted = _runner()
+        self.call(restarted, None, NOW + 600)
+        self.assertEqual(self.states()[-1][0], "resolved")
+        self.call(restarted, None, NOW + 630)   # checked once per process
+        self.assertEqual(len(self.log.rows), 2)
+
+    def test_a_refused_record_is_retried_and_never_raises(self):
+        runner = _runner()
+        with mock.patch.object(self.log, "record", side_effect=RuntimeError("denied")):
+            self.call(runner, MISMATCH, NOW)
+        self.assertEqual(self.log.rows, [])
+        self.call(runner, MISMATCH, NOW + 30)
+        self.assertEqual(self.states(), [("open", "snapshot-mismatch", NOW)])
+
+
+def _agent(**extra):
+    return dict(dict(name="tpk-dev", host="mac", canon="", mode="execute", status="idle",
+                     lease_expires_ts=NOW - 60, last_turn_ts=NOW - 600), **extra)
+
+
+def _episode(**extra):
+    data = dict(host="mac", canon="team", runner="r1", state="open",
+                kind="snapshot-mismatch", since=NOW - hca.DEFAULT_GRACE_S - 60,
+                detail=MISMATCH)
+    data.update(extra)
+    return data
+
+
+class DivergedAlertTest(unittest.TestCase):
+    def alerts(self, episodes, agents=None, readings=None, states=()):
+        return hca.project(
+            list(states), {"mac": {"sampled_ts": NOW - 30}} if readings is None else readings,
+            [_agent()] if agents is None else agents, NOW,
+            responsibles={"mac": "human:ellie"}, divergences=episodes)
+
+    def test_a_lasting_divergence_alerts_while_leases_are_held(self):
+        alert, = self.alerts([_episode()])
+        self.assertEqual((alert["type"], alert["host"], alert["canon"], alert["reason"]),
+                         ("host_canon_diverged", "mac", "team", "snapshot-mismatch"))
+        self.assertEqual(alert["responsible"], "human:ellie")
+        self.assertIn("snapshot mismatch", alert["detail"])
+        self.assertIn("host_canon_diverged", exploitation.ALERT_TYPES)
+        self.assertIn("host_canon_diverged", notify.TYPE_LABELS)
+
+    def test_nothing_before_the_grace_or_without_fresh_reading(self):
+        self.assertEqual(self.alerts([_episode(since=NOW - 60)]), [])
+        self.assertEqual(self.alerts([_episode()], readings={}), [])
+        self.assertEqual(self.alerts([_episode()], agents=[]), [])
+
+    def test_one_alert_per_canon_over_runners_oldest_start(self):
+        alert, = self.alerts([_episode(), _episode(runner="r2", since=NOW - 9000)])
+        self.assertEqual(alert["since"], NOW - 9000)
+
+    def test_replaces_the_closed_gate_and_yields_to_a_refused_canon(self):
+        closed = [_agent(lease_expires_ts=NOW - 2 * 86400, last_turn_ts=None)]
+        alert, = self.alerts([_episode()], agents=closed)
+        self.assertEqual(alert["type"], "host_canon_diverged")
+        refused = dict(host="mac", canon="", status="invalid", diagnostic="x",
+                       status_since_ts=NOW - 2 * hca.DEFAULT_GRACE_S)
+        alert, = self.alerts([_episode()], states=[refused])
+        self.assertEqual(alert["type"], "host_canon_invalid")
+
+    def test_key_holds_while_the_episode_lasts(self):
+        first, = self.alerts([_episode(detail="local a")])
+        later, = hca.project([], {"mac": {"sampled_ts": NOW + 3570}}, [_agent()], NOW + 3600,
+                             responsibles={"mac": "human:ellie"},
+                             divergences=[_episode(detail="local c")])
+        self.assertEqual(exploitation.alert_key(first), exploitation.alert_key(later))
+        other, = self.alerts([_episode(kind="shared-sync-too-old")])
+        self.assertNotEqual(exploitation.alert_key(first), exploitation.alert_key(other))
+
+    def test_latest_state_wins_and_stale_is_ignored(self):
+        rows = [{"object": "o", "ts": NOW, "data": _episode(state="resolved")},
+                {"object": "o", "ts": NOW - 60, "data": _episode()}]
+        self.assertEqual(hca.open_divergences(rows, NOW), [])
+        stale = [{"object": "o", "ts": NOW - hca.STALE_S - 1, "data": _episode()}]
+        self.assertEqual(hca.open_divergences(stale, NOW), [])
+        self.assertEqual(len(hca.open_divergences(rows[1:], NOW)), 1)
+
+
+class DivergedDbTest(PgTestCase):
+    def test_runner_record_reaches_the_pass(self):
+        import time
+        runner = types.SimpleNamespace(host="mac-9816", cfg=types.SimpleNamespace(
+            runner="r-9816"))
+        now = time.time()
+        with mock.patch.object(runner_mod, "log_async"):
+            runner_mod.Runner._canon_incomplete(runner, "team", MISMATCH, db=self.db,
+                                                now=now - 3600)
+        listing = [_agent(host="mac-9816", lease_expires_ts=now - 60, last_turn_ts=now)]
+        readings = {"mac-9816": {"sampled_ts": now - 10}}
+        alerts = [a for a in hca.alerts(self.cfg, self.db, listing, now, canons=[],
+                                        readings=readings)
+                  if a["host"] == "mac-9816"]
+        alert, = alerts
+        self.assertEqual(alert["type"], "host_canon_diverged")
+        with mock.patch.object(runner_mod, "log_async"):
+            runner_mod.Runner._canon_incomplete(runner, "team", None, db=self.db, now=now)
+        self.assertEqual([a for a in hca.alerts(self.cfg, self.db, listing, now, canons=[],
+                                                readings=readings)
+                          if a["host"] == "mac-9816"], [])
 
 
 if __name__ == "__main__":
