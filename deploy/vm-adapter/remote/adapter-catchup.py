@@ -1,0 +1,613 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#9837: root catch-up of the VM adapter runtime from a staging release.
+
+Every staging deploys a commit to the agent VMs, but the root copy of the VM
+adapter (``/opt/ameesh-vm-adapter``) used to follow only through a manual
+office gesture.  This helper is that gesture, bounded and idempotent: the
+staging sequence calls it over its existing root SSH channel once per host,
+only for a stale copy and only when the deployed commit is a release tag.
+The helper verifies the release itself against the protected forge, refuses
+any downgrade, installs the runtime, the fixed root files and the target venv,
+and publishes a health receipt.
+
+Install this file root:root 0755 as
+``/usr/local/sbin/ameesh-vm-adapter-catchup``.  It takes exactly two
+arguments::
+
+    ameesh-vm-adapter-catchup vX.Y.Z <full-deployed-commit>
+
+The caller's environment, stdin, current directory, checkout and paths are
+never used.  The tag must resolve to the given full commit, and that commit
+must be an ancestor of the forge's ``main``, carry the release engine marker,
+match ``[project] version`` and have its release notes.  These are the same
+anchors as the office R3 reinstall (``adapter-reinstall.py``); unlike R3 this
+helper is not a sudo rule and has no expiry: its one-time pose is the bureau's
+root gesture, and removing the file revokes it.
+
+What it does, in order, under a non-blocking lock:
+
+1. reads the version of the live ``venv`` symlink and refuses a lower release;
+2. fetches the tag and ``main`` into a private root-owned bare repository
+   under ``/opt/ameesh-vm-adapter`` and checks the anchor above;
+3. extracts ``src-<sha12>`` and builds ``venv-<sha12>`` (isolated pip, binary
+   wheels only), or reuses an existing pair only after proving it belongs to
+   this tag/commit;
+4. replaces each of the three fixed root files atomically (``checks/health.py``,
+   ``checks/venv-processus.py``, ``remote/vm-remote.py``), then switches the
+   ``venv`` symlink (``venv-previous`` keeps the old target);
+5. starts the unprivileged ``ameesh-vm-health.service`` user unit once as
+   ``ameesh`` and reads the fresh ``ameesh-vm-health/1`` receipt, requiring
+   the deployed version and commit and green verdicts;
+6. writes ``/opt/ameesh-vm-adapter/catchup.json`` and prints one bounded JSON
+   line on stdout.
+
+It never starts the adapter worker, never touches enrollment, secrets,
+sudoers or system units, never deletes an existing versioned tree and never
+chooses a release other than the one the staging attests.  Exit status is 0
+for an installed, healthy release; 3 when the copied files are installed but
+the health receipt is absent or stale (not a negative); 1 when refused or
+when a fresh health receipt is red.  The staging treats every non-zero as a
+non-conclusive observation, never as a host failure (canon §3).
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.parse import unquote, urlsplit
+
+BASE = Path('/opt/ameesh-vm-adapter')
+SELF = Path('/usr/local/sbin/ameesh-vm-adapter-catchup')
+RECEIPT = BASE / 'catchup.json'
+LOCK = BASE / '.catchup.lock'
+ORIGIN = 'https://github.com/manaty/ameesh.git'
+
+#: The fixed root copies the staging compares (same list as controles-vm.py).
+FICHIERS = (
+    ('checks/health.py', 'deploy/vm-adapter/remote/checks/health.py'),
+    ('checks/venv-processus.py', 'deploy/mise-a-jour/venv-processus.py'),
+    ('remote/vm-remote.py', 'deploy/vm-adapter/remote/vm-remote.py'),
+)
+#: The unprivileged receipt producer installed by the bureau with the file.
+HEALTH_CARD = Path('/etc/ameesh-vm-adapter/health-producer.json')
+HEALTH_UNIT = 'ameesh-vm-health.service'
+HEALTH_WAIT_S = 75
+BOOT = Path('/proc/sys/kernel/random/boot_id')
+#: A release tag is vX.Y.Z, without leading zeroes (same grammar as R3).
+TAG = re.compile(r'v(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)\Z')
+SHA = re.compile(r'[0-9a-f]{40}\Z')
+HEALTH_SCHEMA = 'ameesh-vm-health/1'
+SCHEMA = 'ameesh-vm-adapter-catchup/1'
+#: The three children of ``/opt/ameesh-vm-adapter`` the helper writes; a
+#: versioned directory is named after the first twelve hex digits.
+COURT = 12
+MAX_JSON = 1024 * 1024
+MAX_ARCHIVE = 256 * 1024 * 1024
+MAX_RECEIPT = 65536
+#: A minimal, fixed child environment: no inherited credential or proxy.
+ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root',
+       'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+       'GIT_TERMINAL_PROMPT': '0', 'GIT_ATTR_NOSYSTEM': '1',
+       'PYTHONDONTWRITEBYTECODE': '1'}
+
+
+class Refused(ValueError):
+    """A bounded refusal; its text is safe to print."""
+
+
+def trusted(path, *, directory=False):
+    """All components must be real root-owned, non-writable-by-agent paths."""
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise Refused('absolute installed path required')
+    for parent in reversed(path.parents):
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022):
+            raise Refused('unsafe installed parent')
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not expected(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+            or (not directory and info.st_nlink != 1)):
+        raise Refused('unsafe installed path')
+    return path
+
+
+def read_file(path, limit=MAX_JSON):
+    """Read one trusted root-owned regular file, never through a symlink."""
+    trusted(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022 or info.st_nlink != 1
+                or info.st_size > limit):
+            raise Refused('unsafe installed file')
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise Refused('installed file too large')
+        return data
+
+
+def request(args):
+    """Exactly one release tag and the full commit the staging attested."""
+    if len(args) != 2:
+        raise Refused('one release tag and one full commit required')
+    tag, commit = args
+    commit = commit.lower()
+    if len(tag) > 64 or not TAG.fullmatch(tag):
+        raise Refused('release tag vX.Y.Z required')
+    if len(commit) != 40 or not SHA.fullmatch(commit):
+        raise Refused('full deployed commit required')
+    return tag, commit
+
+
+def run(argv, *, cwd=BASE, stdout=subprocess.PIPE, timeout=600):
+    """Run a fixed argv with a scrubbed environment; child stderr stays hidden."""
+    result = subprocess.run([str(a) for a in argv], cwd=cwd, env=ENV,
+                            stdin=subprocess.DEVNULL, stdout=stdout,
+                            stderr=subprocess.PIPE, timeout=timeout,
+                            check=False)
+    if result.returncode:
+        # Child stderr may carry package/network credentials: never echo it.
+        raise Refused('fixed command failed: ' + Path(str(argv[0])).name)
+    return result.stdout
+
+
+def fetch(tag, expected, work):
+    """Fetch the release tag and protected main; return (commit, git argv)."""
+    repo = work / 'repository.git'
+    run(['/usr/bin/git', '-c', 'init.templateDir=', 'init', '--bare', repo],
+        cwd=work)
+    git = ['/usr/bin/git', '--git-dir=' + str(repo),
+           '-c', 'core.hooksPath=/dev/null']
+    run(git + ['fetch', '--no-tags', ORIGIN,
+               'refs/tags/' + tag + ':refs/tags/' + tag,
+               'refs/heads/main:refs/remotes/origin/main'], cwd=work)
+    sha = run(git + ['rev-parse', '--verify', 'refs/tags/' + tag + '^{commit}'],
+              cwd=work).decode().strip().lower()
+    if not SHA.fullmatch(sha):
+        raise Refused('full release commit required')
+    if sha != expected:
+        # A moved or ambiguous tag never installs content the staging did not
+        # attest; the staging passed the commit it deployed.
+        raise Refused('tag resolves to another commit than the staging')
+    run(git + ['merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main'],
+        cwd=work)
+    message = run(git + ['show', '-s', '--format=%B', sha], cwd=work).decode()
+    version = tag[1:]
+    if ('ameesh-release: ' + version) not in message.splitlines():
+        raise Refused('tag is not a release engine commit')
+    metadata = run(git + ['show', sha + ':pyproject.toml'], cwd=work).decode()
+    project = re.search(r'(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)', metadata)
+    if not project or not re.search(
+            r'^version\s*=\s*"' + re.escape(version) + r'"\s*$',
+            project[1], re.MULTILINE):
+        raise Refused('package version differs from release tag')
+    run(git + ['cat-file', '-e', sha + ':docs/versions/' + version + '.md'],
+        cwd=work)
+    return sha, git
+
+
+def unpack(archive, destination):
+    """Extract Git regular files only: no links, devices, traversal or modes."""
+    with tarfile.open(archive, 'r:') as stream:
+        members = []
+        total = 0
+        for item in stream:
+            members.append(item)
+            path = PurePosixPath(item.name)
+            total += item.size
+            if (not path.parts or path.is_absolute() or '..' in path.parts
+                    or not (item.isdir() or item.isfile())
+                    or total > MAX_ARCHIVE or len(members) > 50000):
+                raise Refused('unsafe release archive')
+        for item in members:
+            target = destination / item.name
+            if item.isdir():
+                target.mkdir(mode=0o755, parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                # Exclusive create also rejects duplicate archive entries.
+                with stream.extractfile(item) as source, target.open('xb') as out:
+                    shutil.copyfileobj(source, out)
+                target.chmod(0o755 if item.mode & 0o111 else 0o644)
+
+
+def extract(sha, git, source, work):
+    archive = work / 'source.tar'
+    with archive.open('xb') as stream:
+        run(git + ['archive', '--format=tar', sha], cwd=work, stdout=stream)
+    if archive.stat().st_size > MAX_ARCHIVE:
+        raise Refused('release archive too large')
+    unpack(archive, source)
+
+
+def build(source, venv):
+    """Build the target venv at a distance, binary wheels only, then prove it."""
+    run(['/usr/bin/python3', '-I', '-m', 'venv', venv])
+    run([venv / 'bin/python', '-I', '-m', 'pip', '--isolated',
+         '--disable-pip-version-check', '--no-cache-dir', 'install',
+         '--only-binary=:all:', '--index-url', 'https://pypi.org/simple',
+         source])
+    run([venv / 'bin/python', '-I', '-c', 'import ameesh.vm_adapter'])
+    for folder, dirs, files in os.walk(venv):
+        Path(folder).chmod(0o755)
+        for name in files:
+            path = Path(folder) / name
+            if not path.is_symlink():
+                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+
+
+def metadata(venv):
+    """(version, source url) of the one installed ameesh distribution."""
+    candidates = list(
+        venv.glob('lib/python3.*/site-packages/ameesh-*.dist-info/METADATA'))
+    if len(candidates) != 1:
+        raise Refused('one installed ameesh METADATA required')
+    headers = []
+    for line in read_file(candidates[0]).decode('utf-8').splitlines():
+        if not line:
+            break
+        headers.append(line)
+    versions = [line[len('Version: '):] for line in headers
+                if line.lower().startswith('version:')]
+    if len(versions) != 1 or not TAG.fullmatch('v' + versions[0]):
+        raise Refused('one installed package version X.Y.Z required')
+    urls = list(
+        venv.glob('lib/python3.*/site-packages/ameesh-*.dist-info/direct_url.json'))
+    if len(urls) != 1:
+        raise Refused('one installed source identity required')
+    try:
+        url = json.loads(read_file(urls[0]).decode('utf-8')).get('url')
+    except (ValueError, AttributeError):
+        raise Refused('installed source identity unreadable') from None
+    if not isinstance(url, str):
+        raise Refused('installed source identity unreadable')
+    return versions[0], url
+
+
+def previous_venv():
+    """The live versioned symlink; never a real directory or an outside path."""
+    link = BASE / 'venv'
+    if not link.is_symlink():
+        raise Refused('existing venv must be a versioned symlink')
+    target = link.resolve(strict=True)
+    if (target.parent != BASE
+            or not re.fullmatch(r'venv-[0-9a-f]{%d}' % COURT, target.name)):
+        raise Refused('existing venv outside enrolled installation')
+    trusted(target, directory=True)
+    return target
+
+
+def no_downgrade(tag, previous):
+    """Compare numerically with the version of the live target; fail closed."""
+    version, _ = metadata(previous)
+    installed = tuple(map(int, version.split('.')))
+    requested = tuple(map(int, tag[1:].split('.')))
+    if requested < installed:
+        raise Refused('release downgrade refused')
+    return version
+
+
+def point(link, target, work):
+    """Atomically point a versioned symlink; fsync the parent directory."""
+    temporary = work / link.name
+    temporary.symlink_to(target.name)
+    os.replace(temporary, link)
+    fd = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _parent(directory):
+    path = BASE if directory == BASE else BASE / directory.name
+    if not path.exists():
+        path.mkdir(mode=0o755)
+    trusted(path, directory=True)
+    return path
+
+
+def _atomic_file(destination, data, *, mode=0o644):
+    """Replace one fixed root copy atomically; never follow a symlink target."""
+    parent = _parent(destination.parent)
+    if destination.exists():
+        trusted(destination)
+    fd, temporary = tempfile.mkstemp(prefix='.catchup-', dir=str(parent))
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def install_files(source):
+    """Install the three fixed root copies from the verified source tree."""
+    out = {}
+    for relative, _ in FICHIERS:
+        origin = source / relative
+        trusted(origin)
+        data = read_file(origin)
+        _atomic_file(BASE / relative, data)
+        out[relative] = hashlib.sha256(data).hexdigest()
+    return out
+
+
+def health_policy():
+    """Receipt path and live venv expected by the unprivileged producer."""
+    try:
+        card = json.loads(read_file(HEALTH_CARD, MAX_RECEIPT).decode('utf-8'))
+    except (ValueError, UnicodeDecodeError):
+        raise Refused('health producer card unreadable') from None
+    if not isinstance(card, dict):
+        raise Refused('health producer card unreadable')
+    receipt, venv = card.get('receipt'), card.get('venv')
+    for value in (receipt, venv):
+        if (not isinstance(value, str) or not Path(value).is_absolute()
+                or '..' in Path(value).parts):
+            raise Refused('health producer card unreadable')
+    current = Path(venv).parent / 'venv-courant'
+    live = (current if current.is_symlink() else Path(venv)).resolve(strict=True)
+    return Path(receipt), live
+
+
+def start_health():
+    """Start the unprivileged health producer once; its unit is a one-shot."""
+    try:
+        uid = pwd.getpwnam('ameesh').pw_uid
+    except KeyError:
+        raise Refused('health producer account absent') from None
+    env = dict(ENV)
+    env.update(HOME='/home/ameesh', XDG_RUNTIME_DIR='/run/user/%d' % uid,
+               DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/%d/bus' % uid)
+    try:
+        result = subprocess.run(
+            ['/usr/sbin/runuser', '-u', 'ameesh', '--', '/usr/bin/env',
+             'HOME=/home/ameesh', 'XDG_RUNTIME_DIR=/run/user/%d' % uid,
+             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus' % uid,
+             '/usr/bin/systemctl', '--user', 'start', HEALTH_UNIT],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=70, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def read_health(path, uid):
+    """Read the fresh receipt without following a link or reading a stranger."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                or stat.S_IMODE(info.st_mode) != 0o640 or info.st_nlink != 1
+                or info.st_size > MAX_RECEIPT):
+            return None
+        try:
+            return json.loads(stream.read(MAX_RECEIPT + 1))
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+
+def health_verdict(receipt, *, started, sha, version, live):
+    """Classify a receipt: ok, red, or stale/foreign (never a guess)."""
+    if not isinstance(receipt, dict):
+        return {'verdict': 'absent'}
+    stamp = receipt.get('timestamp')
+    if type(stamp) not in (float, int) or stamp < started:
+        return {'verdict': 'stale'}
+    try:
+        boot = BOOT.read_text().strip()
+    except OSError:
+        return {'verdict': 'absent'}
+    common = {'timestamp': stamp, 'sha': receipt.get('sha'),
+              'version': receipt.get('version'), 'verdict': 'red'}
+    if (receipt.get('schema') != HEALTH_SCHEMA
+            or receipt.get('boot_id') != boot
+            or receipt.get('mode') != 'execute'
+            or not isinstance(receipt.get('pids'), list)
+            or not receipt.get('pids')
+            or any(type(pid) is not int or pid <= 0
+                   for pid in receipt.get('pids'))):
+        return common
+    recorded = receipt.get('sha')
+    if (not isinstance(recorded, str)
+            or not re.fullmatch(r'[0-9a-f]{7,40}', recorded)
+            or not sha.startswith(recorded)
+            or receipt.get('version') != version
+            or receipt.get('venv') != str(live)):
+        return common
+    if receipt.get('version_mode') is not True or receipt.get('doctor') is not True:
+        reason = receipt.get('reason')
+        common['reason'] = (reason if isinstance(reason, str)
+                            and re.fullmatch(r'[a-z-]+:[A-Za-z]+', reason)
+                            else 'red')
+        return common
+    common['verdict'] = 'ok'
+    return common
+
+
+def wait_health(path, *, uid, started, sha, version, live):
+    """Wait at most HEALTH_WAIT_S for the expected fresh receipt."""
+    deadline = time.monotonic() + HEALTH_WAIT_S
+    while True:
+        receipt = read_health(path, uid)
+        state = health_verdict(receipt, started=started, sha=sha,
+                               version=version, live=live)
+        if state['verdict'] in ('ok', 'red'):
+            return state
+        if time.monotonic() >= deadline:
+            return state
+        time.sleep(2)
+
+
+def health_stage(*, started, sha, version):
+    """Start the producer once and read its fresh receipt; never raise out."""
+    try:
+        path, live = health_policy()
+        uid = pwd.getpwnam('ameesh').pw_uid
+        started_ok = start_health()
+        return wait_health(path, uid=uid, started=started, sha=sha,
+                           version=version, live=live), started_ok
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+        return {'verdict': 'absent', 'reason': 'health producer unavailable'}, False
+
+
+def write_receipt(value):
+    """Publish the root-owned catch-up receipt atomically (no secret)."""
+    data = (json.dumps(value, ensure_ascii=False, sort_keys=True) + '\n').encode()
+    _atomic_file(RECEIPT, data)
+
+
+def same_source(url, source):
+    """A direct_url identity is this exact local source tree, nothing else."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (parts.scheme == 'file' and parts.netloc in ('', 'localhost')
+            and parts.query == '' and parts.fragment == ''
+            and Path(unquote(parts.path)) == source)
+
+
+def existing(source, venv, *, version, sha):
+    """True when an existing src/venv pair proves this tag and commit."""
+    if (source.name != 'src-' + sha[:COURT]
+            or venv.name != 'venv-' + sha[:COURT]
+            or not (source.is_dir() and venv.is_dir())):
+        raise Refused('versioned destination incomplete; root inspection required')
+    trusted(source, directory=True)
+    trusted(venv, directory=True)
+    found, url = metadata(venv)
+    if found != version or not same_source(url, source):
+        raise Refused('versioned destination differs from the release')
+    if not (venv / 'bin/python').is_file():
+        raise Refused('versioned destination without interpreter')
+    return True
+
+
+def catchup(tag, sha):
+    """Install one verified release and publish the bounded result."""
+    trusted(BASE, directory=True)
+    fd = os.open(LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                 0o600)
+    try:
+        trusted(LOCK)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = previous_venv()
+        installed_version = no_downgrade(tag, previous)
+        version = tag[1:]
+        with tempfile.TemporaryDirectory(prefix='.catchup-', dir=BASE) as directory:
+            work = Path(directory)
+            resolved, git = fetch(tag, sha, work)
+            source = BASE / ('src-' + resolved[:COURT])
+            venv = BASE / ('venv-' + resolved[:COURT])
+            created = False
+            switched = False
+            try:
+                if venv.exists() and not source.exists():
+                    # The interpreter tree embeds its source path; a missing
+                    # source is not reusable, and may still be the rollback
+                    # target.  Root inspection, never an automatic deletion.
+                    raise Refused('versioned venv without source; root inspection required')
+                if source.exists() and not venv.exists():
+                    # A source tree alone is a build interrupted before the
+                    # venv existed: it cannot be any live or previous target.
+                    trusted(source, directory=True)
+                    shutil.rmtree(source)
+                if source.exists() and venv.exists():
+                    existing(source, venv, version=version, sha=resolved)
+                else:
+                    source.mkdir(mode=0o755)
+                    created = True
+                    extract(resolved, git, source, work)
+                    build(source, venv)
+                    found, url = metadata(venv)
+                    if found != version or not same_source(url, source):
+                        raise Refused('built venv differs from the release')
+                files = install_files(source)
+                if previous_venv() != previous:
+                    raise Refused('current venv changed during installation')
+                if venv.resolve() != previous:
+                    point(BASE / 'venv-previous', previous, work)
+                    point(BASE / 'venv', venv, work)
+                    switched = True
+                started = time.time()
+                state, started_ok = health_stage(started=started, sha=resolved,
+                                                 version=version)
+                verdict = {'ok': 'ok',
+                           'red': 'sante-ko'}.get(state['verdict'],
+                                                 'sante-non-concluante')
+                receipt = {'schema': SCHEMA, 'verdict': verdict, 'tag': tag,
+                           'sha': resolved, 'version': version,
+                           'previous': installed_version,
+                           'venv': venv.name, 'files': files,
+                           'health': state, 'health_started': started_ok,
+                           'already': not created and not switched}
+                try:
+                    write_receipt(receipt)
+                except (OSError, Refused):
+                    receipt['receipt'] = 'illisible'
+                print(json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+                      flush=True)
+                return {'ok': 0, 'sante-non-concluante': 3}.get(verdict, 1)
+            except BaseException:
+                if created and not switched and (BASE / 'venv').resolve() != venv:
+                    shutil.rmtree(source, ignore_errors=True)
+                    shutil.rmtree(venv, ignore_errors=True)
+                raise
+    finally:
+        os.close(fd)
+
+
+def main(args=None):
+    try:
+        tag, sha = request(sys.argv[1:] if args is None else args)
+        if os.getuid() != 0 or os.geteuid() != 0:
+            raise Refused('root required')
+        trusted(SELF)
+        os.umask(0o022)
+        os.chdir('/')
+        return catchup(tag, sha)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        # No child stderr, secret, path or stack trace is echoed.
+        detail = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+        print(json.dumps({'schema': SCHEMA, 'verdict': 'refus',
+                          'detail': detail[:300]}, ensure_ascii=False,
+                         sort_keys=True), flush=True)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -214,6 +214,8 @@ NOTIF_BUREAU=${NOTIF_BUREAU:-bureau}
 CONTROLES_VM_RETARD=()
 CONTROLES_VM_DETAILS=()
 CONTROLES_VM_LOTS=()
+CONTROLES_VM_SANTE=()
+CONTROLES_VM_SANTE_DETAILS=()
 LOTS_VERIF=${LOTS_VERIF:-}
 RAPPORTEURS_VERIF=${RAPPORTEURS_VERIF:-}
 #: ordre canonique du staging : VM d'abord, poste en dernier
@@ -1709,6 +1711,62 @@ controles_vm_hote() {  # nom -> rapport JSON, code 0 (ok/absent) | 1 (retard) | 
     --hote "$nom" --adapter "$CONTROLES_VM_DIR" --lecture -
 }
 
+# #9837 : le staging est le moment qui possede a la fois le commit deploye et
+# l'acces root a la VM. Une etiquette de release unique sur ce commit autorise
+# le helper root a rattraper /opt/ameesh-vm-adapter ; sans etiquette, aucun
+# contenu non atteste n'est installe (le retard reste un fait, pas une panne).
+etiquette_release() {  # sha -> vX.Y.Z, code 1 si aucune ou plusieurs
+  local sha=$1 tag obj peeled tags=""
+  while IFS=' ' read -r tag obj peeled; do
+    [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
+    if [ "$obj" = "$sha" ] || [ "$peeled" = "$sha" ]; then
+      tags+="$tag"$'\n'
+    fi
+  done < <(git -C "$DEPOT" for-each-ref \
+      --format='%(refname:strip=2) %(objectname) %(*objectname)' refs/tags \
+      2>/dev/null || true)
+  tags=${tags%$'\n'}
+  [ -n "$tags" ] || return 1
+  [ "$(printf '%s\n' "$tags" | wc -l)" -eq 1 ] || return 1
+  printf '%s\n' "$tags"
+}
+
+# Le helper verifie lui-meme l'etiquette contre la forge, refuse toute
+# descente de version et publie un recu ; ici, seul son rapport borne est lu.
+rattrapage_vm() {  # nom tag sha -> rapport JSON normalise
+  local nom=$1 tag=$2 sha=$3 sortie rc=0
+  if ! [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+     || ! [[ $sha =~ ^[0-9a-f]{40}$ ]]; then
+    printf '{"schema": "ameesh-vm-adapter-catchup/1", "verdict": "non-concluant", "detail": "parametres de rattrapage invalides"}\n'
+    return 0
+  fi
+  sortie=$(ssh_lire "${CIBLE[$nom]}" \
+    "/usr/local/sbin/ameesh-vm-adapter-catchup $tag $sha" 2>/dev/null) || rc=$?
+  printf '%s' "$sortie" | python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+verdict = data.get("verdict")
+if verdict not in ("ok", "sante-non-concluante", "sante-ko", "refus"):
+    verdict = "non-concluant"
+    if rc == 127:
+        detail = "helper de rattrapage absent (code 127)"
+    else:
+        detail = "rapport de rattrapage illisible (code %s)" % rc
+    data = {"verdict": verdict, "detail": detail}
+else:
+    detail = data.get("detail")
+    data["detail"] = detail[:300] if isinstance(detail, str) else verdict
+data["schema"] = "ameesh-vm-adapter-catchup/1"
+print(json.dumps(data, ensure_ascii=False, sort_keys=True))
+' "$rc"
+}
+
 # --- sequence par hote ----------------------------------------------------
 for nom in "${HOTES[@]}"; do
   installe=$(sha_installe "$nom" || true)
@@ -1739,44 +1797,6 @@ for nom in "${HOTES[@]}"; do
     fi
     trace "$nom" installer ok "installe ${SHA_TRAVE} (precedent ${PRECEDENT:-inconnu})"
   fi
-  # #9623 : le commit est installe ; comparer les copies root de l'adaptateur
-  # VM au depot deploye. La trace precede les etapes d'activation pour que le
-  # dernier etat de l'hote reste `sante` (staging_watch) ; le rapport complet
-  # reste lisible par actif.py dans le journal.
-  controles_json=""
-  controles_json=$(controles_vm_hote "$nom") || true
-  controles_verdict=""
-  controles_detail=""
-  controles_lots=""
-  IFS=$'\t' read -r controles_verdict controles_detail controles_lots < <(printf '%s' "$controles_json" | python3 -c '
-import json, sys
-try:
-    data = json.loads(sys.stdin.read() or "{}")
-except ValueError:
-    data = {}
-if not isinstance(data, dict):
-    data = {}
-print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
-                      data.get("detail") or "rapport illisible",
-                      ",".join(data.get("lots") or [])))
-' 2>/dev/null) || true
-  [ -n "$controles_verdict" ] || controles_verdict="non-concluant"
-  [ -n "$controles_detail" ] || controles_detail="rapport illisible"
-  trace "$nom" controles-vm "$controles_verdict" "$controles_detail" "$controles_json"
-  case "$controles_verdict" in
-    retard)
-      CONTROLES_VM_RETARD+=("$nom")
-      CONTROLES_VM_DETAILS+=("$controles_detail")
-      if [ -n "$controles_lots" ]; then
-        # Newline: `read` renvoie 1 a EOF sans fin de ligne, et `set -e`
-        # arreterait la sequence juste apres l'installation.
-        IFS=, read -r -a _lots_hote < <(printf '%s\n' "$controles_lots")
-        CONTROLES_VM_LOTS+=("${_lots_hote[@]}")
-      fi
-      echo "contrôles VM en retard sur $nom : $controles_detail" >&2 ;;
-    non-concluant)
-      echo "contrôles VM non concluants sur $nom : $controles_detail" >&2 ;;
-  esac
   if [ "$(mode_de "$nom")" = poste ]; then
     etape "$nom : role"
     debut_etape "$nom" role
@@ -1827,6 +1847,100 @@ print("%s%s" % (etat, ": " + raison if raison else ""))
       echo "canon de l'exécutant non avancé sur $nom : $canon_detail (non concluant, staging_canon_stale reste le témoin)" >&2
     fi
   fi
+  # #9837 / #9623 / #9794 : comparer les copies root et le venv cible de
+  # l'adaptateur VM au commit deploye, apres l'activation des runners et
+  # avant la sante. Une difference est un fait, pas une panne de l'hote. Sur
+  # une VM d'agents, un `retard` et une etiquette de release unique sur le
+  # commit declenchent le rattrapage root ; le helper re-verifie la forge et
+  # refuse toute descente de version. Le rapport final est la preuve tracee.
+  controles_json=""
+  controles_json=$(controles_vm_hote "$nom") || true
+  controles_verdict=""
+  controles_detail=""
+  controles_lots=""
+  IFS=$'\t' read -r controles_verdict controles_detail controles_lots < <(printf '%s' "$controles_json" | python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
+                      data.get("detail") or "rapport illisible",
+                      ",".join(data.get("lots") or [])))
+' 2>/dev/null) || true
+  [ -n "$controles_verdict" ] || controles_verdict="non-concluant"
+  [ -n "$controles_detail" ] || controles_detail="rapport illisible"
+  rattrapage_json=""
+  rattrapage_verdict=""
+  rattrapage_detail=""
+  if [ "$(mode_de "$nom")" = agents ] && [ "$controles_verdict" = retard ]; then
+    if tag_rattrapage=$(etiquette_release "$SHA"); then
+      rattrapage_json=$(rattrapage_vm "$nom" "$tag_rattrapage" "$SHA")
+      IFS=$'\t' read -r rattrapage_verdict rattrapage_detail < <(printf '%s' "$rattrapage_json" | python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+print("%s\t%s" % (data.get("verdict") or "non-concluant",
+                  data.get("detail") or "rapport illisible"))
+' 2>/dev/null) || true
+      [ -n "$rattrapage_verdict" ] || rattrapage_verdict="non-concluant"
+      [ -n "$rattrapage_detail" ] || rattrapage_detail="rapport illisible"
+      # Relire apres le geste root : seule cette lecture finale est tracee.
+      controles_json=$(controles_vm_hote "$nom") || true
+      IFS=$'\t' read -r controles_verdict controles_detail controles_lots < <(printf '%s' "$controles_json" | python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
+                      data.get("detail") or "rapport illisible",
+                      ",".join(data.get("lots") or [])))
+' 2>/dev/null) || true
+      [ -n "$controles_verdict" ] || controles_verdict="non-concluant"
+      [ -n "$controles_detail" ] || controles_detail="rapport illisible"
+    else
+      rattrapage_json='{"schema": "ameesh-vm-adapter-catchup/1", "verdict": "non-concluant", "detail": "aucune etiquette de release vX.Y.Z unique sur ce commit"}'
+      rattrapage_verdict="non-concluant"
+      rattrapage_detail="aucune etiquette de release vX.Y.Z unique sur ce commit"
+    fi
+    trace "$nom" adapter-rattrapage "$rattrapage_verdict" "$rattrapage_detail" "$rattrapage_json"
+  fi
+  trace "$nom" controles-vm "$controles_verdict" "$controles_detail" "$controles_json"
+  case "$controles_verdict" in
+    retard)
+      controles_detail_mail=$controles_detail
+      if [ -n "$rattrapage_detail" ]; then
+        controles_detail_mail+=" ; rattrapage root : $rattrapage_detail"
+      fi
+      CONTROLES_VM_RETARD+=("$nom")
+      CONTROLES_VM_DETAILS+=("$controles_detail_mail")
+      if [ -n "$controles_lots" ]; then
+        # Newline: `read` renvoie 1 a EOF sans fin de ligne, et `set -e`
+        # arreterait la sequence juste apres l'installation.
+        IFS=, read -r -a _lots_hote < <(printf '%s\n' "$controles_lots")
+        CONTROLES_VM_LOTS+=("${_lots_hote[@]}")
+      fi
+      echo "contrôles VM en retard sur $nom : $controles_detail_mail" >&2 ;;
+    non-concluant)
+      echo "contrôles VM non concluants sur $nom : $controles_detail" >&2 ;;
+    ok)
+      # Les fichiers sont a jour mais le recu de sante du rattrapage ne
+      # conclut pas : fait durable pour le bureau, jamais un `ko` d'hote.
+      if [ "$rattrapage_verdict" = sante-ko ] \
+         || [ "$rattrapage_verdict" = sante-non-concluante ]; then
+        CONTROLES_VM_SANTE+=("$nom")
+        CONTROLES_VM_SANTE_DETAILS+=("$rattrapage_detail")
+      fi ;;
+  esac
   etape "$nom : controler"
   debut_etape "$nom" controler
   exec_hote "$nom" controler || echec_hote "$nom" controler "controles en echec"
@@ -1849,21 +1963,45 @@ done
 # l'hote. La demande part au bureau (seul detenteur du geste root), une seule
 # fois pour un meme couple commit + etat des fichiers : la cle d'idempotence
 # ne porte ni l'heure ni le journal, sinon chaque staging la renverrait.
-if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ]; then
-  controles_texte="Contrôles VM en retard au commit $SHA_TRAVE :"
-  for i in "${!CONTROLES_VM_RETARD[@]}"; do
-    controles_texte+=$'\n'"- ${CONTROLES_VM_RETARD[$i]} : ${CONTROLES_VM_DETAILS[$i]}"
-  done
-  controles_texte+=$'\n'"Tant que la copie root est en retard, aucun lot touchant ces fichiers n'est actif (canon §5)."
-  if [ "${#CONTROLES_VM_LOTS[@]}" -gt 0 ]; then
-    controles_lots_texte=$(printf '%s\n' "${CONTROLES_VM_LOTS[@]}" \
-      | sort -u | tr '\n' ' ')
-    controles_texte+=$'\n'"Lots dont le correctif reste inactif tant que la copie root n'est pas reposee (ne pas les declarer faits) : ${controles_lots_texte% }."
+if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ] \
+   || [ "${#CONTROLES_VM_SANTE[@]}" -gt 0 ]; then
+  controles_texte=""
+  if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ]; then
+    controles_texte="Contrôles VM en retard au commit $SHA_TRAVE :"
+    for i in "${!CONTROLES_VM_RETARD[@]}"; do
+      controles_texte+=$'\n'"- ${CONTROLES_VM_RETARD[$i]} : ${CONTROLES_VM_DETAILS[$i]}"
+    done
+    controles_texte+=$'\n'"Tant que la copie root est en retard, aucun lot touchant ces fichiers n'est actif (canon §5)."
+    if [ "${#CONTROLES_VM_LOTS[@]}" -gt 0 ]; then
+      controles_lots_texte=$(printf '%s\n' "${CONTROLES_VM_LOTS[@]}" \
+        | sort -u | tr '\n' ' ')
+      controles_texte+=$'\n'"Lots dont le correctif reste inactif tant que la copie root n'est pas reposee (ne pas les declarer faits) : ${controles_lots_texte% }."
+    fi
+    controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh) et le venv adaptateur cible (/opt/ameesh-vm-adapter/venv -> venv-<sha12>, etape 2 du README vm-adapter), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
+    controles_texte+=$'\n\n'"Rattrapage automatique : poser une fois l'outil deploy/vm-adapter/remote/adapter-catchup.py en /usr/local/sbin/ameesh-vm-adapter-catchup, root:root 0755 (README vm-adapter) ; il vérifie l'étiquette de release et refuse toute descente de version. Le staging suivant rattrape alors seul."
   fi
-  controles_texte+=$'\n\n'"Geste root attendu (bureau) : reposer les fichiers /opt/ameesh-vm-adapter/checks et /opt/ameesh-vm-adapter/remote depuis ce commit (dossier du bureau, pose-AG1-vm-operator.sh) et le venv adaptateur cible (/opt/ameesh-vm-adapter/venv -> venv-<sha12>, etape 2 du README vm-adapter), puis vérifier que le reçu de santé repart (systemctl --user status ameesh-vm-health.service). Preuve : journal $JOURNAL ; l'attestation staging porte le verdict et les lots."
-  controles_cle=$(printf '%s\n' "$SHA" "${CONTROLES_VM_DETAILS[@]}" | sha256sum | cut -d' ' -f1)
-  notifier_a "$NOTIF_BUREAU" "staging : contrôles VM en retard ($SHA_TRAVE)" "$controles_texte" "controles-vm-$controles_cle"
-  echo "contrôles VM en retard : demande envoyée à $NOTIF_BUREAU (${CONTROLES_VM_RETARD[*]})" >&2
+  if [ "${#CONTROLES_VM_SANTE[@]}" -gt 0 ]; then
+    [ -z "$controles_texte" ] || controles_texte+=$'\n\n'
+    controles_texte+="Rattrapage root effectué au commit $SHA_TRAVE, mais reçu de santé non concluant :"
+    for i in "${!CONTROLES_VM_SANTE[@]}"; do
+      controles_texte+=$'\n'"- ${CONTROLES_VM_SANTE[$i]} : ${CONTROLES_VM_SANTE_DETAILS[$i]}"
+    done
+    controles_texte+=$'\n'"Le staging continue (canon §3) ; vérifier le reçu /var/lib/ameesh-vm-health/health.json et relancer ameesh-vm-health.service sous ameesh. Preuve : journal $JOURNAL."
+  fi
+  controles_cle=$(printf '%s\n' "$SHA" "${CONTROLES_VM_DETAILS[@]}" \
+    "${CONTROLES_VM_SANTE_DETAILS[@]}" | sha256sum | cut -d' ' -f1)
+  if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ]; then
+    controles_titre="staging : contrôles VM en retard ($SHA_TRAVE)"
+  else
+    controles_titre="staging : rattrapage VM sans reçu de santé ($SHA_TRAVE)"
+  fi
+  notifier_a "$NOTIF_BUREAU" "$controles_titre" "$controles_texte" "controles-vm-$controles_cle"
+  if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ]; then
+    echo "contrôles VM en retard : demande envoyée à $NOTIF_BUREAU (${CONTROLES_VM_RETARD[*]})" >&2
+  fi
+  if [ "${#CONTROLES_VM_SANTE[@]}" -gt 0 ]; then
+    echo "rattrapage VM sans reçu de santé : demande envoyée à $NOTIF_BUREAU (${CONTROLES_VM_SANTE[*]})" >&2
+  fi
 fi
 
 etape "sequence staging terminee : ${HOTES[*]} sur $SHA_TRAVE"

@@ -506,9 +506,18 @@ Préparation par le **bureau**, hors de ce lot et sur feu distinct du pilote :
    aucun lot (ou si l'historique est borné), la liste est dite incomplète et
    aucun lot demandé par le staging ne peut être déclaré actif. Un `retard`
    n'arrête pas le staging
-   et ne retient pas l'activation de l'hôte (canon §3) ; le geste root reste
-   celui du bureau, qui repose les fichiers et le venv depuis le commit
-   fusionné puis vérifie le reçu de santé.
+   et ne retient pas l'activation de l'hôte (canon §3). Depuis #9837, sur une
+   VM d'agents, le staging déclenche lui-même le rattrapage quand le commit
+   déployé porte une étiquette de release `vX.Y.Z` unique : par son canal root
+   existant, il appelle `/usr/local/sbin/ameesh-vm-adapter-catchup <tag> <sha>`
+   (source `deploy/vm-adapter/remote/adapter-catchup.py`). Le helper re-vérifie
+   l'étiquette et le commit contre la forge, refuse toute descente de version,
+   installe les fichiers root et le venv cible, démarre une fois l'unité de
+   santé `ameesh-vm-health.service` sous `ameesh` et publie
+   `/opt/ameesh-vm-adapter/catchup.json` avec le reçu. Poser ce helper
+   root:root 0755 est le seul geste root, une fois. Sans helper, sans étiquette
+   unique sur le commit, ou si le reçu de santé ne conclut pas, le retard reste
+   un fait durable : le staging continue et le bureau est prévenu (canon §3).
 3. Créer uniquement `/var/lib/ameesh-vm-remote` sous le compte VM, 0700.
    Le compte y écrit ses reçus et son verrou, jamais dans le dépôt ni dans
    les répertoires des agents. Archiver les anciens reçus hors activation
