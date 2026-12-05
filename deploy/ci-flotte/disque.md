@@ -136,8 +136,15 @@ rétention a libéré 0,00 GiB. Les `_work` des huit runners pèsent 20,2 GiB de
 checkouts conservés par conception, les outils 4,5 GiB, `/tmp` 3,3 GiB, et
 aucun cache `_update`, `_temp` ni conteneur n'était éligible. Le seuil mesh
 de 15 GiB libres (28 % du volume) n'est donc pas atteignable par la
-rétention : il manque au moins 8,6 GiB. La décision owner sur la capacité est
-demandée (dépense) ; en attendant, `ci_disk_low` reste levée à juste titre.
+rétention : il manque au moins 8,6 GiB. La décision owner sur la capacité a été
+demandée (dépense) ; `ci_disk_low` est restée levée à juste titre.
+
+Suite du 2026-12-05 (décision owner #243252, option a — agrandir les racines) :
+le bureau a porté les volumes SBS des trois VM de 60 à 80 GB, étendu la
+partition et agrandi ext4 à chaud, sans arrêt (01:40–01:41Z). `/` mesure
+27 GiB libres sur ci-1 (63 % utilisés), 31 GiB sur ci-2 (58 %) et 28 GiB sur
+ci-3 (62 %) : le seuil mesh de 15 GiB est tenu et `ci_disk_low` se résout au
+relevé suivant.
 
 ## Surveillance via GitHub, sans identifiant nouveau sur les VM
 
