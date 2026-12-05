@@ -58,6 +58,18 @@ class InspectionTest(unittest.TestCase):
         self.assertEqual((losses[0]['run_attempt'], losses[0]['criterion']),
                          (2, 'annotations unreadable'))
 
+    def test_worker_loads_read_only_credential_and_runs_inspections(self):
+        from pathlib import Path
+        from ameesh import vm_adapter
+        db = mock.Mock()
+        with mock.patch.object(vm_adapter, 'github_credential_env', return_value={'token': 'token'}) as credential, \
+             mock.patch('ameesh.ci_github_reader.GitHubReader') as reader, \
+             mock.patch('ameesh.ci_loss_inspection.inspect_due', return_value=[(1, 'closed')]) as inspect:
+            self.assertEqual(vm_adapter.run_ci_inspection_tick(db, '/credentials'), [(1, 'closed')])
+        credential.assert_called_once_with(Path('/credentials/github-ci.env'))
+        reader.assert_called_once_with('token')
+        self.assertIs(inspect.call_args.args[0].db, db)
+
 class CandidateEvidenceTest(unittest.TestCase):
     def test_idle_runner_needs_no_obligation_candidates(self):
         from ameesh.ci_transition_guard import halt_candidates

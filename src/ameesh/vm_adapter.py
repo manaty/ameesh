@@ -163,6 +163,17 @@ def github_credential_env(path):
     return {'token': match.group(1)}
 
 
+def run_ci_inspection_tick(db, credentials_directory):
+    """Resume due loss inspections with the dedicated read-only credential."""
+    from datetime import datetime, timezone
+    from . import ci_github_reader, ci_loss_inspection
+    token = github_credential_env(Path(credentials_directory) / 'github-ci.env')['token']
+    read = ci_github_reader.GitHubReader(token)
+    return ci_loss_inspection.inspect_due(
+        Queue(db), datetime.now(timezone.utc),
+        lambda obligation, candidate: ci_loss_inspection.github_candidate(read, obligation, candidate))
+
+
 def _credential_json(path, name):
     value = _credential_text(path, name)
     try:
@@ -1465,7 +1476,19 @@ def main(argv=None):
         stage = 'provider'
         provider = Scaleway(credentials['secret_key'], timeout=policy['io_timeout_s'])
         results = {}
+        ci_inspection_ok = True
+        if any(target.get('kind') == 'ci' for target in policy['targets'].values()):
+            try:
+                run_ci_inspection_tick(db, os.environ['CREDENTIALS_DIRECTORY'])
+            except Exception:
+                # Never print an exception that could contain credential data.
+                # Other target kinds remain independent of CI inspection.
+                ci_inspection_ok = False
         for host in policy['targets']:
+            if policy['targets'][host].get('kind') == 'ci' and not ci_inspection_ok:
+                results[host] = 'CI inspection unavailable; transition deferred'
+                print(host + ': ' + results[host])
+                continue
             try:
                 result = tick_target(cfg, db, policy, host, provider)
                 results[host] = result
