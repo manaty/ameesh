@@ -25,18 +25,18 @@ def reconcile(lease, remote, provider_state):
         if not lease.release(host, epoch):
             raise Pending('slot release unconfirmed')
         return 'released'
-    if phase == 'halted':
-        if slot['return_requested']:
-            return 'return after halt'
+    if phase == 'halted' and not slot['return_requested']:
         if not lease.release(host, epoch):
             raise Pending('slot release unconfirmed')
         return 'released'
-    if phase not in ('draining', 'halt_authorized', 'resuming'):
+    if phase not in ('draining', 'halt_authorized', 'halted', 'resuming'):
         raise Pending('unknown transition phase')
     try:
         state = provider_state(host)
     except Exception as exc:
         raise Pending('provider state unavailable') from exc
+    if phase == 'halted' and state in ('stopped', 'stopped in place', 'starting'):
+        return 'return after halt'
     if state == 'stopped' and phase == 'halt_authorized':
         if not lease.phase(host, epoch, 'halt_authorized', 'halted'):
             raise Pending('halt proof superseded')

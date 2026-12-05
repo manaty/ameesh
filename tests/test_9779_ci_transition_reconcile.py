@@ -41,8 +41,22 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(self.run_reconcile(), 'resumed')
         self.remote.assert_called_once_with('ci-1', 'resume', 7)
         self.lease.current.return_value['phase'] = 'halted'
+        self.provider.return_value = 'stopped'
         self.assertEqual(self.run_reconcile(), 'return after halt')
         self.assertEqual(self.lease.release.call_count, 1)
+        self.lease.reset_mock()
+        self.lease.phase.return_value = True
+        self.lease.release.return_value = True
+        self.lease.current.return_value = dict(host='ci-1', epoch=7, phase='halted',
+                                               return_requested=True)
+        self.remote.reset_mock()
+        self.provider.return_value = 'running'
+        self.assertEqual(self.run_reconcile(), 'resumed')
+        self.assertEqual(self.lease.phase.call_args_list, [
+            mock.call('ci-1', 7, 'halted', 'resuming'),
+            mock.call('ci-1', 7, 'resuming', 'idle')])
+        self.remote.assert_called_once_with('ci-1', 'resume', 7)
+        self.lease.release.assert_called_once_with('ci-1', 7)
 
     def test_ambiguous_evidence_or_failed_cas_never_releases(self):
         self.provider.return_value = 'unknown'
