@@ -6027,8 +6027,6 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
             full = (_read_local_commit(repo, token) if present is None
                     else present.get(token))
             if not full:
-                if (token, citing) in previously_proven and token not in non_commits:
-                    continue  # la désignation antérieure atteste cet objet absent
                 # #7618 : un objet explicitement non commit ne prouve aucun
                 # correctif. Toute citation absente reste à résoudre, même
                 # numérique : un abrégé Git peut ne contenir que des chiffres.
@@ -6043,6 +6041,8 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
                 # (`prefetch_prior_freezes`). Un objet encore absent reste un
                 # doute tracé, sans fetch sous les verrous du gel.
                 if not fetch:
+                    if (token, citing) in previously_proven:
+                        continue  # la désignation antérieure atteste cet objet absent
                     cite_doubt(token, citing, reason="not-prefetched")
                     continue
                 resolved = _forge_commit(repo, token, timeout=remaining())

@@ -760,6 +760,42 @@ class CitedRewrittenCorrectorTest(_Fixture, PgTestCase):
         self.assertIn("cx3", [row["name"] for row in correctors])
         self.assertEqual(out["state"], rd.DESIGNATED, out)
 
+    def test_prefetch_cited_carried_commit_despite_previous_mark(self):
+        from ameesh import review_designation_activation as activation
+
+        fix, head = self._remote_rewrite()
+        self._freeze_fix(fix)
+        previous = self._milestone("frozen", head)
+        mark = (1, "designation", {
+            "freeze": previous,
+            "why": "(rewritten correction: cx3 %s cited by %s)" %
+                   (fix[:12], head[:12]),
+        }, 0)
+        commits = self.repo.git("rev-list", "--no-merges",
+                                "%s..%s" % (self.base, head)).split()
+        original_fetch = review_authors._forge_fetch
+        calls = []
+
+        def fetch(repo, sha, **kwargs):
+            calls.append(sha)
+            # Simulate the prior-freeze fetch failing, then the citation fetch
+            # succeeding: the latter must still be attempted.
+            if len(calls) == 1:
+                return False
+            return original_fetch(repo, sha, **kwargs)
+
+        with mock.patch.object(activation, "_marks", return_value=[mark]), \
+                mock.patch.object(review_authors, "_forge_commit", return_value=fix), \
+                mock.patch.object(review_authors, "_forge_fetch", side_effect=fetch):
+            review_authors.prefetch_prior_freezes(
+                self.db, work.get(self.db, self.lot), self.repo.root, head,
+                commits=commits)
+            authors, correctors, out = self._select(head, fetch=False)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual([row["name"] for row in authors], ["author"])
+        self.assertIn("cx3", [row["name"] for row in correctors])
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
+
     def test_a_frozen_correction_with_an_exact_receipt_leaves_the_authors(self):
         # #8244 : le correctif de cx3 a un reçu exact (#4457) **et** a été gelé
         # comme tête (#8224). La ligne du reçu exact n'a pas `cited` ; la
