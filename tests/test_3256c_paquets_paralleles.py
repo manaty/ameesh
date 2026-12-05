@@ -146,6 +146,86 @@ class DailyWaitsTest(unittest.TestCase):
         today = [row for row in measure["days"] if row["day"] == "2026-10-28"][0]
         self.assertEqual(today["count"], 1)
 
+    def merged(self, lot, at_ts):
+        return {"work_item_id": lot, "kind": "merged", "at_ts": at_ts}
+
+    def test_9821_to_merge_runs_from_verdict_to_merge_across_exclusions(self):
+        # validé 09:00, composé 10:00 (porteur livré sans lui : exclu),
+        # recomposé 13:00, fusionné 15:00 → attente 6 h, pas 1 h.
+        sha = "a" * 40
+        rows = [dict(self.row(1, sha, at(2026, 10, 27, 10, 0)),
+                     package_state="merged"),
+                dict(self.row(1, sha, at(2026, 10, 27, 13, 0)),
+                     package_state="merged")]
+        marks = [self.verdict(1, at(2026, 10, 27, 9, 0), sha),
+                 self.merged(1, at(2026, 10, 27, 15, 0))]
+        measure = packet_parallel.daily_waits(rows, marks, zone="Europe/Paris",
+                                              now=T)
+        self.assertEqual(measure["yesterday"]["median_s"], 1 * H)
+        to_merge = measure["to_merge"]
+        self.assertEqual(to_merge["yesterday"]["count"], 1)
+        self.assertEqual(to_merge["yesterday"]["median_s"], 6 * H)
+        self.assertEqual(to_merge["recompositions"], 1)
+        self.assertEqual(to_merge["exclusions"], 1)
+        self.assertEqual(to_merge["worst"][0]["lot"], 1)
+        self.assertEqual(to_merge["worst"][0]["compositions"], 2)
+        # le déclencheur du second paquet garde la mesure à la composition
+        self.assertFalse(packet_parallel.trigger(measure, 2 * H, now=T,
+                                                 zone="Europe/Paris")["enabled"])
+
+    def test_9821_a_new_head_after_exclusion_restarts_from_its_verdict(self):
+        # B cx2 : le dernier passage en validé avant la fusion fait foi.
+        old, new = "a" * 40, "b" * 40
+        rows = [dict(self.row(1, old, at(2026, 10, 27, 10, 0)),
+                     package_state="merged"),
+                dict(self.row(1, new, at(2026, 10, 27, 13, 0)),
+                     package_state="merged")]
+        marks = [self.verdict(1, at(2026, 10, 27, 9, 0), old),
+                 self.verdict(1, at(2026, 10, 27, 12, 0), new),
+                 self.merged(1, at(2026, 10, 27, 15, 0))]
+        to_merge = packet_parallel.merge_waits(rows, marks, zone="Europe/Paris",
+                                               now=T)
+        self.assertEqual(to_merge["yesterday"]["median_s"], 3 * H)
+        self.assertEqual(to_merge["exclusions"], 1)
+
+    def test_9821_a_failed_packet_is_a_recomposition_not_an_exclusion(self):
+        sha = "a" * 40
+        rows = [dict(self.row(1, sha, at(2026, 10, 27, 10, 0)),
+                     package_state="blocked"),
+                dict(self.row(1, sha, at(2026, 10, 27, 13, 0)),
+                     package_state="merged")]
+        marks = [self.verdict(1, at(2026, 10, 27, 9, 0), sha),
+                 self.merged(1, at(2026, 10, 27, 14, 0))]
+        to_merge = packet_parallel.merge_waits(rows, marks, zone="Europe/Paris",
+                                               now=T)
+        self.assertEqual(to_merge["yesterday"]["median_s"], 5 * H)
+        self.assertEqual(to_merge["recompositions"], 1)
+        self.assertEqual(to_merge["exclusions"], 0)
+
+    def test_9821_an_unmerged_or_unverified_lot_is_not_measured(self):
+        sha = "a" * 40
+        to_merge = packet_parallel.merge_waits(
+            [self.row(1, sha, at(2026, 10, 27, 10, 0)),
+             self.row(2, sha, at(2026, 10, 27, 10, 0))],
+            [self.verdict(1, at(2026, 10, 27, 9, 0), sha),
+             self.merged(2, at(2026, 10, 27, 12, 0))],
+            zone="Europe/Paris", now=T)
+        self.assertEqual(to_merge["count"], 0)
+        self.assertEqual(to_merge["unmatched"], 1)
+
+    def test_9821_debit_text_publishes_the_wait_to_merge(self):
+        text = debit.format_text({"qa_merge": {
+            "window_days": 7, "yesterday": {"day": "2026-10-27", "count": 0},
+            "to_merge": {"yesterday": {"day": "2026-10-27", "count": 1,
+                                       "median_s": 6 * H, "p90_s": 6 * H,
+                                       "max_s": 6 * H},
+                         "recompositions": 3, "exclusions": 3,
+                         "worst": [{"lot": 9774, "wait_s": 6 * H,
+                                    "compositions": 4}]}}})
+        self.assertIn("Attente qa_merge → fusion de la veille (2026-10-27)", text)
+        self.assertIn("3 exclusion(s)", text)
+        self.assertIn("#9774 6 h 00 (×4)", text)
+
     def test_trigger_needs_yesterday_and_strictly_above_the_threshold(self):
         sha = "a" * 40
         measure = packet_parallel.daily_waits(

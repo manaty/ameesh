@@ -3593,6 +3593,10 @@ class WorkItems(interface.WorkItems):
         """#3256 C (P1b #7650) : membres des paquets composés depuis cet instant."""
         return self._dev.packet_members_since(since_ts)
 
+    def packet_members_merged_since(self, since_ts):
+        """#9821 : compositions entières des lots fusionnés depuis cet instant."""
+        return self._dev.packet_members_merged_since(since_ts)
+
     def train_states(self):
         """P1b #7650 : les trains d'intégration centraux (alerte #6014)."""
         return self._dev.train_states()

@@ -53,6 +53,7 @@ import json
 import math
 import os
 import queue
+import re
 import select
 import shutil
 import signal
@@ -4648,8 +4649,9 @@ class AgentWorker(threading.Thread):
         été ouverte sous le même harnais, le même compte et le même dossier ;
         sinon une session neuve s'ouvre sur le brief MINIMAL du lot (#794 :
         canon, fiche, diff, fil du lot). Une session sans lot noté qui a déjà
-        tourné n'est jamais adoptée par un lot : elle est oubliée avant
-        d'ouvrir celle du lot (#794). Un lot FINI ferme sa session une fois,
+        tourné n'est jamais adoptée par un lot : elle est mise de côté comme
+        session de rôle avant d'ouvrir celle du lot (#794), et reprise par le
+        prochain tour sans lot (#9822). Un lot FINI ferme sa session une fois,
         puis ses tours partagent la session courante ou une session sans lot :
         jamais de session dédiée rouverte ni de fermeture à chaque tour (#1898
         N1 ; c'est ici que vit l'ancien prédicat `lot_rotation_due`, #1898 N3).
@@ -4701,6 +4703,9 @@ class AgentWorker(threading.Thread):
                                  "that lot arrives; this session belongs to no lot."
                                  % courant):
                     return dict(spec, lot_switch_failed=True)
+            # #9822 : la session de rôle mise de côté au dernier tour de lot
+            # est reprise, au lieu d'en ouvrir une neuve à chaque passage
+            self._resume_role_session()
             return spec
         if not fini and courant != str(lot):
             # #1898 N1 : un lot fini ne rouvre jamais de session dédiée. Le
@@ -4717,6 +4722,7 @@ class AgentWorker(threading.Thread):
                         courant, "the turn is on lot #%s, which is finished"
                         % lot):
                     return dict(spec, lot_switch_failed=True)
+            self._resume_role_session()  # #9822
             spec["lot_finished"] = True
             return spec
         if courant:
@@ -4726,8 +4732,9 @@ class AgentWorker(threading.Thread):
                 return dict(spec, lot_switch_failed=True)
             return spec
         # aucun lot noté : une session qui a déjà tourné ne sera jamais
-        # partagée avec un lot ; celle qui va s'ouvrir est celle du lot.
-        if self.current_session() and not self._forget_lotless_session():
+        # partagée avec un lot ; celle qui va s'ouvrir est celle du lot. Elle
+        # est mise de côté comme session de rôle (#9822), jamais adoptée.
+        if self.current_session() and not self._park_role_session():
             try:
                 if storage.of(self.db).operations.set_session_work_item(
                         self.name, self.runner.runner_id, self.epoch, str(lot)):
@@ -4927,6 +4934,93 @@ class AgentWorker(threading.Thread):
             return None
         return any(str(r.get("work_item_id")) == lot and r.get("session_id")
                    for r in rows)
+
+    def _park_role_session(self) -> bool:
+        """#9822 : met de côté la session active SANS lot (session de rôle :
+        passage horaire, analyse, alerte SLO) avant un tour de lot, au lieu de
+        l'oublier (#794) : le prochain tour sans lot la reprend
+        (`_resume_role_session`) au lieu d'en rouvrir une neuve et d'en
+        réécrire tout le cache. Elle n'est jamais adoptée par un lot (#794).
+
+        Fencé par le bail, comme `_forget_lotless_session` ; le fichier local
+        est retiré et le résumé de reprise en attente aussi (#1898 N2). Base
+        sans la migration 0645 : repli sur l'oubli d'avant."""
+        session = self.current_session()
+        try:
+            out = storage.of(self.db).lot_sessions.park_role(
+                self.name, self.runner.runner_id, self.epoch, current=session)
+        except db_mod.DbError as exc:
+            log_async("[%s] role session %s not put aside (%s): forgotten instead"
+                      % (self.name, session or "?", exc))
+            return self._forget_lotless_session()
+        if out is None:
+            log_async("[%s] role session not put aside: lease lost" % self.name)
+            return False
+        try:
+            os.unlink(self._path("session"))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            # même oubli durable que `_forget_lotless_session` : le reset est
+            # posé par l'écriture fencée
+            log_async("[%s] local session file not removed (%s): already stale "
+                      "after the reset" % (self.name, exc))
+        self.agent = registry.get(self.db, self.name) or self.agent
+        self._reset_session_counts()
+        self._state_note("session_harness", "")
+        self._resume_drop()
+        log_async("[%s] role session %s put aside before a lot turn%s"
+                  % (self.name, out.get("parked") or session or "?",
+                     " (replaces %s)" % out["replaced"] if out.get("replaced") else ""))
+        self._fil_note("Session %s had no lot: put aside as the role session, "
+                       "resumed by the next turn with no lot; never shared with "
+                       "a lot (#794, #9822)." % (session or "?"),
+                       meta={"action": "session-role-mise-de-cote",
+                             "session": session or "",
+                             "remplacee": out.get("replaced") or ""})
+        return True
+
+    def _resume_role_session(self) -> bool:
+        """#9822 : avant un tour sans lot, reprend la session de rôle mise de
+        côté par le dernier tour de lot, si aucune session n'est active et
+        qu'elle a été ouverte sous le harnais, le compte et le dossier du
+        prochain tour (sous le seuil de reprise, #6403/#6404) ; sinon elle
+        est écartée et le tour ouvre une session neuve, comme avant. Ne lève
+        jamais ; rend True si une session a été reprise."""
+        if self.fresh_session() or self.current_session():
+            return False
+        compte = account_turn.for_turn(self)
+        nom = None if compte is None or compte is account_turn.INVALID else compte.name
+        harnais = self.turn_harness()
+        try:
+            out = storage.of(self.db).lot_sessions.resume_role(
+                self.name, self.runner.runner_id, self.epoch, harness=harnais,
+                account=nom, cwd=self.agent.get("cwd"),
+                max_tokens=self.session_max_tokens(harnais))
+        except db_mod.DbError as exc:
+            log_async("[%s] role session not resumed (%s)" % (self.name, exc))
+            return False
+        if not out:
+            return False
+        repris = out.get("resumed")
+        if out.get("discarded"):
+            log_async("[%s] role session %s not resumed (%s)"
+                      % (self.name, out["discarded"], out.get("discard_reason")))
+        if not repris:
+            return False
+        self._state_note("session_harness", harnais)
+        self.write_session_file(repris)
+        self.resume_summary = None
+        self.resume_continuation = False
+        self.agent = registry.get(self.db, self.name) or self.agent
+        self._reset_session_counts()
+        self._restore_session_counters()
+        log_async("[%s] role session %s resumed for a turn with no lot"
+                  % (self.name, repris))
+        self._fil_note("Role session %s resumed for a turn with no lot (#9822)."
+                       % repris, meta={"action": "session-role-reprise",
+                                       "session": repris})
+        return True
 
     def _forget_lotless_session(self) -> bool:
         """#794 : oublie la session active qui n'a aucun lot noté.
@@ -16690,6 +16784,101 @@ class Runner:
             self._pod_lease = None
 
     # -- canon sync (spec §4.4) --------------------------------------------
+    def _canon_incomplete(self, ident: str, why: str | None, *, db=None,
+                          now: float | None = None) -> None:
+        """#9816 (manaty/ameesh#7113) : une passe incomplète du canon `ident`
+        est journalisée une fois par raison, pas à chaque passe (30 s) ; la
+        reprise (`why` None) réarme le journal.
+
+        L'épisode est aussi publié dans le journal d'événements
+        (`host_canon_alerts.EVENT`) : ouvert, renouvelé toutes les `RENEW_S`,
+        résolu à la première passe complète ; `notify` en fait
+        `host_canon_diverged` après le délai de grâce (B cx2 #9816 : la
+        divergence elle-même, pas la seule porte fermée sans bail). Une
+        publication refusée est retentée à la passe suivante ; elle ne fait
+        jamais échouer la passe."""
+        from . import host_canon_alerts as hca
+        now = time.time() if now is None else float(now)
+        seen = getattr(self, "_canon_incomplete_seen", None)
+        if seen is None:
+            seen = self._canon_incomplete_seen = {}
+        episode = seen.get(ident)
+        checked = getattr(self, "_canon_episode_checked", None)
+        if checked is None:
+            checked = self._canon_episode_checked = set()
+        if why is None:
+            if episode is not None:
+                seen.pop(ident, None)
+                # toujours : l'épisode a pu être ouvert par un processus précédent
+                Runner._canon_episode_publish(self, db, ident, "resolved", episode)
+            elif ident not in checked and db is not None:
+                # un exécuteur redémarré après la fin d'une divergence clôt
+                # l'épisode qu'un processus précédent a laissé ouvert
+                open_ = Runner._canon_episode_open(self, db, ident, now)
+                if open_ is not None and not Runner._canon_episode_publish(
+                        self, db, ident, "resolved", open_):
+                    return              # retentée à la passe suivante
+            checked.add(ident)
+            return
+        checked.add(ident)
+        # l'âge d'un résultat trop ancien change à chaque passe, pas la raison
+        key = re.sub(r"age [0-9.]+s", "age", why)
+        if episode is None:
+            episode = {"since": Runner._canon_episode_since(self, db, ident, why, now)}
+            seen[ident] = episode
+        if episode.get("key") != key:
+            episode["key"] = key
+            episode["published"] = None
+            log_async("host gate: canon sync incomplete: %s" % why)
+        episode["kind"] = hca.incomplete_kind(why)
+        episode["detail"] = " ".join(why.split())[:600]
+        published = episode.get("published")
+        if published is None or now - published >= hca.RENEW_S:
+            if Runner._canon_episode_publish(self, db, ident, "open", episode):
+                episode["published"] = now
+
+    def _canon_episode_since(self, db, ident: str, why: str, now: float) -> float:
+        """Début d'un épisode : celui encore ouvert dans le journal (un
+        exécuteur redémarré ne refait pas un courrier), sinon maintenant."""
+        from . import host_canon_alerts as hca
+        item = Runner._canon_episode_open(self, db, ident, now)
+        if item is not None and item.get("kind") == hca.incomplete_kind(why):
+            return min(float(item["since"]), now)
+        return now
+
+    def _canon_episode_open(self, db, ident: str, now: float) -> dict | None:
+        """L'épisode encore ouvert de ce canon dans le journal, sinon None."""
+        from . import host_canon_alerts as hca
+        if db is None:
+            return None
+        try:
+            rows = storage.of(db).events.recent_type(
+                hca.EVENT, None, 1, object=Runner._canon_episode_object(self, ident))
+        except Exception:  # noqa: BLE001 - un journal illisible : rien d'ouvert connu
+            return None
+        found = hca.open_divergences(rows, now)
+        return found[0] if found else None
+
+    def _canon_episode_object(self, ident: str) -> str:
+        from . import host_canon_alerts as hca
+        return hca.object_key(self.host or "", ident,
+                              getattr(getattr(self, "cfg", None), "runner", None) or "")
+
+    def _canon_episode_publish(self, db, ident: str, state: str, episode: dict) -> bool:
+        from . import events, host_canon_alerts as hca
+        if db is None:
+            return False
+        try:
+            events.record(db, hca.EVENT, Runner._canon_episode_object(self, ident),
+                          host=self.host or "", canon=ident, state=state,
+                          runner=getattr(self.cfg, "runner", None) or None,
+                          kind=episode.get("kind"), since=episode.get("since"),
+                          detail=episode.get("detail"))
+            return True
+        except Exception as exc:  # noqa: BLE001 - une publication ne coupe pas la passe
+            log_async("host gate: canon sync episode not recorded (%s)" % type(exc).__name__)
+            return False
+
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def canon_sync_once(self) -> bool:
         """Un `canon sync` de l'hôte ; ne lève jamais, ne tue jamais un tour.
@@ -16797,8 +16986,9 @@ class Runner:
                     interval = getattr(self, "canon_sync_interval", 0.0)
                     report = (canon_sync.periodic_sync(
                         db, canon, self.host, interval,
-                        on_incomplete=lambda why: log_async(
-                            "host gate: canon sync incomplete: %s" % why),
+                        on_incomplete=functools.partial(
+                            Runner._canon_incomplete, self, getattr(canon, "id", ""),
+                            db=db),
                         # #5493: a runner without a gate yet may take over
                         # a completed sync of another signature
                         unsettled=not getattr(self, "_gate_settled", None)
@@ -16808,6 +16998,7 @@ class Runner:
                         # Another executor is syncing, or this snapshot differs
                         # from its completed one: do not open the host gate.
                         continue
+                    Runner._canon_incomplete(self, getattr(canon, "id", ""), None, db=db)
                     actually_synced |= not getattr(report, "shared", False)
                     synced.append(canon)
                     status = getattr(report, "status", None)
@@ -16839,6 +17030,11 @@ class Runner:
             # réclamables (seulement si tous les canons configurés sont chargés :
             # jamais de fermeture sur une configuration lue en partie)
             if len(loaded) == len(entries) and all(hasattr(c, "is_default") for c in loaded):
+                # #9816 : un canon retiré de la configuration clôt son épisode
+                kept = {getattr(c, "id", "") for c in loaded}
+                for ident in [i for i in getattr(self, "_canon_incomplete_seen", {})
+                              if i not in kept]:
+                    Runner._canon_incomplete(self, ident, None, db=db)
                 try:
                     canon_sync.close_unconfigured(db, self.host, loaded)
                 except Exception as exc:

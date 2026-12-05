@@ -17,6 +17,15 @@ is configured:
 * `host_gate_closed`: the host publishes fresh readings, yet none of these
   agents has held a lease (lease expiry or turn) for longer than N hours (24 h by default). It is left out for a host
   that already has `host_canon_invalid`: one cause, one mail.
+* `host_canon_diverged` (#9816, manaty/ameesh#7113): the host's runner
+  publishes fresh readings and reports, for longer than the grace period, that
+  its canon sync stays incomplete (`snapshot-mismatch`: its signature differs
+  from the shared completed sync; `no-shared-sync`; `shared-sync-too-old`), so
+  its gate is not settled on the canon it reads. The runner records the
+  episode in the event log (`EVENT`, one object per host and canon: opened,
+  renewed every `RENEW_S`, resolved at the first complete pass); a state not
+  renewed within `STALE_S` is ignored. Left out for a host that already has
+  `host_canon_invalid`; it replaces `host_gate_closed` for its host.
 
 The pass writes nothing. An alert lasts as long as its cause: it is resolved
 once the canon is back `ok` and the host holds its leases again. Each host
@@ -27,11 +36,25 @@ operator), each cause with its reason and commit.
 """
 from __future__ import annotations
 
+import json
 import re
 
 from . import resources, storage
 
-TYPES = ("host_canon_invalid", "host_gate_closed")
+TYPES = ("host_canon_invalid", "host_gate_closed", "host_canon_diverged")
+
+#: #9816: the event a runner records for an incomplete canon sync (object
+#: `object_key(host, canon, runner)`, data: host, canon, runner, state
+#: open/resolved, kind, since, detail)
+EVENT = "host.canon_sync_incomplete"
+#: the runner renews an open episode at least this often
+RENEW_S = 6 * 3600.0
+#: an open episode not renewed for this long is ignored (runner stopped,
+#: canon removed from its configuration, older runner)
+STALE_S = 2 * RENEW_S + 3600.0
+#: bound of the read of the event log (newest first, last day)
+EVENT_DAYS = 1
+EVENT_LIMIT = 1024
 
 #: grace before a non-`ok` canon is alerted (a sync that fails once and
 #: succeeds at its next attempt says nothing)
@@ -81,6 +104,49 @@ def last_lease(agents, now: float) -> float | None:
     return max(seen) if seen else None
 
 
+def object_key(host: str, canon: str, runner: str = "") -> str:
+    """The event object of one runner of a host, for one canon: two runners
+    of a host each keep their own episode."""
+    return ("host:%s/canon:%s/runner:%s" % (host, canon, runner))[:300]
+
+
+def incomplete_kind(why: str) -> str:
+    """The stable kind of an incomplete-sync reason (`periodic_sync`)."""
+    text = str(why or "")
+    if "snapshot mismatch" in text:
+        return "snapshot-mismatch"
+    if "no completed shared sync" in text:
+        return "no-shared-sync"
+    if "too old to settle" in text:
+        return "shared-sync-too-old"
+    return "incomplete"
+
+
+def open_divergences(rows, now: float) -> list[dict]:
+    """The open episodes among `rows` (events of `EVENT`, newest first): the
+    latest state of each object, open and renewed within `STALE_S`."""
+    out, seen = [], set()
+    for row in rows or ():
+        obj = row.get("object")
+        if obj in seen:
+            continue
+        seen.add(obj)
+        data = row.get("data") or {}
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                continue
+        if not isinstance(data, dict) or data.get("state") != "open":
+            continue
+        ts = resources.finite_float(row.get("ts"))
+        since = resources.finite_float(data.get("since"))
+        if ts is None or since is None or now - ts > STALE_S or not data.get("host"):
+            continue
+        out.append(dict(data, since=min(since, ts), ts=ts))
+    return out
+
+
 def _duration(seconds: float) -> str:
     seconds = max(0, int(seconds))
     if seconds >= 86400:
@@ -92,17 +158,22 @@ def _duration(seconds: float) -> str:
 
 def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_GRACE_S,
             no_lease_s: float = DEFAULT_NO_LEASE_S, fresh_s: float = 600.0,
-            responsibles=None, operator: str | None = None, excluded=()) -> list:
+            responsibles=None, operator: str | None = None, excluded=(),
+            divergences=()) -> list:
     """The alerts over already read evidence (no read, no write).
 
     `states`: `canon_state` rows (`status_rows`); `readings`: {host: last
     reading}; `responsibles`: {host: responsible human of its Host card};
-    `excluded`: hosts held, drained or released (their silence is wanted)."""
+    `excluded`: hosts held, drained or released (their silence is wanted);
+    `divergences`: the open episodes of `open_divergences`."""
     from .exploitation import _alert
     responsibles = responsibles or {}
     by_host: dict[str, list] = {}
     for state in states or ():
         by_host.setdefault(str(state.get("host") or ""), []).append(state)
+    diverged: dict[str, list] = {}
+    for item in divergences or ():
+        diverged.setdefault(str(item.get("host") or ""), []).append(item)
     admitted: dict[str, list] = {}
     for row in admitted_agents(listing, None):
         admitted.setdefault(str(row.get("host")), []).append(row)
@@ -129,6 +200,20 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
             raised = True
             causes.append((since, host, "host_canon_invalid", names, state))
         if raised or host not in fresh:
+            continue
+        # (c) #9816: a sync that stays incomplete keeps the gate unsettled on
+        # the canon read, whatever the leases say (manaty/ameesh#7113)
+        oldest: dict = {}  # one cause per canon, over the host's runners
+        for item in diverged.get(host, ()):
+            canon = str(item.get("canon") or "")
+            if canon not in oldest or item["since"] < oldest[canon]["since"]:
+                oldest[canon] = item
+        for _canon, item in sorted(oldest.items()):
+            if now - item["since"] < grace_s:
+                continue
+            raised = True
+            causes.append((item["since"], host, "host_canon_diverged", names, item))
+        if raised:
             continue
         last = last_lease(agents, now)
         if last is None or now - last < no_lease_s:
@@ -167,6 +252,17 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
                          str(state.get("diagnostic") or "—")[:300], host))
             extra = dict(canon=canon, status=state.get("status"), reason=code,
                          commit=commit, threshold=int(grace_s))
+        elif kind == "host_canon_diverged":
+            canon = str(state.get("canon") or "")
+            detail = ("host %s: the canon sync of %s stays incomplete for %s (%s): its "
+                      "gate is not settled on the canon it reads, for %s. Compare "
+                      "`ameesh canon check` on the host with the shared sync, then check "
+                      "`ameesh hosts %s` (runner: %s)"
+                      % (host, canon or "the default canon", _duration(now - since),
+                         state.get("kind") or "incomplete", ", ".join(names), host,
+                         str(state.get("detail") or "—")[:300]))
+            extra = dict(canon=canon, reason=state.get("kind") or "incomplete",
+                         threshold=int(grace_s))
         else:
             detail = ("host %s publishes readings but none of its admitted agents (%s) "
                       "has held a lease for %s (threshold %s): its gate lets no turn "
@@ -201,13 +297,17 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
                     lines.append("%s: canon %s %s for %s (%s; commit %s)" % (
                         host, state.get("canon") or "default", state.get("status"),
                         _duration(now - since), reason_code(state), commit[:12]))
+                elif kind == "host_canon_diverged":
+                    lines.append("%s: canon %s sync incomplete for %s (%s)" % (
+                        host, state.get("canon") or "default", _duration(now - since),
+                        state.get("kind") or "incomplete"))
                 else:
                     lines.append("%s: no lease for %s" % (host, _duration(now - since)))
             hosts = sorted({host for _s, host, _k, _st in items})
             out.append(_alert(
                 "host_canon_invalid", None, min(i[0] for i in items), len(hosts),
                 MAX_HOSTS,
-                "%d host(s) with a canon refused or a closed gate, beyond the %d alerted "
+                "%d host(s) with a canon refused, diverged or a closed gate, beyond the %d alerted "
                 "one by one: %s. See `ameesh hosts <host>`"
                 % (len(hosts), MAX_HOSTS, "; ".join(lines)),
                 host=None, hosts=hosts, responsible=human, recipient=role,
@@ -217,11 +317,14 @@ def project(states, readings, listing, now: float, *, grace_s: float = DEFAULT_G
                 episodes=sorted(
                     [host, kind, str(state.get("canon") or "") if state else None,
                      round(float(since)),
-                     (state.get("refused_commit") or state.get("last_good_commit"))
+                     # #9816: a diverged sync is identified by its kind
+                     (state.get("kind") if kind == "host_canon_diverged"
+                      else state.get("refused_commit") or state.get("last_good_commit"))
                      if state else None]
                     for since, host, kind, state in items),
                 causes=[{"host": host, "type": kind,
-                         "reason": reason_code(state) if state else None,
+                         "reason": (None if not state else state.get("kind")
+                                    if kind == "host_canon_diverged" else reason_code(state)),
                          "commit": (state.get("refused_commit")
                                     or state.get("last_good_commit")) if state else None}
                         for _s, host, kind, state in items]))
@@ -235,6 +338,13 @@ def alerts(cfg, db, listing, now: float, *, canons, readings, held_hosts=(),
     if grace_s <= 0 and no_lease_s <= 0:
         return []
     readings = readings or {}
+    divergences = []
+    if grace_s > 0:
+        try:
+            divergences = open_divergences(storage.of(db).events.recent_type(
+                EVENT, EVENT_DAYS, EVENT_LIMIT), now)
+        except Exception:  # noqa: BLE001 - an unreadable log silences only this case
+            divergences = []
     try:
         states = storage.of(db).canon.status_rows()
     except Exception:  # noqa: BLE001 - schema behind (0628): no grace, no alert
@@ -259,4 +369,4 @@ def alerts(cfg, db, listing, now: float, *, canons, readings, held_hosts=(),
     from .exploitation import host_unsampled_after_s
     return project(states, readings, listing, now, grace_s=grace_s, no_lease_s=no_lease_s,
                    fresh_s=host_unsampled_after_s(cfg), responsibles=responsibles,
-                   operator=operator, excluded=excluded)
+                   operator=operator, excluded=excluded, divergences=divergences)

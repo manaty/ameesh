@@ -55,9 +55,10 @@ mécanique, ce que l'outillage exécute sans agent :
   même temps dans les créneaux de l'hôte ; bloc absent : `None`, et
   paquet-horaire le dit sans supposer de valeur.
   `packet_tests.total_timeout_seconds` (#4463, clé optionnelle du bloc) : la
-  borne totale des tests par unité d'une composition, au-delà de laquelle les
-  séries non parties sont non concluantes et le tic suivant peut partir ;
-  absente : `None`, aucune borne totale.
+  borne totale des séries d'unités d'une composition, armée après la passe des
+  contrats (#9820), au-delà de laquelle les séries non parties sont non
+  concluantes et le tic suivant peut partir ; absente : `None`, aucune borne
+  totale.
   `packet_tests.contracts_timeout_seconds` (#6182, clé optionnelle) : budget
   de la passe de contrats avant publication, plan et attente compris ;
   absente : le consommateur conserve le budget unitaire déclaré N-1.

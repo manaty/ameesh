@@ -2889,8 +2889,8 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def publish_reference(self, body: dict, *, actor: str) -> dict:
         """L157b : publie une table de référence des durées (schéma
-        `ameesh-estimate-reference/1`) ; rend `{id, published_by,
-        published_ts}`."""
+        `ameesh-estimate-reference/1`, `/2` depuis #9774) ; rend `{id,
+        published_by, published_ts}`."""
 
     @abc.abstractmethod
     def reference(self) -> dict | None:
@@ -6968,6 +6968,33 @@ class LotSessions(Domain):
         Rend `{resumed, parked, discarded, discard_reason}` (identifiants ou
         None ; raison `origin`, `lot` ou `size`), ou None si le bail n'est plus le
         nôtre (rien n'est écrit)."""
+
+    @abc.abstractmethod
+    def park_role(self, name: str, owner: str, epoch: int, *,
+                  current: str | None) -> dict | None:
+        """#9822 : met de côté la session de RÔLE (active, sans lot noté) de
+        l'agent avant un tour de lot, **fencé par le bail**, au lieu de
+        l'oublier (#794). Une seule par agent, au registre
+        (`role_session_*`), avec l'origine notée à son OUVERTURE (inconnue si
+        `session_origin` n'est pas `current` : elle ne sera pas reprise) ; une
+        session de rôle déjà de côté est remplacée. La session active est
+        oubliée comme par `leases.clear_session` (`session_reset_at` posé).
+        Une session active portant un lot n'est jamais mise de côté comme
+        session de rôle (#794) : elle est seulement oubliée.
+        Rend `{parked, replaced}` (identifiants ou None), ou None si le bail
+        n'est plus le nôtre (rien n'est écrit)."""
+
+    @abc.abstractmethod
+    def resume_role(self, name: str, owner: str, epoch: int, *,
+                    harness: str | None, account: str | None, cwd: str | None,
+                    max_tokens: float | None = None) -> dict | None:
+        """#9822 : rend active la session de rôle mise de côté, **fencé par le
+        bail**, si aucune session n'est active et qu'elle a été ouverte sous
+        `harness`, `account` et `cwd` (ceux du prochain tour) et que son
+        cumul input+output reste sous `max_tokens` ; sinon elle est écartée.
+        Dans les deux cas la place de rôle est vidée. Rend
+        `{resumed, discarded, discard_reason}` (raison `origin` ou `size`),
+        ou None si le bail n'est plus le nôtre (rien n'est écrit)."""
 
     @abc.abstractmethod
     def listing(self, name: str | None = None) -> list[dict]:

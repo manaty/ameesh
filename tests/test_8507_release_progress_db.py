@@ -48,3 +48,23 @@ class ReleaseProgressDbTest(PgTestCase):
              mock.patch.object(progress, 'git_ahead', return_value=False):
             self.assertIsNone(progress.observe(self.db, project))
         self.assertIsNone(progress.unpublished(self.db, project.name, 'main'))
+
+    def test_no_certified_published_head_is_named_in_the_reason(self):
+        head = 'a' * 40
+        project = SimpleNamespace(name='null9823', target='main', remote='origin',
+                                  repo='unused')
+        # The field state: an observation wrote the target head, but no
+        # published base exists, so git_ahead cannot compare and the fact is
+        # NULL. The alert must say this instead of a bare "unreadable".
+        with mock.patch('ameesh.release_cutoff.fetch'), \
+             mock.patch('ameesh.release_cutoff.commit_of', return_value=head):
+            self.assertIsNone(progress.observe(self.db, project))
+        cfg = SimpleNamespace(release={'role': 'release-role'})
+        rules = SimpleNamespace(next_cutoff=lambda now: 9999)
+        with mock.patch('ameesh.release_cutoff.projects',
+                        return_value={project.name: project}), \
+             mock.patch('ameesh.release_cutoff.compiled_rules',
+                        return_value=(rules, None)):
+            _, unknown = progress.due_roles(cfg, self.db, now=100, horizon=20)
+        self.assertEqual(unknown, [(
+            project.name, 'no certified published head (unpublished is NULL)')])

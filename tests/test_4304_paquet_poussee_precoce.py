@@ -53,11 +53,15 @@ class Flux:
 
     def __init__(self, test, *, tests, compositions, states=("OPEN",), local=False,
                  record=False, contract_result=None, candidate_reads=None,
-                 fresh_bases=None, **extra):
+                 fresh_bases=None, contracts=None, tests_timeout=10, **extra):
         self.test = test
         self.extra = extra
         self.extra.setdefault("contracts_budget", 10)
         self.contract_result = contract_result
+        #: #9820 : geste de contrats du banc (peut avancer l'horloge) ; None
+        #: garde le contrat vert instantané des autres témoins.
+        self.contracts = contracts
+        self.tests_timeout = tests_timeout
         self.events: list[tuple] = []
         self.tests = list(tests)
         self.compositions = list(compositions)
@@ -91,7 +95,7 @@ class Flux:
         args = argparse.Namespace(
             repo=tmp, name=NAME, target="main", carrier=4304, base=None,
             local=self.local, no_packet_record=not self.record, keep_worktree=False,
-            keep_failed_hours=24.0, force=False, tests_timeout=10,
+            keep_failed_hours=24.0, force=False, tests_timeout=self.tests_timeout,
             pilot="mesh-design", sender="mesh-design", **self.extra)
         first, *rest = self.compositions
 
@@ -161,8 +165,10 @@ class Flux:
             mock.patch.object(paquet_auto, "run_freeze_checks",
                               side_effect=self.log("freeze-checks", (0, "ok", 0.1))),
             mock.patch.object(paquet_auto, "prepublication_contracts",
-                              side_effect=self.log("contracts", paquet_auto.ContractPass(
-                                  "d" * 40, "e" * 40, self.contract_result or green("contrats")))),
+                              side_effect=self.contracts or self.log(
+                                  "contracts", paquet_auto.ContractPass(
+                                      "d" * 40, "e" * 40,
+                                      self.contract_result or green("contrats")))),
             mock.patch.object(paquet_auto, "verify_contract_scope"),
             mock.patch.object(paquet_auto, "check_local_tests", side_effect=tests),
             mock.patch.object(paquet_auto, "composition_table", return_value="## Composition\n"),

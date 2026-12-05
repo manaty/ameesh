@@ -3680,6 +3680,16 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     # #7650 : `work_packet_members` est une table du module `dev`.
     packets = [dict(row) for row in
                storage.of(db).work.packet_members_since(qa_window) or ()]
+    # #9821 : l'attente jusqu'à la fusion lit toutes les compositions des
+    # lots fusionnés dans la fenêtre, y compris celles d'avant la fenêtre
+    # (`daily_waits` borne sa propre mesure à la composition).
+    seen_members = {(int(row["package_id"]), int(row["work_item_id"]))
+                    for row in packets}
+    for row in storage.of(db).work.packet_members_merged_since(qa_window) or ():
+        key = (int(row["package_id"]), int(row["work_item_id"]))
+        if key not in seen_members:
+            seen_members.add(key)
+            packets.append(dict(row))
     #: #8540 : l'adhésion au train se lit au reçu `packet` de la ligne de
     #: file et à la phase centrale du document (`integration_trains`). Une
     #: lecture en échec laisse les lignes `qa_merge` revenir (aucune adhésion
@@ -4397,6 +4407,26 @@ def format_text(report: Mapping[str, Any]) -> str:
     else:
         lines.append("Attente qa_merge de la veille (%s) : aucun lot relu mesuré"
                      % (yesterday.get("day") or "?"))
+    # #9821 : la mesure à la composition ne voit ni la durée du paquet ni les
+    # exclusions ; l'attente jusqu'à la fusion effective est publiée à côté.
+    to_merge = qa_merge.get("to_merge") or {}
+    merged_day = to_merge.get("yesterday") or {}
+    if merged_day.get("count"):
+        worst = to_merge.get("worst") or []
+        lines.append(
+            "Attente qa_merge → fusion de la veille (%s) : médiane %s sur %d lot(s), "
+            "p90 %s, max %s · %dj : %d recomposition(s), %d exclusion(s)%s"
+            % (merged_day.get("day"), _duration(merged_day.get("median_s")),
+               merged_day.get("count"), _duration(merged_day.get("p90_s")),
+               _duration(merged_day.get("max_s")),
+               int(qa_merge.get("window_days") or 0),
+               int(to_merge.get("recompositions") or 0),
+               int(to_merge.get("exclusions") or 0),
+               (" · plus longs : %s" % " ".join(
+                   "#%d %s%s" % (row["lot"], _duration(row["wait_s"]),
+                                 (" (×%d)" % row["compositions"]
+                                  if row["compositions"] > 1 else ""))
+                   for row in worst[:3])) if worst else ""))
     ci = report.get("ci") or {}
     groups = ci.get("by_workflow") or []
     if groups:

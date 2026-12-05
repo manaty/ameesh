@@ -44,6 +44,9 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
   host.memory_unavailable  a persona memory repository could not be opened on
                        the host (agent, host, cause code); the turn runs
                        without memory and tells the agent (#7682)
+  host.canon_sync_incomplete  a runner's canon sync stays incomplete (host,
+                       canon, runner, state open/resolved, kind, since,
+                       detail); read by `host_canon_diverged` (#9816)
   cost.recorded        a priced turn (turn_costs)
   thread.entry         an entry in a thread (thread_index)
   decision.created     an action proposed (actions)
@@ -138,7 +141,7 @@ CHANNEL = "ameesh_events"
 TYPES = ("incident.detached", "lot.updated", "turn.started", "turn.ended", "turn.stages",
          "turn.context", "vmadapter.worker", "agent.updated",
          "agent.moved", "agent.attach", "agent.tools", "agent.read",
-         "host.memory_unavailable",
+         "host.memory_unavailable", "host.canon_sync_incomplete",
          "cost.recorded", "thread.entry", "decision.created", "decision.closed",
          "action.updated", "receipt.attached", "approval.recorded", "alert.raised",
          "alert.resolved", "pilot.gesture", "staging.attested", "staging.sequence", "staging.request", "git.lock_removed",

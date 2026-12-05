@@ -203,8 +203,9 @@ DEFAULT_TYPES = ("stopped_with_mail", "avatar_failover", "orphan_lot",
                  # #313 : un autre mesh de l'hôte déclare le même identifiant de
                  # compte — quota et sessions partagés, contraire à 0033
                  "account_shared",
-                 # #9660 : canon refusé, ou porte fermée, sur un hôte vivant
-                 "host_canon_invalid", "host_gate_closed",
+                 # #9660 : canon refusé, ou porte fermée, sur un hôte vivant ;
+                 # #9816 : passe du canon qui reste incomplète
+                 "host_canon_invalid", "host_gate_closed", "host_canon_diverged",
                  "host_not_ready", "host_power_low",
                  "host_unavailable", "host_drain_overdue", "lease_not_taken", "backlog_empty", "mail_undeliverable",
                  # #3256 A : feuille de route épuisée (une alerte à l'owner)
@@ -468,6 +469,7 @@ TYPE_LABELS = {
     "host_not_ready": "host not ready",
     "host_canon_invalid": "host canon invalid or refused",
     "host_gate_closed": "host gate admits no lease",
+    "host_canon_diverged": "host canon sync incomplete",
     "auth_blocked": "authentication failing",
     "credential_failing": "credential failing",
     "credential_expiring": "credential expiring soon",

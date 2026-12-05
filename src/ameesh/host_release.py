@@ -1759,10 +1759,12 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
         from . import release_progress
         _, unknown = release_progress.due_roles(
             cfg, db, now=now, horizon=max(float(cfg.idle_after_s), 600.0))
-        for project in unknown:
+        for project, reason in unknown:
             out.append(_alert('release_progress_unreadable', project, now, 0.0, 0.0,
-                              'Release coverage for %s is unreadable; the elected release role '
-                              'will be woken for the cutoff.' % project,
+                              'Release coverage for %s is unreadable (%s); the elected '
+                              'release role will be woken for the cutoff.'
+                              % (project, reason),
+                              reason=reason,
                               orchestrators=list(orchestrators)))
     except Exception as exc:
         if (getattr(cfg, 'release', None) or {}).get('role'):

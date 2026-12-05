@@ -817,6 +817,42 @@ class WitnessTest(PgTestCase):
         self.assertEqual(yesterday["count"], 1, report["qa_merge"])
         self.assertEqual(yesterday["median_s"], 2 * H)
 
+    def test_9821_to_merge_lit_les_compositions_d_avant_la_fenetre(self):
+        # B cx2 : composé (et écarté) 12 jours avant, hors de la fenêtre de
+        # 8 jours, recomposé sur une nouvelle tête et fusionné dans la
+        # fenêtre : les deux compositions comptent, l'attente part du dernier
+        # verdict `ok` (nouvelle tête).
+        self._item(6201, "ameesh-dev5")
+        self.db.execute("UPDATE work_items SET state = 'merged' WHERE id = 6201")
+        self._milestone(6201, 6301, "verdict", T - 289 * H, sha="e" * 40,
+                        actor="ameesh-cx1", verdict="ok")
+        self._milestone(6201, 6302, "verdict", T - 5 * H, sha="f" * 40,
+                        actor="ameesh-cx1", verdict="ok")
+        self._milestone(6201, 6303, "merged", T - 1 * H, sha="f" * 40)
+        for package, at_ts, frozen in ((6200, T - 288 * H, "e" * 40),
+                                       (6210, T - 3 * H, "f" * 40)):
+            self.db.execute(
+                "INSERT INTO work_items (id, type, source, title, app, state, "
+                "assignee, created_at) VALUES "
+                "(%s, 'evolution', 'test', 'paquet', 'ameesh', 'merged', "
+                "'mesh-design', to_timestamp(%s))", (package, at_ts))
+            self.db.execute(
+                "INSERT INTO work_packet_members (package_id, work_item_id, "
+                "package_branch, base_sha, head_sha, unit_sha, source_sha, "
+                "frozen_sha, recorded_by, recorded_at) VALUES "
+                "(%s, 6201, 'integration/paquet', %s, %s, %s, %s, %s, "
+                "'test', to_timestamp(%s))",
+                (package, "a" * 40, "b" * 40, "c" * 40, "d" * 40, frozen, at_ts))
+        report = debit.read(self.db, cfg=self.cfg, now=T, hours=6,
+                            wait_s=2 * H, canons=[], installed="1.20.0",
+                            jobs=False)
+        to_merge = report["qa_merge"]["to_merge"]
+        self.assertEqual(to_merge["count"], 1, to_merge)
+        self.assertEqual(to_merge["worst"][0]["lot"], 6201)
+        self.assertEqual(to_merge["worst"][0]["wait_s"], 4 * H)
+        self.assertEqual(to_merge["worst"][0]["compositions"], 2)
+        self.assertEqual(to_merge["exclusions"], 1)
+
     def test_read_garde_un_hold_apres_la_fusion(self):
         # B2 (cx1) : frozen@10, merged@20, hold@30 « correctif non déployé ».
         # `build` lisait ce hold, mais `read` écartait le lot par son jalon
