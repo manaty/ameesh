@@ -17,11 +17,14 @@ class SeatHeartbeatTest(unittest.TestCase):
                 renewed.notify_all()
             return True
 
-        with SeatHeartbeat(renew=renew, ttl=0.09) as lease:
+        # ttl=0.6 gives each renewal a ttl/6 = 0.1 s deadline: with ttl=0.09
+        # the 15 ms deadline expired on a loaded runner before the `attempt`
+        # thread was scheduled, and the watchdog stopped after two renewals.
+        with SeatHeartbeat(renew=renew, ttl=0.6) as lease:
             # Wait for the renewals with a deadline: a fixed sleep only leaves
             # one interval of margin and fails when the runner is loaded.
             with renewed:
-                renewed.wait_for(lambda: len(calls) >= 3, timeout=2)
+                renewed.wait_for(lambda: len(calls) >= 3, timeout=5)
             self.assertGreaterEqual(len(calls), 3)
             self.assertFalse(lease.lost.is_set())
             watchdog = lease._thread
