@@ -223,11 +223,172 @@ class PacketMergeReleaseTest(ReleaseFixtureMixin, unittest.TestCase):
                          release_cutoff.load_state(self.cfg)["projects"].get("ameesh", {}))
         self.assertEqual(self.run_tick(_paris(10, 30))["result"], "released")
 
+    def lease_store(self, *, lock=None, holder=None):
+        work = types.SimpleNamespace(
+            land_lock=mock.Mock(side_effect=lock or (lambda key, owner, ttl, epoch=None: 7)),
+            land_unlock=mock.Mock(return_value=True),
+            land_holder=mock.Mock(side_effect=holder or (lambda key: None)))
+        # the plan itself reads no registry here (no major subject)
+        plan = release_cutoff.build_plan
+        self.enterContext(mock.patch.object(
+            release_cutoff, "build_plan",
+            side_effect=lambda *a, **k: plan(*a, **dict(k, db=None))))
+        return types.SimpleNamespace(work=work)
+
+    def test_a_packet_taking_the_lease_after_the_first_read_defers(self):
+        # review #51223: the holder read before the lock is free, the lease is not
+        reads = iter([None, {"owner": "train:pilot", "epoch": 5}])
+        store = self.lease_store(lock=lambda key, owner, ttl, epoch=None: None,
+                                 holder=lambda key: next(reads))
+        with mock.patch.object(release_cutoff.storage, "of", return_value=store):
+            report = self.run_tick(_paris(10, 6), db=object())
+        self.assertEqual(report["result"], "waiting-packet", report)
+        self.assertEqual(report["holder"], "train:pilot")
+        self.assertEqual(self.remote_head(), self.head)
+        self.assertNotIn("last_cutoff",
+                         release_cutoff.load_state(self.cfg)["projects"].get("ameesh", {}))
+
+    def test_the_slot_is_selected_again_under_the_lease(self):
+        # a packet merges between the first read and the lease: its merge is
+        # the slot, still inside the debounce; nothing is released
+        def lock(key, owner, ttl, epoch=None):
+            self.merge_packet(101, "integration/paquet-h-test2", _paris(10, 5))
+            return 7
+        store = self.lease_store(lock=lock)
+        with mock.patch.object(release_cutoff.storage, "of", return_value=store):
+            report = self.run_tick(_paris(10, 6), db=object())
+        self.assertEqual(report["result"], "debounce", report)
+        self.assertEqual(report["label"], "paquet #101")
+        self.assertEqual(self.remote_head(), self.head)
+        store.work.land_unlock.assert_called_once()
+        self.assertEqual(self.run_tick(_paris(10, 11))["label"], "paquet #101")
+
+    def test_a_refused_push_does_not_consume_the_packet(self):
+        store = self.lease_store()
+        refused = release_cutoff.TransientReleaseError("target moved")
+        with mock.patch.object(release_cutoff.storage, "of", return_value=store), \
+                mock.patch.object(release_cutoff, "land_release", side_effect=refused), \
+                mock.patch.object(release_cutoff, "send_report") as sent:
+            report = self.run_tick(_paris(10, 6), db=object())
+            again = self.run_tick(_paris(10, 7), db=object())
+        self.assertEqual(report["result"], "refused-push", report)
+        self.assertTrue(report["retry"])
+        self.assertEqual(again["result"], "refused-push")
+        self.assertNotIn("report_path", again)  # said once per head
+        self.assertEqual(sent.call_count, 1)
+        # renewed at the lease's epoch, never taken a second time
+        self.assertEqual(store.work.land_lock.call_args.kwargs.get("epoch"), 7)
+        state = release_cutoff.load_state(self.cfg)["projects"]["ameesh"]
+        self.assertNotIn("last_cutoff", state)
+        self.assertEqual(self.remote_head(), self.head)
+        released = self.run_tick(_paris(10, 30))
+        self.assertEqual(released["result"], "released", released)
+        self.assertEqual(released["label"], "paquet #100")
+
+    def test_a_lease_lost_before_landing_is_retried(self):
+        store = self.lease_store(
+            lock=lambda key, owner, ttl, epoch=None: None if epoch else 7)
+        with mock.patch.object(release_cutoff.storage, "of", return_value=store), \
+                mock.patch.object(release_cutoff, "send_report"):
+            report = self.run_tick(_paris(10, 6), db=object())
+        self.assertEqual(report["result"], "refused-push", report)
+        self.assertIn("lease", report["deviations"][0])
+        self.assertEqual(self.remote_head(), self.head)
+        self.assertNotIn("last_cutoff",
+                         release_cutoff.load_state(self.cfg)["projects"]["ameesh"])
+
     def test_release_slot_is_the_newest_packet_merge(self):
         rules, _ = release_cutoff.compiled_rules(self.cfg, "ameesh")
         self.assertTrue(release_cutoff.packet_trigger(rules))
         self.assertEqual(release_cutoff.release_slot(self.project, rules, _paris(12)),
                          (_paris(10), "paquet #100"))
+
+
+class NexlinkPacketCutTest(unittest.TestCase):
+    """Review #51223: the Nexlink model cuts under the develop lease, and only
+    a develop head green itself; `snapshot`'s `last_green` fallback is never
+    released under `packet-merge`."""
+
+    def setUp(self):
+        from ameesh.modules.nexlink import release as nx
+        self.nx = nx
+        self.temp = self.enterContext(__import__("tempfile").TemporaryDirectory(
+            dir=os.environ.get("TMPDIR")))
+        self.cfg = types.SimpleNamespace(state_dir=self.temp)
+        self.project = release_cutoff.ProjectRelease(
+            "nexlink", "/unused", target="develop", github="acme/nexlink", model="nexlink")
+        rules = types.SimpleNamespace(on_packet_merge=True, release_debounce_seconds=0)
+        for name, value in (
+                ("compiled_rules", (rules, types.SimpleNamespace(commit="d" * 40))),
+                ("release_slot", (1000.0, "paquet #50")),
+                ("fetch", None), ("send_report", {}),
+                ("write_report", "/tmp/report.json")):
+            self.enterContext(mock.patch.object(release_cutoff, name, return_value=value))
+        self.store = types.SimpleNamespace(work=types.SimpleNamespace(
+            land_lock=mock.Mock(return_value=3), land_unlock=mock.Mock(return_value=True),
+            land_holder=mock.Mock(return_value={"owner": "train:pilot"})))
+        self.enterContext(mock.patch.object(release_cutoff.storage, "of",
+                                            return_value=self.store))
+        self.enterContext(mock.patch.object(nx, "drop_abandoned"))
+        self.merge = self.enterContext(mock.patch.object(nx, "merge_candidate",
+                                                         return_value="e" * 40))
+
+    def tick(self, head, base, reading):
+        with mock.patch.object(self.nx, "snapshot",
+                               return_value=(head, base, "a" * 40, reading, None)) as snap:
+            report = self.nx.execute(self.cfg, object(), self.project, now=2000.0)
+        return report, snap
+
+    def slot(self):
+        return release_cutoff.load_state(self.cfg)["projects"].get("nexlink", {})
+
+    def test_a_red_develop_is_not_cut_from_an_older_green(self):
+        red = {"green": False, "negative": ["backend-suite"]}
+        report, _ = self.tick("b" * 40, "c" * 40, red)
+        self.assertEqual(report["result"], "refused-red", report)
+        self.merge.assert_not_called()
+        self.assertNotIn("last_cutoff", self.slot())
+        self.assertNotIn("pending_nexlink", self.slot())
+        release_cutoff.send_report.assert_called_once()
+        again, _ = self.tick("b" * 40, "c" * 40, red)
+        self.assertNotIn("report_path", again)
+        release_cutoff.send_report.assert_called_once()
+        self.store.work.land_unlock.assert_called()
+
+    def test_a_running_develop_ci_waits(self):
+        report, _ = self.tick("b" * 40, "c" * 40, {"green": False, "pending": ["x"]})
+        self.assertEqual(report["result"], "waiting-ci", report)
+        self.merge.assert_not_called()
+        self.assertNotIn("pending_nexlink", self.slot())
+
+    def test_a_packet_holding_develop_defers_the_cut(self):
+        self.store.work.land_lock.return_value = None
+        report, snap = self.tick("b" * 40, "b" * 40, {"green": True})
+        self.assertEqual(report["result"], "waiting-packet", report)
+        self.assertEqual(report["holder"], "train:pilot")
+        snap.assert_not_called()
+        self.merge.assert_not_called()
+        self.assertNotIn("last_cutoff", self.slot())
+
+    def test_a_green_develop_is_cut_under_the_lease(self):
+        order = []
+        self.store.work.land_lock.side_effect = lambda *a, **k: order.append("lock") or 3
+        self.store.work.land_unlock.side_effect = lambda *a: order.append("unlock") or True
+        self.merge.side_effect = lambda *a, **k: order.append("cut") or "e" * 40
+        with mock.patch.object(self.nx, "previous_release", return_value="a" * 40), \
+                mock.patch.object(self.nx, "already_cut", return_value=None), \
+                mock.patch.object(self.nx, "choose_version", return_value="12a"), \
+                mock.patch.object(release_cutoff, "same_tree", return_value=False), \
+                mock.patch.object(self.nx, "ensure_ref"), \
+                mock.patch.object(self.nx, "fetch"), \
+                mock.patch.object(self.nx, "ci_plan",
+                                  return_value={"parts": [{"workflow": "w.yml"}],
+                                                "max_inflight": 1}), \
+                mock.patch.object(self.nx, "workflow_step", return_value=False):
+            report, _ = self.tick("b" * 40, "b" * 40, {"green": True})
+        self.assertEqual(report["result"], "waiting-ci", report)
+        self.assertEqual(order, ["lock", "cut", "unlock"])
+        self.assertEqual(self.slot()["pending_nexlink"]["label"], "paquet #50")
 
 
 if __name__ == "__main__":

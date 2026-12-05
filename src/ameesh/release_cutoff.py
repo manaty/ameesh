@@ -3970,6 +3970,31 @@ def _acquire_target(db, project: ProjectRelease) -> tuple[str, str, int]:
         time.sleep(5.0)
 
 
+@contextlib.contextmanager
+def packet_lease(db, project: ProjectRelease):
+    """#9861 (review #51223): one attempt at the target lease, held for the
+    `with` block, never waited for in a tick. Yields `{held, holder, key,
+    owner, epoch}`: `held` False with `holder` when a packet holds it (the
+    tick waits, nothing consumed); without a database there is no lease and
+    `held` is True."""
+    if db is None:
+        yield {"held": True, "holder": None, "key": None, "owner": None, "epoch": None}
+        return
+    key = land.lock_key(project, project.target)
+    owner = "release:" + uuid.uuid4().hex
+    epoch = storage.of(db).work.land_lock(key, owner, project.lock_ttl_s)
+    if epoch is None:
+        holder = storage.of(db).work.land_holder(key) or {}
+        yield {"held": False, "holder": holder.get("owner"), "key": key,
+               "owner": None, "epoch": None}
+        return
+    try:
+        yield {"held": True, "holder": None, "key": key, "owner": owner, "epoch": epoch}
+    finally:
+        # freed again after an early unlock (landing) is a no-op at this epoch
+        storage.of(db).work.land_unlock(key, owner, epoch)
+
+
 def execute(cfg, db, project: ProjectRelease, *, now: float | None = None,
             force: bool = False, no_staging: bool = False,
             version: str | None = None) -> dict:
@@ -3996,12 +4021,24 @@ def execute(cfg, db, project: ProjectRelease, *, now: float | None = None,
         if "result" in gate:
             return gate
         lock = os.path.join(cfg.state_dir, "release", "release.lock")
-        with _locked(lock):
+        with _locked(lock), packet_lease(db, project) as lease:
+            if not lease["held"]:
+                return {"trigger": "packet-merge", "result": "waiting-packet",
+                        "cutoff_at": gate["at"], "label": gate["label"],
+                        "packet_merge": gate["merge"], "holder": lease["holder"]}
+            # review #51223: the first gate read the holder before the lock; a
+            # packet may have merged since. The slot and the head are selected
+            # again under the lease, which the release keeps until it lands.
+            gate = _packet_gate(cfg, db, project, rules, now=now, force=force,
+                                state=state, state_slot=state_slot, leased=True)
+            if "result" in gate:
+                return gate
             return _execute_locked(cfg, db, project, now=now, force=force,
                                    no_staging=no_staging, version=version,
                                    at=gate["at"], label=gate["label"], rules=rules,
                                    source=source, state=state, state_slot=state_slot,
-                                   packet_merge=gate["merge"])
+                                   packet_merge=gate["merge"], lease=lease,
+                                   packet_head=gate["head"])
     at, label = cutoff_slot(rules, now)
     if not force and float(state_slot.get("last_cutoff") or 0) >= at:
         return {"result": "already-recorded", "cutoff_at": at, "label": label}
@@ -4047,7 +4084,7 @@ def execute(cfg, db, project: ProjectRelease, *, now: float | None = None,
 
 
 def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: bool,
-                 state: dict, state_slot: dict) -> dict:
+                 state: dict, state_slot: dict, leased: bool = False) -> dict:
     """#9861: `{at, label}` when the newest packet merge is to be released now,
     otherwise the quiet report of why this tick waits.
 
@@ -4055,7 +4092,8 @@ def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: 
     lease (its CI is running: the release follows its merge) and the head's
     CI are read again at the next tick. A merge already inside the latest tag
     is recorded once; a tag created after it and still inside the window is
-    reconciled like a cutoff's (crash after the push).
+    reconciled like a cutoff's (crash after the push). `leased`: read under
+    the target lease, which this release holds (review #51223).
     """
     fetch(project.repo, project.remote, project.target)
     ref = "%s/%s" % (project.remote, project.target)
@@ -4066,7 +4104,8 @@ def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: 
     at, label = merge["at"], "paquet #%d" % merge["pr"]
     base = {"trigger": "packet-merge", "cutoff_at": at, "label": label,
             "packet_merge": merge["sha"]}
-    slot = {"at": at, "label": label, "merge": merge["sha"]}
+    slot = {"at": at, "label": label, "merge": merge["sha"],
+            "head": commit_of(project.repo, ref)}
     if force:
         return slot
     if float(state_slot.get("last_cutoff") or 0) >= at:
@@ -4083,39 +4122,40 @@ def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: 
     if due(rules, now, state_slot, slot=(at, label)) is None:
         debounce = float(getattr(rules, "release_debounce_seconds", 0) or 0)
         return dict(base, result="debounce", resume_at=at + debounce)
-    if db is not None:
+    if db is not None and not leased:
         holder = storage.of(db).work.land_holder(land.lock_key(project, project.target))
         if holder:
             return dict(base, result="waiting-packet", holder=holder.get("owner"))
     return slot
 
 
-def _packet_head_wait(cfg, db, project: ProjectRelease, plan, *, at: float, label: str,
-                      state: dict, state_slot: dict, started: float) -> dict:
+def packet_head_wait(cfg, db, project: ProjectRelease, *, head: str, reading: dict,
+                     at: float, label: str, state: dict, state_slot: dict,
+                     started: float, canon_commit: str, version: str | None) -> dict:
     """#9861: the target head is not green itself (nor by its packet's tree):
     no release of an older green commit. A running CI waits quietly; a proven
     red is reported once per head, and the next merge or a green rerun
-    releases."""
-    reading = plan.ci or {}
+    releases. Shared with the release models (Nexlink, review #51223)."""
+    reading = reading or {}
     red = bool(reading.get("negative") or reading.get("required_negative")
                or reading.get("failed"))
     report = {"schema": SCHEMA, "trigger": "packet-merge",
               "result": "refused-red" if red else "waiting-ci",
-              "project": project.name, "target_head": plan.head,
+              "project": project.name, "target_head": head,
               "cutoff_at": at, "label": label, "ci": reading,
               "started_at": started, "completed_at": time.time(),
-              "canon_commit": plan.canon_commit}
-    if not red or state_slot.get("last_red_head") == plan.head:
+              "canon_commit": canon_commit}
+    if not red or state_slot.get("last_red_head") == head:
         return report
-    state_slot["last_red_head"] = plan.head
+    state_slot["last_red_head"] = head
     save_state(cfg, state)
-    report["report_path"] = write_report(cfg, project, dict(report, version=plan.version))
+    report["report_path"] = write_report(cfg, project, dict(report, version=version))
     if db is not None:
         send_report(cfg, db, project,
                     "Release %s en attente : la tête %s de %s est rouge (CI %s) après "
                     "la fusion du %s. Aucun tag, aucun déploiement ; la release part "
                     "dès que la tête est verte."
-                    % (project.name, plan.head[:12], project.target,
+                    % (project.name, head[:12], project.target,
                        ci_state_text(reading), label), report, urgent=True)
     return report
 
@@ -4123,8 +4163,14 @@ def _packet_head_wait(cfg, db, project: ProjectRelease, plan, *, at: float, labe
 def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool,
                     no_staging: bool, version: str | None, at: float, label: str,
                     rules, source, state: dict, state_slot: dict,
-                    packet_merge: str | None = None) -> dict:
-    """The body of a release, under the local lock and the target lease."""
+                    packet_merge: str | None = None, lease: dict | None = None,
+                    packet_head: str | None = None) -> dict:
+    """The body of a release, under the local lock and the target lease.
+
+    #9861 (review #51223): under `packet-merge`, `lease` is the target lease
+    taken before the slot was selected; it is renewed, not taken again, to
+    land, and a refused push does not consume the slot (the next tick
+    retries the same packet)."""
     started = time.time()
     # Durable reconciliation: a tag created at/after the cutoff means that
     # cutoff was already released (manual release, second host, crash).
@@ -4182,10 +4228,19 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
     # #3186 : un run de la tête jamais conclu n'est pas une preuve ; il est
     # relancé une fois, la release suit le dernier vert.
     reruns = rerun_head(project, plan)
+    if packet_head and plan.head != packet_head:
+        # a commit outside the packet train moved the target under the lease:
+        # read again at the next tick, nothing consumed
+        return {"schema": SCHEMA, "trigger": "packet-merge", "result": "head-moved",
+                "project": project.name, "cutoff_at": at, "label": label,
+                "target_head": plan.head, "selected_head": packet_head,
+                "completed_at": time.time()}
     if packet_trigger(rules) and not force and not plan.kept_active \
             and plan.base != plan.head:
-        return _packet_head_wait(cfg, db, project, plan, at=at, label=label,
-                                 state=state, state_slot=state_slot, started=started)
+        return packet_head_wait(cfg, db, project, head=plan.head, reading=plan.ci,
+                                at=at, label=label, state=state, state_slot=state_slot,
+                                started=started, canon_commit=plan.canon_commit,
+                                version=plan.version)
     if plan.kept_active:
         return _kept_active(cfg, db, project, state, state_slot, at, label,
                             plan.base, plan.kept_active, plan.canon_commit)
@@ -4270,23 +4325,56 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
     version_sha = create_version_commit(project, plan, cfg=cfg, db=db)
     push_error = None
     landed = None
-    if db is not None:
+    if lease is not None and lease["epoch"] is not None:
+        key, owner = lease["key"], lease["owner"]
+        epoch = storage.of(db).work.land_lock(key, owner, project.lock_ttl_s,
+                                              epoch=lease["epoch"])
+    elif lease is None and db is not None:
         key, owner, epoch = _acquire_target(db, project)
     else:
         key = owner = epoch = None
+    if lease is not None and lease["epoch"] is not None and epoch is None:
+        # never landed without the lease: a packet may hold the target now
+        push_error = TransientReleaseError(
+            "target lease %s lost before landing (expired, taken by a packet)" % key)
     try:
-        try:
-            landed = land_release(project, plan, version_sha, plan.version)
-        except TransientReleaseError:
-            # One recomputation, as the pilot asked; a second refusal is a
-            # report, never a force.
+        if push_error is None:
             try:
                 landed = land_release(project, plan, version_sha, plan.version)
-            except TransientReleaseError as exc:
-                push_error = exc
+            except TransientReleaseError:
+                # One recomputation, as the pilot asked; a second refusal is a
+                # report, never a force.
+                try:
+                    landed = land_release(project, plan, version_sha, plan.version)
+                except TransientReleaseError as exc:
+                    push_error = exc
     finally:
         if epoch is not None:
             storage.of(db).work.land_unlock(key, owner, epoch)
+    if push_error is not None and packet_merge:
+        # review #51223: a transient refusal (lease lost, target moved) is
+        # retried with the same packet at the next tick, said once per head
+        state_slot["last_result"] = "refused-push"
+        state_slot["last_label"] = label
+        report = {"schema": SCHEMA, "trigger": "packet-merge", "result": "refused-push",
+                  "project": project.name, "version": plan.version,
+                  "release_sha": version_sha, "target_head": plan.head,
+                  "cutoff_at": at, "label": label, "canon_commit": plan.canon_commit,
+                  "ci": plan.ci, "started_at": started, "retry": True,
+                  "deviations": [str(push_error)], "completed_at": time.time()}
+        if state_slot.get("last_push_refused_head") == plan.head:
+            save_state(cfg, state)
+            return report
+        state_slot["last_push_refused_head"] = plan.head
+        report["report_path"] = write_report(cfg, project, report)
+        save_state(cfg, state)
+        if db is not None:
+            send_report(cfg, db, project,
+                        "Release %s non landée sur %s (%s) : la poussée a été refusée. "
+                        "Aucun tag publié ; le créneau n'est pas consommé, la release "
+                        "est retentée au prochain tic. %s"
+                        % (plan.version, project.target, label, push_error), report)
+        return report
     if push_error is not None:
         state_slot["last_cutoff"] = at
         state_slot["last_result"] = "refused-push"
