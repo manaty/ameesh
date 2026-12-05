@@ -2263,9 +2263,10 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
         # L157 : durée estimée, réel mesuré, écart ; historique des estimations
         from . import estimates
         delays = item["delays"] or {}
-        item["estimate"] = estimates.view(
-            item, merged_ts=delays.get("merged_ts") or delays.get("delivered_ts"))
         item["estimates"] = storage.of(db).work.estimates(lot_id)
+        item["estimate"] = estimates.view(
+            item, merged_ts=delays.get("merged_ts") or delays.get("delivered_ts"),
+            estimates=item["estimates"])
         # L157b : estimation de référence (lecture de la table publiée)
         item["estimate_reference"] = estimates.proposal(
             db, type=item.get("type"), size=item.get("change_size"),
@@ -2510,8 +2511,9 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             introduced = (work_projects.introduction(cfg, db, args.app, creator)
                           if args.new_project and args.app else "")
             minutes = estimates.parse(args.estimate) if args.estimate else None
-            warn_estimate = (estimates.check(db, args.actor, minutes)
-                             if args.type != "follow-up" else None)
+            # #9775 : l'obligation d'estimer est tenue par `work.add` (le
+            # module estime le lot) ; ici, seul l'avertissement humain reste.
+            warn_estimate = False
             check = (work.check_assignee(db, args.assignee, externe=args.externe, cfg=cfg)
                      if args.assignee else None)
             # #2988 : tête relue, détection d'une revue et voisins calculés
@@ -2549,6 +2551,7 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 external_session=args.external_session,
                 branch=args.branch, branch_target=args.target, priority=args.priority,
                 estimate=minutes, estimate_source=args.estimate_source, size=args.size,
+                require_estimate=args.type != "follow-up",
                 note=note,
                 force=args.force,
                 parent_lot=args.parent_lot, footprint=footprint, impact=impact,
@@ -2615,7 +2618,14 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                                                 in_flight=getattr(overlap, "in_flight", None)),
                       file=sys.stderr)
             print(('%s #%d created in %s: %s%s%s%s') % (v.noun, item["id"], item["state"], item["title"], " (plan: %s)" % item["package_id"] if item.get("package_id") else "", " (priority %s)" % work.PRIORITY_LABELS.get(item.get("priority"))
-                if item.get("priority") else "", " — estimated %s" % estimates.label(minutes) if minutes else ""))
+                if item.get("priority") else "", " — estimated %s" % estimates.label(item["estimate_minutes"]) if item.get("estimate_minutes") else ""))
+            warn_estimate = (args.type != "follow-up"
+                             and not item.get("estimate_minutes")
+                             and not estimates.is_agent(db, args.actor))
+            if item.get("estimate_warning"):
+                # #9775 : le lot est créé, l'estimation du module ne l'a pas
+                # suivie ; le dire, ne pas le taire.
+                print("warning: %s" % item["estimate_warning"], file=sys.stderr)
             if item.get("external_executor"):
                 print("executor : %s (external, reserved; not assigned — L165 does not "
                       "take it)" % item["external_executor"])
@@ -2720,6 +2730,10 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 # #5025 N7 : l'attribution est écrite, mais l'avis à l'ancien
                 # assigné n'est pas parti ; le dire, ne pas le taire.
                 print("warning: %s" % out["reassignment_warning"], file=sys.stderr)
+            if out.get("estimate_warning"):
+                # #9775 : l'attribution est écrite, l'estimation du module ne
+                # l'a pas suivie ; le dire, ne pas le taire.
+                print("warning: %s" % out["estimate_warning"], file=sys.stderr)
             _print_assignment(out["check"])
             return 0
         if args.work_command == "external-executor":
@@ -3127,6 +3141,12 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     if est.get("minutes") else "",
                     "" if est.get("started_ts") is None
                     else " — measured start %s" % _fmt_moment(est["started_ts"])])))
+                div = est.get("divergence")
+                if div:
+                    print("module   : %s %s p50 · %s p80 — human estimate %s is %s"
+                          % (div["metric"], estimates.label(div["p50_minutes"]),
+                             estimates.label(div["p80_minutes"]),
+                             estimates.label(div["human_minutes"]), div["reason"]))
                 print("reference: %s%s" % (
                     estimates.proposal_label(item["estimate_reference"]),
                     " — size %s" % estimates.SIZE_LABELS.get(item["change_size"])

@@ -12,7 +12,7 @@ class WatcherRowsTest(unittest.TestCase):
         store = mock.Mock()
         store.ci.running.return_value = rows
         store.ci.conclude.return_value = True
-        store.work.open_for_sweep.return_value = []
+        store.work.open_for_ci.return_value = []
         def api(path):
             run_id = int(path.rsplit('/', 1)[-1])
             if run_id == 1:
@@ -42,7 +42,7 @@ class WatcherRowsTest(unittest.TestCase):
         store = mock.Mock()
         store.ci.running.return_value = [dict(run_id=4, head_sha='a', branch='main')]
         store.ci.conclude.return_value = False
-        store.work.open_for_sweep.return_value = []
+        store.work.open_for_ci.return_value = []
         def api(path):
             raise plan_github.GithubError('gone', status=410)
         logs = []

@@ -914,8 +914,11 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         'external_claim_harness', 'external_claim_binding'
     ]),
     -- L157 (0052) : historique des estimations d'un lot (de l'ÉTAT)
+    -- #9775 (0643) : l'auteur de l'estimation (humain ou module), son p80 et
+    -- sa grandeur — des nombres et un libellé, jamais un contenu.
     ('work_item_estimates', ARRAY[
-        'id', 'work_item_id', 'minutes', 'source', 'estimated_by', 'at'
+        'id', 'work_item_id', 'minutes', 'source', 'estimated_by',
+        'kind', 'p80_minutes', 'metric', 'at'
     ]),
     -- L157b (0054) : tables de référence des durées publiées par l'auditeur
     -- (des nombres par type, taille, hôte, harnais et estimateur : de l'ÉTAT)

@@ -728,6 +728,7 @@ def add(
     priority: int | None = None,
     estimate=None,
     estimate_source: str | None = None,
+    require_estimate: bool = False,
     size: str | None = None,
     note: str = "",
     force: str | None = None,
@@ -752,8 +753,17 @@ def add(
     (`deep_analysis.on_lot_created`, rendu sous la clé `deep_analysis`).
 
     L157 : `estimate` (« 2h », « 90m », ou des minutes) est la durée estimée,
-    posée avec sa source et son auteur (`actor`). La règle « obligatoire pour
-    un agent » est appliquée par les points d'entrée (`estimates.check`).
+    posée avec sa source et son auteur (`actor`). #9775 : le module estime le
+    lot à la création (p50/p80 d'effort) quand le point d'entrée le demande ou
+    quand le lot naît déjà assigné — une création assignée est une assignation
+    pour cet exécutant, même sans `require_estimate` (porteur de requalification
+    du train, B de cx2) ; sans estimation humaine, cette estimation satisfait
+    l'obligation d'estimer d'un agent. `require_estimate` (les points d'entrée
+    CLI et courrier le posent) : le corpus est construit, et s'il ne peut pas
+    placer le lot, l'ancien refus (`estimates.check`) demeure. Un échec du
+    module ne défait jamais la création (`estimate_warning` sur le lot rendu) ;
+    un appelant interne (incident, paquet) qui crée sans assigné ne paie pas la
+    construction du corpus, son lot est réestimé à l'assignation.
     L157b : `size` (`s`, `m`, `l`) est la taille déclarée du changement, une
     clé de la table de référence des durées.
     #506: `note` is appended to the creation event (a project introduced
@@ -853,12 +863,70 @@ def add(
             cfg if cfg is not None else getattr(db, "cfg", None), db,
             app=app, title=title, body=body, branch_target=branch_target or "")
         footprint = list(impact["footprint"]) if impact else []
+    # #9775 : le module estime le lot aux points d'entrée qui tiennent
+    # l'obligation d'estimer (CLI, courrier) et quand le lot naît déjà assigné :
+    # une création assignée est une assignation pour cet exécutant, y compris
+    # pour un appelant interne (porteur de requalification du train, B de cx2
+    # sur 4caf57cd6). Une estimation humaine reste celle qui prime ; celle du
+    # module est conservée à côté. Sans estimation humaine, celle du module
+    # SATISFAIT l'obligation (L157) ; si le corpus ne peut pas la placer,
+    # l'ancienne règle s'applique aux points d'entrée qui la tiennent.
+    #
+    # Revue B1 (cx2, mty-amh-impl-12) : l'estimation est un service rendu, pas
+    # une condition de la création.
+    # * tout échec du module laisse le lot sans estimation de module et rend
+    #   la main (l'estimation humaine, si elle est fournie, suffit ; sans
+    #   aucune estimation, seul `require_estimate` retrouve l'ancien refus) ;
+    # * un appelant interne (empreinte §16, incident, paquet, veille, porte)
+    #   qui crée SANS assigné ne pose pas `require_estimate` : il ne construit
+    #   pas le corpus, qui lirait jusqu'à 1000 lots et tiendrait ses verrous de
+    #   transaction pendant des requêtes de lecture. Son lot est réestimé à
+    #   l'assignation, hors transaction, par `assign` ; s'il naît assigné,
+    #   l'estimation est faite ici, comme une assignation.
+    module = None
+    estimate_kind = None
+    estimate_warning = None
+    if type != "follow-up":
+        from . import estimates, work_estimate
+        if require_estimate or assignee:
+            seen_by = ""
+            if actor:
+                seen_by = (actor if actor.startswith(HUMAN_PREFIX)
+                           else (known_human(db, actor, cfg) or ""))
+            try:
+                module = work_estimate.automatic(
+                    db, project=app or workstream or "", type=type, size=size or "",
+                    assignee=assignee, title=title, body=body, cfg=cfg,
+                    seen_by=seen_by)
+            except Exception as exc:  # noqa: BLE001 - la création tient
+                module = None
+                # `type` est le paramètre (le type du lot) : le nom de la
+                # classe passe par `exc`, jamais par le builtin masqué.
+                estimate_warning = ("module estimate unavailable: %s"
+                                    % (str(exc).strip() or exc.__class__.__name__))
+        if estimate in (None, "") and module is not None:
+            estimate = module["minutes"]
+            estimate_source = "module"
+            estimate_kind = "module"
+        elif estimate not in (None, ""):
+            estimate_kind = "human"
+        elif require_estimate:
+            # #9775 : les points d'entrée (CLI, courrier) tiennent l'obligation
+            # d'estimer ; un appelant interne (incident, paquet) peut créer un
+            # lot sans estimation, comme avant.
+            estimates.check(db, actor, None)
     fields = dict(
         title=title, type=type, source=source, app=app, body=body,
         issue_ref=issue_ref, workstream=workstream, assignee=assignee,
         budget_usd=budget_usd, actor=actor, package=package, externe=externe,
         cfg=cfg, branch=branch, branch_target=branch_target, priority=priority,
         estimate=estimate, estimate_source=estimate_source, size=size,
+        estimate_kind=estimate_kind,
+        estimate_p80=(module or {}).get("p80_minutes")
+        if estimate_kind == "module" else None,
+        estimate_metric=(module or {}).get("metric")
+        if estimate_kind == "module" else None,
+        module_estimate=module if estimate_kind == "human" else None,
         note=note, force=force, parent_lot=parent_lot,
         mark_item_id=mark_item_id, mark_note=mark_note,
         unique_execution=unique_execution, unique_ref=unique_ref, team_queue=True,
@@ -866,10 +934,16 @@ def add(
         footprint=footprint, impact=impact)
     from . import packet_composition
     if not packet_composition.is_carrier(branch=branch, title=title):
-        return _create(db, **fields)
-    return _create_packet_carrier(
-        db, fields=fields, app=app, target=branch_target or "",
-        composition_owner=composition_owner)
+        item = _create(db, **fields)
+    else:
+        item = _create_packet_carrier(
+            db, fields=fields, app=app, target=branch_target or "",
+            composition_owner=composition_owner)
+    if estimate_warning and not item.get("existing"):
+        # #9775 (revue B1) : le lot est créé, l'estimation du module ne l'a
+        # pas suivi ; le dire, ne pas le taire.
+        item["estimate_warning"] = estimate_warning
+    return item
 
 
 def _create_packet_carrier(db: Db, *, fields: dict, app: str, target: str,
@@ -997,6 +1071,8 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             body="", issue_ref=None, workstream=None, assignee=None, budget_usd=None,
             actor="", package=None, externe=False, cfg=None, branch=None,
             branch_target=None, priority=None, estimate=None, estimate_source=None,
+            estimate_kind=None, estimate_p80=None, estimate_metric=None,
+            module_estimate=None,
             size=None, note="", force=None, parent_lot=None, mark_item_id=None,
             mark_note="", unique_execution: bool = False,
             unique_ref: str | None = None, team_queue: bool,
@@ -1140,7 +1216,12 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             branch=branch, branch_target=branch_target, priority=priority,
             estimate_minutes=minutes,
             estimate_source=(" ".join(str(estimate_source or "").split()) or None)
-            if minutes else None, change_size=size or None,
+            if minutes else None,
+            estimate_kind=estimate_kind,
+            estimate_p80=estimate_p80,
+            estimate_metric=estimate_metric,
+            module_estimate=module_estimate,
+            change_size=size or None,
             queued_note=queued and _queued_note(queued, created),
             forced_note=queued and _forced_note(queued, created, force, actor),
             mark_item_id=mark_item_id, mark_note=mark_note, parent_lot=parent_lot,
@@ -2989,7 +3070,34 @@ def assign(db: Db, item_id: int, assignee: str, *, externe: bool = False, actor:
     if branch:
         row = set_branch(db, item_id, branch, branch_target, actor=actor)
     out = {"item": row, "check": check, "previous": previous}
-    if (row.get("assignee") or None) != (previous or None):
+    changed_holder = (row.get("assignee") or None) != (previous or None)
+    if changed_holder and item.get("type") != "follow-up":
+        # #9775 : le module réestime pour l'assigné réel. L'estimation humaine
+        # en vigueur n'est jamais écrasée ; sans elle, celle du module est
+        # posée en vigueur.
+        from . import work_estimate
+        seen_by = ""
+        if actor:
+            seen_by = (actor if actor.startswith(HUMAN_PREFIX)
+                       else (known_human(db, actor, cfg) or ""))
+        try:
+            module = work_estimate.automatic(
+                db, project=row.get("app") or row.get("workstream") or "",
+                type=row.get("type") or "", size=row.get("change_size") or "",
+                assignee=row.get("assignee"), title=row.get("title") or "",
+                body=row.get("body") or "", cfg=cfg, seen_by=seen_by)
+            if module:
+                updated = storage.of(db).work.record_module_estimate(
+                    item_id, minutes=module["minutes"],
+                    p80=module["p80_minutes"], metric=module["metric"])
+                if updated is not None:
+                    row = updated
+                    out["item"] = row
+                out["module_estimate"] = module
+        except Exception as exc:  # noqa: BLE001 - the assignment itself holds
+            out["estimate_warning"] = ("module estimate unavailable: %s"
+                                       % (str(exc).strip() or type(exc).__name__))
+    if changed_holder:
         # #540 : un lot rendu à la file d'équipe quitte aussi l'ancien assigné
         notified, warning = _notify_reassigned(db, item, previous,
                                                row.get("assignee") or "", actor)

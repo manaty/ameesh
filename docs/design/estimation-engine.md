@@ -15,7 +15,8 @@ never queries a backend.
 Out of scope here (later lots): the command itself (#9773; its data adapter and
 text output are described in [estimation-command.md](estimation-command.md)),
 the published reference table v2 (#9774), automatic estimation on `work add`
-(#9775), human effort from traces (#9777), and the daily bias report (#9776).
+(#9775; described in [estimation-auto.md](estimation-auto.md)), human effort
+from traces (#9777), and the daily bias report (#9776).
 Lot #9771 fixed the input facts, the grouping/fallback rules and the output
 contract those lots consume; lot #9772 added similar lots, the rework cost and
 the abandonment rate (sections below).

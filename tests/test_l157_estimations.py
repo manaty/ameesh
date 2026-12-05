@@ -382,8 +382,10 @@ class EstimatesPgTest(PgTestCase):
 
     def test_mail_new_lot(self):
         env = self.env(AMEESH_ALERT_ORCHESTRATORS="orch")
+        # #9775 : l'obligation d'estimer est tenue par `work.add` (le module
+        # peut estimer) ; le projet est donc résolu d'abord.
         proc = self.cli("send", "dev1", "Nouveau travail.", "--from", "orch", "--new-lot",
-                        "Sans durée", env=env)
+                        "Sans durée", "--app", "p", "--new-project", env=env)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("message not delivered", proc.stderr)
         self.assertIn("estimate required", proc.stderr)

@@ -675,8 +675,9 @@ class WorkItems(interface.WorkItems):
     def add(self, *, type, source, app, title, body, issue_ref, workstream,  # noqa: A002
             assignee, budget_usd, note, actor, package_id=None, package_parent=None,
             branch=None, branch_target=None, priority=None, estimate_minutes=None,
-            estimate_source=None, change_size=None, queued_note=None,
-            forced_note=None, mark_item_id=None, mark_note="",
+            estimate_source=None, estimate_kind=None, estimate_p80=None,
+            estimate_metric=None, module_estimate=None, change_size=None,
+            queued_note=None, forced_note=None, mark_item_id=None, mark_note="",
             parent_lot=None, unique_execution=False, unique_ref=None,
             external_executor=None, external_session=None,
             footprint=None, footprint_unknown=False) -> dict:
@@ -832,14 +833,26 @@ class WorkItems(interface.WorkItems):
                  budget_usd, package_id, package_parent, branch, branch_target,
                  None if priority is None else int(priority),
                  estimate_minutes, estimate_source if estimate_minutes else None,
-                 (actor or "") if estimate_minutes else None, bool(estimate_minutes),
+                 ("module" if estimate_kind == "module" else (actor or ""))
+                 if estimate_minutes else None, bool(estimate_minutes),
                  change_size or None, external_executor or None,
                  external_session or None, unique_ref or None),
             )
             item = rows[0]
             if estimate_minutes:
-                WorkItems(tx)._estimate_row(int(item["id"]), estimate_minutes,
-                                            estimate_source, actor)
+                WorkItems(tx)._estimate_row(
+                    int(item["id"]), estimate_minutes, estimate_source,
+                    "module" if estimate_kind == "module" else actor,
+                    kind=estimate_kind or "human", p80=estimate_p80,
+                    metric=estimate_metric)
+            if module_estimate and estimate_kind != "module":
+                # #9775: a human estimate is in force; the module's own
+                # estimate is kept beside it, never in front of it.
+                WorkItems(tx)._estimate_row(
+                    int(item["id"]), module_estimate["minutes"], "module",
+                    "module", kind="module",
+                    p80=module_estimate.get("p80_minutes"),
+                    metric=module_estimate.get("metric"))
             WorkItems(tx)._event(int(item["id"]), "intake", note, actor)
             if footprint_unknown:
                 # Port du module sur la transaction de création (revue B de
@@ -3259,6 +3272,23 @@ class WorkItems(interface.WorkItems):
             f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
             " ORDER BY id LIMIT %%s" % item_columns(self.db), (int(limit),))
 
+    def open_for_ci(self) -> list[dict]:
+        """#9819 : les lots ouverts que le veilleur CI lit — identité, titre,
+        branche, cible, tête, assigné, références, sans le corps ni les
+        colonnes de vue — sans limite.
+
+        Le relevé les lit à chaque passage. Une page bornée (500) faisait
+        accepter un gel au-delà par la garde du gel, puis perdait son run,
+        son compagnon et le courrier de fin de CI. Le doute de la page ne
+        doit pas exister : la lecture est légère et porte tous les lots."""
+        return self.db.query(
+            "SELECT id, app, title, branch, branch_target, branch_head, assignee,"
+            "       issue_ref, pr_ref"
+            "  FROM work_items"
+            " WHERE (branch IS NOT NULL OR assignee IS NOT NULL)"
+            f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
+            " ORDER BY id")
+
     def open_for(self, assignee) -> list[dict]:
         """Les lots ouverts (ni fusionnés, ni promus, ni fermés) d'un assigné."""
         return self.db.query(
@@ -4153,11 +4183,16 @@ class WorkItems(interface.WorkItems):
             " ORDER BY id", (float(since_ts), *cited))
 
     # -- durée estimée et durée réelle (L157) ------------------------------------
-    def _estimate_row(self, item_id, minutes, source, actor) -> None:
+    def _estimate_row(self, item_id, minutes, source, actor, *, kind="human",
+                      p80=None, metric=None) -> None:
         self.db.execute(
-            "INSERT INTO work_item_estimates (work_item_id, minutes, source, estimated_by)"
-            " VALUES (%s, %s, %s, %s)",
-            (int(item_id), int(minutes), source or None, actor or ""))
+            "INSERT INTO work_item_estimates (work_item_id, minutes, source,"
+            " estimated_by, kind, p80_minutes, metric)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (int(item_id), int(minutes), source or None, actor or "",
+             "module" if kind == "module" else "human",
+             int(p80) if p80 is not None else None,
+             (metric or None) if kind == "module" else None))
 
     def _intake_footprint(self, item_id, paths, actor):
         """#4186 : écrit les chemins d'empreinte `intake` absents (union), avec
@@ -4189,10 +4224,40 @@ class WorkItems(interface.WorkItems):
         """L'historique des estimations d'un lot, de la plus ancienne à la
         plus récente."""
         return self.db.query(
-            "SELECT id, work_item_id, minutes, source, estimated_by,"
+            "SELECT id, work_item_id, minutes, source, estimated_by, kind,"
+            "       p80_minutes, metric,"
             "       extract(epoch from at)::float8 AS at_ts"
             "  FROM work_item_estimates WHERE work_item_id = %s ORDER BY at, id",
             (int(item_id),))
+
+    def record_module_estimate(self, item_id, *, minutes, p80, metric) -> dict | None:
+        """#9775 : écrit l'estimation du module pour un lot et la pose en
+        vigueur quand celle qui l'est déjà vient du module (à chaque
+        assignation, le module suit l'assigné réel) ou qu'il n'y en a pas.
+        Une estimation humaine n'est jamais écrasée ; rend le lot relu, ou
+        None si le lot est terminé (l'historique n'est alors pas écrit)."""
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                "SELECT id, estimate_minutes, estimate_source FROM work_items"
+                " WHERE id = %%s AND state NOT IN %s FOR UPDATE" % _CLOSED,
+                (int(item_id),))
+            if not rows:
+                return None
+            WorkItems(tx)._estimate_row(
+                int(item_id), int(minutes), "module", "module", kind="module",
+                p80=p80, metric=metric)
+            if (rows[0].get("estimate_minutes") is None
+                    or (rows[0].get("estimate_source") or "") == "module"):
+                updated = tx.query(
+                    "UPDATE work_items SET estimate_minutes = %%s,"
+                    "       estimate_source = 'module', estimate_by = 'module',"
+                    "       estimate_at = now() WHERE id = %%s RETURNING %s"
+                    % item_columns(self.db),
+                    (int(minutes), int(item_id)))
+                return updated[0] if updated else None
+            read = tx.query("SELECT %s FROM work_items WHERE id = %%s"
+                            % item_columns(self.db), (int(item_id),))
+            return read[0] if read else None
 
     def mark_started(self, agent, item_ids, note) -> list[int]:
         """Un tour de `agent` commence sur ces lots : ceux qui lui sont
@@ -4252,16 +4317,23 @@ class WorkItems(interface.WorkItems):
             "  LEFT JOIN LATERAL (SELECT min(m.at) AS at FROM work_item_milestones m"
             "                 WHERE m.work_item_id = w.id"
             "                   AND m.kind = 'delivered') fdel ON true"
+            # #9775 : l'estimation en vigueur au début est humaine quand il y
+            # en a une ; la ligne du module, écrite à la création à côté de
+            # l'humaine, ne la remplace pas dans le rapport.
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e"
             "                      WHERE e.work_item_id = w.id AND w.started_at IS NOT NULL"
             "                        AND e.at <= w.started_at"
-            "                      ORDER BY e.at DESC, e.id DESC LIMIT 1) b ON true"
+            "                      ORDER BY (coalesce(e.kind, 'human') <> 'human'),"
+            "                               e.at DESC, e.id DESC LIMIT 1) b ON true"
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e WHERE e.work_item_id = w.id"
             "                      ORDER BY e.at, e.id LIMIT 1) f ON true"
+            # #9775 : une révision est une estimation HUMAINE ; les lignes du
+            # module (création, assignation) ne comptent pas comme corrections.
             "  LEFT JOIN LATERAL (SELECT count(*) AS n FROM work_item_estimates e"
-            "                      WHERE e.work_item_id = w.id) n ON true"
+            "                      WHERE e.work_item_id = w.id"
+            "                        AND coalesce(e.kind, 'human') = 'human') n ON true"
             f" WHERE (w.state <> '{lifecycle.CLOSED}' OR w.close_reason = 'delivered')"
             # #8194 : un suivi n'entre ni dans `work estimates` ni dans la table
             # de référence (ni, par elle, dans l'alerte estimate_bias)

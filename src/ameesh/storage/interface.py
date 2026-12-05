@@ -2871,7 +2871,16 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def estimates(self, item_id: int) -> list[dict]:
         """L157 : l'historique des estimations d'un lot (`minutes`, `source`,
-        `estimated_by`, `at_ts`), de la plus ancienne à la plus récente."""
+        `estimated_by`, `kind`, `p80_minutes`, `metric`, `at_ts`), de la plus
+        ancienne à la plus récente. #9775 : `kind` distingue l'estimation
+        humaine de celle du module, qui porte en plus son p80 et sa grandeur."""
+
+    @abc.abstractmethod
+    def record_module_estimate(self, item_id: int, *, minutes: int, p80: int | None,
+                               metric: str | None) -> dict | None:
+        """#9775 : écrit l'estimation du module et, si le lot n'a aucune
+        estimation en vigueur, la pose comme telle. Une estimation humaine
+        n'est jamais écrasée ; None si le lot est terminé."""
 
     @abc.abstractmethod
     def mark_started(self, agent: str, item_ids, note: str) -> list[int]:
@@ -3275,6 +3284,12 @@ class WorkItems(Domain):
     def open_for_sweep(self, limit: int) -> list[dict]:
         """L118 : les lots ouverts que le relevé des fusions examine (avec une
         branche ou un assigné), du plus ancien au plus récent."""
+
+    @abc.abstractmethod
+    def open_for_ci(self) -> list[dict]:
+        """#9819 : tous les lots ouverts du veilleur CI (branche ou assigné),
+        sans limite et sans le corps : une page bornée perdait le lot d'un gel
+        au-delà, donc son run et le courrier de fin de CI."""
 
     @abc.abstractmethod
     def open_for(self, assignee: str) -> list[dict]:

@@ -42,7 +42,7 @@ import signal
 import sys
 import threading
 
-from . import packet_close, packet_composition, plan_git, plan_github, work
+from . import estimates, packet_close, packet_composition, plan_git, plan_github, work
 from .canon import GitError
 from .deprecated import DeprecatedAlias
 
@@ -549,19 +549,34 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         estimated = estimates.set_estimate(
             db, int(text), args.estimate, source=args.estimate_source or args.source,
             actor=args.actor)
+        from . import storage
+        history = storage.of(db).work.estimates(int(text))
         if out is None:             # l'estimation seule : aucune date touchée
             out = {"target": int(text), "kind": "task", "plan": None,
-                   "estimate": estimates.view(estimated)}
+                   "estimate": estimates.view(estimated, estimates=history)}
             if args.json:
                 print(json.dumps(out, ensure_ascii=False, indent=2))
             else:
                 print("task #%s: %s%s" % (text, out["estimate"]["label"],
                                           " (source: %s)" % out["estimate"]["source"]
                                             if out["estimate"].get("source") else ""))
+            _print_divergence(out["estimate"])
             return 0
-        out["estimate"] = estimates.view(estimated)
+        out["estimate"] = estimates.view(estimated, estimates=history)
     else:
         out = roadmap.plan(db, args.target, source=args.source, actor=args.actor, **kwargs)
+        if db is not None and out.get("kind") == "task":
+            # #9775 : le plan affiche l'estimation du module en regard quand
+            # l'estimation humaine en diverge. Sans base (test de la délégation
+            # à roadmap.plan), cette lecture facultative est sautée plutôt que
+            # de faire échouer le plan.
+            from . import storage
+            item = work.get(db, int(out["target"]))
+            if item is not None:
+                merged = (out.get("real") or {}).get("livree")
+                out["estimate"] = estimates.view(
+                    item, merged_ts=merged,
+                    estimates=storage.of(db).work.estimates(int(item["id"])))
     if out.get("warning"):
         print("warning: %s" % out["warning"], file=sys.stderr)
     if args.json:
@@ -574,7 +589,19 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         row.get("planned_delivery") or "—",
         " (source: %s)" % row["planned_source"] if row.get("planned_source") else "",
         " · %s" % out["estimate"]["label"] if out.get("estimate") else ""))
+    _print_divergence(out.get("estimate"))
     return 0
+
+
+def _print_divergence(view: dict | None) -> None:
+    """#9775 : la ligne du module en regard de l'estimation humaine."""
+    div = (view or {}).get("divergence")
+    if not div:
+        return
+    print("module   : %s %s p50 · %s p80 — human estimate %s is %s" % (
+        div["metric"], estimates.label(div["p50_minutes"]),
+        estimates.label(div["p80_minutes"]),
+        estimates.label(div["human_minutes"]), div["reason"]))
 
 
 #: libellés des issues d'un relevé des branches
