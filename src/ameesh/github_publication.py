@@ -43,9 +43,6 @@ TITLES_TTL = 3600.0
 #: refuse la publication publique au lieu de la laisser passer
 MAX_LOOKUPS = 8
 REFRESH_BUDGET_S = 120.0
-#: un titre d'un seul mot (« Login ») ne désigne rien : tous les autres sont
-#: cherchés, quelle que soit leur longueur
-MIN_TITLE_WORDS = 2
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 #: `owner/repo`, `owner/repo#12`, les URL github.com et les URL Git scp
@@ -507,7 +504,9 @@ class Index:
         norm = " %s " % _norm_text(text)
         for repo, number, title in self.private_titles():
             key = _norm_text(title)
-            if repo == target or len(key.split()) < MIN_TITLE_WORDS:
+            # tout titre privé, même d'un seul mot (« env_mytpk ») : le texte
+            # qui le cite est refusé, la référence dit quoi reformuler
+            if repo == target or not key:
                 continue
             if " %s " % key in norm:
                 ref = "%s#%d (title)" % (repo, number)

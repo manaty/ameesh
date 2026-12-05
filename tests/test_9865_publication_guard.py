@@ -93,9 +93,13 @@ class RefusalTest(unittest.TestCase):
         idx = index(titles={PRIVATE: [(5, "Key leak"), (6, "Login")]}, declared=[PRIVATE])
         self.assertIn("acme/secret-app#5 (title)",
                       gp.refusal(comment("about the key leak"), index=idx))
-        # un seul mot ne désigne aucun ticket
-        idx = index(titles={PRIVATE: [(6, "Login")]}, declared=[PRIVATE])
-        self.assertIsNone(gp.refusal(comment("Login works"), index=idx))
+        # un titre d'un seul mot aussi, en mot entier
+        for title in ("env_mytpk", "OpenAI"):
+            idx = index(titles={PRIVATE: [(527, title)]}, declared=[PRIVATE])
+            self.assertIn("acme/secret-app#527 (title)",
+                          gp.refusal(comment("see %s." % title.lower()), index=idx))
+        idx = index(titles={PRIVATE: [(527, "OpenAI")]}, declared=[PRIVATE])
+        self.assertIsNone(gp.refusal(comment("openaiish wording"), index=idx))
 
     def test_unreadable_titles_refuse_a_public_target(self):
         both = ([PRIVATE], ["acme/*"])
@@ -152,9 +156,6 @@ class RefusalTest(unittest.TestCase):
             "Merged by PR #12; see manaty/ameesh#7034 and src/ameesh/land.py."), index=idx))
         # un chemin n'est jamais lu comme un dépôt à interroger
         self.assertFalse(any(c[1] == "repos/src/ameesh" for c in calls))
-        # un titre d'un seul mot n'est pas cherché
-        idx = index(titles={PRIVATE: [(1, "Tests")]}, declared=[PRIVATE])
-        self.assertIsNone(gp.refusal(comment("Fix tests"), index=idx))
 
     def test_scp_urls_of_a_private_repository_are_refused(self):
         for text in ("git@github.com:acme/secret-app.git", "github.com:acme/secret-app",
