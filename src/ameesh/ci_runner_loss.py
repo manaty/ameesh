@@ -109,25 +109,9 @@ def inspect_run(read, repo, run_id, runner_names, quiesce_started):
             raise ValueError('missing job identity or conclusion')
         if name not in runner_names or conclusion not in ('failure', 'cancelled'):
             continue
-        try:
-            annotations = read('repos/%s/check-runs/%d/annotations?per_page=100'
-                               % (repo, job_id))
-            # This endpoint has no total_count. A full page may be truncated;
-            # treat it as unreadable, rather than overlooking a later marker.
-            if not isinstance(annotations, list) or len(annotations) >= 100:
-                annotations = None
-        except Exception:
-            annotations = None
-        try:
-            reason = runner_loss_reason(job, runner_names, quiesce_started, annotations)
-        except ValueError:
-            # Invalid annotation objects are an unreadable annotation response.
-            if annotations is not None and any(
-                    not isinstance(a, dict) or not isinstance(a.get('message'), str)
-                    for a in annotations):
-                reason = runner_loss_reason(job, runner_names, quiesce_started, None)
-            else:
-                raise
+        # The service credential has Actions and Administration read access,
+        # but no Checks permission. Use the unreadable-annotations fallback.
+        reason = runner_loss_reason(job, runner_names, quiesce_started, None)
         if reason:
             events.append({'repo': repo, 'run_id': run_id, 'job_id': job_id,
                            'runner_name': name, 'criterion': reason})

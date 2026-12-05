@@ -20,8 +20,8 @@ class RunnerLossTest(unittest.TestCase):
     def test_fake_github_loss_is_recorded_and_retry_is_idempotent(self):
         job = dict(self.job, id=42, status='completed')
         def read(path):
-            if '/annotations?' in path:
-                return [{'message': 'The runner lost communication with the server'}]
+            if '/check-runs/' in path:
+                raise AssertionError('Checks access must not be used')
             if '/jobs?' in path:
                 return {'total_count': 1, 'jobs': [job]}
             runs = ([{'id': 7, 'updated_at': '2026-12-04T10:02:00Z'}]
@@ -43,7 +43,7 @@ class RunnerLossTest(unittest.TestCase):
         self.assertEqual(list(queue.events.values()), [
             ('ci-1', {'repo': 'manaty/ameesh', 'run_id': 7, 'job_id': 42,
                       'runner_name': 'ci-1-1',
-                      'criterion': 'lost communication with the server'})])
+                      'criterion': 'annotations unreadable'})])
 
     def test_inspection_is_not_acknowledged_if_a_loss_cannot_be_recorded(self):
         event = {'repo': 'example/project', 'run_id': 1, 'job_id': 2,
@@ -127,7 +127,7 @@ class InspectRunsTest(unittest.TestCase):
             return {'total_count': 0, 'workflow_runs': []}
         events = inspect_runs(read, 'manaty/ameesh', {'ci-1-1'}, start)
         self.assertEqual([(e['run_id'], e['job_id'], e['criterion']) for e in events],
-                         [(7, 42, 'no completed step')])
+                         [(7, 42, 'annotations unreadable')])
 
     def test_incomplete_listing_is_not_a_clear_result(self):
         from ameesh.ci_runner_loss import inspect_runs
@@ -147,7 +147,7 @@ class PaginatedInspectionTest(unittest.TestCase):
                 return []
             return {'total_count': 101, 'jobs': [lost] if '&page=2' in path else first}
         events = ci_runner_loss.inspect_run(read, 'manaty/ameesh', 7, {'ci-1-1'}, start)
-        self.assertEqual([(e['job_id'], e['criterion']) for e in events], [(101, 'no completed step')])
+        self.assertEqual([(e['job_id'], e['criterion']) for e in events], [(101, 'annotations unreadable')])
         def duplicate(path):
             return {'total_count': 101, 'jobs': [first[0]] if '&page=2' in path else first}
         with self.assertRaises(ValueError):
