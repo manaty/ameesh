@@ -387,6 +387,48 @@ class _Fixture:
 class CitedRewrittenCorrectorTest(_Fixture, PgTestCase):
     """Les témoins #7252, sur la lecture et la sélection du gel."""
 
+    def test_two_rewrites_keep_the_first_exclusion_when_its_object_disappears(self):
+        from ameesh import review_designation_activation as activation
+
+        first, _ = self._rewrite()
+        self.repo.git("commit", "--amend", "-m",
+                      "author: reprend le correctif %s" % first[:9])
+        first_head = self.repo.git("rev-parse", "HEAD")
+        self._receipt("author", "deepseek", [first_head])
+        first_freeze = self._milestone("frozen", first_head)
+        self._milestone("verdict", first_head, actor="r1", verdict="blocked")
+        self.db.execute("UPDATE work_items SET reviewers = ARRAY['r1'] WHERE id = %s",
+                        (self.lot,))
+        self.repo.write("src/ameesh/mail.py", "second correctif\n")
+        second = self.repo.commit("r1: correctif", agent="r1")
+        self.repo.git("reset", "--hard", first_head)
+        self.repo.write("src/ameesh/mail.py", "second correctif repris\n")
+        head = self.repo.commit("author: reprend %s" % second[:12], agent="author")
+        self._receipt("author", "deepseek", [head])
+        # Simulate another reader's clone: it has the frozen history and the
+        # latest correction, but not the old force-pushed, unreachable object.
+        os.unlink(os.path.join(self.repo.root, ".git", "objects", first[:2], first[2:]))
+        prior = (1, "designation", {
+            "freeze": first_freeze,
+            "why": "(rewritten correction: cx3 %s cited by %s)" %
+                   (first[:12], first_head[:12]),
+        }, 0)
+        with mock.patch.object(activation, "_marks", return_value=[prior]):
+            authors, correctors, out = self._select(head, fetch=False)
+        self.assertEqual({row["name"] for row in correctors}, {"cx3", "r1"})
+        self.assertFalse({"cx3", "r1"} & {r["name"] for r in out["reviewers"]})
+        self.assertIn("cx3", out["why"])
+        self.assertIn("r1", out["why"])
+        # A rewrite of the lot that drops the citing commit must not carry
+        # an exclusion from an unrelated old branch.
+        self.repo.git("reset", "--hard", self.head_a)
+        self.repo.write("src/ameesh/mail.py", "different branch\n")
+        other = self.repo.commit("author: different history", agent="author")
+        self._receipt("author", "deepseek", [other])
+        with mock.patch.object(activation, "_marks", return_value=[prior]):
+            _authors, correctors, _out = self._select(other, fetch=False)
+        self.assertNotIn("cx3", {row["name"] for row in correctors})
+
     def test_strict_reading_ignores_non_commit_objects_and_run_numbers(self):
         blob = self.repo.git("rev-parse", "HEAD:src/ameesh/mail.py")
         tree = self.repo.git("rev-parse", "HEAD^{tree}")
