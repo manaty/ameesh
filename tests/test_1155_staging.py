@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -229,6 +230,23 @@ case "$*" in
       exit 1
     fi
     printf '/home/ameesh/sauvegardes/ameesh-2026-10-27.dump\n4096\n%064d\n' 0
+    exit 0 ;;
+  *"ameesh-vm-adapter-catchup "*)
+    # #9837 : rattrapage root declenche par le staging. Un script du bac peut
+    # reposer les copies ; le verdict est declare par le scenario.
+    printf 'adapter-rattrapage %s\n' "$*" >> "$FAKE_STATE/calls.log"
+    if grep -qx "ko=rattrapage" "$FAKE_STATE/scenario" 2>/dev/null; then
+      exit 255
+    fi
+    if grep -qx "rattrapage=absent" "$FAKE_STATE/scenario" 2>/dev/null; then
+      exit 127
+    fi
+    if [ -x "$FAKE_STATE/rattrapage.sh" ]; then
+      "$FAKE_STATE/rattrapage.sh" "$@" || exit $?
+    fi
+    verdict=$(sed -n 's/^rattrapage=//p' "$FAKE_STATE/scenario" 2>/dev/null | head -1)
+    [ -n "$verdict" ] || verdict=ok
+    printf '{"schema": "ameesh-vm-adapter-catchup/1", "verdict": "%s", "detail": "test"}\n' "$verdict"
     exit 0 ;;
   *"sha256sum "*)
     # #9623 : lecture des copies root de l'adaptateur VM. Le bac remplace
@@ -968,13 +986,142 @@ class StagingTest(unittest.TestCase):
         self.assertFalse([l for l in self.calls()
                           if l.startswith('venv-python - bureau ')],
                          self.calls())
-        # La comparaison precede l'activation : le dernier etat de l'hote
+        # La comparaison suit l'activation (installer, redemarrer, timers,
+        # canon) et precede `controler`/`sante` : le dernier etat de l'hote
         # reste `sante`, que staging_watch resout.
         rangs = {(t['hote'], t['etape']): i for i, t in enumerate(traces)}
-        self.assertLess(rangs[('ameesh-agents-1', 'installer')],
+        self.assertLess(rangs[('ameesh-agents-1', 'canon-executant')],
                         rangs[('ameesh-agents-1', 'controles-vm')])
         self.assertLess(rangs[('ameesh-agents-1', 'controles-vm')],
-                        rangs[('ameesh-agents-1', 'redemarrer')])
+                        rangs[('ameesh-agents-1', 'controler')])
+
+    def taguer(self, tag='v1.89.0'):
+        subprocess.run(['git', '-C', str(self.repo), 'tag', tag, self.sha],
+                       check=True, capture_output=True, env=self.git_env())
+
+    def rattrapage_repose_health(self):
+        """Le geste root simule : reposer checks/health.py depuis le commit."""
+        script = self.state / 'rattrapage.sh'
+        script.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            'cp %s %s\n' % (
+                shlex.quote(str(self.repo / 'deploy/vm-adapter/remote/checks/health.py')),
+                shlex.quote(str(self.controles / 'checks/health.py'))))
+        script.chmod(0o755)
+
+    def test_controles_vm_rattrapage_ok_efface_le_retard(self):
+        """#9837 : sur une VM d'agents, une etiquette unique declenche le
+        helper root ; la copie reposée eteint le retard et la demande."""
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        self.taguer()
+        self.rattrapage_repose_health()
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        traces = self.traces()
+        for hote in ('ameesh-agents-1', 'ameesh-agents-2', 'ameesh-agents-3'):
+            controles = [t for t in traces if t['hote'] == hote
+                         and t['etape'] == 'controles-vm']
+            self.assertEqual(len(controles), 1, traces)
+            self.assertEqual(controles[0]['verdict'], 'ok', controles[0])
+        # Le bac partage /opt entre les hotes : des que le premier a repose
+        # la copie, les suivants sont deja a jour et ne rappellent pas l'outil.
+        rattrapage = [t for t in traces if t['etape'] == 'adapter-rattrapage']
+        self.assertEqual(len(rattrapage), 1, traces)
+        self.assertEqual(rattrapage[0]['hote'], 'ameesh-agents-1', rattrapage)
+        self.assertEqual(rattrapage[0]['verdict'], 'ok', rattrapage[0])
+        self.assertEqual(rattrapage[0]['rapport']['verdict'], 'ok')
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('venv-python - bureau ')], self.calls())
+        # Le serveur et le poste ne sont pas des VM d'agents : aucun geste.
+        # Seules les lignes du helper comptent : le suivi staging_watch cite
+        # aussi l'etape et l'hote `pc-smichea` dans son JSON.
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('adapter-rattrapage ')
+                          and ('root@10.77.0.2 ' in l or 'pc-smichea' in l)],
+                         self.calls())
+
+    def test_controles_vm_rattrapage_tete_sans_etiquette_efface_le_retard(self):
+        """#9837 : une tete verte hors creneau, sans etiquette, suit le commit
+        staging sur main et efface le retard quand la copie est reposee."""
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        self.rattrapage_repose_health()
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        traces = self.traces()
+        controles = [t for t in traces if t['hote'] == 'ameesh-agents-1'
+                     and t['etape'] == 'controles-vm'][0]
+        self.assertEqual(controles['verdict'], 'ok', controles)
+        trace = [t for t in traces if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'adapter-rattrapage'][0]
+        self.assertEqual(trace['verdict'], 'ok', trace)
+        appels = [l for l in self.calls()
+                  if l.startswith('adapter-rattrapage ')
+                  and 'ameesh-vm-adapter-catchup --staging ' + self.sha in l]
+        self.assertEqual(len(appels), 1, self.calls())
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('venv-python - bureau ')], self.calls())
+
+    def test_controles_vm_sans_etiquette_suit_la_tete_staging(self):
+        """#9837 : sans etiquette unique, le helper suit le commit staging
+        atteste ; sans copie reposee le retard et sa demande restent."""
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        trace = [t for t in self.traces()
+                 if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'adapter-rattrapage'][0]
+        self.assertEqual(trace['verdict'], 'ok')
+        appels = [l for l in self.calls()
+                  if l.startswith('adapter-rattrapage ')
+                  and 'ameesh-vm-adapter-catchup --staging ' + self.sha in l]
+        self.assertEqual(len(appels), 3, self.calls())
+        controles = [t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1'
+                     and t['etape'] == 'controles-vm'][0]
+        self.assertEqual(controles['verdict'], 'retard')
+        demandes = [l for l in self.calls() if l.startswith('venv-python - bureau ')]
+        self.assertEqual(len(demandes), 1, self.calls())
+        journal = (self.state / 'calls.log').read_text()
+        corps = journal[journal.index(demandes[0]):]
+        self.assertIn('adapter-catchup.py', corps)
+
+    def test_controles_vm_rattrapage_sante_non_concluante_demande(self):
+        """#9837 : les fichiers sont rattrapes mais le recu de sante ne conclut
+        pas ; le staging continue et le bureau est informe separement."""
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        self.taguer()
+        self.rattrapage_repose_health()
+        (self.state / 'scenario').write_text('rattrapage=sante-non-concluante\n')
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        controles = [t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1'
+                     and t['etape'] == 'controles-vm'][0]
+        self.assertEqual(controles['verdict'], 'ok')
+        trace = [t for t in self.traces()
+                 if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'adapter-rattrapage'][0]
+        self.assertEqual(trace['verdict'], 'sante-non-concluante')
+        demandes = [l for l in self.calls() if l.startswith('venv-python - bureau ')]
+        self.assertEqual(len(demandes), 1, self.calls())
+        journal = (self.state / 'calls.log').read_text()
+        corps = journal[journal.index(demandes[0]):]
+        self.assertIn('reçu de santé non concluant', corps)
+        self.assertIn('canon §3', corps)
+
+    def test_controles_vm_rattrapage_absent_reste_non_concluant(self):
+        self.installer_controles({'checks/health.py': 'health ancien\n'})
+        self.taguer()
+        (self.state / 'scenario').write_text('rattrapage=absent\n')
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        trace = [t for t in self.traces()
+                 if t['hote'] == 'ameesh-agents-1'
+                 and t['etape'] == 'adapter-rattrapage'][0]
+        self.assertEqual(trace['verdict'], 'non-concluant')
+        self.assertIn('absent (code 127)', trace['detail'])
+        journal = (self.state / 'calls.log').read_text()
+        self.assertIn('absent (code 127)', journal)
 
     def test_controles_vm_en_retard_traces_et_demande_au_bureau(self):
         self.installer_controles({'checks/health.py': 'health ancien\n'})
