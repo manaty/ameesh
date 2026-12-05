@@ -22,7 +22,10 @@ a hold is no reason for a working runner to vanish.
 Nor does a held host take new work: its runners claim no lease
 (`claimable`), no agent is relocated onto it (`relocation`, and the
 `relocate` write itself), and automatic intake skips its agents
-(`backlog.auto_take`).
+(`backlog.auto_take`). #9831: a hold also freezes the adapter's automatic
+effects, but it does not cancel a drain or a return the operator already
+requested — that is how a host cycle (`hold`, `drain`, `wake`, `release`)
+completes.
 """
 from __future__ import annotations
 
