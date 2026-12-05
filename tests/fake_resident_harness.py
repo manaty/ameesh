@@ -27,7 +27,10 @@ the answer to `turn/steer` waits for the next `turn/interrupt`, then refuses.
 Environment: `FAKE_RESIDENT_LOG` (JSONL trace of argv and of what was
 received), `FAKE_CLAUDE_QUEUE=1` (an input written during a turn is not
 injected: it opens the next harness turn, as when it arrives just after the
-last tool call), `FAKE_CLAUDE_PUSH_AFTER` (seconds after an `initialize`
+last tool call), `FAKE_CLAUDE_SLOW_HOLD=1` (a `SLOW` turn waits for its
+interrupt instead of ending after the 0.6 s tool call: a test that
+interrupts it syncs on the trace, never on a wall-clock bound, #9827),
+`FAKE_CLAUDE_PUSH_AFTER` (seconds after an `initialize`
 answer before the harness pushes its `system/commands_changed` event, as the
 real CLI does asynchronously — #1337), `FAKE_CLAUDE_MODEL_USAGE` (JSON
 `modelUsage` map, CTX-03), `FAKE_CLAUDE_SUBAGENT_MODEL` (a sub-agent
@@ -59,6 +62,12 @@ def trace(entry: dict) -> None:
 def out(message: dict) -> None:
     sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def text_of(message: dict) -> str:
+    """The text of a `user` message of the stream-json protocol."""
+    content = (message.get("message") or {}).get("content") or [{}]
+    return str(content[0].get("text") or "")
 
 
 def reader(inbox: queue.Queue) -> None:
@@ -125,8 +134,7 @@ class Claude:
 
     def replay(self, message: dict) -> str:
         out(dict(message, session_id=self.session, isReplay=True))
-        content = (message.get("message") or {}).get("content") or [{}]
-        return str(content[0].get("text") or "")
+        return text_of(message)
 
     def read_input(self) -> None:
         """The reader of the input. After a `FLOOD` input, it reads nothing
@@ -233,9 +241,14 @@ class Claude:
             out({"type": "assistant", "session_id": self.session, "message": {
                 "id": "msg-tool", "content": [{"type": "tool_use", "name": "Bash"}],
                 "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}})
+            # #9827: the 0.6 s tool call is a wall-clock bound a test cannot
+            # safely race against under CI load. Held, the turn lasts until its
+            # interrupt: the test syncs on the trace (`user`, then `queued`).
+            hold = os.environ.get("FAKE_CLAUDE_SLOW_HOLD") == "1"
             deadline = time.monotonic() + SLOW_S
-            while time.monotonic() < deadline:
-                message = self.next_message(max(deadline - time.monotonic(), 0.01))
+            while hold or time.monotonic() < deadline:
+                message = self.next_message(
+                    None if hold else max(deadline - time.monotonic(), 0.01))
                 if message is False:
                     continue
                 if message is None:
@@ -248,6 +261,7 @@ class Claude:
                 elif message.get("type") == "user":
                     if os.environ.get("FAKE_CLAUDE_QUEUE") == "1":
                         self.queued.append(message)
+                        trace({"queued": text_of(message)})
                     else:
                         injected = self.replay(message)
                         trace({"user": injected, "injected": True})

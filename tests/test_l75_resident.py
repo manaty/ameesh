@@ -544,12 +544,16 @@ class ClaudeStreamJsonTest(DriverCase):
 
     def test_an_interrupt_leaves_unread_inputs_unserved(self):
         # codex r1 (#325): a steer the harness had not read when the turn was
-        # interrupted is not reported as served
-        driver = self.driver(env={"FAKE_CLAUDE_QUEUE": "1"})
+        # interrupted is not reported as served. #9827: the turn is held open
+        # by the fake until the interrupt, and the test syncs on the trace —
+        # no sleep(0.1) to race against the fake's tool call under CI load.
+        driver = self.driver(env={"FAKE_CLAUDE_QUEUE": "1",
+                                  "FAKE_CLAUDE_SLOW_HOLD": "1"})
         driver.start()
         turn = driver.send("SLOW first", input_id="a")
+        self.until(lambda: {"user": "SLOW first"} in self.trace())
         driver.steer("late", input_id="b")
-        time.sleep(0.1)
+        self.until(lambda: {"queued": "late"} in self.trace())
         self.assertTrue(driver.interrupt())
         result = self.wait(turn)
         self.assertEqual((result.status, result.inputs), (resident.INTERRUPTED, ("a",)))
@@ -561,11 +565,12 @@ class ClaudeStreamJsonTest(DriverCase):
         self.assertEqual((result.final, result.inputs), ("ECHO:alone", ("x",)))
 
     def test_interrupt_without_killing(self):
-        driver = self.driver()
+        # #9827: same held turn as above, so the interrupt cannot land after it
+        driver = self.driver(env={"FAKE_CLAUDE_SLOW_HOLD": "1"})
         driver.start()
         self.assertFalse(driver.interrupt())  # no turn
         turn = driver.send("SLOW long")
-        time.sleep(0.1)
+        self.until(lambda: {"user": "SLOW long"} in self.trace())
         self.assertTrue(driver.interrupt())
         result = self.wait(turn)
         self.assertEqual(result.status, resident.INTERRUPTED)
