@@ -772,12 +772,38 @@ def _repository(db, cfg, item: Mapping, frozen_sha: str, *,
         repo = _repo_holding(path, frozen_sha, seen)
         if repo and any(_origin_matches(repo, value) for value in slugs):
             return repo
+    # #9812 : les clones que l'hôte déclare pour le dépôt de la marque, dans
+    # n'importe quel projet, et son miroir nu (`lot_class.ensure_mirror`).
+    named_paths: list[str] = []
+    if named:
+        try:
+            named_paths = list(lot_class.named_repo_paths(cfg, dict(item or {}), named))
+        except Exception:  # noqa: BLE001 - réglages illisibles : le miroir
+            named_paths = []
+        for path in named_paths:
+            repo = _repo_holding(path, frozen_sha, seen)
+            if repo:
+                return repo
     # The head may have been pushed but not fetched into any local clone
     # (#2517); fetch it from its own origin (the freeze mark, else the lot's),
     # bounded, and verify the SHA.
     if not fetch:
         return ""
     paths = list(candidates) + list(hints) + canons + list(neighbours)
+    if named:
+        # #9812 : aucun clone de ce dépôt sur l'hôte (le hub ne tient pas
+        # manaty/manaty-its) : son miroir nu est ouvert, puis fetché comme les
+        # autres clones. Les clones nommés passent en tête de leur dépôt.
+        if not any(_origin_matches(canon_mod.git_repository(path) or path, named)
+                   for path in paths + named_paths
+                   if os.path.isdir(os.path.expanduser(str(path or "")))):
+            try:
+                mirror = lot_class.ensure_mirror(cfg, dict(item or {}), named)
+            except Exception:  # noqa: BLE001 - miroir impossible : refus nommé
+                mirror = ""
+            if mirror and mirror not in named_paths:
+                named_paths.append(mirror)
+        paths = named_paths + [path for path in paths if path not in named_paths]
     branch = str((item or {}).get("branch") or "").strip()
     # #8377 : plusieurs dépôts peuvent être déclarés (le lot, puis son clone) ;
     # chacun n'est fetché que dans un clone dont l'origine est ce dépôt.
@@ -1933,8 +1959,15 @@ def prepare_target(cfg, db, item: Mapping, head: str, *,
                    fetch: bool = True, hint: str = "") -> Target | Unavailable:
     repo = _repository(db, cfg, item, head, fetch=fetch, hint=hint)
     if not repo:
+        # #9812 : le dépôt nommé par la marque du gel est dit, avec l'hôte :
+        # le refus ne doit pas se lire comme une panne passagère du dépôt du
+        # projet.
+        named = _frozen_repository(db, item, head)
+        where = (" (freeze mark names %s; no clone or mirror of it on host %s"
+                 " obtained the head)" % (named, getattr(cfg, "host", "") or "?")
+                 if named else "")
         return Unavailable("no repository holds the frozen head %s: cannot read the"
-                           " frozen diff" % head[:12])
+                           " frozen diff%s" % (head[:12], where))
     base = lot_class.default_base(cfg, item, repo)
     if not base:
         # #6769 : un dépôt compagnon sans cible déclarée est refusé nommément.
