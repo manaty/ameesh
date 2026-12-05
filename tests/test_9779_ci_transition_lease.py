@@ -5,6 +5,7 @@ from ameesh.storage.postgres.vm_adapter import Queue
 from ameesh import work
 from ameesh import db as db_mod
 import threading
+import uuid
 
 
 class TransitionLeaseTest(PgTestCase):
@@ -47,6 +48,50 @@ class TransitionLeaseTest(PgTestCase):
         slot = q.ci_transition_current()
         self.assertEqual(slot['phase'], 'halt_authorized')
         self.assertTrue(slot['return_requested'])
+
+    def test_limited_note_writer_can_fence_without_access_to_lease(self):
+        item = work.add(self.db, title='Limited CI note writer', app='ameesh', actor='test')
+        q = Queue(self.db)
+        epoch = q.ci_transition_acquire('ci-fence', 60)
+        self.addCleanup(self.cleanup_test_slot, q, epoch)
+        role = 'ci_fence_' + uuid.uuid4().hex
+        ident = db_mod.quote_ident(role)
+        schema = db_mod.quote_ident(self.schema)
+        with self.assertRaisesRegex(RuntimeError, 'rollback role'):
+            with self.db.transaction() as tx:
+                tx.execute('CREATE ROLE %s NOLOGIN' % ident)
+                tx.execute('GRANT USAGE ON SCHEMA %s TO %s' % (schema, ident))
+                tx.execute('GRANT INSERT ON work_item_events TO %s' % ident)
+                tx.execute('GRANT USAGE ON SEQUENCE work_item_events_id_seq TO %s' % ident)
+                tx.execute('GRANT SELECT ON agent_registry TO %s' % ident)
+                tx.execute('GRANT UPDATE ON agent_registry TO %s' % ident)
+                tx.execute('GRANT SELECT ON work_items TO %s' % ident)
+                # Isolate this fence from unrelated event and limited-login
+                # triggers, which have their own broader grants and tests.
+                tx.execute('ALTER TABLE work_item_events DISABLE TRIGGER zz_ameesh_limited_login')
+                tx.execute('ALTER TABLE work_item_events DISABLE TRIGGER ameesh_events_lot')
+                self.assertFalse(tx.query("SELECT has_table_privilege(%s, 'ci_vm_transition_lease', 'SELECT') AS ok",
+                                          (role,))[0]['ok'])
+                tx.execute('SET LOCAL ROLE %s' % ident)
+                try:
+                    tx.execute("INSERT INTO work_item_events(work_item_id,state,note,actor) "
+                               "VALUES (%s,'build','ci-label reserve test','test')", (int(item['id']),))
+                except Exception as exc:
+                    self.fail('limited insert: %s' % exc)
+                tx.execute('RESET ROLE')
+                self.assertTrue(Queue(tx).ci_transition_current()['return_requested'])
+                raise RuntimeError('rollback role')
+
+    def test_privileged_fence_refuses_a_foreign_schema_trigger(self):
+        foreign = db_mod.quote_ident('ci_fence_' + uuid.uuid4().hex)
+        source = db_mod.quote_ident(self.schema)
+        with self.assertRaisesRegex(Exception, 'invalid CI reservation fence relation'):
+            with self.db.transaction() as tx:
+                tx.execute('CREATE SCHEMA %s' % foreign)
+                tx.execute('CREATE TABLE %s.work_item_events(note text)' % foreign)
+                tx.execute('CREATE TRIGGER foreign_fence BEFORE INSERT ON %s.work_item_events '
+                           'FOR EACH ROW EXECUTE FUNCTION %s.ci_vm_reservation_fence()' % (foreign, source))
+                tx.execute("INSERT INTO %s.work_item_events(note) VALUES ('ci-label reserve test')" % foreign)
 
     def test_authorization_validates_in_transaction_before_cas(self):
         q = Queue(self.db)

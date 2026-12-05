@@ -25,12 +25,29 @@ INSERT INTO ci_vm_transition_lease(singleton) VALUES (true);
 -- same row lock as halt authorization. An in-flight transition must return;
 -- the normal wake path still has to observe the reservation and power on a
 -- VM that has already stopped. Both effects roll back with the note.
-CREATE FUNCTION ci_vm_reservation_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Older writers can insert the same notes: before this feature starts the
+-- singleton is idle and the trigger changes no application state.
+-- ameesh: trigger compatible with previous code
+CREATE FUNCTION ci_vm_reservation_fence() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
     IF NEW.note LIKE 'ci-label reserve %' THEN
-        PERFORM 1 FROM ci_vm_transition_lease WHERE singleton FOR UPDATE;
-        UPDATE ci_vm_transition_lease SET return_requested=true, updated_at=clock_timestamp()
-         WHERE singleton AND host IS NOT NULL AND NOT return_requested;
+        -- Do not let a caller attach this privileged trigger to a table in a
+        -- different schema containing attacker-controlled objects.
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+            JOIN pg_class c ON c.oid = t.tgrelid
+            WHERE t.tgrelid = TG_RELID AND t.tgname = TG_NAME
+              AND p.pronamespace = c.relnamespace AND c.relname = 'work_item_events'
+        ) THEN
+            RAISE EXCEPTION 'invalid CI reservation fence relation';
+        END IF;
+        EXECUTE format('SELECT 1 FROM %I.ci_vm_transition_lease WHERE singleton FOR UPDATE',
+                       TG_TABLE_SCHEMA);
+        EXECUTE format('UPDATE %I.ci_vm_transition_lease '
+                       'SET return_requested=true, updated_at=clock_timestamp() '
+                       'WHERE singleton AND host IS NOT NULL AND NOT return_requested',
+                       TG_TABLE_SCHEMA);
     END IF;
     RETURN NEW;
 END;
