@@ -754,13 +754,16 @@ def add(
 
     L157 : `estimate` (« 2h », « 90m », ou des minutes) est la durée estimée,
     posée avec sa source et son auteur (`actor`). #9775 : le module estime le
-    lot à la création (p50/p80 d'effort) quand le point d'entrée le demande ;
-    sans estimation humaine, cette estimation satisfait l'obligation d'estimer
-    d'un agent. `require_estimate` (les points d'entrée CLI et courrier le
-    posent) : le corpus est construit, et s'il ne peut pas placer le lot,
-    l'ancien refus (`estimates.check`) demeure. Un échec du module ne défait
-    jamais la création (`estimate_warning` sur le lot rendu) ; un appelant
-    interne (incident, paquet) ne paie pas la construction du corpus.
+    lot à la création (p50/p80 d'effort) quand le point d'entrée le demande ou
+    quand le lot naît déjà assigné — une création assignée est une assignation
+    pour cet exécutant, même sans `require_estimate` (porteur de requalification
+    du train, B de cx2) ; sans estimation humaine, cette estimation satisfait
+    l'obligation d'estimer d'un agent. `require_estimate` (les points d'entrée
+    CLI et courrier le posent) : le corpus est construit, et s'il ne peut pas
+    placer le lot, l'ancien refus (`estimates.check`) demeure. Un échec du
+    module ne défait jamais la création (`estimate_warning` sur le lot rendu) ;
+    un appelant interne (incident, paquet) qui crée sans assigné ne paie pas la
+    construction du corpus, son lot est réestimé à l'assignation.
     L157b : `size` (`s`, `m`, `l`) est la taille déclarée du changement, une
     clé de la table de référence des durées.
     #506: `note` is appended to the creation event (a project introduced
@@ -861,10 +864,13 @@ def add(
             app=app, title=title, body=body, branch_target=branch_target or "")
         footprint = list(impact["footprint"]) if impact else []
     # #9775 : le module estime le lot aux points d'entrée qui tiennent
-    # l'obligation d'estimer (CLI, courrier). Une estimation humaine reste
-    # celle qui prime ; celle du module est conservée à côté. Sans estimation
-    # humaine, celle du module SATISFAIT l'obligation (L157) ; si le corpus ne
-    # peut pas la placer, l'ancienne règle s'applique.
+    # l'obligation d'estimer (CLI, courrier) et quand le lot naît déjà assigné :
+    # une création assignée est une assignation pour cet exécutant, y compris
+    # pour un appelant interne (porteur de requalification du train, B de cx2
+    # sur 4caf57cd6). Une estimation humaine reste celle qui prime ; celle du
+    # module est conservée à côté. Sans estimation humaine, celle du module
+    # SATISFAIT l'obligation (L157) ; si le corpus ne peut pas la placer,
+    # l'ancienne règle s'applique aux points d'entrée qui la tiennent.
     #
     # Revue B1 (cx2, mty-amh-impl-12) : l'estimation est un service rendu, pas
     # une condition de la création.
@@ -872,16 +878,17 @@ def add(
     #   la main (l'estimation humaine, si elle est fournie, suffit ; sans
     #   aucune estimation, seul `require_estimate` retrouve l'ancien refus) ;
     # * un appelant interne (empreinte §16, incident, paquet, veille, porte)
-    #   ne pose pas `require_estimate` : il ne construit pas le corpus, qui
-    #   lirait jusqu'à 1000 lots et tiendrait ses verrous de transaction
-    #   pendant des requêtes de lecture. Son lot est réestimé à l'assignation,
-    #   hors transaction, par `assign`.
+    #   qui crée SANS assigné ne pose pas `require_estimate` : il ne construit
+    #   pas le corpus, qui lirait jusqu'à 1000 lots et tiendrait ses verrous de
+    #   transaction pendant des requêtes de lecture. Son lot est réestimé à
+    #   l'assignation, hors transaction, par `assign` ; s'il naît assigné,
+    #   l'estimation est faite ici, comme une assignation.
     module = None
     estimate_kind = None
     estimate_warning = None
     if type != "follow-up":
         from . import estimates, work_estimate
-        if require_estimate:
+        if require_estimate or assignee:
             seen_by = ""
             if actor:
                 seen_by = (actor if actor.startswith(HUMAN_PREFIX)

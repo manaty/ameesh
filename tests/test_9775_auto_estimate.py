@@ -185,6 +185,28 @@ class AutoEstimateTest(PgTestCase):
         self.assertEqual(item["state"], "intake")
         self.assertIsNone(item.get("estimate_minutes"))
 
+    def test_internal_creation_already_assigned_is_estimated(self):
+        # B de cx2 sur 4caf57cd6 : un lot créé déjà assigné (porteur de
+        # requalification du train) est une assignation à la création ; le
+        # module l'estime pour cet assigné même sans require_estimate.
+        item = work.add(self.db, title="assigned at creation", type="evolution",
+                        app="ameesh", size="s", actor="orch", assignee="dev-a")
+        self.assertEqual(item["assignee"], "dev-a")
+        self.assertEqual(item["estimate_source"], "module")
+        self.assertEqual(item["estimate_minutes"], 240)
+        rows = storage.of(self.db).work.estimates(item["id"])
+        self.assertEqual([row["kind"] for row in rows], ["module"])
+        self.assertEqual(rows[0]["minutes"], 240)
+
+    def test_internal_assigned_creation_holds_when_the_module_fails(self):
+        with mock.patch("ameesh.work_estimate.automatic",
+                        side_effect=RuntimeError("corpus unavailable")):
+            item = work.add(self.db, title="assigned module down", type="evolution",
+                            app="ameesh", size="s", actor="orch", assignee="dev-a")
+        self.assertEqual(item["assignee"], "dev-a")
+        self.assertIn("module estimate unavailable", item["estimate_warning"])
+        self.assertEqual(storage.of(self.db).work.estimates(item["id"]), [])
+
     def test_assignment_estimates_for_the_real_assignee(self):
         # a second corpus for dev-b: effort p50 2 h (60..180)
         for index, value in enumerate((60, 90, 120, 150, 180), start=1):
