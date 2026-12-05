@@ -725,6 +725,12 @@ def _content(body: dict) -> dict:
     l'original)."""
     out = copy.deepcopy(body)
     out.pop("generated_ts", None)
+    # #9776 : la fenêtre du rejeu glisse avec l'horloge ; seuls ses chiffres
+    # font le contenu
+    replay = (out.get("engine") or {}).get("replay")
+    if isinstance(replay, dict):
+        replay.pop("from_ts", None)
+        replay.pop("to_ts", None)
     for entry in out.get("bias") or ():
         if isinstance(entry, dict):
             for key in _BIAS_DATING:
@@ -796,13 +802,17 @@ def _private(row: dict) -> bool:
 
 def build_reference_v2(rows: list[dict], agents: dict | None, observations: list[dict], *,
                        mesh: dict | None = None, now: float | None = None,
-                       min_samples: int | None = None) -> dict:
+                       min_samples: int | None = None, replay_cases=None,
+                       replay_complete: bool = True) -> dict:
     """La table `ameesh-estimate-reference/2` : la v1 (`build_reference`,
     inchangée) et, sous `engine`, les tables du moteur par type, par type et
     exécutant, par projet et type (`ENGINE_TABLES`). `observations` est le
     corpus du moteur, le même que `work estimate` (`work_estimate.observations`,
     #9773) ; `mesh` dit quel maillage publie (chaque maillage a sa base, donc
-    sa table)."""
+    sa table).
+
+    #9776 : `replay_cases` (`estimate_replay.cases`) ajoute `engine.replay`,
+    le rapport de biais du rejeu à l'aveugle du mois écoulé."""
     from . import estimation_engine as engine
 
     body = build_reference(rows, agents, now=now)
@@ -822,6 +832,11 @@ def build_reference_v2(rows: list[dict], agents: dict | None, observations: list
     body["engine"] = {"schema": engine.SCHEMA, "min_samples": minimum,
                       "observations": len(model), "levels": list(tables),
                       "tables": tables, "private_groups_omitted": private}
+    if replay_cases is not None:
+        from . import estimate_replay
+        body["engine"]["replay"] = estimate_replay.replay(
+            replay_cases, now=body["generated_ts"], min_samples=minimum,
+            history=HISTORY_LIMIT, complete=replay_complete)
     return body
 
 
@@ -838,16 +853,22 @@ def publish(db, *, actor: str = "", now: float | None = None,
     vigueur n'écrit rien (`unchanged`) — republier la même table ne doit ni
     créer une ligne ni relancer les alertes `estimate_bias` ; les biais
     gardent leur date d'épisode."""
-    from . import account_claims, registry, work_estimate
+    from . import account_claims, estimate_replay, registry
 
-    rows = storage.of(db).work.estimate_history(app=None, limit=HISTORY_LIMIT)
+    # #9776 : une seule lecture, assez longue pour rejouer le mois écoulé ;
+    # la table garde les `HISTORY_LIMIT` lots les plus récents (les premiers)
+    every, observed = estimate_replay.read(db)
+    rows = every[:HISTORY_LIMIT]
     # sans `seen_by` : aucun profil humain n'est lisible (#7034 §8), ces lots
     # nourrissent les groupes sans profil
-    observations = work_estimate.observations(db, limit=HISTORY_LIMIT)
+    observations = observed[:HISTORY_LIMIT]
+    replay_cases = estimate_replay.cases(every, observed)
     agents = {a["name"]: a for a in registry.overview(db)}
     mesh = {"identity": account_claims.mesh_identity(db),
             "name": " ".join(str(mesh_name or "").split()) or None}
-    body = build_reference_v2(rows, agents, observations, mesh=mesh, now=now)
+    body = build_reference_v2(rows, agents, observations, mesh=mesh, now=now,
+                              replay_cases=replay_cases,
+                              replay_complete=len(every) < estimate_replay.READ_LIMIT)
     previous = current_reference(db)
     if previous is not None and _content(previous["body"]) == _content(body):
         return dict(previous, unchanged=True)
@@ -1055,4 +1076,8 @@ def format_published(row: dict) -> str:
             engine.get("observations") or 0, engine.get("min_samples") or 0, counts,
             "; %d personal group(s) not published" % engine["private_groups_omitted"]
             if engine.get("private_groups_omitted") else ""))
+        if isinstance(engine.get("replay"), dict):
+            from . import estimate_replay
+            out.extend("  " + line for line in
+                       estimate_replay.format_report(engine["replay"]).splitlines())
     return "\n".join(out)

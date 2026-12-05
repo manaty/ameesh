@@ -300,7 +300,7 @@ def observation(row, measure=None, turns=()) -> dict:
 
 
 def observations(db, *, limit: int = HISTORY_LIMIT, cfg=None,
-                 seen_by: str = "") -> list[dict]:
+                 seen_by: str = "", rows=None) -> list[dict]:
     """The corpus: one observation per delivered lot of the mesh.
 
     Three read-only queries at most (the delivered lots, their measures, the
@@ -309,8 +309,11 @@ def observations(db, *, limit: int = HISTORY_LIMIT, cfg=None,
     feeds the broader, team-level groups. Its text is blanked too: the engine
     must not surface it as a similar lot, which would expose the person's lot
     id, title and individual delay (review #50822). The responsible of a
-    project is read once per project."""
-    rows = storage.of(db).work.estimate_history(app=None, limit=limit)
+    project is read once per project. `rows` reuses an `estimate_history`
+    read already made (the bias replay, #9776): one observation per row, in
+    the same order."""
+    if rows is None:
+        rows = storage.of(db).work.estimate_history(app=None, limit=limit)
     ids = [int(row["id"]) for row in rows]
     measures = {int(measure["work_item_id"]): measure
                 for measure in storage.of(db).work.measures(ids)}
