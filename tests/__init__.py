@@ -78,6 +78,10 @@ if os.path.commonpath([_SRC, _loaded or "/"]) != _SRC:
 # un drapeau de module, pas une variable : des tests vident l'environnement.
 from ameesh import grep_cache as _grep_cache  # noqa: E402
 _grep_cache.ENABLED = False
+# #9865 : le cache de visibilité et de titres privés de la garde de
+# publication vit sous l'état de l'utilisateur ; la suite le garde en mémoire.
+from ameesh import github_publication as _github_publication  # noqa: E402
+_github_publication.DISK_CACHE = False
 
 # #5804 : le banc garde le HOME du poste (L142), pas son état d'exploitation.
 # Une attestation de fixture matérialisée dans

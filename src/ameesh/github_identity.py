@@ -554,7 +554,8 @@ def refuse_auto(real, argv):
 #: tourne sous l'interpréteur de l'exécuteur, sans importer ameesh.
 SHIM = r'''#!{python}
 # ameesh #1645 : journal des gestes gh ; #2848 : marqueur des commentaires ;
-# #2853 : garde `pr merge --auto` ; #6649 : réserve de quota des sondages.
+# #2853 : garde `pr merge --auto` ; #6649 : réserve de quota des sondages ;
+# #9865 : aucun contenu d'un dépôt privé dans un ticket public.
 # Fichier généré par l'exécuteur, ne pas éditer ; il est réécrit à chaque tour.
 import json, os, re, sys, time
 {sanitize}
@@ -604,6 +605,37 @@ except (ImportError, OSError, ValueError):
 if reason:
     sys.stderr.write(reason + "\n")
     sys.exit(75)
+# #9865: no title nor reference of a private repository in a public ticket.
+# The standard input read by the check is handed back to the real gh.
+_stdin = []
+
+
+def _read_stdin():
+    if not _stdin:
+        _stdin.append(sys.stdin.buffer.read().decode("utf-8", "replace"))
+    return _stdin[0]
+
+
+try:
+    from ameesh.github_publication import refusal
+except ImportError as exc:
+    refusal = None
+    sys.stderr.write("ameesh: publication guard unavailable (%s)\n" % exc)
+if refusal is not None:
+    try:
+        refused = refusal(argv, _read_stdin)
+    except Exception as exc:  # doute : rien n'est publié (fail closed)
+        refused = ("ameesh #9865: publication guard failed (%s): nothing was "
+                   "published" % exc.__class__.__name__)
+    if refused:
+        sys.stderr.write(refused + "\n")
+        sys.exit(1)
+    if _stdin:
+        import tempfile
+        _fh = tempfile.TemporaryFile()
+        _fh.write(_stdin[0].encode("utf-8"))
+        _fh.seek(0)
+        os.dup2(_fh.fileno(), 0)
 if refuse_auto(real, argv):
     sys.exit(1)
 os.execv(real, [real] + argv)

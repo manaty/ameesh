@@ -159,6 +159,12 @@ class Gh:
         reason = reserve_reason(argv, env=self.env)
         if reason:
             return 75, "", reason
+        # #9865 : aucun contenu d'un dépôt privé dans un ticket public ; le
+        # refus nomme la référence et rien n'est publié.
+        from ...github_publication import refusal
+        refused = refusal(argv, lambda: stdin or "", env=self.env, read=self.run)
+        if refused:
+            return 1, "", refused
         limit = self.timeout if timeout is None else float(timeout)
         try:
             proc = subprocess.run([self.path, *argv], input=stdin, capture_output=True,
@@ -2822,6 +2828,10 @@ class Guard:
     exclude_terms: tuple = ()
     host_names: tuple = ()
     url_hosts: tuple = URL_HOSTS
+    #: #9865 : `github_publication.Index` du dépôt cible, sinon aucun contrôle
+    #: des dépôts privés ; `target`, le dépôt où le texte est publié
+    private: object = None
+    target: str = ""
 
     def problems(self, text: str | None, *, public: bool) -> list[str]:
         text = text or ""
@@ -2848,10 +2858,13 @@ class Guard:
             if not any(host == ok or host.endswith("." + ok) for ok in self.url_hosts):
                 add("host name")
                 break
+        if self.private is not None and self.private.findings(text, target=self.target):
+            add("private repository reference")
         return found
 
 
-def make_guard(settings: Settings, *, hosts: Iterable = (), forge_hosts: Iterable = ()) -> Guard:
+def make_guard(settings: Settings, *, hosts: Iterable = (), forge_hosts: Iterable = (),
+               private=None, target: str = "") -> Guard:
     """Le contrôle de l'organisation : termes exclus de la configuration,
     noms des hôtes connus du mesh (3 caractères au moins), URL de la forge."""
     names = sorted({str(h).strip() for h in hosts if h and len(str(h).strip()) >= 3},
@@ -2859,7 +2872,7 @@ def make_guard(settings: Settings, *, hosts: Iterable = (), forge_hosts: Iterabl
     allowed = tuple(dict.fromkeys(str(h).strip().casefold()
                                   for h in (*URL_HOSTS, *forge_hosts) if h and str(h).strip()))
     return Guard(exclude_terms=tuple(settings.exclude_terms), host_names=tuple(names),
-                 url_hosts=allowed)
+                 url_hosts=allowed, private=private, target=target or "")
 
 
 def repo_visibility(gh_repo: "_Repo", *, cache: dict | None = None,
@@ -3344,7 +3357,12 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     if public:
         hosts = {local_host} | {i.get("assignee_host") for i in feed} \
             | {row.get("host") for row in st.hosts.current(None)}
-    guard = make_guard(settings, hosts=[h for h in hosts if h], forge_hosts=forge_hosts)
+    # #9865 : un dépôt public ne reçoit aucun titre ni référence d'un dépôt
+    # privé ; le champ fautif est retenu comme les autres refus (L126).
+    from ...github_publication import Index
+    private = Index(env=getattr(gh, "env", None), read=gh.run) if public else None
+    guard = make_guard(settings, hosts=[h for h in hosts if h], forge_hosts=forge_hosts,
+                       private=private, target=repo)
 
     plans: list[dict] = []
     creates = 0
