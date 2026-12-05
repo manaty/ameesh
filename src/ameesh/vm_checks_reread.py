@@ -245,14 +245,13 @@ def main(argv=None) -> int:
                     "commit (read-only) and update vm_checks_stale.")
     parser.add_argument("--reason", required=True,
                         help="the declared root gesture (lot, journal)")
-    parser.add_argument("--adapter", default=ADAPTER)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     from . import config, db as db_mod
     cfg = config.load()
     conn = db_mod.connect(cfg)
     try:
-        data = reread(conn, cfg, reason=args.reason, adapter=args.adapter)
+        data = reread(conn, cfg, reason=args.reason)
     except ValueError as exc:
         print("staging-vm-reread: %s" % exc, file=sys.stderr)
         return 2
