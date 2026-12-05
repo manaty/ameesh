@@ -3,6 +3,7 @@
 * [History: merged PRs](https://github.com/manaty/ameesh/pulls?q=is%3Apr+is%3Amerged+sort%3Aupdated-desc) - What changed and why, one description per PR; the details are in `git log`. No hand-kept log (L160a).
 * [ameesh v1 specification](specification.md) - Scope, architecture, canon, actions, receipts, lot plan.
 * [Harness descriptors](descripteurs-de-harnais.md) - ACP manifest + `ameesh` keys, generic ACP adapter, end of the closed list (L16, R22).
+* [Context counters contract](ctx-01-compteurs-contexte.md) - Versioned `ameesh-context/1` contract: counters, profiles per model/harness/mode/role, native compaction, decision table, legacy reading, five reproductions, revalidation at 1.89.0 (CTX-01, plan e18).
 * [Cutover to ameesh v1 (draft)](bascule-v1.md) - Reversible plan: bootstrap canon, ameesh-approve, turn-based orchestrators.
 * [Requirements (R1–R23)](exigences.md) - The original requirements, generalized, and those added on 2026-10-03.
 * [Open questions](questions-ouvertes.md) - What awaits an owner decision or a study.
