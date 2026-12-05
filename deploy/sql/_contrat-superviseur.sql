@@ -90,10 +90,24 @@ BEGIN
     --    SECURITY INVOKER (aucun droit de plus pour le rôle) et l'audit 3d
     --    refuse toute fonction SECURITY DEFINER encore exécutable : la garde
     --    reste fermée.
-    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', s, r);
-    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', s, r);
+    --    #9801 : relation par relation, celles du porteur seulement (ou
+    --    d'un rôle dont il est membre) : `ON ALL TABLES` échoue en bloc sur une
+    --    table d'un propriétaire dédié (human_effort*). L'audit 3 refuse tout
+    --    droit hors contrat, y compris sur ces tables.
+    FOR rel_name IN SELECT format('%I.%I', s, c.relname) FROM pg_class c
+                     WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = s)
+                       AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+                       AND pg_has_role(current_user, c.relowner, 'USAGE') LOOP
+        EXECUTE format('REVOKE ALL ON %s FROM %I', rel_name, r);
+    END LOOP;
     IF coalesce(current_setting('ameesh.rejeu_superviseur', true), '') <> '1' THEN
-        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM %I', s, r);
+        -- #9801 : celles du porteur seulement (une fonction d'un rôle dédié
+        -- n'est pas à lui ; l'audit 3d refuse toute SECURITY DEFINER exécutable).
+        FOR rel_name IN SELECT p.oid::regprocedure::text FROM pg_proc p
+                         WHERE p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = s)
+                           AND pg_has_role(current_user, p.proowner, 'USAGE') LOOP
+            EXECUTE format('REVOKE ALL ON ROUTINE %s FROM %I', rel_name, r);
+        END LOOP;
     END IF;
     EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', s, r);
     EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s, r);

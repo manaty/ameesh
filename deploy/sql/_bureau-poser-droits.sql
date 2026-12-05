@@ -33,9 +33,16 @@ BEGIN
     LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', item.fn, r);
     END LOOP;
-    -- droits DIRECTS remis à zéro, puis la liste exacte
-    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', s, r);
-    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', s, r);
+    -- droits DIRECTS remis à zéro, puis la liste exacte. #9801 : relation
+    -- par relation, celles du porteur (ou d'un rôle dont il est membre) :
+    -- `ON ALL TABLES` échoue en bloc sur une table d'un propriétaire dédié
+    -- (human_effort*) ; l'audit refuse tout droit hors contrat, là aussi.
+    FOR item IN SELECT c.relname FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = s AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+                  AND pg_has_role(current_user, c.relowner, 'USAGE') LOOP
+        EXECUTE format('REVOKE ALL ON %I.%I FROM %I', s, item.relname, r);
+    END LOOP;
     FOR item IN SELECT c.relname, a2.attname FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_attribute a2 ON a2.attrelid = c.oid

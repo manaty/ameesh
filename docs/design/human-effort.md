@@ -6,8 +6,9 @@ specification is the owner-validated comment
 [#7034](https://github.com/manaty/ameesh/issues/7034#issuecomment-7407479695)
 (§1 effort, §2 one profile per person, §8 privacy, §11 retention).
 
-Module: `ameesh.human_effort`; storage: `storage.human_effort` (migration
-`0641_human_effort.sql`); command: `ameesh effort`.
+Module: `ameesh.human_effort`; storage: `storage.human_effort` (migrations
+`0641_human_effort.sql`, `0644_human_effort_boundary.sql`; SQL boundary
+`deploy/sql/role-human-effort.sql`, #9801); command: `ameesh effort`.
 
 ## Effort deduced from traces
 
@@ -49,48 +50,92 @@ window never skips uncollected days. A recompute
 replaces the detail of those days; it never writes a day older than the
 retention, so purged detail is never recreated.
 
-## Collection switch (off until #9801)
+## SQL boundary (#9801)
 
-Per-person collection is **off** by default (pilot arbitration of 04/12,
-review finding #50756) and needs **two** switches, both off:
+Migration `0644_human_effort_boundary.sql` adds two tables:
+
+* `human_effort_people`: a human's database login, mapped to `human:<id>`;
+* `human_effort_responsibles`: each project's responsible, copied from its
+  canon `Application` card.
+
+The bureau sets up the boundary itself, as a PostgreSQL superuser, with
+`deploy/sql/role-human-effort.sql` (procedure: `docs/EXPLOITATION.md`,
+"Frontière SQL de l'effort humain"). The script:
+
+* gives the six `human_effort*` tables to a dedicated NOLOGIN owner role with
+  no members, and revokes every other right on them;
+* creates the SECURITY DEFINER functions, owned by that role, with
+  `search_path = pg_catalog, pg_temp` and every table qualified by the mesh
+  schema;
+* grants the runtime role (the agents' role) only `ameesh_human_effort_enabled`,
+  `_resume`, `_replace`, `_purge` and `_aggregates` (anonymous);
+* grants the readers group (enrolled humans) only `ameesh_human_effort_profile`;
+* ends with the audit `_contrat-human-effort.sql`, which refuses any extra
+  right, member, unpinned function or disabled switch trigger.
+
+**Caller identity.** A human reads through their own database login. The
+secret is drawn on their machine (`ameesh effort enroll`) and written to their
+0600 passfile. The bureau receives only its SCRAM-SHA-256 verifier, so neither
+the bureau nor an agent can use that login. The profile function takes the
+caller from `session_user`; nothing passes a viewer. No other role can become
+that login: the audit refuses any membership in it.
+
+`session_user` alone proves nothing: a pg_hba `trust`, `peer` or `ident`
+rule, or a superuser's `SET SESSION AUTHORIZATION`, yields the human login
+without its secret. The profile function therefore also requires
+`system_user = 'scram-sha-256:' || session_user` (PostgreSQL 16+): the session
+itself proved the login's SCRAM secret, whatever the pg_hba rule or relay it
+came through. Any other session is refused before the read. A relay (pooler)
+can only open such a session with the human's SCRAM proof or their secret;
+the procedure forbids giving a relay the secret, which stays in the human's
+passfile. The audit refuses a profile function without this check and an
+enrolled login without a SCRAM verifier. It warns about pg_hba rules that
+would admit an enrolled login without SCRAM; reads through them are refused.
+
+The code (`storage.human_effort`) uses only these functions. Until the script
+has run, the code finds no function: nothing is collected or purged, and a
+profile is refused.
+
+## Collection switch
+
+Per-person collection needs the boundary **and** two switches, both off by
+default:
 
 * the host's deployed configuration, `human_effort_collection`
   (`AMEESH_HUMAN_EFFORT_COLLECTION`), out of reach of the database
-  credentials: flipping the database setting alone never makes the shipped
-  code collect;
+  credentials;
 * the database setting `human_effort_settings.collection_enabled` (a missing
-  row counts as false), with a trigger refusing any insert or update in
+  row counts as false). The bureau owns it once the boundary is in place
+  (`-v collection=on`). A trigger refuses any insert or update in
   `human_effort` while it is false.
 
-Either one off: `collect` reads no trace and writes nothing. The hourly pass still runs the purge.
-Turning the switches on belongs to #9801, once the SQL boundary of these tables
-is deployed in staging; this lot never turns it on. The profile reports the
-state in `collection.enabled`.
+If any of the three is missing, `collect` reads no trace and writes nothing.
+The profile reports the state in `collection.enabled`.
 
 ## Visibility (§8)
 
-`profile(cfg, db, person=, project=)` is the only read of the detail, and it
-returns **one** person. The caller supplies neither the viewer nor the
-responsible: the viewer is the process's Unix account (uid, not `$USER`),
-an agent session is refused, and the responsible comes from the canon.
+`profile(cfg, db, person=, project=)` returns **one** person. It reads through
+the caller's personal connection (`human_effort_dsn`, `AMEESH_HUMAN_EFFORT_DSN`),
+never the mesh DSN. The database decides who reads:
 
 * the person sees their whole profile (or one project);
-* the responsible of a project (the `responsible` of its canon
-  `Application` card) sees the person's effort **on that project only**, and
-  must name it (`--project`);
-* anyone else is refused (`Refused`, exit 3) **before** any read, so a
-  refusal does not tell whether the person has data.
+* the responsible of a project sees the person's effort **on that project
+  only**, and must name it (`--project`);
+* anyone else is refused (`42501`, `Refused`, exit 3) **before** any read, so a
+  refusal does not tell whether the person has data. This covers another
+  enrolled human, the runtime role and an executor.
 
-There is no list of people, no ranking, no comparison: lots and types are
-listed in id/name order. An agent never reads a human's profile.
+An agent session is also refused in Python before connecting. There is no list
+of people, no ranking and no comparison: lots and types are listed in id/name
+order.
 
-Limit: the runtime role `ameesh` owns every table and applies the
-migrations, so nothing inside the database holds against it (it can also
-read the source traces directly). Like every ameesh table, `human_effort` is readable by any process
-holding the mesh database credentials; the rule above is enforced by the only
-code path that reads it. Separating it at the database level (a dedicated
-role) is a SQL-rights change, out of this lot. Agent profiles (`model/effort`) are not personal data and
-stay visible to the whole team through the estimation engine.
+Limit: the source traces (lot journal, mail, sessions) stay readable with the
+mesh credentials, so an agent can recompute effort from them. The boundary
+protects the stored, 12-month nominative detail, not the sources. The
+migration owner owns the schema, so it can drop an object there, but it cannot
+read the detail. The audit detects a dropped or replaced object; rerun it
+after every migration. Agent profiles (`model/effort`) are not personal data
+and stay visible to the whole team through the estimation engine.
 
 ## Retention (§11)
 
@@ -134,9 +179,23 @@ the person and the project's responsible.
 
 ## Tests
 
-`tests/test_9777_human_effort.py`: sessions, gap, lead, calendar bound, days,
-skipped traces; collection from journal, mail and agent sessions, first pass
-over the retained history and catch-up after an interruption; visibility
-(the person, the responsible for their project only, a third party or an
-agent refused without a read, no viewer argument); retention (aggregate without the name, detail erased, no double
-aggregation, no recreation); the hourly runner pass.
+`tests/test_9777_human_effort.py` covers:
+
+* the computation: sessions, gap, lead, calendar bound, days, skipped traces;
+* collection from journal, mail and agent sessions; the first pass over the
+  retained history; catch-up after an interruption;
+* retention: aggregate without the name, detail erased, no double aggregation,
+  no recreation;
+* the hourly runner pass.
+
+`tests/test_9801_human_effort_boundary.py` runs the real bureau script on real
+Postgres and checks the boundary:
+
+* the runtime role reads and writes no table, and cannot touch the switch;
+* collection and purge are unchanged;
+* the person reads through their own login, and the responsible reads their
+  project only;
+* a third party, the runtime and an agent are refused;
+* the audit refuses one right too many;
+* enrollment takes a verifier, never a password;
+* nothing happens before the boundary is installed.

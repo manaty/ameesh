@@ -300,6 +300,10 @@ FERMEES = {
     "human_effort_aggregates": {"team", "lot_type", "month", "minutes", "entries"},
     "human_effort_state": {"singleton", "collected_through"},
     "human_effort_settings": {"singleton", "collection_enabled", "changed_at"},
+    # #9801 (0644): who a human database login is, and each project's
+    # responsible, both written by the bureau only: closed, no GRANT added.
+    "human_effort_people": {"login", "person", "enrolled_at"},
+    "human_effort_responsibles": {"project", "person", "recorded_at"},
     # #373 (L85) : rôles des agents dans la vue d'ensemble — fermés tant que le
     # contrat des rôles superviseur ne les accorde pas (paquet horaire du 15/10)
     "agent_mesh_overview": {"roles", "aliases"},  # #423 : 0418 avant 0428 sur un schéma neuf

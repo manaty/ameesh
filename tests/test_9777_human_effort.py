@@ -8,7 +8,6 @@ conservation (au-delà de 12 mois : agrégé sans le nom, détail effacé).
 """
 from __future__ import annotations
 
-import inspect
 import pathlib
 import unittest
 from unittest import mock
@@ -16,9 +15,10 @@ from unittest import mock
 from ameesh import human_effort as he, runner, storage, work
 
 from .support import PgTestCase
+from .test_9801_human_effort_boundary import install_boundary
 
 T0 = 1764763200.0  # 2025-12-03T12:00:00Z
-ANNA, BOB, OWNER = "human:anna", "human:bob", "human:owner"
+ANNA, BOB = "human:anna", "human:bob"
 
 
 def trace(person, lot, minutes, **extra):
@@ -82,12 +82,16 @@ class EffortTest(unittest.TestCase):
 
 class HumanEffortPgTest(PgTestCase):
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        install_boundary(cls)  # #9801 : le code ne touche ces tables que par elle
+
     def setUp(self):
         super().setUp()
         self.acme = work.add(self.db, title="acme lot", type="evolution", app="acme")["id"]
         self.beta = work.add(self.db, title="beta lot", type="evolution", app="beta")["id"]
         self.store = storage.of(self.db).human_effort
-        self.responsible = {"acme": OWNER, "beta": "human:other"}.get
         self.switch(True)  # éteint par défaut : chaque test qui l'attend l'éteint
 
     def switch(self, on):
@@ -192,6 +196,15 @@ class HumanEffortPgTest(PgTestCase):
             " lot_type, minutes, traces) VALUES (%s, %s, %s::date, %s, %s, %s, %s, 1)",
             (person, lot, day, project, team, lot_type, minutes))
 
+    def detail(self, *, person):
+        """Le détail conservé d'une personne, lu directement par le banc
+        (superutilisateur) : le code ne le lit que par la fonction de profil."""
+        return {"rows": [dict(r, lot=int(r["lot"]), traces=int(r["traces"])) for r in self.db.query(
+            "SELECT work_item_id AS lot, day::text AS day, project, team, lot_type,"
+            "       minutes::float8 AS minutes, traces, bounded FROM human_effort"
+            " WHERE person = %s AND day >= ((now() AT TIME ZONE 'UTC')::date"
+            "       - interval '12 months')::date ORDER BY day, work_item_id", (person,))]}
+
     def months_ago(self, months, days=0):
         return self.db.query(
             "SELECT (((now() AT TIME ZONE 'UTC')::date - %s::interval)::date"
@@ -210,17 +223,17 @@ class HumanEffortPgTest(PgTestCase):
         done = he.collect(self.db, host_enabled=True, days=1)
         self.assertGreaterEqual(done["written"], 2)
         self.assertFalse(done["bounded"])
-        rows = self.store.detail(person=ANNA)["rows"]
+        rows = self.detail(person=ANNA)["rows"]
         per_lot = {}
         for row in rows:
             per_lot[row["lot"]] = per_lot.get(row["lot"], 0) + row["minutes"]
         self.assertAlmostEqual(per_lot[self.acme], 20.0, places=0)
         self.assertAlmostEqual(per_lot[self.beta], 5.0, places=0)
         self.assertEqual({r["project"] for r in rows}, {"acme", "beta"})
-        self.assertEqual(self.store.detail(person="human:?")["rows"], [])
+        self.assertEqual(self.detail(person="human:?")["rows"], [])
         # idempotent : un recalcul remplace, il n'ajoute pas
         he.collect(self.db, host_enabled=True, days=1)
-        self.assertEqual(self.store.detail(person=ANNA)["rows"], rows)
+        self.assertEqual(self.detail(person=ANNA)["rows"], rows)
 
     def test_collect_reads_human_messages_in_an_agent_session_on_a_lot(self):
         self.db.execute("INSERT INTO conversation_heads (agent) VALUES ('dev1')")
@@ -233,7 +246,7 @@ class HumanEffortPgTest(PgTestCase):
                 " created_at) VALUES ('dev1', %s, 'human_message', %s, 'go', 'beta',"
                 " now() - %s::interval)", (seq, ANNA, ago))
         he.collect(self.db, host_enabled=True, days=1)
-        rows = self.store.detail(person=ANNA)["rows"]
+        rows = self.detail(person=ANNA)["rows"]
         self.assertEqual([(r["lot"], r["traces"]) for r in rows], [(self.beta, 2)])
         self.assertAlmostEqual(rows[0]["minutes"], 20.0, places=0)
 
@@ -242,14 +255,14 @@ class HumanEffortPgTest(PgTestCase):
         self.event(self.acme, ANNA, "40 days")
         first = he.collect(self.db, host_enabled=True)
         self.assertEqual(first["since_day"], self.months_ago(12))
-        self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
+        self.assertEqual(len(self.detail(person=ANNA)["rows"]), 1)
         # Ensuite : la veille du dernier jour collecté (reprise d'interruption).
         self.db.execute("UPDATE human_effort_state SET collected_through ="
                         " (now() AT TIME ZONE 'UTC')::date - 5")
         self.assertEqual(he.collect(self.db, host_enabled=True)["since_day"], self.months_ago(0, 6))
         self.assertEqual(he.collect(self.db, host_enabled=True)["since_day"], self.months_ago(0, 1))
         # le détail hors fenêtre n'est pas touché
-        self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
+        self.assertEqual(len(self.detail(person=ANNA)["rows"]), 1)
 
     def cursor_late(self):
         rows = self.db.query("SELECT (now() AT TIME ZONE 'UTC')::date - collected_through"
@@ -263,7 +276,7 @@ class HumanEffortPgTest(PgTestCase):
         self.assertIsNone(self.cursor_late())
         self.assertEqual(he.collect(self.db, host_enabled=True)["since_day"], self.months_ago(12))
         self.assertEqual(self.cursor_late(), 0)
-        self.assertEqual(len(self.store.detail(person=ANNA)["rows"]), 1)
+        self.assertEqual(len(self.detail(person=ANNA)["rows"]), 1)
 
     def test_resume_after_a_long_interruption_is_not_lost_to_a_short_window(self):
         self.db.execute("INSERT INTO human_effort_state VALUES"
@@ -282,71 +295,7 @@ class HumanEffortPgTest(PgTestCase):
             "traces": 1, "bounded": False}])
         self.assertEqual(written, 0)
 
-    # -- visibilité ---------------------------------------------------------
-    def read(self, viewer, *, person=None, project=None, responsible=None, agent=None,
-             host=True):
-        """`profile` tel qu'un humain le lance : qui lit vient de l'uid, le
-        responsable du canon, la session d'agent de l'ascendance."""
-        with mock.patch.object(he, "unix_human", return_value=viewer), \
-                mock.patch.object(he, "canon_responsible",
-                                  return_value=responsible or self.responsible), \
-                mock.patch("ameesh.decisions.agent_session_reason", return_value=agent):
-            return he.profile(mock.Mock(human_effort_collection=host), self.db,
-                              person=person, project=project)
-
-    def test_caller_never_supplies_the_viewer_nor_the_responsible(self):
-        params = set(inspect.signature(he.profile).parameters)
-        self.assertEqual(params, {"cfg", "db", "person", "project"})
-
-    def test_person_sees_her_whole_profile(self):
-        self.seed(ANNA, self.acme, self.months_ago(1), 30)
-        self.seed(ANNA, self.beta, self.months_ago(1), 15)
-        out = self.read(ANNA)
-        self.assertEqual(out["schema"], he.SCHEMA)
-        self.assertEqual(out["person"], ANNA)
-        self.assertEqual(out["total_minutes"], 45.0)
-        self.assertEqual([lot["lot"] for lot in out["lots"]], [self.acme, self.beta])
-        self.assertEqual(out["retention"]["months"], 12)
-        self.assertFalse(out["calendar"]["bounded"])
-        self.assertIn("#7029", out["calendar"]["note"])
-        self.assertEqual(out["sources"], {"used": ["journal", "mail", "session"],
-                                          "missing": ["commits"]})
-        self.assertEqual(out["collection"], {"enabled": True})
-        # les deux interrupteurs sont requis : l'hôte éteint, le profil le dit
-        self.assertEqual(self.read(ANNA, host=False)["collection"], {"enabled": False})
-
-    def test_responsible_sees_only_the_project_he_is_responsible_of(self):
-        self.seed(ANNA, self.acme, self.months_ago(1), 30)
-        self.seed(ANNA, self.beta, self.months_ago(1), 15)
-        out = self.read(OWNER, person=ANNA, project="acme")
-        self.assertEqual(out["total_minutes"], 30.0)
-        self.assertEqual([lot["lot"] for lot in out["lots"]], [self.acme])
-        with self.assertRaises(he.Refused):
-            self.read(OWNER, person=ANNA, project="beta")
-        with self.assertRaises(he.Refused):  # sans projet : jamais tout le profil
-            self.read(OWNER, person=ANNA)
-
-    def test_third_party_is_refused_without_any_read(self):
-        self.seed(ANNA, self.acme, self.months_ago(1), 30)
-        with mock.patch.object(type(self.store), "detail",
-                               side_effect=AssertionError("read")):
-            for viewer, project in ((BOB, None), (BOB, "acme"), ("bob", "acme"),
-                                    ("human:?", "acme"), ("", None)):
-                with self.subTest(viewer=viewer, project=project):
-                    with self.assertRaises(he.Refused):
-                        self.read(viewer, person=ANNA, project=project)
-            with self.assertRaises(he.Refused):  # responsable inconnu : refus
-                self.read(OWNER, person=ANNA, project="acme",
-                          responsible=lambda project: None)
-            with self.assertRaises(he.Refused):  # un agent, même pour soi
-                self.read(ANNA, agent="process 1: agent dev1")
-
-    def test_no_read_returns_several_people(self):
-        self.seed(ANNA, self.acme, self.months_ago(1), 30)
-        self.seed(BOB, self.acme, self.months_ago(1), 60)
-        out = self.read(OWNER, person=ANNA, project="acme")
-        self.assertEqual(out["total_minutes"], 30.0)
-        self.assertNotIn(BOB, repr(out))
+    # -- visibilité : tests/test_9801_human_effort_boundary.py (frontière SQL)
 
     # -- conservation -------------------------------------------------------
     def test_purge_aggregates_without_the_name_and_erases_after_12_months(self):
@@ -357,7 +306,7 @@ class HumanEffortPgTest(PgTestCase):
         self.seed(ANNA, self.acme, old_b, 5, team="acme", lot_type="fix")
         self.seed(ANNA, self.acme, kept, 7, team="acme", lot_type="fix")
         # une purge en retard ne rend jamais le détail expiré
-        self.assertEqual([r["day"] for r in self.store.detail(person=ANNA)["rows"]],
+        self.assertEqual([r["day"] for r in self.detail(person=ANNA)["rows"]],
                          [kept])
         out = he.purge(self.db)
         self.assertEqual(out["deleted"], 3)
@@ -396,7 +345,7 @@ class HumanEffortPgTest(PgTestCase):
         self.assertTrue(done["enabled"])
         self.assertGreaterEqual(done["written"], 1)
         self.assertEqual(done["purged"], 1)
-        rows = self.store.detail(person=ANNA)["rows"]
+        rows = self.detail(person=ANNA)["rows"]
         self.assertAlmostEqual(sum(r["minutes"] for r in rows), 20.0, places=0)
         self.assertIsNone(runner.Runner.human_effort_once.__wrapped__(fake, now=1500.0))
 
