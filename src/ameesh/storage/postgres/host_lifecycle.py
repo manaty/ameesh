@@ -1188,6 +1188,8 @@ class HostLifecycle(interface.HostLifecycle):
                 "WHERE c.host=%s AND c.generation=%s AND c.release_epoch=%s "
                 "AND c.mode IN ('draining','returning') "
                 "AND c.hook_state='busy' AND NOT c.claims_open "
+                "AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l "
+                "WHERE l.singleton AND l.host=c.host) "
                 # No reopen while an external adapter call is in flight, even
                 # from an older wave: it may still release the host.
                 "AND (%s::float8 IS NULL OR c.hook_attempt_at IS NULL "

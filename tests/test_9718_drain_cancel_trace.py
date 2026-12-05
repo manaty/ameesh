@@ -202,9 +202,14 @@ class DrainCancelTraceTest(_Lots):
             self.assertFalse(result['claims_open'])
             self.assertTrue(queue.ci_transition_current()['return_requested'])
             self.assertFalse(queue.ci_transition_phase(host, epoch, 'draining', 'halt_authorized'))
+            self.db.execute("UPDATE host_lifecycle SET hook_state='busy' WHERE host=%s", (host,))
+            reopen = dict(generation=result['generation'], release_epoch=result['release_epoch'],
+                          actor='human:test')
+            self.assertIsNone(api.reopen_return(host, **reopen))
             self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
             self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
             self.assertTrue(queue.ci_transition_release(host, epoch))
+            self.assertTrue(api.reopen_return(host, **reopen)['claims_open'])
 
 
 if __name__ == '__main__':
