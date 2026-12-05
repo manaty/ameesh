@@ -117,10 +117,13 @@ l'humain. Chaque famille a sa règle :
 
 * **Entrées de `/tmp` apparues pendant un tour** (L162 : clone de relecture,
   `--cacheDirectory` explicite, image `docker save`) : elles sont signalées
-  (`tmp_orphan`) avec la commande à lancer, NON ATTRIBUÉES (#222 : `/tmp` est
-  commun à l'hôte, rien ne prouve quel tour les a créées), donc JAMAIS
-  supprimées par ameesh ; l'alerte les suit, taille à jour, tant qu'elles
-  existent. Seul un signalement attribué d'avant #222 est encore SUPPRIMÉ par
+  (`tmp_orphan`) avec la commande à lancer. #222 : `/tmp` est commun à l'hôte,
+  rien ne prouve quel tour les a créées ; elles restent NON ATTRIBUÉES et
+  jamais supprimées tant qu'elles viennent d'apparaître. #9761 : après 24 h
+  depuis le premier signalement, l'agent témoin du tour (`data.witness`) est
+  nommé propriétaire PROVISOIRE pour le suivi ; il ne prouve pas l'auteur,
+  donc il n'autorise aucune suppression. Seul un signalement attribué
+  d'avant #222 est encore SUPPRIMÉ par
   le passage périodique si l'entrée est un enfant direct du `/tmp` du
   système, à l'utilisateur, la même que celle signalée (inode), attribuée à
   un agent du registre sans tour en cours, rien dedans n'a changé depuis
@@ -413,6 +416,13 @@ ORPHAN_LOOKBACK_S = 7 * 24 * 3600.0
 #: periodic pass once its last line is this old, so that it stays in the 24 h
 #: window of the alerts for as long as it exists
 UNATTRIBUTED_REFRESH_S = 12 * 3600.0
+#: #9761 : passé ce temps depuis le premier signalement, une entrée de /tmp
+#: non attribuée reçoit un propriétaire PROVISOIRE pour le suivi, l'agent
+#: témoin du tour qui l'a vue apparaître (`data.witness`, écrit depuis #222).
+#: Le témoin ne prouve pas l'auteur : la garde d'inattribution #222 reste, et
+#: aucune suppression ne s'appuie dessus. Sans cela, l'alerte n'avait ni
+#: propriétaire ni fin.
+TMP_WITNESS_OWNER_AFTER_S = 24 * 3600.0
 #: #5858: a git work tree left out of the quota eviction is signaled when it
 #: appears, then at most this often per path. Before, the same worktree was
 #: written again at every turn end and every host pass (25 025 lines of
@@ -457,8 +467,9 @@ TMPFS_ACTION = ("expected action: delete what is no longer needed (one command p
                 "in `ameesh menage`); housekeeping sweeps %s "
                 "directories unchanged for %s and held by no process, and otherwise "
                 "deletes on its own only a signaled entry attributed before #222 "
-                "(`tmp_orphan`); an entry appeared since is never deleted by ameesh; "
-                "agents write in $TMPDIR, never directly in /tmp or /dev/shm")
+                "(`tmp_orphan`); an entry older than 24 h is named with a provisional "
+                "owner but never deleted; agents write in $TMPDIR, never directly in "
+                "/tmp or /dev/shm")
 
 #: dossier géré sous l'état d'ameesh (un nom d'agent ne commence jamais par
 #: un point : pas de collision avec `<état>/<agent>`)
@@ -3256,13 +3267,34 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
                 and now - float(row.get("at_ts") or 0) > ORPHAN_LOOKBACK_S:
             continue   # an attributed signal (before #222) is read for 7 days, as before
         data = row.get("data") or {}
+        # #9761 : après 24 h, une entrée non attribuée est suivie sous le nom
+        # de son propriétaire PROVISOIRE, l'agent témoin du tour qui l'a vue
+        # apparaître (`data.witness`). #222 reste la règle : le témoin ne
+        # prouve pas qui l'a créée, donc il n'autorise AUCUNE suppression ;
+        # il donne seulement un responsable au suivi et à l'alerte.
+        witness = str(data.get("witness") or "")
+        first_seen = data.get("first_seen") or row.get("at_ts") or 0
+        provisional = str(data.get("provisional_owner") or "")
+        newly_named = False
+        if not row.get("agent") and witness and registered and witness in registered \
+                and not provisional:
+            try:
+                old = now - float(first_seen) >= TMP_WITNESS_OWNER_AFTER_S
+            except (TypeError, ValueError):
+                old = False
+            if old:
+                provisional = witness
+                newly_named = True
         base_item = {"kind": "orphan", "path": path, "agent": row.get("agent"),
                      "lot": row.get("lot")}
         if not os.path.lexists(path):
             if not row.get("agent") and not dry_run:
-                # #222: the tracking of an unattributed entry ends when it is gone
+                # #222: the tracking of an unattributed entry ends when it is
+                # gone; #9761: its provisional owner is said in the close line.
+                detail = ("entry gone from /tmp (provisional owner %s)" % provisional
+                          if provisional else "unattributed entry gone from /tmp")
                 entries.append(dict(base_item, action="gone", bytes=0, data=data,
-                                    detail="unattributed entry gone from /tmp"))
+                                    detail=detail))
             continue
         # #8516: a partial deletion left files of another user. The entry is
         # not retried at every pass: same inode, same state, one attempt per
@@ -3294,20 +3326,32 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
                 continue
         action, why = _orphan_verdict(row, policy, base=base, registered=registered,
                                       protected=protected_real, running=running, now=now)
+        detail = ("%s; provisional owner %s (turn witness, deletion stays forbidden)"
+                  % (why, provisional) if provisional else why)
         size = size_of(path)
-        plan.append(dict(base_item, action=action, bytes=size, detail=why))
-        if not row.get("agent") and not dry_run \
-                and now - float(row.get("at_ts") or 0) >= UNATTRIBUTED_REFRESH_S:
+        plan.append(dict(base_item, action=action, bytes=size, detail=detail))
+        refresh = newly_named or (
+            not row.get("agent")
+            and now - float(row.get("at_ts") or 0) >= UNATTRIBUTED_REFRESH_S)
+        if not dry_run and refresh:
             # #222: never deleted, an unattributed entry stays signaled, with
             # its current size, for as long as it is on disk (alerts read 24 h)
             # #2933: retain the first observation, including legacy signals
             # whose data predates first_seen; at_ts is only the latest reading.
+            # #9761: the signal names the provisional owner as soon as it is
+            # known, then keeps naming it; deletion stays forbidden.
+            entry_data = dict(data, first_seen=data.get("first_seen")
+                              or row.get("at_ts"))
+            if provisional:
+                entry_data["provisional_owner"] = provisional
+                signal_detail = ("provisional owner %s (turn witness; deletion stays "
+                                 "forbidden): %s" % (provisional, why))
+            else:
+                signal_detail = row.get("detail") or UNATTRIBUTED
             entries.append(dict(base_item, action="signaled", bytes=size,
-                                data=dict(data, first_seen=data.get("first_seen")
-                                          or row.get("at_ts")),
-                                detail=row.get("detail") or UNATTRIBUTED))
+                                data=entry_data, detail=signal_detail))
         item = {"path": path, "bytes": size, "agent": row.get("agent"),
-                "at_ts": row.get("at_ts"), "status": action, "detail": why,
+                "at_ts": row.get("at_ts"), "status": action, "detail": detail,
                 "command": data.get("command") or "rm -rf -- %s" % shlex.quote(path)}
         if action != "suppression" or dry_run:
             present.append(item)
@@ -3330,7 +3374,8 @@ def orphan_pass(db, host: str, policy: Policy, *, registered, protected: set,
             prune_worktrees(repo)
         entries.append(dict(base_item, action="deleted", bytes=freed,
                             detail="abandoned /tmp entry: %s" % why,
-                            data={"turn": data.get("turn"), "command": item["command"]}))
+                            data={"turn": data.get("turn"),
+                                  "command": item["command"]}))
         if os.path.lexists(path):  # suppression partielle : ce qui reste est dit
             remaining = size_of(path)
             detail = ("partial deletion (files of another user?); %s left, "
@@ -4383,16 +4428,19 @@ class Turn:
             # #222: /tmp is shared by the whole host (other agents, other meshes
             # whose state directory is elsewhere, processes outside any turn):
             # nothing proves that this turn created the entry, so it is never
-            # charged to it. Unattributed, it is never deleted (`_orphan_verdict`
-            # keeps an entry without agent); the `tmp_orphan` alert follows it,
-            # with its size and the command, for as long as it exists.
+            # charged to it. Unattributed, it is never deleted
+            # (`_orphan_verdict` keeps an entry without agent); #9761 names
+            # this turn's agent as provisional owner after 24 h, for tracking
+            # only. The `tmp_orphan` alert follows it, with its size and the
+            # command, for as long as it exists.
             self.entries.append({
                 "kind": "orphan", "action": "signaled", "path": found["path"],
                 "bytes": found["bytes"], "agent": None, "lot": None,
                 "detail": "%s: appeared in /tmp during turn %s of %s; /tmp is shared by "
                           "the host (other turns, other meshes, processes outside turns): "
-                          "never deleted automatically" % (UNATTRIBUTED, turn_id[:8],
-                                                                 self.agent),
+                          "never deleted automatically; after 24 h this turn's witness "
+                          "is named provisional owner for tracking only (#9761)"
+                          % (UNATTRIBUTED, turn_id[:8], self.agent),
                 "data": {"first_seen": time.time(),
                          "command": found["command"], "turn": turn_id, "witness": self.agent,
                          "lot": lot, "ino": found["ino"], "dev": found["dev"]}})
@@ -4971,6 +5019,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
     ordered = rows[start:] + rows[:start]
     processed = 0
     last = None
+    previous = None
+    stopped = False
     # view of the budget that ends at the reserve: the git calls of one row
     # cannot eat the time kept for the following phases (#3802 B1, cx2)
     window = budget.window(reserve_s) if budget is not None else None
@@ -4986,6 +5036,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                                    "for the next pass"})
             break
         processed += 1
+        previous = last
         last = row
         path, lot = row["path"], row.get("lot")
         branch = row.get("branch") or ""
@@ -5396,6 +5447,18 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # #3802 B1 (cx2) : le relevé d'octets du retrait est borné par le
         # temps qui reste, réserve déduite — il ne parcourt pas l'arbre entier
         # sous host-pass.
+        # #9761 : `git worktree remove` peut durer jusqu'à `GIT_TIMEOUT` ; sans
+        # cette marge, le retrait était refusé (« pass budget too short »), la
+        # ligne marquée `kept` et le curseur l'abandonnait jusqu'au tour
+        # complet suivant. On s'arrête AVANT elle : le curseur reste sur la
+        # ligne précédente et la tranche suivante la reprend en tête.
+        if window is not None and window.remaining() < GIT_TIMEOUT:
+            plan.append(dict(base, action="attend",
+                             detail="pass budget too short for a removal: "
+                                    "worktree left for the next pass"))
+            last = previous
+            stopped = True
+            break
         size = size_of(path, budget=_phase_budget(budget, reserve_s))
         plan.append(dict(base, action="retrait", bytes=size,
                          detail=why + ("; live origin proof required at removal" if dry_run else "")))
@@ -5405,8 +5468,28 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         if not housekeeping_archive.head_on_origin(
                 path, st["head"], timeout=min(10.0, window.remaining()) if window else 10.0) \
                 or verify_original_head():
+            if window is not None and window.remaining() < GIT_TIMEOUT:
+                # #9761 B2 : un échec de preuve causé par le budget n'avance
+                # pas le curseur ; la tranche suivante repose la question.
+                plan[-1] = dict(base, action="attend",
+                                detail="pass budget too short for the origin proof: "
+                                       "worktree left for the next pass")
+                last = previous
+                stopped = True
+                break
             plan[-1] = dict(base, action="garde", detail="origin no longer proves HEAD; kept")
             continue
+        # #9761 B2 : le relevé de taille et la preuve d'origine consomment du
+        # budget ; on re-vérifie JUSTE avant le retrait, qui peut durer
+        # `GIT_TIMEOUT`. Même issue qu'au premier contrôle : attendre, sans
+        # marquer `kept` ni avancer le curseur.
+        if window is not None and window.remaining() < GIT_TIMEOUT:
+            plan[-1] = dict(base, action="attend",
+                            detail="pass budget too short for a removal after the "
+                                   "origin proof: worktree left for the next pass")
+            last = previous
+            stopped = True
+            break
         ok, error = remove_worktree(path, row.get("repo") or "", budget=window)
         if ok:
             store.set_worktree_status(row["id"], "removed", why)
@@ -5415,13 +5498,21 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             entries.append(dict(base, action="removed", bytes=size,
                                 detail="%s: clean and integrated, git worktree remove%s" % (
                                     why, "; %s" % branch_note if branch_note else "")))
+        elif error.startswith("pass budget"):
+            # #9761 B2 : le refus de budget du retrait lui-même ne marque pas
+            # `kept` et n'avance pas le curseur : la ligne est reprise.
+            plan[-1] = dict(base, action="attend",
+                            detail="pass budget too short for a removal: "
+                                   "worktree left for the next pass")
+            last = previous
+            stopped = True
+            break
         else:
-            detail = ("%s: %s" % (why, error) if error.startswith("pass budget")
-                      else "%s: removal refused by git — %s" % (why, error))
+            detail = "%s: removal refused by git — %s" % (why, error)
             store.set_worktree_status(row["id"], "kept", detail)
             entries.append(dict(base, action="kept", detail=detail))
     if on_cursor is not None:
-        if processed and processed >= len(rows):
+        if not stopped and processed and processed >= len(rows):
             on_cursor(None)            # a full cycle was examined
         elif last is not None:
             try:
@@ -7185,9 +7276,11 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
         skipped.append("dsh scopes: pass failed (%s)" % type(exc).__name__)
     entries += scopes["entries"]
     plan += scopes["plan"]
-    # 5. /tmp entries signaled during a turn (L162): unattributed ones are
+    # 5. /tmp entries signaled during a turn (L162): an unattributed one is
     #    never deleted (#222), an attributed one (before #222) is deleted once
-    #    abandoned (`_orphan_verdict` guards), the others are told
+    #    abandoned (`_orphan_verdict` guards); #9761 names the turn witness as
+    #    provisional owner after 24 h, for tracking only, and the others are
+    #    told
     budget.check("orphans")
     gardes = protected | {troot, croot, cfg.state_dir}
     try:
@@ -7486,8 +7579,9 @@ def print_report(report: dict) -> None:
             print("    … %d more not listed (report bounded to %d)" % (reste, VOLUMES_TOP))
     orphans = report.get("orphans") or []
     if orphans:
-        print("  /tmp entries that appeared during a turn (never deleted by ameesh, except an "
-              "attributed signal from before #222 once abandoned):")
+        print("  /tmp entries that appeared during a turn (never deleted by ameesh while "
+              "unattributed; an attributed signal from before #222 follows once abandoned; "
+              "an entry older than 24 h names its provisional owner):")
         for o in orphans:
             print("    %s  %s  (agent %s)  %s%s  →  %s" % (
                 _fmt(o["bytes"]), o["path"], o.get("agent") or "?", action_label(o.get("status") or ""),

@@ -343,6 +343,60 @@ class AbandonDbTest(_Systeme, PgTestCase):
         self._passage(3 * 3600)   # bien au-delà de orphan_idle
         self.assertTrue(os.path.exists(autre))
 
+    def test_entree_non_attribuee_de_plus_de_24h_reste_et_nomme_son_proprietaire(self):
+        """#9761 B1 : passé 24 h depuis le premier signalement, le témoin du
+        tour est nommé propriétaire PROVISOIRE, mais il ne prouve pas l'auteur :
+        l'entrée reste non attribuée et n'est jamais supprimée sur cette base
+        (garde #222). Avant, l'alerte restait sans responsable."""
+        self._sans_doute_d_un_tiers()
+        entree = os.path.join(self.sys, "vieux-clone")
+        self._tour(lambda: _write(os.path.join(entree, "f"), 5000))
+        self.db.execute(
+            "UPDATE housekeeping_log SET data = jsonb_set(data, '{first_seen}', %s::jsonb)"
+            " WHERE path = %s AND kind = 'orphan'",
+            (str(time.time() - 25 * 3600), entree))
+        rapport = self._passage(3 * 3600)   # inactivité et détenteur : plus de garde
+        self.assertTrue(os.path.exists(entree), rapport["skipped"])
+        self.assertNotIn("deleted", {e.get("action") for e in rapport["entries"]
+                                     if e.get("path") == entree})
+        ligne = [r for r in storage.of(self.db).housekeeping.latest_by_path("pc", "orphan")
+                 if r["path"] == entree][0]
+        self.assertEqual((ligne["action"], ligne["agent"]), ("signaled", None))
+        self.assertEqual(ligne["data"]["provisional_owner"], "a1")
+        self.assertIn("provisional owner a1", ligne["detail"])
+        self.assertIn("deletion stays forbidden", ligne["detail"])
+        alerte = [a for a in exploitation.alerts(self.cfg, self.db)
+                  if a["type"] == "tmp_orphan" and a.get("path") == entree][0]
+        self.assertIsNone(alerte["agent"])
+        self.assertEqual(alerte["provisional_owner"], "a1")
+        self.assertIn("provisional owner a1", alerte["detail"])
+
+    def test_entree_non_attribuee_de_plus_de_24h_gardee_nomme_son_proprietaire(self):
+        """#9761 : quand un autre garde retient l'entrée, le propriétaire
+        provisoire (témoin du tour) est écrit dans une ligne `signaled`
+        fraîche : l'alerte nomme un responsable au lieu de rester
+        « non attribuée »."""
+        entree = os.path.join(self.sys, "clone-encore-actif")
+        self._tour(lambda: _write(os.path.join(entree, "f"), 5000))
+        self.db.execute(
+            "UPDATE housekeeping_log SET data = jsonb_set(data, '{first_seen}', %s::jsonb)"
+            " WHERE path = %s AND kind = 'orphan'",
+            (str(time.time() - 25 * 3600), entree))
+        # inactivité de 30 h exigée : l'entrée de 3 h attend, mais son
+        # propriétaire provisoire est désormais nommé.
+        rapport = self._passage(
+            3 * 3600, policy=menage.Policy(orphan_min_size=1, orphan_idle=30 * 3600))
+        self.assertTrue(os.path.exists(entree))
+        derniere = [r for r in storage.of(self.db).housekeeping.latest_by_path("pc", "orphan")
+                    if r["path"] == entree][0]
+        self.assertEqual((derniere["action"], derniere["agent"]), ("signaled", None))
+        self.assertIn("provisional owner a1", derniere["detail"])
+        alerte = [a for a in exploitation.alerts(self.cfg, self.db)
+                  if a["type"] == "tmp_orphan" and a.get("path") == entree][0]
+        self.assertIsNone(alerte["agent"])
+        self.assertEqual(alerte["provisional_owner"], "a1")
+        self.assertIn("provisional owner a1", alerte["detail"])
+
     def test_entree_deja_signalee_par_le_tour_d_un_autre_agent_pas_reprise(self):
         """#222 : l'entrée que le tour de a2 a signalée n'est pas imputée une
         seconde fois au tour de a1, ouvert avant lui et fini après."""
