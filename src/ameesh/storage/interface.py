@@ -5507,10 +5507,18 @@ class Decisions(Domain):
         """#9833: pending decisions carrying an external evidence predicate."""
         raise NotImplementedError
 
-    def validation_external_recent(self, *, since: float) -> list[dict]:
-        """#9833: decisions closed by a human whose configured external option
-        differs from the recorded answer, closed since ``since`` (the bounded
-        window in which a late contradictory proof is still watched)."""
+    def validation_external_contradictions(self) -> list[dict]:
+        """#9833: human-closed decisions whose configured external option
+        differs from the recorded answer and that have no typed follow-up yet.
+
+        Watched without an end date; the sweep bounds the provider cost with a
+        daily probe."""
+        raise NotImplementedError
+
+    def validation_last_event_at(self, decision_id: int, *, kind: str) -> float | None:
+        """#9833: epoch of the latest private audit row of ``kind``, if any.
+
+        Used to keep the late-proof probe to one GitHub read per day."""
         raise NotImplementedError
 
     def validation_history(self, *, person: str):

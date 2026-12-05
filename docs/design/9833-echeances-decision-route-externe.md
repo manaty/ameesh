@@ -63,43 +63,63 @@ the request.
 
 A decision may carry one external predicate. It is declared by the requester
 at filing time (`--external <json>`) and is shown in the request text, so the
-owner sees it before answering. It is not a second authority channel: it can
-only **close the decision it was attached to**, with the option the requester
-mapped, and only when the project has explicitly enabled external evidence.
+owner sees it before answering. The requester only chooses *which admitted
+proof to watch*: the owner-controlled configuration, not the requester,
+decides who may carry it. It is not a second authority channel: it can only
+**close the decision it was attached to**, with the option the requester
+mapped, and only on a domain whose route is configured.
 
 ```json
 {"connector":"github","kind":"label","repo":"acme/web","issue":42,
  "label":"ready","option":"a"}
 
 {"connector":"github","kind":"comment","repo":"acme/web","issue":42,
- "author":"smichea","marker":"Approved","option":"a"}
+ "marker":"Approved","option":"a"}
 ```
 
-- **Trust model.** The project's human configuration opts in with
-  `validations.external_evidence: true`, or
-  `{"enabled":true,"repos":["acme/web"]}` to restrict the repositories. A
-  project that has not opted in refuses `--external`. Allowed values are a
-  fixed connector (`github`), a fixed kind (`label` or `comment`), a
-  `owner/name` repository, a positive issue/PR number, a label, a GitHub
-  login, and a single-line marker; unknown keys, control characters,
-  arbitrary URLs, code, regular expressions and redirects are refused. The
-  predicate carries no credential at all: the connector reads GitHub through
-  the host's existing shared read path (`ameesh github read`, #848/#860), with
-  its token and its cache. The requester cannot supply a token, a secret or a
-  fetch target.
-- **Evidence accepted.** `label` is true when the label is present on the
-  issue/PR, compared case-insensitively; the proof is the issue page and the
-  exact label. `comment` is true when a comment by the declared login carries
-  a line equal to the declared marker (case-insensitive, surrounding
-  whitespace ignored); the proof is the comment URL. Both are read back from
-  the GitHub API, never from text supplied by the requester.
-- **Trace visibility.** The predicate (repository, issue, label/author,
+- **Trust model.** The project's owner-controlled configuration opts in and
+  names, per validation domain, the personal GitHub logins of the route's
+  humans, the labels it admits, and the logins it refuses as shared/agent
+  accounts:
+
+  ```json
+  {"external_evidence":{
+    "enabled":true, "repos":["acme/web"], "shared_logins":["shared-agent"],
+    "domains":{"ready":{
+      "labels":["ready","approved"],
+      "identities":{"gh-tpm":"human:tpm","gh-owner":"human:owner"}}}
+  }}
+  ```
+
+  A project that has not opted in, or whose domain has no configured route,
+  refuses `--external`. `external_evidence: true` is refused: there is no
+  anonymous mode. `shared_logins` is mandatory: the project names the account
+  its agents or shared token use (an empty list says there is none). Such a
+  login cannot be mapped to a human, and a mapping to a human outside the
+  domain's route is refused. Unknown keys, control characters, arbitrary
+  URLs, code, regular expressions and redirects are refused. The predicate
+  carries no credential at all: the connector reads GitHub through the host's
+  existing shared read path (`ameesh github read`, #848/#860), with its token
+  and its cache.
+- **Evidence accepted.** `label` is true only when the label is present and
+  the **actor of its latest label event** is a configured personal login of a
+  human actually solicited for this decision; mere presence is not proof,
+  because any shared token could add a label. `comment` is true when a
+  comment by such a configured, solicited human carries a line equal to the
+  declared marker (case-insensitive, surrounding whitespace ignored); there is
+  no requester-supplied `author`. Comment and event lists are paginated to
+  their end: an approval after the first 500 comments is still found, and the
+  full event history is read before the latest label actor is trusted. Both
+  are read back from the GitHub API, never from text supplied by the
+  requester.
+- **Trace visibility.** The predicate (repository, issue, admitted label or
   marker, mapped option) is public project data: it is in the request the
-  owner and the requester read. The closure records the evidence URL and the
-  acting login in the decision answer, so `ameesh decide show` and the reply
-  mail carry it. The private audit (`validation_events`) adds the connector,
-  the predicate digest, the evaluator and the evaluation result, and remains
-  owner-only. No secret enters the predicate or the trace.
+  owner and the requester read. The closure records the evidence URL, the
+  acting login and the configured route human in the decision answer, so
+  `ameesh decide show` and the reply mail carry it. The private audit
+  (`validation_events`) adds the connector, the predicate digest, the
+  evaluator and the evaluation result, and remains owner-only. No secret
+  enters the predicate or the trace.
 - **Evaluation is a read, not a webhook.** The runner's existing validation
   sweep evaluates pending predicates through the shared cache. A false or
   unavailable read changes nothing; a true read closes the decision under the
@@ -110,13 +130,13 @@ mapped, and only when the project has explicitly enabled external evidence.
 - **Late or contradictory evidence is never a silent replacement.** A proof
   observed in the race after a human closed the decision is compared with the
   recorded option; if it agrees, it is journaled once and nothing else
-  happens. After that race, the sweep watches for 30 days the human closures
-  whose recorded option differs from the predicate's mapped option. A true
-  proof there leaves the original answer immutable and opens one typed
-  follow-up decision linked as `contradicts`, exactly like #4256's late
-  response. A withdrawn decision is not probed. If that follow-up cannot be
-  opened (closed lot, invalid routing), the pending contradiction is
-  journaled and retried, never dropped.
+  happens. After that race, the sweep watches without an end date the human
+  closures whose recorded option differs from the predicate's mapped option,
+  with one probe per day. A true proof there leaves the original answer
+  immutable and opens one typed follow-up decision linked as `contradicts`,
+  exactly like #4256's late response. A withdrawn decision is not probed. If
+  that follow-up cannot be opened (closed lot, invalid routing), the pending
+  contradiction is journaled and retried, never dropped.
 - **Signature-required decisions are excluded.** A production or irreversible
   decision (`--needs-signature`) cannot be closed by external evidence; it
   still requires the owner's signed answer.
@@ -128,9 +148,9 @@ mapped, and only when the project has explicitly enabled external evidence.
 | N steps, deadline per step, no skip or duplicate, journaled | `routing()` validates `after`; `sweep()` advances one step under `validation_lock`; `step`/`total`/`solicited` in the routing snapshot; per-step `missed`/`requested` event keys. |
 | Configurable route, invalid route refused | `project_planning.validations.domains`; `routing()` raises `ValueError` at filing. |
 | External predicate evaluated and journaled | `evaluate_external()` in the sweep; `external_checked` (false/unavailable), `external_closed`, `external_probe` and `external_followup_pending` events. |
-| Closed once with the proof link, non-enrolled validator accepted | `close()` is conditional on `delivered_at IS NULL`; no registry lookup for the evidence author; answer carries `channel=external` and the evidence URL. |
+| Closed once with the proof link, non-enrolled validator accepted | `close()` is conditional on `delivered_at IS NULL`; the evidence author is a configured personal GitHub login of a solicited human, with no mesh enrollment lookup; answer carries `channel=external`, the human and the evidence URL. |
 | Late or contradictory evidence → new request | `late_external()` reuses the #4256 typed follow-up and `validation_decision_links`. |
-| Targeted tests | route 1/2/3, expiry, predicate true/false/unavailable, double closure, concurrent human answer, trace without secret. |
+| Targeted tests | route 1/2/3, expiry, late answer before sweep records the miss, predicate true/false/unavailable, unconfigured actor refused, shared login refused, approval comment after 500 comments, contradictory proof after 30 days, double closure, concurrent human answer, trace without secret. |
 
 ## Out of scope
 

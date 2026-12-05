@@ -407,16 +407,16 @@ class Decisions(interface.Decisions):
             " AND jsonb_typeof(payload->'decision'->'external') = 'object'"
             " ORDER BY id" % (_COLUMNS, _IS_DECISION))
 
-    def validation_external_recent(self, *, since):
+    def validation_external_contradictions(self):
         # #9833: a human closed a decision whose external predicate maps to
         # another option; a late true proof contradicts it and must open a
-        # typed follow-up instead of replacing the winner. Only the bounded
-        # window is scanned, and only potential contradictions.
+        # typed follow-up instead of replacing the winner. Watched without an
+        # end date, but a decision that already has its typed follow-up is
+        # left out. The daily probe interval is enforced by the sweep.
         return self.db.query(
             """
             SELECT __COLUMNS__ FROM agent_mailbox
              WHERE delivered_at IS NOT NULL
-               AND delivered_at >= to_timestamp(%s)
                AND __IS_DECISION__
                AND (payload->'decision'->>'state') = 'answered'
                AND jsonb_typeof(payload->'decision'->'external') = 'object'
@@ -424,9 +424,19 @@ class Decisions(interface.Decisions):
                AND (payload->'decision'->'answer'->>'channel') IS DISTINCT FROM 'external'
                AND (payload->'decision'->'answer'->>'option')
                    IS DISTINCT FROM (payload->'decision'->'external'->>'option')
+               AND NOT EXISTS (
+                   SELECT 1 FROM validation_decision_links l
+                    WHERE l.source_id = agent_mailbox.id
+                      AND l.response_key LIKE 'external:%')
              ORDER BY id
-            """.replace("__COLUMNS__", _COLUMNS).replace("__IS_DECISION__", _IS_DECISION),
-            (float(since),))
+            """.replace("__COLUMNS__", _COLUMNS).replace("__IS_DECISION__", _IS_DECISION))
+
+    def validation_last_event_at(self, decision_id, *, kind):
+        rows = self.db.query(
+            "SELECT extract(epoch from max(occurred_at))::float8 AS ts"
+            " FROM validation_events WHERE decision_id = %s AND kind = %s",
+            (int(decision_id), kind))
+        return rows[0]["ts"] if rows and rows[0]["ts"] is not None else None
 
     def validation_history(self, *, person):
         # Deliberately absent from the mediated executor's closed contract.

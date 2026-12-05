@@ -121,32 +121,49 @@ recipient's configured timezone. A route without a timezone uses UTC.
 ### External evidence (#9833)
 
 A request may be closed by a strict, read-only GitHub predicate instead of a
-mesh answer. The project must opt in with
-`validations.external_evidence: true`, or
-`{"enabled":true,"repos":["owner/name"]}` to restrict repositories:
+mesh answer. The project's owner-controlled configuration opts in and names,
+per validation domain, the personal GitHub logins of the route humans, the
+labels it admits, and the logins it refuses as shared/agent accounts:
+
+```json
+{"validations":{"external_evidence":{
+  "enabled":true, "repos":["acme/web"], "shared_logins":["shared-agent"],
+  "domains":{"ready":{
+    "labels":["ready","approved"],
+    "identities":{"gh-tpm":"human:tpm","gh-owner":"human:owner"}}}}}}
+```
+
+A domain without a configured route, a login listed as shared, and a mapping
+to a human outside the route are refused. `external_evidence: true` (an
+anonymous mode) is refused. `shared_logins` is mandatory: the project names
+its agent/shared-token account, or declares an empty list. The request then
+carries one predicate:
 
 ```json
 {"connector":"github","kind":"label","repo":"acme/web","issue":42,
  "label":"ready","option":"a"}
 ```
 
-`kind: "label"` is true when the label is present on the issue/PR;
-`kind: "comment"` requires `author` (a GitHub login) and `marker` (a
-single-line approval text, matched against a whole line of the comment). The
-optional `option` names the request option the proof closes; without it the
-closure is free text. Unknown fields, control characters, arbitrary URLs,
-code and regular expressions are refused, and the predicate has no field for
-a credential: the connector reads through `ameesh github read` and the host's
+`kind: "label"` is true only when the label is present and the actor of its
+latest label event is a configured personal login of a human actually
+solicited for this decision; `kind: "comment"` matches a whole line of a
+comment by such a human. There is no requester-supplied `author`. The optional
+`option` names the request option the proof closes; without it the closure is
+free text. Unknown fields, control characters, arbitrary URLs, code and
+regular expressions are refused, and the predicate has no field for a
+credential: the connector reads through `ameesh github read` and the host's
 shared cache. Signature-required requests always refuse external evidence.
 
 The runner sweep evaluates pending predicates. A true proof closes the
-request once, under the same row lock as an answer, with the evidence URL and
-the acting login in the answer; the validator need not be enrolled in the
-mesh. The predicate and its proof URL are project-visible; the private audit
-keeps the predicate digest, evaluator and result, and never a secret or a
-comment body. A false or unavailable read changes nothing. A proof observed
-after a human closure is watched for 30 days: if it agrees, it is journaled
-once; if it contradicts the recorded option, the original answer stays
-immutable and one typed follow-up decision is opened and linked as
-`contradicts`. If the follow-up cannot be opened, the pending contradiction is
-journaled and retried.
+request once, under the same row lock as an answer, with the evidence URL, the
+acting login and the configured route human in the answer; the validator need
+not be enrolled in the mesh. The predicate and its proof URL are
+project-visible; the private audit keeps the predicate digest, evaluator and
+result, and never a secret or a comment body. A false or unavailable read
+changes nothing. A proof observed in the race after a human closure is
+journaled if it agrees; after that race, closures whose recorded option
+differs from the predicate's mapped option are watched without an end date,
+with one probe per day, and a true proof leaves the original answer immutable
+while one typed follow-up decision is opened and linked as `contradicts`. A
+withdrawn decision is not probed. If the follow-up cannot be opened, the
+pending contradiction is journaled and retried.

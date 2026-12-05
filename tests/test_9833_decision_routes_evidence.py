@@ -95,6 +95,16 @@ class RouteTest(PgTestCase):
             storage.of(self.db).decisions.validation_history(person="human:owner"), [])
         self.assertEqual(decisions.get(self.db, view["id"])["answer"]["by"], "human:po")
 
+    def test_late_answer_before_the_sweep_still_records_the_miss(self):
+        view = self.ask(due_ts=self.now + 60)
+        decisions.answer(self.cfg, self.db, view["id"], "a", human="human:tpm",
+                         channel="cli", now=self.now + 61)
+        events = storage.of(self.db).decisions.validation_history(person="human:tpm")
+        self.assertEqual([e["kind"] for e in events],
+                         ["requested", "missed", "late_response"])
+        self.assertEqual(events[1]["facts"]["answered_late_by"], "human:tpm")
+        self.assertEqual(events[1]["facts"]["step"], 0)
+
     def test_invalid_route_is_refused_before_any_request(self):
         self.cfg.project_planning["acme"]["validations"]["domains"]["ready"] = [
             {"human": "human:tpm", "timezone": "UTC"},
@@ -120,7 +130,16 @@ class ExternalEvidenceTest(PgTestCase):
                         " WHERE name = 'requester'")
         self.cfg = dataclasses.replace(self.cfg, project_planning={"acme": {"validations": {
             "owner": "human:owner", "owner_timezone": "UTC",
-            "external_evidence": True,
+            "external_evidence": {
+                "enabled": True,
+                "repos": ["acme/web"],
+                "shared_logins": ["shared-agent"],
+                "domains": {"ready": {
+                    "labels": ["ready", "approved"],
+                    "identities": {"gh-tpm": "human:tpm",
+                                   "gh-owner": "human:owner"},
+                }},
+            },
             "domains": {"ready": [{"human": "human:tpm", "timezone": "UTC"}]}}}})
         self.lot = work.add(self.db, title="Evidence fixture", assignee="requester",
                             app="acme")
@@ -129,23 +148,41 @@ class ExternalEvidenceTest(PgTestCase):
         self.spec = {"connector": "github", "kind": "label", "repo": "acme/web",
                      "issue": 42, "label": "ready", "option": "a"}
 
-    def ask(self, *, external=None, **kwargs):
+    def ask(self, *, external=None, domain="ready", **kwargs):
         return decisions.ask(self.cfg, self.db, requester="requester",
                              lot=str(self.lot["id"]), question="Is the change ready?",
-                             options=["a=Approve", "b=Revise"], domain="ready",
+                             options=["a=Approve", "b=Revise"], domain=domain,
                              now=self.now, external=external, **kwargs)
 
     @staticmethod
     def label_payload(*labels):
         return {"html_url": "https://github.com/acme/web/issues/42",
-                "labels": list(labels)}
+                "labels": [{"name": name} for name in labels]}
 
-    def test_label_closes_once_with_its_evidence_and_no_enrolled_validator(self):
+    @staticmethod
+    def label_event(login, label="ready", event="labeled", ident=1):
+        return {"id": ident, "event": event, "actor": {"login": login},
+                "label": {"name": label},
+                "created_at": "2026-10-29T08:00:%02dZ" % min(int(ident) % 60, 59)}
+
+    @staticmethod
+    def comment(login, body, url="https://github.com/acme/web/issues/42#issuecomment-9"):
+        return {"user": {"login": login}, "body": body, "html_url": url}
+
+    def github(self, *, labels=("ready",), events=(), comments=()):
+        def read(cfg, path):
+            if "/events" in path:
+                return list(events)
+            if "/comments" in path:
+                return list(comments)
+            return self.label_payload(*labels)
+        return mock.patch("ameesh.github_cli.read_path", side_effect=read)
+
+    def test_label_by_a_configured_validator_closes_once_with_its_evidence(self):
         view = self.ask(external=self.spec, due_ts=self.now + 3600)
-        self.assertIsNone(registry.get(self.db, "smichea"))
-        with mock.patch("ameesh.github_cli.read_path",
-                        return_value=self.label_payload(
-                            {"name": "Ready", "id": 7, "url": "https://api/acme/label"})):
+        self.assertIsNone(registry.get(self.db, "gh-tpm"))
+        with self.github(labels=("Ready",),
+                         events=[self.label_event("gh-tpm")]):
             self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10),
                              [{"id": view["id"], "status": "external"}])
             self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 20), [])
@@ -153,21 +190,54 @@ class ExternalEvidenceTest(PgTestCase):
         self.assertEqual(current["state"], "answered")
         self.assertEqual(current["answer"]["channel"], "external")
         self.assertEqual(current["answer"]["option"], "a")
-        self.assertEqual(current["answer"]["by"], "external:github:label:Ready")
+        self.assertEqual(current["answer"]["by"],
+                         "external:github:label:gh-tpm")
+        self.assertEqual(current["answer"]["evidence"]["human"], "human:tpm")
         self.assertEqual(current["answer"]["evidence"]["url"],
                          "https://github.com/acme/web/issues/42")
         self.assertEqual(current["answer"]["evidence"]["predicate_sha256"],
                          vd.external_digest(self.spec))
         events = storage.of(self.db).decisions.validation_history(
-            person="external:github:label:Ready")
+            person="external:github:label:gh-tpm")
         self.assertEqual([e["kind"] for e in events].count("external_closed"), 1)
         self.assertIsNotNone(storage.of(self.db).decisions.reply_for(
             view["id"], sender="ameesh"))
 
+    def test_label_applied_by_an_unconfigured_actor_does_not_close(self):
+        view = self.ask(external=self.spec, due_ts=self.now + 3600)
+        with self.github(events=[self.label_event("gh-random")]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        events = storage.of(self.db).decisions.validation_history(
+            person="external:github")
+        self.assertEqual([e["kind"] for e in events], ["external_checked"])
+        self.assertEqual(events[0]["facts"]["result"], "false")
+
+    def test_label_must_be_admitted_by_the_project(self):
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=dict(self.spec, label="not-admitted"),
+                     due_ts=self.now + 3600)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+
+    def test_requester_cannot_name_the_evidence_author(self):
+        spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
+                "issue": 42, "author": "gh-tpm", "marker": "Approved",
+                "option": "a"}
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=spec, due_ts=self.now + 3600)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+
+    def test_comment_by_an_unconfigured_login_does_not_close(self):
+        spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
+                "issue": 42, "marker": "Approved", "option": "a"}
+        view = self.ask(external=spec, due_ts=self.now + 3600)
+        with self.github(comments=[self.comment("gh-random", "Approved")]):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
     def test_false_predicate_changes_nothing_and_is_journaled(self):
         view = self.ask(external=self.spec, due_ts=self.now + 3600)
-        with mock.patch("ameesh.github_cli.read_path",
-                        return_value=self.label_payload()):
+        with self.github(labels=()):
             self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
         events = storage.of(self.db).decisions.validation_history(
@@ -178,7 +248,8 @@ class ExternalEvidenceTest(PgTestCase):
     def test_unavailable_predicate_is_factual_and_does_not_close(self):
         view = self.ask(external=self.spec, due_ts=self.now + 3600)
         with mock.patch("ameesh.github_cli.read_path",
-                        side_effect=plan_github.GithubRateLimited("/repos/acme/web/issues/42")):
+                        side_effect=plan_github.GithubRateLimited(
+                            "/repos/acme/web/issues/42")):
             self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
         events = storage.of(self.db).decisions.validation_history(
@@ -188,22 +259,82 @@ class ExternalEvidenceTest(PgTestCase):
 
     def test_approval_comment_closes_with_the_comment_url(self):
         spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
-                "issue": 42, "author": "smichea", "marker": "Approved", "option": "a"}
+                "issue": 42, "marker": "Approved", "option": "a"}
         view = self.ask(external=spec, due_ts=self.now + 3600)
-        comments = [{"user": {"login": "smichea"}, "body": "Looks good\nApproved\n",
-                     "html_url": "https://github.com/acme/web/issues/42#issuecomment-9"}]
-        with mock.patch("ameesh.github_cli.read_path", return_value=comments):
+        comments = [self.comment("gh-tpm", "Looks good\nApproved\n")]
+        with self.github(comments=comments):
             self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10),
                              [{"id": view["id"], "status": "external"}])
         current = decisions.get(self.db, view["id"])
         self.assertEqual(current["answer"]["evidence"]["url"],
                          "https://github.com/acme/web/issues/42#issuecomment-9")
-        self.assertEqual(current["answer"]["by"], "external:github:smichea")
+        self.assertEqual(current["answer"]["by"], "external:github:gh-tpm")
+        self.assertEqual(current["answer"]["evidence"]["human"], "human:tpm")
+
+    def test_approval_comment_after_the_first_five_pages_is_found(self):
+        spec = {"connector": "github", "kind": "comment", "repo": "acme/web",
+                "issue": 42, "marker": "Approved", "option": "a"}
+        view = self.ask(external=spec, due_ts=self.now + 3600)
+
+        def read(cfg, path):
+            if "/comments" in path:
+                page = int(path.rsplit("page=", 1)[1])
+                if page <= 5:
+                    return [self.comment("gh-random", "Not approved")
+                            for _ in range(100)]
+                if page == 6:
+                    return [self.comment("gh-tpm", "Approved")]
+                return []
+            return self.label_payload()
+
+        with mock.patch("ameesh.github_cli.read_path", side_effect=read):
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10),
+                             [{"id": view["id"], "status": "external"}])
+        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["by"],
+                         "external:github:gh-tpm")
+
+    def test_shared_or_agent_login_is_refused_by_config(self):
+        domains = self.cfg.project_planning["acme"]["validations"]["external_evidence"]
+        domains["domains"]["ready"]["identities"]["shared-agent"] = "human:tpm"
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=self.spec, due_ts=self.now + 3600)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+
+    def test_external_evidence_is_refused_when_disabled_or_signed(self):
+        self.cfg.project_planning["acme"]["validations"].pop("external_evidence")
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=self.spec, due_ts=self.now + 3600)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+        self.cfg.project_planning["acme"]["validations"]["external_evidence"] = {
+            "enabled": True,
+            "shared_logins": [],
+            "domains": {"ready": {
+                "labels": ["ready"],
+                "identities": {"gh-tpm": "human:tpm", "gh-owner": "human:owner"}}}}
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=self.spec, due_ts=self.now + 3600, needs_signature=True)
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+
+    def test_external_requires_a_configured_domain_route(self):
+        with self.assertRaises(decisions.DecisionError):
+            self.ask(external=self.spec, due_ts=self.now + 3600, domain="other")
+        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+
+    def test_only_a_solicited_human_can_close_after_escalation(self):
+        view = self.ask(external=self.spec, due_ts=self.now + 60)
+        with self.github(events=[self.label_event("gh-owner")]):
+            # The owner is configured but only reaches the route at escalation.
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 10), [])
+            self.assertEqual(vd.sweep(self.cfg, self.db, now=self.now + 61),
+                             [{"id": view["id"], "status": "escalated"},
+                              {"id": view["id"], "status": "external"}])
+        self.assertEqual(decisions.get(self.db, view["id"], self.now + 62)["state"],
+                         "answered")
 
     def test_human_race_closes_once_and_opens_a_typed_followup(self):
         view = self.ask(external=self.spec, due_ts=self.now + 3600)
 
-        def human_wins(cfg, spec):
+        def human_wins(cfg, spec, **kwargs):
             connection = db_mod.connect(self.cfg)
             try:
                 decisions.answer(self.cfg, connection, view["id"], "b",
@@ -212,8 +343,8 @@ class ExternalEvidenceTest(PgTestCase):
                 connection.close()
             return vd._evidence_result(
                 true=True, url="https://github.com/acme/web/issues/42",
-                actor="external:github:label:ready", detail="label `ready`",
-                payload_digest="a" * 64)
+                actor="external:github:label:gh-tpm", human="human:tpm",
+                detail="label `ready`", payload_digest="a" * 64)
 
         with mock.patch.object(vd, "evaluate_external", side_effect=human_wins):
             vd.sweep(self.cfg, self.db, now=self.now + 10)
@@ -227,25 +358,10 @@ class ExternalEvidenceTest(PgTestCase):
         self.assertIn("Conflicting late external evidence",
                       decisions.get(self.db, followup)["question"])
 
-    def test_late_contradictory_evidence_opens_a_followup_after_human_close(self):
-        view = self.ask(external=self.spec, due_ts=self.now + 3600)
-        decisions.answer(self.cfg, self.db, view["id"], "b", human="human:tpm",
-                         channel="cli", now=self.now + 5)
-        with mock.patch("ameesh.github_cli.read_path",
-                        return_value=self.label_payload({"name": "ready", "id": 7})):
-            vd.sweep(self.cfg, self.db, now=self.now + 10)
-        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["option"], "b")
-        followup = storage.of(self.db).decisions.validation_followup_id(
-            view["id"], response_key="external:" + vd.external_digest(self.spec))
-        self.assertIsNotNone(followup)
-        probe = [e for e in storage.of(self.db).decisions.validation_history(
-            person="external:github:label:ready") if e["kind"] == "external_probe"]
-        self.assertEqual(len(probe), 1)
-
     def test_agreeing_late_evidence_is_journaled_without_a_followup(self):
         view = self.ask(external=self.spec, due_ts=self.now + 3600)
 
-        def human_wins(cfg, spec):
+        def human_wins(cfg, spec, **kwargs):
             connection = db_mod.connect(self.cfg)
             try:
                 decisions.answer(self.cfg, connection, view["id"], "a",
@@ -254,8 +370,8 @@ class ExternalEvidenceTest(PgTestCase):
                 connection.close()
             return vd._evidence_result(
                 true=True, url="https://github.com/acme/web/issues/42",
-                actor="external:github:label:ready", detail="label `ready`",
-                payload_digest="a" * 64)
+                actor="external:github:label:gh-tpm", human="human:tpm",
+                detail="label `ready`", payload_digest="a" * 64)
 
         with mock.patch.object(vd, "evaluate_external", side_effect=human_wins):
             vd.sweep(self.cfg, self.db, now=self.now + 10)
@@ -263,34 +379,52 @@ class ExternalEvidenceTest(PgTestCase):
         self.assertIsNone(storage.of(self.db).decisions.validation_followup_id(
             view["id"], response_key="external:" + vd.external_digest(self.spec)))
         kinds = [e["kind"] for e in storage.of(self.db).decisions.validation_history(
-            person="external:github:label:ready")]
+            person="external:github:label:gh-tpm")]
         self.assertIn("external_agree", kinds)
 
-    def test_withdrawn_request_is_not_probed_for_late_evidence(self):
+    def test_late_contradictory_evidence_opens_a_followup_after_human_close(self):
         view = self.ask(external=self.spec, due_ts=self.now + 3600)
-        decisions.withdraw(self.cfg, self.db, view["id"], requester="requester",
-                           now=self.now + 5)
-        with mock.patch("ameesh.github_cli.read_path",
-                        return_value=self.label_payload({"name": "ready", "id": 7})):
+        decisions.answer(self.cfg, self.db, view["id"], "b", human="human:tpm",
+                         channel="cli", now=self.now + 5)
+        with self.github(events=[self.label_event("gh-tpm")]):
             vd.sweep(self.cfg, self.db, now=self.now + 10)
-        self.assertEqual(decisions.get(self.db, view["id"])["state"], "withdrawn")
-        self.assertIsNone(storage.of(self.db).decisions.validation_followup_id(
-            view["id"], response_key="external:" + vd.external_digest(self.spec)))
-        probes = [e for e in storage.of(self.db).decisions.validation_history(
-            person="external:github:label:ready") if e["kind"] == "external_probe"]
-        self.assertEqual(probes, [])
+        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["option"], "b")
+        followup = storage.of(self.db).decisions.validation_followup_id(
+            view["id"], response_key="external:" + vd.external_digest(self.spec))
+        self.assertIsNotNone(followup)
+        probe = [e for e in storage.of(self.db).decisions.validation_history(
+            person="external:github:label:gh-tpm") if e["kind"] == "external_probe"]
+        self.assertEqual(len(probe), 1)
+
+    def test_contradictory_evidence_after_thirty_days_still_opens_a_followup(self):
+        view = self.ask(external=self.spec, due_ts=self.now + 3600)
+        decisions.answer(self.cfg, self.db, view["id"], "b", human="human:tpm",
+                         channel="cli", now=self.now + 5)
+        later = self.now + 31 * 86400
+        with self.github(events=[self.label_event("gh-tpm")]):
+            vd.sweep(self.cfg, self.db, now=later)
+        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["option"], "b")
+        followup = storage.of(self.db).decisions.validation_followup_id(
+            view["id"], response_key="external:" + vd.external_digest(self.spec))
+        self.assertIsNotNone(followup)
+        self.assertIn("Conflicting late external evidence",
+                      decisions.get(self.db, followup)["question"])
 
     def test_two_hosts_cannot_close_twice(self):
         view = self.ask(external=self.spec, due_ts=self.now + 3600)
         barrier = threading.Barrier(2)
         results, errors = [], []
 
+        def read(cfg, path):
+            if "/events" in path:
+                return [self.label_event("gh-tpm")]
+            return self.label_payload("ready")
+
         def run():
             connection = db_mod.connect(self.cfg)
             try:
                 barrier.wait(10)
-                with mock.patch("ameesh.github_cli.read_path",
-                                return_value=self.label_payload({"name": "ready", "id": 7})):
+                with mock.patch("ameesh.github_cli.read_path", side_effect=read):
                     results.extend(vd.sweep(self.cfg, connection, now=self.now + 10))
             except Exception as exc:  # pragma: no cover - reported below
                 errors.append(exc)
@@ -308,18 +442,21 @@ class ExternalEvidenceTest(PgTestCase):
         current = decisions.get(self.db, view["id"], self.now + 10)
         self.assertEqual(current["state"], "answered")
         closed = [e for e in storage.of(self.db).decisions.validation_history(
-            person="external:github:label:ready") if e["kind"] == "external_closed"]
+            person="external:github:label:gh-tpm") if e["kind"] == "external_closed"]
         self.assertEqual(len(closed), 1)
 
-    def test_external_evidence_is_refused_when_disabled_or_signed(self):
-        self.cfg.project_planning["acme"]["validations"].pop("external_evidence")
-        with self.assertRaises(decisions.DecisionError):
-            self.ask(external=self.spec, due_ts=self.now + 3600)
-        self.assertEqual(decisions.pending(self.db, now=self.now), [])
-        self.cfg.project_planning["acme"]["validations"]["external_evidence"] = True
-        with self.assertRaises(decisions.DecisionError):
-            self.ask(external=self.spec, due_ts=self.now + 3600, needs_signature=True)
-        self.assertEqual(decisions.pending(self.db, now=self.now), [])
+    def test_withdrawn_request_is_not_probed_for_late_evidence(self):
+        view = self.ask(external=self.spec, due_ts=self.now + 3600)
+        decisions.withdraw(self.cfg, self.db, view["id"], requester="requester",
+                           now=self.now + 5)
+        with self.github(events=[self.label_event("gh-tpm")]):
+            vd.sweep(self.cfg, self.db, now=self.now + 10)
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "withdrawn")
+        self.assertIsNone(storage.of(self.db).decisions.validation_followup_id(
+            view["id"], response_key="external:" + vd.external_digest(self.spec)))
+        probes = [e for e in storage.of(self.db).decisions.validation_history(
+            person="external:github:label:gh-tpm") if e["kind"] == "external_probe"]
+        self.assertEqual(probes, [])
 
     def test_predicate_refuses_credentials_and_unknown_values(self):
         bad = dict(self.spec, token="ghp_secret")
@@ -342,11 +479,10 @@ class ExternalEvidenceTest(PgTestCase):
         self.assertIn("\"label\": \"ready\"", public)
         self.assertNotIn("token", public.lower())
         self.assertNotIn("ghp_", public)
-        with mock.patch("ameesh.github_cli.read_path",
-                        return_value=self.label_payload({"name": "ready", "id": 7})):
+        with self.github(events=[self.label_event("gh-tpm")]):
             vd.sweep(self.cfg, self.db, now=self.now + 10)
         events = json.dumps(storage.of(self.db).decisions.validation_history(
-            person="external:github:label:ready"))
+            person="external:github:label:gh-tpm"))
         self.assertNotIn("token", events.lower())
         self.assertNotIn("ghp_", events)
         self.assertIn("https://github.com/acme/web/issues/42", events)

@@ -13,11 +13,12 @@ migration 0515; ``decide validation-history`` requires the owner's key.
         an agent files a request: attached to the project and the work item, the
         work item moves to `waiting_human` (it returns to its previous state on
         the answer), the target owner is notified;
-        `--external` (#9833): a strict read-only GitHub predicate (a label or
-        an approval comment) that can close this request with its evidence URL,
-        when the project enabled `validations.external_evidence`; the validator
-        need not be enrolled in the mesh; a signature-required request refuses
-        it;
+        `--external` (#9833): a strict read-only GitHub predicate (an admitted
+        label, or an approval comment by a configured personal login) that can
+        close this request with its evidence URL, on a domain the project has
+        configured with a route and owner-controlled GitHub identities; the
+        validator need not be enrolled in the mesh; a signature-required
+        request refuses it;
         `--from-mail <id>` (L233): the mail in which the agent wrote this
         decision in prose (the lot of the mail by default);
         `--supersedes <id>` (#4991): replaces an answered decision only upon
@@ -942,7 +943,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             try:
                 external_spec = validations.parse_external(
                     external, option_keys=[o["key"] for o in opts],
-                    policy=validations.external_policy(cfg, project))
+                    policy=validations.external_policy(cfg, project),
+                    domain=domain)
             except ValueError as exc:
                 raise DecisionError("external evidence refused: %s" % exc) from exc
         lot_id = int(item["id"])
@@ -1717,12 +1719,15 @@ def answer_text(view: dict) -> str:
         lines = ["Decision #%d — closed by external evidence on work item #%s \"%s\": %s." % (
             view["id"], view.get("lot"), view.get("lot_title") or "", what),
             "Proof: %s" % (evidence.get("url") or "(no URL)"),
-            "Evidence author: %s." % (answer.get("by") or "?"),
+            "Evidence author: %s%s." % (
+                answer.get("by") or "?",
+                " (configured validator %s)" % evidence["human"]
+                if evidence.get("human") else ""),
             "Exact text: \"%s\"" % (answer.get("text") or ""),
             "Your question: \"%s\"" % fil.excerpt(view.get("question") or "", 300),
-            "No mesh person answered this request: the proof was read from GitHub and "
-            "recorded once with its URL. This closure is not a silent replacement: a "
-            "contradictory late proof opens a new typed decision "
+            "The proof was read from GitHub by the connector and recorded once with "
+            "its URL. This closure is not a silent replacement: a contradictory "
+            "late proof opens a new typed decision "
             "(verifiable: ameesh decide show %d)." % view["id"]]
         return "\n".join(lines)
     if answer.get("option"):
@@ -2384,8 +2389,9 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
                              "request with its evidence URL, e.g. "
                              "'{\"connector\":\"github\",\"kind\":\"label\","
                              "\"repo\":\"acme/web\",\"issue\":42,\"label\":\"ready\","
-                             "\"option\":\"a\"}' (project must enable "
-                             "validations.external_evidence)")
+                             "\"option\":\"a\"}' (the project must configure "
+                             "validations.external_evidence with a route, admitted "
+                             "labels and personal GitHub identities)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if os.environ.get(CHAT_ENV):
