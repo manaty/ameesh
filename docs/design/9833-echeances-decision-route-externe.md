@@ -41,6 +41,12 @@ the request.
 - At a step's deadline, exactly one escalation moves the request to the next
   entry and sets its own deadline. An answer to any solicited step closes the
   request and cancels the following steps.
+- When another solicited human's answer wins the row-lock race, the loser's
+  answer is kept as one typed contradictory follow-up even if the loser's own
+  deadline is still ahead: it was written while the request was pending, so it
+  must not disappear as an "already answered" refusal. A conflicting
+  re-answer by the winner themself before their deadline keeps the historical
+  duplicate refusal.
 - **A route of one step keeps today's behaviour**: when the configured entry
   is not the owner, expiry sends the request to the configured owner to name
   a substitute. A route of N ≥ 2 steps is exactly those N steps and stops
@@ -50,11 +56,13 @@ the request.
   positive duration (at most 30 days), and at most 10 steps. The refusal names
   no private identity in public output.
 - The authority snapshot (`decision_validations.routing`) gains `step`,
-  `total` and `solicited` (the identities actually solicited, in order). No
-  migration: `routing` is already JSON and old rows are read as one-step
-  routes. Escalation stays an atomic row-lock transition; the per-step
-  `missed` and `requested` audit events have stable event keys, so a racing
-  host or a retried pass cannot skip a step or solicit it twice.
+  `total`, `solicited` and `solicited_since` (the identities actually
+  solicited, in order, and the instant each step reached them). No migration:
+  `routing` is already JSON and old rows are read as one-step routes, with
+  `solicited_since` falling back to the decision's creation time. Escalation
+  stays an atomic row-lock transition; the per-step `missed` and `requested`
+  audit events have stable event keys, so a racing host or a retried pass
+  cannot skip a step or solicit it twice.
 - Public decision views expose only `validation.status = escalated`,
   `validation.step` and `validation.steps`; never the identities or the audit
   facts. Private history remains owner-only (#4256).

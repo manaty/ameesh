@@ -95,8 +95,12 @@ behaviour: the configured owner names a substitute, or is reminded to do so
 when they already are the validator. A route of two or more steps is exactly
 those steps and stops after the last one. A response before expiry cancels
 the following steps. A validator can still answer after escalation; the first
-authorized response remains the winner. A contradictory late response opens
-a new decision linked as `contradicts`, without replacing the recorded winner.
+authorized response remains the winner. When another solicited human wins the
+row-lock race, the loser's answer is kept as one typed contradictory follow-up
+even if the loser's own deadline is still ahead; a conflicting re-answer by
+the winner themself before their deadline remains a duplicate refusal. A
+contradictory late response opens a new decision linked as `contradicts`,
+without replacing the recorded winner.
 
 The factual record includes the request time, each step's deadline, default
 application, escalation, responder and late responses. Each escalation also

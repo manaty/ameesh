@@ -347,6 +347,20 @@ class ValidationTest(PgTestCase):
         self.assertIn((winner["by"], winner["option"]),
                       (("human:tpm", "a"), ("human:po", "b")))
 
+    def test_current_step_answer_after_a_late_winner_is_not_lost(self):
+        view = self.ask(due_ts=self.now + 60)
+        vd.sweep(self.cfg, self.db, now=self.now + 61)
+        # The missed first-step human answers late and wins the row lock.
+        self.answer(view, now=self.now + 62)
+        # The current step (human:po) is still before its own deadline, but
+        # the request just closed under its answer: it must become a typed
+        # follow-up, never an "already answered" refusal.
+        result = self.answer(view, text="b", human="human:po", now=self.now + 63)
+        self.assertEqual(result["relation"], "contradicts")
+        self.assertEqual(result["decision"]["answer"]["by"], "human:tpm")
+        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["option"], "a")
+        self.assertEqual(decisions.get(self.db, result["followup"])["state"], "pending")
+
     def test_legacy_queue_prefix_cannot_hide_a_due_validation(self):
         self.db.execute(
             "INSERT INTO agent_mailbox(sender, recipient, body, kind, payload)"

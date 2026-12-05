@@ -1142,7 +1142,14 @@ def main(cfg, argv):
 
 
 def late_response(cfg, db, view, *, human, text, option, now):
-    """A closed winner is immutable. One typed follow-up carries a contradiction."""
+    """A closed winner is immutable. One typed follow-up carries a contradiction.
+
+    A different solicited human's answer after the closure is kept as a
+    contradictory late response even when their own step deadline is still
+    ahead: the request was closed under them, so it must not vanish silently.
+    A same-human conflicting re-answer before that deadline keeps the
+    historical duplicate refusal.
+    """
     from . import decisions
     if view["state"] != "answered" or not view.get("validation"):
         return None
@@ -1150,12 +1157,13 @@ def late_response(cfg, db, view, *, human, text, option, now):
     if not route:
         return None
     state = _route_state(route)
+    answer = view.get("answer") or {}
     step_due = _step_due(state, human, view["due_ts"])
     # Late means late on the answerer's own step, even when the next step's
-    # deadline has not passed yet.
-    if step_due is None or now < step_due:
+    # deadline has not passed yet; but a different human answering a request
+    # that just closed under them is a contradiction, not a duplicate.
+    if step_due is None or (answer.get("by") == human and now < step_due):
         return None
-    answer = view.get("answer") or {}
     same = (answer.get("option") == option if option is not None
             else answer.get("text") == text)
     # The factual reply must survive a refused follow-up (closed lot,
