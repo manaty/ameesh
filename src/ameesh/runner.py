@@ -4649,8 +4649,9 @@ class AgentWorker(threading.Thread):
         été ouverte sous le même harnais, le même compte et le même dossier ;
         sinon une session neuve s'ouvre sur le brief MINIMAL du lot (#794 :
         canon, fiche, diff, fil du lot). Une session sans lot noté qui a déjà
-        tourné n'est jamais adoptée par un lot : elle est oubliée avant
-        d'ouvrir celle du lot (#794). Un lot FINI ferme sa session une fois,
+        tourné n'est jamais adoptée par un lot : elle est mise de côté comme
+        session de rôle avant d'ouvrir celle du lot (#794), et reprise par le
+        prochain tour sans lot (#9822). Un lot FINI ferme sa session une fois,
         puis ses tours partagent la session courante ou une session sans lot :
         jamais de session dédiée rouverte ni de fermeture à chaque tour (#1898
         N1 ; c'est ici que vit l'ancien prédicat `lot_rotation_due`, #1898 N3).
@@ -4702,6 +4703,9 @@ class AgentWorker(threading.Thread):
                                  "that lot arrives; this session belongs to no lot."
                                  % courant):
                     return dict(spec, lot_switch_failed=True)
+            # #9822 : la session de rôle mise de côté au dernier tour de lot
+            # est reprise, au lieu d'en ouvrir une neuve à chaque passage
+            self._resume_role_session()
             return spec
         if not fini and courant != str(lot):
             # #1898 N1 : un lot fini ne rouvre jamais de session dédiée. Le
@@ -4718,6 +4722,7 @@ class AgentWorker(threading.Thread):
                         courant, "the turn is on lot #%s, which is finished"
                         % lot):
                     return dict(spec, lot_switch_failed=True)
+            self._resume_role_session()  # #9822
             spec["lot_finished"] = True
             return spec
         if courant:
@@ -4727,8 +4732,9 @@ class AgentWorker(threading.Thread):
                 return dict(spec, lot_switch_failed=True)
             return spec
         # aucun lot noté : une session qui a déjà tourné ne sera jamais
-        # partagée avec un lot ; celle qui va s'ouvrir est celle du lot.
-        if self.current_session() and not self._forget_lotless_session():
+        # partagée avec un lot ; celle qui va s'ouvrir est celle du lot. Elle
+        # est mise de côté comme session de rôle (#9822), jamais adoptée.
+        if self.current_session() and not self._park_role_session():
             try:
                 if storage.of(self.db).operations.set_session_work_item(
                         self.name, self.runner.runner_id, self.epoch, str(lot)):
@@ -4928,6 +4934,93 @@ class AgentWorker(threading.Thread):
             return None
         return any(str(r.get("work_item_id")) == lot and r.get("session_id")
                    for r in rows)
+
+    def _park_role_session(self) -> bool:
+        """#9822 : met de côté la session active SANS lot (session de rôle :
+        passage horaire, analyse, alerte SLO) avant un tour de lot, au lieu de
+        l'oublier (#794) : le prochain tour sans lot la reprend
+        (`_resume_role_session`) au lieu d'en rouvrir une neuve et d'en
+        réécrire tout le cache. Elle n'est jamais adoptée par un lot (#794).
+
+        Fencé par le bail, comme `_forget_lotless_session` ; le fichier local
+        est retiré et le résumé de reprise en attente aussi (#1898 N2). Base
+        sans la migration 0645 : repli sur l'oubli d'avant."""
+        session = self.current_session()
+        try:
+            out = storage.of(self.db).lot_sessions.park_role(
+                self.name, self.runner.runner_id, self.epoch, current=session)
+        except db_mod.DbError as exc:
+            log_async("[%s] role session %s not put aside (%s): forgotten instead"
+                      % (self.name, session or "?", exc))
+            return self._forget_lotless_session()
+        if out is None:
+            log_async("[%s] role session not put aside: lease lost" % self.name)
+            return False
+        try:
+            os.unlink(self._path("session"))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            # même oubli durable que `_forget_lotless_session` : le reset est
+            # posé par l'écriture fencée
+            log_async("[%s] local session file not removed (%s): already stale "
+                      "after the reset" % (self.name, exc))
+        self.agent = registry.get(self.db, self.name) or self.agent
+        self._reset_session_counts()
+        self._state_note("session_harness", "")
+        self._resume_drop()
+        log_async("[%s] role session %s put aside before a lot turn%s"
+                  % (self.name, out.get("parked") or session or "?",
+                     " (replaces %s)" % out["replaced"] if out.get("replaced") else ""))
+        self._fil_note("Session %s had no lot: put aside as the role session, "
+                       "resumed by the next turn with no lot; never shared with "
+                       "a lot (#794, #9822)." % (session or "?"),
+                       meta={"action": "session-role-mise-de-cote",
+                             "session": session or "",
+                             "remplacee": out.get("replaced") or ""})
+        return True
+
+    def _resume_role_session(self) -> bool:
+        """#9822 : avant un tour sans lot, reprend la session de rôle mise de
+        côté par le dernier tour de lot, si aucune session n'est active et
+        qu'elle a été ouverte sous le harnais, le compte et le dossier du
+        prochain tour (sous le seuil de reprise, #6403/#6404) ; sinon elle
+        est écartée et le tour ouvre une session neuve, comme avant. Ne lève
+        jamais ; rend True si une session a été reprise."""
+        if self.fresh_session() or self.current_session():
+            return False
+        compte = account_turn.for_turn(self)
+        nom = None if compte is None or compte is account_turn.INVALID else compte.name
+        harnais = self.turn_harness()
+        try:
+            out = storage.of(self.db).lot_sessions.resume_role(
+                self.name, self.runner.runner_id, self.epoch, harness=harnais,
+                account=nom, cwd=self.agent.get("cwd"),
+                max_tokens=self.session_max_tokens(harnais))
+        except db_mod.DbError as exc:
+            log_async("[%s] role session not resumed (%s)" % (self.name, exc))
+            return False
+        if not out:
+            return False
+        repris = out.get("resumed")
+        if out.get("discarded"):
+            log_async("[%s] role session %s not resumed (%s)"
+                      % (self.name, out["discarded"], out.get("discard_reason")))
+        if not repris:
+            return False
+        self._state_note("session_harness", harnais)
+        self.write_session_file(repris)
+        self.resume_summary = None
+        self.resume_continuation = False
+        self.agent = registry.get(self.db, self.name) or self.agent
+        self._reset_session_counts()
+        self._restore_session_counters()
+        log_async("[%s] role session %s resumed for a turn with no lot"
+                  % (self.name, repris))
+        self._fil_note("Role session %s resumed for a turn with no lot (#9822)."
+                       % repris, meta={"action": "session-role-reprise",
+                                       "session": repris})
+        return True
 
     def _forget_lotless_session(self) -> bool:
         """#794 : oublie la session active qui n'a aucun lot noté.

@@ -5549,8 +5549,10 @@
     "forget_lot_wake",
     "listing",
     "note_wake",
+    "park_role",
     "pending_lot_wakes",
     "purge",
+    "resume_role",
     "settle_lot_wake",
     "switch"
    ],

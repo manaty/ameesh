@@ -154,6 +154,89 @@ class LotSessions(interface.LotSessions):
             return {"resumed": resumed, "parked": parked, "discarded": discarded,
                     "discard_reason": raison}
 
+    def park_role(self, name, owner, epoch, *, current):
+        with self.db.transaction() as tx:
+            reg = tx.query(
+                "SELECT session_id, session_work_item, role_session_id,"
+                "       (session_id = %s AND session_origin = session_id) AS origine,"
+                "       session_account, session_harness, session_cwd,"
+                "       (lease_owner = %s AND lease_epoch = %s"
+                "        AND lease_expires_at > clock_timestamp()) AS ours"
+                "  FROM agent_registry WHERE name = %s FOR UPDATE",
+                (current, owner, int(epoch), name))
+            if not reg or not reg[0]["ours"]:
+                return None
+            r = reg[0]
+            parked = replaced = None
+            # seule une session SANS lot noté est une session de rôle (#794)
+            if current and r.get("session_id") == current \
+                    and not str(r.get("session_work_item") or "").strip():
+                if r.get("origine"):
+                    origine = (r.get("session_harness"), r.get("session_account"),
+                               r.get("session_cwd"))
+                else:
+                    origine = (None, None, None)
+                if r.get("role_session_id") and r["role_session_id"] != current:
+                    replaced = r["role_session_id"]
+                tx.execute(
+                    "UPDATE agent_registry SET role_session_id = %s,"
+                    "       role_session_harness = %s, role_session_account = %s,"
+                    "       role_session_cwd = %s, role_session_parked_at = clock_timestamp()"
+                    " WHERE name = %s",
+                    (current, *origine, name))
+                parked = current
+            tx.execute(
+                "UPDATE agent_registry SET session_id = NULL, session_work_item = NULL,"
+                "       election_brief = NULL, session_reset_at = clock_timestamp(),"
+                "       updated_at = now()"
+                " WHERE name = %s", (name,))
+            return {"parked": parked, "replaced": replaced}
+
+    def resume_role(self, name, owner, epoch, *, harness, account, cwd, max_tokens=None):
+        with self.db.transaction() as tx:
+            reg = tx.query(
+                "SELECT session_id, role_session_id, role_session_harness,"
+                "       role_session_account, role_session_cwd,"
+                "       (SELECT coalesce(sum(t.input_tokens + t.output_tokens), 0)"
+                "          FROM turn_costs t WHERE t.agent = r.name"
+                "           AND t.session = r.role_session_id) AS tokens,"
+                "       (lease_owner = %s AND lease_epoch = %s"
+                "        AND lease_expires_at > clock_timestamp()) AS ours"
+                "  FROM agent_registry r WHERE name = %s FOR UPDATE",
+                (owner, int(epoch), name))
+            if not reg or not reg[0]["ours"]:
+                return None
+            r = reg[0]
+            role = r.get("role_session_id")
+            out = {"resumed": None, "discarded": None, "discard_reason": None}
+            if not role or r.get("session_id"):
+                # rien de côté, ou une session est déjà active : elle n'est
+                # jamais remplacée ici
+                return out
+            if max_tokens is not None and r["tokens"] >= max_tokens:
+                out.update(discarded=role, discard_reason="size")
+            elif r.get("role_session_harness") is not None \
+                    and r.get("role_session_cwd") is not None \
+                    and (r.get("role_session_harness"), r.get("role_session_account"),
+                         r.get("role_session_cwd")) == (harness, account, cwd):
+                out["resumed"] = role
+            else:
+                out.update(discarded=role, discard_reason="origin")
+            tx.execute(
+                "UPDATE agent_registry SET role_session_id = NULL,"
+                "       role_session_harness = NULL, role_session_account = NULL,"
+                "       role_session_cwd = NULL, role_session_parked_at = NULL"
+                " WHERE name = %s", (name,))
+            if out["resumed"]:
+                tx.execute(
+                    "UPDATE agent_registry SET session_id = %s, session_account = %s,"
+                    "       session_harness = %s, session_cwd = %s, session_origin = %s,"
+                    "       session_work_item = NULL, session_reset_at = clock_timestamp(),"
+                    "       updated_at = now()"
+                    " WHERE name = %s",
+                    (role, account, harness, cwd, role, name))
+            return out
+
     def listing(self, name=None):
         sql = "SELECT " + _COLUMNS + " FROM agent_lot_sessions l"
         params: tuple = ()
