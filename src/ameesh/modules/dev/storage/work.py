@@ -1608,6 +1608,23 @@ class DevWork(DevDomain):
             " WHERE p.created_at > to_timestamp(%s)"
             " ORDER BY p.created_at, m.work_item_id", (float(since_ts),))
 
+    def packet_members_merged_since(self, since_ts) -> list[dict]:
+        """#9821 : toutes les compositions des lots fusionnés depuis cet instant.
+
+        Sans borne de date sur la composition : un lot composé avant la
+        fenêtre et fusionné dedans garde sa première composition.
+        """
+        return self.db.query(
+            "SELECT m.package_id, m.work_item_id, m.frozen_sha,"
+            "       p.state AS package_state,"
+            "       extract(epoch FROM p.created_at)::float8 AS composed_ts"
+            "  FROM work_packet_members m"
+            "  JOIN work_items p ON p.id = m.package_id"
+            " WHERE m.work_item_id IN ("
+            "       SELECT ms.work_item_id FROM work_item_milestones ms"
+            "        WHERE ms.kind = 'merged' AND ms.at > to_timestamp(%s))"
+            " ORDER BY p.created_at, m.work_item_id", (float(since_ts),))
+
     def project_plan_rows(self, project, *, assignment_id=None) -> list[dict]:
         """#4174: complete open project snapshot, including every waiting lot."""
         # #6347: scan historical lots once, then reuse the open set for the

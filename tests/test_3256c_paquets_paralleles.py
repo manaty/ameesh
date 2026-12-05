@@ -173,6 +173,21 @@ class DailyWaitsTest(unittest.TestCase):
         self.assertFalse(packet_parallel.trigger(measure, 2 * H, now=T,
                                                  zone="Europe/Paris")["enabled"])
 
+    def test_9821_a_new_head_after_exclusion_restarts_from_its_verdict(self):
+        # B cx2 : le dernier passage en validé avant la fusion fait foi.
+        old, new = "a" * 40, "b" * 40
+        rows = [dict(self.row(1, old, at(2026, 10, 27, 10, 0)),
+                     package_state="merged"),
+                dict(self.row(1, new, at(2026, 10, 27, 13, 0)),
+                     package_state="merged")]
+        marks = [self.verdict(1, at(2026, 10, 27, 9, 0), old),
+                 self.verdict(1, at(2026, 10, 27, 12, 0), new),
+                 self.merged(1, at(2026, 10, 27, 15, 0))]
+        to_merge = packet_parallel.merge_waits(rows, marks, zone="Europe/Paris",
+                                               now=T)
+        self.assertEqual(to_merge["yesterday"]["median_s"], 3 * H)
+        self.assertEqual(to_merge["exclusions"], 1)
+
     def test_9821_a_failed_packet_is_a_recomposition_not_an_exclusion(self):
         sha = "a" * 40
         rows = [dict(self.row(1, sha, at(2026, 10, 27, 10, 0)),

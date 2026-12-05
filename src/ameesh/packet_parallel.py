@@ -246,13 +246,16 @@ def merge_waits(packets, milestones, *, zone, now: float,
     """#9821 : l'attente `qa_merge` jusqu'à la **fusion effective**.
 
     `daily_waits` s'arrête à la première composition : un paquet long, un lot
-    écarté puis recomposé n'y paraissent pas. Ici l'attente court du même
-    verdict `ok` (celui de la tête gelée à la première composition) jusqu'au
-    premier jalon `merged` du lot qui la suit, et chaque lot fusionné compte
+    écarté puis recomposé n'y paraissent pas. Ici l'attente court du dernier
+    passage en validé (dernier verdict `ok`, au plus tard à la fusion, sur la
+    tête gelée de la composition livrée) jusqu'au premier jalon `merged` du
+    lot qui suit sa première composition, et chaque lot fusionné compte
     ses compositions jusqu'à la fusion : `recompositions` (compositions - 1)
     et `exclusions` (porteurs antérieurs livrés sans lui). Le jour est celui
     de la fusion. N'alimente pas `trigger`, qui garde la mesure à la
-    composition du §11 bis.
+    composition du §11 bis. `packets` doit porter **toutes** les compositions
+    des lots fusionnés dans la fenêtre (`packet_members_merged_since`), même
+    antérieures à elle.
 
     Rend `{days, yesterday, count, unmatched, recompositions, exclusions,
     worst: [{lot, wait_s, merged_ts, compositions, exclusions}]}`.
@@ -278,8 +281,7 @@ def merge_waits(packets, milestones, *, zone, now: float,
     unmatched = 0
     for lot, rows in rows_by_lot.items():
         rows = sorted(rows, key=lambda row: float(row["composed_ts"]))
-        first = rows[0]
-        first_ts = float(first["composed_ts"])
+        first_ts = float(rows[0]["composed_ts"])
         marks = marks_by_lot.get(lot, ())
         merged = min((float(mark["at_ts"]) for mark in marks
                       if mark.get("kind") == "merged"
@@ -288,12 +290,14 @@ def merge_waits(packets, milestones, *, zone, now: float,
                      default=None)
         if merged is None or merged < window_start:
             continue
-        verdict = _verdict_ok(marks, str(first.get("frozen_sha") or "").strip(),
-                              first_ts)
+        composed = [row for row in rows if float(row["composed_ts"]) <= merged]
+        # le dernier passage en validé : verdict `ok` de la tête livrée (celle
+        # de la dernière composition), au plus tard à la fusion
+        verdict = _verdict_ok(
+            marks, str(composed[-1].get("frozen_sha") or "").strip(), merged)
         if verdict is None:
             unmatched += 1
             continue
-        composed = [row for row in rows if float(row["composed_ts"]) <= merged]
         exclusions = sum(
             1 for row in composed[:-1]
             if str(row.get("package_state") or "") in work_lifecycle.DELIVERED)

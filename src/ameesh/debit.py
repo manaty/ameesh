@@ -3680,6 +3680,16 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     # #7650 : `work_packet_members` est une table du module `dev`.
     packets = [dict(row) for row in
                storage.of(db).work.packet_members_since(qa_window) or ()]
+    # #9821 : l'attente jusqu'à la fusion lit toutes les compositions des
+    # lots fusionnés dans la fenêtre, y compris celles d'avant la fenêtre
+    # (`daily_waits` borne sa propre mesure à la composition).
+    seen_members = {(int(row["package_id"]), int(row["work_item_id"]))
+                    for row in packets}
+    for row in storage.of(db).work.packet_members_merged_since(qa_window) or ():
+        key = (int(row["package_id"]), int(row["work_item_id"]))
+        if key not in seen_members:
+            seen_members.add(key)
+            packets.append(dict(row))
     #: #8540 : l'adhésion au train se lit au reçu `packet` de la ligne de
     #: file et à la phase centrale du document (`integration_trains`). Une
     #: lecture en échec laisse les lignes `qa_merge` revenir (aucune adhésion
