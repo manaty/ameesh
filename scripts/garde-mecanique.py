@@ -79,6 +79,8 @@ SCHEMA_KEYS = (
     "prod_go_max_hours",
     "cutoffs",
     "packets.cutoffs",
+    "release.trigger",
+    "release.debounce_seconds",
     "build.max_in_build",
     "ci.packet",
     "ci.incident_label",
@@ -164,6 +166,10 @@ BINDINGS = {
     "cutoffs": "cutoffs",
     "timezone": "timezone",
     "prod_go_max_hours": "prod_go_max_hours",
+    # #9861 : le déclencheur de release et son délai
+    "release_trigger": "release.trigger",
+    "release_debounce_seconds": "release.debounce_seconds",
+    "debounce_seconds": "release.debounce_seconds",
     "classes": "prevalidation.classes",
     "contracts": "prevalidation.contracts",
     "hosts": "prevalidation.hosts",
@@ -248,6 +254,7 @@ DICT_BINDINGS = {
     "waiting_lots_min": "staging.waiting_lots_min",
     "before_cutoff_seconds": "staging.before_cutoff_seconds",
     "before_packet_seconds": "staging.before_packet_seconds",
+    "debounce_seconds": "release.debounce_seconds",
     "pace_multipliers": "accounts.pace_multipliers",
     "underused_loss": "accounts.underused_loss",
     "attente_mediane_s": "paquet.attente_mediane_s",
@@ -544,6 +551,12 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
         return type(value) is int and value > 0
     if key in ("cutoffs", "packets.cutoffs"):
         return _is_cutoff_literal(value)
+    if key == "release.trigger":
+        # #9861 : un déclencheur du canon recopié (`cutoffs`, `packet-merge`)
+        return value in ("cutoffs", "packet-merge")
+    if key == "release.debounce_seconds":
+        # #9861 : un délai en secondes, strictement positif
+        return type(value) is int and value > 0
     if key == "timezone":
         return value == "Europe/Paris" and train_context
     if key == "schema":
