@@ -103,6 +103,19 @@ class InspectionTest(unittest.TestCase):
         remote.assert_called_once_with('192.0.2.1', '/etc/ci/key', '/etc/ci/known_hosts', 'resume', 7)
         lease.complete_resume.assert_called_once_with('ci-1', 9, 7)
 
+    def test_worker_does_not_finish_return_while_fence_is_owed(self):
+        from ameesh import vm_adapter
+        queue = mock.Mock()
+        queue.ci_resume_debts.return_value = [{'epoch': 7}]
+        self.assertEqual(vm_adapter.ci_ready(queue, None, 'ci-1', {}, {}, after=0, now=1),
+                         'CI recovery pending')
+        queue.complete.assert_not_called()
+        queue.ci_resume_debts.return_value = []
+        queue.ci_transition_current.return_value = {'host': 'ci-1'}
+        self.assertEqual(vm_adapter.ci_ready(queue, None, 'ci-1', {}, {}, after=0, now=1),
+                         'CI recovery pending')
+        queue.complete.assert_not_called()
+
 class CandidateEvidenceTest(unittest.TestCase):
     def test_idle_runner_needs_no_obligation_candidates(self):
         from ameesh.ci_transition_guard import halt_candidates
