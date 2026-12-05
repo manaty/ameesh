@@ -20,28 +20,32 @@ PRIVATE = "acme/secret-app"
 TITLE = "Rotate the payment provider key in staging"
 
 
-def fake_read(visibility, titles=None, calls=None):
-    """Un `gh api` de lecture : visibilité par dépôt, titres récents."""
+def fake_read(visibility, titles=None, calls=None, orgs=None):
+    """Un `gh api` de lecture : visibilité par dépôt, tous les titres d'un
+    dépôt (`--paginate`), dépôts d'une organisation."""
     titles = titles or {}
 
     def read(argv):
         if calls is not None:
             calls.append(list(argv))
-        path = argv[1]
+        args = [a for a in argv if a != "--paginate"]
+        path = args[1]
         match = re.fullmatch(r"repos/([^/]+/[^/?]+)", path)
         if match:
             value = visibility.get(match.group(1))
             return (0, value + "\n", "") if value else (1, "", "HTTP 404")
-        match = re.match(r"repos/([^/]+/[^/]+)/issues\?.*page=(\d+)", path)
+        if "--paginate" not in argv:
+            return 1, "", "a list is always read in full"
+        match = re.match(r"repos/([^/]+/[^/]+)/issues\?", path)
         if match:
-            rows = titles.get(match.group(1), []) if match.group(2) == "1" else []
+            rows = titles.get(match.group(1), [])
             return 0, "".join(json.dumps([n, t]) + "\n" for n, t in rows), ""
-        match = re.match(r"search/issues\?q=user:([^&]+)&.*page=(\d+)", path)
+        match = re.match(r"orgs/([^/]+)/repos\?", path)
         if match:
-            rows = [("https://api.github.com/repos/" + repo, n, t)
-                    for repo, items in titles.items() if repo.startswith(match.group(1) + "/")
-                    for n, t in items] if match.group(2) == "1" else []
-            return 0, "".join(json.dumps(list(r)) + "\n" for r in rows), ""
+            names = (orgs or {}).get(match.group(1))
+            if names is None:
+                names = sorted(r for r in titles if r.startswith(match.group(1) + "/"))
+            return 0, "".join(json.dumps(r) + "\n" for r in names), ""
         return 1, "", "HTTP 404"
     return read
 
@@ -67,17 +71,55 @@ class RefusalTest(unittest.TestCase):
 
     def test_titles_of_a_whole_private_owner(self):
         calls = []
-        idx = index(titles={PRIVATE: [(527, TITLE)]}, declared=["acme/*"], calls=calls)
-        message = gp.refusal(comment("Todo: %s" % TITLE), index=idx)
+        other = "acme/other-app"
+        idx = index(titles={PRIVATE: [(527, TITLE)], other: [(4, "Billing export")]},
+                    declared=["acme/*"], calls=calls)
+        message = gp.refusal(comment("Todo: %s, then billing export" % TITLE), index=idx)
         self.assertIn("acme/secret-app#527 (title)", message)
-        # une requête de recherche, pas une lecture par dépôt
-        self.assertEqual([c[1].split("?")[0] for c in calls if "--jq" in c],
-                         ["search/issues", "repos/manaty/ameesh"])
+        self.assertIn("acme/other-app#4 (title)", message)
+        # tous les dépôts de l'organisation, chacun lu en entier
+        self.assertEqual(sorted(c[2].split("?")[0] for c in calls if "--paginate" in c),
+                         ["orgs/acme/repos", "repos/acme/other-app/issues",
+                          "repos/acme/secret-app/issues"])
 
-    def test_unreadable_titles_are_reported_not_silent(self):
-        idx = gp.Index(env={}, read=lambda argv: (1, "", "HTTP 502"), declared=[PRIVATE])
-        self.assertEqual(idx.findings(TITLE, target=PUBLIC), [])
-        self.assertEqual(idx.warnings, ["titles of acme/secret-app unreadable: not checked"])
+    def test_old_tickets_beyond_the_recent_ones_are_indexed(self):
+        # 450 tickets : le plus ancien est cherché comme les autres
+        rows = [(n, "Ticket number %d of the private backlog" % n) for n in range(1, 451)]
+        idx = index(titles={PRIVATE: rows}, declared=[PRIVATE])
+        message = gp.refusal(comment("ticket number 1 of the private backlog"), index=idx)
+        self.assertIn("acme/secret-app#1 (title)", message)
+
+    def test_short_titles_are_checked(self):
+        idx = index(titles={PRIVATE: [(5, "Key leak"), (6, "Login")]}, declared=[PRIVATE])
+        self.assertIn("acme/secret-app#5 (title)",
+                      gp.refusal(comment("about the key leak"), index=idx))
+        # un seul mot ne désigne aucun ticket
+        idx = index(titles={PRIVATE: [(6, "Login")]}, declared=[PRIVATE])
+        self.assertIsNone(gp.refusal(comment("Login works"), index=idx))
+
+    def test_unreadable_titles_refuse_a_public_target(self):
+        both = ([PRIVATE], ["acme/*"])
+        for read, declareds in (
+                (lambda argv: (1, "", "HTTP 502"), both),
+                # sortie tronquée : une ligne illisible
+                (lambda argv: (0, '[1, "Some title here"]\n[2, "cut', ""), both),
+                # organisation sans aucun dépôt lisible
+                (fake_read({PUBLIC: "public"}, {PRIVATE: [(1, "a b")]}, orgs={"acme": []}),
+                 (["acme/*"],))):
+            for declared in declareds:
+                idx = gp.Index(env={}, read=read, declared=declared)
+                message = gp.refusal(comment("nothing private here"), index=idx)
+                self.assertIsNotNone(message, declared)
+                self.assertIn("could not be read in full", message)
+                self.assertIn("Nothing was published", message)
+                self.assertTrue(idx.warnings)
+        # cible privée : le doute ne retient rien
+        idx = gp.Index(env={}, read=lambda argv: (0, "private\n", "") if "--paginate"
+                       not in argv else (1, "", "HTTP 502"), declared=[PRIVATE])
+        self.assertIsNone(gp.refusal(comment("x", repo="acme/other"), index=idx))
+        # aucun dépôt privé connu : rien à lire, rien à refuser
+        idx = gp.Index(env={}, read=lambda argv: (1, "", "HTTP 502"), declared=[])
+        self.assertIsNone(gp.refusal(comment("plain text"), index=idx))
 
     def test_private_target_is_allowed(self):
         idx = index(titles={PRIVATE: [(527, TITLE)]}, declared=[PRIVATE])
@@ -110,9 +152,21 @@ class RefusalTest(unittest.TestCase):
             "Merged by PR #12; see manaty/ameesh#7034 and src/ameesh/land.py."), index=idx))
         # un chemin n'est jamais lu comme un dépôt à interroger
         self.assertFalse(any(c[1] == "repos/src/ameesh" for c in calls))
-        # un titre trop court n'est pas cherché
-        idx = index(titles={PRIVATE: [(1, "Fix tests")]}, declared=[PRIVATE])
+        # un titre d'un seul mot n'est pas cherché
+        idx = index(titles={PRIVATE: [(1, "Tests")]}, declared=[PRIVATE])
         self.assertIsNone(gp.refusal(comment("Fix tests"), index=idx))
+
+    def test_scp_urls_of_a_private_repository_are_refused(self):
+        for text in ("git@github.com:acme/secret-app.git", "github.com:acme/secret-app",
+                     "clone git@github.com:acme/secret-app"):
+            message = gp.refusal(comment(text), index=index(declared=["acme/*"]))
+            self.assertIn("acme/secret-app", message, text)
+            # connu par l'API seulement : l'URL scp est lue comme une URL
+            message = gp.refusal(comment(text), index=index())
+            self.assertIn("acme/secret-app", message, text)
+        # cible privée : admise
+        self.assertIsNone(gp.refusal(comment("git@github.com:acme/secret-app.git",
+                                             repo=PRIVATE), index=index(declared=["acme/*"])))
 
     def test_unknown_target_is_public(self):
         idx = index({PRIVATE: "private"})          # cible illisible
@@ -163,6 +217,10 @@ class GuardTest(unittest.TestCase):
                          ["private repository reference"])
         self.assertEqual(guard.problems("see %s#2" % PUBLIC, public=True), [])
         self.assertEqual(guard.problems("see acme/secret-app#2", public=False), [])
+        idx = gp.Index(env={}, read=lambda argv: (1, "", "HTTP 502"), declared=[PRIVATE])
+        guard = plan_github.make_guard(plan_github.Settings(), private=idx, target=PUBLIC)
+        self.assertEqual(guard.problems("plain text", public=True),
+                         ["private titles unverified"])
 
 
 def _fake_gh(directory):
@@ -171,6 +229,8 @@ def _fake_gh(directory):
     path = os.path.join(directory, "gh-real")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("#!%s\nimport json, sys\nargv = sys.argv[1:]\n"
+                 "if argv[:1] == ['api'] and '--paginate' in argv:\n"
+                 "    sys.exit(0)\n"
                  "if argv[:1] == ['api'] and '--jq' in argv:\n"
                  "    print('private' if 'acme/' in argv[1] else 'public'); sys.exit(0)\n"
                  "data = sys.stdin.read() if not sys.stdin.isatty() else ''\n"
@@ -226,6 +286,34 @@ class ChokePointTest(unittest.TestCase):
                                   capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(_records(record)[-1][1], body)
+
+    def test_agent_shim_without_the_guard_refuses_writes(self):
+        with tempfile.TemporaryDirectory() as d:
+            real, record = _fake_gh(d)
+            shim = github_identity.write_shim(os.path.join(d, "bin"))
+            # ameesh introuvable : un paquet `ameesh` vide masque le vrai
+            fake = os.path.join(d, "py", "ameesh")
+            os.makedirs(fake)
+            open(os.path.join(fake, "__init__.py"), "w").close()
+            env = dict(os.environ, PYTHONPATH=os.path.dirname(fake), AMEESH_GH_REAL=real,
+                       AMEESH_GITHUB_STATE=os.path.join(d, "state"))
+            env.pop("AMEESH_TURN_ID", None)
+            for argv in (["issue", "comment", "1", "--repo", PUBLIC, "--body", "x"],
+                         ["pr", "create", "--title", "t", "--body", "b"],
+                         ["api", "repos/%s/issues/1/comments" % PUBLIC, "-f", "body=x"],
+                         ["api", "-X", "PATCH", "repos/%s/issues/1" % PUBLIC],
+                         ["api", "--method=POST", "repos/%s/issues" % PUBLIC]):
+                proc = subprocess.run([shim, *argv], capture_output=True, text=True,
+                                      env=env, timeout=60, stdin=subprocess.DEVNULL)
+                self.assertEqual(proc.returncode, 1, argv)
+                self.assertIn("publication guard unavailable", proc.stderr)
+            self.assertEqual(_records(record), [])
+            # une lecture part toujours
+            proc = subprocess.run([shim, "issue", "view", "1", "--repo", PUBLIC],
+                                  capture_output=True, text=True, env=env, timeout=60,
+                                  stdin=subprocess.DEVNULL)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(_records(record)), 1)
 
 
 if __name__ == "__main__":

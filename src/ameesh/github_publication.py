@@ -38,20 +38,21 @@ ENV_PRIVATE = "AMEESH_PRIVATE_REPOS"
 VISIBILITY_TTL = 6 * 3600.0
 VISIBILITY_RETRY = 600.0
 TITLES_TTL = 3600.0
-#: bornes d'un rafraîchissement (pages de 100 tickets récents, dépôts, durée)
-TITLE_PAGES = 3
-MAX_PRIVATE_REPOS = 20
+#: bornes des visibilités lues par garde et de la durée d'un rafraîchissement ;
+#: les titres sont lus en entier (`--paginate`) : un index tronqué ou illisible
+#: refuse la publication publique au lieu de la laisser passer
 MAX_LOOKUPS = 8
-REFRESH_BUDGET_S = 30.0
-#: un titre trop court ou trop générique (« Fix tests ») n'est pas cherché
-MIN_TITLE_CHARS = 15
-MIN_TITLE_WORDS = 3
+REFRESH_BUDGET_S = 120.0
+#: un titre d'un seul mot (« Login ») ne désigne rien : tous les autres sont
+#: cherchés, quelle que soit leur longueur
+MIN_TITLE_WORDS = 2
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
-#: `owner/repo`, `owner/repo#12`, et les URL github.com
+#: `owner/repo`, `owner/repo#12`, les URL github.com et les URL Git scp
+#: (`git@github.com:owner/repo.git`, `github.com:owner/repo`)
 _REF_RE = re.compile(r"(?<![\w.@/:-])([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})"
                      r"(#[0-9]+)?")
-_URL_RE = re.compile(r"(?i)github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})"
+_URL_RE = re.compile(r"(?i)github\.com[/:]([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})"
                      r"(?:/(?:issues|pull|pulls|discussions)/([0-9]+))?")
 _API_REPO_RE = re.compile(r"^repos/([^/]+)/([^/?#]+)(?:/([^/?#]+))?")
 #: segments d'API sous `repos/O/R/` qui publient du texte lisible du public
@@ -302,7 +303,7 @@ def _default_read(env):
     def read(argv):
         try:
             proc = subprocess.run([real, *argv], capture_output=True, text=True,
-                                  timeout=15, env=dict(env, GH_PROMPT_DISABLED="1"))
+                                  timeout=REFRESH_BUDGET_S, env=dict(env, GH_PROMPT_DISABLED="1"))
         except (OSError, subprocess.SubprocessError) as exc:
             return 1, "", str(exc)
         return proc.returncode, proc.stdout, proc.stderr
@@ -320,6 +321,8 @@ class Index:
         self.now = time.time() if now is None else float(now)
         self.dir = _state_dir(self.env)
         self.warnings: list[str] = []
+        #: les dépôts dont les titres n'ont pas pu être lus en entier
+        self.incomplete: list[str] = []
         self._titles = None
         self._cache = None
         self._lookups = 0
@@ -402,48 +405,68 @@ class Index:
             return [tuple(t) for t in hit.get("titles") or []]
         rows = fetch()
         if rows is None:
-            # un doute ne publie pas en silence : le refus reste possible sur
-            # les références, l'avertissement dit ce qui n'a pas été vérifié
+            # un doute ne publie pas : la cible publique est refusée (`refusal`)
             self.warnings.append("titles of %s unreadable: not checked" % label)
+            if label not in self.incomplete:
+                self.incomplete.append(label)
             return [tuple(t) for t in (hit or {}).get("titles") or []] \
                 if isinstance(hit, dict) else []
         cache[key] = {"until": self.now + TITLES_TTL, "titles": rows}
         self._save()
         return rows
 
-    def _pages(self, path, jq, parse):
+    def _all(self, path, jq, parse):
+        """Toutes les lignes d'une liste paginée, ou None si une page manque."""
+        out = self._api(["api", "--paginate", path, "--jq", jq])
+        if out is None:
+            return None
         rows = []
-        for page in range(1, TITLE_PAGES + 1):
-            out = self._api(["api", "%s&per_page=100&page=%d" % (path, page), "--jq", jq])
-            if out is None:
-                return rows or None
-            batch = []
-            for line in out.splitlines():
-                try:
-                    batch.append(parse(json.loads(line)))
-                except (ValueError, TypeError, IndexError):
-                    continue
-            rows.extend(batch)
-            if len(batch) < 100:
-                break
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            try:
+                rows.append(parse(json.loads(line)))
+            except (ValueError, TypeError, IndexError):
+                return None               # sortie inattendue : index incomplet
         return rows
 
     def titles(self, repo):
-        """[(dépôt, numéro, titre)] des tickets récents d'un dépôt privé."""
-        return self._cached_titles(repo, lambda: self._pages(
-            "repos/%s/issues?state=all&sort=updated&direction=desc" % repo,
+        """[(dépôt, numéro, titre)] de tous les tickets et PR d'un dépôt privé."""
+        return self._cached_titles(repo, lambda: self._all(
+            "repos/%s/issues?state=all&per_page=100" % repo,
             ".[] | [.number, .title] | @json",
             lambda row: (repo, int(row[0]), str(row[1]))), repo)
 
+    def owner_repos(self, owner):
+        """Tous les dépôts d'un propriétaire `owner/*` (organisation, sinon
+        ceux du compte authentifié qui lui appartiennent), ou None."""
+        def parse(name):
+            return str(name).casefold()
+        for path in ("orgs/%s/repos?type=all&per_page=100" % owner,
+                     "user/repos?affiliation=owner,collaborator,organization_member"
+                     "&per_page=100"):
+            rows = self._all(path, ".[] | .full_name | @json", parse)
+            if rows is not None:
+                rows = [r for r in rows if r.split("/", 1)[0] == owner.casefold()]
+                return rows or None       # aucun dépôt lisible : doute
+        return None
+
     def owner_titles(self, owner):
-        """Les tickets récents de TOUS les dépôts d'un propriétaire `owner/*`
-        (recherche : une requête par page, quel que soit le nombre de dépôts)."""
-        def parse(row):
-            parts = str(row[0]).rstrip("/").split("/")
-            return ("%s/%s" % (parts[-2], parts[-1])).casefold(), int(row[1]), str(row[2])
-        return self._cached_titles("owner:" + owner, lambda: self._pages(
-            "search/issues?q=user:%s&sort=updated&order=desc" % owner,
-            ".items[] | [.repository_url, .number, .title] | @json", parse), owner + "/*")
+        """Les tickets de TOUS les dépôts d'un propriétaire `owner/*`."""
+        def fetch():
+            repos = self.owner_repos(owner)
+            if repos is None:
+                return None
+            rows = []
+            for repo in repos:
+                titles = self._all("repos/%s/issues?state=all&per_page=100" % repo,
+                                   ".[] | [.number, .title] | @json",
+                                   lambda row, r=repo: (r, int(row[0]), str(row[1])))
+                if titles is None:
+                    return None
+                rows.extend(titles)
+            return rows
+        return self._cached_titles("owner:" + owner, fetch, owner + "/*")
 
     def private_titles(self):
         """Les titres privés connus, lus une fois par garde."""
@@ -453,7 +476,7 @@ class Index:
         for entry in self.declared:
             owner, name = entry.split("/", 1)
             rows.extend(self.owner_titles(owner) if name == "*" else self.titles(entry))
-        for repo, hit in list(self._load()["visibility"].items())[:MAX_PRIVATE_REPOS]:
+        for repo, hit in list(self._load()["visibility"].items()):
             if isinstance(hit, list) and hit and hit[0] == "private" \
                     and not self._declared(repo):
                 rows.extend(self.titles(repo))
@@ -484,8 +507,7 @@ class Index:
         norm = " %s " % _norm_text(text)
         for repo, number, title in self.private_titles():
             key = _norm_text(title)
-            if repo == target or len(key) < MIN_TITLE_CHARS \
-                    or len(key.split()) < MIN_TITLE_WORDS:
+            if repo == target or len(key.split()) < MIN_TITLE_WORDS:
                 continue
             if " %s " % key in norm:
                 ref = "%s#%d (title)" % (repo, number)
@@ -514,8 +536,17 @@ def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
         except Exception:  # noqa: BLE001
             pass
     # la cible n'est lue qu'au besoin ; inconnue = publique
-    if not found or (target and index.visibility(target) == "private"):
+    if not found and not index.incomplete:
         return None
+    if target and index.visibility(target) == "private":
+        return None
+    if not found:
+        return ("ameesh #9865: publication refused on %s (public or unknown visibility): "
+                "the titles of %s could not be read in full, so the text could not be "
+                "checked for private content. Nothing was published. Retry once GitHub "
+                "answers, or put the details in the internal lot note "
+                "(`ameesh work note <lot> -`)."
+                % (target or "an unresolved repository", ", ".join(index.incomplete)))
     return ("ameesh #9865: publication refused on %s (public or unknown visibility): "
             "the text cites private repository content: %s. Nothing was published. "
             "Put these details in the internal lot note (`ameesh work note <lot> -`) "

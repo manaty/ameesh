@@ -2858,8 +2858,12 @@ class Guard:
             if not any(host == ok or host.endswith("." + ok) for ok in self.url_hosts):
                 add("host name")
                 break
-        if self.private is not None and self.private.findings(text, target=self.target):
-            add("private repository reference")
+        if self.private is not None:
+            if self.private.findings(text, target=self.target):
+                add("private repository reference")
+            elif self.private.incomplete:
+                # titres privés illisibles : le doute retient le champ
+                add("private titles unverified")
         return found
 
 

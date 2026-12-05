@@ -624,11 +624,37 @@ def _read_stdin():
     return _stdin[0]
 
 
+def _writes(args):
+    """Sans la garde : `gh issue|pr` qui écrit, ou `gh api` hors lecture."""
+    if args[:1] in (["issue"], ["pr"]):
+        return args[1:2] in (["create"], ["comment"], ["edit"], ["close"], ["reopen"],
+                             ["review"], ["merge"])
+    if args[:1] != ["api"]:
+        return False
+    for i, arg in enumerate(args):
+        if arg in ("-X", "--method"):
+            return i + 1 >= len(args) or args[i + 1].upper() not in ("GET", "HEAD")
+        if arg.startswith(("--method=", "-X")) and len(arg) > 2:
+            return arg.split("=", 1)[-1].lstrip("-X").upper() not in ("GET", "HEAD")
+        if arg.split("=", 1)[0] in ("-f", "-F", "--field", "--raw-field", "--input") \
+                or arg[:2] in ("-f", "-F"):
+            return True
+    return False
+
+
 try:
-    from ameesh.github_publication import refusal
-except ImportError as exc:
+    try:
+        from ameesh.github_publication import refusal
+    except ImportError:
+        # l'interpréteur ne voit pas ameesh : celui qui a écrit ce gh
+        sys.path.append({package_root!r})
+        from ameesh.github_publication import refusal
+except Exception as exc:  # garde absente : aucune écriture ne part (fail closed)
     refusal = None
-    _say("ameesh: publication guard unavailable (%s)" % exc)
+    if _writes(argv):
+        _say("ameesh #9865: publication guard unavailable (%s): nothing was "
+             "published; run gh from a turn where ameesh is importable" % exc)
+        sys.exit(1)
 if refusal is not None:
     try:
         refused = refusal(argv, _read_stdin)
@@ -759,7 +785,8 @@ def write_shim(shim_dir: str, python: str | None = None) -> str:
     contenu = SHIM.format(python=python or sys.executable, real=ENV_REAL,
                           journal=ENV_JOURNAL, role=ENV_ROLE,
                           sanitize=SANITIZE, marker=COMMENT_MARKER,
-                          guard=GUARD)
+                          guard=GUARD, package_root=os.path.dirname(
+                              os.path.dirname(os.path.abspath(__file__))))
     cible = os.path.join(shim_dir, "gh")
     try:
         with open(cible, encoding="utf-8") as fh:
