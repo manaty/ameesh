@@ -70,7 +70,9 @@ class ReleaseProgressTests(unittest.TestCase):
         with mock.patch('ameesh.release_cutoff.projects', return_value=projects), \
              mock.patch('ameesh.release_cutoff.compiled_rules', return_value=(rules, None)):
             due, unknown = release_progress.due_roles(cfg, FakeDb(), now=100, horizon=20)
-            self.assertEqual((due, unknown), ({'release-role'}, ['p']))
+            self.assertEqual(due, {'release-role'})
+            self.assertEqual(unknown, [(
+                'p', 'no coverage row: the target has never been observed')])
             db = FakeDb([{'unpublished': False}])
             self.assertEqual(release_progress.due_roles(cfg, db, now=100, horizon=20), (set(), []))
             db.rows[0]['unpublished'] = True
@@ -86,6 +88,47 @@ class ReleaseProgressTests(unittest.TestCase):
         self.assertIn('cutoff', host_release.release_blocker(
             control, [dict(role, host='vm')], None, footprint={}, cfg=cfg, now=100,
             release_roles={'release-role'}))
+
+    def test_unknown_coverage_reason_names_the_null_and_the_exception(self):
+        cfg = SimpleNamespace(release={'role': 'release-role'})
+        projects = {'p': SimpleNamespace(target='main')}
+        rules = SimpleNamespace(next_cutoff=lambda now: 110)
+        with mock.patch('ameesh.release_cutoff.projects', return_value=projects), \
+             mock.patch('ameesh.release_cutoff.compiled_rules', return_value=(rules, None)):
+            db = FakeDb([{'unpublished': None, 'observed_at': 100,
+                          'target_head': 'a' * 40, 'published_head': 'b' * 40}])
+            self.assertEqual(
+                release_progress.due_roles(cfg, db, now=100, horizon=20)[1],
+                [('p', 'coverage comparison unreadable (shallow repository or '
+                       'Git failure; unpublished is NULL)')])
+            with mock.patch.object(release_progress, 'unpublished',
+                                   side_effect=RuntimeError('db down')):
+                self.assertEqual(
+                    release_progress.due_roles(cfg, FakeDb(), now=100, horizon=20)[1],
+                    [('p', 'coverage read failed: RuntimeError: db down')])
+
+    def test_release_progress_alert_carries_the_exception(self):
+        cfg = SimpleNamespace(idle_after_s=60, host_release_interval=30,
+                              release={'role': 'release-role'})
+        api = mock.Mock()
+        api.listing.return_value = []
+        api.release_locks.return_value = []
+        projects = {'p': SimpleNamespace(target='main')}
+        rules = SimpleNamespace(next_cutoff=lambda now: 110)
+        with mock.patch.object(
+                host_release.storage, 'of',
+                return_value=SimpleNamespace(host_lifecycle=api)), \
+             mock.patch.object(host_release, '_canon_read', return_value=([], False)), \
+             mock.patch('ameesh.release_cutoff.projects', return_value=projects), \
+             mock.patch('ameesh.release_cutoff.compiled_rules', return_value=(rules, None)), \
+             mock.patch.object(release_progress, 'unpublished',
+                               side_effect=RuntimeError('db down')):
+            alerts = host_release.alerts(cfg, FakeDb(), now=100, listing=[])
+        self.assertEqual([alert['type'] for alert in alerts],
+                         ['release_progress_unreadable'])
+        self.assertIn('RuntimeError: db down', alerts[0]['detail'])
+        self.assertEqual(alerts[0]['reason'],
+                         'coverage read failed: RuntimeError: db down')
 
 
 if __name__ == '__main__':

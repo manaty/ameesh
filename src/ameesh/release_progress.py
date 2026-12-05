@@ -73,6 +73,35 @@ def unpublished(db, project, target):
     return value if isinstance(value, bool) else None
 
 
+def _coverage_reason(db, project, target):
+    """Why `unpublished()` returned None, for the alert detail.
+
+    The NULL fact has distinct causes (never observed, invalidated by a
+    cutoff, target or published head unreadable, Git comparison impossible).
+    The row does not store the cause; name the best-supported one from what
+    it holds. Best effort: an unreadable row is itself a reason, never an
+    exception.
+    """
+    try:
+        rows = db.query(
+            "SELECT observed_at,target_head,published_head FROM release_progress "
+            "WHERE project=%s AND target=%s", (project, target))
+    except Exception as exc:
+        return 'coverage row unreadable: %s: %s' % (type(exc).__name__, exc)
+    if not rows:
+        return 'no coverage row: the target has never been observed'
+    row = rows[0]
+    if row.get('observed_at') is None:
+        return ('coverage invalidated by a cutoff and not re-observed '
+                '(unpublished is NULL)')
+    if not _sha(row.get('target_head')):
+        return 'target head unreadable (unpublished is NULL)'
+    if not _sha(row.get('published_head')):
+        return 'no certified published head (unpublished is NULL)'
+    return ('coverage comparison unreadable (shallow repository or Git failure; '
+            'unpublished is NULL)')
+
+
 def git_ahead(repo, head, base, landing=None):
     """Whether head contains commits outside certified coverage; None if unreadable."""
     if not _sha(head) or not _sha(base) or (landing is not None and not _sha(landing)):
@@ -136,8 +165,9 @@ def observe(db, project):
 def due_roles(cfg, db, *, now, horizon):
     """Roles needed for imminent canonical cutoffs and unreadable projects.
 
-    A missing or unreadable coverage fact wakes the role at the cutoff too;
-    callers can surface the returned unknown project names as an alert.
+    A missing or unreadable coverage fact wakes the role at the cutoff too.
+    `unknown` holds `(project, reason)` pairs: the alert carries the reason,
+    so the cause is readable without the elected host's journal.
     """
     from . import release_cutoff
     block = getattr(cfg, 'release', None) or {}
@@ -147,22 +177,30 @@ def due_roles(cfg, db, *, now, horizon):
     due, unknown = set(), []
     try:
         projects = release_cutoff.projects(cfg)
-    except Exception:
-        return {role}, ['release configuration']
+    except Exception as exc:
+        return {role}, [('release configuration',
+                         'release configuration unreadable: %s: %s'
+                         % (type(exc).__name__, exc))]
     for name, project in projects.items():
         try:
             rules, _ = release_cutoff.compiled_rules(cfg, name)
             imminent = rules.next_cutoff(now - 0.001) <= now + horizon
-        except Exception:
+        except Exception as exc:
             due.add(role)
-            unknown.append(name)
+            unknown.append((name, 'release rules unreadable: %s: %s'
+                            % (type(exc).__name__, exc)))
             continue
         try:
             pending = unpublished(db, name, project.target)
-        except Exception:
+        except Exception as exc:
             pending = None
+            reason = ('coverage read failed: %s: %s'
+                      % (type(exc).__name__, exc))
+        else:
+            reason = None
         if pending is None:
-            unknown.append(name)
+            unknown.append((name, reason or _coverage_reason(
+                db, name, project.target)))
         if pending is not False and imminent:
             due.add(role)
     return due, unknown
