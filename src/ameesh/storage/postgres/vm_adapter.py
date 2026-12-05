@@ -48,8 +48,8 @@ class Queue:
         with self.db.transaction() as tx:
             Hosts._lock_gate(tx, host)
             control = tx.query(
-                "SELECT mode,return_requested_at FROM host_lifecycle WHERE host=%s", (host,))
-            if control and (control[0]['mode'] == 'returning'
+                "SELECT mode,claims_open,return_requested_at FROM host_lifecycle WHERE host=%s", (host,))
+            if control and (control[0]['claims_open'] or control[0]['mode'] == 'returning'
                             or control[0]['return_requested_at'] is not None):
                 return None
             rows = tx.query(

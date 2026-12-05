@@ -153,6 +153,7 @@ class DrainCancelTraceTest(_Lots):
         host = "vmci"
         self.agent("worker", team="ameesh", host=host)
         self.drain(host)
+        self.db.execute("UPDATE host_lifecycle SET claims_open=false WHERE host=%s", (host,))
         api = storage.of(self.db).host_lifecycle
         queue = Queue(self.db)
         epoch = queue.ci_transition_acquire(host, 60)
@@ -163,6 +164,24 @@ class DrainCancelTraceTest(_Lots):
         self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
         self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
         self.assertTrue(queue.ci_transition_release(host, epoch))
+        self.assertIsNone(queue.ci_transition_acquire(host, 60))
+
+    def test_open_claims_and_ci_slot_exclude_each_other(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        host = "vmci-open"
+        self.agent("worker", team="ameesh", host=host)
+        self.drain(host)
+        self.db.execute("UPDATE host_lifecycle SET claims_open=false WHERE host=%s", (host,))
+        api = storage.of(self.db).host_lifecycle
+        queue = Queue(self.db)
+        generation = api.get(host)["generation"]
+        epoch = queue.ci_transition_acquire(host, 60)
+        self.assertIsNotNone(epoch)
+        self.assertFalse(api.open_claims(host, generation, require_busy=False))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
+        self.assertTrue(queue.ci_transition_release(host, epoch))
+        self.assertTrue(api.open_claims(host, generation, require_busy=False))
         self.assertIsNone(queue.ci_transition_acquire(host, 60))
 
     def test_a_scheduled_return_is_journaled_once(self):
