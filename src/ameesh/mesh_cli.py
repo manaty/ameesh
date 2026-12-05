@@ -3157,7 +3157,12 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     checkout = (getattr(args, "git_dir", None)
                                 or intake_neighbors.resolve_clone(
                                     cfg, item.get("app") or ""))
-                    warning = lot_class.target_warning(cfg, item, checkout)
+                    # #9812 : le dépôt que nomme le dernier gel (compagnon).
+                    from . import plan_git as _freeze_git, review_authors
+                    named = review_authors.freeze_repository(
+                        _freeze_git.latest_freeze(item.get("milestones") or ()) or {})
+                    warning = lot_class.target_warning(cfg, item, checkout,
+                                                       named_repo=named)
                 except Exception:  # noqa: BLE001 - l'affichage ne casse pas le lot
                     project_target, warning = "", ""
                 shown = item.get("branch_target") or (

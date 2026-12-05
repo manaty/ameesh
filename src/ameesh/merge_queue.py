@@ -2028,6 +2028,17 @@ def review_gate_for_item(db, cfg, item: dict, marks, *, klass=None,
                 extra_paths = tuple(lot_class.named_repo_paths(cfg, item, named))
             except Exception:  # noqa: BLE001 - config illisible : autres pistes
                 extra_paths = ()
+            from . import db as db_mod
+            if not extra_paths and not cache_only and not db_mod.is_dry_pass(db):
+                # #9812 : aucun clone de ce dépôt sur l'hôte qui lit la porte :
+                # son miroir nu, où `repo_for_freeze` fetche la tête exacte.
+                # Sinon la porte restait illisible et l'alerte « review GO →
+                # merge » partait sans aucun GO.
+                try:
+                    mirror = lot_class.ensure_mirror(cfg, item, named)
+                except Exception:  # noqa: BLE001 - miroir impossible : doute
+                    mirror = ""
+                extra_paths = (mirror,) if mirror else ()
     repo, resolved = (lot_class.repo_for_freeze(db, cfg, item, frozen,
                                                 extra_paths=extra_paths,
                                                 overview=overview)
