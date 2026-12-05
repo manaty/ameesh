@@ -844,6 +844,12 @@ _HUMAN_WAIT_PATTERNS = (
     r"\bnon\s+r[ée]assignable\s+à\s+un\s+agent\b",
 )
 _HUMAN_WAIT_RE = re.compile("|".join(_HUMAN_WAIT_PATTERNS), re.I)
+#: #9846 : une décision nommée par une note (`#244690`, `décision 244690`).
+#: Le `#` est ambigu (lot, PR, avis) : l'appelant écarte les numéros de lots
+#: qu'il connaît et ne retient que les identifiants qu'une lecture de
+#: décisions connaît. Sans identifiant retrouvé, la déclaration reste une
+#: attente humaine : rien ne prouve qu'elle est finie.
+_DECISION_REF_RE = re.compile(r"(?:#|d[ée]cision\s+)(\d+)\b", re.I)
 
 
 def _human_wait(state: str | None, *texts: Any) -> bool:
@@ -1490,6 +1496,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
           ci_unreadable: Iterable[str] = (),
           fixes: Iterable[Mapping[str, Any]] | None = None,
           decisions: Iterable[Mapping[str, Any]] = (),
+          decision_history: Iterable[Mapping[str, Any]] = (),
           packets: Iterable[Mapping[str, Any]] = (),
           train_packets: Iterable[Mapping[str, Any]] = (),
           dependencies: Mapping[int, Iterable[Mapping[str, Any]]] | None = None,
@@ -1527,6 +1534,14 @@ def build(*, items: Iterable[Mapping[str, Any]],
     garde le correctif comme travail d'agent ; une demande échue reste une
     attente humaine (sa relance est celle de la décision, pas celle de
     l'auteur).
+
+    `decision_history` (#9846) : les demandes closes déjà lues (l'état
+    actuel d'une décision nommée par une note). Une déclaration de l'auteur
+    qui nomme une décision close ne tient plus :
+    le correctif redevient dû (B de relecture). Une déclaration sans décision
+    retrouvée reste une attente humaine — rien ne prouve qu'elle est finie et
+    le doute ne réveille pas un agent pour rien ; une décision nommée encore
+    ouverte la maintient.
 
     #4235 : un hold de pilote qui déclare une **fenêtre d'observation** avec
     son échéance armée (`planned_waits.observation_hold`) est listé dans
@@ -1687,11 +1702,28 @@ def build(*, items: Iterable[Mapping[str, Any]],
     #: décision sans rapport avec le correctif ne doit pas le masquer (B de
     #: relecture) ; le lien est établi sur la tête bloquée ou par l'auteur.
     open_decisions: dict[int, list[dict]] = {}
+    #: #9846 : l'état courant des décisions nommées par une note d'auteur.
+    #: Une décision close ne tient plus la déclaration qui la nomme ; une
+    #: décision ouverte la maintient. Un identifiant absent de cette lecture
+    #: (numéro de lot, décision trop ancienne) ne prouve aucune clôture.
+    decision_states: dict[int, str] = {}
     for request in decisions or ():
+        try:
+            decision_states[int(request.get("id"))] = "pending"
+        except (TypeError, ValueError):
+            pass
         lot = request.get("lot")
         if not isinstance(lot, int) or isinstance(lot, bool):
             continue
         open_decisions.setdefault(lot, []).append(dict(request))
+    for request in decision_history or ():
+        try:
+            ident = int(request.get("id"))
+        except (TypeError, ValueError):
+            continue
+        state = str(request.get("state") or "closed")
+        if state != "pending":
+            decision_states.setdefault(ident, state)
     for requests in open_decisions.values():
         requests.sort(key=lambda r: (r.get("due_ts") is None,
                                      float(r.get("due_ts") or 0.0),
@@ -1762,13 +1794,42 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 notes.append(text)
         return notes
 
+    def declaration_survives(ident: int, note: str) -> bool:
+        """#9846 : la déclaration d'une note tient-elle encore ?
+
+        Une décision nommée et prouvée close (répondue, retirée, close) ne
+        tient plus la note qui la nommait : le correctif redevient dû. Sans
+        décision retrouvée, la déclaration reste humaine (aucune preuve de
+        clôture) ; une décision nommée encore ouverte la maintient.
+        """
+        named = {int(match.group(1)) for match in _DECISION_REF_RE.finditer(note)}
+        # Une année (« décision 2026 ») n'est pas un identifiant : la lire
+        # comme une décision ancienne pourrait lever à tort la déclaration.
+        # Un vrai identifiant de cette plage reste donc traité comme non
+        # retrouvé (le doute garde l'attente humaine).
+        named = {number for number in named if not 1900 <= number <= 2100}
+        # Un `#` nu peut nommer le lot lui-même ou un autre lot du rapport :
+        # ce ne sont pas des décisions, même si un vieil identifiant de
+        # décision porte le même nombre (les deux suites sont distinctes).
+        named.discard(int(ident))
+        named.difference_update(by_id)
+        found = {number: decision_states[number] for number in named
+                 if number in decision_states}
+        if not found:
+            return True
+        return any(state == "pending" for state in found.values())
+
     def declared_human_wait(ident: int, notes: Iterable[str]) -> bool:
         """#9846 : l'attente humaine est-elle déclarée pour ce correctif ?
 
         Une note de l'auteur dans la revue courante, ou une retenue active du
         lot qui nomme l'owner, l'avatar, ou une formule d'attente humaine.
+        Une note qui nomme une décision close ne déclare plus l'attente (B de
+        relecture) ; les retenues, elles, sont des gestes courants et non un
+        historique.
         """
-        if any(_human_wait(None, note) for note in notes):
+        if any(_human_wait(None, note) and declaration_survives(ident, note)
+               for note in notes):
             return True
         for hold in (hold_by_lot.get(ident) or {}).values():
             note = str(hold.get("note") or "")
@@ -4011,13 +4072,33 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     except Exception as exc:  # noqa: BLE001 - une déclaration illisible se dit
         unreadable.append("external executor declarations unreadable: %s"
                           % " ".join(str(exc).split())[:160])
-    # #9846 : les demandes owner encore ouvertes. Une lecture en échec ne
+    # #9846 : les demandes owner encore ouvertes, et l'état actuel des
+    # décisions nommées par une note qui déclare une attente humaine (le
+    # correctif redevient dû si elle est close). La lecture est bornée aux
+    # références citées, jamais à tout l'historique. Une lecture en échec ne
     # retire aucun correctif du travail d'agent : elle se dit dans
-    # `unreadable`, comme pour les couvertures de pause de famille.
+    # `unreadable` ; une déclaration sans décision retrouvée reste humaine.
     open_decisions: list[dict] = []
+    closed_decisions: list[dict] = []
     try:
         from . import decisions as decisions_mod
         open_decisions = decisions_mod.pending(db, now=now)
+        referenced: set[int] = set()
+        for event in events or ():
+            text = str(event.get("note") or "")
+            if not text or not _human_wait(None, text):
+                continue
+            referenced.update(int(match.group(1))
+                              for match in _DECISION_REF_RE.finditer(text))
+        for ident in sorted(referenced):
+            try:
+                view = decisions_mod.get(db, ident, now=now)
+            except Exception as exc:  # noqa: BLE001 - une lecture absente ne prouve rien
+                unreadable.append("owner decision #%d state unreadable: %s"
+                                  % (ident, " ".join(str(exc).split())[:160]))
+                continue
+            if view is not None and str(view.get("state") or "pending") != "pending":
+                closed_decisions.append(view)
     except Exception as exc:  # noqa: BLE001 - une lecture absente ne couvre rien
         unreadable.append("open owner decisions unreadable: %s"
                           % " ".join(str(exc).split())[:160])
@@ -4029,6 +4110,7 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    holds=holds, closure_allowed=closure_allowed,
                    ci_unreadable=ci_unreadable, fixes=fixes,
                    decisions=open_decisions,
+                   decision_history=closed_decisions,
                    packets=packets, train_packets=train_packets,
                    dependencies=dependencies,
                    roadmap_exhausted=roadmap_exhausted,

@@ -46,12 +46,20 @@ def decision(*, ident=DECISION, lot=LOT, due_ts=T + 2 * H,
             "question": question, "why": why, "options": []}
 
 
-def report(*, decisions=(), note=None, actor=AUTHOR, state="qa"):
+def closed_decision(*, ident=DECISION, lot=LOT, state="answered"):
+    """Une demande close, telle qu'une lecture de décisions la rend."""
+    return {"id": ident, "state": state, "lot": lot, "due_ts": None,
+            "owner": "human:smichea", "created_ts": T - 30 * 60,
+            "closed_ts": T - 20 * 60, "question": "", "why": "", "options": []}
+
+
+def report(*, decisions=(), decision_history=(), note=None, actor=AUTHOR,
+           state="qa"):
     """Le lot #9762 : tête gelée, avis bloquant dû, auteur au repos.
 
     La correction est due sur la tête gelée ; `note` dit ce que l'auteur a
     déclaré sur le lot, `state` l'état lu au journal, `decisions` les demandes
-    owner ouvertes que `read` aurait lues.
+    owner ouvertes et `decision_history` les closes que `read` aurait lues.
     """
     events = [event(LOT, 1, T - 6 * H, mark(LOT, 10, ["reviewer"]))]
     if note is not None:
@@ -63,7 +71,7 @@ def report(*, decisions=(), note=None, actor=AUTHOR, state="qa"):
         events=events,
         agents=[{"name": AUTHOR, "status": "idle",
                  "host": "ameesh-agents-2", "harness": "deepseek"}],
-        decisions=decisions)
+        decisions=decisions, decision_history=decision_history)
 
 
 def idle(report):
@@ -140,6 +148,40 @@ class CorrectifDecisionTest(unittest.TestCase):
         self.assertEqual([row["lot"] for row in out["human_waits"]], [LOT])
         self.assertEqual(out["idle_agents_with_work"], [])
 
+    def test_une_decision_close_ne_tient_plus_la_declaration(self):
+        # B de relecture : la note de l'auteur nomme #244690 et déclare
+        # l'attente. Tant que la décision est ouverte, elle tient ; une fois
+        # la décision répondue (close), la même note ne doit plus masquer le
+        # correctif dû.
+        opened = report(decisions=[decision()], note=NOTE_9762)
+        self.assertEqual([row["lot"] for row in opened["human_waits"]], [LOT])
+        self.assertEqual(opened["idle_agents_with_work"], [])
+
+        out = report(decision_history=[closed_decision()], note=NOTE_9762)
+        self.assertEqual([row["lot"] for row in out["slow_waits"]], [LOT])
+        self.assertEqual(out["human_waits"], [])
+        self.assertEqual(idle(out)[AUTHOR]["fixes"], [LOT])
+
+    def test_une_decision_nommee_sans_etat_retrouve_reste_humaine(self):
+        # Choix de conception : une déclaration qui nomme une décision
+        # introuvable ne prouve aucune clôture. Elle reste une attente
+        # humaine (le doute ne réveille pas un agent pour rien), à la
+        # différence d'une décision retrouvée close.
+        out = report(note="attente de l'owner : décision #999999 due",
+                     decision_history=[closed_decision()])
+        self.assertEqual(out["slow_waits"], [])
+        self.assertEqual([row["lot"] for row in out["human_waits"]], [LOT])
+        self.assertEqual(out["idle_agents_with_work"], [])
+
+    def test_un_numero_de_lot_n_est_pas_une_decision_close(self):
+        # Un `#` nu peut nommer le lot lui-même : si un vieil identifiant de
+        # décision porte le même nombre, il ne doit pas lever la déclaration.
+        out = report(note="attente de l'owner pour le lot #%d" % LOT,
+                     decision_history=[closed_decision(ident=LOT)])
+        self.assertEqual(out["slow_waits"], [])
+        self.assertEqual([row["lot"] for row in out["human_waits"]], [LOT])
+        self.assertEqual(out["idle_agents_with_work"], [])
+
     def test_la_declaration_d_un_autre_agent_ne_suffit_pas(self):
         # « dont l'auteur a déclaré » : la note d'un pilote ne classe pas le
         # correctif de l'auteur en attente humaine.
@@ -196,6 +238,41 @@ class ReadDecisionWiringTest(PgTestCase):
         self.assertEqual([row["id"] for row in seen.get("decisions") or ()],
                          [view["id"]])
         self.assertEqual(seen["decisions"][0]["lot"], ident)
+
+    def test_read_transmet_les_decisions_closes_a_build(self):
+        # #9846 : une note d'auteur nomme une décision ; `read` doit lire
+        # son état actuel pour prouver qu'elle est close et rendre le
+        # correctif dû.
+        self.db.execute(
+            "INSERT INTO agent_registry (name, status, host, harness, responsible) "
+            "VALUES (%s, 'idle', 'ameesh-agents-2', 'deepseek', 'human:smichea')",
+            (AUTHOR,))
+        lot = work.add(self.db, title="lot #%d" % LOT, app="ameesh",
+                       assignee=AUTHOR, priority=3)
+        ident = int(lot["id"])
+        view = decisions.ask(
+            self.cfg, self.db, requester=AUTHOR,
+            question="Approuver la migration contractante ?",
+            options=["a=oui", "b=non"], lot=str(ident),
+            due_ts=time.time() + 2 * H)
+        work.note(self.db, ident, "attente de l'owner : décision #%d due"
+                  % view["id"], actor=AUTHOR)
+        decisions.withdraw(self.cfg, self.db, view["id"], requester=AUTHOR,
+                           why="relecture #9846")
+        seen = {}
+        real = debit.build
+
+        def spy(**kwargs):
+            seen.update(kwargs)
+            return real(**kwargs)
+
+        with mock.patch.object(debit, "build", side_effect=spy):
+            debit.read(self.db, cfg=self.cfg, canons=[], installed="1.21.0",
+                       jobs=False)
+        self.assertEqual(seen.get("decisions"), [])
+        self.assertEqual([row["id"] for row in seen.get("decision_history") or ()],
+                         [view["id"]])
+        self.assertEqual(seen["decision_history"][0]["state"], "withdrawn")
 
 
 if __name__ == "__main__":
