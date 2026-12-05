@@ -1314,7 +1314,7 @@ def vm_adapter_alerts(db, *, cfg, now):
                                descends=vm_adapter_descends(ancestry_repos(cfg)))
 
 
-def vm_checks_findings(attested) -> list[dict]:
+def vm_checks_findings(attested, rereads=()) -> list[dict]:
     """#9623: root VM controls left behind by the deployed commit.
 
     The staging sequence does not install `/opt/ameesh-vm-adapter`; it records
@@ -1326,10 +1326,22 @@ def vm_checks_findings(attested) -> list[dict]:
     those lots: they are not active, hence not done (canon §5), while host
     activation itself is not withheld (canon §3).  `absent` (adapter never
     installed) and a missing field (older launcher) raise nothing.
+
+    #9845: `rereads` (`staging.vm_checks_reread` data) are the reads made on
+    a host after a declared root gesture; a newer conclusive read of the same
+    commit replaces that host's verdict, so the alert clears without waiting
+    for the next staging run and keeps the hosts still behind.
     """
+    from . import vm_checks_reread
     newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
     data = newest.get('data') or {}
     controles = data.get('controles_vm')
+    if not isinstance(controles, dict) or controles.get('verdict') != 'retard':
+        return []
+    # A callable is read only here: no history read while nothing is stale.
+    controles = vm_checks_reread.overlay(
+        controles, data.get('sha'), vm_checks_reread.stamp(data.get('date')),
+        rereads() if callable(rereads) else rereads)
     if not isinstance(controles, dict) or controles.get('verdict') != 'retard':
         return []
     hotes = controles.get('hotes')
@@ -1368,7 +1380,9 @@ def vm_checks_findings(attested) -> list[dict]:
         texte += ('The lot list is incomplete (an uninstalled fix names no lot '
                   'or the history walk is bounded). ')
     texte += ('Operator with root on the host: replay the root installation '
-              'from the deployed commit, then check the health receipt. '
+              'from the deployed commit, check the health receipt, then run '
+              '`ameesh staging-vm-reread --reason <lot>` on that host '
+              '(read-only) to clear it before the next staging run. '
               'Staging host activation is not withheld (canon §3).')
     inactifs = [entree for entree in (controles.get('lots_inactifs') or ())
                 if isinstance(entree, dict) and entree.get('lot')]
@@ -1425,11 +1439,13 @@ def alerts(db, *, now: float, cfg=None) -> list[dict]:
         requests.extend(history)
     # #5558: the host's clones, not this module's path: the sealed venv's
     # site-packages is not a repository.
+    from . import vm_checks_reread
     descends = git_descends(ancestry_repos(cfg))
     return (findings(rows, now=now, attested=attested, descends=descends)
             + request_findings(requests, now=now, attested=attested,
                                sequences=rows, descends=descends)
-            + vm_checks_findings(attested))
+            + vm_checks_findings(
+                attested, lambda: vm_checks_reread.stored(db)))
 
 
 def main(argv=None) -> int:

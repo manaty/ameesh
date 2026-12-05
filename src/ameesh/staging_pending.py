@@ -198,7 +198,30 @@ def active_hosts(db=None) -> dict[str, dict]:
                                "ameesh_events:%s" % (data.get("sha") or "?"))
         except (TypeError, AttributeError):
             continue
+    _apply_rereads(out, db)
     return out
+
+
+def _apply_rereads(out: dict, db) -> None:
+    """#9845: the root controls re-read on a host after a declared gesture.
+
+    A newer conclusive read of the attested commit replaces the host's
+    verdict, so a lot whose fix the office has installed is active again
+    before the next staging run.  An unreadable history keeps the
+    attestation as it is (never cleared without a fresh read).
+    """
+    if db is None or not any(e.get("controles_vm") for e in out.values()):
+        return
+    from . import vm_checks_reread
+    try:
+        rereads = vm_checks_reread.stored(db)
+    except Exception:  # noqa: BLE001 — the attestation stays the proof
+        return
+    for entry in out.values():
+        if entry.get("controles_vm"):
+            entry["controles_vm"] = vm_checks_reread.overlay(
+                entry["controles_vm"], entry.get("sha"), entry.get("at"),
+                rereads)
 
 
 def regressions(project, candidate: str, active=None, *, unknown=None,

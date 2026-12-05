@@ -299,6 +299,9 @@
   ameesh show <agent>         detailed agent observability;
   ameesh staging-migrations --repo DIR --sha SHA --project P --file PATH
         read-only gate on the applicator's explicit pending SQL inventory;
+  ameesh staging-vm-reread --reason TEXT [--json]   after a declared root
+        gesture, re-read this host's /opt/ameesh-vm-adapter against its
+        attested staging commit (read-only); updates vm_checks_stale (#9845);
   ameesh standing register|list   standing approvals: register from a receipt,
         list with operations, cap and expiry (spec §8.3, #7631);
   ameesh turn current [--local] [--expect-turn ID] [--json]
@@ -456,6 +459,9 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "staging-migrations":
         from . import staging_migrations
         return staging_migrations.main(rest)
+    if command == "staging-vm-reread":
+        from . import vm_checks_reread
+        return vm_checks_reread.main(rest)
     if command == "gate" and rest[:1] == ["act"]:
         from . import credential_gate
         return credential_gate.client_main(rest[1:])
