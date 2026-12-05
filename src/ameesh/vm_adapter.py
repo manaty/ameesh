@@ -22,7 +22,7 @@ preceded by a durable intent (the request `result`). The OS is halted first
 Instance, shut down the OS [...] halt"); an in-guest poweroff leaves the VM
 `stopped in place` (use-standby-mode.mdx, still billed). Only that provider
 state observed after our halt intent, plus a muted SSH witness
-(`halted_argv`), proves the halt; the provider `poweroff` (archive) then runs
+(`halted_argv`, except fenced CI), proves the halt; the provider `poweroff` (archive) then runs
 only if the server GET lists it in `allowed_actions`. A running VM is never
 powered off, whatever SSH says; past `halt_deadline_s` the worker alerts.
 
@@ -491,7 +491,8 @@ def enrollment(value, *, local_host=None):
         standby = ('standby_enter_argv', 'standby_exit_argv')
         if not replica and any(key in target for key in standby):
             raise Refused('standby commands require replica: true')
-        commands = ('quiesce_argv', 'halt_argv', 'halted_argv')
+        commands = (() if kind == 'ci' and target.get('ci_transition')
+                    else ('quiesce_argv', 'halt_argv', 'halted_argv'))
         if kind == 'agent':
             commands = ('health_argv', 'reconcile_argv') + commands
         for key in commands + (standby if replica else ()):
@@ -1509,7 +1510,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
             if result in (HALT_INTENT, HALT_SENT):
                 since = q.result_since(request, result)
                 if since is not None and now - since > policy['halt_deadline_s']:
-                    # The full proof (provider state AND muted witness) is
+                    # The full proof (provider state and, for agents, muted witness) is
                     # still missing: no poweroff, never lost; host_release
                     # names the host. A later complete proof stays valid.
                     q.finish(request, 'pending', HALT_LATE)
@@ -1654,7 +1655,8 @@ def halted(q, request, target, policy, provider, state, probe):
 
     `request` is current (same generation/epoch as the control), so a
     `stopped in place` seen here comes after our own halt intent. Proof =
-    that state AND a muted operator SSH witness; then the archive intent is
+    that state AND a muted operator SSH witness (except fenced CI, which uses
+    the provider state alone); then the archive intent is
     committed, and the provider poweroff runs on the next tick only if the
     server GET still allows it. Running is never powered off."""
     result = request['result']
@@ -1668,7 +1670,8 @@ def halted(q, request, target, policy, provider, state, probe):
         # Provider acceptance is not completion. Next tick must see stopped.
         q.finish(request, 'pending', POWEROFF_SENT)
         return 'archiving'
-    if not probe(target['halted_argv'], policy['io_timeout_s']):
+    fenced_ci = target.get('kind') == 'ci' and target.get('ci_transition')
+    if not fenced_ci and not probe(target['halted_argv'], policy['io_timeout_s']):
         return 'halt deadline passed' if result == HALT_LATE else 'halt witness pending'
     if 'poweroff' not in provider.allowed(target):
         if result != ARCHIVE_REFUSED:
