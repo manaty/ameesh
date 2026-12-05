@@ -28,10 +28,13 @@ CREATE TABLE ci_vm_loss_inspection (
     timeout_s integer NOT NULL CHECK (timeout_s > 0),
     deadline_at timestamptz,
     next_scan_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    scans integer NOT NULL DEFAULT 0 CHECK (scans >= 0)
+    scans integer NOT NULL DEFAULT 0 CHECK (scans >= 0),
+    resume_pending boolean NOT NULL DEFAULT true
 );
 CREATE INDEX ci_vm_loss_inspection_due ON ci_vm_loss_inspection (next_scan_at)
     WHERE state = 'open';
+CREATE INDEX ci_vm_resume_debt ON ci_vm_loss_inspection (host, epoch)
+    WHERE resume_pending;
 
 -- Persist each observed loss across adapter restarts. Delivery and attribution
 -- to a lot require the separate CI consumer and its run observation.

@@ -5,6 +5,18 @@ from ameesh.storage.postgres.vm_adapter import Queue
 
 
 class TransitionLeaseTest(PgTestCase):
+    def test_confirmed_resume_closes_inspection_when_halt_was_never_sent(self):
+        q = Queue(self.db)
+        epoch = q.ci_transition_acquire('ci-abort', 60)
+        self.assertTrue(q.ci_transition_authorize('ci-abort', epoch, 'example/project', [{'job_id': 8}], 7200))
+        self.assertTrue(q.ci_transition_phase('ci-abort', epoch, 'halt_authorized', 'resuming'))
+        self.assertFalse(q.ci_transition_phase('ci-other', epoch, 'resuming', 'idle'))
+        self.assertTrue(q.ci_transition_phase('ci-abort', epoch, 'resuming', 'idle'))
+        rows = self.db.query('SELECT state FROM ci_vm_loss_inspection WHERE epoch=%s', (epoch,))
+        self.assertEqual(rows[0]['state'], 'closed')
+        self.assertEqual(q.ci_resume_debts('ci-abort'), [])
+        self.assertTrue(q.ci_transition_release('ci-abort', epoch))
+
     def test_failed_obligation_insert_rolls_back_halt_authorization(self):
         q = Queue(self.db)
         epoch = q.ci_transition_acquire('ci-rollback', 60)
@@ -61,6 +73,7 @@ class TransitionLeaseTest(PgTestCase):
         self.assertFalse(q.ci_transition_authorize('ci-1', epoch, 'example/project', [], 8100))
         self.assertTrue(q.ci_transition_phase('ci-1', epoch, 'halt_authorized', 'halted'))
         self.assertTrue(q.ci_transition_release('ci-1', epoch))
+        self.assertEqual([row['epoch'] for row in q.ci_resume_debts('ci-1')], [epoch])
 
     def test_expired_slot_requires_reconciliation_and_fences_old_epoch(self):
         q = Queue(self.db)

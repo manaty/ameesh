@@ -102,6 +102,21 @@ class Queue:
         if (not isinstance(host, str) or not host or type(epoch) is not int
                 or epoch < 1 or (expected, target) not in allowed):
             raise ValueError('invalid CI transition phase change')
+        if (expected, target) == ('resuming', 'idle'):
+            with self.db.transaction() as tx:
+                rows = tx.query(
+                    "UPDATE ci_vm_transition_lease SET phase='idle',updated_at=clock_timestamp() "
+                    "WHERE singleton AND host=%s AND epoch=%s AND phase='resuming' RETURNING epoch",
+                    (host, epoch))
+                if rows:
+                    # The remote resume fenced this epoch. If halt was never
+                    # sent, no post-halt inspection can remain outstanding.
+                    tx.execute("UPDATE ci_vm_loss_inspection SET state='closed' "
+                               "WHERE epoch=%s AND host=%s AND state='open' "
+                               "AND halt_started_at IS NULL", (epoch, host))
+                    tx.execute("UPDATE ci_vm_loss_inspection SET resume_pending=false "
+                               "WHERE epoch=%s AND host=%s", (epoch, host))
+                return bool(rows)
         return bool(self.db.query(
             "UPDATE ci_vm_transition_lease SET phase=%s,updated_at=clock_timestamp() "
             "WHERE singleton AND host=%s AND epoch=%s AND phase=%s RETURNING epoch",
@@ -150,6 +165,12 @@ class Queue:
             "SELECT epoch,host,repo,candidates,state,scans,authorized_at,deadline_at "
             "FROM ci_vm_loss_inspection WHERE state='open' AND halt_started_at IS NOT NULL "
             "AND next_scan_at<=clock_timestamp() ORDER BY next_scan_at,epoch")
+
+    def ci_resume_debts(self, host):
+        """List fences that still need remote recovery after a VM return."""
+        return self.db.query(
+            "SELECT epoch FROM ci_vm_loss_inspection WHERE host=%s AND resume_pending "
+            "ORDER BY epoch", (host,))
 
     def ci_inspection_complete_scan(self, epoch, scans, state):
         """CAS one observation so concurrent workers cannot skip the backoff."""
