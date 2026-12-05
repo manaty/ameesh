@@ -37,6 +37,15 @@ def radar(**projects):
     return {"projects": base}
 
 
+def fixtures(cfg):
+    """La config d'un banc sur un `Config` réel : l'hôte désigné par
+    `github.host` est celui du processus. `Watcher.repos()` rend [] quand les
+    deux diffèrent (`role_run.host_authorized`) : figée à `ameesh-agents-2`,
+    la fixture faisait rougir ces tests sur l'hôte du composeur (#9819,
+    paquet h-20261205-03)."""
+    return dataclasses.replace(cfg, github=github(host=cfg.host), radar=radar())
+
+
 def _empty_cfg(**extra):
     import types
     fields = dict(host="ameesh-agents-2", canon=None, canon_ref="",
@@ -120,7 +129,7 @@ class CompanionLotTest(PgTestCase):
 
     def setUp(self):
         super().setUp()
-        self.cfg = dataclasses.replace(self.cfg, github=github(), radar=radar())
+        self.cfg = fixtures(self.cfg)
         self.register("deepseek2", "deepseek", cwd=self.tmp)
         item = work.add(self.db, title="manaty-its sigterm", app="nexlink",
                         assignee="deepseek2", branch="agent/deepseek2-9808-sigterm",
@@ -160,7 +169,7 @@ class CompanionRunTest(PgTestCase):
 
     def setUp(self):
         super().setUp()
-        self.cfg = dataclasses.replace(self.cfg, github=github(), radar=radar())
+        self.cfg = fixtures(self.cfg)
         self.register("deepseek2", "deepseek", cwd=self.tmp)
         # #9819 (revue cx2) : la page bornée perdait un lot gelé au-delà de
         # 500. Le lot du cas réel est créé après ces 500 lots ouverts.
