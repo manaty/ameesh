@@ -5909,7 +5909,45 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
                 return ""
             return actor
 
+        # A previous designation may have proved a short citation while the
+        # removed object was still in its clone. Preserve that proof only if
+        # its citing commit is still in this lot's range and the earlier
+        # frozen head is an ancestor of the current head.
+        from . import review_designation_activation as activation
+        previous: list[tuple[str, str, str, int]] = []
+        frozen_heads = {int(row.get("id") or 0): str(row.get("sha") or "").lower()
+                        for row in freezes}
+        marks = activation._marks(db, lot)
+        if marks is None:
+            raise review_provenance.ProvenanceError(
+                "the previous review designations cannot be read")
+        for _event, kind, mark, _at in marks:
+            check()
+            if kind != "designation":
+                continue
+            old = mark.get("freeze") or {}
+            try:
+                old_id = int(old.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            old_sha = str(old.get("sha") or "").strip().lower()
+            if not old_id or (current_id and old_id >= current_id):
+                continue
+            if (not old_sha or frozen_heads.get(old_id) != old_sha
+                    or _is_ancestor(repo, old_sha, head_sha) is not True):
+                continue
+            why = str(mark.get("why") or "")
+            for group in re.findall(r"\(rewritten correction: ([^)]*)\)", why):
+                for entry in group.split(", "):
+                    match = re.fullmatch(
+                        r"([^\s,]+) ([0-9a-f]{12}) cited by ([0-9a-f]{12})",
+                        entry, re.IGNORECASE)
+                    if match:
+                        previous.append((match[1], match[2].lower(),
+                                         match[3].lower(), old_id))
+        carried: dict[str, dict] = {}
         cited: dict[str, str] = {}
+        previously_proven: set[tuple[str, str]] = set()
         for record in str(text).split("\x1e"):
             fields = record.strip("\n").split("\x1f", 5)
             if len(fields) != 6:
@@ -5926,17 +5964,32 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
             # une lecture locale non concluante garde l'abrégé (B2).
             tokens = _cited_tokens(body, own_repository, repo=repo,
                                    timeout=remaining())
-            if not tokens:
-                continue
             check()
             actors = {identity_actor(c_email, c_stamp, registered=False),
                       identity_actor(a_email, a_stamp, registered=True)}
             if author not in {actor.casefold() for actor in actors if actor}:
                 continue
+            candidate_tokens = {token.lower() for token in tokens}
+            candidate_tokens.update(m.group("short").lower()
+                                    for m in _CITED_COMMIT.finditer(body)
+                                    if m.group("short"))
+            matched = set()
+            for name, old_fix, old_citing, old_id in previous:
+                if (citing.lower().startswith(old_citing)
+                        and any(old_fix.startswith(token) or token.startswith(old_fix)
+                                for token in candidate_tokens)
+                        and name.casefold() != author):
+                    matched.update(token for token in candidate_tokens
+                                   if old_fix.startswith(token) or token.startswith(old_fix))
+                    carried[name.casefold()] = {
+                        "name": name, "family": "", "families": [],
+                        "rewritten": old_fix, "cited": citing, "freeze": old_id}
             for token in tokens:
                 cited.setdefault(token.lower(), citing)
+                if token.lower() in matched:
+                    previously_proven.add((token.lower(), citing))
         if not cited:
-            return {}
+            return carried
         check()
         non_commits: set[str] = set()
         ambiguous: set[str] = set()
@@ -5988,6 +6041,8 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
                 # (`prefetch_prior_freezes`). Un objet encore absent reste un
                 # doute tracé, sans fetch sous les verrous du gel.
                 if not fetch:
+                    if (token, citing) in previously_proven:
+                        continue  # la désignation antérieure atteste cet objet absent
                     cite_doubt(token, citing, reason="not-prefetched")
                     continue
                 resolved = _forge_commit(repo, token, timeout=remaining())
@@ -6073,6 +6128,8 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
                 elif proven_out is not None:
                     proven_out.setdefault(actor.casefold(), set()).add(full)
                 found.setdefault(actor.casefold(), row)
+        for key, row in carried.items():
+            found.setdefault(key, row)
         check()
         return found
 
