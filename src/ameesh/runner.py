@@ -53,6 +53,7 @@ import json
 import math
 import os
 import queue
+import re
 import select
 import shutil
 import signal
@@ -16649,6 +16650,25 @@ class Runner:
             self._pod_lease = None
 
     # -- canon sync (spec §4.4) --------------------------------------------
+    def _canon_incomplete(self, ident: str, why: str | None) -> None:
+        """#9816 (manaty/ameesh#7113) : une passe incomplète du canon `ident`
+        est journalisée une fois par raison, pas à chaque passe (30 s) ; la
+        reprise (`why` None) réarme le journal. Une porte qui reste fermée
+        alors que l'exécuteur vit est l'affaire de `notify` (host_gate_closed,
+        #9660), pas de ce journal."""
+        seen = getattr(self, "_canon_incomplete_seen", None)
+        if seen is None:
+            seen = self._canon_incomplete_seen = {}
+        if why is None:
+            seen.pop(ident, None)
+            return
+        # l'âge d'un résultat trop ancien change à chaque passe, pas la raison
+        key = re.sub(r"age [0-9.]+s", "age", why)
+        if seen.get(ident) == key:
+            return
+        seen[ident] = key
+        log_async("host gate: canon sync incomplete: %s" % why)
+
     @migrations.writer_tick(on_admission_error=_background_admission_error)
     def canon_sync_once(self) -> bool:
         """Un `canon sync` de l'hôte ; ne lève jamais, ne tue jamais un tour.
@@ -16756,8 +16776,8 @@ class Runner:
                     interval = getattr(self, "canon_sync_interval", 0.0)
                     report = (canon_sync.periodic_sync(
                         db, canon, self.host, interval,
-                        on_incomplete=lambda why: log_async(
-                            "host gate: canon sync incomplete: %s" % why),
+                        on_incomplete=functools.partial(
+                            Runner._canon_incomplete, self, getattr(canon, "id", "")),
                         # #5493: a runner without a gate yet may take over
                         # a completed sync of another signature
                         unsettled=not getattr(self, "_gate_settled", None)
@@ -16767,6 +16787,7 @@ class Runner:
                         # Another executor is syncing, or this snapshot differs
                         # from its completed one: do not open the host gate.
                         continue
+                    Runner._canon_incomplete(self, getattr(canon, "id", ""), None)
                     actually_synced |= not getattr(report, "shared", False)
                     synced.append(canon)
                     status = getattr(report, "status", None)

@@ -1811,17 +1811,32 @@ def _same(row: dict, values: dict) -> bool:
     return True
 
 
+#: #9816 (manaty/ameesh#7113): loader findings that observe the host's
+#: checkout rather than the canon read. Their text carries the checkout HEAD,
+#: local paths or a transient fetch error, and none of them changes what a
+#: sync applies: an absent member is already missing from `sources`, and
+#: only the pinned commits are read. Signing them made two reads of the same
+#: snapshot differ (a fast-forward of the checkout changed the signature) and
+#: left the host gate reporting a mismatch while `canon check` was green.
+_HOST_OBSERVATIONS = frozenset({
+    "canon-local-divergence", "canon-worktree-dirty", "canon-fetch-failed",
+    "member-absent",
+})
+
+
 def _sync_signature_payload(db: Db, canon: Canon) -> dict:
     """#3963/#5854: immutable inputs signed for a snapshot.
 
     Sources, configured trust and loader findings only: two executors of the
     same snapshot share them; a `catch_up` that rereads a newer commit
-    changes them, and so must the published completion (see `periodic_sync`)."""
+    changes them, and so must the published completion (see `periodic_sync`).
+    #9816: host observations (`_HOST_OBSERVATIONS`) are not signed."""
     return {
         "sources": [(s.member, s.commit, s.mode) for s in canon.sources],
         "trusted_ref": configured_ref(db, canon),
         "id": canon.id, "default": canon.is_default,
-        "findings": [str(f) for f in canon.load_findings],
+        "findings": [str(f) for f in canon.load_findings
+                     if getattr(f, "code", None) not in _HOST_OBSERVATIONS],
     }
 
 
