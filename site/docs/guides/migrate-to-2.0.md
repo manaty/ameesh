@@ -69,19 +69,57 @@ identical table is not republished.
 
 ## Step 4 (optional): human effort
 
-Human effort is opt-in and private. A database administrator applies the role
-contract once, then each person enrolls their own login:
+Human effort is opt-in and private. The detail lives behind a SQL boundary
+applied by the bureau as a PostgreSQL **superuser** (PostgreSQL 16 or later),
+with the mesh schema and migration `0644` in place. This is not a
+`droits_roles` replay; run the script with `psql`:
 
 ```sh
-python -m ameesh.droits_roles --sql-dir deploy/sql --only role-human-effort.sql
-ameesh effort enroll --login alice --person human:alice   # prints only the SCRAM verifier
-ameesh effort collect                                     # recompute from traces
-ameesh effort profile                                     # your own profile
+# 1. the boundary, once
+PGOPTIONS='-c search_path=<mesh schema>' psql <admin DSN> -X \
+  -v ON_ERROR_STOP=1 -f deploy/sql/role-human-effort.sql
 ```
 
-The detail is kept for twelve rolling months, then aggregated without the name;
-`ameesh effort purge` applies the retention. A person's profile is readable by
-that person and by the responsible human of the project it is restricted to.
+Then enroll each person. `enroll` alone does not create the database role: the
+human produces the secret and its SCRAM verifier, the bureau creates the role.
+
+```sh
+# 2. the human, on their own machine, outside any agent session
+ameesh effort enroll --login alice --person human:alice
+#    secret written to ~/.config/ameesh/human-effort.pgpass (0600);
+#    prints only: -v login=alice -v person=human:alice -v verifier='SCRAM-SHA-256$…'
+
+# 3. the bureau: create the LOGIN role with the verifier, turn collection on
+PGOPTIONS='-c search_path=<mesh schema>' psql <admin DSN> -X \
+  -v ON_ERROR_STOP=1 -v login=alice -v person=human:alice \
+  -v verifier='SCRAM-SHA-256$…' -v collection=on \
+  -f deploy/sql/role-human-effort.sql
+```
+
+Collection also needs the host setting `human_effort_collection`
+(`AMEESH_HUMAN_EFFORT_COLLECTION`) set to `true` in the deployed configuration
+of the collecting host: the database switch and the host switch are both
+required and both off by default. The script is transactional and idempotent;
+re-run it, or at least its final audit `_contrat-human-effort.sql`, after every
+migration that touches these objects.
+
+The person then sets `human_effort_dsn` (`AMEESH_HUMAN_EFFORT_DSN`) to the DSN
+printed by `enroll` — their own login and passfile, never the mesh DSN — and
+reads their profile:
+
+```sh
+ameesh effort collect      # or the hourly pass, once both switches are on
+ameesh effort profile      # your own profile
+```
+
+The profile function takes the caller from `session_user` and also requires
+the SCRAM proof (`system_user`, PostgreSQL 16+), so a `trust`/`peer`/`ident`
+rule or a relay cannot lend the identity. A project's responsible human must
+name the project (`--project`) to read another person's effort on it; anyone
+else is refused. The detail is kept twelve rolling months; `ameesh effort purge`
+applies the retention. `-v project=<project> -v responsible=human:<id>`
+on the boundary script records a project's responsible, and `-v
+unenroll=alice` removes an enrollment.
 
 **Rollback:** stop collecting; the table can be dropped with its role contract
 without touching the rest of ameesh. No other feature reads it.

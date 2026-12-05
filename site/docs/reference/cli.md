@@ -916,11 +916,17 @@ known, otherwise reported unbounded. `profile` shows your own profile; another
 person's profile is readable only by the responsible human of the project it is
 restricted to, and there is no ranking command. The detail is kept for twelve
 rolling months, then aggregated without the name (team × type) and erased;
-`purge` applies that retention. `enroll` draws the person's database secret
-into a `0600` passfile and prints only its SCRAM verifier for the database
-administrator, who applies `deploy/sql/role-human-effort.sql`; the table has an
-owner role and its reads go through a `SECURITY DEFINER` function that checks
-the human caller. See
+`purge` applies that retention.
+
+`enroll` draws the person's database secret into a `0600` passfile and prints
+only its SCRAM verifier; the bureau, as a PostgreSQL superuser, runs
+`deploy/sql/role-human-effort.sql` with `-v login=… -v person=… -v
+verifier=…` to create the LOGIN role (it is not a `droits_roles` replay), and
+`-v collection=on` to switch collection on. The host setting
+`human_effort_collection` is also required. `profile` reads through the
+personal `human_effort_dsn` (`AMEESH_HUMAN_EFFORT_DSN`), never the mesh DSN;
+the table has an owner role and its reads go through a `SECURITY DEFINER`
+function that checks the human caller (SCRAM proof, PostgreSQL 16+). See
 [Project management](../guides/project-management.md#4-human-effort-without-a-timesheet).
 
 ## Decisions: `ameesh decide`

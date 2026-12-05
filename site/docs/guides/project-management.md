@@ -109,27 +109,87 @@ effort is bounded by it; otherwise it is reported as unbounded.
 ameesh effort collect [--days N]          # recompute from the traces
 ameesh effort profile [--person human:ID] [--project P] [--json]
 ameesh effort purge                        # aggregate, then erase, after 12 months
+ameesh effort enroll --login LOGIN --person human:ID [--passfile FILE]
 ```
 
-`profile` shows your own profile; another person's profile is readable only by
-the responsible human of the project it is restricted to. There is no ranking
-command, by design.
+### Set up the SQL boundary (bureau, once)
 
-The detail is kept for twelve rolling months, then aggregated without the name
-(team × type) and the detail is erased. `purge` applies that retention.
+The detail is protected by `deploy/sql/role-human-effort.sql` (#9801). It is
+not a `droits_roles` replay: the bureau applies it directly with `psql`, as a
+PostgreSQL **superuser** (PostgreSQL 16 or later), with the mesh schema and
+migration `0644` in place:
 
-`enroll` prepares the personal database role behind this data (#9801): it
-draws the person's database secret into a `0600` passfile and prints only its
-SCRAM verifier, for the database administrator, who applies the role contract:
+```sh
+PGOPTIONS='-c search_path=<mesh schema>' psql <admin DSN> -X \
+  -v ON_ERROR_STOP=1 -f deploy/sql/role-human-effort.sql
+```
+
+The script is transactional and idempotent. It gives the six `human_effort*`
+tables to a dedicated NOLOGIN owner, grants the runtime role only the collect,
+purge and anonymous aggregate functions, and ends with the audit
+`_contrat-human-effort.sql`. Re-run it, or at least the audit, after every
+migration that touches these objects.
+
+Collection stays off until **both** switches are on: the database switch
+(`-v collection=on` on any run of the script) and the host setting
+`human_effort_collection` (`AMEESH_HUMAN_EFFORT_COLLECTION`), which must be
+`true` in the deployed configuration of the collecting host. The profile
+reports their state in `collection.enabled`.
+
+### Enroll a person
+
+The human runs, on their own machine and outside any agent session:
 
 ```sh
 ameesh effort enroll --login alice --person human:alice
-python -m ameesh.droits_roles --sql-dir deploy/sql --only role-human-effort.sql
 ```
 
-The `human_effort` table has an owner role, reads go through a
-`SECURITY DEFINER` function, and the function checks the identity of the human
-caller. An executor connection cannot read another person's effort.
+It draws a secret into `~/.config/ameesh/human-effort.pgpass` (mode 0600,
+never overwritten) and prints only the SCRAM-SHA-256 verifier to hand to the
+database administrator, in the form the boundary script expects:
+
+```text
+-v login=alice -v person=human:alice -v verifier='SCRAM-SHA-256$4096:…'
+```
+
+The bureau then re-runs the boundary script with that line:
+
+```sh
+PGOPTIONS='-c search_path=<mesh schema>' psql <admin DSN> -X \
+  -v ON_ERROR_STOP=1 -v login=alice -v person=human:alice \
+  -v verifier='SCRAM-SHA-256$4096:…' \
+  -f deploy/sql/role-human-effort.sql
+```
+
+The script creates the LOGIN role, a member of the readers group only, and
+records the mapping to `human:<id>`. A clear-text password is refused, as is
+adopting a role that is not enrolled for that person; `-v unenroll=alice`
+removes the access. The bureau never sees the secret, so neither it nor an
+agent can use the login.
+
+### Read a profile through the person's own login
+
+`ameesh effort profile` never uses the mesh DSN. It connects with the personal
+`human_effort_dsn` (`AMEESH_HUMAN_EFFORT_DSN`) printed by `enroll` — the
+login plus its passfile:
+
+```text
+host=… port=… dbname=… user=alice passfile=/home/alice/.config/ameesh/human-effort.pgpass
+```
+
+The database takes the caller from `session_user` and also requires
+`system_user = 'scram-sha-256:' || session_user` (PostgreSQL 16+), so a
+`trust`/`peer`/`ident` rule or a relay cannot lend the identity without the
+secret; never give the secret to a pooler or a tunnel. The person sees their
+whole profile; the responsible human of a project sees another person's
+effort **on that project only**, and must name it with `--project`; anyone
+else is refused before any read. The responsible is copied into
+`human_effort_responsibles` from the canon Application card with
+`-v project=<project> -v responsible=human:<id>`. There is no ranking command,
+by design.
+
+The detail is kept for twelve rolling months, then aggregated without the name
+(team × type) and the detail is erased. `purge` applies that retention.
 
 ## 5. Calendars and forecasts by milestone
 
