@@ -162,9 +162,15 @@ class DemarrageTest(_Demarrage):
         self.assertNotIn(second["id"], self.taken())
 
 
+#: #9838 : identité Git explicite ; le guest de prévalidation n'en a aucune
+#: (ni ~/.gitconfig ni email déductible), le `commit` des bancs y échouait.
+ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+           GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+
 def _git(repo, *args):
     proc = subprocess.run(["git", "-C", repo, *args], capture_output=True,
-                          text=True, check=True)
+                          text=True, check=True, env=ENV)
     return proc.stdout.strip()
 
 

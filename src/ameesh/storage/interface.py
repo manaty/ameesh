@@ -5486,7 +5486,12 @@ class Decisions(Domain):
         raise NotImplementedError
 
     def validation_due(self, *, now: float):
-        """All due, pending, not-yet-escalated validations; no queue truncation."""
+        """All due, pending validations with a following step; no queue truncation.
+
+        #9833: a route is due at each step's own deadline, so a row can be
+        escalated more than once; legacy one-step snapshots keep their single
+        escalation.
+        """
         raise NotImplementedError
 
     def validation_lock(self, decision_id: int):
@@ -5494,13 +5499,41 @@ class Decisions(Domain):
         raise NotImplementedError
 
     def validation_escalate(self, decision_id: int, *, recipient: str,
-                            decision: dict, body: str, now: float):
-        """Update a locked, pending decision and record its single escalation."""
+                            decision: dict, body: str, now: float,
+                            routing_update: dict | None = None):
+        """Update a locked, pending decision and record its next step.
+
+        #9833: ``routing_update`` carries ``step``/``total``/``solicited`` and
+        the new recipient; without it the historical single escalation is
+        kept.
+        """
         raise NotImplementedError
 
     def validation_event(self, decision_id: int, *, person: str, kind: str,
-                         now: float, facts: dict, event_key: str):
-        """Append idempotent private facts; never a work note or thread entry."""
+                         now: float, facts: dict, event_key: str) -> bool:
+        """Append idempotent private facts; never a work note or thread entry.
+
+        Returns True when this call inserted the row, False when an identical
+        event key already existed (a concurrent host or a retried pass).
+        """
+        raise NotImplementedError
+
+    def validation_external_pending(self) -> list[dict]:
+        """#9833: pending decisions carrying an external evidence predicate."""
+        raise NotImplementedError
+
+    def validation_external_contradictions(self) -> list[dict]:
+        """#9833: human-closed decisions whose configured external option
+        differs from the recorded answer and that have no typed follow-up yet.
+
+        Watched without an end date; the sweep bounds the provider cost with a
+        daily probe."""
+        raise NotImplementedError
+
+    def validation_last_event_at(self, decision_id: int, *, kind: str) -> float | None:
+        """#9833: epoch of the latest private audit row of ``kind``, if any.
+
+        Used to keep the late-proof probe to one GitHub read per day."""
         raise NotImplementedError
 
     def validation_history(self, *, person: str):

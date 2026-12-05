@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#5925: operator adapter journal, fenced by native lifecycle generations."""
+import math
 from .hosts import Hosts
 from .host_lifecycle import HostLifecycle
 
@@ -32,6 +33,263 @@ class Queue:
         return self.db.query(
             'SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok',
             ('vm-adapter:' + host,))[0]['ok']
+
+    def ci_transition_acquire(self, host, ttl_s, proof_after=None):
+        """Claim the shared CI transition slot, returning its fencing epoch.
+
+        An expired slot is deliberately not stolen. Its previous VM must be
+        reconciled first: expiry does not cancel an in-flight remote command.
+        The caller commits this claim before any remote side effect.
+        """
+        if (not isinstance(host, str) or not host or type(ttl_s) is not int or ttl_s < 1
+                or (proof_after is not None and (isinstance(proof_after, bool)
+                    or not isinstance(proof_after, (int, float)) or not math.isfinite(proof_after)
+                    or proof_after <= 0))):
+            raise ValueError('invalid CI transition lease')
+        # Return intent takes the same host gate before touching the slot.
+        # This also orders a return that arrives just before acquisition,
+        # when the slot does not yet name this host.
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            control = tx.query(
+                "SELECT mode,claims_open,return_requested_at,ci_resume_epoch FROM host_lifecycle WHERE host=%s", (host,))
+            if control and (control[0]['claims_open'] or control[0]['mode'] != 'draining'
+                            or control[0]['return_requested_at'] is not None
+                            or control[0]['ci_resume_epoch'] is not None):
+                return None
+            rows = tx.query(
+                "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,"
+                "expires_at=clock_timestamp()+make_interval(secs=>%s),"
+                "phase='draining',proof_after=to_timestamp(%s),return_requested=false,updated_at=clock_timestamp() "
+                "WHERE singleton AND host IS NULL AND phase='idle' RETURNING epoch", (host, ttl_s, proof_after))
+            return rows[0]['epoch'] if rows else None
+
+    def ci_transition_renew(self, host, epoch, ttl_s):
+        """Renew only the still-current, unexpired epoch."""
+        if (not isinstance(host, str) or not host or type(epoch) is not int
+                or epoch < 1 or type(ttl_s) is not int or ttl_s < 1):
+            raise ValueError('invalid CI transition lease')
+        return bool(self.db.query(
+            "UPDATE ci_vm_transition_lease SET "
+            "expires_at=clock_timestamp()+make_interval(secs=>%s) "
+            "WHERE singleton AND host=%s AND epoch=%s "
+            "AND expires_at>clock_timestamp() RETURNING epoch",
+            (ttl_s, host, epoch)))
+
+    def ci_transition_release(self, host, epoch):
+        """Release after the caller has proved halt or completed resume.
+
+        Release of an expired epoch is allowed only after that same proof;
+        callers must not equate expiration with remote completion.
+        """
+        if not isinstance(host, str) or not host or type(epoch) is not int or epoch < 1:
+            raise ValueError('invalid CI transition lease')
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            slot = tx.query("SELECT phase,return_requested FROM ci_vm_transition_lease "
+                            "WHERE singleton AND host=%s AND epoch=%s FOR UPDATE", (host, epoch))
+            if not slot or slot[0]['phase'] not in ('idle', 'halted') or (
+                    slot[0]['phase'] == 'halted' and slot[0]['return_requested']):
+                return False
+            if slot[0]['phase'] == 'halted':
+                rows = tx.query(
+                    "INSERT INTO host_lifecycle(host,mode,actor,claims_open,ci_resume_epoch) "
+                    "VALUES (%s,'lost','vm-adapter',false,%s) ON CONFLICT(host) DO UPDATE "
+                    "SET ci_resume_epoch=excluded.ci_resume_epoch "
+                    "WHERE host_lifecycle.ci_resume_epoch IS NULL RETURNING host", (host, epoch))
+                if not rows:
+                    return False
+            tx.execute("UPDATE ci_vm_transition_lease SET host=NULL,expires_at=NULL,phase='idle',proof_after=NULL,"
+                       "return_requested=false,updated_at=clock_timestamp() WHERE singleton")
+            return True
+
+    def ci_transition_current(self):
+        """Read the slot, including expired holders needing reconciliation."""
+        return self.db.query(
+            "SELECT host,epoch,phase,resume_epoch,return_requested,updated_at,expires_at,"
+            "extract(epoch from proof_after)::float8 AS proof_after,"
+            "expires_at>clock_timestamp() AS valid "
+            "FROM ci_vm_transition_lease WHERE singleton")[0]
+
+    def ci_transition_phase(self, host, epoch, expected, target):
+        """CAS a legal phase; the caller commits before any remote effect."""
+        allowed = {('draining', 'resuming'),
+                   ('halt_authorized', 'halted'), ('halt_authorized', 'resuming'),
+                   ('halted', 'resuming'),
+                   ('resuming', 'idle')}
+        if (not isinstance(host, str) or not host or type(epoch) is not int
+                or epoch < 1 or (expected, target) not in allowed):
+            raise ValueError('invalid CI transition phase change')
+        if (expected, target) == ('resuming', 'idle'):
+            with self.db.transaction() as tx:
+                rows = tx.query(
+                    "UPDATE ci_vm_transition_lease SET phase='idle',updated_at=clock_timestamp() "
+                    "WHERE singleton AND host=%s AND epoch=%s AND phase='resuming' RETURNING epoch",
+                    (host, epoch))
+                if rows:
+                    # The remote resume fenced this epoch. If halt was never
+                    # sent, no post-halt inspection can remain outstanding.
+                    tx.execute("UPDATE ci_vm_loss_inspection SET state='closed' "
+                               "WHERE epoch=%s AND host=%s AND state='open' "
+                               "AND halt_started_at IS NULL", (epoch, host))
+                return bool(rows)
+        return bool(self.db.query(
+            "UPDATE ci_vm_transition_lease SET phase=%s,updated_at=clock_timestamp() "
+            "WHERE singleton AND host=%s AND epoch=%s AND phase=%s RETURNING epoch",
+            (target, host, epoch, expected)))
+
+    def ci_transition_authorize(self, host, epoch, repo, candidates, timeout_s, *, validate=None):
+        """Commit the halt CAS and its durable inspection obligation together."""
+        import json
+        import re
+        if (not isinstance(host, str) or not host or type(epoch) is not int or epoch < 1
+                or not isinstance(repo, str)
+                or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
+                or not isinstance(candidates, list)
+                or type(timeout_s) is not int or timeout_s < 1):
+            raise ValueError('invalid CI inspection obligation')
+        # Candidate evidence is frozen as JSON; the inspection reader validates
+        # its individual records again before accepting a terminal result.
+        try:
+            evidence = json.dumps(candidates, allow_nan=False, separators=(',', ':'))
+        except (TypeError, ValueError):
+            raise ValueError('invalid CI inspection evidence') from None
+        with self.db.transaction() as tx:
+            # Reservation inserts take this row lock in their trigger. Check
+            # the pre-read journal only after acquiring the same lock.
+            tx.query('SELECT singleton FROM ci_vm_transition_lease WHERE singleton FOR UPDATE')
+            if validate is not None and not validate(tx):
+                return False
+            rows = tx.query(
+                "UPDATE ci_vm_transition_lease SET phase='halt_authorized',updated_at=clock_timestamp() "
+                "WHERE singleton AND host=%s AND epoch=%s AND phase='draining' "
+                "AND NOT return_requested AND expires_at>clock_timestamp() RETURNING epoch",
+                (host, epoch))
+            if not rows:
+                return False
+            tx.execute(
+                "INSERT INTO ci_vm_loss_inspection(epoch,host,repo,candidates,state,timeout_s) "
+                "VALUES (%s,%s,%s,%s::jsonb,%s,%s)",
+                (epoch, host, repo, evidence, 'open' if candidates else 'closed', timeout_s))
+        return True
+
+    def ci_inspection_halt_started(self, host, epoch):
+        """Record halt intent and set the deadline once before sending it."""
+        return bool(self.db.query(
+            "UPDATE ci_vm_loss_inspection SET halt_started_at=coalesce(halt_started_at,clock_timestamp()), "
+            "deadline_at=coalesce(deadline_at,clock_timestamp()+make_interval(secs=>timeout_s)) "
+            "WHERE host=%s AND epoch=%s RETURNING epoch",
+            (host, epoch)))
+
+    def ci_inspection_due(self):
+        return self.db.query(
+            "SELECT epoch,host,repo,candidates,state,scans,authorized_at,deadline_at "
+            "FROM ci_vm_loss_inspection WHERE state='open' AND halt_started_at IS NOT NULL "
+            "AND next_scan_at<=clock_timestamp() ORDER BY next_scan_at,epoch")
+
+    def ci_resume_debts(self, host):
+        """List fences that still need remote recovery after a VM return."""
+        return self.db.query(
+            "SELECT ci_resume_epoch AS epoch FROM host_lifecycle "
+            "WHERE host=%s AND ci_resume_epoch IS NOT NULL", (host,))
+
+    def ci_resume_acquire(self, host, resume_epoch, ttl_s):
+        """Reserve guard epoch G for debt E after provider running is proved."""
+        if (not isinstance(host, str) or not host or type(resume_epoch) is not int
+                or resume_epoch < 1 or type(ttl_s) is not int or ttl_s < 1):
+            raise ValueError('invalid CI recovery reservation')
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            debt = tx.query("SELECT ci_resume_epoch FROM host_lifecycle WHERE host=%s FOR UPDATE", (host,))
+            if not debt or debt[0]['ci_resume_epoch'] != resume_epoch:
+                return None
+            rows = tx.query(
+                "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,phase='recovering',proof_after=NULL,"
+                "resume_epoch=%s,return_requested=false,expires_at=clock_timestamp()+make_interval(secs=>%s),"
+                "updated_at=clock_timestamp() WHERE singleton AND host IS NULL AND phase='idle' RETURNING epoch",
+                (host, resume_epoch, ttl_s))
+            return rows[0]['epoch'] if rows else None
+
+    def ci_resume_complete(self, host, guard_epoch, resume_epoch):
+        """Clear E and release G atomically after remote and runner proofs."""
+        if (not isinstance(host, str) or not host or type(guard_epoch) is not int
+                or guard_epoch < 1 or type(resume_epoch) is not int or resume_epoch < 1):
+            raise ValueError('invalid CI recovery completion')
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            debt = tx.query("SELECT ci_resume_epoch FROM host_lifecycle WHERE host=%s FOR UPDATE", (host,))
+            if not debt or debt[0]['ci_resume_epoch'] != resume_epoch:
+                return False
+            rows = tx.query("UPDATE ci_vm_transition_lease SET host=NULL,phase='idle',resume_epoch=NULL,"
+                            "expires_at=NULL,return_requested=false,updated_at=clock_timestamp() "
+                            "WHERE singleton AND host=%s AND epoch=%s AND resume_epoch=%s "
+                            "AND phase='recovering' RETURNING epoch", (host, guard_epoch, resume_epoch))
+            if not rows:
+                return False
+            tx.execute("UPDATE host_lifecycle SET ci_resume_epoch=NULL WHERE host=%s AND ci_resume_epoch=%s",
+                       (host, resume_epoch))
+            return True
+
+    def ci_inspection_complete_scan(self, epoch, scans, state):
+        """CAS one observation so concurrent workers cannot skip the backoff."""
+        if (type(epoch) is not int or epoch < 1 or type(scans) is not int or scans < 0
+                or state not in ('open', 'closed', 'indeterminate')):
+            raise ValueError('invalid CI inspection result')
+        rows = self.db.query(
+            "UPDATE ci_vm_loss_inspection SET state=CASE WHEN clock_timestamp()>=deadline_at "
+            "THEN 'indeterminate' ELSE %s END,scans=scans+1, "
+            "next_scan_at=clock_timestamp()+make_interval(secs=> "
+            "CASE scans WHEN 0 THEN 60 WHEN 1 THEN 120 WHEN 2 THEN 300 ELSE 600 END) "
+            "WHERE epoch=%s AND scans=%s AND state='open' RETURNING state",
+            (state, epoch, scans))
+        return rows[0]['state'] if rows else None
+
+    def ci_inspection_record_loss(self, epoch, host, event):
+        """Never enqueue a late result after its obligation's deadline."""
+        if not isinstance(event, dict) or not isinstance(event.get('repo'), str):
+            raise ValueError('invalid CI runner loss')
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                "SELECT epoch FROM ci_vm_loss_inspection WHERE epoch=%s AND host=%s "
+                "AND repo=%s AND state='open' AND deadline_at>clock_timestamp() FOR UPDATE",
+                (epoch, host, event['repo']))
+            if not rows:
+                return False
+            Queue(tx).ci_runner_loss_emit(host, event)
+            return True
+
+    def ci_transition_request_return(self, host):
+        """Serialize return intent with halt authorization on the slot row."""
+        if not isinstance(host, str) or not host:
+            raise ValueError('invalid CI host')
+        return bool(self.db.query(
+            "UPDATE ci_vm_transition_lease SET return_requested=true,updated_at=clock_timestamp() "
+            "WHERE singleton AND host=%s RETURNING epoch", (host,)))
+
+    def ci_runner_loss_emit(self, host, event):
+        """Record one named loss idempotently; never invoke GitHub here."""
+        import re
+        if (not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', host)
+                or not isinstance(event, dict)
+                or set(event) != {'repo', 'run_id', 'run_attempt', 'head_sha', 'job_id', 'runner_name', 'criterion'}
+                or not isinstance(event['repo'], str)
+                or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', event['repo'])
+                or type(event['run_id']) is not int or event['run_id'] < 1
+                or type(event['run_attempt']) is not int or event['run_attempt'] < 1
+                or not isinstance(event['head_sha'], str)
+                or not re.fullmatch(r'[0-9a-f]{40}', event['head_sha'])
+                or type(event['job_id']) is not int or event['job_id'] < 1
+                or not isinstance(event['runner_name'], str)
+                or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', event['runner_name'])
+                or event['criterion'] not in ('lost communication with the server',
+                                               'received a shutdown signal',
+                                               'annotations unreadable', 'no completed step')):
+            raise ValueError('invalid CI runner loss')
+        return bool(self.db.query(
+            'INSERT INTO ci_vm_runner_loss(repo,run_id,run_attempt,head_sha,job_id,host,runner_name,criterion) '
+            'VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING job_id',
+            (event['repo'], event['run_id'], event['run_attempt'], event['head_sha'], event['job_id'], host,
+             event['runner_name'], event['criterion'])))
 
     def lock(self, host):
         # Bounded external I/O is performed under this gate: a new generation
@@ -202,6 +460,27 @@ class Queue:
                         "AND release_epoch=%s AND state=%s",
                         (status, result, request['host'], request['generation'],
                          request['release_epoch'], request['state']))
+
+    def ci_halt_marker(self, request, epoch, expected, target):
+        """Advance the stop journal only while the same fenced drain is current."""
+        if (expected, target) not in (('poweroff intent', 'halt intent'),
+                                      ('halt intent', 'halt sent')):
+            raise ValueError('invalid CI halt marker')
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, request['host'])
+            return bool(tx.query(
+                "UPDATE vm_adapter_requests r SET result=%s,updated_at=clock_timestamp() "
+                "FROM host_lifecycle h, ci_vm_transition_lease l "
+                "WHERE r.host=%s AND r.generation=%s AND r.release_epoch=%s "
+                "AND r.state='idle-drained' AND r.status='pending' AND r.result=%s "
+                "AND h.host=r.host AND h.generation=r.generation AND h.release_epoch=r.release_epoch "
+                "AND h.mode='draining' AND h.hook_state='draining' AND NOT h.claims_open "
+                "AND h.return_requested_at IS NULL "
+                "AND l.singleton AND l.host=r.host AND l.epoch=%s AND NOT l.return_requested "
+                "AND (%s OR l.expires_at>clock_timestamp()) AND l.phase=%s RETURNING r.host",
+                (target, request['host'], request['generation'], request['release_epoch'], expected,
+                 epoch, target == 'halt sent',
+                 'draining' if target == 'halt intent' else 'halt_authorized')))
 
     def observed_wake_delay(self, host):
         rows = self.db.query("SELECT wake_delay_s FROM vm_adapter_observations WHERE host=%s", (host,))

@@ -139,10 +139,235 @@ def private_json(path):
 
 
 def credential_json(path):
-    """Read only the systemd scaleway credential, including tmpfs ACL copies."""
+    """Read only the systemd Scaleway credential."""
+    return _credential_json(path, 'scaleway.json')
+
+
+def github_credential_json(path):
+    """Read only the dedicated, read-only GitHub systemd credential."""
+    data = _credential_json(path, 'github-read.json')
+    if not isinstance(data, dict) or set(data) != {'token'}:
+        raise Refused('invalid GitHub credential')
+    token = data['token']
+    if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_]+', token):
+        raise Refused('invalid GitHub credential')
+    return data
+
+
+def github_credential_env(path):
+    """Read the dedicated service token without evaluating shell syntax."""
+    value = _credential_text(path, 'github-ci.env')
+    match = re.fullmatch(r'GH_TOKEN=([A-Za-z0-9_]+)\n?', value)
+    if match is None:
+        raise Refused('invalid GitHub credential')
+    return {'token': match.group(1)}
+
+
+def run_ci_inspection_tick(db, credentials_directory):
+    """Resume due loss inspections with the dedicated read-only credential."""
+    from datetime import datetime, timezone
+    from . import ci_github_reader, ci_loss_inspection
+    token = github_credential_env(Path(credentials_directory) / 'github-ci.env')['token']
+    read = ci_github_reader.GitHubReader(token)
+    return ci_loss_inspection.inspect_due(
+        Queue(db), datetime.now(timezone.utc),
+        lambda obligation, candidate: ci_loss_inspection.github_candidate(read, obligation, candidate))
+
+
+def ci_transition_settings(target):
+    """Validate the operator-enrolled identities for a fenced CI target."""
+    import ipaddress
+    data = target.get('ci_transition')
+    if not isinstance(data, dict) or set(data) != {
+            'repo', 'address', 'identity', 'known_hosts', 'runner_names', 'lease_ttl_s',
+            'reservation_ttl_s'}:
+        raise Refused('explicit CI transition enrollment required')
+    if (not isinstance(data['repo'], str)
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', data['repo'])):
+        raise Refused('invalid CI repository')
+    try:
+        if not isinstance(data['address'], str):
+            raise ValueError
+        ipaddress.ip_address(data['address'])
+    except ValueError:
+        raise Refused('invalid CI transition address') from None
+    for key in ('identity', 'known_hosts'):
+        value = data[key]
+        if (not isinstance(value, str) or not os.path.isabs(value)
+                or '\x00' in value or '..' in Path(value).parts):
+            raise Refused('invalid CI transition path')
+    names = data['runner_names']
+    if (not isinstance(names, list) or not names or len(names) > 256
+            or any(not isinstance(n, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', n)
+                   for n in names) or len(set(names)) != len(names)):
+        raise Refused('invalid CI runner enrollment')
+    if type(data['lease_ttl_s']) is not int or not 300 <= data['lease_ttl_s'] <= 3600:
+        raise Refused('invalid CI transition lease duration')
+    if type(data['reservation_ttl_s']) is not int or not 1 <= data['reservation_ttl_s'] <= 86400:
+        raise Refused('invalid CI reservation duration')
+    return data
+
+
+def reconcile_ci_return(db, policy, host, provider, read):
+    """Reserve or resume a committed CI return without an open transaction."""
+    from . import ci_transition_guard, ci_transition_lease, ci_transition_reconcile, ci_transition_ssh
+    target = policy['targets'][host]
+    settings = ci_transition_settings(target)
+    lease = ci_transition_lease.Lease(db)
+    slot = lease.current()
+    debts = Queue(db).ci_resume_debts(host)
+    if slot['host'] is None:
+        if not debts:
+            return 'no CI recovery debt'
+        epoch = debts[0]['epoch']
+        try:
+            ci_transition_reconcile.reserve_return(
+                lease, host, epoch, lambda _: provider.state(target),
+                ttl_s=settings['lease_ttl_s'])
+        except ci_transition_reconcile.Pending:
+            return 'CI recovery waiting'
+    elif slot['host'] != host or slot['phase'] != 'recovering':
+        return 'CI transition slot busy'
+
+    def remote(_host, verb, epoch):
+        return ci_transition_ssh.invoke(settings['address'], settings['identity'],
+                                        settings['known_hosts'], verb, epoch)
+
+    return ci_transition_reconcile.reconcile(
+        lease, remote, lambda _: provider.state(target),
+        lambda _: ci_transition_guard.runners_online(read, settings['repo'],
+                                                      set(settings['runner_names'])))
+
+
+def ci_halt_intent_current(cfg, db, policy, host, provider, initial, *, proof_after=None):
+    """Revalidate the committed drain without keeping a transaction open."""
+    queue = Queue(db)
+    control = queue.control(host)
+    if (not control or control.get('mode') != 'draining' or control.get('claims_open')
+            or control.get('return_requested_ts') is not None
+            or any(control.get(k) != initial.get(k) for k in ('generation', 'release_epoch'))):
+        return False
+    pending = queue.pending(host)
+    if (not pending or pending[0]['state'] != 'idle-drained' or not current(control, pending[0])
+            or pending[0].get('result') not in (STOP_PREPARED, HALT_INTENT, HALT_SENT, HALT_LATE)):
+        return False
+    now = queue.now()
+    if proof_after is None:
+        proof_after = queue.result_since(pending[0], STOP_PREPARED)
+    if (not isinstance(proof_after, (float, int)) or isinstance(proof_after, bool)
+            or not math.isfinite(proof_after) or proof_after <= 0
+            or now - proof_after >= policy['halt_deadline_s']):
+        return False
+    deadline = control.get('return_ts')
+    if deadline is not None and deadline <= now + policy['wake_delay_s']:
+        return False
+    if any(row['host'] == host for row in storage.of(db).hosts.holds()):
+        return False
+    if provider.state(policy['targets'][host]) != 'running':
+        return False
+    try:
+        ci_stop_evidence(cfg, db, host, control, now=now, after=proof_after)
+    except Refused:
+        return False
+    return True
+
+
+def start_fenced_ci_halt(cfg, db, policy, host, provider, read):
+    """Run the CI halt outside the native gate after a committed stop intent."""
+    from . import ci_transition_cycle, ci_transition_lease, ci_transition_ssh
+    target = policy['targets'][host]
+    settings = ci_transition_settings(target)
+    queue = Queue(db)
+    control, pending = queue.control(host), queue.pending(host)
+    if (not control or not pending or pending[0]['state'] != 'idle-drained'
+            or pending[0].get('result') != STOP_PREPARED or not current(control, pending[0])):
+        raise Refused('CI stop intent unavailable')
+    proof_after = queue.result_since(pending[0], STOP_PREPARED)
+    if proof_after is None:
+        raise Refused('CI stop intent timestamp unavailable')
+    lease = ci_transition_lease.Lease(db)
+
+    def remote(verb, epoch):
+        return ci_transition_ssh.invoke(settings['address'], settings['identity'],
+                                        settings['known_hosts'], verb, epoch)
+
+    def observe_reservations():
+        return host_release.ci_reservation_observe(
+            db, cfg, host, read, now=queue.now(), ttl_s=settings['reservation_ttl_s'])
+
+    def validate_reservations(tx, observation):
+        try:
+            return host_release.ci_reservation_validate(
+                tx, cfg, host, observation, now=Queue(tx).now(),
+                ttl_s=settings['reservation_ttl_s']) is None
+        except ValueError:
+            return False
+
+    return ci_transition_cycle.start(
+        host, settings['repo'], frozenset(settings['runner_names']), read, lease, remote,
+        lambda: ci_halt_intent_current(cfg, db, policy, host, provider, control,
+                                       proof_after=proof_after),
+        ttl_s=settings['lease_ttl_s'], proof_after=proof_after,
+        prepared=lambda epoch: queue.ci_halt_marker(pending[0], epoch, STOP_PREPARED, HALT_INTENT),
+        sent=lambda epoch: queue.ci_halt_marker(pending[0], epoch, HALT_INTENT, HALT_SENT),
+        reservation_observe=observe_reservations, reservation_validate=validate_reservations)
+
+
+def reconcile_fenced_ci_halt(cfg, db, policy, host, provider, read):
+    """Reconcile a committed slot after the native tick has checked wakes."""
+    from . import ci_transition_guard, ci_transition_lease, ci_transition_reconcile, ci_transition_ssh
+    target = policy['targets'][host]
+    settings = ci_transition_settings(target)
+    queue, lease = Queue(db), ci_transition_lease.Lease(db)
+    slot = lease.current()
+    if slot['host'] != host:
+        return 'CI transition already reconciled'
+    if slot['phase'] == 'halt_authorized' and not slot['return_requested']:
+        if provider.state(target) == 'running':
+            control = queue.control(host)
+            try:
+                allowed = (control and ci_halt_intent_current(cfg, db, policy, host, provider, control,
+                                                               proof_after=slot.get('proof_after'))
+                           and ci_transition_guard.after_drain(
+                               read, settings['repo'], set(settings['runner_names'])))
+            except Exception:
+                allowed = False
+            if not allowed:
+                queue.return_intent(host, reason='CI halt proof no longer available')
+
+    def remote(_host, verb, epoch):
+        return ci_transition_ssh.invoke(settings['address'], settings['identity'],
+                                        settings['known_hosts'], verb, epoch)
+
+    def halt_sent(epoch):
+        pending = queue.pending(host)
+        control = queue.control(host)
+        if not pending or not control or not current(control, pending[0]):
+            return False
+        if pending[0].get('result') == HALT_SENT:
+            return True
+        return queue.ci_halt_marker(pending[0], epoch, HALT_INTENT, HALT_SENT)
+
+    return ci_transition_reconcile.reconcile(
+        lease, remote, lambda _: provider.state(target),
+        lambda _: ci_transition_guard.runners_online(read, settings['repo'],
+                                                      set(settings['runner_names'])),
+        halt_sent=halt_sent)
+
+
+def _credential_json(path, name):
+    value = _credential_text(path, name)
+    try:
+        return json.loads(value)
+    except ValueError:
+        raise Refused('invalid private JSON') from None
+
+
+def _credential_text(path, name):
+    """Read one fixed systemd credential, including tmpfs ACL copies."""
     directory = Path(os.environ['CREDENTIALS_DIRECTORY'])
     path = Path(path)
-    if (not directory.is_absolute() or path != directory / 'scaleway.json'
+    if (not directory.is_absolute() or path != directory / name
             or '..' in directory.parts):
         raise Refused('credential must be directly under CREDENTIALS_DIRECTORY')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -178,10 +403,7 @@ def credential_json(path):
                        for offset in range(4, len(acl), 8)]
             if {(tag, ident): perm for tag, perm, ident in entries} != expected:
                 raise Refused('credential ACL must grant read only to effective uid')
-        try:
-            return json.loads(stream.read(65537))
-        except ValueError:
-            raise Refused('invalid private JSON') from None
+        return stream.read(65537)
 
 
 def enrollment(value, *, local_host=None):
@@ -245,6 +467,10 @@ def enrollment(value, *, local_host=None):
         kind = target.get('kind', 'agent')
         if kind not in ('agent', 'ci'):
             raise Refused('invalid target kind')
+        if 'ci_transition' in target:
+            if kind != 'ci':
+                raise Refused('CI transition enrollment requires a CI target')
+            ci_transition_settings(target)
         replica = target.get('replica', False)
         if not isinstance(replica, bool):
             raise Refused('replica must be true or false')
@@ -648,7 +874,7 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     return fp
 
 
-def ci_stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
+def ci_stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None, after=None):
     """#8422: rest proof of a `kind: ci` target, without a host reading.
 
     A CI VM publishes no host reading, has no ameesh runner and no probe
@@ -665,7 +891,7 @@ def ci_stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
         raise Refused('canon unavailable')
     if not canons:
         raise Refused('no canon configured')
-    activity = host_release.ci_runner_activity(db, host, now=now)
+    activity = host_release.ci_runner_activity(db, host, now=now, after=after)
     if activity.get('state') == 'inert':
         raise Refused('CI runners not measured')
     if activity.get('state') != 'ok':
@@ -673,7 +899,7 @@ def ci_stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     if activity.get('busy'):
         raise Refused('CI runner busy: ' + ', '.join(activity['busy']))
     ci = host_release.ci_wake_evidence(
-        db, host, now=now, released_ts=(control or {}).get('released_ts'))
+        db, host, now=now, released_ts=(control or {}).get('released_ts'), after=after)
     if ci.get('state') == 'waiting':
         raise Refused('CI job waiting for %s (%s)' % (
             ', '.join(ci.get('labels') or ()), ci.get('repo') or '?'))
@@ -835,7 +1061,7 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
 
 
 def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
-                evidence=None):
+                evidence=None, ci_read=None):
     """#8422: dispatch one enrolled target to its own controller.
 
     An agent target keeps the historical tick. A CI target has no ameesh
@@ -850,12 +1076,71 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
         return tick_host(cfg, db, policy, host, provider, probe=probe,
                          evidence=evidence)
     control = Queue(db).control(host)
+    if target.get('ci_transition'):
+        queue = Queue(db)
+        slot = queue.ci_transition_current()
+        if (slot.get('host') == host and slot.get('return_requested')
+                and control and control['mode'] in ('draining', 'returning')):
+            queue.return_intent(host, reason='CI reservation or return during transition')
+            control = queue.control(host)
+        try:
+            if ci_read is None:
+                raise Refused('CI reservation reader unavailable')
+            settings = ci_transition_settings(target)
+            observation = host_release.ci_reservation_observe(
+                db, cfg, host, ci_read, now=queue.now(), ttl_s=settings['reservation_ttl_s'])
+        except Exception:
+            if not control or control.get('return_requested_ts') is None:
+                return 'CI reservation evidence unavailable'
+            observation = {'waiting': None}
+        if observation['waiting']:
+            if control and control['mode'] in ('draining', 'returning'):
+                queue.return_intent(host, reason='CI reservation waiting')
+                control = queue.control(host)
+            else:
+                return 'CI reservation waiting'
     if control and control['mode'] in ('draining', 'returning'):
         if control['claims_open']:
             return 'returning'
-        return tick_host(cfg, db, policy, host, provider, probe=probe,
-                         evidence=evidence)
+        result = tick_host(cfg, db, policy, host, provider, probe=probe,
+                           evidence=evidence)
+        if result == 'CI fenced halt ready':
+            if ci_read is None:
+                return 'CI GitHub evidence unavailable'
+            start_fenced_ci_halt(cfg, db, policy, host, provider, ci_read)
+            return 'CI halt requested'
+        if result == 'CI slot active':
+            if ci_read is None:
+                return 'CI GitHub evidence unavailable'
+            return reconcile_fenced_ci_halt(cfg, db, policy, host, provider, ci_read)
+        if (target.get('ci_transition') and result in ('no request', 'held')
+                and Queue(db).ci_transition_current()['host'] == host):
+            if ci_read is None:
+                return 'CI GitHub evidence unavailable'
+            return reconcile_fenced_ci_halt(cfg, db, policy, host, provider, ci_read)
+        return result
     return ci_start(cfg, db, policy, host, provider)
+
+
+def ci_return_pending(db, host):
+    """Allow an already requested return to progress despite inspection failure."""
+    queue = Queue(db)
+    control = queue.control(host)
+    if not control or control.get('mode') not in ('draining', 'returning'):
+        return False
+    if control.get('return_requested_ts') is not None:
+        return True
+    slot = queue.ci_transition_current()
+    return slot.get('host') == host and slot.get('return_requested') is True
+
+
+def reconcile_ci_return_if_running(db, policy, host, provider, read):
+    """Leave a stopped VM to the normal wake path before resuming runners."""
+    if (read is None or not Queue(db).ci_resume_debts(host)
+            or provider.state(policy['targets'][host]) != 'running'):
+        return False
+    reconcile_ci_return(db, policy, host, provider, read)
+    return True
 
 
 def ci_start(cfg, db, policy, host, provider):
@@ -998,6 +1283,8 @@ def ci_ready(q, db, host, control, request, *, after, now):
     gate (there is no agent claim to reopen) and `complete_return` makes the
     host `available`, so the controller can open a later drain.
     """
+    if q.ci_resume_debts(host) or q.ci_transition_current()['host'] == host:
+        return 'CI recovery pending'
     activity = host_release.ci_runner_activity(db, host, now=now, after=after)
     if activity.get('state') == 'inert':
         return 'CI runners not measured'
@@ -1169,6 +1456,10 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
             q.finish(request, 'obsolete', 'generation changed')
             return 'obsolete'
         verb = request['state']
+        if target.get('kind') == 'ci' and target.get('ci_transition'):
+            slot = q.ci_transition_current()
+            if slot['host'] == host and not (verb == 'busy' and state in ('stopped', 'stopped in place')):
+                return 'CI slot active'
         if (control.get('hook_attempt_state') == verb
                 and (verb != 'idle-drained' or request.get('result') not in PHASES)
                 and now - (control.get('hook_attempt_ts') or 0) < host_release._attempt_bound(cfg)):
@@ -1254,6 +1545,10 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                     q.note_standby_enter(host)
                 return 'stop prepared'
             q.refresh_stop_intent(host)
+            if target.get('kind') == 'ci' and target.get('ci_transition'):
+                # The committed intent is consumed after this transaction by
+                # the fenced controller; never run the legacy CI commands.
+                return 'CI fenced halt ready'
             if not probe(target['quiesce_argv'], policy['io_timeout_s']):
                 return 'quiesce pending'
             # #8420: fail closed. No halt intent, and no halt, while the hub
@@ -1435,9 +1730,29 @@ def main(argv=None):
         stage = 'provider'
         provider = Scaleway(credentials['secret_key'], timeout=policy['io_timeout_s'])
         results = {}
+        ci_inspection_ok = True
+        ci_read = None
+        if any(target.get('kind') == 'ci' for target in policy['targets'].values()):
+            try:
+                run_ci_inspection_tick(db, os.environ['CREDENTIALS_DIRECTORY'])
+                from .ci_github_reader import GitHubReader
+                ci_read = GitHubReader(github_credential_env(
+                    Path(os.environ['CREDENTIALS_DIRECTORY']) / 'github-ci.env')['token'])
+            except Exception:
+                # Never print an exception that could contain credential data.
+                # Other target kinds remain independent of CI inspection.
+                ci_inspection_ok = False
         for host in policy['targets']:
             try:
-                result = tick_target(cfg, db, policy, host, provider)
+                target = policy['targets'][host]
+                if (target.get('kind') == 'ci' and not ci_inspection_ok
+                        and not (target.get('ci_transition') and ci_return_pending(db, host))):
+                    results[host] = 'CI inspection unavailable; transition deferred'
+                    print(host + ': ' + results[host])
+                    continue
+                if target.get('kind') == 'ci' and target.get('ci_transition'):
+                    reconcile_ci_return_if_running(db, policy, host, provider, ci_read)
+                result = tick_target(cfg, db, policy, host, provider, ci_read=ci_read)
                 results[host] = result
                 print(host + ': ' + result)
             except Exception as error:

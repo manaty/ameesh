@@ -80,6 +80,12 @@ class EffortTest(unittest.TestCase):
             he.effort([], lead_s=3600, gap_s=60)
 
 
+# #9814 : les traces se placent avant un instant fixe, hier 12:00 UTC, jamais
+# avant now() : entre 00:00 et 00:30Z, « now() - 30 min » et « now() - 20 min »
+# tombaient sur deux jours UTC. Hier reste dans la fenêtre de `days=1`.
+AT = "((date_trunc('day', now() AT TIME ZONE 'UTC') - interval '12 hours') AT TIME ZONE 'UTC')"
+
+
 class HumanEffortPgTest(PgTestCase):
 
     @classmethod
@@ -186,7 +192,7 @@ class HumanEffortPgTest(PgTestCase):
     def event(self, lot, actor, ago):
         self.db.execute(
             "INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)"
-            " VALUES (%s, 'intake', 'note', %s, now() - %s::interval)",
+            " VALUES (%s, 'intake', 'note', %s, " + AT + " - %s::interval)",
             (lot, actor, ago))
 
     def seed(self, person, lot, day, minutes, team="acme", lot_type="fix"):
@@ -218,7 +224,7 @@ class HumanEffortPgTest(PgTestCase):
         self.event(self.acme, "human:?", "5 minutes")
         self.db.execute(
             "INSERT INTO agent_mailbox (sender, recipient, body, work_item_id, created_at)"
-            " VALUES (%s, 'mesh-design', 'ok', %s, now() - interval '5 minutes')",
+            " VALUES (%s, 'mesh-design', 'ok', %s, " + AT + " - interval '5 minutes')",
             (ANNA, str(self.beta)))
         done = he.collect(self.db, host_enabled=True, days=1)
         self.assertGreaterEqual(done["written"], 2)
@@ -239,12 +245,12 @@ class HumanEffortPgTest(PgTestCase):
         self.db.execute("INSERT INTO conversation_heads (agent) VALUES ('dev1')")
         self.db.execute(
             "INSERT INTO persona_sessions (persona, session_id, work_item, started_at)"
-            " VALUES ('dev1', 's1', %s, now() - interval '1 hour')", (str(self.beta),))
+            " VALUES ('dev1', 's1', %s, " + AT + " - interval '1 hour')", (str(self.beta),))
         for seq, ago in ((1, "30 minutes"), (2, "20 minutes")):
             self.db.execute(
                 "INSERT INTO conversation_log (agent, seq, kind, author, text, project,"
                 " created_at) VALUES ('dev1', %s, 'human_message', %s, 'go', 'beta',"
-                " now() - %s::interval)", (seq, ANNA, ago))
+                " " + AT + " - %s::interval)", (seq, ANNA, ago))
         he.collect(self.db, host_enabled=True, days=1)
         rows = self.detail(person=ANNA)["rows"]
         self.assertEqual([(r["lot"], r["traces"]) for r in rows], [(self.beta, 2)])

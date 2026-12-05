@@ -148,6 +148,64 @@ class DrainCancelTraceTest(_Lots):
         control = api.get(host)
         self.assertEqual(control["return_requested_by"], "human:test")
 
+    def test_native_return_orders_ci_acquisition_and_halt(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        host = "vmci"
+        self.agent("worker", team="ameesh", host=host)
+        self.drain(host)
+        self.db.execute("UPDATE host_lifecycle SET claims_open=false WHERE host=%s", (host,))
+        api = storage.of(self.db).host_lifecycle
+        queue = Queue(self.db)
+        epoch = queue.ci_transition_acquire(host, 60)
+        self.assertIsNotNone(epoch)
+        api.note_return_request(host, actor="human:test")
+        self.assertTrue(queue.ci_transition_current()['return_requested'])
+        self.assertFalse(queue.ci_transition_authorize(host, epoch, 'example/project', [], 7200))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
+        self.assertTrue(queue.ci_transition_release(host, epoch))
+        self.assertIsNone(queue.ci_transition_acquire(host, 60))
+
+    def test_open_claims_and_ci_slot_exclude_each_other(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        host = "vmci-open"
+        self.agent("worker", team="ameesh", host=host)
+        self.drain(host)
+        self.db.execute("UPDATE host_lifecycle SET claims_open=false WHERE host=%s", (host,))
+        api = storage.of(self.db).host_lifecycle
+        queue = Queue(self.db)
+        generation = api.get(host)["generation"]
+        epoch = queue.ci_transition_acquire(host, 60)
+        self.assertIsNotNone(epoch)
+        self.assertFalse(api.open_claims(host, generation, require_busy=False))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
+        self.assertTrue(queue.ci_transition_release(host, epoch))
+        self.assertTrue(api.open_claims(host, generation, require_busy=False))
+        self.assertIsNone(queue.ci_transition_acquire(host, 60))
+
+    def test_return_does_not_open_claims_while_a_ci_resume_is_owed(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        host = 'vmci-debt'
+        self.agent('worker-' + host, team='ameesh', host=host)
+        self.drain(host)
+        self.db.execute('UPDATE host_lifecycle SET claims_open=false WHERE host=%s', (host,))
+        api = storage.of(self.db).host_lifecycle
+        queue = Queue(self.db)
+        epoch = queue.ci_transition_acquire(host, 60)
+        self.assertTrue(queue.ci_transition_authorize(host, epoch, 'example/project', [], 7200))
+        self.assertTrue(queue.ci_transition_phase(host, epoch, 'halt_authorized', 'halted'))
+        self.assertTrue(queue.ci_transition_release(host, epoch))
+        result = api.undrain(host, actor='human:test')
+        self.assertEqual(result['mode'], 'returning')
+        self.assertFalse(result['claims_open'])
+        self.assertFalse(api.open_claims(host, result['generation'], require_busy=False))
+        guard = queue.ci_resume_acquire(host, epoch, 60)
+        self.assertIsNotNone(guard)
+        self.assertFalse(api.open_claims(host, result['generation'], require_busy=False))
+        self.assertTrue(queue.ci_resume_complete(host, guard, epoch))
+        self.assertTrue(api.open_claims(host, result['generation'], require_busy=False))
+
     def test_a_scheduled_return_is_journaled_once(self):
         host = "vmsched"
         self.agent("worker", team="ameesh", host=host)
@@ -164,6 +222,35 @@ class DrainCancelTraceTest(_Lots):
         self.assertEqual((data["actor"], data["reason"]),
                          ("scheduler", "return_at reached"))
         self.assertFalse(data["automatic"])
+
+    def test_return_paths_keep_claims_closed_and_cancel_ci_halt(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        for scheduled in (False, True):
+            host = 'vmci-scheduled' if scheduled else 'vmci-explicit'
+            self.agent('worker-' + host, team='ameesh', host=host)
+            self.drain(host)
+            self.db.execute("UPDATE host_lifecycle SET claims_open=false, "
+                            "return_at=clock_timestamp()-interval '1 second' WHERE host=%s", (host,))
+            api = storage.of(self.db).host_lifecycle
+            queue = Queue(self.db)
+            epoch = queue.ci_transition_acquire(host, 60)
+            self.assertIsNotNone(epoch)
+            if scheduled:
+                result = api.expire_returns(hosts=[host])[0]
+            else:
+                result = api.undrain(host, actor='human:test')
+            self.assertEqual(result['mode'], 'returning')
+            self.assertFalse(result['claims_open'])
+            self.assertTrue(queue.ci_transition_current()['return_requested'])
+            self.assertFalse(queue.ci_transition_authorize(host, epoch, 'example/project', [], 7200))
+            self.db.execute("UPDATE host_lifecycle SET hook_state='busy' WHERE host=%s", (host,))
+            reopen = dict(generation=result['generation'], release_epoch=result['release_epoch'],
+                          actor='human:test')
+            self.assertIsNone(api.reopen_return(host, **reopen))
+            self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
+            self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
+            self.assertTrue(queue.ci_transition_release(host, epoch))
+            self.assertTrue(api.reopen_return(host, **reopen)['claims_open'])
 
 
 if __name__ == '__main__':
