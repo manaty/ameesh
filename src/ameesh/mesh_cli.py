@@ -629,9 +629,10 @@ def _host_hold(cfg: Config, args: argparse.Namespace) -> int:
             return 2
     db = _open(cfg)
     try:
-        # as for `work set-app`: a human, an orchestrator or a design agent
+        # as for `work set-app`, plus the avatar of a human (#9831)
         try:
-            author = work.corrector(cfg, db, args.actor)
+            # #9831: an avatar of a human may hold or release a host.
+            author = work.corrector(cfg, db, args.actor, avatar=True)
         except work.WorkError as exc:
             print("ameesh hosts: %s" % str(exc).replace("correction refused",
                                                         "hold refused").replace(
@@ -4674,7 +4675,8 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     p_hosts.add_argument("--reason", default=None, help="why the host is held (required)")
     p_hosts.add_argument("--actor", default=None,
                          help="who holds or releases, without a session identity "
-                              "(human:<id>); a human, an orchestrator or a design agent")
+                              "(human:<id>); a human, an orchestrator, a design agent "
+                              "or the avatar of a human")
     p_hosts.set_defaults(func=cmd_hosts)
 
     p_housekeeping = sub.add_parser(

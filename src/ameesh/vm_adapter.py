@@ -696,6 +696,24 @@ def run_probe(argv, timeout, *, pending=False):
     return code == 0
 
 
+def hold_freezes(control, holds, host):
+    """#9831: a hold freezes automatic effects and new work, not an operator's
+    already-requested drain or return.
+
+    A manual drain (`automatic` false) is an operator window: the hold mutes
+    alerts and closes claims, it must not strand the stop mid-cycle. Once a
+    return is requested the same rule finishes it. An automatic drain and
+    every work-induced wake keep their own hold checks: the hold still stops
+    what nobody asked for."""
+    if not any(row['host'] == host for row in holds):
+        return False
+    # A return already requested is finished, whoever asked: the hold does not
+    # strand a host between the stop and its return.
+    if control.get('return_requested_ts') is not None:
+        return False
+    return control.get('mode') == 'draining' and bool(control.get('automatic'))
+
+
 def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, target,
              ci=None, prevalidation=None, startable=(), due=None):
     """Only necessary capacity: immediate work, scheduled wake, CI queue,
@@ -1346,7 +1364,6 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
             and target.get('probe_agent') is not None
             and target.get('health_argv') is not None
             and Queue(db).return_probe(host) == target.get('probe_agent')
-            and not any(h['host'] == host for h in store.hosts.holds())
             and provider.state(target) == 'running'
             and host_release._fresh_reading(cfg, db, host, now=Queue(db).now(),
                                             after=control['requested_ts'])):
@@ -1367,7 +1384,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
             settle_obsolete(tx, host)
             return 'inactive'
         now = q.now()
-        if any(h['host'] == host for h in store.hosts.holds()):
+        if hold_freezes(control, store.hosts.holds(), host):
             return 'held'
         state = provider.state(target)
         tick_state.append(state)

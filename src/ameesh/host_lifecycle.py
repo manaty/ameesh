@@ -118,7 +118,8 @@ def guest_refusal(control) -> str:
 def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
           automatic=False, force_short_reason=None, force_reason=None):
     """`actor`: the human the API authenticated (L87); otherwise the session's
-    corrector (a human, an orchestrator or a design agent).
+    corrector (a human, an orchestrator, a design agent, or the avatar of a
+    human with #9831).
 
     #8384: before opening a window, the R1 entry guard is replayed here: an
     open lot of an agent placed on the host refuses the drain, naming the lots
@@ -144,7 +145,8 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
                                  or not 30 <= duration <= 7 * 86400):
         raise ValueError("drain duration outside 30 seconds..7 days")
     if actor is None:
-        actor = work.corrector(cfg, db)
+        # #9831: the avatar of a human executes an authorized host operation.
+        actor = work.corrector(cfg, db, avatar=True)
     elif not actor.startswith(work.HUMAN_PREFIX):
         raise ValueError("drain: an explicit actor is a human (human:<id>)")
     if force_reason is not None:
@@ -249,16 +251,17 @@ def undrain(cfg, db, host, *, actor=None, runner=None, clock=None):
     """#4148: return a withdrawn host in the strict order (`busy` first).
 
     #9832: the same authority as `drain` — the bound session's corrector (a
-    human, an orchestrator or a design agent) when no actor is given, or an
-    authenticated human named explicitly (L87); an explicit agent name is
-    refused. The automatic return (`--for`, the adapter, `reconcile`) does not
-    go through this entry and is unchanged.
+    human, an orchestrator, a design agent, or the avatar of a human, #9831)
+    when no actor is given, or an authenticated human named explicitly (L87);
+    an explicit agent name is refused. The automatic return (`--for`, the
+    adapter, `reconcile`) does not go through this entry and is unchanged.
     """
     from . import host_release
     if not isinstance(host, str) or not NAME_RE.fullmatch(host):
         raise ValueError("invalid host name")
     if actor is None:
-        actor = work.corrector(cfg, db)
+        # #9831: the same avatar authority as `drain`.
+        actor = work.corrector(cfg, db, avatar=True)
     elif not actor.startswith(work.HUMAN_PREFIX):
         raise ValueError("undrain: an explicit actor is a human (human:<id>)")
     kwargs = {} if clock is None else {"clock": clock}
@@ -277,7 +280,8 @@ def wake_automatic(cfg, db, *, actor=None):
     """
     from . import host_release
     if actor is None:
-        actor = work.corrector(cfg, db)
+        # #9831: an avatar may wake the hosts of an authorized cycle.
+        actor = work.corrector(cfg, db, avatar=True)
     api = storage.of(db).host_lifecycle
     out = []
     for control in sorted(api.listing(), key=lambda row: str(row.get("host"))):
@@ -362,7 +366,8 @@ def reconcile(cfg, db, host, *, actor=None):
     if not isinstance(host, str) or not NAME_RE.fullmatch(host):
         raise ValueError("invalid host name")
     if actor is None:
-        actor = work.corrector(cfg, db)
+        # #9831: an avatar may reconcile an authorized host cycle.
+        actor = work.corrector(cfg, db, avatar=True)
     fresh_within = max(180, int(getattr(cfg, "resource_interval", 60) * 3))
     return storage.of(db).host_lifecycle.reconcile_loss(
         host, actor=actor, fresh_within=fresh_within)
@@ -609,7 +614,8 @@ def main(argv=None):
             if not args.all_hosts and not args.host:
                 raise ValueError("host wake: name a host or --all")
             if args.all_hosts:
-                actor = work.corrector(cfg, db, args.actor)
+                # #9831: the avatar of a human may wake an authorized cycle.
+                actor = work.corrector(cfg, db, args.actor, avatar=True)
                 result = wake_automatic(cfg, db, actor=actor)
             else:
                 # #9832: same explicit-actor rule as `undrain`.
@@ -625,7 +631,8 @@ def main(argv=None):
                                   actor=work.corrector(cfg, db, args.actor))
         elif args.command == "reconcile":
             result = reconcile(cfg, db, args.host,
-                               actor=work.corrector(cfg, db, args.actor))
+                               actor=work.corrector(cfg, db, args.actor,
+                                                    avatar=True))
         elif args.host:
             row = api.get(args.host)
             if row is not None:

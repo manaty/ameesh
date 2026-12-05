@@ -134,8 +134,10 @@ Il pose seulement une intention de retour et une demande `busy`. Aucune prise
 ne se rouvre avant une VM running, un relevé en base postérieur au retour
 observé, la santé et la réconciliation. Le scanner natif impose encore son
 relevé frais postérieur à l'acquittement busy avant réouverture. Une génération
-périmée, un hold ou une panne laisse les claims fermés. Un hôte `lost` relève
-de la récupération native, jamais d'un forçage par l'adaptateur.
+périmée ou une panne laisse les claims fermés. Un hold gèle les effets
+automatiques (arrêt automatique, réveil par travail) mais ne bloque ni le
+drain ni le retour qu'un opérateur a déjà demandés (#9831). Un hôte `lost`
+relève de la récupération native, jamais d'un forçage par l'adaptateur.
 
 ## Garde d'entrée R1 — baux des runners
 
@@ -681,7 +683,9 @@ relevé illisible ou un run non déclaré bloquent le drainage **et** la preuve
 
 Ce qui ne peut pas servir de garde-fou permanent :
 - une retenue (`ameesh hosts HOST --hold`) : elle ferme les baux de tous
-  les agents de l'hôte (`claimable`) et expire au bout de 24 h ;
+  les agents de l'hôte (`claimable`), gèle les effets automatiques et expire
+  au bout de 24 h ; elle ne bloque pas un drain ou un retour déjà demandé par
+  l'opérateur (#9831) ;
 - `capacity: baseline` : `stop_evidence` exige un hôte burst, ce qui
   bloquerait aussi la fenêtre.
 

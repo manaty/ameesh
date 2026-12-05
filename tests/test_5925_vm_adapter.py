@@ -503,6 +503,9 @@ class AdapterTest(PgTestCase):
         self.assertFalse(self.q.control('burst')['claims_open'])
 
     def test_holds_and_open_claims_block_every_cloud_effect(self):
+        # #9831: the freeze is for automatic effects; an operator's manual
+        # drain/return under the same hold proceeds (next tests).
+        self.db.execute("UPDATE host_lifecycle SET automatic=true WHERE host='burst'")
         self.request()
         self.hosts.holds.return_value = [{'host': 'burst'}]
         self.assertEqual(self.tick(), 'held')
@@ -511,6 +514,20 @@ class AdapterTest(PgTestCase):
         self.db.execute("UPDATE host_lifecycle SET claims_open=true WHERE host='burst'")
         self.assertEqual(self.tick(), 'inactive')
         self.provider.action.assert_not_called()
+
+    def test_a_hold_does_not_freeze_a_requested_manual_drain(self):
+        self.request()
+        self.observe_old()
+        self.hosts.holds.return_value = [{'host': 'burst'}]
+        self.assertNotEqual(self.tick(), 'held')
+        self.provider.state.assert_called()
+
+    def test_a_hold_does_not_freeze_a_requested_return(self):
+        self.request()
+        self.observe_old()
+        self.q.return_intent('burst')
+        self.hosts.holds.return_value = [{'host': 'burst'}]
+        self.assertNotEqual(self.tick(), 'held')
 
     def test_cloud_timeout_does_not_acknowledge_and_next_state_reconciles(self):
         self.request()
