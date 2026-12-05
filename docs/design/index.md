@@ -15,3 +15,4 @@
 * [`ameesh work estimate`](estimation-command.md) - Read-only command for one lot's effort, delay and cost at p50/p80, with the data adapter (observations from delivered lots), `--assignee`, `--explain` and `--json` (increment 4 of #7034, #9773).
 * [Explorations](explorations/index.md) - Ideas off the roadmap: problems, intuitions and open questions, with no delivery commitment.
 * [Pilot: the resident agent](../PILOT-RESIDENT-AGENT.md) - Measurement plan of L76: memory, cost over a day, cache on spaced turns, bounded liveness probe, rollback (T3, #285).
+* [Decision deadlines: N-step routes and external evidence](9833-echeances-decision-route-externe.md) - Ordered per-step escalation, and closure from a strict read-only GitHub label/comment predicate, with no enrolled validator (#7131, #9833).

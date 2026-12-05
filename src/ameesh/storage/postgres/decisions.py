@@ -354,12 +354,22 @@ class Decisions(interface.Decisions):
         return rows[0]["routing"] if rows else None
 
     def validation_due(self, *, now):
+        # #9833: a route is due at each step's own deadline. A routing snapshot
+        # with step/total is read until its last step; a legacy snapshot (no
+        # total) keeps its single escalation.
         return self.db.query(
             "SELECT m.id FROM agent_mailbox m JOIN decision_validations v ON v.decision_id = m.id"
-            " WHERE m.delivered_at IS NULL AND v.escalated_at IS NULL"
+            " WHERE m.delivered_at IS NULL"
             " AND CASE WHEN jsonb_typeof(m.payload->'decision'->'due_ts') = 'number'"
             " THEN (m.payload->'decision'->>'due_ts')::numeric <= %s ELSE true END"
-            " ORDER BY m.id", (float(now),))
+            " AND ("
+            "  (v.routing ? 'total' AND"
+            "   COALESCE(CASE WHEN v.routing->>'step' ~ '^[0-9]+$'"
+            "                 THEN (v.routing->>'step')::int ELSE 0 END, 0)"
+            "   < COALESCE(CASE WHEN v.routing->>'total' ~ '^[0-9]+$'"
+            "                   THEN (v.routing->>'total')::int ELSE 1 END, 1) - 1)"
+            "  OR (NOT (v.routing ? 'total') AND v.escalated_at IS NULL)"
+            " ) ORDER BY m.id", (float(now),))
 
     def validation_lock(self, decision_id):
         rows = self.db.query(
@@ -367,22 +377,56 @@ class Decisions(interface.Decisions):
             % (_COLUMNS, _IS_DECISION), (int(decision_id),))
         return rows[0] if rows else None
 
-    def validation_escalate(self, decision_id, *, recipient, decision, body, now):
+    def validation_escalate(self, decision_id, *, recipient, decision, body, now,
+                            routing_update=None):
         self.db.execute(
             "UPDATE agent_mailbox SET recipient = %s, body = %s,"
             " payload = jsonb_set(payload, '{decision}', %s::jsonb) WHERE id = %s",
             (recipient, body, json.dumps(decision), int(decision_id)))
+        update = {"escalated_to": recipient}
+        if routing_update:
+            update.update(routing_update)
         self.db.execute(
             "UPDATE decision_validations SET escalated_at = to_timestamp(%s),"
             " routing = routing || %s::jsonb WHERE decision_id = %s",
-            (float(now), json.dumps({"escalated_to": recipient}), int(decision_id)))
+            (float(now), json.dumps(update), int(decision_id)))
 
     def validation_event(self, decision_id, *, person, kind, now, facts, event_key):
-        self.db.execute(
+        rows = self.db.query(
             "INSERT INTO validation_events(decision_id, person, kind, occurred_at, facts, event_key)"
             " VALUES (%s, %s, %s, to_timestamp(%s), %s::jsonb, %s)"
-            " ON CONFLICT(decision_id, event_key) DO NOTHING",
+            " ON CONFLICT(decision_id, event_key) DO NOTHING RETURNING id",
             (int(decision_id), person, kind, float(now), json.dumps(facts), event_key))
+        return bool(rows)
+
+    def validation_external_pending(self):
+        # #9833: pending requests carrying a strict external predicate. The
+        # sweep evaluates them through the shared read path, never inside SQL.
+        return self.db.query(
+            "SELECT %s FROM agent_mailbox WHERE delivered_at IS NULL AND %s"
+            " AND jsonb_typeof(payload->'decision'->'external') = 'object'"
+            " ORDER BY id" % (_COLUMNS, _IS_DECISION))
+
+    def validation_external_recent(self, *, since):
+        # #9833: a human closed a decision whose external predicate maps to
+        # another option; a late true proof contradicts it and must open a
+        # typed follow-up instead of replacing the winner. Only the bounded
+        # window is scanned, and only potential contradictions.
+        return self.db.query(
+            """
+            SELECT __COLUMNS__ FROM agent_mailbox
+             WHERE delivered_at IS NOT NULL
+               AND delivered_at >= to_timestamp(%s)
+               AND __IS_DECISION__
+               AND (payload->'decision'->>'state') = 'answered'
+               AND jsonb_typeof(payload->'decision'->'external') = 'object'
+               AND (payload->'decision'->'external'->>'option') IS NOT NULL
+               AND (payload->'decision'->'answer'->>'channel') IS DISTINCT FROM 'external'
+               AND (payload->'decision'->'answer'->>'option')
+                   IS DISTINCT FROM (payload->'decision'->'external'->>'option')
+             ORDER BY id
+            """.replace("__COLUMNS__", _COLUMNS).replace("__IS_DECISION__", _IS_DECISION),
+            (float(since),))
 
     def validation_history(self, *, person):
         # Deliberately absent from the mediated executor's closed contract.

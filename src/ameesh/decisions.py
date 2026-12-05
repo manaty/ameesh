@@ -8,10 +8,16 @@ migration 0515; ``decide validation-history`` requires the owner's key.
   ameesh decide ask (--lot <id|ref> | --new-lot "title") --question "…"
                     --option a="…" [--option b="…" …] [--recommend a [--why "…"]]
                     [--urgent] [--by 2h|18:00|"2026-10-12 09:00"] [--needs-signature] [--json]
+                    [--external '<json predicate>']
                     [--supersedes <answered decision id> --supersedes-option KEY]
         an agent files a request: attached to the project and the work item, the
         work item moves to `waiting_human` (it returns to its previous state on
         the answer), the target owner is notified;
+        `--external` (#9833): a strict read-only GitHub predicate (a label or
+        an approval comment) that can close this request with its evidence URL,
+        when the project enabled `validations.external_evidence`; the validator
+        need not be enrolled in the mesh; a signature-required request refuses
+        it;
         `--from-mail <id>` (L233): the mail in which the agent wrote this
         decision in prose (the lot of the mail by default);
         `--supersedes <id>` (#4991): replaces an answered decision only upon
@@ -104,7 +110,8 @@ REPLY_KIND = "reply"
 STATES = ("pending", "answered", "withdrawn", "closed")
 #: canaux d'une réponse (`signed` : signée par la clé du propriétaire)
 CHANNELS = ("cli", "chat", "signed")
-CHANNEL_LABELS = {"cli": "cli", "chat": "chat", "signed": "signed"}
+CHANNEL_LABELS = {"cli": "cli", "chat": "chat", "signed": "signed",
+                  "external": "external evidence"}
 #: destinataire d'une demande sans responsable connu : tout humain du mesh
 OWNER_ANY = "human:*"
 #: action et nature des approbations signées qui portent une réponse
@@ -400,6 +407,7 @@ def view_of(row: dict, now: float | None = None) -> dict:
         "answer": d.get("answer"),
         "withdrawn": d.get("withdrawn"),
         "validation": d.get("validation"),
+        "external": d.get("external"),
         "repair_plan": d.get("repair_plan"),
     }
 
@@ -710,13 +718,21 @@ def request_text(decision: dict, *, requester: str, owner: str | None,
     due_label = validation.get("due_local") or (_local(decision["due_ts"]) if decision.get("due_ts") else None)
     tail = ["Deadline: %s (%s)." % (due_label, validation.get("timezone", "local"))] if due_label else []
     if validation.get("status") == "escalated":
-        # #4542 : le remplaçant doit savoir pourquoi la demande lui arrive échue.
-        tail.insert(0, "ESCALATED: no answer from the first validator by the deadline; "
-                       "you are the substitute.")
+        # #4542/#9833 : le remplaçant doit savoir pourquoi la demande lui
+        # arrive échue, et à quelle étape de la route il se trouve.
+        step = int(validation.get("step") or 0)
+        steps = int(validation.get("steps") or 0)
+        where = ("step %d/%d" % (step, steps)) if steps > 1 else "the first validator"
+        tail.insert(0, "ESCALATED: no answer at %s by the deadline; "
+                       "you are the next validator." % where)
     if validation.get("status") == "needs_substitute":
         tail.insert(0, "REMINDER: no substitute declared, owner reminded.")
     if validation.get("defaulted"):
         tail.append("Default: one business day.")
+    external = decision.get("external")
+    if isinstance(external, dict) and external.get("connector") == "github":
+        lines.append("External evidence can close this request: %s."
+                     % validations.external_text(external))
     lines.extend(validation.get("links") or [])
     if decision.get("urgent"):
         tail.append("URGENT.")
@@ -754,7 +770,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         source_mail: int | None = None, parent_lot: str | None = None,
         now: float | None = None, domain: str = "decision", issue_links=(),
         supersedes: int | None = None, supersedes_option: str | None = None,
-        repair_plan: dict | None = None, key_provenance: bool = False) -> dict:
+        repair_plan: dict | None = None, key_provenance: bool = False,
+        external: dict | None = None) -> dict:
     """Dépose une demande de décision de `requester` (un agent) ; rend la
     demande (`ameesh-decision/1`) avec `lot_state`. DecisionError si refusée
     (rien n'est déposé).
@@ -766,7 +783,12 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
     `repair_plan` (U13/A9, #6638): bounded structured metadata of a repair
     plan (key, SHA-256 content digest, project/environment, U5 receipt ids).
     It is stored and rendered with the request; it grants no authority and
-    never turns an answer into an approval by itself."""
+    never turns an answer into an approval by itself.
+
+    `external` (#9833): a strict read-only GitHub predicate that can close the
+    request with its evidence URL. It is refused for a signature-required
+    request and when the project has not enabled external evidence; the
+    predicate is validated by ``validation_deadlines.parse_external``."""
     now = time.time() if now is None else float(now)
     if supersedes is not None:
         if type(supersedes) is not int or supersedes <= 0:
@@ -912,6 +934,17 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                 repo, number = ref.rsplit("#", 1)
                 links.append("https://github.com/%s/issues/%s" % (repo, number))
         validation = validations.metadata(route, due=due, defaulted=due_ts is None, links=links)
+        external_spec = None
+        if external is not None:
+            if signature_required:
+                raise DecisionError("external evidence cannot close a signature-required "
+                                    "request (production or irreversible action)")
+            try:
+                external_spec = validations.parse_external(
+                    external, option_keys=[o["key"] for o in opts],
+                    policy=validations.external_policy(cfg, project))
+            except ValueError as exc:
+                raise DecisionError("external evidence refused: %s" % exc) from exc
         lot_id = int(item["id"])
         previous = work_lifecycle.phase(item)
         if previous == "waiting_human":
@@ -937,6 +970,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
             decision["supersedes_option"] = supersedes_option
         if repair_plan is not None:
             decision["repair_plan"] = repair_plan
+        if external_spec is not None:
+            decision["external"] = external_spec
 
         def write(tx):
             row = storage.of(tx).decisions.create(
@@ -1675,6 +1710,21 @@ def answer_text(view: dict) -> str:
     """Le courrier de réponse au demandeur (lisible, R12)."""
     answer = view.get("answer") or {}
     channel = answer.get("channel")
+    if channel == "external":
+        evidence = answer.get("evidence") or {}
+        what = ("option %s \"%s\"" % (answer["option"], answer.get("option_label") or "")
+                if answer.get("option") else "free closure")
+        lines = ["Decision #%d — closed by external evidence on work item #%s \"%s\": %s." % (
+            view["id"], view.get("lot"), view.get("lot_title") or "", what),
+            "Proof: %s" % (evidence.get("url") or "(no URL)"),
+            "Evidence author: %s." % (answer.get("by") or "?"),
+            "Exact text: \"%s\"" % (answer.get("text") or ""),
+            "Your question: \"%s\"" % fil.excerpt(view.get("question") or "", 300),
+            "No mesh person answered this request: the proof was read from GitHub and "
+            "recorded once with its URL. This closure is not a silent replacement: a "
+            "contradictory late proof opens a new typed decision "
+            "(verifiable: ameesh decide show %d)." % view["id"]]
+        return "\n".join(lines)
     if answer.get("option"):
         what = "option %s \"%s\"" % (answer["option"], answer.get("option_label") or "")
     else:
@@ -1700,6 +1750,39 @@ def answer_text(view: dict) -> str:
                  "decision: resume the work item accordingly (verifiable: ameesh decide "
                  "show %d)." % view["id"])
     return "\n".join(lines)
+
+
+def external_mail(cfg: Config, db, view: dict, *, after: list | None = None):
+    """#9833: tell the requester that external evidence closed its request.
+
+    Sent by the system (`ameesh`), never under the owner's or the validator's
+    identity. The proof URL is in the body and in the structured payload."""
+    from . import mail
+    answer = view.get("answer") or {}
+    payload = {"human": False, "urgent": True,
+               "decision_answer": {"decision": view["id"], "lot": view.get("lot"),
+                                   "by": answer.get("by"),
+                                   "channel": "external",
+                                   "option": answer.get("option"),
+                                   "text": answer.get("text")}}
+    try:
+        message_id = mail.send(
+            db, "ameesh", view["requester"], answer_text(view), host=cfg.host,
+            kind=REPLY_KIND,
+            work_item_id=str(view["lot"]) if view.get("lot") is not None else None,
+            payload=payload,
+            thread_meta={"decision": view["id"], "channel": "external"},
+            idempotency_key="decision:%d:external" % int(view["id"]),
+            after_commit=after)
+    except (fil.UnreadableBody, storage.MailboxRefused) as exc:
+        return None, ("closed by external evidence, but the mail to %s was not delivered "
+                      "(%s): let them know" % (view["requester"], exc))
+    except Exception as exc:  # noqa: BLE001 - the closure is kept: say it
+        if isinstance(exc, db_mod.DbError):
+            raise
+        return None, ("closed by external evidence, but the mail to %s was not delivered "
+                      "(%s): let them know" % (view["requester"], exc))
+    return int(message_id), None
 
 
 class _DecisionRace(Exception):
@@ -2191,6 +2274,9 @@ def format_view(view: dict, now: float | None = None) -> list[str]:
     if view.get("recommend"):
         lines.append("      recommendation: %s%s" % (
             view["recommend"], " — %s" % view["why"] if view.get("why") else ""))
+    external = view.get("external")
+    if isinstance(external, dict) and external.get("connector") == "github":
+        lines.append("      external evidence: %s" % validations.external_text(external))
     if view["state"] == "pending":
         due = view.get("due_ts")
         lines.append("      deadline %s%s · answer: ameesh decide %d <option | \"text\">%s" % (
@@ -2204,6 +2290,9 @@ def format_view(view: dict, now: float | None = None) -> list[str]:
             answer.get("by"), CHANNEL_LABELS.get(answer.get("channel"), "?"),
             _local(answer.get("ts") or view.get("closed_ts") or now),
             fil.excerpt(answer.get("text") or "", 200)))
+        evidence = answer.get("evidence") or {}
+        if answer.get("channel") == "external" and evidence.get("url"):
+            lines.append("      proof: %s" % evidence["url"])
     elif view["state"] == "closed":
         lines.append("      closed on %s without an answer or withdrawal" %
                      _local(view["closed_ts"]))
@@ -2290,11 +2379,24 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
                         help="replace an answered decision upon this signed answer")
     parser.add_argument("--supersedes-option", metavar="KEY",
                         help="exact approval option that effects the signed replacement")
+    parser.add_argument("--external", default=None, metavar="JSON",
+                        help="#9833: strict read-only GitHub predicate that can close this "
+                             "request with its evidence URL, e.g. "
+                             "'{\"connector\":\"github\",\"kind\":\"label\","
+                             "\"repo\":\"acme/web\",\"issue\":42,\"label\":\"ready\","
+                             "\"option\":\"a\"}' (project must enable "
+                             "validations.external_evidence)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if os.environ.get(CHAT_ENV):
         raise DecisionError("the chat relays the owner's requests to orchestrators; "
                             "it does not file decision requests")
+    external = None
+    if args.external:
+        try:
+            external = json.loads(args.external)
+        except ValueError as exc:
+            raise DecisionError("--external: invalid JSON (%s)" % exc) from exc
     due = parse_due(args.by) if args.by else None
     db = _open(cfg)
     try:
@@ -2308,7 +2410,7 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
                    options=args.option, lot=args.lot, new_lot=args.new_lot,
                    recommend=args.recommend, why=args.why, urgent=args.urgent, due_ts=due,
                    needs_signature=args.needs_signature, source_mail=args.from_mail,
-                   key_provenance=args.key_provenance,
+                   key_provenance=args.key_provenance, external=external,
                    parent_lot=args.parent_lot, domain=args.domain, issue_links=args.issue,
                    supersedes=args.supersedes, supersedes_option=args.supersedes_option)
     finally:
@@ -2327,6 +2429,9 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
     print("deadline %s%s%s; the owner is notified, and reminded at the deadline." % (
         (view.get("validation") or {}).get("due_local") or _local(view["due_ts"]), " · URGENT" if view["urgent"] else "",
         " · SIGNED answer required" if view["needs_signature"] else ""))
+    if view.get("external"):
+        print("external evidence can close it: %s"
+              % validations.external_text(view["external"]))
     print("The answer will be delivered to you by mail (it wakes you up): do not wait in "
           "a loop, end your turn. Withdraw the request: ameesh decide withdraw %d"
           % view["id"])

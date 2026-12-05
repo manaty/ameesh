@@ -69,7 +69,8 @@ an ordered authority route from the project's configuration, for example:
   "owner":"human:owner", "owner_timezone":"Europe/Paris",
   "domains":{"ready":[
     {"human":"human:validator","timezone":"Asia/Manila"},
-    {"human":"human:product","timezone":"Europe/Paris"}
+    {"human":"human:product","timezone":"Europe/Paris","after":"4h"},
+    {"human":"human:owner","timezone":"Europe/Paris","after":"1d"}
   ]}
 }}}}
 ```
@@ -81,21 +82,31 @@ resolved from the requester/lot; configuring the escalation owner does not
 redirect that request. Its timezone defaults to `validations.timezone` (UTC
 when omitted); a recipient matching `validations.owner` uses
 `owner_timezone`. Explicit domain entries may provide their own timezone.
-At expiry, the runner escalates once to the next entry, or to the configured
-owner to name a substitute if no next entry exists. It never skips an entry.
-A response before expiry cancels escalation. The initial validator can still
-answer after escalation; the first authorized response remains the winner.
-A contradictory late response opens a new decision linked as `contradicts`,
-without replacing the recorded winner.
+Each step has its own deadline: the previous deadline plus the entry's
+`after` duration, or one business day in that entry's timezone when `after`
+is omitted. The first entry cannot carry `after`; its deadline comes from
+`--by` or the one-business-day default. A route holds at most 10 steps, with
+no duplicate identity and no unreadable timezone; an invalid route refuses
+the request before anything is written.
+At expiry, the runner escalates exactly one step to the next entry. It never
+skips an entry, even when the next deadline has already passed: the next
+sweep advances one more step. A route of one step keeps the historical
+behaviour: the configured owner names a substitute, or is reminded to do so
+when they already are the validator. A route of two or more steps is exactly
+those steps and stops after the last one. A response before expiry cancels
+the following steps. A validator can still answer after escalation; the first
+authorized response remains the winner. A contradictory late response opens
+a new decision linked as `contradicts`, without replacing the recorded winner.
 
-The factual record includes the request time, deadline, default application,
-escalation, responder and late responses. An escalation also records a request
-under the substitute's identity, with the solicitation time and deadline,
-so the owner can query that person's history. It is kept outside public work
-notes and threads. Public decision views expose only `validation.status =
-escalated`, never the private audit or authority snapshot. History by person
-requires a non-agent human session and possession of a registered, live owner
-key:
+The factual record includes the request time, each step's deadline, default
+application, escalation, responder and late responses. Each escalation also
+records a request under the next validator's identity, with the solicitation
+time and deadline, so the owner can query that person's history. It is kept
+outside public work notes and threads. Public decision views expose only
+`validation.status` (`escalated`, `needs_substitute`), `validation.step` and
+`validation.steps`, never the private audit or authority snapshot. History by
+person requires a non-agent human session and possession of a registered, live
+owner key:
 
 ```sh
 ameesh decide validation-history --person human:validator --as owner --key /path/to/owner.key
@@ -106,3 +117,36 @@ Existing requests are unchanged; new requests require migration 0515 before
 executors are restarted. Bare times supplied to `--by` retain the CLI's local
 host-time interpretation; the resulting instant is announced in the
 recipient's configured timezone. A route without a timezone uses UTC.
+
+### External evidence (#9833)
+
+A request may be closed by a strict, read-only GitHub predicate instead of a
+mesh answer. The project must opt in with
+`validations.external_evidence: true`, or
+`{"enabled":true,"repos":["owner/name"]}` to restrict repositories:
+
+```json
+{"connector":"github","kind":"label","repo":"acme/web","issue":42,
+ "label":"ready","option":"a"}
+```
+
+`kind: "label"` is true when the label is present on the issue/PR;
+`kind: "comment"` requires `author` (a GitHub login) and `marker` (a
+single-line approval text, matched against a whole line of the comment). The
+optional `option` names the request option the proof closes; without it the
+closure is free text. Unknown fields, control characters, arbitrary URLs,
+code and regular expressions are refused, and the predicate has no field for
+a credential: the connector reads through `ameesh github read` and the host's
+shared cache. Signature-required requests always refuse external evidence.
+
+The runner sweep evaluates pending predicates. A true proof closes the
+request once, under the same row lock as an answer, with the evidence URL and
+the acting login in the answer; the validator need not be enrolled in the
+mesh. The predicate and its proof URL are project-visible; the private audit
+keeps the predicate digest, evaluator and result, and never a secret or a
+comment body. A false or unavailable read changes nothing. A proof observed
+after a human closure is watched for 30 days: if it agrees, it is journaled
+once; if it contradicts the recorded option, the original answer stays
+immutable and one typed follow-up decision is opened and linked as
+`contradicts`. If the follow-up cannot be opened, the pending contradiction is
+journaled and retried.
