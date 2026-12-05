@@ -695,14 +695,17 @@ class HostLifecycle(interface.HostLifecycle):
                                  "(`ameesh host reconcile`); a heartbeat does not reopen it")
             rows = tx.query(
                 "UPDATE host_lifecycle SET mode='returning',actor=%s,return_at=NULL, "
-                "release_epoch=release_epoch+1, claims_open=%s, "
+                "release_epoch=release_epoch+1, claims_open=(%s AND NOT EXISTS "
+                "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s)), "
                 "return_requested_at=NULL,return_requested_by=NULL, "
                 # #5932: the return supersedes any adapter wait of the old wave.
                 "hook_wait_at=NULL,hook_wait_state=NULL,"
                 "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
                 # the release state follows the opened gate; a closed return
                 # keeps saying `draining` until the busy hook answers.
-                "release_state=CASE WHEN %s THEN 'busy' ELSE release_state END, "
+                "release_state=CASE WHEN %s AND NOT EXISTS "
+                "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
+                "THEN 'busy' ELSE release_state END, "
                 "updated_at=clock_timestamp() WHERE host=%s "
                 "AND mode='draining' "
                 "AND (%s::bigint IS NULL OR generation=%s) "
@@ -711,9 +714,12 @@ class HostLifecycle(interface.HostLifecycle):
                 "AND (%s::float8 IS NULL OR hook_attempt_at IS NULL "
                 "     OR hook_attempt_at <= clock_timestamp()-make_interval(secs=>%s)) "
                 "RETURNING " + _ROW,
-                (actor, claims_open, claims_open, host, generation, generation,
+                (actor, claims_open, host, claims_open, host, host, generation, generation,
                  release_epoch, release_epoch, attempt_stale_after,
                  attempt_stale_after))
+            if rows:
+                tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                           "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             return rows[0] if rows else HostLifecycle(tx).get(host)
 
     def agents(self, host, generation):
@@ -766,11 +772,19 @@ class HostLifecycle(interface.HostLifecycle):
                     # #5932: the scheduled return supersedes any adapter wait.
                     "hook_wait_at=NULL,hook_wait_state=NULL,"
                     "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
-                    "claims_open=CASE WHEN %s THEN true ELSE claims_open END, "
-                    "release_state=CASE WHEN %s THEN 'busy' ELSE release_state END, "
+                    "claims_open=CASE WHEN %s AND NOT EXISTS "
+                    "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
+                    "THEN true ELSE claims_open END, "
+                    "release_state=CASE WHEN %s AND NOT EXISTS "
+                    "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
+                    "THEN 'busy' ELSE release_state END, "
                     "updated_at=clock_timestamp() WHERE host=%s AND generation=%s "
                     "AND mode='draining' AND return_at<=clock_timestamp() RETURNING " + _ROW,
-                    (open_claims, open_claims, row["host"], row["generation"]))
+                    (open_claims, row["host"], open_claims, row["host"],
+                     row["host"], row["generation"]))
+                if updated:
+                    tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                               "updated_at=clock_timestamp() WHERE singleton AND host=%s", (row["host"],))
                 # #9718: the scheduled return is a cancellation of the drain
                 # too; name it like an explicit one, once per wave (the update
                 # moves the row out of `draining`).

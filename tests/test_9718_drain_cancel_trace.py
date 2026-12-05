@@ -182,6 +182,30 @@ class DrainCancelTraceTest(_Lots):
                          ("scheduler", "return_at reached"))
         self.assertFalse(data["automatic"])
 
+    def test_return_paths_keep_claims_closed_and_cancel_ci_halt(self):
+        from ameesh.storage.postgres.vm_adapter import Queue
+        for scheduled in (False, True):
+            host = 'vmci-scheduled' if scheduled else 'vmci-explicit'
+            self.agent('worker-' + host, team='ameesh', host=host)
+            self.drain(host)
+            self.db.execute("UPDATE host_lifecycle SET claims_open=false, "
+                            "return_at=clock_timestamp()-interval '1 second' WHERE host=%s", (host,))
+            api = storage.of(self.db).host_lifecycle
+            queue = Queue(self.db)
+            epoch = queue.ci_transition_acquire(host, 60)
+            self.assertIsNotNone(epoch)
+            if scheduled:
+                result = api.expire_returns(hosts=[host])[0]
+            else:
+                result = api.undrain(host, actor='human:test')
+            self.assertEqual(result['mode'], 'returning')
+            self.assertFalse(result['claims_open'])
+            self.assertTrue(queue.ci_transition_current()['return_requested'])
+            self.assertFalse(queue.ci_transition_phase(host, epoch, 'draining', 'halt_authorized'))
+            self.assertTrue(queue.ci_transition_phase(host, epoch, 'draining', 'resuming'))
+            self.assertTrue(queue.ci_transition_phase(host, epoch, 'resuming', 'idle'))
+            self.assertTrue(queue.ci_transition_release(host, epoch))
+
 
 if __name__ == '__main__':
     unittest.main()
