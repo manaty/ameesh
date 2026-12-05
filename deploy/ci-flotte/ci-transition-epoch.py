@@ -84,6 +84,12 @@ class Fence:
                     raise Refused('epoch cannot be opened')
                 if data is None or epoch > data['epoch']:
                     self._write(dfd, {'epoch': epoch, 'open': True})
+            elif action == 'close' and (data is None or
+                                        (epoch > data['epoch'] and not data['open'])):
+                # Recovery may beat a delayed first quiesce, including after
+                # a crash immediately following slot acquisition. Persist the
+                # closure before that delayed command can open this epoch.
+                self._write(dfd, {'epoch': epoch, 'open': False})
             elif data is None or data['epoch'] != epoch:
                 raise Refused('epoch mismatch')
             elif action == 'require' and not data['open']:

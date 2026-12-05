@@ -71,6 +71,17 @@ class ResumeTest(unittest.TestCase):
             resume_module.resume(self.journal, 5, self.systemd)
         self.assertEqual(self.journal.read()['epoch'], 6)
 
+    def test_unstarted_epoch_requires_all_enrolled_runners_active(self):
+        resume_module.resume(self.journal, 5, self.systemd)
+        # A receipt from an older epoch is not proof of the new baseline.
+        self.systemd.states[R2] = 'inactive'
+        with self.assertRaises(resume_module.Refused):
+            resume_module.resume(self.journal, 6, self.systemd, {R1, R2})
+        self.systemd.states[R2] = 'active'
+        resume_module.resume(self.journal, 6, self.systemd, {R1, R2})
+        with self.assertRaises(journal_module.Refused):
+            resume_module.resume(self.journal, 4, self.systemd, {R1, R2})
+
     def test_failure_retains_all_obligations_for_retry(self):
         self.systemd.fail = True
         with self.assertRaises(OSError):

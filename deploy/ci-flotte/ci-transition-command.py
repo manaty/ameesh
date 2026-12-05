@@ -73,7 +73,7 @@ def _execute(verb, epoch, data, journal, watchdog, exclusion, drain, prepare, re
                 prepare.ready_check(epoch, expected, journal, watchdog, drain,
                                     drain.Host(), resume.Systemd())
     elif verb == 'resume':
-        exclusion.recover_if_safe(lambda: resume.resume(journal, epoch, resume.Systemd()))
+        exclusion.recover_if_safe(lambda: resume.resume(journal, epoch, resume.Systemd(), expected))
     elif verb == 'status':
         with exclusion.transition_lock():
             exclusion.ensure_not_stopping()

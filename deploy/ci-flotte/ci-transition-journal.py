@@ -99,7 +99,7 @@ class Journal:
         finally:
             os.close(dfd)
 
-    def recovered(self, epoch):
+    def recovered(self, epoch, *, allow_prior=False):
         """Read an atomic completion receipt only if no transition is active."""
         dfd = self._dir()
         try:
@@ -109,7 +109,14 @@ class Journal:
                 pass
             else:
                 raise Refused('transition journal already exists')
-            data = self._read(dfd, RECOVERED)
+            try:
+                data = self._read(dfd, RECOVERED)
+            except FileNotFoundError:
+                if allow_prior:
+                    return None
+                raise
+            if allow_prior and data['epoch'] < epoch:
+                return None
             if type(epoch) is not int or data['epoch'] != epoch:
                 raise Refused('transition epoch mismatch')
             return data

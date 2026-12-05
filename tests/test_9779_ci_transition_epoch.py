@@ -36,3 +36,17 @@ class EpochFenceTest(unittest.TestCase):
             path.chmod(0o600)
             with self.assertRaises(module.Refused):
                 module.Fence(directory).apply(1, 'open')
+
+    def test_recovery_can_close_an_epoch_before_its_first_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fence = module.Fence(directory)
+            fence.apply(1, 'close')
+            with self.assertRaises(module.Refused):
+                fence.apply(1, 'open')
+            fence.apply(2, 'close')
+            with self.assertRaises(module.Refused):
+                fence.apply(2, 'open')
+            fence.apply(3, 'open')
+            with self.assertRaises(module.Refused):
+                fence.apply(4, 'close')
+            fence.apply(3, 'require')

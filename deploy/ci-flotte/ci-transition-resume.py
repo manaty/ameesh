@@ -65,14 +65,24 @@ class Systemd:
         self._run('start', '--job-mode=fail', unit)
 
 
-def resume(journal, epoch, systemd):
+def resume(journal, epoch, systemd, expected=None):
     """Keep obligations on any failure; clear only after all runners are active."""
     try:
         data = journal.read()
     except FileNotFoundError:
         # A previous resume may have completed while its SSH reply was lost.
         # Never act on an old receipt when a new transition is present.
-        data = journal.recovered(epoch)
+        data = journal.recovered(epoch, allow_prior=True) if expected is not None else journal.recovered(epoch)
+        if data is None:
+            # The worker may have died before quiesce reached the VM. Only a
+            # complete active baseline proves there is no recovery obligation.
+            if not expected or any(systemd.state(unit) != 'active' for unit in expected):
+                raise Refused('runner baseline unavailable')
+            for unit in expected:
+                systemd.thaw(unit, 'active')
+            if any(systemd.state(unit) != 'active' for unit in expected):
+                raise Refused('runner baseline changed')
+            return
         if any(systemd.state(unit) != 'active' for unit in data['units']):
             raise Refused('recovered runner is no longer active')
         for unit in data['units']:
