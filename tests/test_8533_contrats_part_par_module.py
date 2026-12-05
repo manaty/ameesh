@@ -231,6 +231,26 @@ class LauncherModuleBoundTest(unittest.TestCase):
         (test, _why), = result.skipped
         self.assertEqual(parts._module_of(test), "test_m8533_import")
 
+    def test_a_hung_import_is_skipped_once_under_load(self):
+        """#9843 : la part épuisée à l'import, le saut du module ne court plus
+        après une alarme de 1 ms (CI chargée : un second saut
+        `test_part_epuisee`)."""
+        (self.tmp / "test_m8533_import_lent.py").write_text(
+            "import time\ntime.sleep(30)\n", encoding="utf-8")
+        self.addCleanup(sys.modules.pop, "tests.test_m8533_import_lent", None)
+        names = ["test_m8533_import_lent"] + self.install(self.following())
+
+        def hook(borne):
+            def stop_test(result, test):
+                super(type(result), result).stopTest(test)
+                if borne.module == "test_m8533_import_lent":
+                    time.sleep(0.05)  # la charge : le reste de la part passe
+            return stop_test
+        result, seconds = self.run_part(names, hook=hook)
+        self.assert_bounded(result, seconds, 1)
+        (test, _why), = result.skipped
+        self.assertEqual(parts._module_of(test), "test_m8533_import_lent")
+
     def test_import_and_run_share_one_part(self):
         """dev3 #48039 : l'import consomme la part, le run n'a que le reste."""
         (self.tmp / "test_m8533_lent.py").write_text(
