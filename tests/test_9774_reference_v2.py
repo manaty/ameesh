@@ -4,8 +4,7 @@ par le moteur d'estimation (#9771) et publiée par maillage : effort, délai et
 coût p50/p80 par type et par exécutant, avec l'effectif de chaque groupe.
 
 Fini quand : table v2 publiée sur la base de test, lecture v1 non cassée,
-alerte `estimate_bias` conservée. Tests sans base (observation, construction,
-lecture), puis sur Postgres réel (publication, `work show`, `work add`,
+alerte `estimate_bias` conservée. Tests sans base (construction, lecture),, puis sur Postgres réel (publication, `work show`, `work add`,
 alerte, table v1 encore lisible).
 """
 from __future__ import annotations
@@ -13,7 +12,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from ameesh import estimates, exploitation, registry, storage, work
+from ameesh import estimates, exploitation, registry, storage, work, work_estimate
 
 from .support import PgTestCase
 
@@ -22,33 +21,17 @@ NOW = 1_800_000_000.0
 
 def _obs(i, *, type_="evolution", app="ameesh", model="opus-5.5", effort="high",
          assignee="dev1", agent=30.0, delay_min=120.0, usd=1.5):
-    created = NOW - delay_min * 60
-    return {"id": i, "app": app, "workstream": None, "type": type_,
-            "change_size": "m", "assignee": assignee, "created_ts": created,
-            "started_ts": created + 600, "delivered_ts": NOW,
-            "delivery_minutes": None, "agent_minutes": agent,
-            "review_minutes": 10.0, "ci_minutes": 5.0, "human_minutes": 0.0,
-            "cost_usd": usd, "model": model, "effort": effort}
-
-
-class ObservationTest(unittest.TestCase):
-
-    def test_agent_humain_et_trous(self):
-        o = estimates.observation(_obs(1, delay_min=90))
-        self.assertEqual((o["project"], o["profile"], o["effort_minutes"]),
-                         ("ameesh", "opus-5.5/high", 30.0))
-        self.assertEqual((o["delay_minutes"], o["assignment_minutes"]), (90.0, 10.0))
-        self.assertIsNone(o["delivery_minutes"])
-        # un humain : son profil, jamais un couple modèle/effort
-        self.assertEqual(estimates.observation(
-            _obs(2, assignee="human:ana", model=None, effort=None))["profile"],
-            "human:ana")
-        # aucun tour de l'auteur : profil inconnu, pas inventé
-        self.assertEqual(estimates.observation(
-            _obs(3, model=None, effort=None))["profile"], "?")
-        # effort absent du tour : le trou reste visible
-        self.assertEqual(estimates.observation(_obs(4, effort=None))["profile"],
-                         "opus-5.5/?")
+    """Une observation du moteur, comme `work_estimate.observation` la rend."""
+    if assignee.startswith("human:"):
+        profile = assignee
+    else:
+        profile = "%s/%s" % (model, effort) if model else "?"
+    return {"lot": i, "project": app, "type": type_, "size": "m",
+            "profile": profile, "effort_minutes": agent,
+            "delay_minutes": delay_min, "cost_usd": usd,
+            "stages": {"assignment": 10.0, "work": agent, "review": 10.0,
+                       "ci": 5.0, "human": 0.0},
+            "delivered_ts": NOW}
 
 
 class BuildV2Test(unittest.TestCase):
@@ -198,12 +181,12 @@ class ReferenceV2PgTest(PgTestCase):
                            estimate=minutes * 10, size="m", app="ameesh")
             self._deliver(lot["id"], minutes=minutes)
 
-        rows = storage.of(self.db).work.estimate_observations(limit=100)
-        self.assertEqual(len(rows), 5)
-        row = rows[0]
-        self.assertEqual((row["model"], row["effort"], row["cost_usd"]),
-                         ("opus-5.5", "high", 0.75))
-        self.assertIsNone(row["delivery_minutes"])
+        # le corpus est celui de `work estimate` (#9773) : un tour annulé ne
+        # compte ni dans le coût ni dans le profil
+        corpus = work_estimate.observations(self.db, limit=100)
+        self.assertEqual(len(corpus), 5)
+        self.assertEqual((corpus[0]["profile"], corpus[0]["cost_usd"]),
+                         ("opus-5.5/high", 0.75))
 
         proc = self.mesh("work", "estimates", "--publish", "--actor", "human:smichea",
                          "--mesh", "manaty")
@@ -260,10 +243,14 @@ class ReferenceV2PgTest(PgTestCase):
                            estimate=60, size="m", app="ameesh")
             self._deliver(lot["id"], minutes=minutes, agent="dev2",
                           model="deepseek", effort="max", agent_minutes=100)
-        self.assertEqual(estimates.assignee_profile(self.db, "dev2"), "deepseek/max")
-        self.assertEqual(estimates.assignee_profile(self.db, "human:ana"), "human:ana")
-        self.assertIsNone(estimates.assignee_profile(self.db, "dev3"))   # aucun tour
-        self.assertIsNone(estimates.assignee_profile(self.db, None))
+        self.assertEqual(estimates.assignee_profile(self.db, self.cfg, "dev2"),
+                         "deepseek/max")
+        self.assertEqual(estimates.assignee_profile(self.db, self.cfg, "human:ana"),
+                         "human:ana")
+        # aucun tour, aucun modèle au registre : pas de profil
+        self.assertIsNone(estimates.assignee_profile(self.db, self.cfg, "dev3"))
+        self.assertIsNone(estimates.assignee_profile(self.db, self.cfg, "nobody"))
+        self.assertIsNone(estimates.assignee_profile(self.db, self.cfg, None))
         estimates.publish(self.db, actor="human:smichea", mesh_name="manaty")
 
         # work add : le profil de l'assigné choisit son groupe
@@ -296,7 +283,7 @@ class ReferenceV2PgTest(PgTestCase):
         # un humain : son profil est résolu, mais son groupe n'est pas publié
         # (#7034 §8) : repli sur le projet × type
         ref = estimates.proposal_v2(self.db, app="ameesh", type="evolution",
-                                    assignee="human:ana")
+                                    assignee="human:ana", cfg=self.cfg)
         self.assertEqual((ref["effort"]["level"], ref["delay"]["level"]),
                          ("project,type", "project,type"))
 

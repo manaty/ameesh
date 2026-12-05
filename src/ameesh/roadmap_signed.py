@@ -33,11 +33,16 @@ def _scope(kind, project_id, version, content):
 def link_content(project_id, proposal):
     """The proposal being verified: its version, revision, author, target and canon."""
     lot = proposal.get("lot_id")
-    return "|".join((
+    content = "|".join((
         "ameesh-roadmap-verify/1", project_id, str(int(proposal["version"])), proposal["revision"],
         proposal["relation"], "package" if lot is None else "lot",
         str(lot) if lot is not None else proposal["package_id"],
         proposal.get("package_canon") or "", proposal["actor"]))
+    # #9802: a phase attachment is part of what the owner verifies. Proposals
+    # written before the column existed keep their original clause byte for byte.
+    if proposal.get("milestone"):
+        content += "|" + proposal["milestone"]
+    return content
 
 
 def link_scope(project_id, proposal):

@@ -787,41 +787,6 @@ _V2_LADDER = (("project", "type", "profile"), ("type", "profile"),
 _HUMAN_PREFIX = "human:"
 
 
-def observation(row: dict) -> dict:
-    """#9774 : un lot livré (`work.estimate_observations`) en observation du
-    moteur. Effort : minutes d'agent des tours attribués ; délai : demande →
-    livraison ; étapes : attente d'assignation (demande → début), travail,
-    humain, relecture, CI, livraison après la fusion ; coût : tours
-    attribués ; profil : modèle/effort de l'auteur (#9770). Un trou reste
-    None : le moteur ne l'invente pas."""
-    def minutes(start, end):
-        if start is None or end is None:
-            return None
-        return max(0.0, float(end) - float(start)) / 60.0
-
-    assignee = row.get("assignee") or ""
-    if assignee.lower().startswith(_HUMAN_PREFIX):
-        profile = profile_key({"assignee": assignee})
-    elif row.get("model") is None and row.get("effort") is None:
-        profile = UNKNOWN          # aucun tour de l'auteur : pas de profil
-    else:
-        profile = profile_key({"model": row.get("model"), "effort": row.get("effort")})
-    return {"lot": row.get("id"),
-            "project": row.get("app") or row.get("workstream"),
-            "type": row.get("type"), "size": row.get("change_size"),
-            "profile": profile,
-            "effort_minutes": row.get("agent_minutes"),
-            "delay_minutes": minutes(row.get("created_ts"), row.get("delivered_ts")),
-            "assignment_minutes": minutes(row.get("created_ts"), row.get("started_ts")),
-            "work_minutes": row.get("agent_minutes"),
-            "human_minutes": row.get("human_minutes"),
-            "review_minutes": row.get("review_minutes"),
-            "ci_minutes": row.get("ci_minutes"),
-            "delivery_minutes": row.get("delivery_minutes"),
-            "cost_usd": row.get("cost_usd"),
-            "delivered_ts": row.get("delivered_ts")}
-
-
 def _private(row: dict) -> bool:
     """#7034 §8 : les performances d'une personne ne sont visibles que d'elle
     et du responsable du projet ; la table publiée est lue par toute
@@ -834,15 +799,16 @@ def build_reference_v2(rows: list[dict], agents: dict | None, observations: list
                        min_samples: int | None = None) -> dict:
     """La table `ameesh-estimate-reference/2` : la v1 (`build_reference`,
     inchangée) et, sous `engine`, les tables du moteur par type, par type et
-    exécutant, par projet et type (`ENGINE_TABLES`). `observations` vient de
-    `work.estimate_observations` ; `mesh` dit quel maillage publie (chaque
-    maillage a sa base, donc sa table)."""
+    exécutant, par projet et type (`ENGINE_TABLES`). `observations` est le
+    corpus du moteur, le même que `work estimate` (`work_estimate.observations`,
+    #9773) ; `mesh` dit quel maillage publie (chaque maillage a sa base, donc
+    sa table)."""
     from . import estimation_engine as engine
 
     body = build_reference(rows, agents, now=now)
     body["schema"] = REFERENCE_SCHEMA_V2
     minimum = engine.MIN_SAMPLES if min_samples is None else int(min_samples)
-    model = engine.build([observation(r) for r in observations], min_samples=minimum)
+    model = engine.build(observations, min_samples=minimum)
     tables, private = {}, 0
     for level in ENGINE_TABLES:
         kept = []
@@ -872,11 +838,12 @@ def publish(db, *, actor: str = "", now: float | None = None,
     vigueur n'écrit rien (`unchanged`) — republier la même table ne doit ni
     créer une ligne ni relancer les alertes `estimate_bias` ; les biais
     gardent leur date d'épisode."""
-    from . import account_claims, registry
+    from . import account_claims, registry, work_estimate
 
-    work_store = storage.of(db).work
-    rows = work_store.estimate_history(app=None, limit=HISTORY_LIMIT)
-    observations = work_store.estimate_observations(limit=HISTORY_LIMIT)
+    rows = storage.of(db).work.estimate_history(app=None, limit=HISTORY_LIMIT)
+    # sans `seen_by` : aucun profil humain n'est lisible (#7034 §8), ces lots
+    # nourrissent les groupes sans profil
+    observations = work_estimate.observations(db, limit=HISTORY_LIMIT)
     agents = {a["name"]: a for a in registry.overview(db)}
     mesh = {"identity": account_claims.mesh_identity(db),
             "name": " ".join(str(mesh_name or "").split()) or None}
@@ -985,44 +952,39 @@ def lookup_v2(body: dict, *, project=None, type=None, profile=None) -> dict | No
     return out
 
 
-def assignee_profile(db, assignee) -> str | None:
+def assignee_profile(db, cfg, assignee) -> str | None:
     """#9774 : le profil d'exécutant d'un assigné, pour lire la v2 par
-    exécutant : `human:<id>` pour un humain, sinon le couple modèle/effort de
-    son dernier tour valide (#9770 : le tour fait foi, jamais l'effort courant
-    du registre). None : pas d'assigné, aucun tour, profil incomplet — la
-    lecture remonte alors aux groupes sans profil."""
-    name = str(assignee or "").strip()
-    if not name:
+    exécutant — celui de `work estimate` (`work_estimate.assignee_profile`,
+    #9773 : `human:<id>`, sinon le couple modèle/effort du registre complété
+    par le dernier tour). None : pas d'assigné, assigné inconnu, profil
+    incomplet ; la lecture remonte alors aux groupes sans profil."""
+    from . import work_estimate
+
+    if not str(assignee or "").strip():
         return None
-    if name.lower().startswith(_HUMAN_PREFIX):
-        key = profile_key({"assignee": name})
-    else:
-        try:
-            turn = storage.of(db).turn_costs.last_profile(name)
-        except Exception:  # noqa: BLE001 - grand livre illisible : groupes sans profil
-            return None
-        if not turn:
-            return None
-        key = profile_key({"model": turn.get("model"), "effort": turn.get("effort")})
-    if key.endswith("/" + UNKNOWN) or key.startswith(UNKNOWN + "/") \
+    try:
+        _label, key = work_estimate.assignee_profile(db, cfg, assignee)
+    except Exception:  # noqa: BLE001 - assigné illisible : groupes sans profil
+        return None
+    if not key or UNKNOWN in key.replace("#", "/").split("/") \
             or key == _HUMAN_PREFIX + UNKNOWN:
         return None
     return key
 
 
 def proposal_v2(db, *, app=None, type=None, profile=None,  # noqa: A002
-                assignee=None) -> dict | None:
+                assignee=None, cfg=None) -> dict | None:
     """#9774 : la référence v2 d'un lot (`work add`, `work show`) : effort et
     délai p50/p80 avec leur groupe et leur effectif, la table (`id`), sa date,
     son auteur et son maillage ; None sur une table v1 ou sans groupe assez
     fourni. `assignee` donne le profil (`assignee_profile`) quand `profile`
-    manque. Lit la table en vigueur et le dernier tour de l'assigné ; aucun
-    calcul sur l'historique."""
+    manque. Lit la table en vigueur et l'assigné ; aucun calcul sur
+    l'historique."""
     ref = current_reference(db)
     if ref is None:
         return None
     if profile is None and assignee:
-        profile = assignee_profile(db, assignee)
+        profile = assignee_profile(db, cfg, assignee)
     found = lookup_v2(ref["body"], project=app, type=type, profile=profile)
     if found is None:
         return None

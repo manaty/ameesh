@@ -2273,7 +2273,7 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
         # #9774 : effort et délai p50/p80 de la table v2 (sans table v2 : None)
         item["estimate_reference_v2"] = estimates.proposal_v2(
             db, app=item.get("app"), type=item.get("type"),
-            assignee=item.get("assignee"))
+            assignee=item.get("assignee"), cfg=cfg)
         # L160d : résolutions préparées où le lot est l'un des deux côtés
         from . import resolutions
         item["resolutions"], error = resolutions.of_lot_or_error(db, lot_id)
@@ -2626,7 +2626,8 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 print("reference: %s" % estimates.proposal_label(ref))
                 ref_v2 = estimates.proposal_v2(db, app=item.get("app"),
                                                type=item.get("type"),
-                                               assignee=item.get("assignee"))
+                                               assignee=item.get("assignee"),
+                                               cfg=cfg)
                 if ref_v2 is not None:
                     print("reference v2: %s" % estimates.proposal_v2_label(ref_v2))
                 # L157c: planned dates at the p80, in the assignee's queue ordered
@@ -3453,7 +3454,8 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             done = work.merged(db, args.id, sha=args.sha or "", note=_note_arg(args.note),
                                actor=args.actor, repo=args.repo,
                                migration_landed=args.migration_landed,
-                               cfg=cfg, announce=_declare_constat, pr=args.pr)
+                               cfg=cfg, announce=_declare_constat, pr=args.pr,
+                               delivery_branch=args.delivery_branch)
             if done["result"] == "already":
                 # #3413 : dire ce qui a été fait (ou pourquoi rien ne l'a été) ;
                 # « nothing to do » cachait la relecture non ouverte et son motif.
@@ -5209,7 +5211,9 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     pw_merged.add_argument("--pr", default=None, metavar="OWNER/REPO#N",
                            help=("#2603: a merged PR outside the %s's repository (canon, home); "
                                 "its head must be the %s's freeze, and its merge commit must be "
-                                "in the repository's default branch") % (v.noun, v.noun))
+                                "in the delivery branch (default: repository default branch)") % (v.noun, v.noun))
+    pw_merged.add_argument("--delivery-branch", default="", metavar="BRANCH",
+                           help="delivery branch of the external PR repository (default: its default branch); requires --pr")
     pw_merged.add_argument("--migration-landed", type=int, default=None, metavar="N",
                            help=("the migration number that actually landed (L122/#1567), when "
                                 "the landing renumbered the reservation; recorded with the "

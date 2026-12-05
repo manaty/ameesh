@@ -12,8 +12,9 @@ observations passed to it, opens no file, socket or database, writes nothing,
 and reads no clock. Callers gather delivered lots and pass them in; the engine
 never queries a backend.
 
-Out of scope here (later lots): the `work estimate` command (#9773), the
-published reference table v2 (#9774), automatic estimation on `work add`
+Out of scope here (later lots): the command itself (#9773; its data adapter and
+text output are described in [estimation-command.md](estimation-command.md)),
+the published reference table v2 (#9774), automatic estimation on `work add`
 (#9775), human effort from traces (#9777), and the daily bias report (#9776).
 Lot #9771 fixed the input facts, the grouping/fallback rules and the output
 contract those lots consume; lot #9772 added similar lots, the rework cost and
@@ -307,14 +308,9 @@ unchanged (`groups`, `estimators`, `bias`, `min_lots`, `bias_range`,
   with `lots`, `effort`/`delay`/`cost` (`samples`, `p50`, `p80`,
   `insufficient`) and the six `stages`.
 
-The adapter is `estimates.observation` over `work.estimate_observations`:
-effort = `work_item_measures.agent_minutes` only when `agent_source = 'turns'`
-(otherwise a hole); delay = delivery − creation; `assignment` = start −
-creation; `work`/`review`/`ci`/`human` from the measures; `delivery` = the
-first `delivered` milestone − the effective merge, a hole when the merge is
-the delivery; cost = non-void, non-device turns of the lot; profile = the
-model/effort of most of the assignee's turns on the lot (`?` without turn),
-`human:<id>` for a human assignee.
+The observations are the corpus of `work estimate` (#9773,
+`work_estimate.observations`), read without a requester: one definition of
+effort, delay, stages, cost and profile for the command and the table.
 
 Privacy (#7034 §8): the table is read by the whole team, so no
 `human:<id>` group is published; they are counted in
@@ -325,10 +321,10 @@ profile.
 group, sample count) from `estimates.proposal_v2`, read along the ladder
 `project,type,profile` → `type,profile` → `project,type` → `type`, per
 quantity; `work show --json` carries it as `estimate_reference_v2`. The
-profile is the assignee's (`estimates.assignee_profile`): `human:<id>` for a
-human, else the model/effort of the agent's last valid turn
-(`turn_costs.last_profile`, never the registry's current effort); without an
-assignee, a turn or a complete profile, the profile levels are skipped. A v1
+profile is the assignee's, resolved as `work estimate` does
+(`work_estimate.assignee_profile`: `human:<id>` for a human, else the
+registry's model/effort completed by the last turn); without an assignee or
+a complete profile, the profile levels are skipped. A v1
 table in force stays readable: the v1 line is shown, the v2 one is absent.
 
 ## Privacy
@@ -336,7 +332,8 @@ table in force stays readable: the v1 line is shown, the v2 one is absent.
 A `human:<id>` profile makes an observation and an estimate person-identifiable.
 The engine is an internal calculation; it does not enforce visibility or
 retention. The calling layer must apply the visibility rules (the person and
-the project owner only) and the 12-month sliding retention decided by the owner;
+the project owner only) and the 12-month sliding retention decided by the owner
+(both implemented for human effort in [human-effort.md](human-effort.md), #9777);
 agent profiles remain visible to the whole team. The engine never ranks people
 and exposes no name beyond the profile key it was given.
 

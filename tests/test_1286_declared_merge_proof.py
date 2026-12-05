@@ -330,6 +330,27 @@ class DeclaredMergeProofTest(unittest.TestCase):
         self.refused_pr("content not delivered", baseRefName="canon/already-merged",
                         compare="ahead")
 
+    def test_explicit_delivery_branch_is_verified_and_recorded(self):
+        item, patches = self._pr_mocks("a" * 40, repo_rc=1)
+        with patches[0], patches[1], patches[2] as gh, \
+                mock.patch.object(work, "close_merged", return_value={
+                    "result": "merged", "item": item}) as close:
+            work.merged(object(), 637, pr="acme/home#112", delivery_branch="release/develop")
+        self.assertIn("release%2Fdevelop", gh.call_args.args[0][1])
+        self.assertIn("delivery branch release/develop", close.call_args.kwargs["extra"])
+
+    def test_explicit_delivery_branch_still_requires_containment(self):
+        item, patches = self._pr_mocks("a" * 40, compare="ahead")
+        with patches[0], patches[1], patches[2], \
+                mock.patch.object(work, "close_merged") as close:
+            with self.assertRaisesRegex(work.WorkError, "content not delivered"):
+                work.merged(object(), 637, pr="acme/home#112", delivery_branch="develop")
+            close.assert_not_called()
+
+    def test_delivery_branch_requires_pr(self):
+        with self.assertRaisesRegex(work.WorkError, "requires --pr"):
+            work.merged(object(), 637, sha="b" * 40, delivery_branch="develop")
+
     def test_a_dead_base_later_merged_into_default_passes(self):
         """Une base morte ensuite refusionnée dans le défaut passe : le commit
         de fusion y est alors ancêtre (`behind`)."""

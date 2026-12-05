@@ -14,11 +14,31 @@
     "data": {"type": "object"},
     "reason": {"type": "string", "minLength": 1},
     "source": {"$ref": "#/$defs/reference"},
-    "signed_decision": {"type": "integer", "minimum": 1, "description": "Owner-signed ameesh decide decision approving a verify or a delegated accept-target/revise-forecast (#9747)."}
+    "signed_decision": {"type": "integer", "minimum": 1, "description": "Owner-signed ameesh decide decision approving a verify or a delegated accept-target/revise-forecast (#9747)."},
+    "approval": {
+      "type": "object",
+      "description": "The client's approval reference for a bound agent date delegate (#9802). The card's delegates.dates is the authority; ameesh checks the shape, not the external approval.",
+      "required": ["human", "at", "ref"],
+      "additionalProperties": false,
+      "properties": {
+        "human": {"type": "string", "pattern": "^human:"},
+        "at": {"type": "string", "format": "date-time"},
+        "ref": {"type": "string", "minLength": 1, "maxLength": 500}
+      }
+    }
   },
   "allOf": [{
     "if": {"required": ["signed_decision"]},
     "then": {"properties": {"operation": {"enum": ["verify", "accept-target", "revise-forecast"]}}}
+  }, {
+    "if": {"required": ["approval"]},
+    "then": {
+      "properties": {"operation": {"enum": ["milestone", "accept-target", "revise-forecast"]}},
+      "not": {"required": ["signed_decision"]}
+    }
+  }, {
+    "if": {"properties": {"operation": {"enum": ["detach", "verify"]}}},
+    "then": {"properties": {"data": {"not": {"required": ["milestone"]}}}}
   }],
   "if": {"properties": {"operation": {"enum": ["attach", "detach", "verify"]}}},
   "then": {
@@ -31,7 +51,8 @@
         "properties": {
           "target_kind": {"enum": ["package", "lot"]},
           "target_id": {"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]},
-          "relation": {"enum": ["contribution", "prerequisite"]}
+          "relation": {"enum": ["contribution", "prerequisite"]},
+          "milestone": {"type": "string", "minLength": 1, "maxLength": 200}
         }
       }
     }

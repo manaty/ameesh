@@ -19,6 +19,8 @@
   ameesh work plan <id|fiche> [--start J] [--end J] [--delivery J] [--source S]  (L96)
                   [--estimate 90m] [--estimate-source S]                (L157, une tâche)
   ameesh work estimates [--app P] [--json]   (L157 : écarts réel/estimé, pour l'auditeur)
+  ameesh work estimate <lot> [--assignee X] [--explain] [--json]   (#9773 :
+                  effort, délai et coût en p50/p80 depuis le moteur #9771)
   ameesh work packet record <porteur> [--repo R] [--base SHA] [--head REF]
                              [--expect-pushed SHA] [--dry-run]
   ameesh work packet show <lot|porteur> [--json]   (#2443 : paquet d'une unité)
@@ -46,7 +48,7 @@ from .deprecated import DeprecatedAlias
 
 COMMANDS = ("link", "close", "sync-merges", "sync-branches", "sync-packets", "sync-github",
             "project-github",
-            "plan", "estimates", "schedule", "measure", "packet")
+            "plan", "estimate", "estimates", "schedule", "measure", "packet")
 
 
 def add_parsers(work_sub, func) -> None:
@@ -204,7 +206,7 @@ def add_parsers(work_sub, func) -> None:
     p_plan.add_argument("--executor", metavar="NAME",
                         help="#6043: with --project, the lots reserved to this external "
                              "executor count as ready for it")
-    p_plan.add_argument("--capacity-plan", metavar="JSON", help="forecast a capacity/graph snapshot (#4201)")
+    p_plan.add_argument("--capacity-plan", metavar="JSON", help="forecast a capacity/graph snapshot: p50/p80, human calendars, budget, milestones (#4201, #9791)")
     p_plan.add_argument("--previous-plan", metavar="JSON", help="previous capacity forecast; report moved lots")
     p_plan.add_argument("--start", dest="debut", default=None,
                         help="planned start: YYYY-MM-DD, tomorrow, monday...; - clears")
@@ -231,6 +233,22 @@ def add_parsers(work_sub, func) -> None:
     p_plan.add_argument("--actor", default="")
     p_plan.add_argument("--json", action="store_true")
     p_plan.set_defaults(func=func)
+
+    p_est_one = work_sub.add_parser(
+        "estimate", help="#9773: effort, delay and cost of a work item at p50/p80 "
+                         "(read-only; text or --json, schema ameesh-estimate/1)")
+    p_est_one.add_argument("id", type=int, metavar="LOT",
+                           help="work item to estimate")
+    p_est_one.add_argument("--assignee", default=None, metavar="NAME",
+                           help="estimate for this executor instead of the lot's "
+                                "assignee: an agent name, human:<id>, or a Member "
+                                "of the canon")
+    p_est_one.add_argument("--explain", action="store_true",
+                           help="show the target, each group and its effectif, the "
+                                "fallback path and (when available) similar lots")
+    p_est_one.add_argument("--json", action="store_true",
+                           help="schema ameesh-estimate/1")
+    p_est_one.set_defaults(func=func)
 
     p_est = work_sub.add_parser(
         "estimates", help="actual/estimated gaps of delivered work items, by work item type and by "
@@ -304,6 +322,17 @@ def run(db, args: argparse.Namespace, cfg=None) -> int:
     command = args.work_command
     if command == "plan":
         return _plan(db, args, cfg)
+    if command == "estimate":
+        from . import work_estimate
+        body, item, assignee, restricted = work_estimate.estimate(
+            db, args.id, assignee=args.assignee, cfg=cfg)
+        if args.json:
+            print(json.dumps(body, ensure_ascii=False, indent=2))
+        else:
+            print(work_estimate.format_estimate(body, item, assignee=assignee,
+                                                explain=args.explain,
+                                                restricted=restricted))
+        return 0
     if command == "estimates":
         from . import estimates
         if args.publish:
@@ -436,7 +465,7 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         canons = canon.load_configured(cfg) if project and cfg is not None else None
         try:
             out = capacity_plan.run_file(capacity_path, previous_path=args.previous_plan,
-                                         db=db, project=project, canons=canons)
+                                         db=db, project=project, canons=canons, cfg=cfg)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise work.WorkError("invalid capacity plan: %s" % exc) from exc
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -457,7 +486,15 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         else:
             print("%s: %s" % (project, out["phase"]))
             if saved:
-                print("capacity forecast: %s" % saved["forecast"]["end"])
+                forecast = saved["forecast"]
+                print("capacity forecast: p50 %s · p80 %s" % (
+                    forecast.get("end"), forecast.get("p80_end") or forecast.get("end")))
+                for milestone in forecast.get("milestones", []):
+                    p50 = (milestone.get("p50") or {}).get("date") or "—"
+                    p80 = (milestone.get("p80") or {}).get("date") or "—"
+                    print("  milestone %s: p50 %s · p80 %s%s" % (
+                        milestone.get("id"), p50, p80,
+                        " (reference table missing)" if forecast.get("reference", {}).get("published") is False else ""))
             projected = {r["id"]: r for r in saved["forecast"]["lots"]} if saved else {}
             for row in out["lots"]:
                 dates = " · ".join("%s %s" % (label, row[key]) for label, key in

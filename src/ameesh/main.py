@@ -314,6 +314,10 @@
   ameesh watch enable --agent A [--every 30m] | disable --agent A | show [--json]
         L121: the watch of an agent, a timer on this host that sends it the
         versioned instruction (consignes/veille.md), shown in `ameesh projects`;
+  ameesh work estimate <lot> [--assignee X] [--explain] [--json]
+        #9773: effort, delay and cost of one {work} at p50/p80 (read-only,
+        schema ameesh-estimate/1; `--explain` shows the group, effectif and
+        fallback path);
   ameesh work estimates [--app P] [--json]
         L157: actual/estimated gaps of delivered {works} (median, p80) by
         type and by estimate author; every {work} carries an estimated
@@ -579,6 +583,10 @@ def _dispatch(argv: list[str] | None) -> int:
         # L84: read API, local mode
         from . import serve
         return serve.main(rest)
+    if command == "effort":
+        # #9777: human effort deduced from traces (private, 12 months)
+        from . import human_effort
+        return human_effort.main(rest)
     if command == "events":
         # L85: the event log of `GET /api/v1/events`
         from . import events

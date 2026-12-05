@@ -42,18 +42,27 @@ def parse_decision(text):
     if "signed_decision" in doc and (type(doc["signed_decision"]) is not int or doc["signed_decision"] <= 0):
         raise ValueError("signed_decision must be a positive decision ID")
     if doc["operation"] in ("attach", "detach", "verify"):
-        if set(doc["data"]) != {"relation", "target_kind", "target_id"}:
+        data_fields = set(doc["data"])
+        if (not {"relation", "target_kind", "target_id"} <= data_fields
+                or data_fields - {"relation", "target_kind", "target_id", "milestone"}):
             raise ValueError("attach/detach/verify need relation, target_kind and target_id")
+        if "milestone" in data_fields and doc["operation"] != "attach":
+            raise ValueError("only attach names a milestone")
         optional = {"signed_decision"} if doc["operation"] == "verify" else set()
     else:
         required.add("source")
         optional = {"reason"}
         if doc["operation"] in ("accept-target", "revise-forecast"):
             optional.add("signed_decision")
+        if doc["operation"] in lifecycle.DELEGATED_OPERATIONS:
+            optional.add("approval")
     if missing := required - doc.keys():
         raise ValueError("missing fields: " + ", ".join(sorted(missing)))
     if unknown := doc.keys() - required - optional:
         raise ValueError("unknown fields: " + ", ".join(sorted(unknown)))
+    if "approval" in doc:
+        if not isinstance(doc["approval"], dict) or set(doc["approval"]) != {"human", "at", "ref"}:
+            raise ValueError("approval needs human, at and ref")
     return doc
 
 
@@ -63,11 +72,13 @@ def apply(db, project_id, doc, actor, binding_id=None):
                                  target_id=doc["data"]["target_id"], relation=doc["data"]["relation"],
                                  action=doc["operation"], actor=actor, expected_revision=doc["revision"],
                                  request_id=doc["decision_id"], expected_version=doc["expected_version"], binding_id=binding_id,
-                                 signed_decision=doc.get("signed_decision"))
+                                 signed_decision=doc.get("signed_decision"),
+                                 milestone=doc["data"].get("milestone"))
     return lifecycle.apply(db, project_id, actor=actor, revision=doc["revision"],
                            expected_version=doc["expected_version"], decision_id=doc["decision_id"],
                            operation=doc["operation"], data=doc["data"], source=doc["source"],
-                           reason=doc.get("reason"), signed_decision=doc.get("signed_decision"))
+                           reason=doc.get("reason"), signed_decision=doc.get("signed_decision"),
+                           approval=doc.get("approval"), binding_id=binding_id)
 
 
 def scope(tx, project_id, doc, actor):
@@ -97,6 +108,8 @@ def _summary(definition, status):
     return {
         "id": definition["id"], "title": definition["title"], "outcome": definition["outcome"],
         "responsible": definition["responsible"], "revision": definition["revision"],
+        "first_milestone": definition.get("first_milestone"),
+        "target": definition.get("target"),
         "state": status["state"], "initial_delivery_target": delivery and delivery["initial_target"],
         "delivery_forecast": delivery and delivery["forecast"],
         "next_milestone": milestones.get(status["next_milestone"]), "last_verified": status["last_verified"],
@@ -177,11 +190,15 @@ def run(db, cfg, args, doc=None):
     actor = identity.actor(cfg, db, args.actor, canon_id=canon_id)
     if args.command == "apply":
         binding_id = None
-        if doc["operation"] in ("attach", "detach") and not actor.startswith("human:"):
+        if not actor.startswith("human:") and (
+                doc["operation"] in ("attach", "detach")
+                or doc["operation"] in lifecycle.DELEGATED_OPERATIONS):
             from . import session_bindings
             row = session_bindings.by_ancestry(cfg, db)
             if not row or row.get("agent") != actor:
-                raise ValueError("project link requires this agent's active L41 session binding")
+                what = ("project link" if doc["operation"] in ("attach", "detach")
+                        else "delegated project decision")
+                raise ValueError("%s requires this agent's active L41 session binding" % what)
             binding_id = row["id"]
         return {"schema": SCHEMA, "project": args.project,
                 "event": apply(db, args.project, doc, actor, binding_id=binding_id)}

@@ -576,6 +576,10 @@ class Config:
     host_gate_drain: float = 0.0
     #: L159i: require the Linux guard heartbeat in a mediated VM's file gate.
     host_gate_lending: bool = False
+    #: #9777 : collecte nominative de l'effort humain sur cet hôte, éteinte par
+    #: défaut ; allumée par le déploiement de #9801 (frontière SQL), jamais
+    #: par la base (le réglage de la base seul ne suffit pas)
+    human_effort_collection: bool = False
     #: politique de session par défaut d'un agent sans réglage (0025, L26) :
     #: `par-lot` (rotation au changement de lot, plus la rotation sur la
     #: taille), `taille` (rotation sur la taille seulement), `jamais`
@@ -1511,6 +1515,9 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
                                     False, "AMEESH_HOST_MEDIATED")),
         host_gate_lending=bool(_as_bool(pick("AMEESH_HOST_GATE_LENDING", default=cfg.host_gate_lending),
                                        False, "AMEESH_HOST_GATE_LENDING")),
+        human_effort_collection=bool(_as_bool(
+            pick("AMEESH_HUMAN_EFFORT_COLLECTION", default=cfg.human_effort_collection),
+            False, "AMEESH_HUMAN_EFFORT_COLLECTION")),
         host_gate_drain=float(_as_count(pick("AMEESH_HOST_GATE_DRAIN"),
                                         int(cfg.host_gate_drain))),
     )
