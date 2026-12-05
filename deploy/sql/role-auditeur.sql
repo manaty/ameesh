@@ -76,6 +76,7 @@ DECLARE
     possede text;
     reglages text;
     admin boolean;
+    rel text;
 BEGIN
     IF r = e OR r = c OR e = c THEN
         RAISE EXCEPTION 'rôles confondus (role=%, etat=%, contenus=%) ; transaction annulée',
@@ -137,9 +138,20 @@ BEGIN
 
     -- Droits directs remis à zéro : seuls les contrats hérités comptent.
     IF s IS NOT NULL THEN
-        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', s, r);
-        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', s, r);
-        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM %I', s, r);
+        -- #9801 : relation par relation, celles de l'installateur (ou d'un
+        -- rôle dont il est membre) : `ON ALL TABLES` échoue en bloc sur une
+        -- table d'un propriétaire dédié (human_effort*).
+        FOR rel IN SELECT format('%I.%I', s, k.relname) FROM pg_class k
+                    JOIN pg_namespace n ON n.oid = k.relnamespace
+                   WHERE n.nspname = s AND k.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+                     AND pg_has_role(current_user, k.relowner, 'USAGE') LOOP
+            EXECUTE format('REVOKE ALL ON %s FROM %I', rel, r);
+        END LOOP;
+        FOR rel IN SELECT p.oid::regprocedure::text FROM pg_proc p
+                    WHERE p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = s)
+                      AND pg_has_role(current_user, p.proowner, 'USAGE') LOOP
+            EXECUTE format('REVOKE ALL ON ROUTINE %s FROM %I', rel, r);
+        END LOOP;
         EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', s, r);
     END IF;
 

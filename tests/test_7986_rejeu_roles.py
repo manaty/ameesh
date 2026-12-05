@@ -286,6 +286,10 @@ class RejeuRolesTest(PgTestCase):
         if proc.returncode:
             raise AssertionError("role-human-effort.sql : %s" % proc.stderr)
         cls.db.execute('CREATE ROLE "%s" NOLOGIN' % cls.executor)
+        cls.bureau = "t_rejeu_bureau_" + suffix
+        proc = cls.psql("role-bureau.sql", role=cls.bureau, agent="bureau", host=cls.cfg.host)
+        if proc.returncode:
+            raise AssertionError("role-bureau.sql : %s" % proc.stderr)
 
     @classmethod
     def _release_lock(cls) -> None:
@@ -315,7 +319,7 @@ class RejeuRolesTest(PgTestCase):
                  "ameesh_canon_sync", "ameesh_it_proof", "ameesh_it_qa",
                  "ameesh_pod_provisioner", "ameesh_pod_admission"]
         for attribut in ("owner", "foreign_owner", "effort_owner", "effort_readers",
-                         "executor"):
+                         "executor", "bureau"):
             if cls.__dict__.get(attribut):
                 roles.append(getattr(cls, attribut))
         for role in roles:
@@ -421,8 +425,12 @@ class RejeuRolesTest(PgTestCase):
         proc = self.replay("rejeu-module-writers.sql")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("contrat tenu", proc.stdout)
+        # B #50956 : le rejeu des connexions limitées (staging.sh, droits_limites)
+        proc = self.replay("rejeu-droits-limites.sql", role=self.bureau)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("contrat bureau conforme", proc.stdout)
         for table in ("human_effort", "human_effort_people", "human_effort_settings"):
-            for role in (self.executor, "ameesh_canon_sync", self.owner):
+            for role in (self.executor, "ameesh_canon_sync", self.bureau, self.owner):
                 with self.subTest(table=table, role=role):
                     self.assertFalse(self.table_priv(role, table, "SELECT"))
         proc = self.psql("_contrat-human-effort.sql", owner=self.effort_owner,

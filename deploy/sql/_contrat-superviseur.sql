@@ -101,7 +101,13 @@ BEGIN
         EXECUTE format('REVOKE ALL ON %s FROM %I', rel_name, r);
     END LOOP;
     IF coalesce(current_setting('ameesh.rejeu_superviseur', true), '') <> '1' THEN
-        EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA %I FROM %I', s, r);
+        -- #9801 : celles du porteur seulement (une fonction d'un rôle dédié
+        -- n'est pas à lui ; l'audit 3d refuse toute SECURITY DEFINER exécutable).
+        FOR rel_name IN SELECT p.oid::regprocedure::text FROM pg_proc p
+                         WHERE p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = s)
+                           AND pg_has_role(current_user, p.proowner, 'USAGE') LOOP
+            EXECUTE format('REVOKE ALL ON ROUTINE %s FROM %I', rel_name, r);
+        END LOOP;
     END IF;
     EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', s, r);
     EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s, r);
