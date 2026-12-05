@@ -123,16 +123,21 @@ séries, leurs résultats ne peuvent plus retirer une unité ; les séries non
 parties sont abandonnées et le porteur reçoit « tests par unité interrompus :
 porteur fusionné à <sha> ». `--tests-budget S` (paquet-horaire :
 `packet_tests.total_timeout_seconds` du canon compilé) borne la durée totale
-des tests en temps mural : chaque série est arrêtée au temps restant, celles
-qui ne partent plus avant l'échéance sont non concluantes (canon §3) et le tic
-suivant peut partir.
+des séries d'unités en temps mural : chaque série est arrêtée au temps restant,
+celles qui ne partent plus avant l'échéance sont non concluantes (canon §3) et
+le tic suivant peut partir. #9820 : l'échéance part **après** la passe des
+contrats, qui a son propre budget (`--contracts-budget`) ; avant, les contrats
+en consommaient l'essentiel (1010 s sur h-20261204-14) et les dernières unités
+ne partaient plus. Chaque série directe réserve en plus un plancher
+(`UNIT_SERIES_FLOOR_S`) à chaque unité encore à partir : elles démarrent
+toutes, même si les premières consomment tout leur temps mural.
 
-#4887/#7740 : sous cette borne, une série directe ne prend plus une part du
-budget total (c'est cette part qui la coupait après 29 à 43 s sur h-06/h-09) :
-elle part avec `--tests-timeout`, sur le préfixe composé de son unité, et seule
-la borne murale restante peut la couper. Les contrats gardent leur part
-(`series_share`). Le corps de la PR dit, lot par lot, si ses modules directs
-ont été joués jusqu'au bout (`_direct_lines`) ; une série coupée n'en
+#4887/#7740 : sous cette borne, une série directe ne prend plus une part égale
+du budget total (c'est cette part qui la coupait après 29 à 43 s sur
+h-06/h-09) : elle part avec `--tests-timeout`, sur le préfixe composé de son
+unité, et seule la borne murale restante peut la couper. Les contrats gardent
+leur part (`series_share`). Le corps de la PR dit, lot par lot, si ses modules
+directs ont été joués jusqu'au bout (`_direct_lines`) ; une série coupée n'en
 revendique aucun et 0 module joué est un non-concluant nommé (#4814, #7740).
 #7950 : un module de contrat jamais lancé (arrêt après un contrat négatif,
 borne globale déjà atteinte) ou coupé par la borne murale ne sort plus « code
@@ -359,6 +364,13 @@ FREEZE_CHECKS_SCRIPT = "scripts/freeze-checks.py"
 DEFAULT_TIMEOUT = 1800
 #: #4271 : séries jouées en même temps, quand l'appelant ne dit rien (série)
 DEFAULT_PARALLEL = 1
+#: #9820 : plancher de temps mural que chaque série directe laisse à chaque
+#: unité encore à partir sur la borne totale (`--tests-budget`). Sans lui, la
+#: première série pouvait consommer le temps restant et les dernières unités ne
+#: partaient jamais (h-20261204-14 : #9777 et #9802 coupées, #9798 et #9804 non
+#: lancées). 60 s : de quoi lancer un module et rendre son premier échec ; le
+#: dernier à partir garde tout le temps restant.
+UNIT_SERIES_FLOOR_S = 60
 #: #4271 : code de sortie d'`ameesh heavy` arrêté par sa borne (`heavy.CAPPED_EXIT`)
 HEAVY_CAPPED_EXIT = 124
 #: #4463 : après SIGTERM au temps mural échu, le délai laissé à `ameesh heavy`
@@ -5557,6 +5569,32 @@ def series_share(timeout: int, deadline: float | None, pending: int,
     return max(1, min(timeout, left, usable // waves))
 
 
+def direct_series_wall(timeout: int, deadline: float | None, pending: int,
+                       reserve: int = 0) -> int | None:
+    """#9820 : le temps mural d'une série directe, un plancher par unité.
+
+    `pending` compte les unités encore à partir, celle-ci comprise. La série
+    peut prendre tout ce qui reste après la réserve, moins `UNIT_SERIES_FLOOR_S`
+    pour chacune des suivantes : les dernières unités gardent de quoi démarrer
+    et produire une preuve locale (même coupée, elle est nommée) au lieu de
+    sortir « non lancée » sur la borne totale. Le dernier à partir garde tout le
+    temps restant. Le plancher ne dépasse jamais la part disponible : sur une
+    borne déjà presque épuisée, chaque unité reçoit au moins une seconde (la
+    borne peut alors être dépassée de quelques secondes, jamais d'un plancher
+    entier). `timeout` reste le plafond de la série.
+    """
+    if deadline is None:
+        return None
+    left = int(deadline - time.monotonic())
+    usable = left - max(0, int(reserve))
+    if usable <= 0:
+        return None
+    pending = max(1, int(pending))
+    floor = min(UNIT_SERIES_FLOOR_S, max(1, int(timeout)),
+                max(1, usable // pending))
+    return max(1, min(timeout, usable - floor * (pending - 1)))
+
+
 def budget_spent(label: str, modules: list[str], *,
                  budget: float | None = None) -> TestRun:
     """#4463/#7950 : une série qui ne part plus, l'échéance totale passée (§3).
@@ -5776,7 +5814,9 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     cette attente ne consomme pas sa borne d'exécution (`timeout`, passée à
     `ameesh heavy --max-duration`). #7740 : la série directe n'a pas de part
     de `deadline` ; `timeout` borne son exécution et le temps restant son
-    temps mural.
+    temps mural. #9820 : ce temps mural laisse `UNIT_SERIES_FLOOR_S` à chaque
+    unité encore à partir (`direct_series_wall`), pour qu'aucune ne sorte
+    « non lancée » parce que les premières ont tout consommé.
     """
     contract_run = None
     if contract_report is not None:
@@ -5885,7 +5925,7 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         raise
 
     def bounded(label: str, modules: list[str], *, tree: Path | None = None,
-                direct: bool = False) -> TestRun:
+                direct: bool = False, pending: int = 1) -> TestRun:
         if direct:
             # #7740 : la série directe ne prend pas une part de la borne
             # totale (c'est cette part qui la coupait avant d'avoir joué) ;
@@ -5897,18 +5937,23 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             # contrat rouge (h-20261119-12 : test_cluster, #7865) n'avait plus
             # une seconde, restait non concluant (#7692) et le rouge connu
             # partait en CI.
+            # #9820 : il laisse aussi un plancher par unité encore à partir,
+            # sinon les premières séries consommaient tout et les dernières ne
+            # démarraient jamais (h-20261204-14).
             limit = timeout
             walled = {}
             if deadline is not None:
-                remaining = max(0, int(deadline - time.monotonic()) - reserve)
-                if remaining <= 0:
+                wall = direct_series_wall(timeout, deadline, pending, reserve)
+                if wall is None:
                     log("tests %s : borne totale atteinte, série non jouée "
                         "(non concluant)" % label)
                     return budget_spent(label, modules)
-                walled = {"wall": remaining}
+                walled = {"wall": wall}
             log("tests %s : série directe sur son préfixe composé, borne %d s%s"
                 % (label, limit,
-                   (" (temps total restant %d s)" % walled["wall"])
+                   (" (temps mural %d s, %d unité(s) encore à partir, "
+                    "plancher %d s)" % (walled["wall"], pending,
+                                        UNIT_SERIES_FLOOR_S))
                    if walled else ""))
             run = run_tests(tree or worktree, label, modules, timeout=limit,
                             **slots, **walled)
@@ -5936,10 +5981,11 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         return run
 
     def unit_job(label: str, modules: list[str], tree: Path,
-                 error: TestRun | None):
+                 error: TestRun | None, pending: int):
         if error is not None:
             return lambda: error
-        return lambda: bounded(label, modules, tree=tree, direct=True)
+        return lambda: bounded(label, modules, tree=tree, direct=True,
+                               pending=pending)
 
     def contract_job():
         remaining = max(0.1, deadline - time.monotonic()) if deadline is not None else GIT_TIMEOUT
@@ -5961,8 +6007,16 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                                           tooling=_TOOLING)
         return bounded("contrats", modules)
 
-    jobs = [unit_job("unité #%d" % unit.lot, modules, tree, error)
-            for unit, _proper, _added, modules, tree, _prefix, error in planned]
+    # #9820 : chaque série directe sait combien d'unités restent à partir
+    # (elle comprise) pour leur laisser un plancher ; les unités sans module
+    # (error_run) ne consomment pas de borne et ne comptent pas.
+    runnable = [index for index, item in enumerate(planned) if item[6] is None]
+    pending_by_index = {index: len(runnable) - position
+                        for position, index in enumerate(runnable)}
+    jobs = [unit_job("unité #%d" % unit.lot, modules, tree, error,
+                     pending_by_index.get(index, 1))
+            for index, (unit, _proper, _added, modules, tree, _prefix, error)
+            in enumerate(planned)]
     if contract_run is None:
         jobs.append(contract_job)
     # #4887 : la part de chaque série est calculée au départ, pas à la
@@ -8201,9 +8255,13 @@ def compose_packet(args: argparse.Namespace) -> int:
         ready_count = len([lot for lot in (payload.get("ready") or [])
                            if int(lot) not in error_lots])
         expected_file = Path(tmp.name) / "attendus.txt"
-        # #4463 : l'échéance totale des tests par unité, recompositions comprises
+        # #4463 : l'échéance totale des séries d'unités, recompositions comprises.
+        # #9820 : elle part après la passe des contrats, qui a son propre budget
+        # (`--contracts-budget`) ; armée avant, elle laissait les contrats en
+        # consommer l'essentiel et les dernières unités ne partaient plus
+        # (h-20261204-14 : 1010 s de contrats sur 1800 s, deux unités coupées et
+        # deux jamais lancées).
         budget = int(getattr(args, "tests_budget", 0) or 0)
-        deadline = time.monotonic() + budget if budget > 0 else None
 
         def tests_guard() -> None:
             if guard is not None:
@@ -8345,6 +8403,10 @@ def compose_packet(args: argparse.Namespace) -> int:
                 if not args.local:
                     record_contract_result(worktree, args.carrier, contract_report,
                                            base=base_sha, target=args.target)
+            # #9820 : l'échéance des séries part maintenant, contrats passés.
+            # En politique `legacy`, les contrats sont joués par
+            # `check_local_tests` : ils partagent alors la borne, comme avant.
+            deadline = time.monotonic() + budget if budget > 0 else None
             try:
                 runs, faulty, removals = check_local_tests(
                     worktree, composition, timeout=args.tests_timeout,
@@ -8911,9 +8973,10 @@ def main(argv: list[str] | None = None) -> int:
                              "dans les créneaux `ameesh heavy` (défaut : %d, "
                              "en série)" % DEFAULT_PARALLEL)
     parser.add_argument("--tests-budget", type=int, default=0, metavar="S",
-                        help="#4463 : borne totale des tests par unité, en "
-                             "secondes (paquet-horaire : packet_tests."
-                             "total_timeout_seconds ; défaut : 0, sans borne totale)")
+                        help="#4463 : borne totale des séries d'unités, en "
+                             "secondes, armée après la passe des contrats "
+                             "(#9820) ; paquet-horaire : packet_tests."
+                             "total_timeout_seconds ; défaut : 0, sans borne totale")
     parser.add_argument("--keep-worktree", action="store_true",
                         help="conserver le worktree jetable (diagnostic)")
     parser.add_argument("--keep-failed-hours", type=float, default=24.0,
