@@ -7,9 +7,10 @@ Témoin de l'auditeur (05/12 12:17Z) : `ameesh debit` annonçait
 (due 18:00Z) avant un nouveau gel : c'est une attente humaine explicite
 (`AUDITEUR.md`, « Débit d'abord »), pas un correctif d'agent à relancer.
 
-Le correctif reste dû tant qu'aucune décision ouverte ni déclaration de
-l'auteur ne l'attend ; une demande encore ouverte, même échue, reste une
-attente humaine et sa date reste lisible (sa relance propre la suit).
+Le correctif reste dû tant qu'aucune décision liée au correctif ni déclaration
+de l'auteur ne l'attend ; une décision ouverte sans rapport ne le masque pas.
+Une demande encore ouverte, même échue, reste une attente humaine et sa date
+reste lisible (sa relance propre la suit).
 """
 from __future__ import annotations
 
@@ -25,6 +26,8 @@ from .test_3292_debit import T, H, event, frozen, item, mark, run, verdict
 LOT = 9846
 AUTHOR = "impl08"
 DECISION = 244690
+#: La tête bloquée du témoin (`verdict` ci-dessous, préfixe de 12).
+BLOCKED_SHA = "a" * 12
 #: Le texte réel de l'auteur sur #9762, au 05/12 12:02Z.
 NOTE_9762 = (
     "Relecture bloquée (auditeur, gel 84fd23824cbb) : 0634 absente de "
@@ -35,10 +38,12 @@ NOTE_9762 = (
     "f124e6c3c après signature, puis relecture du delta.")
 
 
-def decision(*, ident=DECISION, lot=LOT, due_ts=T + 2 * H):
+def decision(*, ident=DECISION, lot=LOT, due_ts=T + 2 * H,
+             question="", why=""):
     """Une demande de décision ouverte, telle que `decisions.pending` la rend."""
     return {"id": ident, "state": "pending", "lot": lot, "due_ts": due_ts,
-            "owner": "human:smichea", "created_ts": T - 30 * 60}
+            "owner": "human:smichea", "created_ts": T - 30 * 60,
+            "question": question, "why": why, "options": []}
 
 
 def report(*, decisions=(), note=None, actor=AUTHOR, state="qa"):
@@ -74,8 +79,11 @@ class CorrectifDecisionTest(unittest.TestCase):
         self.assertEqual(out["human_waits"], [])
         self.assertEqual(idle(out)[AUTHOR]["fixes"], [LOT])
 
-    def test_une_decision_ouverte_range_le_correctif_en_attente_humaine(self):
-        out = report(decisions=[decision()])
+    def test_une_decision_ouverte_liee_par_la_tete_est_humaine(self):
+        # La demande cite la tête bloquée : elle porte bien sur ce correctif,
+        # la date reste lisible et l'auteur n'est plus annoncé au repos.
+        out = report(decisions=[decision(
+            question="Approuver la migration au gel %s ?" % BLOCKED_SHA)])
         self.assertEqual(out["slow_waits"], [])
         self.assertEqual(out["totals"]["slow_waits"], 0)
         self.assertEqual([row["lot"] for row in out["human_waits"]], [LOT])
@@ -90,11 +98,32 @@ class CorrectifDecisionTest(unittest.TestCase):
         self.assertIn("2026-10-24T05:20:00Z", text)
         self.assertIn("hors --check", text)
 
+    def test_une_decision_nommee_par_l_auteur_est_humaine(self):
+        # Le témoin #9762 : l'auteur a écrit sur le lot que le correctif attend
+        # la décision #244690. La note nomme la demande : le lien est prouvé,
+        # même sans SHA dans la question.
+        out = report(decisions=[decision()], note=NOTE_9762)
+        self.assertEqual(out["slow_waits"], [])
+        self.assertEqual([row["lot"] for row in out["human_waits"]], [LOT])
+        self.assertEqual(out["human_waits"][0]["decision_id"], DECISION)
+        self.assertEqual(out["idle_agents_with_work"], [])
+
+    def test_une_decision_sans_rapport_ne_masque_pas_le_correctif(self):
+        # B de relecture : une décision ouverte sur autre chose ne doit ni
+        # retirer le correctif du travail dû ni faire sortir --check 2 à tort
+        # pour un humain qu'il n'attend pas.
+        out = report(decisions=[decision(question="Faut-il changer le logo ?")])
+        self.assertEqual([row["lot"] for row in out["slow_waits"]], [LOT])
+        self.assertEqual(out["human_waits"], [])
+        self.assertEqual(idle(out)[AUTHOR]["fixes"], [LOT])
+
     def test_une_decision_echue_reste_humaine_et_sa_date_se_lit(self):
         # Une demande encore ouverte, même échue, est une attente humaine : sa
         # propre relance suit la date, le débit ne relance pas l'auteur et ne
         # sort pas 2 pour lui.
-        out = report(decisions=[decision(due_ts=T - H)])
+        out = report(decisions=[decision(
+            due_ts=T - H, question="Approuver la migration au gel %s ?"
+            % BLOCKED_SHA)])
         self.assertEqual(out["slow_waits"], [])
         self.assertEqual([row["lot"] for row in out["human_waits"]], [LOT])
         wait = out["human_waits"][0]

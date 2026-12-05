@@ -1520,10 +1520,13 @@ def build(*, items: Iterable[Mapping[str, Any]],
     (`decisions.pending`). Un correctif dû sur un lot qui attend une de ces
     demandes — ou dont l'auteur a déclaré cette attente sur le lot — est une
     attente humaine : il va dans `human_waits`, avec la date de la demande,
-    et ne compte plus dans `idle_agents_with_work`. Seul un lot sans décision
-    ouverte ni déclaration de son auteur garde le correctif comme travail
-    d'agent ; une demande échue reste une attente humaine (sa relance est
-    celle de la décision, pas celle de l'auteur).
+    et ne compte plus dans `idle_agents_with_work`. Le lien avec le correctif
+    est prouvé (SHA de la revue cité dans la demande, ou décision nommée par
+    l'auteur) : une décision ouverte sans rapport ne masque pas un correctif
+    encore dû. Seul un lot sans décision liée ni déclaration de son auteur
+    garde le correctif comme travail d'agent ; une demande échue reste une
+    attente humaine (sa relance est celle de la décision, pas celle de
+    l'auteur).
 
     #4235 : un hold de pilote qui déclare une **fenêtre d'observation** avec
     son échéance armée (`planned_waits.observation_hold`) est listé dans
@@ -1678,21 +1681,21 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 agent_families[_norm(name)] = family
     #: #8264 : les couvertures vérifiées, calculées une fois par `read`.
     decision_coverages = dict(decision_coverages or {})
-    #: #9846 : les demandes owner encore ouvertes, une par lot, la plus
-    #: proche échéance d'abord. Une demande échue reste ouverte : c'est une
-    #: attente humaine que sa propre relance suit, pas un travail d'agent.
-    open_decisions: dict[int, dict] = {}
+    #: #9846 : les demandes owner encore ouvertes, groupées par lot. Une
+    #: demande échue reste ouverte : c'est une attente humaine que sa propre
+    #: relance suit, pas un travail d'agent. Toutes sont gardées : une
+    #: décision sans rapport avec le correctif ne doit pas le masquer (B de
+    #: relecture) ; le lien est établi sur la tête bloquée ou par l'auteur.
+    open_decisions: dict[int, list[dict]] = {}
     for request in decisions or ():
         lot = request.get("lot")
         if not isinstance(lot, int) or isinstance(lot, bool):
             continue
-        current = open_decisions.get(lot)
-        due = request.get("due_ts")
-        if current is None or (
-                due is not None
-                and (current.get("due_ts") is None
-                     or float(due) < float(current["due_ts"]))):
-            open_decisions[lot] = dict(request)
+        open_decisions.setdefault(lot, []).append(dict(request))
+    for requests in open_decisions.values():
+        requests.sort(key=lambda r: (r.get("due_ts") is None,
+                                     float(r.get("due_ts") or 0.0),
+                                     int(r.get("id") or 0)))
     milestones_by_lot = _rows_by_lot(milestones)
     # #5328 : les corrections dues viennent de `due_fixes` (une seule lecture,
     # la même que `work fixes-owed`) ; le repli sans base reste local.
@@ -1713,40 +1716,6 @@ def build(*, items: Iterable[Mapping[str, Any]],
         values.sort(key=lambda r: (float(r.get("at_ts") or 0.0), int(r.get("id") or 0)))
     state_by_lot = {ident: _current_state(values)
                     for ident, values in events_by_lot.items()}
-
-    def author_declared_human_wait(ident: int, since: float | None) -> bool:
-        """#9846 : une attente humaine est-elle déclarée pour ce correctif ?
-
-        Deux déclarations comptent : une note de l'auteur, dans la revue
-        courante (depuis le gel) — une déclaration ancienne, suivie d'un
-        nouveau gel, ne classe pas le correctif d'aujourd'hui —, ou une
-        retenue active du lot qui nomme l'owner, l'avatar, ou une formule
-        d'attente humaine. Une note d'un autre agent (« relecture bloquée, il
-        faut une décision owner ») ne suffit pas : le débit ne met pas un
-        correctif d'auteur en attente humaine sans déclaration sur le lot.
-        """
-        assignee = _norm((by_id.get(ident) or {}).get("assignee"))
-        if not assignee:
-            return False
-        for event in events_by_lot.get(ident, ()):
-            if _norm(event.get("actor")) != assignee:
-                continue
-            at = event.get("at_ts")
-            if since is not None and at is not None and float(at) < float(since):
-                continue
-            if _human_wait(None, event.get("note")):
-                return True
-        #: Une retenue active du lot peut aussi déclarer l'attente humaine
-        #: (`hold: attente owner : …`, ou une formule d'attente de l'owner) :
-        #: elle vaut pour le correctif, comme pour les autres retenues du lot.
-        for hold in (hold_by_lot.get(ident) or {}).values():
-            note = str(hold.get("note") or "")
-            if _human_wait(None, note):
-                return True
-            declared = planned_waits.external_hold(note, executors=human_routes)
-            if declared and declared.get("executor") in ("owner", "avatar"):
-                return True
-        return False
     #: le repli sans base ne connaît pas les rôles : il ne peut pas refuser
     #: une déclaration faute de pilote (#3498).
     holds_authoritative = holds is not None
@@ -1771,6 +1740,83 @@ def build(*, items: Iterable[Mapping[str, Any]],
                     current.get("since") or 0.0):
                 entries[who] = entry
     held_lots = {ident for ident, entries in hold_by_lot.items() if entries}
+
+    def author_review_notes(ident: int, since: float | None) -> list[str]:
+        """#9846 : les notes de l'auteur depuis le gel de la revue courante.
+
+        Une déclaration ancienne, suivie d'un nouveau gel, ne classe pas le
+        correctif d'aujourd'hui ; une note d'un autre agent ne suffit pas.
+        """
+        assignee = _norm((by_id.get(ident) or {}).get("assignee"))
+        if not assignee:
+            return []
+        notes = []
+        for event in events_by_lot.get(ident, ()):
+            if _norm(event.get("actor")) != assignee:
+                continue
+            at = event.get("at_ts")
+            if since is not None and at is not None and float(at) < float(since):
+                continue
+            text = str(event.get("note") or "")
+            if text:
+                notes.append(text)
+        return notes
+
+    def declared_human_wait(ident: int, notes: Iterable[str]) -> bool:
+        """#9846 : l'attente humaine est-elle déclarée pour ce correctif ?
+
+        Une note de l'auteur dans la revue courante, ou une retenue active du
+        lot qui nomme l'owner, l'avatar, ou une formule d'attente humaine.
+        """
+        if any(_human_wait(None, note) for note in notes):
+            return True
+        for hold in (hold_by_lot.get(ident) or {}).values():
+            note = str(hold.get("note") or "")
+            if _human_wait(None, note):
+                return True
+            declared = planned_waits.external_hold(note, executors=human_routes)
+            if declared and declared.get("executor") in ("owner", "avatar"):
+                return True
+        return False
+
+    def _decision_text(decision: Mapping[str, Any]) -> str:
+        parts = [str(decision.get("question") or ""),
+                 str(decision.get("why") or "")]
+        for option in decision.get("options") or ():
+            if isinstance(option, Mapping):
+                parts.append(str(option.get("label") or ""))
+        return " ".join(parts).casefold()
+
+    def decision_links_fix(decision: Mapping[str, Any],
+                           blocked: Mapping[str, Any],
+                           notes: Iterable[str]) -> bool:
+        """#9846 : cette décision porte-t-elle bien sur le correctif bloqué ?
+
+        Le lien n'est pas supposé : il est prouvé par un SHA de la revue cité
+        dans la demande (tête bloquée ou tête gelée courante), ou par l'auteur
+        qui nomme la décision dans une note de la revue. Une décision ouverte
+        sans rapport ne masque donc pas un correctif dû (B de relecture).
+        """
+        text = _decision_text(decision)
+        for sha in (blocked.get("sha"), blocked.get("frozen_sha")):
+            prefix = str(sha or "").strip().casefold()[:12]
+            if len(prefix) == 12 and prefix in text:
+                return True
+        try:
+            ident = int(decision.get("id"))
+        except (TypeError, ValueError):
+            return False
+        pattern = re.compile(r"(?:#|décision\s+)%d\b" % ident, re.I)
+        return any(pattern.search(note) for note in notes)
+
+    def linked_decision(ident: int, blocked: Mapping[str, Any],
+                        notes: Iterable[str]) -> dict | None:
+        """La première décision ouverte du lot qui porte sur ce correctif."""
+        for request in open_decisions.get(ident, ()):
+            if decision_links_fix(request, blocked, notes):
+                return request
+        return None
+
     #: branches des lots encore ouverts : une cible de lot qui en nomme une
     #: est une dépendance (le lot entre avec son parent), pas un paquet dû.
     open_branches: dict[tuple[str, str], list[int]] = {}
@@ -1904,6 +1950,10 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 }
             else:
                 blocked = blocking_review(lot_milestones, freeze)
+            if blocked is not None:
+                #: #9846 : la tête gelée courante sert aussi de preuve de lien
+                #: entre une demande owner et le correctif bloqué.
+                blocked.setdefault("frozen_sha", str(freeze.get("sha") or ""))
             from . import review_family_paused
             family_pauses = review_family_paused.blocked(
                 designation, agents, project=item.get("app") or "",
@@ -1944,16 +1994,15 @@ def build(*, items: Iterable[Mapping[str, Any]],
                           and not designation.get("designation_wait")
                           and not blocked),
                 "held": ident in held_lots,
-                #: #9846 : la demande owner ouverte qui attend ce lot, s'il y
-                #: en a une ; lue une fois pour tous les lots par `read`.
-                "open_decision": open_decisions.get(ident),
             }
             qa.append(state)
             if blocked is not None:
+                notes = author_review_notes(ident, state["frozen_ts"])
+                decision = linked_decision(ident, blocked, notes)
                 human_fix = bool(
                     _human_wait(state_by_lot.get(ident))
-                    or state["open_decision"]
-                    or author_declared_human_wait(ident, state["frozen_ts"]))
+                    or declared_human_wait(ident, notes)
+                    or decision)
                 blocked_reviews.append({
                     "lot": ident, "title": item.get("title") or "",
                     "app": item.get("app") or None,
@@ -1966,11 +2015,11 @@ def build(*, items: Iterable[Mapping[str, Any]],
                     "age_s": _age(now, blocked["at_ts"]),
                     "reviewer": blocked.get("actor") or None,
                     #: #9846 : le correctif attend un humain (état
-                    #: `waiting_human`, décision owner ouverte, ou attente
-                    #: déclarée par son auteur) : ce n'est pas du travail
-                    #: d'agent et `--check` ne sort pas 2 pour lui.
+                    #: `waiting_human`, décision owner liée au correctif, ou
+                    #: attente déclarée par son auteur) : ce n'est pas du
+                    #: travail d'agent et `--check` ne sort pas 2 pour lui.
                     "human": human_fix,
-                    "decision": state["open_decision"],
+                    "decision": decision,
                 })
             for review in designation["pending"]:
                 if _norm(review["name"]) == _norm(item.get("assignee")):
