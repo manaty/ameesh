@@ -1,7 +1,8 @@
 # Status and roadmap
 
-This page lists what each version delivered, up to **1.67.1**, then the
-workstreams in progress. The full release notes are in `docs/versions/`.
+This page lists what each version delivered, up to **2.0.0**, then the
+workstreams in progress. The full release notes are in `docs/versions/`; the
+2.0.0 ones are also published as [release notes](releases/2.0.0.md).
 
 ## v1.0.0: done
 
@@ -302,11 +303,11 @@ with `ameesh migrate` before installing the new code.
 
 ## v1.11 to v1.67: one entry per minor version
 
-Since v1.12 the mesh has released at two fixed cuts a day (11:00 and 23:00,
-Europe/Paris), and each cut is tagged and deployed to staging. Every release
-note is in `docs/versions/<version>.md`. The version deployed when this page was
-written is **1.67.1** (21/11/2026). Patch releases are listed with their minor
-version.
+From v1.12 to 1.89 the mesh released at two fixed cuts a day (11:00 and 23:00,
+Europe/Paris), and each cut was tagged and deployed to staging. Every release
+note is in `docs/versions/<version>.md`. Patch releases are listed with their
+minor version. The cadence changed in 2.0: see
+[v2.0: project management and continuous releases](#v20-project-management-and-continuous-releases).
 
 - **v1.11** (15/10/2026; patches .1–.7): first release for an installation
   outside the home mesh. Adds daily budgets shared by all agents on one
@@ -532,8 +533,8 @@ version.
 
 ## v1.83 and v1.84: typed actions, host canon alerts and roadmap projects
 
-Two releases of 02/12/2026, the first at the 11:00 cut and the second cut out of
-slot the same evening to ship #6884 complete. Release notes:
+Two releases of 02/12/2026, at the two fixed cuts of that period, the second one
+taken out of slot the same evening to ship #6884 complete. Release notes:
 `docs/versions/1.83.0.md` and `docs/versions/1.84.0.md`.
 
 - **v1.83** (02/12/2026): modules can type the operations of their action
@@ -555,6 +556,26 @@ slot the same evening to ship #6884 complete. Release notes:
   (`ameesh portfolio create|order|move-before`, #9655), and the executable
   acceptance scenarios (#9656). See [Roadmap projects](guides/roadmap-projects.md).
   Migrations 0622, 0625, 0627, 0629, all additive.
+
+## v2.0: project management and continuous releases
+
+2.0 (05/12/2026) adds project management to the coordination. `ameesh work
+estimate` gives the p50/p80 effort, delay and cost of a lot (schema
+`ameesh-estimate/1`); the estimation engine estimates every lot at creation and
+assignment, a human estimate prevails and both stay on record (#9775); each mesh
+publishes a reference table v2 of effort, delay and cost by type and executor
+profile (#9774); `ameesh effort` deduces human effort from traces, privately and
+for twelve months (#9777, #9801); milestones are forecast on the `ameesh plan`
+Gantt and `ameesh portfolio gantt`, with human calendars and agent budget
+(#9791); and a bound agent can date roadmap milestones under a delegation, a
+human date delegate under an owner-signed clause (#9802). See
+[Project management](guides/project-management.md).
+
+The same release ends the fixed cut hours: a release now ships as soon as a
+green packet is merged, and the signed go is requested as it comes (owner
+decision #244975, 05/12/2026). Migrations 0640, 0643 and 0646 are additive; the
+upgrade path is in [Migrate from 1.x to 2.0](guides/migrate-to-2.0.md), and the
+notes are in [Releases](releases/2.0.0.md).
 
 ## Generated release entries
 
