@@ -754,11 +754,13 @@ def add(
 
     L157 : `estimate` (« 2h », « 90m », ou des minutes) est la durée estimée,
     posée avec sa source et son auteur (`actor`). #9775 : le module estime le
-    lot à la création (p50/p80 d'effort) ; sans estimation humaine, cette
-    estimation satisfait l'obligation d'estimer d'un agent. `require_estimate`
-    (les points d'entrée CLI et courrier le posent) : le corpus ne peut pas
-    placer le lot, l'ancien refus (`estimates.check`) demeure ; un appelant
-    interne (incident, paquet) crée sans cette obligation, comme avant.
+    lot à la création (p50/p80 d'effort) quand le point d'entrée le demande ;
+    sans estimation humaine, cette estimation satisfait l'obligation d'estimer
+    d'un agent. `require_estimate` (les points d'entrée CLI et courrier le
+    posent) : le corpus est construit, et s'il ne peut pas placer le lot,
+    l'ancien refus (`estimates.check`) demeure. Un échec du module ne défait
+    jamais la création (`estimate_warning` sur le lot rendu) ; un appelant
+    interne (incident, paquet) ne paie pas la construction du corpus.
     L157b : `size` (`s`, `m`, `l`) est la taille déclarée du changement, une
     clé de la table de référence des durées.
     #506: `note` is appended to the creation event (a project introduced
@@ -858,21 +860,41 @@ def add(
             cfg if cfg is not None else getattr(db, "cfg", None), db,
             app=app, title=title, body=body, branch_target=branch_target or "")
         footprint = list(impact["footprint"]) if impact else []
-    # #9775 : le module estime le lot à la création. Une estimation humaine
-    # reste celle qui prime ; celle du module est conservée à côté. Sans
-    # estimation humaine, celle du module SATISFAIT l'obligation d'estimer
-    # (L157) ; si le corpus ne peut pas la placer, l'ancienne règle s'applique.
+    # #9775 : le module estime le lot aux points d'entrée qui tiennent
+    # l'obligation d'estimer (CLI, courrier). Une estimation humaine reste
+    # celle qui prime ; celle du module est conservée à côté. Sans estimation
+    # humaine, celle du module SATISFAIT l'obligation (L157) ; si le corpus ne
+    # peut pas la placer, l'ancienne règle s'applique.
+    #
+    # Revue B1 (cx2, mty-amh-impl-12) : l'estimation est un service rendu, pas
+    # une condition de la création.
+    # * tout échec du module laisse le lot sans estimation de module et rend
+    #   la main (l'estimation humaine, si elle est fournie, suffit ; sans
+    #   aucune estimation, seul `require_estimate` retrouve l'ancien refus) ;
+    # * un appelant interne (empreinte §16, incident, paquet, veille, porte)
+    #   ne pose pas `require_estimate` : il ne construit pas le corpus, qui
+    #   lirait jusqu'à 1000 lots et tiendrait ses verrous de transaction
+    #   pendant des requêtes de lecture. Son lot est réestimé à l'assignation,
+    #   hors transaction, par `assign`.
     module = None
     estimate_kind = None
+    estimate_warning = None
     if type != "follow-up":
         from . import estimates, work_estimate
-        seen_by = ""
-        if actor:
-            seen_by = (actor if actor.startswith(HUMAN_PREFIX)
-                       else (known_human(db, actor, cfg) or ""))
-        module = work_estimate.automatic(
-            db, project=app or workstream or "", type=type, size=size or "",
-            assignee=assignee, title=title, body=body, cfg=cfg, seen_by=seen_by)
+        if require_estimate:
+            seen_by = ""
+            if actor:
+                seen_by = (actor if actor.startswith(HUMAN_PREFIX)
+                           else (known_human(db, actor, cfg) or ""))
+            try:
+                module = work_estimate.automatic(
+                    db, project=app or workstream or "", type=type, size=size or "",
+                    assignee=assignee, title=title, body=body, cfg=cfg,
+                    seen_by=seen_by)
+            except Exception as exc:  # noqa: BLE001 - la création tient
+                module = None
+                estimate_warning = ("module estimate unavailable: %s"
+                                    % (str(exc).strip() or type(exc).__name__))
         if estimate in (None, "") and module is not None:
             estimate = module["minutes"]
             estimate_source = "module"
@@ -903,10 +925,16 @@ def add(
         footprint=footprint, impact=impact)
     from . import packet_composition
     if not packet_composition.is_carrier(branch=branch, title=title):
-        return _create(db, **fields)
-    return _create_packet_carrier(
-        db, fields=fields, app=app, target=branch_target or "",
-        composition_owner=composition_owner)
+        item = _create(db, **fields)
+    else:
+        item = _create_packet_carrier(
+            db, fields=fields, app=app, target=branch_target or "",
+            composition_owner=composition_owner)
+    if estimate_warning and not item.get("existing"):
+        # #9775 (revue B1) : le lot est créé, l'estimation du module ne l'a
+        # pas suivi ; le dire, ne pas le taire.
+        item["estimate_warning"] = estimate_warning
+    return item
 
 
 def _create_packet_carrier(db: Db, *, fields: dict, app: str, target: str,

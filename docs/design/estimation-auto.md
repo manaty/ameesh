@@ -4,9 +4,9 @@ Increment 6 of the estimation module
 ([#7034](https://github.com/manaty/ameesh/issues/7034)) wires the pure engine
 of increment 1 (`ameesh.estimation_engine`, contract `ameesh-estimate/1`, see
 [estimation-engine.md](estimation-engine.md)) into the life of a lot: the
-module estimates every lot when it is created and again when it is assigned,
-and its effort p50/p80 is displayed beside a human estimate when the two
-diverge (spec #7034 §5 and §11).
+module estimates a lot when it is created at the entry points that ask for it,
+and again when it is assigned, and its effort p50/p80 is displayed beside a
+human estimate when the two diverge (spec #7034 §5 and §11).
 
 ## Creation: `work add`
 
@@ -18,6 +18,16 @@ feed the similar-lots search, never a quantile. The adapter is
 `work_estimate.automatic(...)`; it returns one compact result
 `{minutes, p80_minutes, metric: "effort", samples, group}`, or `None` when the
 corpus cannot place the lot.
+
+The estimate is computed at the entry points that hold the estimate obligation
+(`work add` on the CLI, `mail --new-lot`, both with `require_estimate`), and
+only there: an internal caller (fingerprint §16, incident, packet, veille,
+device gate) creates its lot without building the corpus, because it may hold
+its own transaction locks and its lot is re-estimated at assignment anyway.
+The estimate is a service, never a condition: any failure of the module leaves
+the lot without a module estimate and never cancels the creation, which
+carries `estimate_warning`. A human estimate provided at the entry point is
+written as before.
 
 The result is written as one `work_item_estimates` row with
 `kind = 'module'`, its `p80_minutes` and its `metric`. `work_items.estimate_*`
@@ -91,8 +101,10 @@ rules as the engine apply.
 
 `tests/test_9775_auto_estimate.py` covers the two divergence thresholds and
 their precedence, the module estimate at creation (in force, kept beside a
-human estimate, refused without corpus), the re-estimate at assignment for the
-real assignee without overwriting a human estimate, and the `work show` /
+human estimate, refused without corpus), a module failure that leaves the
+creation standing (with or without a human estimate) and an internal creation
+that does not build the corpus, the re-estimate at assignment for the real
+assignee without overwriting a human estimate, and the `work show` /
 `work plan` lines (shown on divergence, absent inside the interval). The
 divergence cases are pure; the creation, assignment and display cases run on
 the test database.

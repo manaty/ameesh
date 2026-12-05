@@ -11,6 +11,7 @@ module estimate; without module data the old refusal remains.
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from ameesh import estimates, storage, work
 
@@ -127,6 +128,50 @@ class AutoEstimateTest(PgTestCase):
         with self.assertRaises(work.WorkError) as caught:
             self._new(title="no corpus", type="bug", app="empty-project", size="l")
         self.assertIn("estimate required", str(caught.exception))
+
+    def test_module_failure_without_estimate_keeps_the_old_refusal(self):
+        # Revue B1 : sans aucune estimation, le refus d'agent de L157 demeure ;
+        # seule la création est protégée par le module, pas l'obligation.
+        with mock.patch("ameesh.work_estimate.automatic",
+                        side_effect=RuntimeError("corpus unavailable")):
+            with self.assertRaises(work.WorkError) as caught:
+                self._new(title="module down")
+        self.assertIn("estimate required", str(caught.exception))
+
+    def test_module_failure_keeps_the_human_estimate(self):
+        with mock.patch("ameesh.work_estimate.automatic",
+                        side_effect=RuntimeError("corpus unavailable")):
+            item = self._new(title="human stays", estimate="3h",
+                             estimate_source="design")
+        self.assertEqual(item["estimate_minutes"], 180)
+        self.assertEqual(item["estimate_source"], "design")
+        rows = storage.of(self.db).work.estimates(item["id"])
+        self.assertEqual([row["kind"] for row in rows], ["human"])
+        self.assertIn("module estimate unavailable", item["estimate_warning"])
+
+    def test_module_failure_keeps_a_human_creation(self):
+        # Un humain n'est jamais refusé faute d'estimation : le lot est créé,
+        # sans module, et l'avertissement est sur le lot rendu.
+        with mock.patch("ameesh.work_estimate.automatic",
+                        side_effect=RuntimeError("corpus unavailable")):
+            item = work.add(self.db, title="human module down", type="evolution",
+                            app="ameesh", size="s", actor="human:smichea",
+                            require_estimate=True)
+        self.assertIsNone(item.get("estimate_minutes"))
+        self.assertEqual(item["estimate_warning"],
+                         "module estimate unavailable: corpus unavailable")
+        self.assertEqual(storage.of(self.db).work.estimates(item["id"]), [])
+
+    def test_internal_creation_does_not_build_the_corpus(self):
+        # Un appelant interne (empreinte, incident, paquet) peut tenir ses
+        # propres verrous : il ne paie pas la construction du corpus.
+        with mock.patch("ameesh.work_estimate.automatic") as automatic:
+            with self.db.transaction() as tx:
+                item = work.add(tx, title="internal incident", type="bug",
+                                app="ameesh", actor="orch", priority=1)
+        automatic.assert_not_called()
+        self.assertEqual(item["state"], "intake")
+        self.assertIsNone(item.get("estimate_minutes"))
 
     def test_assignment_estimates_for_the_real_assignee(self):
         # a second corpus for dev-b: effort p50 2 h (60..180)

@@ -2618,6 +2618,10 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             warn_estimate = (args.type != "follow-up"
                              and not item.get("estimate_minutes")
                              and not estimates.is_agent(db, args.actor))
+            if item.get("estimate_warning"):
+                # #9775 : le lot est créé, l'estimation du module ne l'a pas
+                # suivie ; le dire, ne pas le taire.
+                print("warning: %s" % item["estimate_warning"], file=sys.stderr)
             if item.get("external_executor"):
                 print("executor : %s (external, reserved; not assigned — L165 does not "
                       "take it)" % item["external_executor"])

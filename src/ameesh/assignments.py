@@ -375,6 +375,10 @@ def link_message(cfg, db, *, sender: str, recipient: str, lot: str | None = None
                     owner, branch, int(item["id"]), recipient))
             if warn:
                 out["warnings"].append(estimates.missing(item["id"]))
+            if item.get("estimate_warning"):
+                # #9775 : le lot est créé, l'estimation du module ne l'a pas
+                # suivie ; le dire, ne pas le taire.
+                out["warnings"].append(item["estimate_warning"])
             # canon §2 (15/10/2026) : une suite de relecture (N, P2, P3) ne
             # crée pas de lot, elle va au backlog — le courrier l'avertit,
             # sans rien refuser (`--new-lot` reste possible).
