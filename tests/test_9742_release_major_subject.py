@@ -38,7 +38,11 @@ class FakeStore:
             subjects=lambda project=None, slug=None, open_only=False:
                 [{"id": 7, "slug": slug}] if slug == "v2-gestion-projet" else [],
             subject_items=lambda subject_id=None, package_id=None:
-                [{"id": n} for n in self.members])
+                [{"id": n} for n in self.members],
+            # #9836: the floor is the registry's
+            major_subjects=lambda project=None:
+                [{"slug": "v2-gestion-projet", "major": 2, "major_lot": 9742}],
+            major_unsettled=lambda project=None: [])
         self.decisions = types.SimpleNamespace(for_work_item=lambda lot: list(self.rows))
 
 

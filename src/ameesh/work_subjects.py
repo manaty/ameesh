@@ -101,6 +101,38 @@ def close(db: Db, slug: str, *, project: str | None = None, actor: str = "") -> 
     return storage.of(db).work.subject_close(subject["id"], actor=actor) or subject
 
 
+def set_major(db: Db, slug: str, major, lot, *, project: str | None = None) -> dict:
+    """#9836 : le plancher majeur du sujet, au registre — la majeure `major`
+    (N.0.0) que son premier lot ouvre et le lot `lot` du go owner (#9742).
+
+    Lu par la coupure de tout hôte qui tient le bail de release, jamais par la
+    seule configuration de l'hôte. Idempotent ; un plancher déjà déclaré n'est
+    ni déplacé ni abaissé (refus)."""
+    for name, value in (("--major", major), ("--lot", lot)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise WorkError("%s: a positive integer" % name)
+    subject = get(db, slug, project=project)
+    row = storage.of(db).work.subject_set_major(subject["id"], major, lot)
+    if row is None:
+        raise WorkError("subject %s already opens %s.0.0 on lot #%s: a declared major "
+                        "floor is never moved here" % (subject["slug"], subject.get("major"),
+                                                       subject.get("major_lot")))
+    return row
+
+
+def settle_no_major(db: Db, slug: str, *, project: str | None = None) -> dict:
+    """#9836 : tranche un sujet créé avant 0646 sans plancher majeur (`--none`) ;
+    la coupure qui porte ses lots cesse de refuser. Idempotent ; refus si le
+    sujet porte déjà un plancher."""
+    subject = get(db, slug, project=project)
+    row = storage.of(db).work.subject_settle_no_major(subject["id"])
+    if row is None:
+        raise WorkError("subject %s already opens %s.0.0 on lot #%s: a declared major "
+                        "floor is never removed here" % (subject["slug"], subject.get("major"),
+                                                         subject.get("major_lot")))
+    return row
+
+
 def lot_project(item: dict) -> str:
     """Le projet effectif d'un lot pour son sujet : `app`, sinon `workstream`
     (même repli que la garde des modules, 0363) ; '' sans projet."""
