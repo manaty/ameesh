@@ -6,6 +6,8 @@
 
 Cibles : `ameesh-ci-1`, `ameesh-ci-2`, `ameesh-ci-3`, chacune `kind: ci`, sans sonde d'agent ni réplique. Le bureau rapporte le 04/12 : huit runners v2.338.2 par VM, exécutés sous `runner`, outil de drainage installé depuis 5e582c0e8, timer de cinq minutes, compte `vm-operator` absent. Relever à nouveau avant toute pose : identité des VM, adresses, UUID et zone privés, empreintes SSH, liste exacte des unités, version de l'adaptateur BG et état des runners. Disques à 81–87 % selon l'auditeur ; vérifier l'espace avant toute copie, ne pas ajouter de ménage à ce lot.
 
+Relevé bureau du 05/12 (#244412, #244414, décision #244410 a) : zone `fr-par-1`, aucune interface privée ; les adresses disponibles sont publiques. Les `product_uuid` correspondent aux UUID Scaleway. Les huit unités par VM ont `Restart=no` ; le drain installé a une empreinte commençant par `cc8ccad3` sur les trois VM, et le binaire et le timer de reprise sont absents. Les trois `machine-id` sont identiques : ne pas les utiliser comme preuve distinctive d'identité ; diagnostiquer leurs conséquences séparément avant toute modification. Sur BG, aucun drop-in du service adaptateur n'est installé ; le fichier du credential appartient à `agent`, en 0600, et contient seulement `GH_TOKEN`. Le secours rapporté est la clé owner sur PC et la console série ; une clé `ci-autoscale@nexlink-ci-1` possède aussi un accès root aux trois VM. Aucun retrait de clé n'est déduit de cet inventaire.
+
 La clé root temporaire BG et la clé projet Scaleway ajoutées par le bureau sont à retirer après pose et vérification de l'accès opérateur, suivant le retour de la décision #243506. Conserver un accès de secours validé avant tout retrait ; la décision de pose doit explicitement couvrir les gestes concernés.
 
 ## Conditions avant toute inscription
@@ -19,7 +21,7 @@ La clé root temporaire BG et la clé projet Scaleway ajoutées par le bureau so
 
 ## Inventaire pour la pose par le bureau
 
-Le bureau relève les trois cibles et prépare un manifeste associant à chaque VM son UUID Scaleway, sa zone, son adresse privée, l'empreinte de sa clé SSH, l'empreinte de la clé opérateur et les huit noms d'unités réellement présentes. Vérifier ce manifeste sur la machine atteinte avant chaque geste. Le SHA du checkout et les empreintes des fichiers copiés doivent correspondre à la version ayant reçu les avis ; la pose avance VM par VM et s'arrête à la première divergence.
+Le bureau relève les trois cibles et prépare un manifeste associant à chaque VM son UUID Scaleway, sa zone, son adresse réellement accessible, l'empreinte de sa clé SSH, l'empreinte de la clé opérateur et les huit noms d'unités réellement présentes. L'accès par IP publique exige une validation explicite du chemin réseau et de son filtrage avant pose. Vérifier ce manifeste sur la machine atteinte avant chaque geste. Le SHA du checkout et les empreintes des fichiers copiés doivent correspondre à la version ayant reçu les avis ; la pose avance VM par VM et s'arrête à la première divergence.
 
 Sur chaque VM, `deploy/ci-flotte/install.sh --dry-run --install` décrit la pose, puis `--install` installe notamment le drainage, la reprise et les sept fichiers `ci-transition-*.py` dans `/usr/local/libexec/ameesh-ci-transition/`. `--check` compare les fichiers au checkout et contrôle les timers et needrestart. Cette commande active les timers de maintenance existants ; elle n'inscrit pas la VM dans l'adaptateur. Vérifier ses effets et le retour arrière avant exécution.
 
