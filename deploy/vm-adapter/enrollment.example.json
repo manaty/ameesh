@@ -43,6 +43,14 @@
       "server_id": "44444444-4444-4444-8444-444444444444",
       "project_id": "22222222-2222-4222-8222-222222222222",
       "timezone": "Europe/Paris",
+      "ci_transition": {
+        "repo": "example/project",
+        "address": "192.0.2.10",
+        "identity": "/etc/ameesh-vm-adapter/ci-operator-key",
+        "known_hosts": "/etc/ameesh-vm-adapter/ci-known-hosts",
+        "runner_names": ["ci-host-runner-1"],
+        "lease_ttl_s": 900
+      },
       "quiesce_argv": ["/opt/ameesh-vm-adapter/venv/bin/python", "-I", "/opt/ameesh-vm-adapter/commandes/vm-commande.py", "quiesce", "/etc/ameesh-vm-adapter/cibles/ci-host.json"],
       "halt_argv": ["/opt/ameesh-vm-adapter/venv/bin/python", "-I", "/opt/ameesh-vm-adapter/commandes/vm-commande.py", "halt", "/etc/ameesh-vm-adapter/cibles/ci-host.json"],
       "halted_argv": ["/opt/ameesh-vm-adapter/venv/bin/python", "-I", "/opt/ameesh-vm-adapter/commandes/vm-commande.py", "halted", "/etc/ameesh-vm-adapter/cibles/ci-host.json"]

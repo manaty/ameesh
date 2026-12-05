@@ -70,6 +70,39 @@ class InspectionTest(unittest.TestCase):
         reader.assert_called_once_with('token')
         self.assertIs(inspect.call_args.args[0].db, db)
 
+    def test_ci_enrollment_rejects_ambiguous_or_unsafe_identities(self):
+        from ameesh import vm_adapter
+        data = dict(repo='example/project', address='192.0.2.1', identity='/etc/ci/key',
+                    known_hosts='/etc/ci/known_hosts', runner_names=['ci-1-1'], lease_ttl_s=900)
+        self.assertEqual(vm_adapter.ci_transition_settings({'ci_transition': data}), data)
+        for field, value in (('address', 'hostname'), ('identity', '/etc/../key'),
+                             ('runner_names', ['ci-1-1', 'ci-1-1']), ('lease_ttl_s', True)):
+            with self.subTest(field=field), self.assertRaises(vm_adapter.Refused):
+                vm_adapter.ci_transition_settings({'ci_transition': dict(data, **{field: value})})
+
+    def test_return_scheduler_reserves_before_remote_resume(self):
+        from ameesh import vm_adapter
+        data = dict(repo='example/project', address='192.0.2.1', identity='/etc/ci/key',
+                    known_hosts='/etc/ci/known_hosts', runner_names=['ci-1-1'], lease_ttl_s=900)
+        policy = {'targets': {'ci-1': {'ci_transition': data}}}
+        queue, lease, provider = mock.Mock(), mock.Mock(), mock.Mock()
+        queue.ci_resume_debts.return_value = [{'epoch': 7}]
+        lease.current.side_effect = [{'host': None}, {'host': 'ci-1', 'phase': 'recovering',
+                                                      'epoch': 9, 'resume_epoch': 7}]
+        lease.acquire_resume.return_value = 9
+        lease.complete_resume.return_value = True
+        provider.state.return_value = 'running'
+        read = mock.Mock(return_value={'total_count': 1, 'runners': [
+            {'name': 'ci-1-1', 'status': 'online'}]})
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch('ameesh.ci_transition_lease.Lease', return_value=lease), \
+             mock.patch('ameesh.ci_transition_ssh.invoke') as remote:
+            self.assertEqual(vm_adapter.reconcile_ci_return(None, policy, 'ci-1', provider, read),
+                             'resumed')
+        lease.acquire_resume.assert_called_once_with('ci-1', 7, 900)
+        remote.assert_called_once_with('192.0.2.1', '/etc/ci/key', '/etc/ci/known_hosts', 'resume', 7)
+        lease.complete_resume.assert_called_once_with('ci-1', 9, 7)
+
 class CandidateEvidenceTest(unittest.TestCase):
     def test_idle_runner_needs_no_obligation_candidates(self):
         from ameesh.ci_transition_guard import halt_candidates

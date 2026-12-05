@@ -174,6 +174,68 @@ def run_ci_inspection_tick(db, credentials_directory):
         lambda obligation, candidate: ci_loss_inspection.github_candidate(read, obligation, candidate))
 
 
+def ci_transition_settings(target):
+    """Validate the operator-enrolled identities for a fenced CI target."""
+    import ipaddress
+    data = target.get('ci_transition')
+    if not isinstance(data, dict) or set(data) != {
+            'repo', 'address', 'identity', 'known_hosts', 'runner_names', 'lease_ttl_s'}:
+        raise Refused('explicit CI transition enrollment required')
+    if (not isinstance(data['repo'], str)
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', data['repo'])):
+        raise Refused('invalid CI repository')
+    try:
+        if not isinstance(data['address'], str):
+            raise ValueError
+        ipaddress.ip_address(data['address'])
+    except ValueError:
+        raise Refused('invalid CI transition address') from None
+    for key in ('identity', 'known_hosts'):
+        value = data[key]
+        if (not isinstance(value, str) or not os.path.isabs(value)
+                or '\x00' in value or '..' in Path(value).parts):
+            raise Refused('invalid CI transition path')
+    names = data['runner_names']
+    if (not isinstance(names, list) or not names or len(names) > 256
+            or any(not isinstance(n, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', n)
+                   for n in names) or len(set(names)) != len(names)):
+        raise Refused('invalid CI runner enrollment')
+    if type(data['lease_ttl_s']) is not int or not 300 <= data['lease_ttl_s'] <= 3600:
+        raise Refused('invalid CI transition lease duration')
+    return data
+
+
+def reconcile_ci_return(db, policy, host, provider, read):
+    """Reserve or resume a committed CI return without an open transaction."""
+    from . import ci_transition_guard, ci_transition_lease, ci_transition_reconcile, ci_transition_ssh
+    target = policy['targets'][host]
+    settings = ci_transition_settings(target)
+    lease = ci_transition_lease.Lease(db)
+    slot = lease.current()
+    debts = Queue(db).ci_resume_debts(host)
+    if slot['host'] is None:
+        if not debts:
+            return 'no CI recovery debt'
+        epoch = debts[0]['epoch']
+        try:
+            ci_transition_reconcile.reserve_return(
+                lease, host, epoch, lambda _: provider.state(target),
+                ttl_s=settings['lease_ttl_s'])
+        except ci_transition_reconcile.Pending:
+            return 'CI recovery waiting'
+    elif slot['host'] != host or slot['phase'] != 'recovering':
+        return 'CI transition slot busy'
+
+    def remote(_host, verb, epoch):
+        return ci_transition_ssh.invoke(settings['address'], settings['identity'],
+                                        settings['known_hosts'], verb, epoch)
+
+    return ci_transition_reconcile.reconcile(
+        lease, remote, lambda _: provider.state(target),
+        lambda _: ci_transition_guard.runners_online(read, settings['repo'],
+                                                      set(settings['runner_names'])))
+
+
 def _credential_json(path, name):
     value = _credential_text(path, name)
     try:
@@ -286,6 +348,10 @@ def enrollment(value, *, local_host=None):
         kind = target.get('kind', 'agent')
         if kind not in ('agent', 'ci'):
             raise Refused('invalid target kind')
+        if 'ci_transition' in target:
+            if kind != 'ci':
+                raise Refused('CI transition enrollment requires a CI target')
+            ci_transition_settings(target)
         replica = target.get('replica', False)
         if not isinstance(replica, bool):
             raise Refused('replica must be true or false')
@@ -1039,6 +1105,8 @@ def ci_ready(q, db, host, control, request, *, after, now):
     gate (there is no agent claim to reopen) and `complete_return` makes the
     host `available`, so the controller can open a later drain.
     """
+    if q.ci_resume_debts(host) or q.ci_transition_current()['host'] == host:
+        return 'CI recovery pending'
     activity = host_release.ci_runner_activity(db, host, now=now, after=after)
     if activity.get('state') == 'inert':
         return 'CI runners not measured'
@@ -1477,9 +1545,13 @@ def main(argv=None):
         provider = Scaleway(credentials['secret_key'], timeout=policy['io_timeout_s'])
         results = {}
         ci_inspection_ok = True
+        ci_read = None
         if any(target.get('kind') == 'ci' for target in policy['targets'].values()):
             try:
                 run_ci_inspection_tick(db, os.environ['CREDENTIALS_DIRECTORY'])
+                from .ci_github_reader import GitHubReader
+                ci_read = GitHubReader(github_credential_env(
+                    Path(os.environ['CREDENTIALS_DIRECTORY']) / 'github-ci.env')['token'])
             except Exception:
                 # Never print an exception that could contain credential data.
                 # Other target kinds remain independent of CI inspection.
@@ -1490,6 +1562,10 @@ def main(argv=None):
                 print(host + ': ' + results[host])
                 continue
             try:
+                target = policy['targets'][host]
+                if (target.get('kind') == 'ci' and target.get('ci_transition')
+                        and Queue(db).ci_resume_debts(host)):
+                    reconcile_ci_return(db, policy, host, provider, ci_read)
                 result = tick_target(cfg, db, policy, host, provider)
                 results[host] = result
                 print(host + ': ' + result)
