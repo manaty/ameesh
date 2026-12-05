@@ -3456,6 +3456,7 @@ class WorkItems(interface.WorkItems):
     # -- sujets (#8193, 0608) -------------------------------------------------
     _SUBJECT_COLUMNS = (
         "id, project, slug, title, author, state, github_ref, closed_by, position,"
+        " major, major_lot,"
         " extract(epoch from created_at)::float8 AS created_ts,"
         " extract(epoch from closed_at)::float8 AS closed_ts")
 
@@ -3492,6 +3493,21 @@ class WorkItems(interface.WorkItems):
             "UPDATE work_subjects SET position = %%s WHERE id = %%s RETURNING %s"
             % self._SUBJECT_COLUMNS, (int(position), int(subject_id)))
         return rows[0] if rows else None
+
+    def subject_set_major(self, subject_id, major, lot) -> dict | None:
+        # Ne pose que sur un sujet sans plancher ou au même plancher : un
+        # plancher déclaré n'est jamais déplacé ni abaissé ici (#9836).
+        rows = self.db.query(
+            "UPDATE work_subjects SET major = %%s, major_lot = %%s WHERE id = %%s"
+            " AND (major IS NULL OR (major = %%s AND major_lot = %%s))"
+            " RETURNING %s" % self._SUBJECT_COLUMNS,
+            (int(major), int(lot), int(subject_id), int(major), int(lot)))
+        return rows[0] if rows else None
+
+    def major_subjects(self, *, project) -> list[dict]:
+        return self.db.query(
+            "SELECT %s FROM work_subjects WHERE project = %%s AND major IS NOT NULL"
+            " ORDER BY slug" % self._SUBJECT_COLUMNS, (project,))
 
     def subject_close(self, subject_id, *, actor) -> dict | None:
         rows = self.db.query(

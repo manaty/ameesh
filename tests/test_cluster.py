@@ -153,7 +153,9 @@ FERMEES = {
     # pour l'instant, aucun GRANT modifié.
     "work_subjects": {"id", "project", "slug", "title", "author", "state", "github_ref",
                       "created_at", "closed_at", "closed_by",
-                      "position"},  # #9790 (0636) : rang de la phase
+                      "position",  # #9790 (0636) : rang de la phase
+                      # #9836 (0646) : plancher majeur, lu par la coupure
+                      "major", "major_lot"},
     # #8200 (0607) : série interne de sondes saines d'une credential gardée
     # `failing` (gh/scw), lue par la sonde seule ; aucun lecteur superviseur.
     "credential_health": {"healthy_streak", "healthy_probe_at"},

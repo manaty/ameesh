@@ -5446,6 +5446,8 @@
     "subject_set_github",
     "subjects_by_github",
     "subject_set_position",
+    "subject_set_major",
+    "major_subjects",
     "lock",
     "lock_deep_analysis",
     "lock_workflow_activation",

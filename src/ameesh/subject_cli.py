@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8193 : `ameesh work subject add|list|show|close|attach` (sujets de lots) ;
-#8195 : `add --github owner/repo#N` et `project --repo` (épique GitHub).
+#8195 : `add --github owner/repo#N` et `project --repo` (épique GitHub) ;
+#9836 : `major` (plancher majeur du sujet, au registre).
 
 Gardées hors de `mesh_cli` (qui les branche), comme `plan_cli`. Le domaine
 est `work_subjects`."""
@@ -20,7 +21,7 @@ def add_parsers(work_sub, func) -> None:
     """Ajoute `subject` à `ameesh work`."""
     p_subject = work_sub.add_parser(
         "subject", help="#8193: subjects grouping lots of a project (add, list, show, "
-                        "close, attach, project)")
+                        "close, attach, project, major)")
     sub = p_subject.add_subparsers(dest="subject_command", required=True)
     p_add = sub.add_parser("add", help="create a subject (idempotent on the slug)")
     p_add.add_argument("slug", help="short slug, unique per project (e.g. pricing-v2)")
@@ -58,7 +59,16 @@ def add_parsers(work_sub, func) -> None:
     p_project.add_argument("slug")
     p_project.add_argument("--repo", required=True, metavar="OWNER/REPO")
     p_project.add_argument("--app", default=None)
-    for parser in (p_add, p_list, p_show, p_close, p_attach, p_project):
+    p_major = sub.add_parser("major", help="#9836: the subject's major floor in the registry "
+                                           "(its first lot opens N.0.0, on the owner's go)")
+    p_major.add_argument("slug")
+    p_major.add_argument("--major", type=int, required=True, metavar="N",
+                         help="the major the subject's first released lot opens (N.0.0)")
+    p_major.add_argument("--lot", type=int, required=True, metavar="L",
+                         help="the lot the signed owner go is asked and read on")
+    p_major.add_argument("--app", default=None)
+    p_major.add_argument("--json", action="store_true")
+    for parser in (p_add, p_list, p_show, p_close, p_attach, p_project, p_major):
         parser.set_defaults(func=func)
 
 
@@ -164,6 +174,9 @@ def run(cfg, db, args: argparse.Namespace) -> int:
             print("order    : %s" % subject["position"])
         if subject.get("github_ref"):
             print("epic     : %s" % subject["github_ref"])
+        if subject.get("major") is not None:
+            print("major    : %s.0.0 (owner go on lot #%s)" % (subject["major"],
+                                                            subject["major_lot"]))
         print("state    : %s   author: %s   created: %s%s" % (
             subject["state"], subject.get("author") or "—", _ts(subject.get("created_ts")),
             "   closed: %s by %s" % (_ts(subject.get("closed_ts")), subject.get("closed_by") or "—")
@@ -174,6 +187,15 @@ def run(cfg, db, args: argparse.Namespace) -> int:
         print(LOT_HEADER)
         for row in lots:
             print(lot_line(row))
+        return 0
+    if command == "major":
+        subject = work_subjects.set_major(db, args.slug, args.major, args.lot, project=args.app)
+        if args.json:
+            print(json.dumps(subject, ensure_ascii=False, indent=2, default=str))
+        else:
+            print("subject %s (%s): its first released lot opens %s.0.0, owner go on lot #%s"
+                  % (subject["slug"], subject["project"], subject["major"],
+                     subject["major_lot"]))
         return 0
     if command == "close":
         subject = work_subjects.close(db, args.slug, project=args.app, actor=args.actor)
