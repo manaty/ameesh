@@ -16,3 +16,4 @@
 * [Automatic estimate and human divergence](estimation-auto.md) - The module estimates every lot at creation and at each assignment for the real assignee; the human estimate stays in force, both are kept, and `work show` / `work plan` display the module beside a human estimate outside p50–p80 or below half the p50 (increment 6 of #7034, #9775).
 * [Explorations](explorations/index.md) - Ideas off the roadmap: problems, intuitions and open questions, with no delivery commitment.
 * [Pilot: the resident agent](../PILOT-RESIDENT-AGENT.md) - Measurement plan of L76: memory, cost over a day, cache on spaced turns, bounded liveness probe, rollback (T3, #285).
+* [Decision deadlines: N-step routes and external evidence](9833-echeances-decision-route-externe.md) - Ordered per-step escalation, and closure from a strict read-only GitHub label/comment predicate, with no enrolled validator (#7131, #9833).

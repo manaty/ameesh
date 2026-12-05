@@ -120,11 +120,12 @@ class Host:
     """The real host: systemctl, needrestart, cgroup v2 and /proc."""
 
     def __init__(self, cgroup_root=CGROUP_ROOT, proc="/proc", lock=LOCK,
-                 log_chunk=LOG_CHUNK):
+                 log_chunk=LOG_CHUNK, before_stop=None):
         self.cgroup_root = cgroup_root
         self.proc = proc
         self.lock = lock
         self.log_chunk = log_chunk
+        self.before_stop = before_stop
 
     def _run(self, argv):
         return subprocess.run(argv, check=True, text=True,
@@ -274,6 +275,15 @@ class Host:
             with open(group + "/cgroup.freeze") as f:
                 if f.read().strip() != "0":
                     raise OSError("runner cgroup is already frozen: " + unit)
+            # Record before freezing: SIGKILL can prevent the finally block
+            # from thawing even when the runner turns out to be busy. The
+            # watchdog must therefore know about every unit we may freeze.
+            if verb == "stop" and self.before_stop is not None:
+                active = self._run(["systemctl", "show", "-p", "ActiveState",
+                                    "--value", unit]).strip()
+                if active != "active":
+                    raise OSError("runner is no longer active: " + unit)
+                self.before_stop(unit)
             kill_attempted = False
             action_attempted = False
             try:

@@ -17,14 +17,16 @@ import sys
 
 UNIT_RE = re.compile(r"^actions\.runner\.[A-Za-z0-9_.@-]+\.service$")
 LOCK = "/run/lock/ameesh-ci-runner-drain.lock"
+TRANSITION_JOURNAL = "/run/ameesh-ci-transition/transition.json"
 
 
 class Host:
     def __init__(self, command=("systemctl",), cgroup_root="/sys/fs/cgroup",
-                 lock=LOCK):
+                 lock=LOCK, transition_journal=TRANSITION_JOURNAL):
         self.command = command
         self.cgroup_root = Path(cgroup_root)
         self.lock = lock
+        self.transition_journal = transition_journal
 
     def run(self, *args):
         return subprocess.run([*self.command, *args], check=True, text=True,
@@ -70,6 +72,16 @@ def recover(host, log=print):
     fd = os.open(host.lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # A transition can span several lock acquisitions. Its watchdog owns
+        # recovery until the journal is cleared, including after a crash.
+        # lstat also treats a corrupt or symlinked journal as an obligation.
+        try:
+            os.lstat(host.transition_journal)
+        except FileNotFoundError:
+            pass
+        else:
+            log("<5>CI transition recovery pending; periodic recovery deferred")
+            return 0
         for unit in host.units():
             try:
                 state = host.properties(unit)
