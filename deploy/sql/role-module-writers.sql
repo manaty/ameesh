@@ -28,7 +28,14 @@ SELECT 'CREATE ROLE ameesh_it_qa NOLOGIN'
    AND coalesce(current_setting('ameesh.rejeu_module_writers', true), '') <> '1' \gexec
 SELECT format('GRANT USAGE ON SCHEMA %I TO ameesh_canon_sync, ameesh_it_proof, ameesh_it_qa', :'schema') \gexec
 -- Canon sync executes the existing registry/authenticator/package transaction.
-SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO ameesh_canon_sync', :'schema') \gexec
+-- #9801 (B #50935) : relation par relation, celles du propriétaire des
+-- migrations seulement : `ON ALL TABLES` échoue en bloc sur une table d'un
+-- propriétaire dédié (human_effort*), que canon sync ne doit pas lire.
+SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I.%I TO ameesh_canon_sync', :'schema', c.relname)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = :'schema' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+   AND pg_has_role(current_user, c.relowner, 'USAGE')
+ ORDER BY c.oid \gexec
 -- #4975: deleting the parent inventory would cascade into the marker.
 SELECT format('REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON %I.schema_migrations FROM ameesh_canon_sync', :'schema')
  WHERE to_regclass(format('%I.schema_migrations', :'schema')) IS NOT NULL \gexec
@@ -37,7 +44,11 @@ SELECT format('REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON %I.schema
 SELECT format('REVOKE INSERT, UPDATE, DELETE ON %I.%I FROM ameesh_canon_sync', :'schema', name)
   FROM unnest(ARRAY['schema_non_additive_migrations','review_catch_up','host_release_operations','host_release_fences','host_release_fence_receipts']) name
  WHERE to_regclass(format('%I.%I', :'schema', name)) IS NOT NULL \gexec
-SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO ameesh_canon_sync', :'schema') \gexec
+SELECT format('GRANT USAGE, SELECT ON SEQUENCE %I.%I TO ameesh_canon_sync', :'schema', c.relname)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = :'schema' AND c.relkind = 'S'
+   AND pg_has_role(current_user, c.relowner, 'USAGE')
+ ORDER BY c.oid \gexec
 -- #7986 : le propriétaire des migrations ne peut accorder EXECUTE que sur une
 -- fonction qu'il possède, ou pour laquelle il a le droit d'accord. Comme pour
 -- role-executor.sql (#4806), un `GRANT ... ON ALL FUNCTIONS` échouerait en
@@ -54,8 +65,11 @@ SELECT format('GRANT EXECUTE ON FUNCTION %I.%I(%s) TO ameesh_canon_sync, ameesh_
    AND (p.proowner = current_user::regrole
         OR has_function_privilege(current_user, p.oid, 'EXECUTE WITH GRANT OPTION'))
  ORDER BY p.oid \gexec
-SELECT format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM ameesh_it_proof, ameesh_it_qa', :'schema') \gexec
-SELECT format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM ameesh_it_proof, ameesh_it_qa', :'schema') \gexec
+SELECT format('REVOKE ALL ON %I.%I FROM ameesh_it_proof, ameesh_it_qa', :'schema', c.relname)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = :'schema' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+   AND pg_has_role(current_user, c.relowner, 'USAGE')
+ ORDER BY c.oid \gexec
 SELECT format('GRANT SELECT ON %I.work_items, %I.project_modules, %I.work_module_milestones TO ameesh_it_proof, ameesh_it_qa',
               :'schema', :'schema', :'schema') \gexec
 -- #2481: a full work row projects its reserved migration slots

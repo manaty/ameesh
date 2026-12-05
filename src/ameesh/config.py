@@ -580,6 +580,11 @@ class Config:
     #: défaut ; allumée par le déploiement de #9801 (frontière SQL), jamais
     #: par la base (le réglage de la base seul ne suffit pas)
     human_effort_collection: bool = False
+    #: #9801 : DSN de la connexion PERSONNELLE d'un humain enrôlé (rôle
+    #: `human_effort_people`, secret dans son passfile 0600), seule à lire un
+    #: profil d'effort ; jamais le DSN du mesh. Vide : `ameesh effort profile`
+    #: refuse et renvoie à `ameesh effort enroll`.
+    human_effort_dsn: str = ""
     #: politique de session par défaut d'un agent sans réglage (0025, L26) :
     #: `par-lot` (rotation au changement de lot, plus la rotation sur la
     #: taille), `taille` (rotation sur la taille seulement), `jamais`
@@ -1518,6 +1523,8 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
         human_effort_collection=bool(_as_bool(
             pick("AMEESH_HUMAN_EFFORT_COLLECTION", default=cfg.human_effort_collection),
             False, "AMEESH_HUMAN_EFFORT_COLLECTION")),
+        human_effort_dsn=str(pick("AMEESH_HUMAN_EFFORT_DSN",
+                                  default=cfg.human_effort_dsn) or "").strip(),
         host_gate_drain=float(_as_count(pick("AMEESH_HOST_GATE_DRAIN"),
                                         int(cfg.host_gate_drain))),
     )

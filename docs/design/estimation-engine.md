@@ -330,6 +330,38 @@ registry's model/effort completed by the last turn); without an assignee or
 a complete profile, the profile levels are skipped. A v1
 table in force stays readable: the v1 line is shown, the v2 one is absent.
 
+## Bias report: blind replay of the past month (`ameesh-estimate-replay/1`, #9776)
+
+Spec §4 ("the module keeps the measure of its own bias") and §10, criterion 3.
+`src/ameesh/estimate_replay.py` replays **blind** the lots delivered in the
+last 30 days: each one is estimated by an engine fed only with the lots
+delivered **before its creation** (the moment `work add` estimates it, §5),
+so neither the lot nor anything delivered after its request is in its corpus.
+
+* `ameesh work estimates --bias [--json]` computes it on the current corpus,
+  so it moves with every delivered lot;
+* the daily pass (`work estimates --publish`) carries it in the v2 table as
+  `engine.replay`. The window bounds (`from_ts`, `to_ts`) are not part of the
+  table's content: a pass whose figures are unchanged writes no new row.
+
+Per quantity (`effort`, `delay`, and `elapsed` = measured start → end, the
+quantity hand estimates measure, L157): `lots` (with a real value),
+`estimated`, `insufficient` (the engine had too little data: neither covered
+nor missed), `covered`/`coverage_p80` (real ≤ p80), `median_error` (median of
+`max(p50/real, real/p50)`, values floored at 1 minute), `under`/`over`
+(p50 below/above the real value).
+
+`hand` compares, on the **same lots** (a hand estimate in force at the start,
+neither late nor proposed by the reference table, and an engine estimate),
+the median error of the engine's `elapsed` p50 and of the hand estimate;
+`hand_coverage` is the share of those lots finished within the hand estimate.
+
+`criterion` is rendered as is: `coverage_ok` (effort and delay coverage ≥
+70 %), `error_ok` (engine median error < hand), `met`, and `gaps` (each
+shortfall, in words). `null` means not measurable (no lot); the threshold is
+never adjusted. Only aggregates are written, and the corpus is read without
+requester, so no human profile is readable (§8).
+
 ## Privacy
 
 A `human:<id>` profile makes an observation and an estimate person-identifiable.

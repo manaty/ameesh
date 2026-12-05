@@ -83,6 +83,9 @@ BEGIN
     FOR item IN
         SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = s AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           -- #9801 : une table d'un propriétaire dédié (human_effort*) n'est
+           -- pas à nous ; l'audit vérifie qu'aucun droit n'y reste.
+           AND pg_has_role(current_user, c.relowner, 'USAGE')
     LOOP
         EXECUTE format('REVOKE ALL ON %I.%I FROM %I, %I', s, item.relname, r, a);
     END LOOP;

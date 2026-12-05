@@ -821,6 +821,36 @@ class RoleExecutorTest(PgTestCase):
         self.assertIn('permission denied', refused.stderr.lower(),
                       attendu(refused.stderr.lower()))
 
+    def test_executor_has_no_right_on_private_human_effort(self):
+        """#9801 : l'effort humain par personne est privé ; aucun droit de
+        l'exécuteur, et un droit hérité fait échouer le contrat."""
+        for table in ('human_effort', 'human_effort_aggregates', 'human_effort_state',
+                      'human_effort_settings', 'human_effort_people',
+                      'human_effort_responsibles'):
+            for privilege in ('SELECT', 'INSERT', 'UPDATE', 'DELETE'):
+                with self.subTest(table=table, privilege=privilege):
+                    self.assertFalse(self.db.query(
+                        'SELECT has_table_privilege(%s,%s,%s) AS allowed',
+                        (self.login, table, privilege))[0]['allowed'])
+        refused = self.as_host('SELECT person FROM human_effort')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('permission denied', refused.stderr.lower(),
+                      attendu(refused.stderr.lower()))
+        q = db_mod.quote_ident
+        parent = 't_effort_parent_' + uuid.uuid4().hex[:8]
+        self.db.execute('CREATE ROLE %s NOLOGIN' % q(parent))
+        try:
+            self.db.execute('GRANT SELECT ON human_effort_people TO %s' % q(parent))
+            self.db.execute('GRANT %s TO %s' % (q(parent), q(self.role)))
+            result = self.run_script(self.role)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('forbidden SELECT on human_effort_people', result.stderr,
+                          attendu(result.stderr))
+        finally:
+            self.db.execute('REVOKE %s FROM %s' % (q(parent), q(self.role)))
+            self.db.execute('DROP OWNED BY %s' % q(parent))
+            self.db.execute('DROP ROLE %s' % q(parent))
+
     def test_inherited_review_bound_writes_make_executor_audit_fail(self):
         """#1448 N1 : un droit d'écriture hérité sur la borne (rôle parent ou
         octroi direct) fait échouer le contrat de rôle, pas seulement le

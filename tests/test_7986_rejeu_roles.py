@@ -39,6 +39,7 @@ ROLE_SCRIPTS = {
     "role-auditeur.sql",
     "role-bureau.sql",
     "role-executor.sql",
+    "role-human-effort.sql",
     "role-module-writers.sql",
     "role-pod-provisioner.sql",
     "role-release-controller.sql",
@@ -273,6 +274,22 @@ class RejeuRolesTest(PgTestCase):
             proc = cls.psql(script)
             if proc.returncode:
                 raise AssertionError("%s : %s" % (script, proc.stderr))
+        # #9801 (B #50935) : la frontière de l'effort humain donne six tables à
+        # un propriétaire dédié ; les rejeux du propriétaire des migrations ne
+        # peuvent plus accorder sur elles et doivent les sauter.
+        suffix = uuid.uuid4().hex[:8]
+        cls.effort_owner = "t_rejeu_he_own_" + suffix
+        cls.effort_readers = "t_rejeu_he_rd_" + suffix
+        cls.executor = "t_rejeu_exec_" + suffix
+        proc = cls.psql("role-human-effort.sql", owner=cls.effort_owner,
+                        readers=cls.effort_readers, runtime=cls.owner)
+        if proc.returncode:
+            raise AssertionError("role-human-effort.sql : %s" % proc.stderr)
+        cls.db.execute('CREATE ROLE "%s" NOLOGIN' % cls.executor)
+        cls.bureau = "t_rejeu_bureau_" + suffix
+        proc = cls.psql("role-bureau.sql", role=cls.bureau, agent="bureau", host=cls.cfg.host)
+        if proc.returncode:
+            raise AssertionError("role-bureau.sql : %s" % proc.stderr)
 
     @classmethod
     def _release_lock(cls) -> None:
@@ -301,7 +318,8 @@ class RejeuRolesTest(PgTestCase):
         roles = ["ameesh_superviseur", "ameesh_superviseur_contenus", "ameesh_approve",
                  "ameesh_canon_sync", "ameesh_it_proof", "ameesh_it_qa",
                  "ameesh_pod_provisioner", "ameesh_pod_admission"]
-        for attribut in ("owner", "foreign_owner"):
+        for attribut in ("owner", "foreign_owner", "effort_owner", "effort_readers",
+                         "executor", "bureau"):
             if cls.__dict__.get(attribut):
                 roles.append(getattr(cls, attribut))
         for role in roles:
@@ -395,6 +413,29 @@ class RejeuRolesTest(PgTestCase):
         # la fonction étrangère garde le droit venu de l'installation
         # administrative ; le rejeu ne peut pas le reposer et n'échoue pas.
         self.assertTrue(self.function_priv("ameesh_it_proof", "t_rejeu_foreign_fn"))
+
+    def test_rejeux_du_proprietaire_sautent_les_tables_d_un_proprietaire_dedie(self):
+        """#9801 B #50935 : après la pose de la frontière, role-executor.sql
+        (poste.sh, role-executor.sh) et le rejeu des écrivains de module
+        passent sous le propriétaire des migrations, sans droit sur les tables
+        human_effort*, et le contrat de la frontière reste tenu."""
+        proc = self.replay("role-executor.sql", role=self.executor)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.table_priv(self.executor, "work_items", "SELECT"))
+        proc = self.replay("rejeu-module-writers.sql")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("contrat tenu", proc.stdout)
+        # B #50956 : le rejeu des connexions limitées (staging.sh, droits_limites)
+        proc = self.replay("rejeu-droits-limites.sql", role=self.bureau)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("contrat bureau conforme", proc.stdout)
+        for table in ("human_effort", "human_effort_people", "human_effort_settings"):
+            for role in (self.executor, "ameesh_canon_sync", self.bureau, self.owner):
+                with self.subTest(table=table, role=role):
+                    self.assertFalse(self.table_priv(role, table, "SELECT"))
+        proc = self.psql("_contrat-human-effort.sql", owner=self.effort_owner,
+                         readers=self.effort_readers, runtime=self.owner)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_pod_provisioner_rejoue_un_grant(self):
         self.db.execute('REVOKE SELECT ON "%s".pod_templates FROM ameesh_pod_provisioner'
