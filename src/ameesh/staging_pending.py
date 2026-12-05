@@ -142,15 +142,17 @@ def _merge_attestation(out: dict, data, at: float, source: str,
                   if isinstance(detail, dict) else "")
         if not raison:
             continue
-        if host not in out or at >= out[host]["at"]:
+        if _newer(out.get(host), at, event_id):
             out[host] = {"sha": None, "absent": True, "raison": raison,
                          "at": at, "attestation": source}
+            if event_id is not None:
+                out[host]["event_id"] = event_id
     for host, detail in data["hotes"].items():
         current = str(detail.get("actif") or "").lower()
         if not _SHA.fullmatch(current) or not (
                 sha.startswith(current) or current.startswith(sha)):
             continue
-        if host not in out or at >= out[host]["at"]:
+        if _newer(out.get(host), at, event_id):
             entry = {"sha": sha, "absent": False, "at": at,
                      "attestation": source}
             #: #9845: the shared event id, the order proof of a re-read.
@@ -159,6 +161,25 @@ def _merge_attestation(out: dict, data, at: float, source: str,
             if controles is not None:
                 entry["controles_vm"] = controles
             out[host] = entry
+
+
+def _newer(current, at: float, event_id) -> bool:
+    """Whether an attestation dated `at` (shared event `event_id`, None for a
+    local file) supersedes the host's `current` entry.
+
+    The later date wins; on an equal date (dates are rounded to the second),
+    a shared attestation beats a local file and the greater event id wins,
+    whatever the reading order (#9845 B of cx1 and dev5: the re-read overlay
+    must see the same attestation as the alert, which takes the greatest id).
+    """
+    if current is None or at > current["at"]:
+        return True
+    if at < current["at"]:
+        return False
+    if event_id is None:
+        return current.get("event_id") is None
+    previous = current.get("event_id")
+    return previous is None or event_id >= previous
 
 
 def _stamp(data, fallback: float) -> float:

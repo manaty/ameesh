@@ -183,6 +183,40 @@ class ActivationTest(unittest.TestCase):
             hosts = staging_pending.active_hosts(db=object())
         self.assertEqual(hosts['ameesh-agents-1']['event_id'], 41)
 
+    def test_runs_de_meme_seconde_la_vue_activation_retient_le_plus_grand_id(self):
+        # #9845 B (cx1, dev5): shared attestations read newest first (7 then
+        # 5), same host and date; a read started between them (6) must not
+        # make the lot of the newer one (7, stale) active.
+        ctrl = controles(**{'ameesh-agents-1': stale(['#9777'])})
+        data = {'sha': SHA, 'date': '2026-12-05T13:00:00Z',
+                'hotes': {'ameesh-agents-1': {'actif': SHA}},
+                'reportes': {}, 'controles_vm': ctrl}
+        for rows in ([(7, data), (5, data)], [(5, data), (7, data)]):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch('ameesh.release_cutoff.attestation_path',
+                               return_value=str(Path(tmp) / 'actif-x.json')), \
+                    mock.patch('ameesh.release_cutoff.stored_attestations',
+                               return_value=rows), \
+                    mock.patch.object(vm_checks_reread, 'stored', return_value=[
+                        reread('ameesh-agents-1', 'ok', debut_id=6)]):
+                hosts = staging_pending.active_hosts(db=object())
+            self.assertEqual(hosts['ameesh-agents-1']['event_id'], 7, rows)
+            self.assertEqual(activation.root_copy_exclusions(hosts)[0], {9777}, rows)
+            # ...and the alert agrees (it takes the greatest id).
+            found = staging_watch.vm_checks_findings(
+                [attestation(i, ctrl, date=data['date']) for i, _ in rows],
+                [reread('ameesh-agents-1', 'ok', debut_id=6)])
+            self.assertEqual(found[0]['lots'], ['#9777'])
+
+    def test_a_date_egale_l_attestation_partagee_remplace_le_fichier_local(self):
+        out = {}
+        data = {'sha': SHA, 'hotes': {'h': {'actif': SHA}}, 'reportes': {}}
+        staging_pending._merge_attestation(out, data, 10.0, 'fichier')
+        staging_pending._merge_attestation(out, data, 10.0, 'events', 3)
+        self.assertEqual(out['h']['event_id'], 3)
+        staging_pending._merge_attestation(out, data, 10.0, 'fichier')
+        self.assertEqual(out['h']['event_id'], 3)
+
     def test_historique_illisible_garde_l_attestation(self):
         hosts = self.hosts()
         with mock.patch.object(vm_checks_reread, 'stored',
