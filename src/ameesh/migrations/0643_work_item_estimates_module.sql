@@ -18,6 +18,10 @@ alter table work_item_estimates
     add column if not exists p80_minutes integer,
     add column if not exists metric text;
 
+-- ameesh: constraint not tightened
+-- Les deux CHECK portent sur des colonnes neuves : `kind` reçoit 'human' par
+-- défaut et `p80_minutes` reste nul sur les lignes existantes, donc aucune
+-- ligne ni écriture du code d'avant ne les enfreint.
 alter table work_item_estimates drop constraint if exists work_item_estimates_kind_check;
 alter table work_item_estimates add constraint work_item_estimates_kind_check
     check (kind in ('human', 'module'));
