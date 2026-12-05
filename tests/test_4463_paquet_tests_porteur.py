@@ -199,10 +199,12 @@ class BorneTotaleTest(unittest.TestCase):
             runs, faulty, _ = local.run(deadline=1000.0 + 600)
         # #7740 : chaque série directe part avec `--tests-timeout` (900 s) et
         # n'est coupée que par le temps mural restant, réserve #4887 déduite
-        # (#7888 : 600 - 120 = 480 s, puis 200 - 120 = 80 s). La troisième et
-        # les contrats ne partent plus à l'échéance.
+        # (#7888 : 600 - 120 = 480 s). #9820 : chaque unité encore à partir
+        # garde 60 s ; la première laisse donc 2 × 60 s, la deuxième (dernière
+        # à pouvoir partir) 40 s sur les 80 s restantes. La troisième et les
+        # contrats ne partent plus à l'échéance.
         self.assertEqual(local.calls, [("unité #1", 900), ("unité #2", 900)])
-        self.assertEqual(local.walls, [480, 80])
+        self.assertEqual(local.walls, [360, 40])
         self.assertEqual(faulty, [])
         self.assertEqual([run.inconclusive for run in runs],
                          [False, False, True, True])
@@ -222,8 +224,10 @@ class BorneTotaleTest(unittest.TestCase):
                          [900, 900, 900])
         self.assertEqual(timeouts["contrats"], 480)
         # #7888 : le mur de la série directe laisse la réserve #4887 (120 s).
-        self.assertTrue(all(475 <= walls["unité #%d" % lot] <= 480
-                            for lot in (1, 2, 3)), walls)
+        # #9820 : chaque unité encore à partir garde 60 s de plancher ; avec
+        # une horloge figée, les trois murs valent 480 - 2×60, 480 - 60 et 480.
+        self.assertEqual([walls["unité #%d" % lot] for lot in (1, 2, 3)],
+                         [360, 420, 480])
         # avec créneau, le temps mural des contrats reste l'échéance totale.
         self.assertTrue(595 <= walls["contrats"] <= 600, walls)
 
@@ -240,8 +244,9 @@ class BorneTotaleTest(unittest.TestCase):
                          [900, 900, 900])
         self.assertEqual(timeouts["contrats"], 480)
         # #7888 : le mur de la série directe laisse la réserve #4887 (120 s).
-        self.assertTrue(all(475 <= walls["unité #%d" % lot] <= 480
-                            for lot in (1, 2, 3)), walls)
+        # #9820 : et un plancher de 60 s par unité encore à partir.
+        self.assertEqual([walls["unité #%d" % lot] for lot in (1, 2, 3)],
+                         [360, 420, 480])
         self.assertEqual(walls["contrats"], 480)
 
     def test_sans_borne_totale_inchange(self) -> None:

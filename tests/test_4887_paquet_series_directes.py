@@ -134,8 +134,11 @@ class PartageDeBorneTest(unittest.TestCase):
                          [900, 900, 900])
         # #7888 : le temps mural s'arrête avant la réserve #4887 (900 // 5 =
         # 180 s) : les séries partent toutes, le rejeu garde sa part.
+        # #9820 : chaque unité encore à partir garde 60 s ; la première laisse
+        # 2 × 60 s (720 - 120 = 600 s), puis les 20 s restantes sont partagées
+        # entre les deux dernières (10 s chacune).
         self.assertEqual([wall for _label, _limit, wall in units],
-                         [720, 20, 10])
+                         [600, 10, 10])
         self.assertEqual(faulty, [])
         unit_runs = [run for run in runs if run.label.startswith("unité #")]
         self.assertEqual([run.direct for run in unit_runs],
@@ -156,10 +159,11 @@ class PartageDeBorneTest(unittest.TestCase):
                                side_effect=lambda: clock[0]):
             runs, _faulty, _ = self.local((1, 2), run, deadline=1000.0 + 600)
         units = [call for call in self.calls if call[0].startswith("unité")]
-        # réserve 600 // 5 = 120 s : mur 480 s ; après 500 s, il reste 100 s,
-        # toutes dans la réserve : la série #2 ne part pas (non concluant).
+        # réserve 600 // 5 = 120 s : mur 480 s, moins le plancher #9820 de 60 s
+        # gardé pour l'unité #2 (420 s) ; après 500 s, il reste 100 s, toutes
+        # dans la réserve : la série #2 ne part pas (non concluant).
         self.assertEqual([(label, wall) for label, _limit, wall in units],
-                         [("unité #1", 480)])
+                         [("unité #1", 420)])
         second = [run for run in runs if run.label == "unité #2"][0]
         self.assertTrue(second.inconclusive)
         self.assertGreaterEqual(1000.0 + 600 - clock[0], 100)
