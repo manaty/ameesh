@@ -332,7 +332,49 @@ def _f(value):
     return None if value is None else float(value)
 
 
-def view(item: dict, *, merged_ts=None, now: float | None = None) -> dict:
+def module_of(estimates) -> dict | None:
+    """#9775 : la dernière estimation du module dans l'historique du lot
+    (`kind = 'module'`), ou None. Rend `{minutes, p80_minutes, metric, by,
+    at_ts}` — le p50, le p80 et la grandeur estimée."""
+    rows = [row for row in (estimates or ())
+            if (row.get("kind") or "human") == "module"]
+    if not rows:
+        return None
+    row = rows[-1]
+    minutes = int(row["minutes"])
+    p80 = int(row.get("p80_minutes") or minutes)
+    return {"minutes": minutes, "p80_minutes": max(minutes, p80),
+            "metric": row.get("metric") or "effort",
+            "by": row.get("estimated_by") or "module",
+            "at_ts": _f(row.get("at_ts"))}
+
+
+def divergence(v: dict, module: dict | None) -> dict | None:
+    """#9775 (spec #7034 §11) : l'écart à afficher en regard quand
+    l'estimation humaine sort de l'intervalle p50–p80 du module, ou qu'elle
+    est inférieure de plus de 50 % à son p50. None quand il n'y a rien à
+    montrer (pas de module, estimation en vigueur venue du module, ou
+    estimation humaine dans l'intervalle)."""
+    if not module or not v.get("minutes"):
+        return None
+    if (v.get("source") or "") == "module":
+        return None
+    human = int(v["minutes"])
+    p50, p80 = int(module["minutes"]), int(module["p80_minutes"])
+    if human < 0.5 * p50:
+        reason = "below 50% of p50"
+    elif human < p50:
+        reason = "below p50"
+    elif human > p80:
+        reason = "above p80"
+    else:
+        return None
+    return {"human_minutes": human, "p50_minutes": p50, "p80_minutes": p80,
+            "metric": module.get("metric") or "effort", "reason": reason}
+
+
+def view(item: dict, *, merged_ts=None, now: float | None = None,
+         estimates=None) -> dict:
     """L'estimation et le réel d'un lot, pour `work show`, `progress`, la
     frise, `projects` et les issues :
 
@@ -340,7 +382,11 @@ def view(item: dict, *, merged_ts=None, now: float | None = None) -> dict:
     elapsed_minutes, ratio, gap_minutes, overrun, label}` — `actual_minutes`
     une fois livré (fusion − début), `elapsed_minutes` en cours ; `ratio` =
     réel (ou écoulé) / estimé ; `overrun` : en cours et au-delà de
-    l'estimation. Les valeurs inconnues sont None."""
+    l'estimation. Les valeurs inconnues sont None.
+
+    #9775 : avec `estimates` (l'historique `work.estimates`), la vue porte
+    `module` (dernière estimation du module) et `divergence` (l'écart à
+    afficher en regard, ou None)."""
     now = time.time() if now is None else float(now)
     minutes = item.get("estimate_minutes")
     minutes = int(minutes) if minutes else None
@@ -364,6 +410,9 @@ def view(item: dict, *, merged_ts=None, now: float | None = None) -> dict:
            "elapsed_minutes": round(elapsed, 1) if elapsed is not None else None,
            "ratio": ratio, "gap_minutes": gap,
            "overrun": bool(elapsed is not None and ratio is not None and ratio > OVERRUN)}
+    if estimates is not None:
+        out["module"] = module_of(estimates)
+        out["divergence"] = divergence(out, out["module"])
     out["label"] = describe(out)
     return out
 

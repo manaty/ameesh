@@ -365,7 +365,7 @@ def ensure_requalification_lot(cfg, db, project, *, pin, gate, canon="",
         fields = dict(
             title=title, type="evolution", source=source, app=project, body=body,
             priority=1, actor=train_canon.SENDER, footprint=[],
-            unique_ref=_carrier_ref(project, pin, gate))
+            cfg=cfg, unique_ref=_carrier_ref(project, pin, gate))
         created = None
         if pilot:
             try:

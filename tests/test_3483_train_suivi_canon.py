@@ -429,6 +429,24 @@ class CarrierLotTest(PgTestCase):
             gap="nexlink : rules"), lot["id"])
         self.assertEqual(len(self.carriers()), 1)
 
+    def test_carrier_creation_estimates_for_its_pilot(self):
+        # B de cx2 sur 4caf57cd6 : le porteur naît assigné au pilote du canon ;
+        # c'est une assignation à la création, donc le module l'estime pour cet
+        # assigné même sans require_estimate.
+        gate = self.gate(_with_nexlink_review_count(FEDERATION, 2))
+        module = {"minutes": 240, "p80_minutes": 312, "metric": "effort",
+                  "samples": 5, "group": {}}
+        with mock.patch("ameesh.work_estimate.automatic",
+                        return_value=module) as automatic:
+            with self.assertRaises(train_requalify.RequalifyReviewRequired):
+                self.automatic(gate)
+        automatic.assert_called()
+        self.assertEqual(automatic.call_args.kwargs.get("assignee"), "canon-pilot")
+        lot = self.carriers()[0]
+        self.assertEqual(lot["assignee"], "canon-pilot")
+        self.assertEqual(lot["estimate_source"], "module")
+        self.assertEqual(lot["estimate_minutes"], 240)
+
     def test_carrier_goes_to_the_canon_pilot_not_the_train_project_pilot(self):
         """The two orchestrators are distinct and both readable from the canon.
 
