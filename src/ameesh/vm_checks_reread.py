@@ -20,9 +20,11 @@ the attestation's `controles_vm`, for the alert and for the activation view:
   records that attestation's date (`attestation`) and must match it exactly,
   so a later staging run is never cleared by an earlier read;
 - dates are rounded to the second and two runs of the same commit in the same
-  second cannot be told apart: a read counts only if it is strictly later
-  than the run (a read in the run's own second is ignored, never trusted);
-  the newest read of each host bound to the run wins;
+  second cannot be told apart: a read counts only if it STARTED (`debut`,
+  taken before the files are read) at least SKEW_S after the run, so its
+  files were read after every run of that second, clocks included; an
+  earlier read is ignored, never trusted; the newest read of each host bound
+  to the run wins;
 - an inconclusive read changes nothing: the alert is never cleared without a
   fresh conclusive read; a host still behind stays in the alert.
 """
@@ -49,6 +51,9 @@ ADAPTER = "/opt/ameesh-vm-adapter"
 #: `absent` after an attested copy is one too (wrong host, removed tree):
 #: only "everything matches" clears.
 CONCLUSIVE = ("ok", "retard")
+#: #9845 B (cx1): a read must have STARTED at least this long after the run
+#: it is bound to (clocks of the launcher and of the host may differ).
+SKEW_S = 60
 
 
 def _same_commit(a, b) -> bool:
@@ -145,7 +150,8 @@ def overlay(controles, sha, since, rereads) -> dict | None:
             continue
         hote = data.get("hote")
         report = data.get("rapport")
-        at = stamp(data.get("date"))
+        # The start of the read, not its end: the files are read after it.
+        at = stamp(data.get("debut"))
         if (not isinstance(hote, str) or hote not in controles["hotes"]
                 or not isinstance(report, dict) or at is None):
             continue
@@ -154,12 +160,13 @@ def overlay(controles, sha, since, rereads) -> dict | None:
         bound = stamp(data.get("attestation"))
         if since is None or bound is None or bound != since:
             continue
-        # #9845 B (impl-11): two runs of the same commit in the same second
-        # share sha and date, so the binding alone cannot tell them apart.
-        # Only a read strictly later than the run counts: it was taken after
-        # every run of that second, whichever it was bound to.  A read in the
-        # very second of the run proves nothing; a new read is needed.
-        if at <= since:
+        # #9845 B (impl-11, cx1): two runs of the same commit in the same
+        # second share sha and date, so the binding alone cannot tell them
+        # apart.  Only a read that STARTED at least SKEW_S after the run
+        # counts: its files were read after every run of that second,
+        # whichever it was bound to, even with clocks SKEW_S apart.  A read
+        # started earlier proves nothing; a new read is needed.
+        if at < since + SKEW_S:
             continue
         # stored() is newest first: on a tie, the first read seen is the newest.
         if hote not in latest or at > latest[hote][0]:
@@ -238,18 +245,22 @@ def reread(db, cfg, *, reason: str, adapter: str = ADAPTER,
     if entry.get("at") is None:
         raise ValueError("staging attestation for host %r is undated: a "
                          "re-read could not be bound to it" % host)
+    def iso(ts):
+        return datetime.datetime.fromtimestamp(
+            ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Taken BEFORE the files are read: the proof of order (see `overlay`).
+    started = now if now is not None else time.time()
     report = read_local(sha, host, staging_watch.ancestry_repos(cfg),
                         adapter=adapter)
     data = {
         "schema": SCHEMA,
         "sha": sha,
         "hote": host,
-        "date": datetime.datetime.fromtimestamp(
-            now if now is not None else time.time(),
-            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        #: start of the read (before the files are read) and its end
+        "debut": iso(started),
+        "date": iso(now if now is not None else time.time()),
         #: the attestation this read is taken against (see `overlay`)
-        "attestation": datetime.datetime.fromtimestamp(
-            entry["at"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "attestation": iso(entry["at"]),
         "declencheur": reason,
         "rapport": report,
     }

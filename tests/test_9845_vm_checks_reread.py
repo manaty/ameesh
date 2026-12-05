@@ -38,13 +38,13 @@ def attestation(ident, ctrl, *, date='2026-12-05T10:00:00Z', sha=SHA):
 
 
 def reread(hote, verdict, *, date='2026-12-05T13:00:00Z', sha=SHA, lots=(),
-           bound='2026-12-05T10:00:00Z'):
+           bound='2026-12-05T10:00:00Z', debut=None):
     rapport = stale(lots) if verdict == 'retard' else {
         'verdict': verdict, 'detail': '', 'fichiers': {
             HEALTH: {'verdict': 'ok', 'lots': []}}, 'lots': [],
         'lots_complets': True}
     return {'schema': vm_checks_reread.SCHEMA, 'sha': sha, 'hote': hote,
-            'date': date, 'attestation': bound, 'declencheur': '#9841',
+            'debut': debut or date, 'date': date, 'attestation': bound, 'declencheur': '#9841',
             'rapport': rapport}
 
 
@@ -152,15 +152,43 @@ class OverlayAlertTest(unittest.TestCase):
             for h in ('ameesh-agents-1', 'ameesh-agents-2')])
         self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
 
-    def test_relecture_posterieure_a_la_seconde_du_run_efface(self):
-        # A read one second later was taken after every run of 13:00:00.
+    def test_relecture_commencee_avant_la_seconde_attestation_garde(self):
+        # #9845 B (cx1): A at 13:00:00, the read starts at 13:00:00 and reads
+        # compliant files, B (same sha) is attested stale at 13:00:00, the
+        # read ends at 13:00:01: its end proves nothing, its start counts.
+        ctrl = self.rows[0]['data']['controles_vm']
+        rows = [attestation(5, ctrl, date='2026-12-05T13:00:00Z'),
+                attestation(6, ctrl, date='2026-12-05T13:00:00Z')]
+        found = staging_watch.vm_checks_findings(rows, [
+            reread(h, 'ok', debut='2026-12-05T13:00:00Z',
+                   date='2026-12-05T13:00:01Z', bound='2026-12-05T13:00:00Z')
+            for h in ('ameesh-agents-1', 'ameesh-agents-2')])
+        self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
+
+    def test_relecture_commencee_dans_la_marge_d_horloge_garde(self):
         rows = [attestation(5, self.rows[0]['data']['controles_vm'],
                             date='2026-12-05T13:00:00Z')]
         found = staging_watch.vm_checks_findings(rows, [
-            reread(h, 'ok', date='2026-12-05T13:00:01Z',
-                   bound='2026-12-05T13:00:00Z')
+            reread(h, 'ok', debut='2026-12-05T13:00:59Z',
+                   date='2026-12-05T13:01:30Z', bound='2026-12-05T13:00:00Z')
+            for h in ('ameesh-agents-1', 'ameesh-agents-2')])
+        self.assertEqual(found[0]['hosts'], ['ameesh-agents-1', 'ameesh-agents-2'])
+
+    def test_relecture_commencee_apres_la_marge_efface(self):
+        # Started SKEW_S after the run: after every run of that second.
+        rows = [attestation(5, self.rows[0]['data']['controles_vm'],
+                            date='2026-12-05T13:00:00Z')]
+        found = staging_watch.vm_checks_findings(rows, [
+            reread(h, 'ok', debut='2026-12-05T13:01:00Z',
+                   date='2026-12-05T13:01:02Z', bound='2026-12-05T13:00:00Z')
             for h in ('ameesh-agents-1', 'ameesh-agents-2')])
         self.assertEqual(found, [])
+
+    def test_relecture_sans_debut_ne_compte_pas(self):
+        row = reread('ameesh-agents-1', 'ok')
+        del row['debut']
+        found = staging_watch.vm_checks_findings(self.rows, [row])
+        self.assertIn('ameesh-agents-1', found[0]['hosts'])
 
     def test_attestation_non_datee_jamais_effacee(self):
         rows = [dict(self.rows[0], data=dict(self.rows[0]['data'], date=None))]
@@ -277,6 +305,27 @@ class ReadLocalTest(unittest.TestCase):
         self.assertEqual(payload['sha'], self.sha)
         self.assertEqual(payload['rapport']['verdict'], 'ok')
         self.assertEqual(payload['attestation'], '2026-12-05T10:00:00Z')
+
+    def test_debut_pris_avant_la_lecture_des_fichiers(self):
+        # #9845 B (cx1): the order proof is the start of the read.
+        clock = iter([1796470000.0, 1796470090.0])
+        events = mock.Mock()
+        events.record.return_value = 1
+        active = {'ameesh-agents-1': {
+            'sha': self.sha, 'absent': False,
+            'at': vm_checks_reread.stamp('2026-12-05T10:00:00Z')}}
+        with mock.patch.object(staging_pending, 'active_hosts', return_value=active), \
+                mock.patch.object(vm_checks_reread, 'read_local',
+                                  return_value={'verdict': 'ok'}), \
+                mock.patch.object(staging_watch, 'ancestry_repos', return_value=[]), \
+                mock.patch.object(vm_checks_reread.time, 'time',
+                                  side_effect=lambda: next(clock)), \
+                mock.patch.object(vm_checks_reread.storage, 'of',
+                                  return_value=mock.Mock(events=events)):
+            data = vm_checks_reread.reread(object(), mock.Mock(host='ameesh-agents-1'),
+                                           reason='#9841')
+        self.assertEqual(vm_checks_reread.stamp(data['debut']), 1796470000.0)
+        self.assertEqual(vm_checks_reread.stamp(data['date']), 1796470090.0)
 
     def test_attestation_non_datee_refuse(self):
         active = {'x': {'sha': self.sha, 'absent': False, 'at': None}}
