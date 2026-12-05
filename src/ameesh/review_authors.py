@@ -5968,18 +5968,24 @@ def _rewritten_after_freeze(db, item: Mapping, milestone: Optional[Mapping],
                       identity_actor(a_email, a_stamp, registered=True)}
             if author not in {actor.casefold() for actor in actors if actor}:
                 continue
-            short_tokens = {m.group("short").lower()
-                            for m in _CITED_COMMIT.finditer(body)
-                            if m.group("short")}
+            candidate_tokens = {token.lower() for token in tokens}
+            candidate_tokens.update(m.group("short").lower()
+                                    for m in _CITED_COMMIT.finditer(body)
+                                    if m.group("short"))
+            matched = set()
             for name, old_fix, old_citing, old_id in previous:
                 if (citing.lower().startswith(old_citing)
-                        and any(old_fix.startswith(token) for token in short_tokens)
+                        and any(old_fix.startswith(token) or token.startswith(old_fix)
+                                for token in candidate_tokens)
                         and name.casefold() != author):
+                    matched.update(token for token in candidate_tokens
+                                   if old_fix.startswith(token) or token.startswith(old_fix))
                     carried[name.casefold()] = {
                         "name": name, "family": "", "families": [],
                         "rewritten": old_fix, "cited": citing, "freeze": old_id}
             for token in tokens:
-                cited.setdefault(token.lower(), citing)
+                if token.lower() not in matched:
+                    cited.setdefault(token.lower(), citing)
         if not cited:
             return carried
         check()

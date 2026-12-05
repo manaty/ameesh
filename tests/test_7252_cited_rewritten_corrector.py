@@ -387,12 +387,18 @@ class _Fixture:
 class CitedRewrittenCorrectorTest(_Fixture, PgTestCase):
     """Les témoins #7252, sur la lecture et la sélection du gel."""
 
-    def test_two_rewrites_keep_the_first_exclusion_when_its_object_disappears(self):
+    def test_two_rewrites_keep_short_citation(self):
+        self._two_rewrites_keep_first_exclusion(9)
+
+    def test_two_rewrites_keep_twelve_character_citation(self):
+        self._two_rewrites_keep_first_exclusion(12)
+
+    def _two_rewrites_keep_first_exclusion(self, length):
         from ameesh import review_designation_activation as activation
 
         first, _ = self._rewrite()
         self.repo.git("commit", "--amend", "-m",
-                      "author: reprend le correctif %s" % first[:9])
+                      "author: reprend le correctif %s" % first[:length])
         first_head = self.repo.git("rev-parse", "HEAD")
         self._receipt("author", "deepseek", [first_head])
         first_freeze = self._milestone("frozen", first_head)
