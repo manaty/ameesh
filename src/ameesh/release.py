@@ -532,7 +532,10 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
         text = str(exc)
         try:
             rules, _source = release_cutoff.compiled_rules(cfg, project.name)
-            cutoff_at, _label = release_cutoff.cutoff_slot(rules, now)
+            # #9861: under packet-merge, the slot of the failure is the
+            # newest packet merge, read in the local clone (no fetch here).
+            cutoff_at, _label = release_cutoff.release_slot(project, rules, now,
+                                                            fetched=True)
         except release_cutoff.ReleaseError:
             # A missing calendar can itself be the failure being reported.
             # Keep the previous once-per-error behavior until it is readable.
@@ -811,16 +814,29 @@ def _release_tick(cfg, args, declared) -> int:
                 print("%s: %s%s" % (name, report.get("result"),
                                     " (%s)" % report.get("version")
                                     if report.get("version") else ""))
-            if report.get("result") not in ("released", "reconciled", "nothing-new",
-                                            "already-recorded", "not-due", "missed",
-                                            "kept-active", "waiting-ci", "waiting-staging",
-                                            "empty", "skipped", "waiting-attestation",
-                                            "held-attestation", "staging-unattested",
-                                            "waiting-quota"):
+            if not tick_ok(report):
                 status = 1
         return status
     finally:
         db.close()
+
+
+#: results of a tick that are not failures (exit 0)
+TICK_OK = ("released", "reconciled", "nothing-new", "already-recorded", "not-due",
+           "missed", "kept-active", "waiting-ci", "waiting-staging", "empty", "skipped",
+           "waiting-attestation", "held-attestation", "staging-unattested",
+           "waiting-quota")
+#: #9861 (review #51223 B2): the waits of `release.trigger: packet-merge`;
+#: each is read again at the next tick, already said once when it alerts
+PACKET_WAITS = ("debounce", "waiting-packet", "already-released", "refused-red",
+                "refused-push", "head-moved")
+
+
+def tick_ok(report: dict) -> bool:
+    """A tick report the timer must not count as a failure."""
+    result = report.get("result")
+    return result in TICK_OK or (report.get("trigger") == "packet-merge"
+                                 and result in PACKET_WAITS)
 
 
 def _stable(cfg, args) -> int:
@@ -1364,6 +1380,16 @@ def run(cfg, args) -> int:
         for name, project in sorted(declared.items()):
             try:
                 rules, source = release_cutoff.compiled_rules(cfg, name)
+                if release_cutoff.packet_trigger(rules):
+                    # #9861: no calendar, the release follows the packets
+                    at, label = release_cutoff.release_slot(project, rules, now)
+                    print("%s: canon %s, release à la fusion de paquet (délai %ss), "
+                          "dernière fusion %s, cible %s"
+                          % (name, source.commit[:12], rules.release_debounce_seconds,
+                             "%s du %s" % (label, _dt.datetime.fromtimestamp(
+                                 at, rules.zone()).strftime("%d/%m %H:%M"))
+                             if at else "aucune", project.target))
+                    continue
                 at, label = release_cutoff.cutoff_slot(rules, now)
                 nxt = rules.next_cutoff(now)
                 print("%s: canon %s, coupures %s, dernière %s, prochaine %s, cible %s"

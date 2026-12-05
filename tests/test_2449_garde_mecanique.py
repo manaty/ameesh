@@ -47,6 +47,7 @@ def reader_keys() -> set[str]:
             "post_incident_bounds"}
     for block, names in (
             ("packets", mechanics._PACKETS_KEYS),
+            ("release", mechanics._RELEASE_KEYS),
             ("build", mechanics._BUILD_KEYS),
             ("ci", mechanics._CI_KEYS),
             ("reviews", mechanics._REVIEWS_KEYS),
@@ -83,7 +84,7 @@ class SchemaCoverageTest(unittest.TestCase):
                           "ci", "reviews", "merge", "prevalidation", "backlog",
                           "staging", "accounts", "paquet", "packet_tests",
                           "file", "session", "auto_take", "projects",
-                          "prod_go_max_hours", "post_incident_bounds"})
+                          "prod_go_max_hours", "post_incident_bounds", "release"})
         # #3022/#6179 : les blocs propres aux projets restent couverts par
         # leurs clés ci-dessus, sans entrer dans le schéma du document global.
         self.assertLessEqual(set(mechanics._OVERRIDE_KEYS),
@@ -143,6 +144,8 @@ POSITIVE = {
     "prevalidation.timeout_seconds": "# prevalidation\ntimeout_seconds = 7200\n",
     "backlog.lot_min_value": "BACKLOG_LOT_MIN_VALUE = 30\n",
     "staging.waiting_lots_min": "WAITING_LOTS_MIN = 3\n",
+    "release.trigger": 'RELEASE_TRIGGER = "packet-merge"\n',
+    "release.debounce_seconds": "DEBOUNCE_SECONDS = 300\n",
     "staging.before_cutoff_seconds": "BEFORE_CUTOFF_SECONDS = 1200\n",
     "staging.before_packet_seconds": "BEFORE_PACKET_SECONDS = 600\n",
     "accounts.pace_multipliers": 'PACE_MULTIPLIERS = {"codex": {"primaire": 2}}\n',

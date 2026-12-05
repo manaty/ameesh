@@ -6,6 +6,7 @@ is reconciled by its exact SHA/ref/time; it is never blindly dispatched twice.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import dataclasses
 import hashlib
@@ -46,6 +47,9 @@ STAGING_DATABASES = {"hub": "krbuozsvvodmrpixdinc", "content": "ewvfhdihqgoipmsb
 # GitHub's own subject (`Merge pull request #N from owner/integration/…`) is
 # read by release_cutoff.
 _PACKET_MERGE = re.compile(r"^Merge #(\d+) « .* » \((integration/[^\s()]+)\)\s*$")
+#: #9861: read by `release_cutoff.release_slot` under `release.trigger:
+#: packet-merge`, the slot being the newest packet merge on develop
+PACKET_MERGE_PATTERNS = (_PACKET_MERGE,)
 
 
 def ci_plan(project, pending):
@@ -477,7 +481,10 @@ def tree_proof_text(sha, proof):
             % (sha[:12], proof["head"][:12], runs or "no run on the head"))
 
 
-def snapshot(project):
+def snapshot(project, *, fallback=True):
+    """`(head, base, main, reading, proof)` of develop. `fallback=False`
+    (#9861, review #51223: `packet-merge`): no release of an older green
+    commit, `base` is None unless the head is green itself or by its tree."""
     fetch(project)
     fetch(project, "main")
     head = rc.commit_of(project.repo, "%s/develop" % project.remote)
@@ -488,7 +495,12 @@ def snapshot(project):
         base = head
     else:
         proof = tree_green(project, head, reading)
-        base = head if proof is not None else rc.last_green(project.repo, head, project)
+        if proof is not None:
+            base = head
+        elif not fallback:
+            return head, None, main, reading, proof
+        else:
+            base = rc.last_green(project.repo, head, project)
     if base is None:
         raise rc.ReleaseError("Nexlink develop has no green first-parent commit")
     return head, base, main, reading, proof
@@ -504,7 +516,8 @@ def plan(cfg, project, *, now, version=None, state=None):
     keeps that cut and only names the pending.
     """
     rules, source = rc.compiled_rules(cfg, project.name)
-    at, label = rc.cutoff_slot(rules, now)
+    # #9861: a compiled cutoff, or the newest packet merge on develop
+    at, label = rc.release_slot(project, rules, now)
     head, base, main, reading, proof = snapshot(project)
     previous = previous_release(project, main)
     skipped = already_cut(project, base, previous)
@@ -2112,6 +2125,54 @@ def _missed_cutoff(cfg, db, project, slot, at, label, source, now, save):
     return report
 
 
+def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
+         version, save):
+    """Select the base and freeze the candidate of a due slot: `{pending}`,
+    or the report of why this tick does not cut.
+
+    #9861 (review #51223): under `packet-merge` the selection runs under the
+    develop lease (a packet holding it defers the cut, nothing consumed), the
+    slot is read again under it, and only a head green itself (or by its
+    packet's tree) is cut: a red or running develop waits, never a release of
+    an older green commit (`snapshot` falls back to `last_green`).
+    """
+    packet = rc.packet_trigger(rules) and not force
+    with contextlib.ExitStack() as stack:
+        if packet:
+            lease = stack.enter_context(rc.packet_lease(db, project))
+            if not lease["held"]:
+                return {"trigger": "packet-merge", "result": "waiting-packet",
+                        "cutoff_at": at, "label": label, "holder": lease["holder"]}
+            at, label = rc.release_slot(project, rules, now)
+            if rc.due(rules, now, slot, project.window_s, slot=(at, label)) is None:
+                debounce = float(getattr(rules, "release_debounce_seconds", 0) or 0)
+                return {"trigger": "packet-merge", "result": "debounce",
+                        "cutoff_at": at, "label": label, "resume_at": at + debounce}
+        head, base, main, reading, proof = snapshot(project, fallback=not packet)
+        if packet and base != head:
+            return rc.packet_head_wait(cfg, db, project, head=head, reading=reading,
+                                       at=at, label=label, state=state, state_slot=slot,
+                                       started=time.time(), canon_commit=source.commit,
+                                       version=None)
+        previous = previous_release(project, main)
+        skipped = already_cut(project, base, previous)
+        if skipped:
+            # #6152: never cut a tree a manual (or earlier) cutoff already
+            # tagged; the slot is skipped, not missed, before any tag.
+            return _skip_cutoff(cfg, db, project, slot, at, label, source,
+                                now, save, version=skipped, head=head, base=base)
+        value = choose_version(project, version)
+        sha = merge_candidate(project, base, main, version=value, cutoff_at=at)
+        pending = slot["pending_nexlink"] = dict(
+            schema=rc.SCHEMA, project=project.name,
+            version=value, tag=TAG_PREFIX + value, integration="integration/release-" + value,
+            head=head, base=base, main=main, sha=sha, cutoff_at=at, label=label,
+            previous=previous, empty=rc.same_tree(project.repo, previous, sha),
+            canon_commit=source.commit, tree_green=proof)
+        save()
+        return {"pending": pending}
+
+
 def execute(cfg, db, project, *, now, force=False, no_staging=False, version=None):
     # #6014: `--no-staging` selects the semver local staging script. The
     # Nexlink model stages only through its closed workflow list, so the flag
@@ -2122,7 +2183,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         state = rc.load_state(cfg)
         slot = rc.project_state(state, project.name)
         rules, source = rc.compiled_rules(cfg, project.name)
-        at, label = rc.cutoff_slot(rules, now)
+        at, label = rc.release_slot(project, rules, now)
         save = lambda: rc.save_state(cfg, state)
         # #6039 N4: the handoff name is part of the release configuration;
         # resolve its alias and refuse an unknown agent before any tag, so
@@ -2179,7 +2240,7 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         if pending is None:
             if not force and float(slot.get("last_cutoff") or 0) >= at:
                 return passed or {"result": "already-recorded", "cutoff_at": at}
-            due = rc.due(rules, now, slot, project.window_s)
+            due = rc.due(rules, now, slot, project.window_s, slot=(at, label))
             if not (force or passed) and due is None:
                 return {"result": "not-due", "cutoff_at": at}
             if not (force or passed) and due.get("missed"):
@@ -2196,23 +2257,11 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                 return _missed_cutoff(cfg, db, project, slot, at, label, source,
                                       now, save)
             drop_abandoned(project, slot, save)
-            head, base, main, reading, proof = snapshot(project)
-            previous = previous_release(project, main)
-            skipped = already_cut(project, base, previous)
-            if skipped:
-                # #6152: never cut a tree a manual (or earlier) cutoff already
-                # tagged; the slot is skipped, not missed, before any tag.
-                return _skip_cutoff(cfg, db, project, slot, at, label, source,
-                                    now, save, version=skipped, head=head, base=base)
-            value = choose_version(project, version)
-            sha = merge_candidate(project, base, main, version=value, cutoff_at=at)
-            pending = slot["pending_nexlink"] = dict(
-                schema=rc.SCHEMA, project=project.name,
-                version=value, tag=TAG_PREFIX + value, integration="integration/release-" + value,
-                head=head, base=base, main=main, sha=sha, cutoff_at=at, label=label,
-                previous=previous, empty=rc.same_tree(project.repo, previous, sha),
-                canon_commit=source.commit, tree_green=proof)
-            save()
+            cut = _cut(cfg, db, project, slot, state, rules, source, now=now,
+                       at=at, label=label, force=force, version=version, save=save)
+            if "pending" not in cut:
+                return cut
+            pending = cut["pending"]
         elif version and version != pending["version"]:
             raise rc.ReleaseError("a frozen Nexlink cutoff is already in progress")
         ensure_ref(project, "refs/heads/" + pending["integration"], pending["sha"])
