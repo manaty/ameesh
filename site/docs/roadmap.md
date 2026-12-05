@@ -585,6 +585,7 @@ slot the same evening to ship #6884 complete. Release notes:
 - **v1.88.0** (2026-12-04): Migrations 0635, 0636, 0637, 0638, 0639; +19 internal lots.
 - **v1.89.0** (2026-12-05): Migrations 0641, 0642, 0644, 0645; +20 internal lots.
 - **v2.0.0** (2026-12-05): Migrations 0640, 0643, 0646; +17 internal lots.
+- **v2.1.0** (2026-12-05): +3 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
