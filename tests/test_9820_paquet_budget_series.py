@@ -14,7 +14,10 @@ Témoins :
   une échéance pleine pour les séries ;
 * chaque série directe laisse `UNIT_SERIES_FLOOR_S` à chaque unité encore à
   partir : quatre unités, même si chacune consomme tout son mur, démarrent
-  toutes avec au moins le plancher.
+  toutes avec au moins le plancher ;
+* une recomposition ne redonne pas un budget neuf : le temps des séries déjà
+  dépensé est cumulé, la passe de contrats de chaque tentative restant hors du
+  cumul.
 
 Aucune base, aucun réseau : le flux de composition et les séries sont des
 bancs de `test_4304`.
@@ -106,6 +109,52 @@ class PlancherDesSeriesTest(unittest.TestCase):
                          [300, 60, 60, 60])
         self.assertTrue(all(wall >= paquet_auto.UNIT_SERIES_FLOOR_S
                             for _label, _timeout, wall in calls), calls)
+
+
+class RecompositionBudgetTest(unittest.TestCase):
+    """#9820 : le budget des séries ne repart pas à zéro à chaque tentative."""
+
+    def test_une_recomposition_ne_redonne_pas_le_budget(self):
+        clock = [1000.0]
+        two = _composition((1, 2))
+        one = _composition((1,))
+        seen: list[tuple[float | None, float]] = []
+
+        def contracts(*_args, **_kwargs):
+            clock[0] += CONTRACTS
+            return paquet_auto.ContractPass("d" * 40, "e" * 40,
+                                            green("contrats"))
+
+        def first(**_kwargs):
+            seen.append((_kwargs["deadline"], clock[0]))
+            clock[0] += 400  # séries de la première tentative
+            red = paquet_auto.TestRun("unité #2", ["tests.test_u2"], 1,
+                                      "FAIL: test_u2 (tests.test_u2)\n", 0.1)
+            return ([red], [2],
+                    [paquet_auto.Removal(2, tests=["tests.test_u2"],
+                                         attributed=True)])
+
+        def second(**_kwargs):
+            seen.append((_kwargs["deadline"], clock[0]))
+            return ([_green("unité #1", ["tests.test_u1"])], [], [])
+
+        flux = Flux(self, tests=[first, second], compositions=[two, one],
+                    local=True, contracts=contracts, tests_timeout=900,
+                    tests_budget=BUDGET, contracts_budget=CONTRACTS)
+        with mock.patch.object(paquet_auto.time, "monotonic",
+                               side_effect=lambda: clock[0]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(flux.run(), 0)
+
+        self.assertEqual(len(seen), 2)
+        # première tentative : échéance pleine, armée après les contrats
+        self.assertEqual(seen[0], (1000.0 + CONTRACTS + BUDGET,
+                                   1000.0 + CONTRACTS))
+        # 400 s de séries consommés : la seconde tentative ne reçoit que les
+        # 200 s restants (et les contrats de la tentative restent hors cumul).
+        self.assertEqual(seen[1],
+                         (1000.0 + 2 * CONTRACTS + 400 + (BUDGET - 400),
+                          1000.0 + 2 * CONTRACTS + 400))
 
 
 class PlancherIsoleTest(unittest.TestCase):

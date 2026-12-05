@@ -123,7 +123,8 @@ séries, leurs résultats ne peuvent plus retirer une unité ; les séries non
 parties sont abandonnées et le porteur reçoit « tests par unité interrompus :
 porteur fusionné à <sha> ». `--tests-budget S` (paquet-horaire :
 `packet_tests.total_timeout_seconds` du canon compilé) borne la durée totale
-des séries d'unités en temps mural : chaque série est arrêtée au temps restant,
+des séries d'unités en temps mural, cumulée sur les recompositions : chaque
+série est arrêtée au temps restant,
 celles qui ne partent plus avant l'échéance sont non concluantes (canon §3) et
 le tic suivant peut partir. #9820 : l'échéance part **après** la passe des
 contrats, qui a son propre budget (`--contracts-budget`) ; avant, les contrats
@@ -8260,8 +8261,11 @@ def compose_packet(args: argparse.Namespace) -> int:
         # (`--contracts-budget`) ; armée avant, elle laissait les contrats en
         # consommer l'essentiel et les dernières unités ne partaient plus
         # (h-20261204-14 : 1010 s de contrats sur 1800 s, deux unités coupées et
-        # deux jamais lancées).
+        # deux jamais lancées). Le temps des séries est cumulé (`series_spent`) :
+        # une recomposition ne redonne pas un budget neuf, et la passe de
+        # contrats de chaque tentative reste hors de ce cumul.
         budget = int(getattr(args, "tests_budget", 0) or 0)
+        series_spent = 0.0
 
         def tests_guard() -> None:
             if guard is not None:
@@ -8406,7 +8410,13 @@ def compose_packet(args: argparse.Namespace) -> int:
             # #9820 : l'échéance des séries part maintenant, contrats passés.
             # En politique `legacy`, les contrats sont joués par
             # `check_local_tests` : ils partagent alors la borne, comme avant.
-            deadline = time.monotonic() + budget if budget > 0 else None
+            # Le budget restant est cumulatif : une recomposition ne redonne
+            # pas le budget déjà consommé par les séries précédentes.
+            series_started = time.monotonic()
+            remaining_budget = (max(0.0, budget - series_spent)
+                                if budget > 0 else None)
+            deadline = (series_started + remaining_budget
+                        if remaining_budget is not None else None)
             try:
                 runs, faulty, removals = check_local_tests(
                     worktree, composition, timeout=args.tests_timeout,
@@ -8428,6 +8438,9 @@ def compose_packet(args: argparse.Namespace) -> int:
                         pilot=getattr(args, "pilot", "mesh-design"),
                         sender=getattr(args, "sender", None))
                 raise
+            finally:
+                if budget > 0:
+                    series_spent += max(0.0, time.monotonic() - series_started)
             flaky = sorted({name for run in runs
                             for name in getattr(run, "flaky_tests", [])})
             if flaky and not getattr(args, "local", False):
@@ -8975,7 +8988,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tests-budget", type=int, default=0, metavar="S",
                         help="#4463 : borne totale des séries d'unités, en "
                              "secondes, armée après la passe des contrats "
-                             "(#9820) ; paquet-horaire : packet_tests."
+                             "(#9820), cumulée sur les recompositions ; "
+                             "paquet-horaire : packet_tests."
                              "total_timeout_seconds ; défaut : 0, sans borne totale")
     parser.add_argument("--keep-worktree", action="store_true",
                         help="conserver le worktree jetable (diagnostic)")
