@@ -1299,7 +1299,7 @@ class Watcher:
         from . import lot_class, plan_git, review_authors, work
         st = storage.of(db)
         try:
-            lots = st.work.open_for_sweep(500)
+            lots = st.work.open_for_ci()
             ids = [int(row["id"]) for row in lots]
         except Exception as exc:  # noqa: BLE001 - cache du relevé, jamais fatal
             self.log("CI: open lots unreadable for companion repositories (%s)"
@@ -1601,7 +1601,7 @@ class Watcher:
             for r in self._listed(repo, status):
                 if workflow_of(r.get("path")) in followed:
                     live.setdefault(int(r["id"]), r)
-        lots = [r for r in st.work.open_for_sweep(500) if r.get("branch")]
+        lots = [r for r in st.work.open_for_ci() if r.get("branch")]
         out: list[dict] = []
         for run_id in sorted(live):
             out += self._follow(db, repo, live[run_id], lots, bases)

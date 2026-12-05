@@ -219,7 +219,7 @@ class UndispatchedPartsTest(unittest.TestCase):
         # The original hole: neither live-run tracking nor catch-up sees a
         # workflow with no run. Exercise the real watch entry, not just helper.
         self.st.work = mock.Mock()
-        self.st.work.open_for_sweep.return_value = [self.lot]
+        self.st.work.open_for_ci.return_value = [self.lot]
         self.st.ci = mock.Mock()
         self.st.ci.running.return_value = []
         with mock.patch.object(self.watcher, "followed_workflows", return_value=PARTS), \

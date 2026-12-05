@@ -162,10 +162,25 @@ class CompanionRunTest(PgTestCase):
         super().setUp()
         self.cfg = dataclasses.replace(self.cfg, github=github(), radar=radar())
         self.register("deepseek2", "deepseek", cwd=self.tmp)
+        # #9819 (revue cx2) : la page bornée perdait un lot gelé au-delà de
+        # 500. Le lot du cas réel est créé après ces 500 lots ouverts.
+        self.db.execute(
+            "INSERT INTO work_items (type, app, title, state, assignee, branch)"
+            " SELECT 'bug', 'nexlink', 'filler ' || i, 'qa', 'deepseek2',"
+            "        'agent/filler-' || i"
+            "   FROM generate_series(1, 500) AS i")
         item = work.add(self.db, title="manaty-its sigterm", app="nexlink",
                         assignee="deepseek2", branch="agent/deepseek2-9808-sigterm",
                         branch_target="main")
         self.lot = int(item["id"])
+        # La page `open_for_sweep(500)` trie par identifiant : le lot du cas
+        # réel doit être précédé de 500 lots ouverts, pas seulement numéroté
+        # au-delà de 500 par la séquence du banc.
+        older = self.db.query(
+            "SELECT count(*) AS n FROM work_items"
+            " WHERE id < %s AND (branch IS NOT NULL OR assignee IS NOT NULL)",
+            (self.lot,))[0]["n"]
+        self.assertGreaterEqual(int(older), 500)
         work.move(self.db, self.lot, "build", actor="deepseek2")
         work.move(self.db, self.lot, "qa", actor="deepseek2")
         self.db.execute("UPDATE work_items SET branch = %s, branch_target = 'main'"

@@ -3277,6 +3277,12 @@ class WorkItems(Domain):
         branche ou un assigné), du plus ancien au plus récent."""
 
     @abc.abstractmethod
+    def open_for_ci(self) -> list[dict]:
+        """#9819 : tous les lots ouverts du veilleur CI (branche ou assigné),
+        sans limite et sans le corps : une page bornée perdait le lot d'un gel
+        au-delà, donc son run et le courrier de fin de CI."""
+
+    @abc.abstractmethod
     def open_for(self, assignee: str) -> list[dict]:
         """L118 : les lots ouverts d'un assigné."""
 
