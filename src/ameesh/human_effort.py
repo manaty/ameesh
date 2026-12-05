@@ -141,7 +141,7 @@ def collect(db, *, host_enabled: bool = False, days: Optional[int] = None,
     précédant le premier jour donnent le contexte d'une séance commencée
     avant minuit.
 
-    Rien sans la frontière du bureau (#9801, `installed`). Puis deux
+    Rien sans la frontière de l'administrateur (#9801, `installed`). Puis deux
     interrupteurs, éteints par défaut, tous deux requis :
     celui de l'hôte (`host_enabled`, réglage `human_effort_collection` de la
     configuration déployée, hors de portée des identifiants de la base) et
@@ -163,7 +163,7 @@ def collect(db, *, host_enabled: bool = False, days: Optional[int] = None,
 
 def purge(db) -> dict:
     """Agrège sans le nom puis efface le détail plus vieux que la conservation ;
-    rien tant que la frontière du bureau n'est pas posée (aucun détail ne peut
+    rien tant que la frontière de l'administrateur n'est pas posée (aucun détail ne peut
     alors exister : la collecte passe par elle)."""
     store = storage.of(db).human_effort
     if not store.installed():
@@ -176,10 +176,10 @@ def profile(cfg, db, *, person: Optional[str] = None,
     """Le profil d'effort d'UNE personne (par défaut, celle qui lit).
 
     Qui lit n'est pas un argument (#9801) : c'est la base qui le sait, par la
-    connexion PERSONNELLE de l'humain (`human_effort_dsn`, rôle enrôlé par le
-    bureau, secret connu de lui seul). La personne lit tout son profil ; le
-    responsable d'un projet (recopié du canon par le bureau) lit ce projet
-    seulement et doit le nommer. Tout autre cas est refusé par la base avant
+    connexion PERSONNELLE de l'humain (`human_effort_dsn`, rôle enrôlé par
+    l'administrateur de la base, secret connu de l'humain seul). La personne
+    lit tout son profil ; le responsable d'un projet (recopié du canon par
+    l'administrateur) lit ce projet seulement et doit le nommer. Tout autre cas est refusé par la base avant
     toute lecture. Une session d'agent est refusée ici avant même de se
     connecter ; `db` (connexion du mesh) ne sert qu'à l'état de la collecte."""
     from . import decisions
@@ -255,7 +255,7 @@ def personal_db(cfg):
     if not dsn:
         raise Refused("profile: no personal database login (human_effort_dsn /"
                       " AMEESH_HUMAN_EFFORT_DSN); run `ameesh effort enroll`, then"
-                      " the bureau enrolls you")
+                      " the database administrator enrolls you")
     if dsn == str(getattr(cfg, "dsn", "") or "").strip():
         raise Refused("profile: human_effort_dsn must be your personal login, not"
                       " the mesh DSN")
@@ -283,7 +283,7 @@ def scram_verifier(password: str, *, salt: Optional[bytes] = None,
 def enroll(cfg, db, *, login: str, person: str, passfile: str) -> dict:
     """Prépare l'enrôlement de l'humain qui lance la commande : un secret tiré
     ici, écrit dans SON passfile (0600, créé neuf), et seulement son
-    vérificateur SCRAM rendu, pour le bureau. Refusé dans une session
+    vérificateur SCRAM rendu, pour l'administrateur de la base. Refusé dans une session
     d'agent : l'authentification est un geste de l'humain."""
     from . import decisions
 
@@ -349,7 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
                    " detail older than %d months" % RETENTION_MONTHS)
     join = sub.add_parser("enroll", help="#9801: draw your personal database secret"
                           " into your passfile and print only its SCRAM verifier,"
-                          " for the bureau (deploy/sql/role-human-effort.sql)")
+                          " for the database administrator (deploy/sql/role-human-effort.sql)")
     join.add_argument("--login", required=True, help="your database login (a-z0-9_)")
     join.add_argument("--person", required=True, help="human:<id>")
     join.add_argument("--passfile", default="~/.config/ameesh/human-effort.pgpass",
@@ -408,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("ameesh effort: %s already exists (never overwritten)"
                       % args.passfile, file=sys.stderr)
                 return 1
-            print("secret written to %s (0600); give the bureau ONLY this line:"
+            print("secret written to %s (0600); give the database administrator ONLY this line:"
                   % out["passfile"])
             print("  -v login=%s -v person=%s -v verifier='%s'"
                   % (out["login"], out["person"], out["verifier"]))

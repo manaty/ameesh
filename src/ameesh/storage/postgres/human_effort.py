@@ -2,7 +2,7 @@
 """#9777 / #9801 : effort humain déduit des traces, sur Postgres (0641, 0644).
 
 Les tables `human_effort*` ne se touchent que par les fonctions SECURITY
-DEFINER que pose le bureau (deploy/sql/role-human-effort.sql) : le rôle
+DEFINER que pose l'administrateur de la base (deploy/sql/role-human-effort.sql) : le rôle
 applicatif ne peut plus les lire ni les écrire directement. Seules les traces
 sources se lisent ici en SQL.
 """
