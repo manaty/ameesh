@@ -509,7 +509,10 @@ def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
             if ref not in found:
                 found.append(ref)
     for warning in index.warnings:
-        sys.stderr.write("ameesh #9865: publication guard: %s\n" % warning)
+        try:  # stderr peut être fermé
+            sys.stderr.write("ameesh #9865: publication guard: %s\n" % warning)
+        except Exception:  # noqa: BLE001
+            pass
     # la cible n'est lue qu'au besoin ; inconnue = publique
     if not found or (target and index.visibility(target) == "private"):
         return None

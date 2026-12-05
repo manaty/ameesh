@@ -610,6 +610,14 @@ if reason:
 _stdin = []
 
 
+def _say(text):
+    try:  # stderr peut être fermé : le message non plus
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def _read_stdin():
     if not _stdin:
         _stdin.append(sys.stdin.buffer.read().decode("utf-8", "replace"))
@@ -620,7 +628,7 @@ try:
     from ameesh.github_publication import refusal
 except ImportError as exc:
     refusal = None
-    sys.stderr.write("ameesh: publication guard unavailable (%s)\n" % exc)
+    _say("ameesh: publication guard unavailable (%s)" % exc)
 if refusal is not None:
     try:
         refused = refusal(argv, _read_stdin)
@@ -628,7 +636,7 @@ if refusal is not None:
         refused = ("ameesh #9865: publication guard failed (%s): nothing was "
                    "published" % exc.__class__.__name__)
     if refused:
-        sys.stderr.write(refused + "\n")
+        _say(refused)
         sys.exit(1)
     if _stdin:
         import tempfile
