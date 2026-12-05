@@ -1,0 +1,4 @@
+# Install as ci-github.conf only on the controller enrolled for CI VMs.
+# This is a read-only service token, never the owner's personal gh credential.
+[Service]
+LoadCredential=github-ci.env:/home/agent/.config/ameesh-vm-adapter/github-ci.env

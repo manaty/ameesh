@@ -21,7 +21,8 @@ class RecoveryTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.host = recovery.Host(cgroup_root=self.root, lock=str(self.root / "lock"))
+        self.host = recovery.Host(cgroup_root=self.root, lock=str(self.root / "lock"),
+                                  transition_journal=str(self.root / "transition.json"))
         self.host.units = lambda: [UNIT]
         self.state = {"ActiveState": "failed", "LoadState": "loaded", "Job": "",
                       "ControlGroup": "/system.slice/reserve.service",
@@ -35,6 +36,21 @@ class RecoveryTest(unittest.TestCase):
 
     def run_pass(self):
         return recovery.recover(self.host, self.logs.append)
+
+    def test_transition_journal_defers_periodic_recovery_until_cleared(self):
+        journal = self.root / "transition.json"
+        journal.write_text("{}")
+        self.assertEqual(self.run_pass(), 0)
+        self.host.start.assert_not_called()
+        journal.unlink()
+        self.assertEqual(self.run_pass(), 0)
+        self.host.start.assert_called_once_with(UNIT)
+
+    def test_unreadable_journal_state_never_starts_runner(self):
+        with mock.patch.object(recovery.os, "lstat", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                self.run_pass()
+        self.host.start.assert_not_called()
 
     def test_failed_sigkill_is_reported_then_recovered(self):
         self.assertEqual(self.run_pass(), 0)

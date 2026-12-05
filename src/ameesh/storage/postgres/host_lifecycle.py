@@ -695,14 +695,17 @@ class HostLifecycle(interface.HostLifecycle):
                                  "(`ameesh host reconcile`); a heartbeat does not reopen it")
             rows = tx.query(
                 "UPDATE host_lifecycle SET mode='returning',actor=%s,return_at=NULL, "
-                "release_epoch=release_epoch+1, claims_open=%s, "
+                "release_epoch=release_epoch+1, claims_open=(%s AND ci_resume_epoch IS NULL AND NOT EXISTS "
+                "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s)), "
                 "return_requested_at=NULL,return_requested_by=NULL, "
                 # #5932: the return supersedes any adapter wait of the old wave.
                 "hook_wait_at=NULL,hook_wait_state=NULL,"
                 "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
                 # the release state follows the opened gate; a closed return
                 # keeps saying `draining` until the busy hook answers.
-                "release_state=CASE WHEN %s THEN 'busy' ELSE release_state END, "
+                "release_state=CASE WHEN %s AND ci_resume_epoch IS NULL AND NOT EXISTS "
+                "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
+                "THEN 'busy' ELSE release_state END, "
                 "updated_at=clock_timestamp() WHERE host=%s "
                 "AND mode='draining' "
                 "AND (%s::bigint IS NULL OR generation=%s) "
@@ -711,9 +714,12 @@ class HostLifecycle(interface.HostLifecycle):
                 "AND (%s::float8 IS NULL OR hook_attempt_at IS NULL "
                 "     OR hook_attempt_at <= clock_timestamp()-make_interval(secs=>%s)) "
                 "RETURNING " + _ROW,
-                (actor, claims_open, claims_open, host, generation, generation,
+                (actor, claims_open, host, claims_open, host, host, generation, generation,
                  release_epoch, release_epoch, attempt_stale_after,
                  attempt_stale_after))
+            if rows:
+                tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                           "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             return rows[0] if rows else HostLifecycle(tx).get(host)
 
     def agents(self, host, generation):
@@ -766,11 +772,19 @@ class HostLifecycle(interface.HostLifecycle):
                     # #5932: the scheduled return supersedes any adapter wait.
                     "hook_wait_at=NULL,hook_wait_state=NULL,"
                     "hook_wait_generation=NULL,hook_wait_epoch=NULL, "
-                    "claims_open=CASE WHEN %s THEN true ELSE claims_open END, "
-                    "release_state=CASE WHEN %s THEN 'busy' ELSE release_state END, "
+                    "claims_open=CASE WHEN %s AND ci_resume_epoch IS NULL AND NOT EXISTS "
+                    "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
+                    "THEN true ELSE claims_open END, "
+                    "release_state=CASE WHEN %s AND ci_resume_epoch IS NULL AND NOT EXISTS "
+                    "(SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=%s) "
+                    "THEN 'busy' ELSE release_state END, "
                     "updated_at=clock_timestamp() WHERE host=%s AND generation=%s "
                     "AND mode='draining' AND return_at<=clock_timestamp() RETURNING " + _ROW,
-                    (open_claims, open_claims, row["host"], row["generation"]))
+                    (open_claims, row["host"], open_claims, row["host"],
+                     row["host"], row["generation"]))
+                if updated:
+                    tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                               "updated_at=clock_timestamp() WHERE singleton AND host=%s", (row["host"],))
                 # #9718: the scheduled return is a cancellation of the drain
                 # too; name it like an explicit one, once per wave (the update
                 # moves the row out of `draining`).
@@ -1068,25 +1082,28 @@ class HostLifecycle(interface.HostLifecycle):
         if attempt_stale_after is not None:
             attempt_stale_after = _positive_seconds(attempt_stale_after,
                                                     "attempt_stale_after")
-        rows = self.db.query(
-            "UPDATE host_lifecycle SET claims_open=true,"
-            # #7913: the release state follows the opened gate (as `undrain`
-            # and `reopen_return`); a return without any adapter answer used
-            # to leave an `available` host saying `draining`.
-            "release_state='busy',"
-            "return_requested_at=NULL,return_requested_by=NULL,"
-            # #5932: reopening ends any adapter wait of the closed gate.
-            "hook_wait_at=NULL,hook_wait_state=NULL,"
-            "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
-            "updated_at=clock_timestamp() "
-            "WHERE host=%s AND generation=%s AND (NOT %s OR hook_state='busy') "
-            "AND (%s::bigint IS NULL OR release_epoch=%s) "
-            "AND (%s::float8 IS NULL OR hook_attempt_at IS NULL "
-            "     OR hook_attempt_at <= clock_timestamp()-make_interval(secs=>%s)) "
-            "AND NOT claims_open RETURNING host",
-            (host, generation, bool(require_busy), release_epoch, release_epoch,
-             attempt_stale_after, attempt_stale_after))
-        return bool(rows)
+        with self.db.transaction() as tx:
+            Hosts._lock_gate(tx, host)
+            rows = tx.query(
+                "UPDATE host_lifecycle SET claims_open=true,"
+                # #7913: the release state follows the opened gate (as `undrain`
+                # and `reopen_return`); a return without any adapter answer used
+                # to leave an `available` host saying `draining`.
+                "release_state='busy',"
+                "return_requested_at=NULL,return_requested_by=NULL,"
+                # #5932: reopening ends any adapter wait of the closed gate.
+                "hook_wait_at=NULL,hook_wait_state=NULL,"
+                "hook_wait_generation=NULL,hook_wait_epoch=NULL,"
+                "updated_at=clock_timestamp() "
+                "WHERE host=%s AND generation=%s AND (NOT %s OR hook_state='busy') "
+                "AND (%s::bigint IS NULL OR release_epoch=%s) "
+                "AND (%s::float8 IS NULL OR hook_attempt_at IS NULL "
+                "     OR hook_attempt_at <= clock_timestamp()-make_interval(secs=>%s)) "
+                "AND NOT claims_open AND ci_resume_epoch IS NULL AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l "
+                "WHERE l.singleton AND l.host=host_lifecycle.host) RETURNING host",
+                (host, generation, bool(require_busy), release_epoch, release_epoch,
+                 attempt_stale_after, attempt_stale_after))
+            return bool(rows)
 
     def close_claims(self, host, generation, release_epoch):
         for value, name in ((generation, "generation"),
@@ -1120,6 +1137,12 @@ class HostLifecycle(interface.HostLifecycle):
             control = HostLifecycle(tx).get(host)
             if control is None or control.get("mode") not in ("draining", "returning"):
                 return None
+            # The native return and CI halt authorization must share the
+            # durable slot row, in the same transaction as the native intent.
+            # The host gate also orders return with slot acquisition.
+            tx.execute(
+                "UPDATE ci_vm_transition_lease SET return_requested=true,"
+                "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             first = control.get("return_requested_ts") is None
             rows = tx.query(
                 "UPDATE host_lifecycle SET "
@@ -1167,7 +1190,9 @@ class HostLifecycle(interface.HostLifecycle):
                 "release_epoch=c.release_epoch+1,updated_at=clock_timestamp() "
                 "WHERE c.host=%s AND c.generation=%s AND c.release_epoch=%s "
                 "AND c.mode IN ('draining','returning') "
-                "AND c.hook_state='busy' AND NOT c.claims_open "
+                "AND c.hook_state='busy' AND NOT c.claims_open AND c.ci_resume_epoch IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l "
+                "WHERE l.singleton AND l.host=c.host) "
                 # No reopen while an external adapter call is in flight, even
                 # from an older wave: it may still release the host.
                 "AND (%s::float8 IS NULL OR c.hook_attempt_at IS NULL "
@@ -1512,7 +1537,9 @@ class HostLifecycle(interface.HostLifecycle):
                 "UPDATE host_lifecycle c SET mode='available',"
                 "claims_open=true,release_state='busy',hook_state='busy',"
                 "updated_at=clock_timestamp() "
-                "WHERE c.host=%s AND c.mode='returning' AND NOT EXISTS ("
+                "WHERE c.host=%s AND c.mode='returning' AND c.ci_resume_epoch IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l WHERE l.singleton AND l.host=c.host) "
+                "AND NOT EXISTS ("
                 " SELECT 1 FROM host_lifecycle_agents a JOIN agent_registry r ON r.name=a.agent "
                 " WHERE a.host=c.host AND a.generation=c.generation AND ((r.host<>c.host "
                 " AND NOT " + _MANUAL_MOVE + " AND NOT " + _DRAIN_MOVE + ") OR r.handoff_fenced OR EXISTS (SELECT 1 FROM host_handoffs h WHERE h.agent=r.name "
