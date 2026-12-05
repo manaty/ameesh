@@ -57,6 +57,11 @@ class _Base(PgTestCase):
     def st(self):
         return storage.of(self.db).lot_sessions
 
+    def role(self, name: str):
+        """#9822 : la session de rôle mise de côté au registre."""
+        return self.db.query("SELECT role_session_id FROM agent_registry"
+                             " WHERE name = %s", (name,))[0]["role_session_id"]
+
 
 #: #540 : plusieurs lots non démarrés au même agent, forcés
 _FORCE = "test: several lots for one agent (#540)"
@@ -704,6 +709,63 @@ class StockageTest(_Base):
                       actor="aw4", wake_ts=time.time() + 60)
 
 
+class SessionDeRoleStockageTest(_Base):
+    """#9822 : la place de la session de rôle au registre, fencée."""
+
+    def test_mise_de_cote_puis_reprise_fencees(self):
+        runner, lease = self.bail("r1")
+        epoch = lease["lease_epoch"]
+        registry.set_session(self.db, "r1", "sess-r", "compte", harness="claude", cwd="/w")
+        self.assertIsNone(self.st.park_role("r1", "autre", epoch, current="sess-r"),
+                          "bail d'un autre : rien n'est écrit")
+        self.assertEqual(registry.get(self.db, "r1")["session_id"], "sess-r")
+        out = self.st.park_role("r1", runner.runner_id, epoch, current="sess-r")
+        self.assertEqual(out, {"parked": "sess-r", "replaced": None})
+        agent = registry.get(self.db, "r1")
+        self.assertEqual((agent["session_id"], self.role("r1")),
+                         (None, "sess-r"))
+        cle = dict(harness="claude", account="compte", cwd="/w")
+        self.assertIsNone(self.st.resume_role("r1", "autre", epoch, **cle))
+        out = self.st.resume_role("r1", runner.runner_id, epoch, **cle)
+        self.assertEqual(out, {"resumed": "sess-r", "discarded": None,
+                               "discard_reason": None})
+        agent = registry.get(self.db, "r1")
+        self.assertEqual((agent["session_id"], agent["session_work_item"],
+                          self.role("r1")), ("sess-r", None, None))
+        self.assertEqual(self.origine("r1"), ("claude", "/w", "sess-r"))
+
+    def test_session_d_un_lot_jamais_mise_de_cote_comme_role(self):
+        runner, lease = self.bail("r2")
+        epoch = lease["lease_epoch"]
+        a = work.add(self.db, title="A", assignee="r2", force=_FORCE)["id"]
+        storage.of(self.db).operations.set_session_work_item("r2", runner.runner_id, epoch,
+                                                             str(a))
+        registry.set_session(self.db, "r2", "sess-a", "compte", harness="claude", cwd="/w")
+        out = self.st.park_role("r2", runner.runner_id, epoch, current="sess-a")
+        self.assertEqual(out, {"parked": None, "replaced": None})
+        self.assertIsNone(self.role("r2"))
+
+    def test_reprise_ecarte_au_seuil_et_ne_remplace_pas_une_session_active(self):
+        runner, lease = self.bail("r3")
+        epoch = lease["lease_epoch"]
+        cle = dict(harness="claude", account="compte", cwd="/w")
+        registry.set_session(self.db, "r3", "sess-r", "compte", harness="claude", cwd="/w")
+        self.st.park_role("r3", runner.runner_id, epoch, current="sess-r")
+        registry.set_session(self.db, "r3", "sess-x", "compte", harness="claude", cwd="/w")
+        self.assertEqual(self.st.resume_role("r3", runner.runner_id, epoch, **cle)["resumed"],
+                         None, "une session active n'est jamais remplacée")
+        self.assertEqual(self.role("r3"), "sess-r")
+        self.st.park_role("r3", runner.runner_id, epoch, current="sess-x")
+        self.db.execute(
+            "INSERT INTO turn_costs(agent,harness,session,input_tokens,output_tokens,"
+            "cached_input_tokens) VALUES ('r3','claude','sess-x',999,1,0)")
+        out = self.st.resume_role("r3", runner.runner_id, epoch, max_tokens=1000, **cle)
+        self.assertEqual(out, {"resumed": None, "discarded": "sess-x",
+                               "discard_reason": "size"})
+        agent = registry.get(self.db, "r3")
+        self.assertEqual((agent["session_id"], self.role("r3")), (None, None))
+
+
 class RoutageTest(_Base):
     def _worker(self, name):
         runner, lease = self.bail(name)
@@ -785,6 +847,74 @@ class RoutageTest(_Base):
             agent = registry.get(self.db, "w9753")
             self.assertEqual((agent["session_id"], agent["session_work_item"]),
                              ("sess-A", str(a)))
+        finally:
+            worker.watchdog_stop.set()
+
+    def _tour_sans_lot(self, worker, session):
+        mail.send(self.db, "ameesh", worker.name,
+                  "Passage court : rien de neuf, aucun geste attendu.")
+        with self._env(session):
+            spec = worker.rotate_for_lot(worker.pick())
+            self.assertIsNone(spec["lot"])
+            self.assertTrue(spec.get("lotless"))
+            self.assertFalse(spec.get("lot_switch_failed"))
+            self.assertTrue(worker.run_turn(spec))
+        return self.turns()[-1]["argv"]
+
+    def test_session_de_role_gardee_entre_deux_tours_sans_lot(self):
+        """#9822 : tour sans lot, tour de lot, tour sans lot → le troisième
+        reprend la session du premier, au lieu d'en ouvrir une neuve (le
+        passage horaire ne repart plus à froid) ; le lot, lui, ne reprend
+        jamais la session de rôle (#794)."""
+        worker = self._worker("w9822")
+        try:
+            a = work.add(self.db, title="A", assignee="w9822", force=_FORCE)["id"]
+            work.move(self.db, a, "build")
+            argv = self._tour_sans_lot(worker, "sess-role")
+            self.assertNotIn("--resume", argv)
+            self.assertEqual(registry.get(self.db, "w9822")["session_id"], "sess-role")
+
+            argv = self.tour(worker, a, "commence A", session="sess-A")
+            self.assertNotIn("--resume", argv, "la session de rôle n'est pas adoptée")
+            self.assertIn("dedicated to lot #%d" % a, " ".join(argv))
+            agent = registry.get(self.db, "w9822")
+            self.assertEqual((agent["session_id"], agent["session_work_item"],
+                              self.role("w9822")),
+                             ("sess-A", str(a), "sess-role"))
+            notes = [e["note"] for e in work.events(self.db, a)]
+            self.assertFalse([n for n in notes if "forgotten" in n], notes)
+
+            argv = self._tour_sans_lot(worker, "sess-role-neuve")
+            self.assertEqual(argv[argv.index("--resume") + 1], "sess-role")
+            agent = registry.get(self.db, "w9822")
+            self.assertEqual((agent["session_id"], agent["session_work_item"],
+                              self.role("w9822")), ("sess-role", None, None))
+            self.assertEqual({r["work_item_id"]: r["session_id"]
+                              for r in self.st.listing("w9822")}, {a: "sess-A"})
+
+            argv = self.tour(worker, a, "retour sur A", session="sess-A2")
+            self.assertEqual(argv[argv.index("--resume") + 1], "sess-A")
+            self.assertEqual(self.role("w9822"),
+                             "sess-role")
+        finally:
+            worker.watchdog_stop.set()
+
+    def test_session_de_role_d_une_autre_origine_ecartee(self):
+        """#9822 : une session de rôle ouverte sous un autre dossier (ou
+        harnais, compte) n'est pas reprise : écartée, session neuve."""
+        worker = self._worker("w9822b")
+        try:
+            a = work.add(self.db, title="A", assignee="w9822b", force=_FORCE)["id"]
+            work.move(self.db, a, "build")
+            self._tour_sans_lot(worker, "sess-role")
+            self.tour(worker, a, "commence A", session="sess-A")
+            self.db.execute("UPDATE agent_registry SET role_session_cwd = '/ailleurs'"
+                            " WHERE name = 'w9822b'")
+            argv = self._tour_sans_lot(worker, "sess-role-2")
+            self.assertNotIn("--resume", argv)
+            agent = registry.get(self.db, "w9822b")
+            self.assertEqual((agent["session_id"], self.role("w9822b")),
+                             ("sess-role-2", None))
         finally:
             worker.watchdog_stop.set()
 
