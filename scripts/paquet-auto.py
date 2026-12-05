@@ -6874,11 +6874,25 @@ def push_branch(worktree: Path, branch: str,
     if force_lease:
         cmd.append("--force-with-lease=refs/heads/%s:%s" % (branch, force_lease))
     cmd += ["--set-upstream", "origin", branch]
-    proc = git(worktree, *cmd, check=False)
+    # #9849 : un refus transitoire du dépôt distant (`! [remote rejected] …
+    # (fatal error in commit_refs_rules)`, h-20261205-08) faisait échouer le
+    # tic après les contrats (rc 1, lot d'empreinte) ; une seconde tentative
+    # après 10 s (#1173). Le bail `--force-with-lease` garde la reprise sûre.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from ameesh.gitpush import push_with_retry
+
+    def run(argv):
+        proc = git(worktree, *argv, check=False)
+        return subprocess.CompletedProcess(
+            proc.args, proc.returncode, _decode(proc.stdout or b""),
+            _decode(proc.stderr or b""))
+
+    proc = push_with_retry(run, cmd, trace=lambda line: print(
+        "poussée %s : %s" % (branch, line), flush=True))
     if proc.returncode != 0:
         raise PaquetAutoError(
-            "git push origin %s : %s" % (branch, _tail(_decode(proc.stderr))))
-    return _decode(proc.stderr).strip()
+            "git push origin %s : %s" % (branch, _tail(proc.stderr)))
+    return proc.stderr.strip()
 
 
 def _gh(cwd: Path, *args: str, timeout: int = GIT_TIMEOUT
