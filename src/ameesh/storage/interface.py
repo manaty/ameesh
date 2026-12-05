@@ -2889,8 +2889,8 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def publish_reference(self, body: dict, *, actor: str) -> dict:
         """L157b : publie une table de référence des durées (schéma
-        `ameesh-estimate-reference/1`) ; rend `{id, published_by,
-        published_ts}`."""
+        `ameesh-estimate-reference/1`, `/2` depuis #9774) ; rend `{id,
+        published_by, published_ts}`."""
 
     @abc.abstractmethod
     def reference(self) -> dict | None:

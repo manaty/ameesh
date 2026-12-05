@@ -39,7 +39,8 @@ audite le processus d'estimation (qui dépend de l'organisation) et l'ajuste ».
   Voir :func:`profile_key`.
 
 Le JSON de `work estimates` suit le schéma `ameesh-estimates/1` ; la table
-publiée, `ameesh-estimate-reference/1`.
+publiée, `ameesh-estimate-reference/2` depuis #9774 (la v1 et, sous `engine`,
+les tables du moteur par type et par exécutant), la v1 restant lisible.
 """
 from __future__ import annotations
 
@@ -543,6 +544,12 @@ def format_report(rep: dict) -> str:
 # vient de ce passage (le biais est rangé dans la table publiée).
 
 REFERENCE_SCHEMA = "ameesh-estimate-reference/1"
+#: #9774 : la table v2, produite par le moteur (`estimation_engine`). Elle
+#: garde tous les champs de la v1 (groupes de durée, estimateurs, biais) : la
+#: lecture v1 et l'alerte `estimate_bias` n'y voient pas de différence.
+REFERENCE_SCHEMA_V2 = "ameesh-estimate-reference/2"
+#: les schémas lisibles pendant la transition
+REFERENCE_SCHEMAS = (REFERENCE_SCHEMA, REFERENCE_SCHEMA_V2)
 #: #4117 : auteur d'une estimation prise dans la table publiée, quand le lot
 #: n'a pas d'estimation propre (`work backlog add` d'un panier). Distinct de
 #: l'agent qui crée l'élément : le biais par auteur garde la vraie origine.
@@ -769,20 +776,78 @@ def _date_bias(body: dict, previous: dict | None) -> None:
     body["bias"] = dated
 
 
-def publish(db, *, actor: str = "", now: float | None = None) -> dict:
+#: #9774 : les tables v2, par type et par exécutant (#7034 §10, critère 1),
+#: puis par projet ; chaque ligne porte effort, délai et coût en p50/p80 et
+#: l'effectif de chaque grandeur.
+ENGINE_TABLES = (("type",), ("type", "profile"), ("project", "type"),
+                 ("project", "type", "profile"))
+#: lecture v2 : du groupe le plus fin au plus large (le profil d'abord)
+_V2_LADDER = (("project", "type", "profile"), ("type", "profile"),
+              ("project", "type"), ("type",))
+_HUMAN_PREFIX = "human:"
+
+
+def _private(row: dict) -> bool:
+    """#7034 §8 : les performances d'une personne ne sont visibles que d'elle
+    et du responsable du projet ; la table publiée est lue par toute
+    l'équipe, elle ne porte donc aucun groupe `human:<id>`."""
+    return str(row.get("profile") or "").lower().startswith(_HUMAN_PREFIX)
+
+
+def build_reference_v2(rows: list[dict], agents: dict | None, observations: list[dict], *,
+                       mesh: dict | None = None, now: float | None = None,
+                       min_samples: int | None = None) -> dict:
+    """La table `ameesh-estimate-reference/2` : la v1 (`build_reference`,
+    inchangée) et, sous `engine`, les tables du moteur par type, par type et
+    exécutant, par projet et type (`ENGINE_TABLES`). `observations` est le
+    corpus du moteur, le même que `work estimate` (`work_estimate.observations`,
+    #9773) ; `mesh` dit quel maillage publie (chaque maillage a sa base, donc
+    sa table)."""
+    from . import estimation_engine as engine
+
+    body = build_reference(rows, agents, now=now)
+    body["schema"] = REFERENCE_SCHEMA_V2
+    minimum = engine.MIN_SAMPLES if min_samples is None else int(min_samples)
+    model = engine.build(observations, min_samples=minimum)
+    tables, private = {}, 0
+    for level in ENGINE_TABLES:
+        kept = []
+        for row in model.table(level):
+            if _private(row):
+                private += 1
+                continue
+            kept.append(row)
+        tables[",".join(level)] = kept
+    body["mesh"] = dict(mesh or {})
+    body["engine"] = {"schema": engine.SCHEMA, "min_samples": minimum,
+                      "observations": len(model), "levels": list(tables),
+                      "tables": tables, "private_groups_omitted": private}
+    return body
+
+
+def publish(db, *, actor: str = "", now: float | None = None,
+            mesh_name: str | None = None) -> dict:
     """Le passage de l'auditeur : calcule la table sur les lots livrés et la
     publie (une ligne de `estimate_references`, la plus récente en vigueur).
     Rend `{id, published_by, published_ts, body, unchanged}`.
+
+    #9774 : la table publiée est la v2 (`REFERENCE_SCHEMA_V2`), propre au
+    maillage de la base (`mesh` : identité lue en base, nom donné).
 
     #3502 : une publication dont le contenu est identique à la table en
     vigueur n'écrit rien (`unchanged`) — republier la même table ne doit ni
     créer une ligne ni relancer les alertes `estimate_bias` ; les biais
     gardent leur date d'épisode."""
-    from . import registry
+    from . import account_claims, registry, work_estimate
 
     rows = storage.of(db).work.estimate_history(app=None, limit=HISTORY_LIMIT)
+    # sans `seen_by` : aucun profil humain n'est lisible (#7034 §8), ces lots
+    # nourrissent les groupes sans profil
+    observations = work_estimate.observations(db, limit=HISTORY_LIMIT)
     agents = {a["name"]: a for a in registry.overview(db)}
-    body = build_reference(rows, agents, now=now)
+    mesh = {"identity": account_claims.mesh_identity(db),
+            "name": " ".join(str(mesh_name or "").split()) or None}
+    body = build_reference_v2(rows, agents, observations, mesh=mesh, now=now)
     previous = current_reference(db)
     if previous is not None and _content(previous["body"]) == _content(body):
         return dict(previous, unchanged=True)
@@ -805,7 +870,7 @@ def current_reference(db) -> dict | None:
             body = json.loads(body)
         except ValueError:
             return None
-    if not isinstance(body, dict) or body.get("schema") != REFERENCE_SCHEMA:
+    if not isinstance(body, dict) or body.get("schema") not in REFERENCE_SCHEMAS:
         return None
     return dict(row, body=body)
 
@@ -852,6 +917,103 @@ def proposal(db, *, type=None, size=None, assignee=None) -> dict | None:  # noqa
                 published_by=ref.get("published_by") or None)
 
 
+def lookup_v2(body: dict, *, project=None, type=None, profile=None) -> dict | None:  # noqa: A002
+    """#9774 : l'effort et le délai de référence d'un lot dans une table v2,
+    chacun dans le groupe le plus fin de `_V2_LADDER` dont toutes les clés
+    sont connues et qui porte assez de valeurs POUR CETTE GRANDEUR (le moteur
+    marque `insufficient`). Rend `{effort, delay}` (chacun `{p50, p80,
+    samples, level, group}` ou None), ou None : table v1, aucun groupe.
+    Lecture seule, sans calcul."""
+    engine = body.get("engine") if isinstance(body, dict) else None
+    if body.get("schema") != REFERENCE_SCHEMA_V2 or not isinstance(engine, dict):
+        return None
+    tables = engine.get("tables") or {}
+    wanted = {"project": str(project or "").strip().lower() or None,
+              "type": str(type or "").strip().lower() or None,
+              "profile": str(profile or "").strip() or None}
+    out = {}
+    for metric in ("effort", "delay"):
+        out[metric] = None
+        for level in _V2_LADDER:
+            if any(not wanted[k] for k in level):
+                continue
+            name = ",".join(level)
+            row = next((r for r in tables.get(name) or ()
+                        if all(r.get(k) == wanted[k] for k in level)), None)
+            stats = (row or {}).get(metric) or {}
+            if row is None or stats.get("insufficient") or stats.get("p50") is None:
+                continue
+            out[metric] = {"p50": stats["p50"], "p80": stats["p80"],
+                           "samples": int(stats.get("samples") or 0), "level": name,
+                           "group": {k: wanted[k] for k in level}}
+            break
+    if out["effort"] is None and out["delay"] is None:
+        return None
+    return out
+
+
+def assignee_profile(db, cfg, assignee) -> str | None:
+    """#9774 : le profil d'exécutant d'un assigné, pour lire la v2 par
+    exécutant — celui de `work estimate` (`work_estimate.assignee_profile`,
+    #9773 : `human:<id>`, sinon le couple modèle/effort du registre complété
+    par le dernier tour). None : pas d'assigné, assigné inconnu, profil
+    incomplet ; la lecture remonte alors aux groupes sans profil."""
+    from . import work_estimate
+
+    if not str(assignee or "").strip():
+        return None
+    try:
+        _label, key = work_estimate.assignee_profile(db, cfg, assignee)
+    except Exception:  # noqa: BLE001 - assigné illisible : groupes sans profil
+        return None
+    if not key or UNKNOWN in key.replace("#", "/").split("/") \
+            or key == _HUMAN_PREFIX + UNKNOWN:
+        return None
+    return key
+
+
+def proposal_v2(db, *, app=None, type=None, profile=None,  # noqa: A002
+                assignee=None, cfg=None) -> dict | None:
+    """#9774 : la référence v2 d'un lot (`work add`, `work show`) : effort et
+    délai p50/p80 avec leur groupe et leur effectif, la table (`id`), sa date,
+    son auteur et son maillage ; None sur une table v1 ou sans groupe assez
+    fourni. `assignee` donne le profil (`assignee_profile`) quand `profile`
+    manque. Lit la table en vigueur et l'assigné ; aucun calcul sur
+    l'historique."""
+    ref = current_reference(db)
+    if ref is None:
+        return None
+    if profile is None and assignee:
+        profile = assignee_profile(db, cfg, assignee)
+    found = lookup_v2(ref["body"], project=app, type=type, profile=profile)
+    if found is None:
+        return None
+    return dict(found, id=ref.get("id"), published_ts=ref.get("published_ts"),
+                published_by=ref.get("published_by") or None,
+                mesh=(ref["body"].get("mesh") or {}).get("name"))
+
+
+def _v2_part(name: str, part: dict | None) -> str:
+    if not part:
+        return "%s: too few lots" % name
+    where = ", ".join(str(v) for v in part["group"].values())
+    return "%s p50 %s · p80 %s (%s, %d lots)" % (
+        name, label(part["p50"]), label(part["p80"]), where, part["samples"])
+
+
+def proposal_v2_label(p: dict | None) -> str:
+    """« effort p50 40 min · p80 1 h 30 (ameesh, evolution, 12 lots) ; délai
+    p50 … ; table #N du 2026-12-05 par auditeur, maillage manaty »."""
+    if not p:
+        return "none (no v2 table published, or too few similar lots)"
+    when = (time.strftime("%Y-%m-%d", time.gmtime(float(p["published_ts"])))
+            if p.get("published_ts") else "?")
+    return "%s; %s (table #%s of %s by %s%s)" % (
+        _v2_part("effort", p.get("effort")), _v2_part("delay", p.get("delay")),
+        p.get("id"), when, p.get("published_by") or "?",
+        ", mesh %s" % p["mesh"] if p.get("mesh") else "")
+
+
 def proposal_label(p: dict | None) -> str:
     """« médiane 25 min · p80 40 min (evolution, moyen, 12 lots ; table du
     2026-10-11 par auditeur) », ou « aucune (…) »."""
@@ -883,4 +1045,14 @@ def format_published(row: dict) -> str:
             _ratio_cell(e["p80_ratio"]), "  BIAS (estimate_bias)" if e["biased"] else ""))
     if not body["estimators"]:
         out.append("  no estimator measured (delivered lots estimated before the start)")
+    engine = body.get("engine")
+    if isinstance(engine, dict):
+        mesh = body.get("mesh") or {}
+        counts = ", ".join("%s %d" % (level, len(rows))
+                           for level, rows in (engine.get("tables") or {}).items())
+        out.append("  v2 (%s%s): %d observation(s), min %d sample(s); group(s) by %s%s" % (
+            body.get("schema"), ", mesh %s" % mesh["name"] if mesh.get("name") else "",
+            engine.get("observations") or 0, engine.get("min_samples") or 0, counts,
+            "; %d personal group(s) not published" % engine["private_groups_omitted"]
+            if engine.get("private_groups_omitted") else ""))
     return "\n".join(out)

@@ -602,7 +602,11 @@ l'organisation, et l'ajuste**. Chaque nuit, en plus des quatre angles, et
 par lui-même (une lecture, pas un sous-agent) :
 
 0. **Publier la table de référence** (L157b) : `ameesh work estimates
-   --publish --actor auditeur`, une fois par nuit, pas davantage. C'est le
+   --publish --actor auditeur --mesh <maillage>`, une fois par nuit, pas
+   davantage, sur chaque maillage (sa base, sa table). Depuis #9774 la table
+   est la v2 (`ameesh-estimate-reference/2`) : la v1 inchangée, plus l'effort,
+   le délai et le coût p50/p80 par type et par exécutant, avec l'effectif de
+   chaque groupe (docs/design/estimation-engine.md). C'est le
    seul calcul sur l'historique : par type de lot, taille déclarée du
    changement, hôte et harnais de l'assigné, la médiane et le p80 de la durée
    réelle des lots livrés ; pour chaque auteur d'estimation, le ratio

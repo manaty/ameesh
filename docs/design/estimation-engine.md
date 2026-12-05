@@ -291,6 +291,45 @@ the first `limit`. Similar lots are a **signal and displayed grounds**: they
 never select the group nor change the fallback percentiles. Without title nor
 body, `matches` is 0.
 
+## Published reference table v2 (`ameesh-estimate-reference/2`, #9774)
+
+`ameesh work estimates --publish [--mesh NAME]` (the auditor's nightly pass,
+docs/AUDITEUR.md) now publishes a v2 table in the mesh's own database: each
+mesh (Manaty, TPK) has its base, so its table. The body keeps every v1 field
+unchanged (`groups`, `estimators`, `bias`, `min_lots`, `bias_range`,
+`delivered`, `measured`): `work schedule`, the v1 proposal and the
+`estimate_bias` alert read it as before. It adds:
+
+* `mesh`: `{identity, name}` — the canonical identity read in the base
+  (`account_claims.mesh_identity`) and the name given by `--mesh`;
+* `engine`: `{schema: "ameesh-estimate/1", min_samples, observations, levels,
+  tables, private_groups_omitted}`; `tables` holds `Model.table(level)` for
+  `type`, `type,profile`, `project,type` and `project,type,profile`, each row
+  with `lots`, `effort`/`delay`/`cost` (`samples`, `p50`, `p80`,
+  `insufficient`) and the six `stages`.
+
+The observations are the corpus of `work estimate` (#9773,
+`work_estimate.observations`), read without a requester: one definition of
+effort, delay, stages, cost and profile for the command and the table.
+
+Privacy (#7034 §8): the table is read by the whole team, so no
+`human:<id>` group is published; they are counted in
+`private_groups_omitted`, and the person's lots stay in the groups without a
+profile. `publish` reads the corpus without `seen_by`, so human profiles are
+already hidden upstream and a published table counts 0 here: the field is the
+guard of `build_reference_v2` for a corpus that would carry them, not a count
+of the people hidden.
+
+`work add` and `work show` print `reference v2:` (effort and delay p50/p80,
+group, sample count) from `estimates.proposal_v2`, read along the ladder
+`project,type,profile` → `type,profile` → `project,type` → `type`, per
+quantity; `work show --json` carries it as `estimate_reference_v2`. The
+profile is the assignee's, resolved as `work estimate` does
+(`work_estimate.assignee_profile`: `human:<id>` for a human, else the
+registry's model/effort completed by the last turn); without an assignee or
+a complete profile, the profile levels are skipped. A v1
+table in force stays readable: the v1 line is shown, the v2 one is absent.
+
 ## Privacy
 
 A `human:<id>` profile makes an observation and an estimate person-identifiable.

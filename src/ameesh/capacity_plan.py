@@ -30,8 +30,10 @@ from .work_footprints import held_pairs
 
 SCHEMA = "ameesh-capacity-plan/1"
 #: The published duration table; a missing table is reported, never silently
-#: replaced by a promise.
-REFERENCE_SCHEMA = "ameesh-estimate-reference/1"
+#: replaced by a promise. The v2 table (#9774) keeps the v1 ``groups`` and
+#: ``min_lots``, so both are read alike (kept equal to
+#: ``estimates.REFERENCE_SCHEMAS``, which this module imports lazily).
+REFERENCE_SCHEMAS = ("ameesh-estimate-reference/1", "ameesh-estimate-reference/2")
 #: Explicit human actor prefix (assignee, external executor, gate approver).
 HUMAN_PREFIX = "human:"
 #: Bounded walk of a calendar: ten years is far beyond any open plan, and it
@@ -403,7 +405,7 @@ def _duration(lot, snapshot, history, human, quantity):
         basis = "estimate"
     else:
         reference = snapshot.get("reference")
-        if isinstance(reference, dict) and reference.get("schema") == REFERENCE_SCHEMA:
+        if isinstance(reference, dict) and reference.get("schema") in REFERENCE_SCHEMAS:
             from . import estimates
             group = estimates.lookup(
                 reference, type=lot.get("type"), size=lot.get("change_size"),
@@ -581,7 +583,7 @@ def _reference_status(snapshot):
     reference = snapshot.get("reference")
     meta = snapshot.get("reference_meta")
     meta = meta if isinstance(meta, dict) else {}
-    if isinstance(reference, dict) and reference.get("schema") == REFERENCE_SCHEMA:
+    if isinstance(reference, dict) and reference.get("schema") in REFERENCE_SCHEMAS:
         ident = meta.get("id") or reference.get("id")
         return {"published": True, "id": ident,
                 "published_ts": meta.get("published_ts") or reference.get("published_ts"),

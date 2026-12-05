@@ -191,7 +191,9 @@ A lot's duration comes from, in order:
    and its `p80_minutes` is p80;
 4. otherwise the cohort-calibrated estimate, with p80 equal to p50.
 
-`reference` must carry `schema: "ameesh-estimate-reference/1"`; publish it
+`reference` must carry `schema: "ameesh-estimate-reference/1"` or
+`"ameesh-estimate-reference/2"` (the table published since #9774, read through
+the same `groups`); publish it
 with the normal estimate tooling, not in this file. `reference_meta` may name
 its `id`, `published_ts` and `published_by`. The output `reference` object says
 whether a table was used; a missing table adds a `reference-missing` warning,
