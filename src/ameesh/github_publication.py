@@ -453,10 +453,14 @@ class Index:
         for entry in self.declared:
             owner, name = entry.split("/", 1)
             rows.extend(self.owner_titles(owner) if name == "*" else self.titles(entry))
-        for repo, hit in list(self._load()["visibility"].items())[:MAX_PRIVATE_REPOS]:
-            if isinstance(hit, list) and hit and hit[0] == "private" \
-                    and not self._declared(repo):
-                rows.extend(self.titles(repo))
+        # #9873 : les dépôts publics du cache peuvent précéder les privés ;
+        # filtrer d'abord, borner ensuite, sinon les 20 premières entrées
+        # cacheraient un dépôt privé découvert plus tard par l'API.
+        private = [repo for repo, hit in self._load()["visibility"].items()
+                   if isinstance(hit, list) and hit and hit[0] == "private"
+                   and not self._declared(repo)]
+        for repo in private[:MAX_PRIVATE_REPOS]:
+            rows.extend(self.titles(repo))
         self._titles = rows
         return rows
 
