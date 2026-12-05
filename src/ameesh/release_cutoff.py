@@ -2994,16 +2994,23 @@ def read_attestation(sha: str, db=None, topology=None) -> dict | None:
     if local is not None and len(local.get("hotes") or {}) == len(topology.hosts):
         return local
     best = local
-    for data in stored_attestations(db, sha):
+    best_id = None
+    for item in stored_attestations(db, sha, with_ids=True):
+        event_id, data = item if isinstance(item, tuple) else (None, item)
         if not _attestation_valid(data, sha, topology):
             continue
         if best is None or len(data.get("hotes") or {}) > len(best.get("hotes") or {}):
-            best = data
+            best, best_id = data, event_id
     if best is None:
         return None
     if best is not local:
         try:
-            _write_attestation_file(best)
+            # #9845: the local copy names the shared event it is; without it
+            # the activation view keeps the copy against its own event.
+            _write_attestation_file(
+                dict(best, evenement_id=best_id)
+                if isinstance(best_id, int) and not isinstance(best_id, bool)
+                else best)
         except OSError:
             # the proof is still returned; only the local cache is missing
             pass
@@ -3073,13 +3080,16 @@ def _write_attestation_file(data: dict) -> str:
     return path
 
 
-def stored_attestations(db, sha: str | None = None, *, strict: bool = False) -> list[dict]:
+def stored_attestations(db, sha: str | None = None, *, strict: bool = False,
+                        with_ids: bool = False) -> list:
     """The shared staging proofs of `ameesh_events`, newest first (#3981).
 
     A read failure never removes the local proof: the caller falls back to the
     file. Explicit gestures use `strict=True` to report an unreadable history.
     `object` is the exact commit key `actif.py` writes; without `sha`,
     every recent staging proof is returned (the active-content view).
+    `with_ids` (#9845): `(event id, data)` pairs, the id being the order proof
+    of a VM controls re-read.
     """
     if db is None:
         if strict:
@@ -3097,7 +3107,7 @@ def stored_attestations(db, sha: str | None = None, *, strict: bool = False) -> 
     for row in rows or ():
         data = row.get("data") if isinstance(row, dict) else None
         if isinstance(data, dict):
-            out.append(data)
+            out.append((row.get("id"), data) if with_ids else data)
     return out
 
 

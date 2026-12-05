@@ -419,6 +419,17 @@ class ActifTest(unittest.TestCase):
         self.assertNotIn('notifies', evenement)
         self.assertNotIn('emissions', evenement)
 
+    def test_fichier_local_nomme_l_evenement_partage(self):
+        """#9845 : le fichier local porte l'id de l'evenement partage qu'il
+        est ; sans id rendu, il n'en revendique aucun."""
+        self.ecrire(journal_controles_vm({'ameesh-agents-1': 'retard'}))
+        self.enregistre.return_value = 4242
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '917')
+        self.assertEqual(0, code, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        self.assertEqual(attestation['evenement_id'], 4242)
+        self.assertNotIn('evenement_id', self.enregistre.call_args.args[0])
+
     def test_controles_vm_retard_sans_retenir_l_attestation(self):
         """#9623 : une copie root en retard est un fait dans la preuve, pas un
         `ko` ; l'activation reste attestee et le courrier nomme le geste."""
