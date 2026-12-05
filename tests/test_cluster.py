@@ -200,6 +200,14 @@ FERMEES = {
     # #6017 (0552) : sonde admise sur un retour clos, tenue par l'adaptateur VM
     # et lue par le prédicat de prise ; fermée aux deux rôles, aucun GRANT modifié.
     "host_lifecycle": {"return_probe", "ci_resume_epoch"},
+    # #9779 (0640): CI transition coordination and loss evidence are internal
+    # to the adapter; neither supervisor role receives access.
+    "ci_vm_transition_lease": {"singleton", "host", "epoch", "expires_at", "phase",
+                               "resume_epoch", "proof_after", "return_requested", "updated_at"},
+    "ci_vm_loss_inspection": {"epoch", "host", "repo", "candidates", "state", "authorized_at",
+                              "halt_started_at", "timeout_s", "deadline_at", "next_scan_at", "scans"},
+    "ci_vm_runner_loss": {"repo", "run_id", "run_attempt", "job_id", "head_sha", "host",
+                          "runner_name", "criterion", "detected_at", "state"},
     # #5561 / 0536: accounting reconciliation audit stays internal to both roles.
     "spend_marker_events": {"id", "agent", "marker_created_at", "marker_spend_key",
                             "event", "ledger_key", "actor", "reason", "snapshot",
