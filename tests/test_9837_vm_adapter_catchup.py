@@ -270,22 +270,29 @@ class FetchTest(unittest.TestCase):
             previous = work / ('venv-' + second[:12])
             previous.mkdir()
             self.assertEqual(
-                catchup.no_downgrade_staging(third, previous, git, version,
-                                             '1.89.0'), '1.89.0')
+                catchup.no_regression(third, previous, git, version,
+                                      '1.89.0'), '1.89.0')
             with self.assertRaisesRegex(catchup.Refused, 'descendant'):
-                catchup.no_downgrade_staging(first, previous, git, version,
-                                             '1.89.0')
+                catchup.no_regression(first, previous, git, version,
+                                      '1.89.0')
             with self.assertRaisesRegex(catchup.Refused, 'downgrade'):
-                catchup.no_downgrade_staging(third, previous, git, '1.88.0',
-                                             '1.89.0')
+                catchup.no_regression(third, previous, git, '1.88.0',
+                                      '1.89.0')
+            # Un tag de release de même version ne réinstalle pas un commit
+            # plus ancien après une tête staging non étiquetée.
+            previous_third = work / ('venv-' + third[:12])
+            previous_third.mkdir()
+            with self.assertRaisesRegex(catchup.Refused, 'descendant'):
+                catchup.no_regression(first, previous_third, git, version,
+                                      '1.89.0')
             unknown = work / ('venv-' + 'f' * 12)
             unknown.mkdir()
             with self.assertRaisesRegex(catchup.Refused, 'non-regression'):
-                catchup.no_downgrade_staging(third, unknown, git, version,
-                                             '1.89.0')
+                catchup.no_regression(third, unknown, git, version,
+                                      '1.89.0')
             self.assertEqual(
-                catchup.no_downgrade_staging(third, unknown, git, '1.90.0',
-                                             '1.89.0'), '1.89.0')
+                catchup.no_regression(third, unknown, git, '1.90.0',
+                                      '1.89.0'), '1.89.0')
 
 
 class FakeInstallTest(unittest.TestCase):
@@ -309,7 +316,7 @@ class FakeInstallTest(unittest.TestCase):
                                     self.new if (self.base / 'venv').resolve() == self.new
                                     else self.old))),
                             ('no_downgrade', mock.Mock(return_value='1.88.0')),
-                            ('no_downgrade_staging',
+                            ('no_regression',
                              mock.Mock(return_value='1.88.0'))):
             patch = mock.patch.object(catchup, name, value)
             patch.start()
@@ -388,6 +395,15 @@ class FakeInstallTest(unittest.TestCase):
             self.install(fetch=fetch, no_downgrade=mock.Mock(
                 side_effect=catchup.Refused('release downgrade refused')))
         fetch.assert_not_called()
+        self.assertEqual((self.base / 'venv').resolve(), self.old)
+
+    def test_release_path_checks_ancestry_after_fetch(self):
+        fetch = mock.Mock(return_value=(SHA, []))
+        with self.assertRaisesRegex(catchup.Refused, 'descendant'):
+            self.install(fetch=fetch, no_regression=mock.Mock(
+                side_effect=catchup.Refused(
+                    'staging head is not a descendant of the installed commit')))
+        fetch.assert_called_once()
         self.assertEqual((self.base / 'venv').resolve(), self.old)
 
     def test_a_lone_source_tree_is_rebuilt_but_a_lone_venv_is_refused(self):

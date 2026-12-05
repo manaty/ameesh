@@ -25,9 +25,11 @@ commit, and that commit must be an ancestor of the forge's ``main``, carry
 the release engine marker, match ``[project] version`` and have its release
 notes.  In the staging form the commit must be an ancestor of the forge's
 ``main`` and its ``[project] version`` must be readable.  Both forms refuse a
-version lower than the live one and, for an untagged commit at the same
-version, a commit that is not a descendant of the installed one.  The release
-anchors are the same as the office R3 reinstall (``adapter-reinstall.py``);
+version lower than the live one and, when the live commit is resolvable, a
+commit that is not a descendant of the installed one — including the older
+release tag of the same version after an untagged head was followed.  The
+release anchors are the same as the office R3 reinstall
+(``adapter-reinstall.py``);
 unlike R3 this helper is not a sudo rule and has no expiry: its one-time pose
 is the bureau's root gesture, and removing the file revokes it.
 
@@ -377,8 +379,12 @@ def installed_commit(previous, git):
     return commits[0] if len(commits) == 1 else None
 
 
-def no_downgrade_staging(sha, previous, git, version, installed_version):
-    """Refuse a lower version, or an untagged head behind the live commit."""
+def no_regression(sha, previous, git, version, installed_version):
+    """Refuse a lower version, or a commit behind the installed one.
+
+    Applies to both anchors: a release tag at the same version must not
+    reinstall an older commit after an untagged staging head was followed.
+    """
     requested = tuple(map(int, version.split('.')))
     current = tuple(map(int, installed_version.split('.')))
     if requested < current:
@@ -631,11 +637,13 @@ def catchup(tag, sha):
             work = Path(directory)
             if tag is None:
                 resolved, git, version = fetch_staging(sha, work)
-                no_downgrade_staging(resolved, previous, git, version,
-                                     installed_version)
             else:
                 resolved, git = fetch(tag, sha, work)
                 version = tag[1:]
+            # The ancestry check needs the fetched history, so it runs after
+            # the anchor: a same-version tag must not reinstall an older
+            # commit than the untagged head already followed.
+            no_regression(resolved, previous, git, version, installed_version)
             source = BASE / ('src-' + resolved[:COURT])
             venv = BASE / ('venv-' + resolved[:COURT])
             created = False
