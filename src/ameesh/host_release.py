@@ -758,7 +758,7 @@ def _host_runner(row, host):
 
 
 def ci_wake(host, runners, queues, waiting, *, now, released_ts=None,
-            fresh_s=CI_WAKE_FRESH_S):
+            fresh_s=CI_WAKE_FRESH_S, after=None):
     """#8031: should `host` be woken for a CI job the measured queue holds?
 
     The queue is the **wake queue** measured by `ci.Watcher` in the same pass
@@ -821,6 +821,9 @@ def ci_wake(host, runners, queues, waiting, *, now, released_ts=None,
         if scan_seen is None or now - scan_seen > fresh_s:
             unknown.append("%s: wake queue scan missing or stale" % repo)
             continue
+        if after is not None and (queue_seen <= float(after) or scan_seen <= float(after)):
+            unknown.append("%s: wake queue not measured after stop intent" % repo)
+            continue
         if scan_seen > wait_seen + 1e-6:
             unknown.append("%s: wake queue published after the queue reading"
                            % repo)
@@ -861,7 +864,166 @@ def ci_wake(host, runners, queues, waiting, *, now, released_ts=None,
     return {"state": "idle"}
 
 
-def ci_wake_evidence(db, host, *, now, released_ts=None):
+def active_ci_label_reservations(events, *, now, ttl_s):
+    """Return recent, unreleased CI request markers, grouped by lot and token.
+
+    The caller must still establish repository and run visibility before using
+    these as wake evidence. Event IDs order transitions; wall-clock timestamps
+    are used only for the configured expiry, never to correlate GitHub runs.
+    """
+    from . import ci
+    now = resources.finite_float(now)
+    ttl_s = resources.finite_float(ttl_s)
+    if now is None or ttl_s is None or ttl_s <= 0:
+        raise ValueError('invalid CI reservation window')
+    latest = {}
+    for event in events:
+        match = ci.REQUEST_RE.match((event.get('note') or '').strip())
+        if not match:
+            continue
+        event_id, item_id = event.get('id'), event.get('work_item_id')
+        timestamp = resources.finite_float(event.get('created_ts'))
+        if (type(event_id) is not int or event_id < 1 or type(item_id) is not int
+                or item_id < 1 or timestamp is None or timestamp > now):
+            raise ValueError('invalid CI reservation event')
+        marker = match.groupdict()
+        marker.update(id=event_id, work_item_id=item_id, ts=timestamp)
+        # A dispatch watermark refers to workflow_dispatch runs, not PR runs.
+        marker['dispatch'] = (marker['state'] == 'applied' and
+                              ': workflow dispatch intent:' in event['note'])
+        marker['workflows'] = (event['note'].split(': workflow dispatch intent:', 1)[1].strip()
+                               if marker['dispatch'] else '')
+        marker['seen'] = int(marker['seen']) if marker['seen'] is not None else None
+        key = (item_id, marker['token'])
+        if key not in latest or event_id > latest[key]['id']:
+            latest[key] = marker
+    return [marker for marker in latest.values()
+            if marker['state'] in ('reserve', 'applied') and now - marker['ts'] < ttl_s]
+
+
+def ci_reservation_unmaterialized(marker, runs):
+    """Keep a request pending until its matching composition has a visible run.
+
+    The caller supplies runs already restricted to the request's repository,
+    pull request, SHA and base. A reservation without an applied watermark
+    cannot be correlated to a run and remains pending until expiry.
+    """
+    from . import ci
+    return marker['state'] != 'applied' or not ci._materialized(marker, runs)
+
+
+def ci_reservation_snapshot(db, cfg, *, now, ttl_s):
+    """Read recent request markers and resolve their lots' repositories."""
+    from . import work
+    ttl = resources.finite_float(ttl_s)
+    instant = resources.finite_float(now)
+    if instant is None or ttl is None or ttl <= 0:
+        raise ValueError('invalid CI reservation window')
+    domain = storage.of(db).work
+    events = domain.events_noted('ci-label ', instant - ttl)
+    markers = active_ci_label_reservations(events, now=instant, ttl_s=ttl)
+    repos = {}
+    for item_id in {marker['work_item_id'] for marker in markers}:
+        item = domain.get(item_id)
+        if not item:
+            raise ValueError('CI reservation lot missing')
+        repos[item_id] = work.lot_repository(item, cfg)
+    return markers, repos
+
+
+def ci_reservation_pr_runs(read, repo, marker, branch):
+    """Read visible PR runs for a request using the existing CI correlation."""
+    from . import ci
+    if not branch:
+        raise ValueError('CI reservation branch missing')
+    readable, _carried = ci._pr_request_runs(
+        read, repo, int(marker['pr']), marker['sha'], branch)
+    # A run whose title cannot be read has no provable base. It may suppress
+    # a duplicate request, but cannot prove this reservation materialized for
+    # a halt: it could belong to a different composition on the same head.
+    return [(ci._run_id(row['row']), row['mode']) for row in readable
+            if row['base'] == marker['base']]
+
+
+def ci_reservation_dispatch_runs(read, repo, marker, branch):
+    """Prove each selected workflow has a run newer than the dispatch watermark."""
+    from . import ci
+    workflows = [value.strip() for value in marker['workflows'].split(',')]
+    if not branch or not workflows or any(not value for value in workflows):
+        raise ValueError('CI dispatch scope missing')
+    rows = ci._runs_of(read, repo, sha=marker['sha'], branch=branch,
+                       event='workflow_dispatch', workflows=tuple(workflows))
+    visible = {ci.workflow_of(row.get('path')) for row in rows
+               if ci._run_id(row) > marker['seen']}
+    return set(workflows) <= visible
+
+
+def ci_reservation_waiting(markers, repos, host_repos, runs_for):
+    """Find a pending request for a repository served by this host.
+
+    `repos` maps each lot to its resolved repository. `runs_for` must return
+    only runs matching the marker's repository and composition. Missing
+    resolution or an unreadable run listing raises, so callers can fail closed.
+    """
+    for marker in markers:
+        repo = repos[marker['work_item_id']]
+        if not repo:
+            raise ValueError('CI reservation repository unresolved')
+        if repo not in host_repos:
+            continue
+        # A reserve has no watermark with which a run can be correlated.
+        # Keep it waiting even if GitHub is unavailable, without an I/O call.
+        if marker['state'] != 'applied' or marker.get('seen') is None:
+            return {'state': 'waiting', 'repo': repo, 'labels': [],
+                    'oldest_ts': marker['ts']}
+        runs = runs_for(repo, marker)
+        pending = (not runs if marker.get('dispatch')
+                   else ci_reservation_unmaterialized(marker, runs))
+        if pending:
+            return {'state': 'waiting', 'repo': repo, 'labels': [],
+                    'oldest_ts': marker['ts']}
+    return None
+
+
+def ci_reservation_observe(db, cfg, host, read, *, now, ttl_s):
+    """Prepare reservation evidence before entering the controller transaction.
+
+    The returned journal snapshot must be checked again under the decision
+    gate: GitHub reads can take long enough for another request to be written.
+    """
+    markers, repos = ci_reservation_snapshot(db, cfg, now=now, ttl_s=ttl_s)
+    store = storage.of(db)
+    host_repos = {row.get('repo') for row in store.ci.all_runners()
+                  if _host_runner(row, host)}
+    branches = {marker['work_item_id']: (store.work.get(marker['work_item_id']) or {}).get('branch')
+                for marker in markers}
+
+    def runs_for(repo, marker):
+        if marker.get('dispatch'):
+            return ci_reservation_dispatch_runs(read, repo, marker, branches[marker['work_item_id']])
+        return ci_reservation_pr_runs(read, repo, marker, branches[marker['work_item_id']])
+
+    waiting = ci_reservation_waiting(markers, repos, host_repos, runs_for)
+    return {'markers': markers, 'repos': repos, 'branches': branches, 'host_repos': host_repos,
+            'waiting': waiting}
+
+
+def ci_reservation_validate(db, cfg, host, observation, *, now, ttl_s):
+    """Reject evidence if its journal, repository or runner scope changed."""
+    markers, repos = ci_reservation_snapshot(db, cfg, now=now, ttl_s=ttl_s)
+    store = storage.of(db)
+    branches = {marker['work_item_id']: (store.work.get(marker['work_item_id']) or {}).get('branch')
+                for marker in markers}
+    runners = store.ci.all_runners()
+    host_repos = {row.get('repo') for row in runners if _host_runner(row, host)}
+    if (markers != observation['markers'] or repos != observation['repos']
+            or branches != observation['branches']
+            or host_repos != observation['host_repos']):
+        raise ValueError('CI reservation evidence changed')
+    return observation['waiting']
+
+
+def ci_wake_evidence(db, host, *, now, released_ts=None, after=None):
     """#8031: read the measured CI queue and decide for `host`.
 
     Read-only and never fatal to the caller: an error is `unknown` (no wake,
@@ -885,7 +1047,7 @@ def ci_wake_evidence(db, host, *, now, released_ts=None):
                     "seen_ts": row.get("group_seen_ts")}
                    for row in rows if row.get("labels") is not None]
         return ci_wake(host, ci.all_runners(), rows, waiting,
-                       now=now, released_ts=released_ts)
+                       now=now, released_ts=released_ts, after=after)
     except Exception as exc:  # noqa: BLE001 - doubt, never a crash
         return {"state": "unknown", "reason": "CI queue unreadable (%s)"
                 % type(exc).__name__}
@@ -933,7 +1095,7 @@ def ci_runner_activity(db, host, *, now, fresh_s=CI_WAKE_FRESH_S, after=None):
                 "reason": "CI runner state not dated by this scan"}
     if any(now - float(row["state_seen_ts"]) > fresh_s for row in rows):
         return {"state": "unknown", "reason": "CI runner reading stale"}
-    if after is not None and any(float(row["state_seen_ts"]) < float(after)
+    if after is not None and any(float(row["state_seen_ts"]) <= float(after)
                                  for row in rows):
         return {"state": "stale",
                 "reason": "CI runners not measured since the wake"}

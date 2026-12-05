@@ -70,6 +70,23 @@ class CycleTest(unittest.TestCase):
         self.remote.assert_called_once_with('quiesce', 7)
         self.lease.release.assert_not_called()
 
+    def test_refused_intent_marker_resumes_without_halting(self):
+        with self.assertRaises(cycle.Refused):
+            cycle.start('ci-1', 'org/repo', frozenset({'runner'}), mock.Mock(),
+                        self.lease, self.remote, self.intent, ttl_s=600,
+                        prepared=lambda epoch: False)
+        self.assertEqual(self.remote.call_args_list,
+                         [mock.call('quiesce', 7), mock.call('resume', 7)])
+        self.lease.release.assert_called_once_with('ci-1', 7)
+
+    def test_unconfirmed_sent_marker_keeps_slot_for_reconciliation(self):
+        with self.assertRaises(cycle.RecoveryPending):
+            cycle.start('ci-1', 'org/repo', frozenset({'runner'}), mock.Mock(),
+                        self.lease, self.remote, self.intent, ttl_s=600,
+                        prepared=lambda epoch: True, sent=lambda epoch: False)
+        self.assertEqual(self.remote.call_args_list[-1], mock.call('halt', 7))
+        self.lease.release.assert_not_called()
+
     def test_revocation_after_status_never_sends_halt(self):
         self.intent.side_effect = [True, True, True, False]
         with self.assertRaises(cycle.Refused):
@@ -106,6 +123,20 @@ class CycleTest(unittest.TestCase):
             self.run_cycle()
         self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7),
                          mock.call('status', 7), mock.call('resume', 7)])
+        self.lease.release.assert_called_once_with('ci-1', 7)
+
+    def test_waiting_reservation_revalidated_under_authorization_refuses_halt(self):
+        observation = object()
+        tx = object()
+        validate = mock.Mock(return_value=False)
+        self.lease.authorize.side_effect = lambda *args, **kw: kw['validate'](tx)
+        with self.assertRaises(cycle.Refused):
+            cycle.start('ci-1', 'org/repo', frozenset({'runner'}), mock.Mock(),
+                        self.lease, self.remote, self.intent, ttl_s=600,
+                        reservation_observe=lambda: observation,
+                        reservation_validate=validate)
+        validate.assert_called_once_with(tx, observation)
+        self.assertNotIn(mock.call('halt', 7), self.remote.call_args_list)
         self.lease.release.assert_called_once_with('ci-1', 7)
 
     def test_unknown_authorization_retains_slot(self):

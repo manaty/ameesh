@@ -12,6 +12,7 @@ CREATE TABLE ci_vm_transition_lease (
     phase text NOT NULL DEFAULT 'idle' CHECK (phase IN
         ('idle', 'draining', 'halt_authorized', 'halted', 'resuming', 'recovering')),
     resume_epoch bigint CHECK (resume_epoch > 0),
+    proof_after timestamptz,
     return_requested boolean NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK ((host IS NULL) = (expires_at IS NULL)),
@@ -19,6 +20,24 @@ CREATE TABLE ci_vm_transition_lease (
     CHECK ((phase = 'recovering') = (resume_epoch IS NOT NULL))
 );
 INSERT INTO ci_vm_transition_lease(singleton) VALUES (true);
+
+-- Every reserve, including one written by the mediated executor, takes the
+-- same row lock as halt authorization. An in-flight transition must return;
+-- the normal wake path still has to observe the reservation and power on a
+-- VM that has already stopped. Both effects roll back with the note.
+CREATE FUNCTION ci_vm_reservation_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.note LIKE 'ci-label reserve %' THEN
+        PERFORM 1 FROM ci_vm_transition_lease WHERE singleton FOR UPDATE;
+        UPDATE ci_vm_transition_lease SET return_requested=true, updated_at=clock_timestamp()
+         WHERE singleton AND host IS NOT NULL AND NOT return_requested;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER ci_vm_reservation_fence_before_insert
+    BEFORE INSERT ON work_item_events FOR EACH ROW
+    EXECUTE FUNCTION ci_vm_reservation_fence();
 
 -- Retained independently of the lease so inspection survives slot release.
 CREATE TABLE ci_vm_loss_inspection (

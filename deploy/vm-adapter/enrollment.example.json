@@ -49,7 +49,8 @@
         "identity": "/etc/ameesh-vm-adapter/ci-operator-key",
         "known_hosts": "/etc/ameesh-vm-adapter/ci-known-hosts",
         "runner_names": ["ci-host-runner-1"],
-        "lease_ttl_s": 900
+        "lease_ttl_s": 900,
+        "reservation_ttl_s": 900
       },
       "quiesce_argv": ["/opt/ameesh-vm-adapter/venv/bin/python", "-I", "/opt/ameesh-vm-adapter/commandes/vm-commande.py", "quiesce", "/etc/ameesh-vm-adapter/cibles/ci-host.json"],
       "halt_argv": ["/opt/ameesh-vm-adapter/venv/bin/python", "-I", "/opt/ameesh-vm-adapter/commandes/vm-commande.py", "halt", "/etc/ameesh-vm-adapter/cibles/ci-host.json"],

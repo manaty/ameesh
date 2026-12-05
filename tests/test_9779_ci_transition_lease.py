@@ -2,9 +2,118 @@
 """The CI transition slot remains fenced across worker transactions."""
 from tests.support import PgTestCase
 from ameesh.storage.postgres.vm_adapter import Queue
+from ameesh import work
+from ameesh import db as db_mod
+import threading
 
 
 class TransitionLeaseTest(PgTestCase):
+    def cleanup_test_slot(self, q, epoch):
+        slot = q.ci_transition_current()
+        if slot['host'] != 'ci-fence' or slot['epoch'] != epoch:
+            return
+        if slot['phase'] in ('draining', 'halt_authorized'):
+            q.ci_transition_phase('ci-fence', epoch, slot['phase'], 'resuming')
+            slot = q.ci_transition_current()
+        if slot['phase'] == 'resuming':
+            q.ci_transition_phase('ci-fence', epoch, 'resuming', 'idle')
+        q.ci_transition_release('ci-fence', epoch)
+
+    def test_reservation_fences_transition_and_rolls_back_with_note(self):
+        item = work.add(self.db, title='CI reservation fence', app='ameesh', actor='test')
+        item_id = int(item['id'])
+        q = Queue(self.db)
+        epoch = q.ci_transition_acquire('ci-fence', 60)
+        self.addCleanup(self.cleanup_test_slot, q, epoch)
+        with self.assertRaisesRegex(RuntimeError, 'rollback'):
+            with self.db.transaction() as tx:
+                work.note(tx, item_id, 'ci-label reserve test', actor='test')
+                self.assertTrue(Queue(tx).ci_transition_current()['return_requested'])
+                raise RuntimeError('rollback')
+        self.assertFalse(q.ci_transition_current()['return_requested'])
+        work.note(self.db, item_id, 'unrelated note', actor='test')
+        self.assertFalse(q.ci_transition_current()['return_requested'])
+        work.note(self.db, item_id, 'ci-label reserve test', actor='test')
+        self.assertTrue(q.ci_transition_current()['return_requested'])
+        self.assertFalse(q.ci_transition_authorize('ci-fence', epoch, 'example/project', [], 7200))
+
+    def test_reservation_after_authorization_records_return(self):
+        item = work.add(self.db, title='CI reservation after authorization', app='ameesh', actor='test')
+        q = Queue(self.db)
+        epoch = q.ci_transition_acquire('ci-fence', 60)
+        self.addCleanup(self.cleanup_test_slot, q, epoch)
+        self.assertTrue(q.ci_transition_authorize('ci-fence', epoch, 'example/project', [], 7200))
+        work.note(self.db, int(item['id']), 'ci-label reserve test', actor='test')
+        slot = q.ci_transition_current()
+        self.assertEqual(slot['phase'], 'halt_authorized')
+        self.assertTrue(slot['return_requested'])
+
+    def test_authorization_validates_in_transaction_before_cas(self):
+        q = Queue(self.db)
+        epoch = q.ci_transition_acquire('ci-fence', 60)
+        self.addCleanup(self.cleanup_test_slot, q, epoch)
+        phases = []
+
+        def reject(tx):
+            phases.append(Queue(tx).ci_transition_current()['phase'])
+            return False
+
+        self.assertFalse(q.ci_transition_authorize(
+            'ci-fence', epoch, 'example/project', [], 7200, validate=reject))
+        self.assertEqual(phases, ['draining'])
+        self.assertEqual(q.ci_transition_current()['phase'], 'draining')
+        self.assertEqual(self.db.query('SELECT epoch FROM ci_vm_loss_inspection WHERE epoch=%s', (epoch,)), [])
+
+    def test_uncommitted_reservation_serializes_with_authorization(self):
+        item = work.add(self.db, title='Concurrent CI reservation', app='ameesh', actor='test')
+        q = Queue(self.db)
+        epoch = q.ci_transition_acquire('ci-fence', 60)
+        self.addCleanup(self.cleanup_test_slot, q, epoch)
+        started, finished = threading.Event(), threading.Event()
+        outcome = []
+
+        def authorize():
+            other = db_mod.connect(self.cfg)
+            try:
+                started.set()
+                outcome.append(Queue(other).ci_transition_authorize(
+                    'ci-fence', epoch, 'example/project', [], 7200))
+            except Exception as exc:
+                outcome.append(exc)
+            finally:
+                other.close()
+                finished.set()
+
+        with self.db.transaction() as tx:
+            work.note(tx, int(item['id']), 'ci-label reserve test', actor='test')
+            thread = threading.Thread(target=authorize, daemon=True)
+            thread.start()
+            self.assertTrue(started.wait(10))
+            self.assertFalse(finished.wait(0.5))
+        self.assertTrue(finished.wait(10))
+        thread.join()
+        self.assertEqual(outcome, [False])
+
+    def test_halt_markers_are_fenced_by_epoch_and_return(self):
+        q = Queue(self.db)
+        self.db.execute("INSERT INTO host_lifecycle(host,mode,actor,claims_open,hook_state,release_epoch) "
+                        "VALUES ('ci-mark','draining','test',false,'draining',1)")
+        request = dict(host='ci-mark', generation=1, release_epoch=1, state='idle-drained')
+        self.db.execute("INSERT INTO vm_adapter_requests(host,generation,release_epoch,state,result) "
+                        "VALUES ('ci-mark',1,1,'idle-drained','poweroff intent')")
+        epoch = q.ci_transition_acquire('ci-mark', 60)
+        self.assertFalse(q.ci_halt_marker(request, epoch + 1, 'poweroff intent', 'halt intent'))
+        self.assertTrue(q.ci_halt_marker(request, epoch, 'poweroff intent', 'halt intent'))
+        self.assertFalse(q.ci_halt_marker(request, epoch, 'poweroff intent', 'halt intent'))
+        self.assertTrue(q.ci_transition_authorize('ci-mark', epoch, 'example/project', [], 7200))
+        self.db.execute("UPDATE host_lifecycle SET return_requested_at=clock_timestamp() WHERE host='ci-mark'")
+        self.assertFalse(q.ci_halt_marker(request, epoch, 'halt intent', 'halt sent'))
+        self.db.execute("UPDATE host_lifecycle SET return_requested_at=NULL WHERE host='ci-mark'")
+        self.assertTrue(q.ci_halt_marker(request, epoch, 'halt intent', 'halt sent'))
+        self.assertTrue(q.ci_transition_phase('ci-mark', epoch, 'halt_authorized', 'resuming'))
+        self.assertTrue(q.ci_transition_phase('ci-mark', epoch, 'resuming', 'idle'))
+        self.assertTrue(q.ci_transition_release('ci-mark', epoch))
+
     def test_confirmed_resume_closes_inspection_when_halt_was_never_sent(self):
         q = Queue(self.db)
         epoch = q.ci_transition_acquire('ci-abort', 60)

@@ -73,17 +73,20 @@ class InspectionTest(unittest.TestCase):
     def test_ci_enrollment_rejects_ambiguous_or_unsafe_identities(self):
         from ameesh import vm_adapter
         data = dict(repo='example/project', address='192.0.2.1', identity='/etc/ci/key',
-                    known_hosts='/etc/ci/known_hosts', runner_names=['ci-1-1'], lease_ttl_s=900)
+                    known_hosts='/etc/ci/known_hosts', runner_names=['ci-1-1'], lease_ttl_s=900,
+                    reservation_ttl_s=900)
         self.assertEqual(vm_adapter.ci_transition_settings({'ci_transition': data}), data)
         for field, value in (('address', 'hostname'), ('identity', '/etc/../key'),
-                             ('runner_names', ['ci-1-1', 'ci-1-1']), ('lease_ttl_s', True)):
+                             ('runner_names', ['ci-1-1', 'ci-1-1']), ('lease_ttl_s', True),
+                             ('reservation_ttl_s', 0), ('reservation_ttl_s', True)):
             with self.subTest(field=field), self.assertRaises(vm_adapter.Refused):
                 vm_adapter.ci_transition_settings({'ci_transition': dict(data, **{field: value})})
 
     def test_return_scheduler_reserves_before_remote_resume(self):
         from ameesh import vm_adapter
         data = dict(repo='example/project', address='192.0.2.1', identity='/etc/ci/key',
-                    known_hosts='/etc/ci/known_hosts', runner_names=['ci-1-1'], lease_ttl_s=900)
+                    known_hosts='/etc/ci/known_hosts', runner_names=['ci-1-1'], lease_ttl_s=900,
+                    reservation_ttl_s=900)
         policy = {'targets': {'ci-1': {'ci_transition': data}}}
         queue, lease, provider = mock.Mock(), mock.Mock(), mock.Mock()
         queue.ci_resume_debts.return_value = [{'epoch': 7}]
@@ -115,6 +118,142 @@ class InspectionTest(unittest.TestCase):
         self.assertEqual(vm_adapter.ci_ready(queue, None, 'ci-1', {}, {}, after=0, now=1),
                          'CI recovery pending')
         queue.complete.assert_not_called()
+
+    def test_halt_rechecks_generation_return_and_rest(self):
+        from ameesh import vm_adapter
+        initial = dict(mode='draining', claims_open=False, return_requested_ts=None,
+                       generation=2, release_epoch=3, return_ts=None)
+        queue, store, provider = mock.Mock(), mock.Mock(), mock.Mock()
+        queue.control.return_value = dict(initial)
+        queue.pending.return_value = [dict(state='idle-drained', result=vm_adapter.STOP_PREPARED,
+                                           generation=2, release_epoch=3)]
+        queue.now.return_value = 100
+        queue.result_since.return_value = 90
+        store.hosts.holds.return_value = []
+        provider.state.return_value = 'running'
+        policy = {'targets': {'ci-1': {}}, 'wake_delay_s': 30, 'halt_deadline_s': 120}
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch.object(vm_adapter.storage, 'of', return_value=store), \
+             mock.patch.object(vm_adapter, 'ci_stop_evidence') as proof:
+            self.assertTrue(vm_adapter.ci_halt_intent_current(None, None, policy, 'ci-1', provider, initial))
+            queue.control.return_value = dict(initial, release_epoch=4)
+            self.assertFalse(vm_adapter.ci_halt_intent_current(None, None, policy, 'ci-1', provider, initial))
+            queue.control.return_value = dict(initial, return_requested_ts=101)
+            self.assertFalse(vm_adapter.ci_halt_intent_current(None, None, policy, 'ci-1', provider, initial))
+            queue.control.return_value = dict(initial, return_ts=120)
+            self.assertFalse(vm_adapter.ci_halt_intent_current(None, None, policy, 'ci-1', provider, initial))
+            queue.control.return_value = dict(initial)
+            proof.side_effect = vm_adapter.Refused('CI busy')
+            self.assertFalse(vm_adapter.ci_halt_intent_current(None, None, policy, 'ci-1', provider, initial))
+
+    def test_halt_requires_a_committed_current_stop_intent(self):
+        from ameesh import vm_adapter
+        data = dict(repo='example/project', address='192.0.2.1', identity='/etc/ci/key',
+                    known_hosts='/etc/ci/known_hosts', runner_names=['ci-1-1'], lease_ttl_s=900,
+                    reservation_ttl_s=900)
+        policy = {'targets': {'ci-1': {'ci_transition': data}}}
+        queue = mock.Mock()
+        queue.control.return_value = {'generation': 2, 'release_epoch': 3,
+                                      'claims_open': False, 'mode': 'draining'}
+        queue.result_since.return_value = 90
+        queue.pending.return_value = [dict(state='idle-drained', result=vm_adapter.STOP_PREPARED,
+                                           generation=2, release_epoch=3)]
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch('ameesh.ci_transition_lease.Lease'), \
+             mock.patch('ameesh.ci_transition_cycle.start', return_value=7) as start:
+            self.assertEqual(vm_adapter.start_fenced_ci_halt(None, None, policy, 'ci-1', None, None), 7)
+            queue.pending.return_value[0]['generation'] = 1
+            with self.assertRaises(vm_adapter.Refused):
+                vm_adapter.start_fenced_ci_halt(None, None, policy, 'ci-1', None, None)
+            start.assert_called_once()
+
+    def test_worker_hands_prepared_halt_outside_native_tick(self):
+        from ameesh import vm_adapter
+        queue = mock.Mock()
+        queue.control.return_value = {'mode': 'draining', 'claims_open': False}
+        policy = {'targets': {'ci-1': {'kind': 'ci', 'ci_transition': {}}}}
+        # A nonempty enrollment marks this as a fenced CI target.
+        policy['targets']['ci-1']['ci_transition'] = {'repo': 'example/project'}
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch.object(vm_adapter, 'ci_transition_settings', return_value={'reservation_ttl_s': 900}), \
+             mock.patch.object(vm_adapter.host_release, 'ci_reservation_observe', return_value={'waiting': None}), \
+             mock.patch.object(vm_adapter, 'tick_host', return_value='CI fenced halt ready'), \
+             mock.patch.object(vm_adapter, 'start_fenced_ci_halt') as start:
+            self.assertEqual(vm_adapter.tick_target(None, None, policy, 'ci-1', None, ci_read=object()),
+                             'CI halt requested')
+        start.assert_called_once()
+
+    def test_worker_reconciles_a_retained_slot_on_the_next_tick(self):
+        from ameesh import vm_adapter
+        queue = mock.Mock()
+        queue.control.return_value = {'mode': 'draining', 'claims_open': False}
+        policy = {'targets': {'ci-1': {'kind': 'ci', 'ci_transition': {'repo': 'example/project'}}}}
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch.object(vm_adapter, 'ci_transition_settings', return_value={'reservation_ttl_s': 900}), \
+             mock.patch.object(vm_adapter.host_release, 'ci_reservation_observe', return_value={'waiting': None}), \
+             mock.patch.object(vm_adapter, 'tick_host', return_value='CI slot active'), \
+             mock.patch.object(vm_adapter, 'reconcile_fenced_ci_halt', return_value='resumed') as reconcile:
+            self.assertEqual(vm_adapter.tick_target(None, None, policy, 'ci-1', None, ci_read=object()),
+                             'resumed')
+        reconcile.assert_called_once()
+
+    def test_waiting_reservation_requests_return_before_tick(self):
+        from ameesh import vm_adapter
+        queue = mock.Mock()
+        queue.control.return_value = {'mode': 'draining', 'claims_open': False}
+        queue.ci_transition_current.return_value = {'host': None, 'return_requested': False}
+        policy = {'targets': {'ci-1': {'kind': 'ci', 'ci_transition': {'repo': 'example/project'}}}}
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch.object(vm_adapter, 'ci_transition_settings', return_value={'reservation_ttl_s': 900}), \
+             mock.patch.object(vm_adapter.host_release, 'ci_reservation_observe',
+                               return_value={'waiting': {'state': 'waiting'}}), \
+             mock.patch.object(vm_adapter, 'tick_host', return_value='returning'):
+            self.assertEqual(vm_adapter.tick_target(None, None, policy, 'ci-1', None, ci_read=object()),
+                             'returning')
+        queue.return_intent.assert_called_once_with('ci-1', reason='CI reservation waiting')
+
+    def test_return_intent_survives_unreadable_reservation_evidence(self):
+        from ameesh import vm_adapter
+        queue = mock.Mock()
+        queue.control.side_effect = [
+            {'mode': 'draining', 'claims_open': False},
+            {'mode': 'returning', 'claims_open': False, 'return_requested_ts': 123},
+        ]
+        queue.ci_transition_current.return_value = {'host': 'ci-1', 'return_requested': True}
+        policy = {'targets': {'ci-1': {'kind': 'ci', 'ci_transition': {'repo': 'example/project'}}}}
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch.object(vm_adapter, 'ci_transition_settings', return_value={'reservation_ttl_s': 900}), \
+             mock.patch.object(vm_adapter.host_release, 'ci_reservation_observe', side_effect=RuntimeError()), \
+             mock.patch.object(vm_adapter, 'tick_host', return_value='returning'):
+            self.assertEqual(vm_adapter.tick_target(None, None, policy, 'ci-1', None, ci_read=object()),
+                             'returning')
+        queue.return_intent.assert_called_once()
+
+    def test_return_debt_does_not_prevent_powering_on_stopped_vm(self):
+        from ameesh import vm_adapter
+        queue, provider = mock.Mock(), mock.Mock()
+        queue.ci_resume_debts.return_value = [1]
+        provider.state.return_value = 'stopped'
+        policy = {'targets': {'ci-1': {}}}
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue), \
+             mock.patch.object(vm_adapter, 'reconcile_ci_return') as reconcile:
+            self.assertFalse(vm_adapter.reconcile_ci_return_if_running(
+                None, policy, 'ci-1', provider, object()))
+            reconcile.assert_not_called()
+            provider.state.return_value = 'running'
+            self.assertTrue(vm_adapter.reconcile_ci_return_if_running(
+                None, policy, 'ci-1', provider, object()))
+            reconcile.assert_called_once()
+
+    def test_pending_return_allows_tick_when_inspection_unavailable(self):
+        from ameesh import vm_adapter
+        queue = mock.Mock()
+        queue.control.return_value = {'mode': 'draining', 'return_requested_ts': None}
+        queue.ci_transition_current.return_value = {'host': 'ci-1', 'return_requested': True}
+        with mock.patch.object(vm_adapter, 'Queue', return_value=queue):
+            self.assertTrue(vm_adapter.ci_return_pending(None, 'ci-1'))
+            queue.ci_transition_current.return_value['host'] = 'ci-2'
+            self.assertFalse(vm_adapter.ci_return_pending(None, 'ci-1'))
 
 class CandidateEvidenceTest(unittest.TestCase):
     def test_idle_runner_needs_no_obligation_candidates(self):

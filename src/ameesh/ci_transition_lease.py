@@ -11,8 +11,8 @@ class Lease:
     def __init__(self, db):
         self.queue = Queue(db)
 
-    def acquire(self, host, ttl_s):
-        return self.queue.ci_transition_acquire(host, ttl_s)
+    def acquire(self, host, ttl_s, proof_after=None):
+        return self.queue.ci_transition_acquire(host, ttl_s, proof_after)
 
     def renew(self, host, epoch, ttl_s):
         return self.queue.ci_transition_renew(host, epoch, ttl_s)
@@ -20,8 +20,9 @@ class Lease:
     def phase(self, host, epoch, expected, target):
         return self.queue.ci_transition_phase(host, epoch, expected, target)
 
-    def authorize(self, host, epoch, repo, candidates, timeout_s):
-        return self.queue.ci_transition_authorize(host, epoch, repo, candidates, timeout_s)
+    def authorize(self, host, epoch, repo, candidates, timeout_s, *, validate=None):
+        return self.queue.ci_transition_authorize(host, epoch, repo, candidates, timeout_s,
+                                                  validate=validate)
 
     def halt_started(self, host, epoch):
         return self.queue.ci_inspection_halt_started(host, epoch)

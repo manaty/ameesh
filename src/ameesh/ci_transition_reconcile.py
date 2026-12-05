@@ -24,7 +24,7 @@ def reserve_return(lease, host, resume_epoch, provider_state, *, ttl_s):
     return guard
 
 
-def reconcile(lease, remote, provider_state, runners_online=None):
+def reconcile(lease, remote, provider_state, runners_online=None, halt_sent=None):
     """Advance at most one observed transition using fresh provider evidence.
 
     ``remote(host, verb, epoch)`` must implement the VM epoch fence. Provider
@@ -55,6 +55,8 @@ def reconcile(lease, remote, provider_state, runners_online=None):
     if state in ('stopped', 'stopped in place') and phase == 'halt_authorized':
         if not lease.halt_started(host, epoch):
             raise Pending('inspection deadline unconfirmed')
+        if halt_sent is not None and not slot['return_requested'] and not halt_sent(epoch):
+            raise Pending('CI halt marker unconfirmed')
         if not lease.phase(host, epoch, 'halt_authorized', 'halted'):
             raise Pending('halt proof superseded')
         return 'halted'
@@ -79,6 +81,8 @@ def reconcile(lease, remote, provider_state, runners_online=None):
             if not lease.halt_started(host, epoch):
                 raise Pending('inspection deadline unconfirmed')
             remote(host, 'halt', epoch)
+            if halt_sent is not None and not halt_sent(epoch):
+                raise Pending('CI halt marker unconfirmed')
         except Exception as exc:
             raise Pending('halt outcome unconfirmed') from exc
         return 'halt requested'
@@ -87,6 +91,8 @@ def reconcile(lease, remote, provider_state, runners_online=None):
             raise Pending('resume phase superseded')
     try:
         remote(host, 'resume', epoch)
+        if runners_online is not None and runners_online(host) is not True:
+            raise Pending('runners not proven online')
     except Exception as exc:
         raise Pending('resume outcome unconfirmed') from exc
     if not lease.phase(host, epoch, 'resuming', 'idle'):
