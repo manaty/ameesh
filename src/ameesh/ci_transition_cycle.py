@@ -7,6 +7,7 @@ not install or activate the endpoint. A sent halt retains its slot
 until the caller proves the halt or reconciles a completed recovery.
 """
 from . import ci_transition_guard
+from datetime import datetime, timezone
 
 
 class Refused(RuntimeError):
@@ -43,6 +44,7 @@ def start(host, repo, runner_names, read, lease, remote, still_requested, *, ttl
             raise Refused('CI not idle before drain')
         if not still_requested() or not lease.renew(host, epoch, ttl_s):
             raise Refused('CI transition no longer authorized')
+        quiesce_at = datetime.now(timezone.utc)
         quiesce_started = True
         remote('quiesce', epoch)
         quiesce_done = True
@@ -53,14 +55,21 @@ def start(host, repo, runner_names, read, lease, remote, still_requested, *, ttl
         remote('status', epoch)
         if not still_requested() or not lease.renew(host, epoch, ttl_s):
             raise Refused('CI transition no longer authorized')
+        candidates = ci_transition_guard.halt_candidates(read, repo, runner_names, quiesce_at)
+        if not still_requested() or not lease.renew(host, epoch, ttl_s):
+            raise Refused('CI transition no longer authorized')
         # This committed CAS is the linearization point against return intent.
         # If its outcome is unknown, recovery must inspect the durable phase.
         authorization_uncertain = True
-        authorized = lease.phase(host, epoch, 'draining', 'halt_authorized')
+        timeout_s = 60 * (15 + max((candidate.get('timeout_minutes') or 120
+                                    for candidate in candidates), default=120))
+        authorized = lease.authorize(host, epoch, repo, candidates, timeout_s)
         authorization_uncertain = False
         if not authorized:
             raise Refused('CI halt authorization refused')
         halt_started = True
+        if not lease.halt_started(host, epoch):
+            raise RecoveryPending('CI halt inspection deadline unconfirmed')
         remote('halt', epoch)
         return epoch
     except Exception:

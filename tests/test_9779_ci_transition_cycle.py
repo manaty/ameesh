@@ -11,15 +11,20 @@ class CycleTest(unittest.TestCase):
         self.lease.acquire.return_value = 7
         self.lease.renew.return_value = True
         self.lease.phase.return_value = True
+        self.lease.authorize.return_value = True
+        self.lease.halt_started.return_value = True
         self.lease.release.return_value = True
         self.remote = mock.Mock()
         self.intent = mock.Mock(return_value=True)
         self.before = mock.patch.object(cycle.ci_transition_guard, 'before_drain', return_value=True)
         self.after = mock.patch.object(cycle.ci_transition_guard, 'after_drain', return_value=True)
+        self.candidates = mock.patch.object(cycle.ci_transition_guard, 'halt_candidates', return_value=[])
         self.addCleanup(self.before.stop)
         self.addCleanup(self.after.stop)
+        self.addCleanup(self.candidates.stop)
         self.before_mock = self.before.start()
         self.after_mock = self.after.start()
+        self.candidates.start()
 
     def run_cycle(self):
         return cycle.start('ci-1', 'org/repo', frozenset({'runner'}), mock.Mock(),
@@ -31,11 +36,12 @@ class CycleTest(unittest.TestCase):
         self.after_mock.side_effect = lambda *a: calls.append('after') or True
         self.lease.acquire.side_effect = lambda *a: calls.append('acquire') or 7
         self.lease.renew.side_effect = lambda *a: calls.append('renew') or True
-        self.lease.phase.side_effect = lambda *a: calls.append(a[-1]) or True
+        self.lease.authorize.side_effect = lambda *a: calls.append('authorize') or True
+        self.lease.halt_started.side_effect = lambda *a: calls.append('halt_started') or True
         self.remote.side_effect = lambda verb, epoch: calls.append(verb)
         self.assertEqual(self.run_cycle(), 7)
         self.assertEqual(calls, ['before', 'acquire', 'renew', 'before', 'renew', 'quiesce',
-                                 'after', 'renew', 'status', 'renew', 'halt_authorized', 'halt'])
+                                 'after', 'renew', 'status', 'renew', 'renew', 'authorize', 'halt_started', 'halt'])
         self.lease.release.assert_not_called()
 
     def test_occupied_or_unreadable_never_drains(self):
@@ -95,7 +101,7 @@ class CycleTest(unittest.TestCase):
         self.lease.release.assert_called_once_with('ci-1', 7)
 
     def test_return_wins_authorization_and_resumes(self):
-        self.lease.phase.side_effect = [False, True, True]
+        self.lease.authorize.return_value = False
         with self.assertRaises(cycle.Refused):
             self.run_cycle()
         self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7),
@@ -103,7 +109,7 @@ class CycleTest(unittest.TestCase):
         self.lease.release.assert_called_once_with('ci-1', 7)
 
     def test_unknown_authorization_retains_slot(self):
-        self.lease.phase.side_effect = TimeoutError()
+        self.lease.authorize.side_effect = TimeoutError()
         with self.assertRaises(cycle.RecoveryPending):
             self.run_cycle()
         self.assertEqual(self.remote.call_args_list, [mock.call('quiesce', 7), mock.call('status', 7)])

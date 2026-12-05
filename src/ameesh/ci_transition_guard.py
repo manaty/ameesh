@@ -119,3 +119,69 @@ def after_drain(read, repo, runner_names, *, max_calls=100):
             if status == 'in_progress' or (status != 'completed' and name in runner_names):
                 return False
     return True
+
+
+def halt_candidates(read, repo, runner_names, quiesce_started):
+    """Freeze target runner and job evidence for a durable halt inspection.
+
+    An incomplete API listing refuses authorization. The fallback covers every
+    in-progress run when a busy runner has no identifiable job.
+    """
+    from datetime import datetime
+    if (not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
+            or not isinstance(runner_names, (set, frozenset)) or not runner_names
+            or any(not isinstance(n, str) or not n for n in runner_names)
+            or not isinstance(quiesce_started, datetime) or quiesce_started.utcoffset() is None):
+        raise ValueError('invalid halt evidence parameters')
+    runners = _listing(read('repos/%s/actions/runners?per_page=100' % repo), 'runners')
+    found = {}
+    for runner in runners:
+        name = runner.get('name')
+        if name in runner_names:
+            if name in found or type(runner.get('busy')) is not bool:
+                raise Unreadable('invalid target runner')
+            found[name] = runner['busy']
+    if set(found) != runner_names:
+        raise Unreadable('target runners missing')
+    busy = {name for name, value in found.items() if value}
+    if not busy:
+        return []
+    in_progress = _listing(read('repos/%s/actions/runs?status=in_progress&per_page=100' % repo),
+                           'workflow_runs')
+    queued = _listing(read('repos/%s/actions/runs?status=queued&per_page=100' % repo),
+                      'workflow_runs')
+    runs = in_progress + queued
+    candidates, matched, seen = [], set(), set()
+    stamp = quiesce_started.isoformat()
+    for run in runs:
+        run_id, attempt, head = (run.get(k) for k in ('id', 'run_attempt', 'head_sha'))
+        if (type(run_id) is not int or run_id < 1 or run_id in seen
+                or type(attempt) is not int or attempt < 1 or not isinstance(head, str)
+                or not re.fullmatch(r'[0-9a-f]{40}', head)):
+            raise Unreadable('invalid run evidence')
+        seen.add(run_id)
+        jobs = _listing(read('repos/%s/actions/runs/%d/attempts/%d/jobs?per_page=100'
+                             % (repo, run_id, attempt)), 'jobs')
+        for job in jobs:
+            status, name, job_id = job.get('status'), job.get('runner_name'), job.get('id')
+            if status not in ('queued', 'in_progress', 'completed', 'waiting', 'pending', 'requested'):
+                raise Unreadable('invalid job status')
+            if status not in ('queued', 'in_progress') or name not in runner_names:
+                continue
+            if type(job_id) is not int or job_id < 1:
+                raise Unreadable('invalid job evidence')
+            timeout = job.get('timeout_minutes')
+            if timeout is not None and (type(timeout) is not int or timeout < 1):
+                raise Unreadable('invalid job timeout')
+            candidates.append(dict(kind='job', run_id=run_id, run_attempt=attempt,
+                                   head_sha=head, job_id=job_id, runner_name=name,
+                                   timeout_minutes=timeout, quiesce_started=stamp))
+            matched.add(name)
+    if busy - matched:
+        for run in in_progress:
+            candidates.append(dict(kind='run', run_id=run['id'], run_attempt=run['run_attempt'],
+                                   head_sha=run['head_sha'], runner_names=sorted(runner_names),
+                                   quiesce_started=stamp))
+        if not in_progress:
+            raise Unreadable('busy runner has no in-progress runs to inspect')
+    return candidates

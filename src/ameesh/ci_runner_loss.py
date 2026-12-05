@@ -212,9 +212,17 @@ def alerts(db):
     rows = db.query("SELECT repo,run_id,run_attempt,job_id,host,runner_name,state,"
                     "EXTRACT(EPOCH FROM detected_at) AS since FROM ci_vm_runner_loss "
                     "WHERE state IN ('pending','failed')")
-    return [_alert('ci_runner_lost', None, row['since'], None, None,
+    out = [_alert('ci_runner_lost', None, row['since'], None, None,
                    'Runner %s lost job %s for %s run %s attempt %s (%s).' % (
                        row['runner_name'], row['job_id'], row['repo'], row['run_id'],
                        row['run_attempt'], row['state']),
                    host=row['host'], repo=row['repo'], run_id=row['run_id'],
                    run_attempt=row['run_attempt'], job_id=row['job_id']) for row in rows]
+    inspections = db.query(
+        "SELECT epoch,host,repo,EXTRACT(EPOCH FROM deadline_at) AS since "
+        "FROM ci_vm_loss_inspection WHERE state='indeterminate'")
+    out.extend(_alert('ci_loss_inspection_indeterminate', None, row['since'], None, None,
+                      'Runner loss inspection for %s epoch %s did not conclude.' %
+                      (row['host'], row['epoch']), host=row['host'], repo=row['repo'],
+                      epoch=row['epoch']) for row in inspections)
+    return out

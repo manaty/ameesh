@@ -19,9 +19,9 @@ class RunnerLossTest(unittest.TestCase):
 
     def test_pending_loss_is_exposed_as_an_alert(self):
         db = mock.Mock()
-        db.query.return_value = [dict(repo='manaty/ameesh', run_id=7, run_attempt=2,
+        db.query.side_effect = [[dict(repo='manaty/ameesh', run_id=7, run_attempt=2,
                                       job_id=42, host='ci-1', runner_name='ci-1-1',
-                                      state='pending', since=123)]
+                                      state='pending', since=123)], []]
         alert = ci_runner_loss.alerts(db)[0]
         self.assertEqual((alert['type'], alert['run_attempt'], alert['job_id']),
                          ('ci_runner_lost', 2, 42))

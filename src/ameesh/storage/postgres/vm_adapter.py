@@ -95,18 +95,89 @@ class Queue:
 
     def ci_transition_phase(self, host, epoch, expected, target):
         """CAS a legal phase; the caller commits before any remote effect."""
-        allowed = {('draining', 'halt_authorized'), ('draining', 'resuming'),
+        allowed = {('draining', 'resuming'),
                    ('halt_authorized', 'halted'), ('halt_authorized', 'resuming'),
                    ('halted', 'resuming'),
                    ('resuming', 'idle')}
         if (not isinstance(host, str) or not host or type(epoch) is not int
                 or epoch < 1 or (expected, target) not in allowed):
             raise ValueError('invalid CI transition phase change')
-        guard = " AND NOT return_requested AND expires_at>clock_timestamp()" if target == 'halt_authorized' else ''
         return bool(self.db.query(
             "UPDATE ci_vm_transition_lease SET phase=%s,updated_at=clock_timestamp() "
-            "WHERE singleton AND host=%s AND epoch=%s AND phase=%s" + guard + " RETURNING epoch",
+            "WHERE singleton AND host=%s AND epoch=%s AND phase=%s RETURNING epoch",
             (target, host, epoch, expected)))
+
+    def ci_transition_authorize(self, host, epoch, repo, candidates, timeout_s):
+        """Commit the halt CAS and its durable inspection obligation together."""
+        import json
+        import re
+        if (not isinstance(host, str) or not host or type(epoch) is not int or epoch < 1
+                or not isinstance(repo, str)
+                or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
+                or not isinstance(candidates, list)
+                or type(timeout_s) is not int or timeout_s < 1):
+            raise ValueError('invalid CI inspection obligation')
+        # Candidate evidence is frozen as JSON; the inspection reader validates
+        # its individual records again before accepting a terminal result.
+        try:
+            evidence = json.dumps(candidates, allow_nan=False, separators=(',', ':'))
+        except (TypeError, ValueError):
+            raise ValueError('invalid CI inspection evidence') from None
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                "UPDATE ci_vm_transition_lease SET phase='halt_authorized',updated_at=clock_timestamp() "
+                "WHERE singleton AND host=%s AND epoch=%s AND phase='draining' "
+                "AND NOT return_requested AND expires_at>clock_timestamp() RETURNING epoch",
+                (host, epoch))
+            if not rows:
+                return False
+            tx.execute(
+                "INSERT INTO ci_vm_loss_inspection(epoch,host,repo,candidates,state,timeout_s) "
+                "VALUES (%s,%s,%s,%s::jsonb,%s,%s)",
+                (epoch, host, repo, evidence, 'open' if candidates else 'closed', timeout_s))
+        return True
+
+    def ci_inspection_halt_started(self, host, epoch):
+        """Record halt intent and set the deadline once before sending it."""
+        return bool(self.db.query(
+            "UPDATE ci_vm_loss_inspection SET halt_started_at=coalesce(halt_started_at,clock_timestamp()), "
+            "deadline_at=coalesce(deadline_at,clock_timestamp()+make_interval(secs=>timeout_s)) "
+            "WHERE host=%s AND epoch=%s RETURNING epoch",
+            (host, epoch)))
+
+    def ci_inspection_due(self):
+        return self.db.query(
+            "SELECT epoch,host,repo,candidates,state,scans,authorized_at,deadline_at "
+            "FROM ci_vm_loss_inspection WHERE state='open' AND halt_started_at IS NOT NULL "
+            "AND next_scan_at<=clock_timestamp() ORDER BY next_scan_at,epoch")
+
+    def ci_inspection_complete_scan(self, epoch, scans, state):
+        """CAS one observation so concurrent workers cannot skip the backoff."""
+        if (type(epoch) is not int or epoch < 1 or type(scans) is not int or scans < 0
+                or state not in ('open', 'closed', 'indeterminate')):
+            raise ValueError('invalid CI inspection result')
+        rows = self.db.query(
+            "UPDATE ci_vm_loss_inspection SET state=CASE WHEN clock_timestamp()>=deadline_at "
+            "THEN 'indeterminate' ELSE %s END,scans=scans+1, "
+            "next_scan_at=clock_timestamp()+make_interval(secs=> "
+            "CASE scans WHEN 0 THEN 60 WHEN 1 THEN 120 WHEN 2 THEN 300 ELSE 600 END) "
+            "WHERE epoch=%s AND scans=%s AND state='open' RETURNING state",
+            (state, epoch, scans))
+        return rows[0]['state'] if rows else None
+
+    def ci_inspection_record_loss(self, epoch, host, event):
+        """Never enqueue a late result after its obligation's deadline."""
+        if not isinstance(event, dict) or not isinstance(event.get('repo'), str):
+            raise ValueError('invalid CI runner loss')
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                "SELECT epoch FROM ci_vm_loss_inspection WHERE epoch=%s AND host=%s "
+                "AND repo=%s AND state='open' AND deadline_at>clock_timestamp() FOR UPDATE",
+                (epoch, host, event['repo']))
+            if not rows:
+                return False
+            Queue(tx).ci_runner_loss_emit(host, event)
+            return True
 
     def ci_transition_request_return(self, host):
         """Serialize return intent with halt authorization on the slot row."""

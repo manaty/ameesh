@@ -39,6 +39,8 @@ def reconcile(lease, remote, provider_state):
     if phase == 'halted' and state in ('stopped', 'stopped in place', 'starting'):
         return 'return after halt'
     if state in ('stopped', 'stopped in place') and phase == 'halt_authorized':
+        if not lease.halt_started(host, epoch):
+            raise Pending('inspection deadline unconfirmed')
         if not lease.phase(host, epoch, 'halt_authorized', 'halted'):
             raise Pending('halt proof superseded')
         return 'halted'
@@ -47,6 +49,8 @@ def reconcile(lease, remote, provider_state):
     if phase == 'halt_authorized' and not slot['return_requested']:
         try:
             remote(host, 'status', epoch)
+            if not lease.halt_started(host, epoch):
+                raise Pending('inspection deadline unconfirmed')
             remote(host, 'halt', epoch)
         except Exception as exc:
             raise Pending('halt outcome unconfirmed') from exc

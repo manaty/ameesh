@@ -16,6 +16,23 @@ CREATE TABLE ci_vm_transition_lease (
 );
 INSERT INTO ci_vm_transition_lease(singleton) VALUES (true);
 
+-- Retained independently of the lease so inspection survives slot release.
+CREATE TABLE ci_vm_loss_inspection (
+    epoch bigint PRIMARY KEY CHECK (epoch > 0),
+    host text NOT NULL,
+    repo text NOT NULL,
+    candidates jsonb NOT NULL CHECK (jsonb_typeof(candidates) = 'array'),
+    state text NOT NULL CHECK (state IN ('open', 'closed', 'indeterminate')),
+    authorized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    halt_started_at timestamptz,
+    timeout_s integer NOT NULL CHECK (timeout_s > 0),
+    deadline_at timestamptz,
+    next_scan_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    scans integer NOT NULL DEFAULT 0 CHECK (scans >= 0)
+);
+CREATE INDEX ci_vm_loss_inspection_due ON ci_vm_loss_inspection (next_scan_at)
+    WHERE state = 'open';
+
 -- Persist each observed loss across adapter restarts. Delivery and attribution
 -- to a lot require the separate CI consumer and its run observation.
 CREATE TABLE ci_vm_runner_loss (
