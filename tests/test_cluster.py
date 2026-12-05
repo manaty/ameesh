@@ -199,7 +199,7 @@ FERMEES = {
 
     # #6017 (0552) : sonde admise sur un retour clos, tenue par l'adaptateur VM
     # et lue par le prédicat de prise ; fermée aux deux rôles, aucun GRANT modifié.
-    "host_lifecycle": {"return_probe"},
+    "host_lifecycle": {"return_probe", "ci_resume_epoch"},
     # #5561 / 0536: accounting reconciliation audit stays internal to both roles.
     "spend_marker_events": {"id", "agent", "marker_created_at", "marker_spend_key",
                             "event", "ledger_key", "actor", "reason", "snapshot",
