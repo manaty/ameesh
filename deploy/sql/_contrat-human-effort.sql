@@ -134,10 +134,13 @@ BEGIN
                 END IF;
             END LOOP;
         END LOOP;
-        IF has_table_privilege('public', rel, 'SELECT')
-           OR has_any_column_privilege('public', rel, 'SELECT') THEN
-            errors := errors || format('PUBLIC reads %s', t);
-        END IF;
+        FOREACH p IN ARRAY privileges LOOP
+            IF has_table_privilege('public', rel, p)
+               OR (p IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+                   AND has_any_column_privilege('public', rel, p)) THEN
+                errors := errors || format('%s on %s through PUBLIC', p, t);
+            END IF;
+        END LOOP;
     END LOOP;
     IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgname = 'human_effort_switch'
                      AND tgrelid = to_regclass(format('%I.human_effort', s))

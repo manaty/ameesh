@@ -36,10 +36,21 @@ SELECT format('CREATE ROLE %I NOLOGIN', :'role')
  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'role') \gexec
 SELECT format('GRANT USAGE ON SCHEMA %I TO %I', :'schema', :'role') \gexec
 SELECT format('REVOKE CREATE ON SCHEMA %I FROM %I', :'schema', :'role') \gexec
-SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO %I',
-              :'schema', :'role') \gexec
-SELECT format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO %I',
-              :'schema', :'role') \gexec
+-- #9801 (B #50935): relation by relation, only those of the migration owner
+-- (or of a role it belongs to): `ON ALL TABLES` fails as a whole on a table of
+-- a dedicated owner (human_effort*), which the executor must not get anyway.
+SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I.%I TO %I',
+              :'schema', c.relname, :'role')
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = :'schema' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+   AND pg_has_role(current_user, c.relowner, 'USAGE')
+ ORDER BY c.oid \gexec
+SELECT format('GRANT USAGE, SELECT, UPDATE ON SEQUENCE %I.%I TO %I',
+              :'schema', c.relname, :'role')
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = :'schema' AND c.relkind = 'S'
+   AND pg_has_role(current_user, c.relowner, 'USAGE')
+ ORDER BY c.oid \gexec
 -- #4975: keep INSERT for migration recording, but protect the parent of
 -- the cascading compatibility marker against deletion and modification.
 SELECT format('REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON %I.schema_migrations FROM %I', :'schema', :'role')
@@ -111,7 +122,10 @@ SELECT format('REVOKE ALL ON %I.%I FROM %I', :'schema', name, :'role')
   FROM unnest(ARRAY['human_effort','human_effort_aggregates','human_effort_state',
                     'human_effort_settings','human_effort_people',
                     'human_effort_responsibles']) name
- WHERE to_regclass(format('%I.%I', :'schema', name)) IS NOT NULL \gexec
+ WHERE to_regclass(format('%I.%I', :'schema', name)) IS NOT NULL
+   AND pg_has_role(current_user, (SELECT relowner FROM pg_class
+                                   WHERE oid = to_regclass(format('%I.%I', :'schema', name))),
+                   'USAGE') \gexec
 -- #326 r4: the key journal's order is the server's; no setval on its ids
 SELECT format('REVOKE UPDATE ON SEQUENCE %I.key_events_id_seq FROM %I', :'schema', :'role')
  WHERE to_regclass(format('%I.key_events_id_seq', :'schema')) IS NOT NULL \gexec

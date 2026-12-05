@@ -303,6 +303,8 @@ class HumanEffortBoundaryTest(PgTestCase):
         for sql in ("GRANT SELECT ON human_effort TO %s" % q(self.runtime),
                     "GRANT SELECT (person) ON human_effort TO %s" % q(self.runtime),
                     "GRANT SELECT ON human_effort_people TO PUBLIC",
+                    "GRANT INSERT ON human_effort TO PUBLIC",
+                    "GRANT UPDATE (collection_enabled) ON human_effort_settings TO PUBLIC",
                     "GRANT %s TO %s" % (q(self.owner), q(self.runtime)),
                     "GRANT %s TO %s" % (q(self.logins[ANNA]), q(self.runtime)),
                     "GRANT EXECUTE ON FUNCTION ameesh_human_effort_profile(text, text) TO %s"
@@ -357,6 +359,13 @@ class HumanEffortBoundaryTest(PgTestCase):
             (self.logins[BOB],)), [{"person": BOB}])
         self.assertEqual(self.db.query(
             "SELECT count(*) AS n FROM pg_roles WHERE rolname = 't_he_x'"), [{"n": 0}])
+
+    def test_unenroll_touches_only_an_enrolled_login(self):
+        for login in (self.runtime, self.owner, "t_he_nobody"):
+            with self.subTest(login=login):
+                self.assertNotEqual(self.script(unenroll=login).returncode, 0)
+        self.assertTrue(self.db.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = %s",
+                                      (self.runtime,))[0]["rolcanlogin"])
 
     def test_scram_verifier_is_what_postgres_stores(self):
         # Les connexions ci-dessus prouvent qu'il authentifie ; ici, sa forme.

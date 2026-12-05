@@ -345,7 +345,14 @@ $fn$$ddl$, s, cutoff);
 
     -- 4. Retirer un humain.
     IF unenroll IS NOT NULL THEN
-        EXECUTE format('DELETE FROM %I.human_effort_people WHERE login = $1', s) USING unenroll;
+        -- Seulement un login enrôlé : une faute de frappe (le rôle applicatif,
+        -- un autre compte) ne désactive jamais un rôle étranger.
+        EXECUTE format('DELETE FROM %I.human_effort_people WHERE login = $1 RETURNING login', s)
+           INTO previous USING unenroll;
+        IF previous IS NULL OR unenroll IN (o, g, r) THEN
+            RAISE EXCEPTION 'unenroll: % is not an enrolled human login', unenroll;
+        END IF;
+        previous := NULL;
         IF EXISTS (SELECT FROM pg_roles WHERE rolname = unenroll) THEN
             EXECUTE format('REVOKE %I FROM %I', g, unenroll);
             EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', unenroll);
