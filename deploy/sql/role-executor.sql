@@ -60,6 +60,7 @@ SELECT format('GRANT EXECUTE ON ROUTINE %I.%I(%s) TO %I',
  WHERE n.nspname = :'schema'
    AND p.proowner = current_user::regrole
    AND NOT p.prosecdef
+   AND p.proname <> 'ameesh_human_effort_switch'
    AND NOT EXISTS (SELECT 1 FROM pg_depend d
                     WHERE d.classid = 'pg_proc'::regclass
                       AND d.objid = p.oid
@@ -102,6 +103,15 @@ SELECT format('REVOKE INSERT, UPDATE, DELETE ON %I.review_catch_up FROM %I',
 SELECT format('REVOKE UPDATE, DELETE ON %I.decision_supersessions FROM %I',
               :'schema', :'role')
  WHERE to_regclass(format('%I.decision_supersessions', :'schema')) IS NOT NULL \gexec
+-- #9801: per-person human effort is private. The executor has no right on
+-- these tables (the bureau's role-human-effort.sql gives them to a dedicated
+-- owner; only SECURITY DEFINER functions, granted to the runtime role, touch
+-- them). Once that owner holds them, the GRANT above grants nothing on them.
+SELECT format('REVOKE ALL ON %I.%I FROM %I', :'schema', name, :'role')
+  FROM unnest(ARRAY['human_effort','human_effort_aggregates','human_effort_state',
+                    'human_effort_settings','human_effort_people',
+                    'human_effort_responsibles']) name
+ WHERE to_regclass(format('%I.%I', :'schema', name)) IS NOT NULL \gexec
 -- #326 r4: the key journal's order is the server's; no setval on its ids
 SELECT format('REVOKE UPDATE ON SEQUENCE %I.key_events_id_seq FROM %I', :'schema', :'role')
  WHERE to_regclass(format('%I.key_events_id_seq', :'schema')) IS NOT NULL \gexec
@@ -199,6 +209,23 @@ BEGIN
                     END IF;
                 END LOOP;
             END LOOP;
+            -- #9801: no parent lends any data right on the private effort tables.
+            FOR item IN SELECT c.oid, c.relname FROM pg_class c
+                         JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = s AND c.relname IN ('human_effort',
+                               'human_effort_aggregates','human_effort_state',
+                               'human_effort_settings','human_effort_people',
+                               'human_effort_responsibles') LOOP
+                FOREACH privilege IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'] LOOP
+                    IF has_table_privilege(parent.oid, item.oid, privilege)
+                       OR (privilege <> 'DELETE'
+                           AND has_any_column_privilege(parent.oid, item.oid, privilege)) THEN
+                        violations := violations || format('forbidden %s on %s through %s',
+                                                           privilege, item.relname,
+                                                           parent.rolname);
+                    END IF;
+                END LOOP;
+            END LOOP;
             -- #4995: an inherited parent must not lend a right to rewrite or
             -- erase the signed replacement log (INSERT stays the append path).
             FOR item IN SELECT c.oid, c.relname FROM pg_class c
@@ -274,6 +301,17 @@ BEGIN
             IF has_any_column_privilege(r, item.oid, 'UPDATE') THEN
                 violations := violations || format('forbidden UPDATE on a column of %s', item.relname);
             END IF;
+        ELSIF item.relname IN ('human_effort','human_effort_aggregates','human_effort_state',
+                               'human_effort_settings','human_effort_people',
+                               'human_effort_responsibles') THEN
+            -- #9801: private, no right at all (table or column).
+            FOREACH privilege IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'] LOOP
+                IF has_table_privilege(r, item.oid, privilege)
+                   OR (privilege <> 'DELETE'
+                       AND has_any_column_privilege(r, item.oid, privilege)) THEN
+                    violations := violations || format('forbidden %s on %s', privilege, item.relname);
+                END IF;
+            END LOOP;
         ELSIF item.relname IN ('project_modules','host_release_operations','host_release_fences','host_release_fence_receipts','review_catch_up','schema_non_additive_migrations','schema_migrations') THEN
             IF NOT has_table_privilege(r, item.oid, 'SELECT') THEN
                 violations := violations || format('missing SELECT on %s', item.relname);

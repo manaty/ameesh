@@ -22,15 +22,21 @@ mois) et effacé (`purge`). Contrat : docs/design/human-effort.md.
 from __future__ import annotations
 
 import argparse
+import base64
+import dataclasses
 import datetime as dt
+import hashlib
+import hmac
 import json
 import math
-import pwd
 import os
 import re
+import secrets
 import sys
-from typing import Callable, Iterable, Optional
+import urllib.parse
+from typing import Iterable, Optional
 
+from . import db as db_mod
 from . import storage
 from .storage.human_effort import RETENTION_MONTHS
 
@@ -135,7 +141,8 @@ def collect(db, *, host_enabled: bool = False, days: Optional[int] = None,
     précédant le premier jour donnent le contexte d'une séance commencée
     avant minuit.
 
-    Deux interrupteurs, éteints par défaut jusqu'à #9801, tous deux requis :
+    Rien sans la frontière du bureau (#9801, `installed`). Puis deux
+    interrupteurs, éteints par défaut, tous deux requis :
     celui de l'hôte (`host_enabled`, réglage `human_effort_collection` de la
     configuration déployée, hors de portée des identifiants de la base) et
     celui de la base (`human_effort_settings`). L'un éteint : rien n'est lu
@@ -143,7 +150,7 @@ def collect(db, *, host_enabled: bool = False, days: Optional[int] = None,
     if days is not None and days < 0:
         raise ValueError("collect: days >= 0")
     store = storage.of(db).human_effort
-    if not host_enabled or not store.collection_enabled():
+    if not host_enabled or not store.installed() or not store.collection_enabled():
         return {"enabled": False, "since_day": None, "written": 0,
                 "bounded": calendar is not None, "skipped": 0}
     read = store.traces(days=None if days is None else int(days), margin_s=GAP_S)
@@ -155,48 +162,47 @@ def collect(db, *, host_enabled: bool = False, days: Optional[int] = None,
 
 
 def purge(db) -> dict:
-    """Agrège sans le nom puis efface le détail plus vieux que la conservation."""
-    return storage.of(db).human_effort.purge()
-
-
-def _authorize(person: Optional[str], viewer: Optional[str],
-               responsible_of: Callable[[str], Optional[str]],
-               project: Optional[str]) -> tuple[str, Optional[str]]:
-    """La personne lit tout son profil (ou un projet) ; un autre humain ne le
-    lit que pour un `project` dont il est le responsable, restreint à ce
-    projet. Tout autre cas lève `Refused`, avant toute lecture : un refus ne
-    dit pas si la personne a des données."""
-    person, viewer = _person(person), _person(viewer)
-    if person is None or viewer is None:
-        raise Refused("profile: person and viewer must be human:<id>")
-    project = (project or "").strip() or None
-    if viewer != person:
-        if project is None:
-            raise Refused("profile: only the person, or the project's responsible"
-                          " for that project (--project)")
-        if _person(responsible_of(project)) != viewer:
-            raise Refused("profile: %s is not the responsible of project %s"
-                          % (viewer, project))
-    return person, project
+    """Agrège sans le nom puis efface le détail plus vieux que la conservation ;
+    rien tant que la frontière du bureau n'est pas posée (aucun détail ne peut
+    alors exister : la collecte passe par elle)."""
+    store = storage.of(db).human_effort
+    if not store.installed():
+        return {"deleted": 0, "cutoff": None, "installed": False}
+    return store.purge()
 
 
 def profile(cfg, db, *, person: Optional[str] = None,
             project: Optional[str] = None) -> dict:
     """Le profil d'effort d'UNE personne (par défaut, celle qui lit).
 
-    Qui lit n'est pas un argument : c'est le compte Unix du processus, et une
-    session d'agent est refusée ; le responsable d'un projet vient du canon.
-    Voir `_authorize` pour la règle."""
+    Qui lit n'est pas un argument (#9801) : c'est la base qui le sait, par la
+    connexion PERSONNELLE de l'humain (`human_effort_dsn`, rôle enrôlé par le
+    bureau, secret connu de lui seul). La personne lit tout son profil ; le
+    responsable d'un projet (recopié du canon par le bureau) lit ce projet
+    seulement et doit le nommer. Tout autre cas est refusé par la base avant
+    toute lecture. Une session d'agent est refusée ici avant même de se
+    connecter ; `db` (connexion du mesh) ne sert qu'à l'état de la collecte."""
     from . import decisions
 
     reason = decisions.agent_session_reason(cfg, db)
     if reason:
         raise Refused("profile: refused in an agent session (%s)" % reason)
-    viewer = unix_human()
-    person, project = _authorize(person or viewer, viewer, canon_responsible(cfg),
-                                 project)
-    store = storage.of(db).human_effort
-    read = store.detail(person=person, project=project)
+    if person is not None and _person(person) is None:
+        raise Refused("profile: person must be human:<id>")
+    project = (project or "").strip() or None
+    personal = personal_db(cfg)
+    try:
+        read = storage.of(personal).human_effort.profile(person=person, project=project)
+    except db_mod.DbError as exc:
+        if exc.sqlstate == INSUFFICIENT_PRIVILEGE:
+            raise Refused("profile: only the person, or the project's responsible for"
+                          " that project (--project); refused by the database") from None
+        if exc.sqlstate == UNDEFINED_FUNCTION:
+            raise Refused("profile: the SQL boundary (#9801) is not installed") from None
+        raise
+    finally:
+        personal.close()
+    person = read["person"]
     lots: dict[int, dict] = {}
     by_type: dict[str, dict] = {}
     total, unbounded = 0.0, 0
@@ -216,7 +222,7 @@ def profile(cfg, db, *, person: Optional[str] = None,
     return {
         "schema": SCHEMA,
         "person": person,
-        "project": project,
+        "project": read.get("project"),
         "total_minutes": round(total, 1),
         # par lot puis par type, dans l'ordre des identifiants : jamais un rang
         "lots": [dict(v, minutes=round(v["minutes"], 1)) for _, v in sorted(lots.items())],
@@ -227,33 +233,101 @@ def profile(cfg, db, *, person: Optional[str] = None,
                      "note": "" if not unbounded else
                      "durations not bounded by a calendar (#7029 absent)"},
         "sources": {"used": list(SOURCES), "missing": list(MISSING_SOURCES)},
-        # éteinte jusqu'au déploiement de la frontière SQL (#9801)
         "collection": {"enabled": bool(getattr(cfg, "human_effort_collection", False))
-                       and store.collection_enabled()},
+                       and storage.of(db).human_effort.installed()
+                       and storage.of(db).human_effort.collection_enabled()},
         "retention": {"months": RETENTION_MONTHS, "kept_since": read["cutoff"]},
     }
 
 
-# -- commande -----------------------------------------------------------------
-def unix_human() -> str:
-    """`human:<compte Unix>` d'après l'uid du processus (pas `$USER`)."""
-    return "human:%s" % pwd.getpwuid(os.getuid()).pw_name
+# -- identité personnelle en base (#9801) -------------------------------------
+INSUFFICIENT_PRIVILEGE = "42501"
+UNDEFINED_FUNCTION = "42883"
+#: itérations SCRAM-SHA-256 (défaut du serveur PostgreSQL)
+SCRAM_ITERATIONS = 4096
+_LOGIN_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 
 
-def canon_responsible(cfg) -> Callable[[str], Optional[str]]:
-    """Le responsable d'un projet : celui de sa fiche Application, dans le
-    premier canon qui la déclare ; None (refus) si aucune ou ambiguë."""
-    from . import canon as canon_mod
+def personal_db(cfg):
+    """La connexion personnelle de l'humain (`human_effort_dsn`), en lecture :
+    jamais le DSN du mesh, que tout agent détient."""
+    dsn = str(getattr(cfg, "human_effort_dsn", "") or "").strip()
+    if not dsn:
+        raise Refused("profile: no personal database login (human_effort_dsn /"
+                      " AMEESH_HUMAN_EFFORT_DSN); run `ameesh effort enroll`, then"
+                      " the bureau enrolls you")
+    if dsn == str(getattr(cfg, "dsn", "") or "").strip():
+        raise Refused("profile: human_effort_dsn must be your personal login, not"
+                      " the mesh DSN")
+    return db_mod.connect(dataclasses.replace(cfg, dsn=dsn, backend=""), writer=False)
 
-    canons = canon_mod.load_configured(cfg)
 
-    def responsible_of(project: str) -> Optional[str]:
-        for loaded in canons:
-            app = loaded.application(project)
-            if app is not None:
-                return loaded.resolve_human(app.responsible)
-        return None
-    return responsible_of
+def scram_verifier(password: str, *, salt: Optional[bytes] = None,
+                   iterations: int = SCRAM_ITERATIONS) -> str:
+    """Le vérificateur SCRAM-SHA-256 de `password` (RFC 5802/7677), sous la
+    forme que PostgreSQL stocke : il permet au serveur de vérifier le secret,
+    jamais de le retrouver ni de se connecter avec. `password` doit être
+    ASCII imprimable (SASLprep identité)."""
+    if not password or not all(33 <= ord(c) < 127 for c in password):
+        raise ValueError("scram_verifier: printable ASCII password required")
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+    b64 = lambda raw: base64.b64encode(raw).decode()  # noqa: E731
+    return "SCRAM-SHA-256$%d:%s$%s:%s" % (iterations, b64(salt), b64(stored_key),
+                                          b64(server_key))
+
+
+def enroll(cfg, db, *, login: str, person: str, passfile: str) -> dict:
+    """Prépare l'enrôlement de l'humain qui lance la commande : un secret tiré
+    ici, écrit dans SON passfile (0600, créé neuf), et seulement son
+    vérificateur SCRAM rendu, pour le bureau. Refusé dans une session
+    d'agent : l'authentification est un geste de l'humain."""
+    from . import decisions
+
+    reason = decisions.agent_session_reason(cfg, db)
+    if reason:
+        raise Refused("enroll: refused in an agent session (%s)" % reason)
+    if not _LOGIN_RE.match(login or "") or _person(person) is None:
+        raise ValueError("enroll: --login a-z0-9_ and --person human:<id>")
+    params = _conninfo(cfg.dsn)
+    host = str(params.get("host") or "localhost").split(",")[0]
+    port = str(params.get("port") or "5432").split(",")[0]
+    dbname = str(params.get("dbname") or login)
+    secret = secrets.token_hex(24)
+    path = os.path.expanduser(passfile)
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(":".join(_pgpass_field(v) for v in (host, port, dbname, login, secret))
+                  + "\n")
+    sslmode = params.get("sslmode")
+    dsn = "host=%s port=%s dbname=%s user=%s passfile=%s%s" % (
+        host, port, dbname, login, path, " sslmode=%s" % sslmode if sslmode else "")
+    return {"login": login, "person": person, "verifier": scram_verifier(secret),
+            "passfile": path, "dsn": dsn}
+
+
+def _pgpass_field(value: str) -> str:
+    return value.replace("\\", "\\\\").replace(":", "\\:")
+
+
+def _conninfo(dsn: str) -> dict:
+    """`host`, `port`, `dbname`, `sslmode` d'un DSN libpq (URI ou mots-clés),
+    sans pilote : seule la destination est recopiée, jamais un secret."""
+    dsn = (dsn or "").strip()
+    if dsn.startswith(("postgresql://", "postgres://")):
+        parts = urllib.parse.urlsplit(dsn)
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        return {"host": query.get("host") or parts.hostname,
+                "port": query.get("port") or (str(parts.port) if parts.port else None),
+                "dbname": query.get("dbname") or urllib.parse.unquote(parts.path.lstrip("/"))
+                or None,
+                "sslmode": query.get("sslmode")}
+    return {key: value.strip("'") for key, value in re.findall(
+        r"(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|\S+)", dsn)}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -273,6 +347,13 @@ def build_parser() -> argparse.ArgumentParser:
                      " collected day, the whole retention the first time)")
     sub.add_parser("purge", help="aggregate without the name, then erase, the"
                    " detail older than %d months" % RETENTION_MONTHS)
+    join = sub.add_parser("enroll", help="#9801: draw your personal database secret"
+                          " into your passfile and print only its SCRAM verifier,"
+                          " for the bureau (deploy/sql/role-human-effort.sql)")
+    join.add_argument("--login", required=True, help="your database login (a-z0-9_)")
+    join.add_argument("--person", required=True, help="human:<id>")
+    join.add_argument("--passfile", default="~/.config/ameesh/human-effort.pgpass",
+                      help="created new, mode 0600 (default: %(default)s)")
     return parser
 
 
@@ -289,7 +370,8 @@ def _render(out: dict) -> str:
             lot["lot"], lot["project"], lot["type"], lot["minutes"],
             lot["first_day"], lot["last_day"]))
     if not out["collection"]["enabled"]:
-        lines.append("note: per-person collection is off until #9801 (SQL boundary)")
+        lines.append("note: per-person collection is off (host setting or database"
+                     " switch, #9801)")
     if out["calendar"]["note"]:
         lines.append("note: %s" % out["calendar"]["note"])
     lines.append("sources: %s (not yet: %s)" % (", ".join(out["sources"]["used"]),
@@ -314,6 +396,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "purge":
             print(json.dumps(purge(db), sort_keys=True))
+            return 0
+        if args.command == "enroll":
+            try:
+                out = enroll(cfg, db, login=args.login, person=args.person,
+                             passfile=args.passfile)
+            except Refused as exc:
+                print("ameesh effort: %s" % exc, file=sys.stderr)
+                return 3
+            except FileExistsError:
+                print("ameesh effort: %s already exists (never overwritten)"
+                      % args.passfile, file=sys.stderr)
+                return 1
+            print("secret written to %s (0600); give the bureau ONLY this line:"
+                  % out["passfile"])
+            print("  -v login=%s -v person=%s -v verifier='%s'"
+                  % (out["login"], out["person"], out["verifier"]))
+            print("then set human_effort_dsn (AMEESH_HUMAN_EFFORT_DSN) to:")
+            print("  %s" % out["dsn"])
             return 0
         try:
             out = profile(cfg, db, person=args.person, project=args.project)

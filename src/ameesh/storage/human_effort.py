@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#9777 — effort humain déduit des traces : contrat de stockage (migration 0641)."""
+"""#9777 / #9801 — effort humain déduit des traces : contrat de stockage (0641, 0644)."""
 from __future__ import annotations
 
 import abc
@@ -12,7 +12,15 @@ RETENTION_MONTHS = 12
 class HumanEffort(abc.ABC):
     """Les tables `human_effort` (détail par personne) et
     `human_effort_aggregates` (sans le nom). L'heure est celle de la base :
-    deux hôtes dont les horloges diffèrent purgent les mêmes lignes."""
+    deux hôtes dont les horloges diffèrent purgent les mêmes lignes. Tout
+    passe par les fonctions SECURITY DEFINER du bureau (#9801) : la
+    conservation (`RETENTION_MONTHS`) y est écrite en dur, à l'identique."""
+
+    @abc.abstractmethod
+    def installed(self) -> bool:
+        """La frontière du bureau (deploy/sql/role-human-effort.sql) est
+        posée : ses fonctions existent. Sans elle, rien n'est collecté, purgé
+        ni lu (#9801)."""
 
     @abc.abstractmethod
     def collection_enabled(self) -> bool:
@@ -52,12 +60,18 @@ class HumanEffort(abc.ABC):
         l'efface, en une instruction. Rend `deleted` et `cutoff`."""
 
     @abc.abstractmethod
-    def detail(self, *, person: str, project: Optional[str] = None) -> dict:
-        """Le détail conservé d'UNE personne (d'un projet si `project`) :
-        `cutoff` et `rows` (`lot`, `day`, `project`, `team`, `lot_type`,
-        `minutes`, `traces`, `bounded`). Une ligne plus ancienne que la
-        conservation n'est jamais rendue, même si la purge a pris du retard.
-        Aucune opération ne rend plusieurs personnes."""
+    def profile(self, *, person: Optional[str] = None,
+                project: Optional[str] = None) -> dict:
+        """Le détail conservé d'UNE personne (d'un projet si `project`), lu
+        par la base pour la connexion qui appelle (#9801) : qui lit est le
+        rôle de connexion enrôlé (`human_effort_people`), jamais un argument.
+        `person` vide : soi-même. Une autre personne : seulement pour un
+        `project` dont l'appelant est le responsable. Tout autre cas lève une
+        `DbError` d'état `42501` avant toute lecture. Rend `person`,
+        `project`, `viewer`, `cutoff` et `rows` (`lot`, `day`, `project`,
+        `team`, `lot_type`, `minutes`, `traces`, `bounded`). Une ligne plus
+        ancienne que la conservation n'est jamais rendue. Aucune opération
+        ne rend plusieurs personnes."""
 
     @abc.abstractmethod
     def aggregates(self) -> list[dict]:

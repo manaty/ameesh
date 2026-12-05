@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#9777 : effort humain déduit des traces, sur Postgres (migration 0641)."""
+"""#9777 / #9801 : effort humain déduit des traces, sur Postgres (0641, 0644).
+
+Les tables `human_effort*` ne se touchent que par les fonctions SECURITY
+DEFINER que pose le bureau (deploy/sql/role-human-effort.sql) : le rôle
+applicatif ne peut plus les lire ni les écrire directement. Seules les traces
+sources se lisent ici en SQL.
+"""
 from __future__ import annotations
 
 import json
 
-from ..human_effort import RETENTION_MONTHS, HumanEffort as Contract
-
-#: premier jour conservé, à l'heure de la base (UTC)
-_CUTOFF = ("((now() AT TIME ZONE 'UTC')::date - interval '%d months')::date"
-           % RETENTION_MONTHS)
-_LOCK = "SELECT pg_advisory_xact_lock(hashtext('ameesh-human-effort'))"
+from ..human_effort import HumanEffort as Contract
 
 
 class HumanEffort(Contract):
@@ -17,18 +18,20 @@ class HumanEffort(Contract):
     def __init__(self, db):
         self.db = db
 
+    def installed(self):
+        rows = self.db.query(
+            "SELECT to_regprocedure('ameesh_human_effort_replace(date,jsonb)') IS NOT NULL"
+            "       AND to_regprocedure('ameesh_human_effort_purge()') IS NOT NULL AS ok")
+        return bool(rows and rows[0]["ok"] in (True, "t", "true"))
+
     def collection_enabled(self):
-        rows = self.db.query("SELECT collection_enabled FROM human_effort_settings"
-                             " WHERE singleton")
-        return bool(rows and rows[0]["collection_enabled"] in (True, "t", "true"))
+        rows = self.db.query("SELECT ameesh_human_effort_enabled() AS enabled")
+        return bool(rows and rows[0]["enabled"] in (True, "t", "true"))
 
     def traces(self, *, days, margin_s):
-        today = "(now() AT TIME ZONE 'UTC')::date"
         bounds = self.db.query(
-            "SELECT greatest(coalesce(" + today + " - %s::int,"
-            "                         (SELECT collected_through - 1 FROM human_effort_state),"
-            "                         " + _CUTOFF + "), " + _CUTOFF + ")::text AS since_day,"
-            "       " + _CUTOFF + "::text AS cutoff",
+            "SELECT since_day::text AS since_day, cutoff::text AS cutoff"
+            "  FROM ameesh_human_effort_resume(%s::integer)",
             (None if days is None else int(days),))[0]
         rows = self.db.query(
             """
@@ -80,74 +83,27 @@ class HumanEffort(Contract):
              "traces": int(r["traces"]), "bounded": bool(r.get("bounded"))}
             for r in rows])
         with self.db.transaction() as tx:
-            tx.query(_LOCK)
-            tx.execute("DELETE FROM human_effort WHERE day >= %s::date", (since_day,))
-            written = tx.query(
-                """
-                INSERT INTO human_effort (person, work_item_id, day, project, team,
-                                          lot_type, minutes, traces, bounded)
-                SELECT r.person, r.lot, r.day, r.project, r.team, r.lot_type,
-                       round(r.minutes::numeric, 1), r.traces, r.bounded
-                  FROM jsonb_to_recordset(%s::jsonb) AS r(
-                       person text, lot bigint, day date, project text, team text,
-                       lot_type text, minutes float8, traces int, bounded boolean)
-                 WHERE r.day >= %s::date AND r.day >= """ + _CUTOFF + """
-                RETURNING 1
-                """, (payload, since_day))
-            # Le curseur n'avance que si la fenêtre recalculée part au plus
-            # tard de son point de reprise : une fenêtre explicite plus courte
-            # (`collect --days N`) ne saute jamais des jours non collectés.
-            tx.execute(
-                "INSERT INTO human_effort_state (singleton, collected_through)"
-                " SELECT true, (now() AT TIME ZONE 'UTC')::date"
-                "  WHERE %s::date <= greatest(coalesce("
-                "        (SELECT collected_through - 1 FROM human_effort_state),"
-                "        " + _CUTOFF + "), " + _CUTOFF + ")"
-                " ON CONFLICT (singleton) DO UPDATE"
-                " SET collected_through = excluded.collected_through", (since_day,))
-        return len(written)
+            written = tx.query("SELECT ameesh_human_effort_replace(%s::date, %s::jsonb) AS n",
+                               (since_day, payload))
+        return int(written[0]["n"])
 
     def purge(self):
         with self.db.transaction() as tx:
-            # Le verrou sérialise avec `replace` ; `now()` est fixe dans la
-            # transaction : le compte et l'effacement voient la même borne.
-            tx.query(_LOCK)
-            head = tx.query("SELECT count(*) AS n, " + _CUTOFF + "::text AS cutoff"
-                            "  FROM human_effort WHERE day < " + _CUTOFF)[0]
-            if int(head["n"]):
-                # Une seule instruction : le détail effacé est exactement
-                # celui versé dans l'agrégat (aucune fenêtre entre les deux).
-                tx.execute(
-                    """
-                    WITH gone AS (
-                        DELETE FROM human_effort WHERE day < """ + _CUTOFF + """
-                        RETURNING team, lot_type,
-                                  date_trunc('month', day)::date AS month, minutes
-                    )
-                    INSERT INTO human_effort_aggregates AS a
-                           (team, lot_type, month, minutes, entries)
-                    SELECT team, lot_type, month, sum(minutes), count(*)
-                      FROM gone GROUP BY team, lot_type, month
-                    ON CONFLICT (team, lot_type, month) DO UPDATE
-                       SET minutes = a.minutes + excluded.minutes,
-                           entries = a.entries + excluded.entries
-                    """)
-        return {"deleted": int(head["n"]), "cutoff": head["cutoff"]}
+            head = tx.query("SELECT deleted, cutoff::text AS cutoff"
+                            "  FROM ameesh_human_effort_purge()")[0]
+        return {"deleted": int(head["deleted"]), "cutoff": head["cutoff"]}
 
-    def detail(self, *, person, project=None):
+    def profile(self, *, person=None, project=None):
         rows = self.db.query(
-            "SELECT work_item_id AS lot, day::text AS day, project, team, lot_type,"
-            "       minutes::float8 AS minutes, traces, bounded"
-            "  FROM human_effort"
-            " WHERE person = %s AND (%s::text IS NULL OR project = %s)"
-            "   AND day >= " + _CUTOFF +
-            " ORDER BY day, work_item_id", (person, project, project))
-        cutoff = self.db.query("SELECT " + _CUTOFF + "::text AS cutoff")[0]["cutoff"]
-        return {"cutoff": cutoff,
-                "rows": [dict(r, lot=int(r["lot"]), traces=int(r["traces"]))
-                         for r in rows]}
+            "SELECT ameesh_human_effort_profile(%s::text, %s::text)::text AS profile",
+            (person, project))
+        read = json.loads(rows[0]["profile"])
+        read["rows"] = [dict(r, lot=int(r["lot"]), traces=int(r["traces"]),
+                             minutes=float(r["minutes"]))
+                        for r in read.get("rows") or []]
+        return read
 
     def aggregates(self):
         return [dict(r, entries=int(r["entries"])) for r in self.db.query(
             "SELECT team, lot_type, month::text AS month, minutes::float8 AS minutes,"
-            "       entries FROM human_effort_aggregates ORDER BY month, team, lot_type")]
+            "       entries FROM ameesh_human_effort_aggregates()")]
