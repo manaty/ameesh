@@ -1021,7 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
         print("attestation non ecrite (%s) : %s" % (chemin, exc), file=sys.stderr)
         return CODE_ECHEC
     try:
-        enregistrer_attestation(attestation_partagee(attestation))
+        evenement_id = enregistrer_attestation(attestation_partagee(attestation))
     except Exception as exc:  # noqa: BLE001 — la preuve locale reste ecrite
         # le fichier local est la preuve de ce lancement ; sans l'evenement
         # partage, un autre hote ne peut pas la lire (#3981). Relancer le meme
@@ -1029,6 +1029,16 @@ def main(argv: list[str] | None = None) -> int:
         print("attestation non partagee (journal du mesh) : %s" % exc,
               file=sys.stderr)
         return CODE_ECHEC
+    #: #9845 : le fichier local nomme l'evenement partage qu'il est. Sans ce
+    #: lien, a date egale, la vue d'activation garde la preuve locale (jamais
+    #: effacee par une relecture) plutot que de supposer l'identite.
+    if isinstance(evenement_id, int):
+        attestation["evenement_id"] = evenement_id
+        try:
+            ecrire_attestation(chemin, attestation)
+        except OSError as exc:
+            print("identifiant d'evenement non reporte dans %s : %s"
+                  % (chemin, exc), file=sys.stderr)
     if args.json:
         print(json.dumps(attestation, ensure_ascii=False))
     else:

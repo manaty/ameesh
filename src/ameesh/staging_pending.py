@@ -167,19 +167,23 @@ def _newer(current, at: float, event_id) -> bool:
     """Whether an attestation dated `at` (shared event `event_id`, None for a
     local file) supersedes the host's `current` entry.
 
-    The later date wins; on an equal date (dates are rounded to the second),
-    a shared attestation beats a local file and the greater event id wins,
-    whatever the reading order (#9845 B of cx1 and dev5: the re-read overlay
-    must see the same attestation as the alert, which takes the greatest id).
+    The later date wins; on an equal date (dates are rounded to the second)
+    the greater event id wins, whatever the reading order (the re-read
+    overlay must see the same attestation as the alert).  A local file
+    carries an id only when it names the shared event it is (`evenement_id`,
+    written back by `actif.py`).  A local file without that proof keeps the
+    tie against any shared event: the two may be different runs of the same
+    second, and an unproven local attestation is never cleared by a re-read
+    (#9845 B of cx1 and dev5 on f1616d717).
     """
     if current is None or at > current["at"]:
         return True
     if at < current["at"]:
         return False
-    if event_id is None:
-        return current.get("event_id") is None
     previous = current.get("event_id")
-    return previous is None or event_id >= previous
+    if event_id is None:
+        return True
+    return previous is not None and event_id >= previous
 
 
 def _stamp(data, fallback: float) -> float:
@@ -213,8 +217,11 @@ def active_hosts(db=None) -> dict[str, dict]:
     for path in sorted(folder.glob("actif-*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            claim = data.get("evenement_id") if isinstance(data, dict) else None
             _merge_attestation(out, data, _stamp(data, path.stat().st_mtime),
-                               str(path))
+                               str(path),
+                               claim if isinstance(claim, int)
+                               and not isinstance(claim, bool) else None)
         except (OSError, ValueError, TypeError, AttributeError):
             continue
     for item in rc.stored_attestations(db, with_ids=True):

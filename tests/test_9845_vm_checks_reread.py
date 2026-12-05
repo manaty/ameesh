@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#9845: re-read the root VM controls after a declared root gesture."""
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -208,14 +209,47 @@ class ActivationTest(unittest.TestCase):
                 [reread('ameesh-agents-1', 'ok', debut_id=6)])
             self.assertEqual(found[0]['lots'], ['#9777'])
 
-    def test_a_date_egale_l_attestation_partagee_remplace_le_fichier_local(self):
-        out = {}
+    def test_a_date_egale_seul_le_fichier_qui_nomme_l_evenement_le_cede(self):
+        # #9845 B (cx1, dev5 on f1616d717): a local file proves its identity
+        # with the shared event only through `evenement_id`.
         data = {'sha': SHA, 'hotes': {'h': {'actif': SHA}}, 'reportes': {}}
-        staging_pending._merge_attestation(out, data, 10.0, 'fichier')
-        staging_pending._merge_attestation(out, data, 10.0, 'events', 3)
-        self.assertEqual(out['h']['event_id'], 3)
-        staging_pending._merge_attestation(out, data, 10.0, 'fichier')
-        self.assertEqual(out['h']['event_id'], 3)
+        for order in (('fichier', 'events'), ('events', 'fichier')):
+            out = {}
+            for source in order:
+                if source == 'fichier':
+                    staging_pending._merge_attestation(out, data, 10.0, 'fichier')
+                else:
+                    staging_pending._merge_attestation(out, data, 10.0, 'events', 3)
+            self.assertNotIn('event_id', out['h'], order)
+            out = {}
+            for source in order:
+                staging_pending._merge_attestation(out, data, 10.0, source, 3)
+            self.assertEqual(out['h']['event_id'], 3, order)
+
+    def test_fichier_local_non_partage_de_meme_seconde_garde_le_retard(self):
+        # cx1's case: A shared id 10 at 13:00:00, ok read started at 11, then
+        # B (stale, same commit and second) written only locally.
+        ctrl = controles(**{'ameesh-agents-1': stale(['#9777'])})
+        data = {'sha': SHA, 'date': '2026-12-05T13:00:00Z',
+                'hotes': {'ameesh-agents-1': {'actif': SHA}},
+                'reportes': {}, 'controles_vm': ctrl}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ('actif-%s.json' % SHA[:12])).write_text(json.dumps(data))
+            with mock.patch('ameesh.release_cutoff.attestation_path',
+                            return_value=str(Path(tmp) / 'actif-x.json')), \
+                    mock.patch('ameesh.release_cutoff.stored_attestations',
+                               return_value=[(10, data)]), \
+                    mock.patch.object(vm_checks_reread, 'stored', return_value=[
+                        reread('ameesh-agents-1', 'ok', debut_id=11)]):
+                hosts = staging_pending.active_hosts(db=object())
+                self.assertNotIn('event_id', hosts['ameesh-agents-1'])
+                self.assertEqual(activation.root_copy_exclusions(hosts)[0], {9777})
+                # the same file naming event 10 is that event: the read applies
+                (Path(tmp) / ('actif-%s.json' % SHA[:12])).write_text(
+                    json.dumps(dict(data, evenement_id=10)))
+                hosts = staging_pending.active_hosts(db=object())
+                self.assertEqual(hosts['ameesh-agents-1']['event_id'], 10)
+                self.assertEqual(activation.root_copy_exclusions(hosts)[0], set())
 
     def test_historique_illisible_garde_l_attestation(self):
         hosts = self.hosts()
