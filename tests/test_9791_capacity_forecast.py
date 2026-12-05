@@ -237,6 +237,26 @@ class MilestoneForecastTest(unittest.TestCase):
         self.assertEqual(out["portfolio"]["p80"]["end_ts"], NOW + 14400)
         self.assertEqual(out["portfolio"]["milestones"], ["phase-1", "phase-2"])
 
+    def test_published_v2_table_is_read_like_v1(self):
+        # #9774: `estimates.publish` writes the v2 table, which keeps the v1
+        # `groups`; the forecast must date on it, not report it missing.
+        from ameesh import estimates
+        self.assertEqual(plan.REFERENCE_SCHEMAS, estimates.REFERENCE_SCHEMAS)
+        reference = dict(REFERENCE, schema=estimates.REFERENCE_SCHEMA_V2,
+                         engine={"private_groups_omitted": 0})
+        rows = [lot(1, type="evolution", change_size="m", package_id="epic-1",
+                    executor_host="worker", executor_harness="deepseek")]
+        out = plan.forecast(snapshot(rows, reference=reference,
+                                     packages=PACKAGES, project="acme",
+                                     members={"alice": ALICE}))
+        milestones = {row["id"]: row for row in out["milestones"]}
+        self.assertTrue(out["reference"]["published"])
+        self.assertNotIn("reference-missing",
+                         {warning["code"] for warning in out["warnings"]})
+        self.assertEqual(milestones["phase-1"]["basis"], "reference")
+        self.assertEqual(milestones["phase-1"]["p50"]["end_ts"], NOW + 3600)
+        self.assertEqual(milestones["phase-1"]["p80"]["end_ts"], NOW + 7200)
+
     def test_missing_reference_is_said_plainly(self):
         rows = [lot(1, package_id="phase-1")]
         out = plan.forecast(snapshot(rows, packages=PACKAGES,

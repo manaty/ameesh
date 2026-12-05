@@ -315,7 +315,10 @@ effort, delay, stages, cost and profile for the command and the table.
 Privacy (#7034 §8): the table is read by the whole team, so no
 `human:<id>` group is published; they are counted in
 `private_groups_omitted`, and the person's lots stay in the groups without a
-profile.
+profile. `publish` reads the corpus without `seen_by`, so human profiles are
+already hidden upstream and a published table counts 0 here: the field is the
+guard of `build_reference_v2` for a corpus that would carry them, not a count
+of the people hidden.
 
 `work add` and `work show` print `reference v2:` (effort and delay p50/p80,
 group, sample count) from `estimates.proposal_v2`, read along the ladder
