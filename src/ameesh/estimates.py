@@ -857,7 +857,8 @@ def publish(db, *, actor: str = "", now: float | None = None,
 
     # #9776 : une seule lecture, assez longue pour rejouer le mois écoulé ;
     # la table garde les `HISTORY_LIMIT` lots les plus récents (les premiers)
-    every, observed = estimate_replay.read(db)
+    every, observed, complete = estimate_replay.read(
+        db, now=time.time() if now is None else now)
     rows = every[:HISTORY_LIMIT]
     # sans `seen_by` : aucun profil humain n'est lisible (#7034 §8), ces lots
     # nourrissent les groupes sans profil
@@ -868,7 +869,7 @@ def publish(db, *, actor: str = "", now: float | None = None,
             "name": " ".join(str(mesh_name or "").split()) or None}
     body = build_reference_v2(rows, agents, observations, mesh=mesh, now=now,
                               replay_cases=replay_cases,
-                              replay_complete=len(every) < estimate_replay.READ_LIMIT)
+                              replay_complete=complete)
     previous = current_reference(db)
     if previous is not None and _content(previous["body"]) == _content(body):
         return dict(previous, unchanged=True)

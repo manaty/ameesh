@@ -131,6 +131,29 @@ class ReplayTest(unittest.TestCase):
                                          complete=False)
         self.assertEqual(partial["short_history"], 1)
         self.assertIn("shorter history", estimate_replay.format_report(partial))
+        self.assertIsNone(partial["criterion"]["met"])
+
+    def test_lecture_tronquee_critere_non_mesurable(self):
+        # revue #51001 : des cas lus qui n'atteignent pas le début de la
+        # fenêtre ne déclarent jamais le critère atteint
+        old = [_case(i, delivered=NOW - 60 * DAY + i * DAY, elapsed=60.0)
+               for i in range(1, 11)]
+        recent = [_case(20 + i, delivered=NOW - (10 - i) * DAY, elapsed=60.0,
+                        hand=240.0) for i in range(5)]
+        full = estimate_replay.replay(old + recent, now=NOW, history=5)
+        self.assertTrue(full["criterion"]["met"])
+        self.assertFalse(full["window_truncated"])
+        cut = estimate_replay.replay((old + recent)[-6:], now=NOW, history=5,
+                                     complete=False)
+        self.assertEqual((cut["window_truncated"], cut["short_history"]), (False, 4))
+        self.assertIsNone(cut["criterion"]["met"])
+        self.assertTrue(any("truncated" in gap for gap in cut["criterion"]["gaps"]))
+        # sans lot antérieur à la fenêtre parmi les cas lus
+        edge = estimate_replay.replay(recent, now=NOW, history=5, complete=False)
+        self.assertTrue(edge["window_truncated"])
+        self.assertIn("window not read in full", estimate_replay.format_report(edge))
+        reach = estimate_replay.coverage(old + recent, now=NOW, history=5)
+        self.assertEqual(reach, {"reaches_before": True, "short_history": 0})
 
     def test_moteur_borne_par_la_livraison(self):
         from ameesh import estimation_engine as engine
@@ -237,6 +260,16 @@ class ReplayPgTest(PgTestCase):
         self.assertEqual(body["engine"]["replay"]["metrics"], rep["metrics"])
         self.assertTrue(estimates.publish(self.db, actor="auditeur",
                                           mesh_name="manaty")["unchanged"])
+
+        # revue #51001 : une première lecture trop courte double jusqu'à
+        # couvrir la fenêtre ; rien n'est perdu en silence
+        now = float(self.db.query(
+            "SELECT extract(epoch from now())::float8 AS at_epoch")[0]["at_epoch"])
+        rows, _obs, complete = estimate_replay.read(self.db, now=now, limit=2)
+        self.assertEqual((len(rows), complete), (7, True))
+        small = estimate_replay.report(self.db, now=now, limit=2)
+        self.assertEqual(small["metrics"], rep["metrics"])
+        self.assertFalse(small["window_truncated"])
 
 
 if __name__ == "__main__":

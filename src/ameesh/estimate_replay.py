@@ -61,7 +61,8 @@ FLOOR_MINUTES = 1.0
 #: celui de `work estimate` et de la table publiée)
 HISTORY = 1000
 
-#: les lots lus pour le rejeu : la fenêtre et, avant chacun, son corpus
+#: la première lecture du rejeu ; doublée tant qu'elle ne couvre pas la
+#: fenêtre et, avant chacun de ses lots, son corpus (`read`)
 READ_LIMIT = 4 * HISTORY
 
 #: les grandeurs rejouées ; `elapsed` est la grandeur des estimations à la main
@@ -143,6 +144,34 @@ def _summary(entries: list) -> dict:
             "over": sum(1 for e in estimated if e["p50"] > e["actual"])}
 
 
+def _delivered(cases_) -> list:
+    """Les cas livrés, du plus ancien au plus récent."""
+    items = [c for c in cases_ if c["observation"].get("delivered_ts") is not None]
+    items.sort(key=lambda c: (float(c["observation"]["delivered_ts"]),
+                              str(c["observation"].get("lot"))))
+    return items
+
+
+def coverage(cases_, *, now, window_days: int = WINDOW_DAYS,
+             history: int = HISTORY) -> dict:
+    """Ce que des cas lus en partie (les plus récents) couvrent du rejeu :
+    `reaches_before` dit qu'un lot lu est livré avant la fenêtre (elle est
+    donc lue en entier) ; `short_history` compte les lots de la fenêtre dont
+    le corpus remonterait au-delà des cas lus (revue #51001)."""
+    start = float(now) - float(window_days) * _DAY
+    stamps = [float(c["observation"]["delivered_ts"]) for c in _delivered(cases_)]
+    short = 0
+    for c in cases_:
+        delivered = c["observation"].get("delivered_ts")
+        if delivered is None or not start <= float(delivered) <= float(now):
+            continue
+        if c["created_ts"] is not None and bisect.bisect_left(
+                stamps, c["created_ts"]) < history:
+            short += 1
+    return {"reaches_before": bool(stamps) and stamps[0] < start,
+            "short_history": short}
+
+
 def replay(cases_, *, now, window_days: int = WINDOW_DAYS,
            min_samples: int = engine.MIN_SAMPLES, history: int = HISTORY,
            complete: bool = True) -> dict:
@@ -152,12 +181,12 @@ def replay(cases_, *, now, window_days: int = WINDOW_DAYS,
     avant elle (le corpus de `work estimate`), jamais sur lui-même ni sur un
     lot livré après sa demande. `complete` dit si les cas couvrent tout
     l'historique livré ; sinon, un lot dont le corpus aurait dû remonter
-    au-delà des cas lus est compté dans `short_history`."""
+    au-delà des cas lus est compté dans `short_history`, une fenêtre que les
+    cas lus ne couvrent pas est dite `window_truncated`, et le critère n'est
+    pas mesurable (revue #51001 : jamais atteint sur un échantillon tronqué)."""
     now = float(now)
     start = now - float(window_days) * _DAY
-    items = [c for c in cases_ if c["observation"].get("delivered_ts") is not None]
-    items.sort(key=lambda c: (float(c["observation"]["delivered_ts"]),
-                              str(c["observation"].get("lot"))))
+    items = _delivered(cases_)
     stamps = [float(c["observation"]["delivered_ts"]) for c in items]
     targets = [c for c in items if start <= float(c["observation"]["delivered_ts"]) <= now]
     # un seul modèle par grandeur ; chaque estimation borne ses groupes à la
@@ -168,15 +197,16 @@ def replay(cases_, *, now, window_days: int = WINDOW_DAYS,
 
     per_metric = {name: [] for name in METRICS}
     paired = []
-    no_creation = short_history = 0
+    no_creation = 0
+    reach = coverage(items, now=now, window_days=window_days, history=history)
+    short_history = 0 if complete else reach["short_history"]
+    window_truncated = not complete and not reach["reaches_before"]
     for item in targets:
         created = item["created_ts"]
         if created is None:
             no_creation += 1
             continue
         cut = bisect.bisect_left(stamps, created)
-        if cut < history and not complete:
-            short_history += 1
         window = {"delivered_since": stamps[cut - history] if cut > history else None,
                   "delivered_before": created}
         obs = item["observation"]
@@ -217,15 +247,17 @@ def replay(cases_, *, now, window_days: int = WINDOW_DAYS,
             "min_samples": int(min_samples), "blind_cutoff": "created",
             "history": int(history), "lots": len(targets),
             "no_creation": no_creation, "short_history": short_history,
+            "window_truncated": window_truncated,
             "metrics": metrics, "hand": hand,
-            "criterion": criterion(metrics, hand)}
+            "criterion": criterion(metrics, hand,
+                                   truncated=bool(short_history or window_truncated))}
 
 
-def criterion(metrics: dict, hand: dict) -> dict:
+def criterion(metrics: dict, hand: dict, *, truncated: bool = False) -> dict:
     """§10, critère 3, rendu tel quel : couverture ≥ `COVERAGE_TARGET` en
     effort et en délai, erreur médiane du moteur meilleure que celle des
-    estimations à la main. `None` = non mesurable (aucun lot) ; chaque écart
-    est écrit dans `gaps`."""
+    estimations à la main. `None` = non mesurable (aucun lot, ou des cas lus
+    `truncated`) ; chaque écart est écrit dans `gaps`."""
     gaps = []
     coverage_ok = True
     for name in CRITERION_METRICS:
@@ -244,7 +276,10 @@ def criterion(metrics: dict, hand: dict) -> dict:
     elif not error_ok:
         gaps.append("median error ×%.2f (engine) not better than ×%.2f (hand)"
                     % (hand["engine_median_error"], hand["hand_median_error"]))
-    met = (None if coverage_ok is None or error_ok is None
+    if truncated:
+        gaps.append("delivered lots read truncated: the window or a lot's history "
+                    "is incomplete (criterion not measurable)")
+    met = (None if truncated or coverage_ok is None or error_ok is None
            else bool(coverage_ok and error_ok))
     return {"coverage_target": COVERAGE_TARGET, "coverage_ok": coverage_ok,
             "error_ok": error_ok, "met": met, "gaps": gaps}
@@ -260,22 +295,37 @@ def cases(rows, observations) -> list[dict]:
     return [case(obs, row) for obs, row in zip(observations, rows)]
 
 
-def read(db, *, limit: int = READ_LIMIT) -> tuple:
-    """`(lignes, observations)` : les `limit` derniers lots livrés du
+def read(db, *, now: float, limit: int = READ_LIMIT,
+         window_days: int = WINDOW_DAYS, history: int = HISTORY) -> tuple:
+    """`(lignes, observations, complete)` : les derniers lots livrés du
     maillage (`estimate_history`) et leurs observations
     (`work_estimate.observations`, sans requérant : aucun profil humain
-    lisible, #7034 §8). Lecture seule."""
+    lisible, #7034 §8). Lecture seule.
+
+    Revue #51001 : la lecture commence à `limit` lots et double tant qu'elle
+    ne couvre ni tout l'historique livré (`complete`) ni la fenêtre et le
+    corpus de chacun de ses lots (`coverage`) ; aucun lot de la fenêtre n'est
+    perdu en silence."""
     from . import storage, work_estimate
 
-    rows = storage.of(db).work.estimate_history(app=None, limit=int(limit))
-    return rows, work_estimate.observations(db, limit=int(limit), rows=rows)
+    limit = max(1, int(limit))
+    while True:
+        rows = storage.of(db).work.estimate_history(app=None, limit=limit)
+        observations = work_estimate.observations(db, limit=limit, rows=rows)
+        complete = len(rows) < limit
+        if complete:
+            return rows, observations, True
+        reach = coverage(cases(rows, observations), now=now,
+                         window_days=window_days, history=history)
+        if reach["reaches_before"] and not reach["short_history"]:
+            return rows, observations, False
+        limit *= 2
 
 
 def report(db, *, now: float, limit: int = READ_LIMIT) -> dict:
     """Le rapport sur le corpus du moment : à jour à chaque lot livré."""
-    rows, observations = read(db, limit=limit)
-    return replay(cases(rows, observations), now=now,
-                  complete=len(rows) < int(limit))
+    rows, observations, complete = read(db, now=now, limit=limit)
+    return replay(cases(rows, observations), now=now, complete=complete)
 
 
 def _pct(value) -> str:
@@ -315,6 +365,8 @@ def format_report(rep: dict) -> str:
                                      _verdict(crit["error_ok"]), _verdict(crit["met"])))
     for gap in crit["gaps"]:
         out.append("  gap: %s" % gap)
+    if rep.get("window_truncated"):
+        out.append("  window not read in full (older lots of the window not read)")
     if rep.get("short_history"):
         out.append("  %d lot(s) replayed on a shorter history than the engine's "
                    "(older lots not read)" % rep["short_history"])
