@@ -3272,6 +3272,23 @@ class WorkItems(interface.WorkItems):
             f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
             " ORDER BY id LIMIT %%s" % item_columns(self.db), (int(limit),))
 
+    def open_for_ci(self) -> list[dict]:
+        """#9819 : les lots ouverts que le veilleur CI lit — identité, titre,
+        branche, cible, tête, assigné, références, sans le corps ni les
+        colonnes de vue — sans limite.
+
+        Le relevé les lit à chaque passage. Une page bornée (500) faisait
+        accepter un gel au-delà par la garde du gel, puis perdait son run,
+        son compagnon et le courrier de fin de CI. Le doute de la page ne
+        doit pas exister : la lecture est légère et porte tous les lots."""
+        return self.db.query(
+            "SELECT id, app, title, branch, branch_target, branch_head, assignee,"
+            "       issue_ref, pr_ref"
+            "  FROM work_items"
+            " WHERE (branch IS NOT NULL OR assignee IS NOT NULL)"
+            f"   AND state NOT IN ('{lifecycle.DELIVERY_RECORDED}', '{lifecycle.PROMOTED}', '{lifecycle.CLOSED}')"
+            " ORDER BY id")
+
     def open_for(self, assignee) -> list[dict]:
         """Les lots ouverts (ni fusionnés, ni promus, ni fermés) d'un assigné."""
         return self.db.query(

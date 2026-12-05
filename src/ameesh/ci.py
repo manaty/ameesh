@@ -1259,12 +1259,93 @@ class Watcher:
             return None
 
     def repos(self) -> list[str]:
+        """Les dépôts du relevé : `github.projects`, plus les compagnons
+        déclarés hors paquet (`radar.projects.<p>.packets = false`, #9819)."""
         settings = self.settings()
         if settings is None:
             return []  # déjà journalisé par la projection des issues
         if not settings.projects or not role_run.host_authorized(self.cfg, settings.host):
             return []
-        return sorted(set(settings.projects.values()))
+        repos = set(settings.projects.values())
+        # #9819 : un dépôt compagnon déclaré hors paquet (`radar.projects.<p>`
+        # avec `packets = false`, manaty-its d'un lot nexlink) n'est pas dans
+        # `github.projects` ; il se suit pourtant comme les autres.
+        try:
+            from . import radar
+            for project in radar.settings_of(self.cfg).projects.values():
+                slug = str(getattr(project, "github", "") or "").strip()
+                if slug and not getattr(project, "packets", True):
+                    repos.add(slug)
+        except Exception as exc:  # noqa: BLE001 - réglages radar illisibles : les projets
+            self.log("CI: companion repositories unreadable (%s)"
+                     % " ".join(str(exc).split())[:200])
+        return sorted(repos)
+
+    def companion_repos(self, db) -> list[str]:
+        """Les dépôts compagnons que des lots ouverts gèlent (#9819).
+
+        Le relevé ne lisait que `github.projects` : une tête gelée dans
+        manaty/manaty-its (#9808, `land: off`, `packets: false`) n'avait ni
+        ligne `ci_runs` ni verdict, et l'auteur n'était jamais réveillé. Le
+        dépôt d'une tête est celui que la marque machine du gel nomme
+        (`ameesh-freeze-repo`, #6735), sinon l'issue ou la PR du lot ; il
+        n'est retenu que si c'est un **compagnon** du projet du lot
+        (`lot_class._is_companion_slug` : ni le dépôt du projet, ni un fork,
+        ni un clone de canon). Ses branches de base restent celles de
+        `bases_for_repo` (`bases`), comme pour tout dépôt.
+
+        Une lecture impossible du journal ne change pas le relevé des dépôts
+        déclarés : elle est journalisée et rend la liste vide. Un passage sans
+        base (banc de quota de #848) n'a pas de journal à lire : aucun
+        compagnon, et aucune erreur."""
+        from . import lot_class, plan_git, review_authors, work
+        if db is None:
+            return []
+        st = storage.of(db)
+        try:
+            lots = st.work.open_for_ci()
+            ids = [int(row["id"]) for row in lots]
+        except Exception as exc:  # noqa: BLE001 - cache du relevé, jamais fatal
+            self.log("CI: open lots unreadable for companion repositories (%s)"
+                     % " ".join(str(exc).split())[:200])
+            return []
+        if not ids:
+            return []
+        by_lot: dict[int, list] = {}
+        try:
+            for mark in st.progress.lot_milestones(ids):
+                by_lot.setdefault(int(mark.get("work_item_id") or 0), []).append(mark)
+        except Exception as exc:  # noqa: BLE001 - les issues restent des pistes
+            self.log("CI: milestones unreadable for companion repositories (%s)"
+                     % " ".join(str(exc).split())[:200])
+        out: list[str] = []
+        for item in lots:
+            named = review_authors.freeze_repository(
+                plan_git.latest_freeze(by_lot.get(int(item["id"]), [])))
+            candidates = [named]
+            try:
+                candidates.append(work.lot_repository(item, self.cfg))
+            except Exception:  # noqa: BLE001 - lot sans dépôt lisible : suivant
+                pass
+            pr_ref = str(item.get("pr_ref") or "").strip()
+            if "#" in pr_ref:
+                candidates.append(pr_ref.partition("#")[0])
+            for slug in candidates:
+                slug = str(slug or "").strip().lower()
+                if not slug or slug in out:
+                    continue
+                if lot_class._is_companion_slug(self.cfg, item, slug):
+                    out.append(slug)
+        return sorted(out)
+
+    def watched_repos(self, db) -> list[str]:
+        """Les dépôts d'un passage : ceux de la configuration et les compagnons
+        que des lots ouverts gèlent (#9819). Sans dépôt configuré, le relevé
+        s'arrête comme avant, sans lire le journal des lots."""
+        configured = self.repos()
+        if not configured:
+            return []
+        return sorted(set(configured) | set(self.companion_repos(db)))
 
     def bases(self, repo: str) -> tuple:
         """Les branches de base d'un dépôt (#1483, #1683) : `bases_for_repo`,
@@ -1433,7 +1514,7 @@ class Watcher:
         from . import plan_github
 
         try:
-            repos = self.repos()
+            repos = self.watched_repos(db)
             if not repos or self.dry_run:
                 return []
             # #5751 : un refus déjà reçu reste dû même en quota GitHub.
@@ -1524,7 +1605,7 @@ class Watcher:
             for r in self._listed(repo, status):
                 if workflow_of(r.get("path")) in followed:
                     live.setdefault(int(r["id"]), r)
-        lots = [r for r in st.work.open_for_sweep(500) if r.get("branch")]
+        lots = [r for r in st.work.open_for_ci() if r.get("branch")]
         out: list[dict] = []
         for run_id in sorted(live):
             out += self._follow(db, repo, live[run_id], lots, bases)

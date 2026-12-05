@@ -449,19 +449,67 @@ def _freeze_absent_marker(db: Db, item: dict, full: str, repo: str | None,
     return "ameesh-freeze-absent: " + " ".join(absent[:8])
 
 
-def _freeze_repo_marker(db: Db, item: dict, full: str, repo: str | None) -> str:
-    """La ligne machine du dépôt GitHub qui porte `full` (#6735), ou "".
+def _freeze_repo_slug(db: Db, item: dict, full: str,
+                      repo: str | None) -> str:
+    """Le dépôt GitHub qui porte `full` (#6735), ou "".
 
     Le premier dépôt connu qui porte le commit (même ordre que la marque
-    d'absence) ; une origine qui n'est pas un dépôt GitHub n'écrit rien."""
+    d'absence) ; une origine qui n'est pas un dépôt GitHub ne nomme rien."""
     from . import freeze_checks
-    from . import review_authors
     from . import review_designation_activation as activation
     for candidate in ([repo] if repo else []) + _head_repos(db, item):
         if candidate and freeze_checks.commit_in(candidate, full):
-            slug = activation._configured_origin(candidate)
-            return "%s %s" % (review_authors.FREEZE_REPO_MARK, slug) if slug else ""
+            return activation._configured_origin(candidate)
     return ""
+
+
+def _unwatched_repo_refusal(db: Db, item: dict, slug: str) -> str:
+    """Le refus nommé d'un gel dont la tête vit dans un dépôt que le veilleur
+    CI ne suivra pas (#9819).
+
+    Le veilleur suit les dépôts de `github.projects`, les compagnons déclarés
+    hors paquet (`radar.projects.<p>.packets = false`) et ceux que des lots
+    ouverts gèlent (marque `ameesh-freeze-repo`). Un gel dans un autre dépôt
+    (une fourche, un dépôt sans lien) ne produirait ni ligne `ci_runs` ni
+    courrier de fin de CI : l'auteur ne serait jamais réveillé. Le doute qui
+    n'a pas de dépôt de projet déclaré ne refuse pas (rien à comparer)."""
+    from . import lot_class, migrations, packet_guard, plan_github, radar
+    cfg = getattr(db, "cfg", None)
+    wanted = migrations.repo_key(slug)
+    app = str((item or {}).get("app") or "").strip()
+    if cfg is None or not wanted or not app:
+        return ""
+    try:
+        own = plan_github.settings_of(cfg).repo_for(app)
+    except Exception:  # noqa: BLE001 - réglages illisibles : pas de preuve
+        return ""
+    if not own:
+        return ""
+    own = migrations.repo_key(own)
+    if wanted == own:
+        return ""
+    try:
+        if packet_guard.outside_packets(wanted, cfg):
+            return ""  # un lot du canon n'a pas de CI
+        if lot_class._is_companion_slug(cfg, item, wanted):
+            return ""
+        declared = {str(url or "").strip().lower()
+                    for url in plan_github.settings_of(cfg).projects.values()}
+        if wanted in declared:
+            return ""
+        for project in radar.settings_of(cfg).projects.values():
+            if (not getattr(project, "packets", True)
+                    and str(getattr(project, "github", "") or "").strip().lower()
+                    == wanted):
+                return ""
+    except Exception:  # noqa: BLE001 - un doute ne fabrique pas de refus
+        return ""
+    return ("freeze refused (ci-repo-not-watched): the frozen head lives in %s, "
+            "which is neither the repository of project %s (%s) nor a companion "
+            "repository the CI watcher follows (#9819): the end of CI would never "
+            "wake the author. Freeze from %s, or declare the companion "
+            "(`radar.projects.<p>` with `github` and `packets: false`)."
+            % (wanted, app, own, own))
 
 
 def _freeze_unpublished(db: Db, item: dict, full: str, repo: str | None,
@@ -1174,9 +1222,17 @@ def milestone(
             note = (note + "\n" if note else "") + marker
         # #6735 : le dépôt GitHub de la tête, pour qu'un gel ultérieur d'un
         # autre dépôt du même lot ne lise pas celui-ci dans son propre clone.
-        origin = _freeze_repo_marker(db, item, sha, repo)
-        if origin:
-            note = (note + "\n" if note else "") + origin
+        # #9819 : un gel dans un dépôt que le veilleur CI ne suit pas est
+        # refusé nommément — sans ligne `ci_runs`, la fin de CI ne réveillerait
+        # jamais l'auteur (cas #9808, manaty-its).
+        from . import review_authors
+        slug = _freeze_repo_slug(db, item, sha, repo)
+        if slug:
+            refusal = _unwatched_repo_refusal(db, item, slug)
+            if refusal:
+                raise WorkError(refusal)
+            note = ((note + "\n" if note else "")
+                    + "%s %s" % (review_authors.FREEZE_REPO_MARK, slug))
     # #1465 : un gel ou un verdict déclaré dans un tour managé emporte la
     # preuve exacte de son origine (acteur, session, tour, harnais, sha
     # complet). Hors tour (orchestrateur, humain), le jalon s'écrit sans
