@@ -366,8 +366,9 @@ def automatic(db, *, project="", type="", size="", assignee=None,  # noqa: A002
     (#9775): effort p50/p80, or None when the corpus cannot place it.
 
     `project`, `type` and `size` are the lot's declared dimensions; `assignee`
-    is the real executor (a human profile is used only when `seen_by` may see
-    it, spec #7034 §8). The result is one compact dict, never the full
+    is the real executor. Human profiles are excluded even for an authorized
+    requester because the result is persisted for all lot readers (§8).
+    The result is one compact dict, never the full
     contract: ``{minutes, p80_minutes, metric, samples, group}``. The caller
     writes it with `kind = 'module'`; it never overwrites a human estimate.
     """
@@ -379,14 +380,11 @@ def automatic(db, *, project="", type="", size="", assignee=None,  # noqa: A002
             # an assignee no longer in the registry keeps the broader groups
             profile = None
     if profile and profile.startswith(work.HUMAN_PREFIX):
-        responsible = (project_responsible(db, cfg, project)
-                       if cfg is not None else None)
-        if not visible_to(profile, seen_by=seen_by, responsible=responsible):
-            profile = None
+        profile = None
     wanted = {"project": project or UNKNOWN, "type": type or UNKNOWN,
               "size": size or UNKNOWN, "profile": profile or UNKNOWN,
               "title": title or "", "body": body or ""}
-    result = engine.build(observations(db, cfg=cfg, seen_by=seen_by)).estimate(wanted)
+    result = engine.build(observations(db, cfg=cfg, seen_by="")).estimate(wanted)
     effort = result.get("effort") or {}
     p50 = effort.get("p50")
     if p50 is None:
