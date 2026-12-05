@@ -81,6 +81,21 @@ class CredentialTest(unittest.TestCase):
             with self.assertRaises(vm.Refused):
                 vm.github_credential_json(path)
 
+    def test_github_env_is_parsed_without_executing_shell(self):
+        path = self.path.with_name('github-ci.env')
+        path.write_text('GH_TOKEN=github_pat_test\n')
+        path.chmod(0o400)
+        with patch.object(vm.os, 'fstat', return_value=SimpleNamespace(**self.metadata)), \
+             patch.object(vm.os, 'getxattr', return_value=struct.pack('<I', 2) + b''.join(
+                 struct.pack('<HHI', *e) for e in self.acl_entries)):
+            self.assertEqual(vm.github_credential_env(path), {'token': 'github_pat_test'})
+            path.chmod(0o600)
+            for invalid in ('export GH_TOKEN=github_pat_test', 'GH_TOKEN=$(id)',
+                            'GH_TOKEN=first\nOTHER=second'):
+                path.write_text(invalid)
+                with self.assertRaises(vm.Refused):
+                    vm.github_credential_env(path)
+
     def test_symlink_is_not_followed(self):
         target = self.path.with_name('target')
         self.path.rename(target)

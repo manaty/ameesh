@@ -154,7 +154,24 @@ def github_credential_json(path):
     return data
 
 
+def github_credential_env(path):
+    """Read the dedicated service token without evaluating shell syntax."""
+    value = _credential_text(path, 'github-ci.env')
+    match = re.fullmatch(r'GH_TOKEN=([A-Za-z0-9_]+)\n?', value)
+    if match is None:
+        raise Refused('invalid GitHub credential')
+    return {'token': match.group(1)}
+
+
 def _credential_json(path, name):
+    value = _credential_text(path, name)
+    try:
+        return json.loads(value)
+    except ValueError:
+        raise Refused('invalid private JSON') from None
+
+
+def _credential_text(path, name):
     """Read one fixed systemd credential, including tmpfs ACL copies."""
     directory = Path(os.environ['CREDENTIALS_DIRECTORY'])
     path = Path(path)
@@ -194,10 +211,7 @@ def _credential_json(path, name):
                        for offset in range(4, len(acl), 8)]
             if {(tag, ident): perm for tag, perm, ident in entries} != expected:
                 raise Refused('credential ACL must grant read only to effective uid')
-        try:
-            return json.loads(stream.read(65537))
-        except ValueError:
-            raise Refused('invalid private JSON') from None
+        return stream.read(65537)
 
 
 def enrollment(value, *, local_host=None):
