@@ -14,7 +14,8 @@ def reconcile(lease, remote, provider_state):
     """Advance at most one observed transition using fresh provider evidence.
 
     ``remote(host, verb, epoch)`` must implement the VM epoch fence. Provider
-    state is exactly ``running`` or ``stopped``; other values prove nothing.
+    state is ``running``, ``stopped`` or ``stopped in place``; other values
+    prove nothing.
     A stopped host with a pending return is left for the normal power-on path.
     """
     slot = lease.current()
@@ -37,7 +38,7 @@ def reconcile(lease, remote, provider_state):
         raise Pending('provider state unavailable') from exc
     if phase == 'halted' and state in ('stopped', 'stopped in place', 'starting'):
         return 'return after halt'
-    if state == 'stopped' and phase == 'halt_authorized':
+    if state in ('stopped', 'stopped in place') and phase == 'halt_authorized':
         if not lease.phase(host, epoch, 'halt_authorized', 'halted'):
             raise Pending('halt proof superseded')
         return 'halted'

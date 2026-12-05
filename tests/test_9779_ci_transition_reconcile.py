@@ -58,6 +58,14 @@ class ReconcileTest(unittest.TestCase):
         self.remote.assert_called_once_with('ci-1', 'resume', 7)
         self.lease.release.assert_called_once_with('ci-1', 7)
 
+    def test_stopped_in_place_proves_halt_and_preserves_return(self):
+        self.lease.current.return_value.update(phase='halt_authorized', return_requested=True)
+        self.provider.return_value = 'stopped in place'
+        self.assertEqual(self.run_reconcile(), 'halted')
+        self.lease.phase.assert_called_once_with('ci-1', 7, 'halt_authorized', 'halted')
+        self.lease.release.assert_not_called()
+        self.remote.assert_not_called()
+
     def test_ambiguous_evidence_or_failed_cas_never_releases(self):
         self.provider.return_value = 'unknown'
         with self.assertRaises(reconciliation.Pending):
