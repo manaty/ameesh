@@ -343,11 +343,11 @@ class AbandonDbTest(_Systeme, PgTestCase):
         self._passage(3 * 3600)   # bien au-delà de orphan_idle
         self.assertTrue(os.path.exists(autre))
 
-    def test_entree_non_attribuee_de_plus_de_24h_recoit_un_proprietaire_et_part(self):
-        """#9761 : passé 24 h depuis le premier signalement, le témoin du tour
-        devient propriétaire provisoire ; les gardes de #222 s'appliquent
-        (inactivité, aucun détenteur) et l'entrée est retirée, l'alerte
-        s'éteint. Avant, elle restait non attribuée et jamais supprimée."""
+    def test_entree_non_attribuee_de_plus_de_24h_reste_et_nomme_son_proprietaire(self):
+        """#9761 B1 : passé 24 h depuis le premier signalement, le témoin du
+        tour est nommé propriétaire PROVISOIRE, mais il ne prouve pas l'auteur :
+        l'entrée reste non attribuée et n'est jamais supprimée sur cette base
+        (garde #222). Avant, l'alerte restait sans responsable."""
         self._sans_doute_d_un_tiers()
         entree = os.path.join(self.sys, "vieux-clone")
         self._tour(lambda: _write(os.path.join(entree, "f"), 5000))
@@ -355,17 +355,24 @@ class AbandonDbTest(_Systeme, PgTestCase):
             "UPDATE housekeeping_log SET data = jsonb_set(data, '{first_seen}', %s::jsonb)"
             " WHERE path = %s AND kind = 'orphan'",
             (str(time.time() - 25 * 3600), entree))
-        rapport = self._passage(3 * 3600)
-        self.assertFalse(os.path.exists(entree), rapport["skipped"])
-        ligne = storage.of(self.db).housekeeping.latest_by_path("pc", "orphan")
-        ligne = [r for r in ligne if r["path"] == entree][0]
-        self.assertEqual((ligne["action"], ligne["agent"]), ("deleted", "a1"))
-        self.assertIn("provisional owner", ligne["detail"])
-        self.assertNotIn(entree, {a.get("path") for a in exploitation.alerts(self.cfg, self.db)
-                                  if a["type"] == "tmp_orphan"})
+        rapport = self._passage(3 * 3600)   # inactivité et détenteur : plus de garde
+        self.assertTrue(os.path.exists(entree), rapport["skipped"])
+        self.assertNotIn("deleted", {e.get("action") for e in rapport["entries"]
+                                     if e.get("path") == entree})
+        ligne = [r for r in storage.of(self.db).housekeeping.latest_by_path("pc", "orphan")
+                 if r["path"] == entree][0]
+        self.assertEqual((ligne["action"], ligne["agent"]), ("signaled", None))
+        self.assertEqual(ligne["data"]["provisional_owner"], "a1")
+        self.assertIn("provisional owner a1", ligne["detail"])
+        self.assertIn("deletion stays forbidden", ligne["detail"])
+        alerte = [a for a in exploitation.alerts(self.cfg, self.db)
+                  if a["type"] == "tmp_orphan" and a.get("path") == entree][0]
+        self.assertIsNone(alerte["agent"])
+        self.assertEqual(alerte["provisional_owner"], "a1")
+        self.assertIn("provisional owner a1", alerte["detail"])
 
     def test_entree_non_attribuee_de_plus_de_24h_gardee_nomme_son_proprietaire(self):
-        """#9761 : quand un garde retient encore l'entrée, le propriétaire
+        """#9761 : quand un autre garde retient l'entrée, le propriétaire
         provisoire (témoin du tour) est écrit dans une ligne `signaled`
         fraîche : l'alerte nomme un responsable au lieu de rester
         « non attribuée »."""
@@ -382,11 +389,12 @@ class AbandonDbTest(_Systeme, PgTestCase):
         self.assertTrue(os.path.exists(entree))
         derniere = [r for r in storage.of(self.db).housekeeping.latest_by_path("pc", "orphan")
                     if r["path"] == entree][0]
-        self.assertEqual((derniere["action"], derniere["agent"]), ("signaled", "a1"))
+        self.assertEqual((derniere["action"], derniere["agent"]), ("signaled", None))
         self.assertIn("provisional owner a1", derniere["detail"])
         alerte = [a for a in exploitation.alerts(self.cfg, self.db)
                   if a["type"] == "tmp_orphan" and a.get("path") == entree][0]
-        self.assertEqual(alerte["agent"], "a1")
+        self.assertIsNone(alerte["agent"])
+        self.assertEqual(alerte["provisional_owner"], "a1")
         self.assertIn("provisional owner a1", alerte["detail"])
 
     def test_entree_deja_signalee_par_le_tour_d_un_autre_agent_pas_reprise(self):
