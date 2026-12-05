@@ -264,6 +264,25 @@ class HumanEffortBoundaryTest(PgTestCase):
             bob.query("SELECT ameesh_human_effort_enabled()")
         self.assertEqual(caught.exception.sqlstate, DENIED)
 
+    def test_login_without_its_secret_is_refused(self):
+        # Une règle pg_hba trust/peer donne `session_user` = le login humain
+        # sans preuve ; SET SESSION AUTHORIZATION fait de même sur ce banc
+        # (system_user reste celui de la connexion réelle) : refus en base.
+        self.seed(ANNA, self.acme, 30)
+        result = self.script(stdin=(
+            'SET SESSION AUTHORIZATION "%s";\n'
+            "SELECT 'as:' || session_user;\n"
+            "SELECT ameesh_human_effort_profile(NULL, NULL);\n") % self.logins[ANNA])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("as:" + self.logins[ANNA], result.stdout)
+        self.assertIn("did not prove the login's secret", result.stderr)
+        self.assertNotIn("rows", result.stdout)
+        # la même personne, par sa connexion SCRAM, lit
+        anna = self.connect(_dsn_for(self.logins[ANNA], self.passwords[ANNA]))
+        self.assertEqual(anna.query("SELECT system_user AS s")[0]["s"],
+                         "scram-sha-256:" + self.logins[ANNA])
+        self.assertEqual(self.read()["total_minutes"], 30.0)
+
     # -- installation et audit ------------------------------------------------
     def audit_with(self, sql):
         """L'audit, après un geste de trop, dans une transaction annulée."""
@@ -271,7 +290,15 @@ class HumanEffortBoundaryTest(PgTestCase):
                            % (sql, os.path.join(SQL, "_contrat-human-effort.sql")))
 
     def test_contract_holds_and_refuses_one_right_too_many(self):
-        self.ok(self.script("_contrat-human-effort.sql"))
+        audit = self.script("_contrat-human-effort.sql")
+        self.ok(audit)
+        # pg_hba du banc (trust local) : signalé, non refusé — la fonction exige la preuve
+        loose = self.db.query(
+            "SELECT count(*) AS n FROM pg_hba_file_rules WHERE 'all' = ANY (user_name)"
+            " AND database <> ARRAY['replication']"
+            " AND auth_method NOT IN ('scram-sha-256', 'reject')")[0]["n"]
+        self.assertEqual("may admit an enrolled login without SCRAM" in audit.stderr,
+                         loose > 0, audit.stderr)
         q = db_mod.quote_ident
         for sql in ("GRANT SELECT ON human_effort TO %s" % q(self.runtime),
                     "GRANT SELECT (person) ON human_effort TO %s" % q(self.runtime),
@@ -287,7 +314,13 @@ class HumanEffortBoundaryTest(PgTestCase):
                     "ALTER TABLE human_effort DISABLE TRIGGER human_effort_switch",
                     "DELETE FROM human_effort_people WHERE login = '%s'"
                     % self.logins[BOB],
-                    "GRANT SELECT ON human_effort TO %s" % q(self.readers)):
+                    "GRANT SELECT ON human_effort TO %s" % q(self.readers),
+                    # la preuve SCRAM retirée du profil
+                    "DO $x$ BEGIN EXECUTE replace(pg_get_functiondef("
+                    "'ameesh_human_effort_profile(text,text)'::regprocedure),"
+                    " 'if system_user', 'if false and system_user'); END $x$",
+                    # un login enrôlé sans vérificateur SCRAM
+                    "ALTER ROLE %s PASSWORD 'md5%s'" % (q(self.logins[BOB]), "0" * 32)):
             with self.subTest(sql=sql):
                 result = self.audit_with(sql)
                 self.assertNotEqual(result.returncode, 0)

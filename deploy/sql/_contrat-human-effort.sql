@@ -62,6 +62,9 @@ BEGIN
     IF s IS NULL OR s IN ('pg_catalog', 'information_schema') THEN
         RAISE EXCEPTION 'human_effort contract: no mesh schema in search_path';
     END IF;
+    IF current_setting('server_version_num')::int < 160000 THEN
+        RAISE EXCEPTION 'human_effort contract: PostgreSQL 16 or later required (system_user)';
+    END IF;
     IF current_setting('server_version_num')::int >= 170000 THEN
         privileges := privileges || 'MAINTAIN'::text;
     END IF;
@@ -177,6 +180,12 @@ BEGIN
             END IF;
         END LOOP;
     END LOOP;
+    -- La lecture exige la preuve SCRAM du login de session (system_user).
+    IF to_regprocedure(format('%I.%s', s, reader_fn)) IS NOT NULL
+       AND (SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure(format('%I.%s', s, reader_fn)))
+           NOT LIKE '%if system_user is distinct from ''scram-sha-256:'' || session_user::text then%' THEN
+        errors := errors || format('function %s does not require a SCRAM proof of session_user', reader_fn);
+    END IF;
     IF to_regprocedure(format('%I.%s', s, runtime_fns[1])) IS NOT NULL
        AND NOT has_function_privilege(r, to_regprocedure(format('%I.%s', s, runtime_fns[1])), 'EXECUTE') THEN
         errors := errors || format('runtime %s cannot run the collection', r);
@@ -197,6 +206,10 @@ BEGIN
             IF NOT item.rolcanlogin OR item.rolsuper OR item.rolcreaterole
                OR item.rolbypassrls OR item.rolreplication THEN
                 errors := errors || format('enrolled login %s is not a plain LOGIN', item.login);
+            END IF;
+            IF (SELECT rolpassword FROM pg_authid WHERE oid = item.oid) IS NULL
+               OR (SELECT rolpassword FROM pg_authid WHERE oid = item.oid) NOT LIKE 'SCRAM-SHA-256$%' THEN
+                errors := errors || format('enrolled login %s has no SCRAM-SHA-256 verifier', item.login);
             END IF;
             IF item.login IN (o, g, r) OR item.login = b THEN
                 errors := errors || format('enrolled login %s is a service role', item.login);
@@ -219,6 +232,26 @@ BEGIN
             ' WHERE NOT EXISTS (SELECT FROM %I.human_effort_people p WHERE p.login = x.rolname)', s)
             USING g LOOP
             errors := errors || format('member %s of %s is not enrolled', item.login, g);
+        END LOOP;
+    END IF;
+
+    -- pg_hba (fichier sur disque) : une règle qui admettrait un login enrôlé
+    -- sans SCRAM n'ouvre pas le profil (la fonction exige la preuve), mais
+    -- l'humain y serait refusé. Signalé, sans refus.
+    IF cardinality(enrolled) > 0 THEN
+        FOR item IN SELECT h.line_number, h.type, h.user_name, h.auth_method, h.error
+                      FROM pg_hba_file_rules h
+                     WHERE h.error IS NOT NULL
+                        OR (h.database IS DISTINCT FROM ARRAY['replication']
+                            AND h.auth_method NOT IN ('scram-sha-256', 'reject')
+                            AND (h.user_name && (ARRAY['all', '+' || g] || enrolled
+                                                 || array(SELECT '+' || e FROM unnest(enrolled) e))
+                                 OR EXISTS (SELECT FROM unnest(h.user_name) u
+                                             WHERE u LIKE '/%'))) LOOP
+            RAISE WARNING 'human_effort: pg_hba line % (% %, %) %', item.line_number, item.type,
+                array_to_string(item.user_name, ','), item.auth_method,
+                coalesce('unreadable: ' || item.error,
+                         'may admit an enrolled login without SCRAM: its profile reads are refused there');
         END LOOP;
     END IF;
 

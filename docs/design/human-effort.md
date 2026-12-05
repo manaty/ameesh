@@ -80,6 +80,18 @@ the bureau nor an agent can use that login. The profile function takes the
 caller from `session_user`; nothing passes a viewer. No other role can become
 that login: the audit refuses any membership in it.
 
+`session_user` alone proves nothing: a pg_hba `trust`, `peer` or `ident`
+rule, or a superuser's `SET SESSION AUTHORIZATION`, yields the human login
+without its secret. The profile function therefore also requires
+`system_user = 'scram-sha-256:' || session_user` (PostgreSQL 16+): the session
+itself proved the login's SCRAM secret, whatever the pg_hba rule or relay it
+came through. Any other session is refused before the read. A relay (pooler)
+can only open such a session with the human's SCRAM proof or their secret;
+the procedure forbids giving a relay the secret, which stays in the human's
+passfile. The audit refuses a profile function without this check and an
+enrolled login without a SCRAM verifier. It warns about pg_hba rules that
+would admit an enrolled login without SCRAM; reads through them are refused.
+
 The code (`storage.human_effort`) uses only these functions. Until the script
 has run, the code finds no function: nothing is collected or purged, and a
 profile is refused.

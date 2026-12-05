@@ -111,6 +111,9 @@ BEGIN
     IF NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
         RAISE EXCEPTION 'role-human-effort.sql: apply as a PostgreSQL superuser';
     END IF;
+    IF current_setting('server_version_num')::int < 160000 THEN
+        RAISE EXCEPTION 'role-human-effort.sql: PostgreSQL 16 or later required (system_user proves the SCRAM login)';
+    END IF;
     IF s IS NULL OR s IN ('pg_catalog', 'information_schema')
        OR to_regclass(format('%I.human_effort_people', s)) IS NULL THEN
         RAISE EXCEPTION 'role-human-effort.sql: mesh schema with migration 0644 required';
@@ -247,6 +250,11 @@ $fn$$ddl$, s);
     -- propriétaire). La personne lit tout son profil ou un projet ; un autre
     -- humain seulement le projet dont il est le responsable. Tout refus est
     -- levé avant de lire le détail et ne dit pas si la personne a des données.
+    -- `session_user` ne suffit pas : une règle pg_hba `trust`, `peer` ou
+    -- `ident` (ou un superutilisateur par SET SESSION AUTHORIZATION) donne ce
+    -- login sans son secret. `system_user` (PostgreSQL 16) dit comment la
+    -- session s'est authentifiée : seule une preuve SCRAM-SHA-256 de CE login
+    -- est admise, quel que soit le chemin (règle pg_hba, relais).
     execute format($ddl$
 create or replace function %1$I.ameesh_human_effort_profile(p_person text, p_project text)
 returns jsonb
@@ -257,6 +265,10 @@ declare
     proj text := nullif(btrim(coalesce(p_project, '')), '');
     rows jsonb;
 begin
+    if system_user is distinct from 'scram-sha-256:' || session_user::text then
+        raise exception 'human_effort: this session did not prove the login''s secret (SCRAM-SHA-256 required)'
+            using errcode = 'insufficient_privilege';
+    end if;
     select p.person into viewer from %1$I.human_effort_people p
      where p.login = session_user;
     if viewer is null then
@@ -363,11 +375,7 @@ $fn$$ddl$, s, cutoff);
         END IF;
         EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L', login, verifier);
         EXECUTE format('ALTER ROLE %I SET search_path = %I, pg_temp', login, s);
-        IF current_setting('server_version_num')::int >= 160000 THEN
-            EXECUTE format('GRANT %I TO %I WITH INHERIT TRUE, SET FALSE', g, login);
-        ELSE
-            EXECUTE format('GRANT %I TO %I', g, login);
-        END IF;
+        EXECUTE format('GRANT %I TO %I WITH INHERIT TRUE, SET FALSE', g, login);
         EXECUTE format('INSERT INTO %I.human_effort_people (login, person) VALUES ($1, $2)'
                        ' ON CONFLICT (login) DO UPDATE SET person = excluded.person,'
                        ' enrolled_at = now()', s) USING login, person;
