@@ -149,6 +149,18 @@ class AutoEstimateTest(PgTestCase):
         self.assertEqual([row["kind"] for row in rows], ["human"])
         self.assertIn("module estimate unavailable", item["estimate_warning"])
 
+    def test_module_failure_without_message_still_names_the_failure(self):
+        # B de cx2 sur 3a75dcaf4 : `type` est le paramètre du type de lot ;
+        # `type(exc)` levait TypeError et défaisait la création quand
+        # l'exception n'avait pas de message.
+        with mock.patch("ameesh.work_estimate.automatic",
+                        side_effect=RuntimeError()):
+            item = self._new(title="module silent", estimate="3h",
+                             estimate_source="design")
+        self.assertEqual(item["estimate_minutes"], 180)
+        self.assertEqual(item["estimate_warning"],
+                         "module estimate unavailable: RuntimeError")
+
     def test_module_failure_keeps_a_human_creation(self):
         # Un humain n'est jamais refusé faute d'estimation : le lot est créé,
         # sans module, et l'avertissement est sur le lot rendu.

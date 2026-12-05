@@ -893,8 +893,10 @@ def add(
                     seen_by=seen_by)
             except Exception as exc:  # noqa: BLE001 - la création tient
                 module = None
+                # `type` est le paramètre (le type du lot) : le nom de la
+                # classe passe par `exc`, jamais par le builtin masqué.
                 estimate_warning = ("module estimate unavailable: %s"
-                                    % (str(exc).strip() or type(exc).__name__))
+                                    % (str(exc).strip() or exc.__class__.__name__))
         if estimate in (None, "") and module is not None:
             estimate = module["minutes"]
             estimate_source = "module"
