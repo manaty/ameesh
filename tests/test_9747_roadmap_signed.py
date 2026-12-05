@@ -124,8 +124,11 @@ class SignedLinkTest(_Signed):
             with self.subTest(decision=decision), self.assertRaises(database.DbError):
                 self.forge(lot, decision)
         good = self.signed(scope)
-        # the N-1 storage-owner path never verifies, even with a valid decision
-        with self.assertRaisesRegex(database.DbError, "unsupported link authority"):
+        # #9762 closes the N-1 storage-owner path: an insert that omits the
+        # marker is refused by the contract default before the link guard,
+        # even with a valid decision.
+        with self.assertRaisesRegex(database.DbError,
+                                    "project link authority version is required"):
             self.forge(lot, good, authority_version=None)
         # a valid decision does not ride on an attach
         other = self.db.query("INSERT INTO work_items (title) VALUES ('other') RETURNING id")[0]["id"]
