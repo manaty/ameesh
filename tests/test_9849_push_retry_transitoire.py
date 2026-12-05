@@ -36,6 +36,24 @@ def _git(cwd, *args):
                    capture_output=True)
 
 
+def _retry_sleep():
+    """Patch `time.sleep` for the retry delay only.
+
+    `gitpush.time` is the shared `time` module: in CI (psycopg shard) other
+    threads call `time.sleep(0.05)` at the same time. They keep their real
+    sleep and are not counted (CI run 47552354562).
+    """
+    real = gitpush.time.sleep
+    return mock.patch.object(
+        gitpush.time, "sleep",
+        side_effect=lambda delay: None if delay == gitpush.RETRY_DELAY_S else real(delay))
+
+
+def _retry_calls(dormir):
+    return [c for c in dormir.call_args_list
+            if c == mock.call(gitpush.RETRY_DELAY_S)]
+
+
 class PushRetryTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -71,10 +89,10 @@ class PushRetryTest(unittest.TestCase):
 
     def test_refus_transitoire_puis_acceptation(self):
         self._hook(1)
-        with mock.patch.object(gitpush.time, "sleep") as dormir, \
+        with _retry_sleep() as dormir, \
                 mock.patch("builtins.print") as dit:
             paquet_auto.push_branch(self.work, "integration/paquet-x")
-        dormir.assert_called_once_with(gitpush.RETRY_DELAY_S)
+        self.assertEqual(_retry_calls(dormir), [mock.call(gitpush.RETRY_DELAY_S)])
         self.assertTrue(self._remote_head("integration/paquet-x"))
         traces = " ".join(str(call.args[0]) for call in dit.call_args_list)
         self.assertIn("commit_refs_rules", traces)
@@ -82,7 +100,7 @@ class PushRetryTest(unittest.TestCase):
 
     def test_refus_repete_reste_une_erreur(self):
         self._hook(2)
-        with mock.patch.object(gitpush.time, "sleep"), \
+        with _retry_sleep(), \
                 mock.patch("builtins.print"):
             with self.assertRaises(paquet_auto.PaquetAutoError) as raised:
                 paquet_auto.push_branch(self.work, "integration/paquet-x")
@@ -90,9 +108,9 @@ class PushRetryTest(unittest.TestCase):
         self.assertFalse(self._remote_head("integration/paquet-x"))
 
     def test_premiere_poussee_acceptee_sans_attente(self):
-        with mock.patch.object(gitpush.time, "sleep") as dormir:
+        with _retry_sleep() as dormir:
             paquet_auto.push_branch(self.work, "integration/paquet-x")
-        dormir.assert_not_called()
+        self.assertEqual(_retry_calls(dormir), [])
         self.assertTrue(self._remote_head("integration/paquet-x"))
 
 
