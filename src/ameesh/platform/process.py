@@ -899,16 +899,25 @@ def service_managers(uid: int | None = None) -> frozenset:
     return frozenset(out)
 
 
-def _user_bus_env(uid: int | None = None) -> dict | None:
+def _user_bus_env(uid: int | None = None, *, force: bool = False) -> dict | None:
     """#6786: the environment `systemctl --user` needs to reach the user's
     manager, None when the current one already names it. A session opened
     without the user bus (ssh, `sudo -u`, a shell of the bureau) has no
     `XDG_RUNTIME_DIR`: every executor then stayed a doubt and the
     housekeeping kept every worktree. The runtime directory is that of
     logind (`/run/user/<uid>`), taken only when it belongs to the user, is
-    closed to others and holds the bus socket; otherwise nothing is added."""
+    closed to others and holds the bus socket; otherwise nothing is added.
+
+    #9856: `force` builds that environment even when the session names a
+    bus. An ssh or `ameesh attach` session can carry a STALE
+    `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` (another host, a dead
+    session): `systemctl --user` then fails while the variables are set, and
+    the unconditional "it already names its bus" left every executor
+    unverified. The forced environment names logind's validated socket in
+    both variables — `DBUS_SESSION_BUS_ADDRESS` takes precedence, so a stale
+    one would win over a corrected runtime directory."""
     env = os.environ
-    if env.get("XDG_RUNTIME_DIR") or env.get("DBUS_SESSION_BUS_ADDRESS"):
+    if not force and (env.get("XDG_RUNTIME_DIR") or env.get("DBUS_SESSION_BUS_ADDRESS")):
         return None
     uid = os.getuid() if uid is None else uid
     runtime = "/run/user/%d" % uid
@@ -921,7 +930,26 @@ def _user_bus_env(uid: int | None = None) -> dict | None:
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077
             or not stat.S_ISSOCK(bus.st_mode) or bus.st_uid != uid):
         return None
-    return dict(env, XDG_RUNTIME_DIR=runtime)
+    return dict(env, XDG_RUNTIME_DIR=runtime,
+                DBUS_SESSION_BUS_ADDRESS="unix:path=" + os.path.join(runtime, "bus"))
+
+
+def _systemctl_show(manager, env):
+    """#9856: `systemctl show` of the ameesh units, None when it cannot answer.
+
+    A nonzero exit — an unreachable user bus, a manager that timed out — is
+    None, never "no ameesh unit": the caller must be able to tell a host
+    without a runner from a host it could not ask."""
+    import subprocess
+    try:
+        done = subprocess.run(
+            [*manager, "show", "--no-pager",
+             "--property=Id,MainPID,ControlGroup,Transient,FragmentPath",
+             "ameesh-*.service"],
+            capture_output=True, text=True, timeout=5, check=False, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done if done.returncode == 0 else None
 
 
 def executor_processes() -> dict:
@@ -931,22 +959,29 @@ def executor_processes() -> dict:
     unit control group; a turn process or a child in that same service is never
     its MainPID. A missing manager, malformed response or reused PID exempts
     nothing. The snapshot is local to one scan, never a cross-scan PID cache.
+
+    #9856: a session can name a bus that no longer answers (a stale
+    `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` carried by ssh or
+    `ameesh attach`). The user manager is then asked again on logind's
+    validated socket; when no user bus answers at all, NOTHING is proved and
+    the doubt is kept. The loaded configuration is the only truth: the
+    fragments and drop-ins on disk can diverge from what the manager runs
+    (an edit without `daemon-reload`), so they are never read as a proof —
+    exempting the wrong process could let the cleanup delete a held worktree.
     """
     if not _proc_ok():
         return {}
-    import subprocess
+    user = _systemctl_show(["systemctl", "--user"], _user_bus_env())
+    if user is None:
+        forced = _user_bus_env(force=True)
+        if forced is not None:
+            user = _systemctl_show(["systemctl", "--user"], forced)
     blocks = []
-    for manager in (["systemctl", "--user"], ["systemctl", "--system"]):
-        try:
-            done = subprocess.run(
-                [*manager, "show", "--no-pager",
-                 "--property=Id,MainPID,ControlGroup,Transient,FragmentPath", "ameesh-*.service"],
-                capture_output=True, text=True, timeout=5, check=False,
-                env=_user_bus_env() if manager[-1] == "--user" else None)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if done.returncode == 0:
-            blocks.extend(done.stdout.strip().split("\n\n"))
+    if user is not None:
+        blocks.extend(user.stdout.strip().split("\n\n"))
+    other = _systemctl_show(["systemctl", "--system"], None)
+    if other is not None:
+        blocks.extend(other.stdout.strip().split("\n\n"))
     result = {}
     for block in blocks:
         fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
