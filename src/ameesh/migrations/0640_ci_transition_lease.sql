@@ -52,6 +52,7 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+REVOKE ALL ON FUNCTION ci_vm_reservation_fence() FROM PUBLIC;
 CREATE TRIGGER ci_vm_reservation_fence_before_insert
     BEFORE INSERT ON work_item_events FOR EACH ROW
     EXECUTE FUNCTION ci_vm_reservation_fence();
