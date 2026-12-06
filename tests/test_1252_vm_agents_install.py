@@ -177,6 +177,19 @@ elif 'show' in args:
     else:
         print('{ path=/bin/runner ; argv[]=/bin/runner run --runner-id '
               'runner-' + name + '@host-agents ; }')
+elif 'list-units' in args:
+    # #9909 : unités runner de l'hôte (fichier `unites`, une persona par
+    # ligne) ; sans fichier, aucune (comportement d'avant).
+    listed = state / 'unites'
+    names = listed.read_text().split() if listed.exists() else []
+    actives_only = any(a.startswith('--state=') and 'active' in a for a in args)
+    if (state / ('list-units-actives-ko' if actives_only else 'list-units-ko')).exists():
+        sys.exit('Failed to connect to bus (test)')
+    for n in names:
+        arrete = (state / ('stopped-' + n)).exists()
+        if actives_only and arrete:
+            continue
+        print('ameesh-runner-agent@%s.service loaded %s' % (n, 'inactive dead' if arrete else 'active running'))
 elif 'is-active' in args:
     # le marqueur global ne vise que l'unité du runner : les autres restent
     # actives ; l'état unitaire vient de l'arrêt/démarrage prouvés (#1152).
@@ -264,6 +277,12 @@ assert sys.argv[1] == '-c', sys.argv
 code = sys.argv[2]
 scenario = (state / 'scenario').read_text().strip()
 if 'schema_migrations' in code:
+    # #9909 : base en avance d'une migration non additive : le code installé
+    # refuse toute connexion d'écrivain, seul un diagnostic (writer=False) lit.
+    if (state / 'base-migree').exists() and 'writer=False' not in code:
+        sys.exit('writes refused: database has non-additive migration(s) unknown to this code')
+    if (state / 'schema-illisible').exists():
+        sys.exit('connection refused (test)')
     print((state / 'versions.txt').read_text().strip())
 elif 'clock_timestamp' in code:
     print(time.time())
