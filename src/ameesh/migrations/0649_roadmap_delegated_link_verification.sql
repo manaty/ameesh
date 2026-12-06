@@ -26,6 +26,11 @@ ALTER TABLE roadmap_project_link_events
     ADD COLUMN approval jsonb,
     ADD COLUMN delegated boolean NOT NULL DEFAULT false;
 
+-- ameesh: constraint not tightened
+-- Les trois CHECK ne portent que sur les colonnes neuves `approval` et
+-- `delegated` : sur les lignes antérieures `approval` est nul et `delegated`
+-- vaut faux, et le code N-1 ne nomme jamais ces colonnes, donc ni ces lignes
+-- ni ses écritures ne les enfreignent.
 -- Forme minimale au niveau table ; la garde vérifie les clés exactes, les
 -- types, l'instant ISO 8601 et la longueur de la référence. Un CHECK ne peut
 -- pas compter les clés (sous-requête interdite), d'où ce partage.
