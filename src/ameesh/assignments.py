@@ -311,7 +311,13 @@ def link_message(cfg, db, *, sender: str, recipient: str, lot: str | None = None
             if lot is not None:
                 try:
                     item = resolve_lot(db, lot)
-                except AssignmentError:
+                except AssignmentError as exc:
+                    # #9918 : un lot clos garde l'étiquette, et l'expéditeur
+                    # le sait : le runner remet le courrier au prochain tour du
+                    # destinataire, hors de toute session de lot (#1898, #2055)
+                    out["warnings"].append(
+                        "%s; kept as a plain thread label, delivered on the "
+                        "recipient's next turn outside any lot session" % exc)
                     item = None
                 if item is not None:
                     out.update(lot=item, work_item_id=str(item["id"]))
