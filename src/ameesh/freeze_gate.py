@@ -1363,6 +1363,19 @@ def milestone(
             if following is not None:
                 following(tx, milestone, after_commit)
         on_frozen = ownership_hook
+        # #9886 : le gel remplace la tête des verdicts cités. Le courrier
+        # encore non remis à l'auteur qui rapporte un tel verdict devient une
+        # information, dans la transaction du jalon : un gel visible sans sa
+        # requalification n'existe pas. L'acteur du gel est l'auteur qui
+        # vient de regeler ; l'assigné est couvert par la fonction.
+        mail_following = on_frozen
+        def supersede_mail_hook(tx, milestone, after_commit):
+            from . import mail as mail_mod
+            mail_mod.supersede_pending_verdict_mail(
+                tx, item_id, extra_recipients=(milestone.get("actor") or "",))
+            if mail_following is not None:
+                mail_following(tx, milestone, after_commit)
+        on_frozen = supersede_mail_hook
     row = storage.of(db).work.add_milestone(
         item_id, kind, sha=sha.strip(), actor=actor, verdict=verdict, note=note.strip(),
         on_frozen=on_frozen, after_commit=after_commit, proof=proof)
@@ -1370,6 +1383,18 @@ def milestone(
         # the internal `with` has committed: the readable thread can leave now
         for record in drain:
             record(db.cfg, db)
+    if kind == "verdict" and verdict == "blocked":
+        # #9886 : un courrier de verdict peut précéder son jalon (ordre
+        # inverse du geste courant). Si un gel a déjà remplacé sa tête, il
+        # devient une information maintenant. Un échec de cette
+        # requalification ne défait pas le verdict écrit.
+        try:
+            from . import mail as mail_mod
+            mail_mod.supersede_pending_verdict_mail(
+                db, item_id, extra_recipients=(actor or "",))
+        except Exception as exc:  # noqa: BLE001 - le verdict est écrit
+            print("warning: superseded verdict mail not marked: %s" % exc,
+                  file=sys.stderr)
     if kind == "frozen":
         # #7892 : le pilote apprend, dans le geste de gel, que la recomposition
         # va sortir ce membre du paquet (#4581). Au mieux : un courrier refusé
