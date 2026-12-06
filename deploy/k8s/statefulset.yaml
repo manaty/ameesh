@@ -10,6 +10,11 @@
 #   migrate      (init) `ameesh migrate` — idempotent, sous verrou consultatif ;
 #                provisoire : exige des droits DDL pour le rôle de l'exécuteur
 #                (risque et suite prévue : docs/profils/cluster.md, section 9) ;
+#                l'exécuteur se connecte donc en propriétaire du schéma : aucun
+#                contrat de rôle (role-executor.sql, droits_roles) ne le borne,
+#                rien à rejouer ici (#9903). Le passage à un rôle limité
+#                (même section 9) devra enchaîner `python -m ameesh.droits_roles`
+#                (propriétaire, scripts deploy/sql embarqués) après `migrate` ;
 #   canon        (init) clone le canon avec la clé de déploiement (lecture
 #                seule), puis `ameesh canon sync --fetch` ;
 #   runner       l'exécuteur (`agent-runner`) et le harnais qu'il lance ; voit
