@@ -99,12 +99,16 @@ chaque recomposition, et aucune tête neuve n'entre sans ci de paquet.
 il est admis avec les membres si sa source fusionne proprement sur la base ; il
 entre alors dans la même passe de contrats et de tests ciblés, et un rouge le
 retire par le chemin ordinaire. La date des jalons du lot (`ready_ts`) est
-comparée au **départ réel de la ci-full** du paquet conservé (`kept_at`, lu au
-relevé des runs de sa tête) : un P1 validé après ce départ n'appartient pas au
-paquet rouge et reste à la coupure suivante. `prior_discarded` (la table
-`## Écartés` du manifeste conservé) est l'instantané du début : un P1 qui y
-figure était déjà considéré et reste à la coupure suivante, comme les P2/P3.
-Le manifeste nomme les P1 admis et garde `KEEP_READY_REASON` pour les autres.
+comparée à la **borne prouvée du départ** de la ci-full du paquet conservé :
+la date de **création** du run de sa tête (un run ne démarre jamais avant
+d'exister ; le premier relevé qui le voit en cours est postérieur au départ et
+ne date donc rien — revue cx2). Un P1 validé après cette création n'appartient
+pas au paquet rouge et reste à la coupure suivante, comme un P1 sans relevé
+lisible ; aucun run de la tête (cible déplacée avant le premier départ) laisse
+la fenêtre ouverte. `prior_discarded` (la table `## Écartés` du manifeste
+conservé) est l'instantané du début : un P1 qui y figure était déjà considéré
+et reste à la coupure suivante, comme les P2/P3. Le manifeste nomme les P1
+admis et garde `KEEP_READY_REASON` pour les autres.
 
 #6566 : une tête composée n'est poussée que si le gel de chacune de ses unités
 est encore celui de la liste calculée. Juste avant la poussée, la liste est
@@ -448,6 +452,10 @@ KEEP_NOT_READY_REASON = "coupure suivante : membre non prêt"
 #: base. Les P2/P3, les P1 déjà considérés et les P1 validés plus tard gardent
 #: `KEEP_READY_REASON` : coupure suivante.
 KEEP_ADMIT_PRIORITY = 1
+#: #9889 : runs lus au relevé de CI du porteur pour y trouver celui de la tête
+#: conservée. Une liste qui atteint cette borne peut être tronquée : sans run
+#: de la tête, elle ne prouve pas qu'il n'y en a pas (aucun P1 admis).
+KEEP_CI_RUNS_LIMIT = 100
 #: #6567 : un moteur de conteneurs inutilisable dans l'environnement du test.
 #: Ces signes le prouvent seuls : le message du shim du ménage
 #: (`menage/bin/docker` sans `AMEESH_REAL_DOCKER`), l'exécutable introuvable,
@@ -909,10 +917,11 @@ class Candidate:
     priority: int | None = None
     state: str = ""
     #: #9889 : instant où le lot est devenu prêt selon ses jalons (gel effectif
-    #: et dernier avis applicable, le plus récent des deux). Comparé au départ
-    #: réel de la ci-full du paquet conservé, il distingue un P1 validé pendant
-    #: la composition d'un P1 validé après ce départ. 0 : aucun jalon daté, donc
-    #: aucune preuve — le lot n'est pas admis.
+    #: et dernier avis applicable, le plus récent des deux). Comparé à la borne
+    #: prouvée du départ de la ci-full du paquet conservé (la création de son
+    #: run), il distingue un P1 validé pendant la composition d'un P1 validé
+    #: après ce départ. 0 : aucun jalon daté, donc aucune preuve — le lot n'est
+    #: pas admis.
     ready_ts: float = 0.0
 
 
@@ -1881,46 +1890,79 @@ DISCARDED_HEADING_RE = re.compile(
     r"écart|ecart|retrait|retir|revert|report|exclu|différ", re.IGNORECASE)
 
 
-def kept_ci_started(worktree: Path, carrier: int, head: str) -> float:
-    """#9889 : l'instant où la ci-full de la tête conservée a **démarré**.
+@dataclass(frozen=True)
+class KeptCI:
+    """#9889 : ce que le relevé de CI du porteur prouve du départ de sa ci-full.
 
-    Ni la date du commit ni celle du gel ne datent le départ : entre la
-    composition et le run, il y a la poussée, la PR, le gel et la demande
-    (parfois plusieurs minutes). Le relevé de CI du porteur porte les runs de
-    la tête ; `started_ts` est le premier relevé qui l'a vue en cours (à la
-    passe près), `created_ts` la création du run à la forge. On prend le plus
-    tôt des runs de cette tête : c'est le départ réel de sa ci-full, et la
-    borne haute de la fenêtre d'admission d'un P1. Relevé illisible ou run
-    absent : 0, aucun P1 n'est admis (pas de preuve).
+    `readable` : le relevé a été lu ; sinon aucune preuve, aucun P1 n'est admis.
+    `created_ts` : la plus tôt des dates de **création** des runs de la tête
+    conservée, 0 quand aucun run de cette tête n'existe. Un run ne démarre
+    jamais avant d'exister : c'est la seule borne prouvée du départ, et elle
+    est conservatrice (un P1 validé après la création mais avant le démarrage
+    effectif reste à la coupure suivante). `started_ts` n'est **pas** le
+    départ : c'est le premier relevé qui a vu le run en cours, donc une borne
+    *haute* ; s'en servir admettrait un P1 validé après le vrai départ (revue
+    cx2). Aucun run : la ci-full n'a pas encore démarré (cible déplacée avant
+    le premier départ), la fenêtre reste ouverte.
+    """
+
+    readable: bool = False
+    created_ts: float = 0.0
+    why: str = ""
+
+
+def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
+    """#9889 : la borne prouvée du départ de la ci-full de la tête conservée.
+
+    Le relevé de CI du porteur (`ameesh ci status`) porte les runs de la tête.
+    Leur `created_ts` est la date de création à la forge : un run ne peut pas
+    démarrer avant elle, c'est donc une borne **basse** du départ, sûre pour
+    refuser un P1 validé après. `started_ts` est le premier relevé qui a vu le
+    run en cours (`mark_started`), postérieur au démarrage : il ne date jamais
+    le départ et n'est pas lu ici. Relevé illisible, run de la tête sans date
+    de création, ou relevé tronqué sans run de la tête : aucune borne prouvée,
+    `readable` est faux et aucun P1 n'est admis. Aucun run de la tête sur un
+    relevé complet : `created_ts` 0 — la ci-full n'a pas démarré, la fenêtre
+    d'admission reste ouverte.
     """
     if carrier <= 0 or not head:
-        return 0.0
+        return KeptCI(False, 0.0, "porteur ou tête absents")
     try:
-        proc = run_command(["ameesh", "ci", "status", str(carrier), "--json"],
+        proc = run_command(["ameesh", "ci", "status", str(carrier),
+                            "--limit", str(KEEP_CI_RUNS_LIMIT), "--json"],
                            cwd=worktree, timeout=GIT_TIMEOUT)
     except PaquetAutoError:
-        return 0.0
+        return KeptCI(False, 0.0, "relevé de CI illisible")
     if proc.returncode != 0:
-        return 0.0
+        return KeptCI(False, 0.0, "relevé de CI en échec")
     try:
         payload = json.loads(_decode(proc.stdout) or "{}")
     except ValueError:
-        return 0.0
-    starts: list[float] = []
-    for run in payload.get("runs") or ():
-        if not isinstance(run, dict):
-            continue
-        if str(run.get("head_sha") or "").lower() != head.lower():
-            continue
-        for field in ("started_ts", "created_ts"):
-            try:
-                moment = float(run.get(field) or 0.0)
-            except (TypeError, ValueError):
-                moment = 0.0
-            if moment > 0:
-                starts.append(moment)
-                break
-    return min(starts) if starts else 0.0
+        return KeptCI(False, 0.0, "relevé de CI illisible")
+    if not isinstance(payload, dict):
+        return KeptCI(False, 0.0, "relevé de CI illisible")
+    runs = [run for run in payload.get("runs") or () if isinstance(run, dict)]
+    matching = [run for run in runs
+                if str(run.get("head_sha") or "").lower() == head.lower()]
+    if not matching:
+        if len(runs) >= KEEP_CI_RUNS_LIMIT:
+            # La liste atteint sa borne : le run de la tête peut être au-delà.
+            return KeptCI(False, 0.0, "relevé de CI tronqué")
+        # Relevé complet, aucun run de cette tête : la ci-full n'a pas encore
+        # démarré (cible déplacée avant le premier départ).
+        return KeptCI(True, 0.0)
+    created: list[float] = []
+    for run in matching:
+        try:
+            moment = float(run.get("created_ts") or 0.0)
+        except (TypeError, ValueError):
+            moment = 0.0
+        if moment <= 0:
+            # Ce run a pu démarrer avant tous les autres : sa date manquante
+            # n'est pas une preuve de borne.
+            return KeptCI(False, 0.0, "run sans date de création")
+        created.append(moment)
+    return KeptCI(True, min(created))
 
 
 def parse_discarded_lots(text: str) -> set[int]:
@@ -2017,7 +2059,7 @@ def keep_composition(candidates: list[Candidate],
                      already_discarded: set[int],
                      prior_discarded: set[int] | None = None,
                      base: str = "",
-                     kept_at: float = 0.0
+                     kept_ci: KeptCI | None = None
                      ) -> tuple[list[Candidate], list[Discarded]]:
     """#4581 : restreint la liste prête aux membres de la composition précédente.
 
@@ -2032,13 +2074,16 @@ def keep_composition(candidates: list[Candidate],
     #9889 : un lot **P1** qui n'était pas au manifeste
     conservé (`prior_discarded` est la table `## Écartés` de ce manifeste, donc
     l'instantané du début de composition), qui n'a pas été écarté depuis et
-    dont les jalons (`ready_ts`) datent d'au plus le départ réel de la ci-full
-    du paquet conservé (`kept_at`) est admis avec les membres, s'il fusionne
-    proprement sur `base`. Il entre dans la même passe de contrats et de tests
-    ciblés ; un rouge le retire par le chemin ordinaire. Les P2/P3, les P1
-    déjà considérés au départ, les P1 validés après le départ de la ci-full et
-    les conflits gardent `KEEP_READY_REASON`.
+    dont les jalons (`ready_ts`) datent d'au plus la borne prouvée du départ de
+    la ci-full du paquet conservé (`kept_ci.created_ts`, la création de son
+    run) est admis avec les membres, s'il fusionne proprement sur `base`. Il
+    entre dans la même passe de contrats et de tests ciblés ; un rouge le
+    retire par le chemin ordinaire. Les P2/P3, les P1 déjà considérés au
+    départ, les P1 validés après cette borne et les conflits gardent
+    `KEEP_READY_REASON` ; un relevé sans run de la tête (fenêtre ouverte) et un
+    relevé illisible (pas de preuve) sont distingués.
     """
+    kept_ci = kept_ci or KeptCI()
     prior_discarded = set(prior_discarded or ())
     base = base or rev(worktree, "HEAD") or ""
     by_lot = {candidate.lot: candidate for candidate in candidates}
@@ -2087,25 +2132,34 @@ def keep_composition(candidates: list[Candidate],
             continue
         seen.add(candidate.lot)
         if _is_p1(candidate) and candidate.lot not in prior_discarded:
-            # #9889 : la fenêtre est [début de la composition, départ réel de
-            # sa ci-full]. `kept_at` est ce départ, lu au relevé de CI ; un P1
-            # validé après coup n'appartient pas au paquet rouge, il attend la
-            # coupure suivante. Sans jalon daté, aucune preuve : idem.
-            if candidate.ready_ts <= 0 or kept_at <= 0:
+            # #9889 : la fenêtre est [début de la composition, départ de sa
+            # ci-full]. La seule borne prouvée est la création du run : un run
+            # ne démarre pas avant d'exister. Le premier relevé qui l'a vu en
+            # cours (`started_ts`) est postérieur au départ et ne date rien ;
+            # aucun run laisse la fenêtre ouverte (cible déplacée avant le
+            # premier départ), un relevé illisible ne prouve rien.
+            if candidate.ready_ts <= 0:
                 discarded.append(Discarded(
                     candidate.lot, KEEP_READY_REASON,
-                    "P1 sans jalon daté ou départ de ci-full illisible "
-                    "(jalons %s, ci-full %s) : pas de preuve qu'il a manqué le "
-                    "paquet avant son départ ; non admis, coupure suivante"
-                    % (candidate.ready_ts or "sans date",
-                       ("%.0f" % kept_at) if kept_at else "sans date")))
+                    "P1 sans date de jalon : pas de preuve qu'il a manqué le "
+                    "paquet avant le départ de sa ci-full ; non admis, coupure "
+                    "suivante"))
                 continue
-            if candidate.ready_ts > kept_at:
+            if not kept_ci.readable:
                 discarded.append(Discarded(
                     candidate.lot, KEEP_READY_REASON,
-                    "P1 prêt après le départ de la ci-full de la composition "
-                    "conservée (%s > %s) ; non admis, coupure suivante"
-                    % ("%.0f" % candidate.ready_ts, "%.0f" % kept_at)))
+                    "P1 sans relevé de ci-full lisible (%s) : pas de preuve du "
+                    "départ ; non admis, coupure suivante"
+                    % (kept_ci.why or "relevé illisible")))
+                continue
+            if kept_ci.created_ts > 0 and candidate.ready_ts > kept_ci.created_ts:
+                discarded.append(Discarded(
+                    candidate.lot, KEEP_READY_REASON,
+                    "P1 prêt après la création du run de la ci-full de la "
+                    "composition conservée (%s > %s, borne sûre du départ) ; "
+                    "non admis, coupure suivante"
+                    % ("%.0f" % candidate.ready_ts,
+                       "%.0f" % kept_ci.created_ts)))
                 continue
             if merges_clean(worktree, base, candidate):
                 members.append(candidate)
@@ -8467,12 +8521,12 @@ def compose_packet(args: argparse.Namespace) -> int:
                 repo, keep, args.name, target=args.target,
                 carrier=args.carrier)
             kept_sha = rev(repo, keep) or ""
-            kept_at = kept_ci_started(worktree, args.carrier, kept_sha)
+            kept_ci = kept_ci_started(worktree, args.carrier, kept_sha)
             candidates, kept_discards = keep_composition(
                 candidates, specs, worktree=worktree,
                 already_discarded={item.lot for item in errors},
                 prior_discarded=prior_discarded, base=base_sha,
-                kept_at=kept_at)
+                kept_ci=kept_ci)
             member_lots = {lot for lots, _source in specs for lot in lots}
             admitted_lots = [candidate.lot for candidate in candidates
                              if candidate.lot not in member_lots]

@@ -40,6 +40,11 @@ def _load_script():
 paquet_auto = _load_script()
 
 
+def _kept_ci(created_ts: float) -> "paquet_auto.KeptCI":
+    """#9889 : un relevé lisible dont la borne de départ est `created_ts`."""
+    return paquet_auto.KeptCI(readable=True, created_ts=created_ts)
+
+
 def _has_ref(ref: str) -> bool:
     proc = subprocess.run(
         ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", ref],
@@ -831,7 +836,7 @@ class PaquetAutoBanc(unittest.TestCase):
                                            ready_ts=1000.0)],
                                       {"ready": [1, 2, 3], "waiting": []})), \
                 mock.patch.object(paquet_auto, "kept_ci_started",
-                                  return_value=2000.0), \
+                                  return_value=_kept_ci(2000.0)), \
                 mock.patch.object(paquet_auto, "compose_candidates",
                                   side_effect=fake_compose), \
                 mock.patch.multiple(paquet_auto,
@@ -871,7 +876,7 @@ class PaquetAutoBanc(unittest.TestCase):
                                    ready_ts=900.0)],
             [([1], first), ([2], second)], worktree=self.repo,
             already_discarded=set(),
-            prior_discarded=set(), base=self.base, kept_at=1000.0)
+            prior_discarded=set(), base=self.base, kept_ci=_kept_ci(1000.0))
         self.assertEqual([member.lot for member in members], [1, 2, 3])
         self.assertEqual(discarded, [])
 
@@ -889,13 +894,14 @@ class PaquetAutoBanc(unittest.TestCase):
                                    ready_ts=1060.0)],
             [([1], first), ([2], second)], worktree=self.repo,
             already_discarded=set(),
-            prior_discarded=set(), base=self.base, kept_at=1120.0)
+            prior_discarded=set(), base=self.base, kept_ci=_kept_ci(1120.0))
         self.assertEqual([member.lot for member in members], [1, 2, 3])
         self.assertEqual(discarded, [])
 
     def test_keep_composition_admet_un_p1_si_la_cible_a_bouge_avant_le_depart(self) -> None:
-        # #9889 (revue cx2) : une cible déplacée entre la tête conservée et la
-        # ci-full ne change pas la borne ; le P1 validé avant ce départ reste
+        # #9889 (revue cx2) : une cible déplacée avant le premier départ de
+        # ci-full n'a par définition aucun run sur la tête conservée ; la
+        # fenêtre reste ouverte, et le P1 validé pendant la composition est
         # admis si sa source fusionne proprement sur la nouvelle base.
         first = self.lot(1, "un.txt", "1\n")
         second = self.lot(2, "deux.txt", "2\n")
@@ -909,7 +915,8 @@ class PaquetAutoBanc(unittest.TestCase):
                                    ready_ts=1060.0)],
             [([1], first), ([2], second)], worktree=self.repo,
             already_discarded=set(),
-            prior_discarded=set(), base=base, kept_at=1120.0)
+            prior_discarded=set(), base=base,
+            kept_ci=paquet_auto.KeptCI(readable=True, created_ts=0.0))
         self.assertEqual([member.lot for member in members], [1, 2, 3])
         self.assertEqual(discarded, [])
 
@@ -927,11 +934,84 @@ class PaquetAutoBanc(unittest.TestCase):
                                    ready_ts=1180.0)],
             [([1], first), ([2], second)], worktree=self.repo,
             already_discarded=set(),
-            prior_discarded=set(), base=self.base, kept_at=1120.0)
+            prior_discarded=set(), base=self.base, kept_ci=_kept_ci(1120.0))
         self.assertEqual([member.lot for member in members], [1, 2])
         self.assertEqual([item.lot for item in discarded], [3])
         self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
-        self.assertIn("après le départ de la ci-full", discarded[0].detail)
+        self.assertIn("après la création du run", discarded[0].detail)
+        self.assertIn("borne sûre du départ", discarded[0].detail)
+
+    # -- #9889 : la borne se lit au relevé de CI, pas au commit ni au relevé -
+    def _keep_p1_with_reading(self, runs=(), *, ready_ts: float = 1060.0,
+                              move_base: bool = False, proc=None):
+        """Joue le relevé réel puis l'admission du P1 #3.
+
+        Les runs sont ceux de la tête conservée `head` (remplie par le banc) ;
+        `kept_ci_started` lit le vrai payload `ameesh ci status --json`, et
+        `keep_composition` reçoit son résultat, jamais un horodatage fabriqué.
+        """
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        base = self.base
+        if move_base:
+            self.write("cible.txt", "avance\n")
+            base = self.commit("cible avance avant le départ")
+        head = "c" * 40
+        if proc is None:
+            payload = {"schema": "ameesh-ci-status/1", "work_item": 99,
+                       "runs": [dict(run, head_sha=head) for run in runs]}
+            proc = subprocess.CompletedProcess(
+                ["ameesh"], 0, json.dumps(payload).encode(), b"")
+        with mock.patch.object(paquet_auto, "run_command", return_value=proc):
+            kept_ci = paquet_auto.kept_ci_started(self.repo, 99, head)
+        return paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=1, state="validated",
+                                   ready_ts=ready_ts)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(), prior_discarded=set(), base=base,
+            kept_ci=kept_ci)
+
+    def test_recomposition_refuse_un_p1_valide_apres_le_depart_reel_lu_au_releve(self) -> None:
+        # #9889 (revue cx2) : le run est créé à 1000 et le premier relevé qui
+        # le voit en cours arrive à 1120 ; le run a pu démarrer dès sa création.
+        # Un P1 validé à 1060 est postérieur à cette borne : le relevé tardif
+        # ne prouve pas qu'il était avant le départ, il reste à la coupure
+        # suivante (avant le correctif, started_ts=1120 l'aurait admis).
+        members, discarded = self._keep_p1_with_reading(
+            [{"created_ts": 1000.0, "started_ts": 1120.0}], ready_ts=1060.0)
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual([item.lot for item in discarded], [3])
+        self.assertIn("après la création du run", discarded[0].detail)
+
+    def test_recomposition_admet_un_p1_valide_avant_la_creation_du_run(self) -> None:
+        # #9889 (revue cx2, 1er tour) : commit/gel à 1000, P1 validé à 1060,
+        # run de ci-full créé à 1120 ; le P1 a manqué la composition sans
+        # arriver après le départ, il est admis.
+        members, discarded = self._keep_p1_with_reading(
+            [{"created_ts": 1120.0, "started_ts": 1180.0}], ready_ts=1060.0)
+        self.assertEqual([member.lot for member in members], [1, 2, 3])
+        self.assertEqual(discarded, [])
+
+    def test_recomposition_cible_deplacee_avant_le_premier_depart_admet_le_p1(self) -> None:
+        # #9889 (revue cx2, 2e tour) : aucun run de la tête conservée (cible
+        # déplacée avant la première ci-full) : la fenêtre reste ouverte et le
+        # P1 validé pendant la composition est admis s'il fusionne proprement
+        # sur la nouvelle base.
+        members, discarded = self._keep_p1_with_reading(
+            [], ready_ts=1060.0, move_base=True)
+        self.assertEqual([member.lot for member in members], [1, 2, 3])
+        self.assertEqual(discarded, [])
+
+    def test_recomposition_releve_illisible_refuse_le_p1(self) -> None:
+        # #9889 : un relevé en échec ne prouve aucun départ, donc aucun P1.
+        refused = subprocess.CompletedProcess(["ameesh"], 1, b"", b"refus")
+        members, discarded = self._keep_p1_with_reading(proc=refused)
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual([item.lot for item in discarded], [3])
+        self.assertIn("sans relevé de ci-full lisible", discarded[0].detail)
 
     def test_keep_composition_refuse_un_p1_sans_jalon_date(self) -> None:
         # Sans date de jalon, rien ne prouve que le P1 a manqué le paquet
@@ -946,7 +1026,7 @@ class PaquetAutoBanc(unittest.TestCase):
              paquet_auto.Candidate(3, late, priority=1, state="validated")],
             [([1], first), ([2], second)], worktree=self.repo,
             already_discarded=set(),
-            prior_discarded=set(), base=self.base, kept_at=1120.0)
+            prior_discarded=set(), base=self.base, kept_ci=_kept_ci(1120.0))
         self.assertEqual([member.lot for member in members], [1, 2])
         self.assertEqual([item.lot for item in discarded], [3])
         self.assertIn("sans date", discarded[0].detail)
@@ -1000,7 +1080,7 @@ class PaquetAutoBanc(unittest.TestCase):
                                    ready_ts=900.0)],
             [([1], first), ([2], second)], worktree=self.repo,
             already_discarded=set(),
-            prior_discarded=set(), base=base, kept_at=1000.0)
+            prior_discarded=set(), base=base, kept_ci=_kept_ci(1000.0))
         self.assertEqual([member.lot for member in members], [1, 2])
         self.assertEqual([item.lot for item in discarded], [9])
         self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
@@ -1014,7 +1094,7 @@ class PaquetAutoBanc(unittest.TestCase):
                                    ready_ts=900.0)],
             [([1], first)], worktree=self.repo,
             already_discarded=set(),
-            prior_discarded=set(), base=self.base, kept_at=1000.0)
+            prior_discarded=set(), base=self.base, kept_ci=_kept_ci(1000.0))
         self.assertEqual([member.lot for member in members], [1])
         self.assertEqual([item.lot for item in discarded], [8])
         self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
@@ -1583,39 +1663,82 @@ class PaquetAutoBanc(unittest.TestCase):
         self.assertEqual(paquet_auto.candidate_ready_ts(
             {"freeze": {"declared": {"at_ts": "illisible"}}}), 0.0)
 
-    def test_kept_ci_started_prend_le_plus_tot_des_runs_de_la_tete(self) -> None:
-        # #9889 (revue cx2) : la borne est le départ réel de la ci-full, lu au
-        # relevé du porteur ; un run d'une autre tête ne date rien, et le plus
-        # tôt des runs de cette tête est son départ.
+    def test_kept_ci_started_borne_par_la_creation_du_run(self) -> None:
+        # #9889 (revue cx2) : `started_ts` est le premier relevé qui a vu le
+        # run en cours, pas son départ ; la borne sûre est la **création** du
+        # run, la plus tôt des runs de la tête. Un run d'une autre tête ne
+        # date rien.
         head = "a" * 40
-        payload = {"runs": [
+        payload = {"schema": "ameesh-ci-status/1", "runs": [
             {"head_sha": head, "started_ts": 300.0, "created_ts": 200.0},
-            {"head_sha": head, "started_ts": 0, "created_ts": 250.0},
+            {"head_sha": head, "started_ts": 260.0, "created_ts": 250.0},
             {"head_sha": "b" * 40, "started_ts": 100.0, "created_ts": 100.0},
         ]}
         proc = subprocess.CompletedProcess(
             ["ameesh"], 0, json.dumps(payload).encode(), b"")
         with mock.patch.object(paquet_auto, "run_command", return_value=proc):
-            self.assertEqual(
-                paquet_auto.kept_ci_started(self.repo, 99, head), 250.0)
+            reading = paquet_auto.kept_ci_started(self.repo, 99, head)
+        self.assertTrue(reading.readable)
+        self.assertEqual(reading.created_ts, 200.0)
 
-    def test_kept_ci_started_illisible_vaut_zero(self) -> None:
-        # #9889 : sans relevé lisible, aucune preuve du départ : 0, et aucun
-        # P1 n'est admis (il attend la coupure suivante).
+    def test_kept_ci_started_sans_run_ouvre_la_fenetre(self) -> None:
+        # #9889 : relevé lisible, aucun run de la tête conservée (cible
+        # déplacée avant le premier départ) : la ci-full n'a pas démarré, la
+        # fenêtre d'admission reste ouverte. Un run d'une autre tête ne la
+        # ferme pas.
+        head = "a" * 40
+        payload = {"runs": [{"head_sha": "b" * 40, "created_ts": 100.0,
+                             "started_ts": 100.0}]}
+        proc = subprocess.CompletedProcess(
+            ["ameesh"], 0, json.dumps(payload).encode(), b"")
+        with mock.patch.object(paquet_auto, "run_command", return_value=proc):
+            reading = paquet_auto.kept_ci_started(self.repo, 99, head)
+        self.assertTrue(reading.readable)
+        self.assertEqual(reading.created_ts, 0.0)
+
+    def test_kept_ci_started_sans_run_tronque_ne_prouve_rien(self) -> None:
+        # #9889 : la liste atteint sa borne et aucun run de la tête n'y figure ;
+        # le run cherché peut être au-delà, l'absence n'est pas prouvée.
+        head = "a" * 40
+        payload = {"runs": [
+            {"head_sha": "b" * 40, "created_ts": float(100 + i),
+             "started_ts": float(101 + i)}
+            for i in range(paquet_auto.KEEP_CI_RUNS_LIMIT)]}
+        proc = subprocess.CompletedProcess(
+            ["ameesh"], 0, json.dumps(payload).encode(), b"")
+        with mock.patch.object(paquet_auto, "run_command", return_value=proc):
+            reading = paquet_auto.kept_ci_started(self.repo, 99, head)
+        self.assertFalse(reading.readable)
+        self.assertIn("tronqué", reading.why)
+
+    def test_kept_ci_started_run_sans_creation_ne_prouve_rien(self) -> None:
+        # #9889 : un run de la tête sans date de création a pu démarrer avant
+        # tous les autres ; sans borne, aucun P1 n'est admis.
+        head = "a" * 40
+        payload = {"runs": [{"head_sha": head, "created_ts": None,
+                             "started_ts": 300.0}]}
+        proc = subprocess.CompletedProcess(
+            ["ameesh"], 0, json.dumps(payload).encode(), b"")
+        with mock.patch.object(paquet_auto, "run_command", return_value=proc):
+            reading = paquet_auto.kept_ci_started(self.repo, 99, head)
+        self.assertFalse(reading.readable)
+
+    def test_kept_ci_started_illisible_ne_prouve_rien(self) -> None:
+        # #9889 : sans relevé lisible, aucune preuve du départ, aucun P1 admis.
         with mock.patch.object(paquet_auto, "run_command",
                                side_effect=paquet_auto.PaquetAutoError("ko")):
-            self.assertEqual(
-                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40), 0.0)
+            self.assertFalse(
+                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40).readable)
         refused = subprocess.CompletedProcess(["ameesh"], 1, b"", b"refus")
         with mock.patch.object(paquet_auto, "run_command",
                                return_value=refused):
-            self.assertEqual(
-                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40), 0.0)
+            self.assertFalse(
+                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40).readable)
         garbage = subprocess.CompletedProcess(["ameesh"], 0, b"pas du json", b"")
         with mock.patch.object(paquet_auto, "run_command",
                                return_value=garbage):
-            self.assertEqual(
-                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40), 0.0)
+            self.assertFalse(
+                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40).readable)
 
     def test_erreur_globale_interrompt_la_composition(self) -> None:
         payload = {
