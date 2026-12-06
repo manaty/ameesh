@@ -447,8 +447,13 @@ class AlertTest(unittest.TestCase):
 
     NOW = 1_800_000_000.0
 
-    def findings(self, data, *, attested=(), descends=lambda a, d: True, ident=5,
+    def findings(self, data, *, attested=(), descends=None, ident=5,
                  now=None):
+        # #9911 : la seule ascendance du banc est SHA → LATER ; un bouchon
+        # « tout descend de tout » ferait passer chaque venv pour en avance.
+        if descends is None:
+            def descends(a, d):
+                return (a, d) == (self.SHA, self.LATER)
         return staging_watch.executor_version_findings(
             [("mesh", dict(id=ident, data=dict(dict(
                 state="completed", sha=self.SHA, notify="mesh-design"), **data)))],
