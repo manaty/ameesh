@@ -490,7 +490,11 @@ def _git(repo: str, *args: str, check: bool = False, timeout: float = 120.0,
 
 
 def _out(repo: str, *args: str, timeout: float = 120.0) -> str:
-    return (_git(repo, *args, timeout=timeout).stdout or "").strip()
+    # #9866 : ne retirer que les fins de ligne. `str.strip()` traite aussi
+    # `\x1f` et `\x1e` comme des espaces (catégorie Unicode de ces contrôles) :
+    # le dernier commit d'un `git log --format=...%x1f...%x1e` sans corps
+    # perdait ses séparateurs, donc le dernier paquet de la plage.
+    return (_git(repo, *args, timeout=timeout).stdout or "").strip("\n")
 
 
 def fetch(repo: str, remote: str, target: str, *, tag_prefix: str = "") -> None:

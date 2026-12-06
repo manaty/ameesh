@@ -18,7 +18,6 @@ from ameesh import (db as db_mod, prevalidation_calls, radar, registry, storage,
                     train_transports, train_transport_journal, work)
 
 from .support import PgTestCase
-from .test_1467_train_cutoffs import paris_cutoff
 from .test_1467_train_review import author, verdict
 
 
@@ -34,15 +33,8 @@ class FixtureMechanics(train_policy.Versioned):
     merge_post_merge_red = "forward_or_revert"
     families = ("codex", "claude", "deepseek")
     exclude_author_family = distinct_families = True
-    # Independent packet calendar fixture; the release methods must never
-    # schedule a train. #1757's real supplier is exercised by the port probe.
-    packet_cutoffs = ("11:00", "23:00")
-    last_packet = staticmethod(paris_cutoff)
-
-    def next_packet(self, now):
-        # Explicit fixture calendar; real provider/DST tested by the port probe.
-        return now + 1234
-
+    # #9866 : plus de calendrier de paquet. Le train actif part dès qu'un lot
+    # est admissible ; les méthodes de coupure de release ne le planifient pas.
     def cutoff(self, now):
         raise AssertionError("release calendar must not schedule a packet")
 
@@ -196,43 +188,43 @@ class TrainRunnerTest(PgTestCase):
         reader = mock.Mock(return_value=dict(sha=self.head, origin="frozen", declared=freeze, causes=[]))
         return original, reader
 
-    def test_passage_intake_replays_real_generation_at_next_cutoff_then_keeps_active_manifest(self):
+    def test_passage_intake_replays_real_generation_at_admission_then_keeps_active_manifest(self):
         original, reader = self.packet_intake()
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        # #2965: anchor the cutoff before the effective freeze. The candidate
-        # is then really late (its admission instant is after the cutoff), so
-        # the generation replay is observed on the next cutoff, not because
-        # the train's own queue insertion happens to be after the cutoff.
+        # #2965/#9866: the candidate is really late until its admission proof
+        # exists; there is no packet cutoff, so it composes on the first pass
+        # after the freeze, not at a later slot.
         freeze_at = next(mark["at_ts"] for mark in
                          self.ops.milestones(original["work_item_id"], None)
                          if mark["id"] == original["frozen_id"])
-        slot = freeze_at - 1
-        rules.last_packet = lambda now: slot
+        before = freeze_at - 1
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         passage = self.passage(candidate=reader, initial=lambda db, **context: True)
-        result = passage.step(self.db, slot)
+        result = passage.step(self.db, before)
         self.assertEqual(result["result"], "idle", result)
         entry = result["enrollment"]["admitted"][0]["entry"]
+        # #9866: the admission instant is when freeze *and verdicts* complete
+        # (a few DB writes after `freeze_at`); step from it, never from a
+        # fixed second after the freeze, or a slow bench makes the row late.
+        admitted_at = float(result["enrollment"]["admitted"][0]["proof"]["members"][0]
+                            ["history"]["reviews"]["admitted_ts"])
         self.assertGreater(entry["generation"], original["generation"])
         self.assertEqual(result["enrollment"]["deferred"], [])
         self.assertEqual(self.api_calls, [])
         self.assertIsNone(self.ops.train_read(self.key))
-        rules.last_packet = lambda now: slot if now < slot + 3600 else slot + 3600
         shutil.rmtree(passage.repository_path())
         other_db = db_mod.connect(self.__class__.cfg)
         self.addCleanup(other_db.close)
         restarted = self.passage(candidate=reader)  # No initial-history fixture on replay.
-        result = restarted.step(other_db, slot + 1)
-        self.assertEqual(result["result"], "idle", result)
-        self.assertEqual(result["enrollment"]["admitted"][0]["entry"], entry)
-        result = restarted.step(other_db, slot + 3600)
+        result = restarted.step(other_db, admitted_at + 1)
         self.assertEqual(result["result"], "ci", result)
+        self.assertEqual(result["enrollment"]["admitted"][0]["entry"], entry)
         plan = result["plan"]
         self.assertEqual([train.identity(row) for row in plan["members"]], [train.identity(entry)])
         self.assertEqual(self.git(self.origin, "rev-parse", plan["branch"]), plan["head"])
         reader.reset_mock()
-        result = restarted.step(other_db, slot + 3601)
+        result = restarted.step(other_db, admitted_at + 2)
         self.assertEqual(result["result"], "awaiting-fire", result)
         self.assertNotIn("enrollment", result)
         reader.assert_not_called()
@@ -359,12 +351,10 @@ class TrainRunnerTest(PgTestCase):
         self.assertEqual(self.ops.milestones(item_id, None), marks)
         self.assertEqual(self.api_calls, [])
 
-        # #2965: anchor the cutoff before the effective freeze so the
-        # candidate is late by its own admission instant, never merely by the
-        # queue insertion the train just wrote after the cutoff.
+        # #2965/#9866: before its admission instant the candidate is late;
+        # no cutoff is involved, and the first pass after that instant composes.
         slot = freeze["at_ts"] - 1
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        rules.last_packet = lambda now: slot if now < slot + 3600 else slot + 3600
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         self.assertEqual(passage.step(self.db, slot + 1), {"result": "idle"})
@@ -385,7 +375,12 @@ class TrainRunnerTest(PgTestCase):
             candidate, self.base, actor="restarted-fixture")
         self.assertEqual(replay, enrolled)
         self.assertEqual(self.ops.milestones(item_id, None), marks)
-        result = restarted.step(other_db, slot + 3600)
+        # The freeze and its two verdicts complete the admission a few DB
+        # writes later; stepping at a fixed second after the freeze made the
+        # row late on a slow bench (packet #9923). Read the actual instant.
+        admitted_at = float(enrolled["proof"]["members"][0]["history"]["reviews"]
+                            ["admitted_ts"])
+        result = restarted.step(other_db, admitted_at + 1)
         self.assertEqual(result["result"], "ci", result)
         plan = result["plan"]
         self.assertEqual([train.identity(row) for row in plan["members"]], [train.identity(entry)])
@@ -405,21 +400,20 @@ class TrainRunnerTest(PgTestCase):
         self.assertEqual(receipts, [dict(generation=entry["generation"], kind="packet")])
         self.assertEqual(self.notices, [])
 
-    def test_candidate_admissible_before_the_cutoff_is_composed_at_that_cutoff(self):
+    def test_candidate_admissible_before_the_pass_is_composed_on_it(self):
         """#2965 (a): the train's own enrollment is not a late admission."""
         _, reader = self.packet_intake()
         slot = self.db.query(
             "SELECT extract(epoch from clock_timestamp())::float8 AS ts")[0]["ts"]
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        rules.last_packet = lambda now: slot
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         passage = self.passage(candidate=reader, initial=lambda db, **context: True)
         result = passage.step(self.db, slot)
         self.assertEqual(result["result"], "ci", result)
         entry = result["enrollment"]["admitted"][0]["entry"]
-        # The queue insertion is after the cutoff; only the admission proof,
-        # completed before it, admits the candidate into this packet.
+        # The queue insertion is after the pass instant; only the admission
+        # proof, completed before it, admits the candidate into this packet.
         self.assertGreater(entry["queued_ts"], slot)
         self.assertLess(
             result["enrollment"]["admitted"][0]["proof"]["members"][0]["history"]
@@ -429,7 +423,7 @@ class TrainRunnerTest(PgTestCase):
         self.assertEqual(self.git(self.origin, "rev-parse", result["plan"]["branch"]),
                          result["plan"]["head"])
 
-    def test_last_verdict_after_the_cutoff_makes_the_candidate_late(self):
+    def test_last_verdict_after_the_pass_makes_the_candidate_late(self):
         """#2965 (b): the completing verdict is dated, not the enrollment."""
         original, reader = self.packet_intake()
         item_id = original["work_item_id"]
@@ -440,7 +434,6 @@ class TrainRunnerTest(PgTestCase):
         self.assertLess(verdicts[0]["at_ts"], verdicts[1]["at_ts"])
         slot = (verdicts[0]["at_ts"] + verdicts[1]["at_ts"]) / 2
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        rules.last_packet = lambda now: slot if now < slot + 3600 else slot + 3600
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         passage = self.passage(candidate=reader, initial=lambda db, **context: True)
@@ -448,12 +441,12 @@ class TrainRunnerTest(PgTestCase):
         self.assertEqual(result["result"], "idle", result)
         entry = result["enrollment"]["admitted"][0]["entry"]
         self.assertIsNone(self.ops.train_read(self.key))
-        result = passage.step(self.db, slot + 3600)
+        result = passage.step(self.db, verdicts[1]["at_ts"] + 1)
         self.assertEqual(result["result"], "ci", result)
         self.assertEqual([train.identity(row) for row in result["plan"]["members"]],
                          [train.identity(entry)])
 
-    def test_manual_queue_admission_after_the_cutoff_stays_late(self):
+    def test_manual_queue_admission_after_the_pass_stays_late(self):
         """#2965 (d): a hand-queued admission is never re-dated by its gate."""
         original = self.ops.queue(None)[0]
         slot = self.db.query(
@@ -461,42 +454,37 @@ class TrainRunnerTest(PgTestCase):
         self.db.execute("UPDATE merge_queue SET queued_at = to_timestamp(%s)"
                         " WHERE work_item_id = %s", (slot + 60, original["work_item_id"]))
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        rules.last_packet = lambda now: slot if now < slot + 3600 else slot + 3600
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         passage = self.passage()
         self.assertEqual(passage.step(self.db, slot + 1), {"result": "idle"})
         self.assertIsNone(self.ops.train_read(self.key))
-        result = passage.step(self.db, slot + 3600)
+        result = passage.step(self.db, slot + 61)
         self.assertEqual(result["result"], "ci", result)
         self.assertEqual([row["work_item_id"] for row in result["plan"]["members"]],
                          [original["work_item_id"]])
 
-    def test_scheduled_passage_uses_compiled_calendar_with_real_sql_and_reservation(self):
+    def test_scheduled_passage_uses_the_service_recheck_with_real_sql_and_reservation(self):
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        rules.next_packet = mock.Mock(return_value=self.now + 1234)
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         passage = self.passage()
         result, deadline = passage.scheduled_step(self.db, self.now)
         self.assertEqual(result["result"], "ci", result)
-        self.assertEqual(deadline, self.now + 1234)
+        self.assertEqual(deadline, self.now + train_runner.IDLE_RECHECK_S)
         self.mechanics.load.assert_called_once()
-        rules.next_packet.assert_called_once_with(self.now)
         self.assertEqual(self.passage(owner="competing").step(self.db, self.now)["result"], "busy")
         self.assertEqual(self.ops.train_read(self.key)["plan"]["head"], result["plan"]["head"])
 
-    def test_release_calendar_cannot_replace_absent_packet_calendar(self):
+    def test_active_train_does_not_require_a_compiled_packet_calendar(self):
+        """#9866 : la cadence n'est plus lue, ni exigée, par le train actif."""
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
-        for fields in (dict(packet_cutoffs=None), dict(packet_cutoffs=()),
-                       dict(last_packet=None), dict(next_packet=None)):
-            with self.subTest(fields=fields), mock.patch.multiple(rules, **fields):
-                with self.assertRaisesRegex(train.TrainError, "explicit compiled packet calendar"):
-                    self.passage().step(self.db, self.now)
-        self.assertEqual(self.db.query("SELECT target FROM merge_locks"), [])
-        self.assertEqual(self.api_calls, [])
+        result, deadline = self.passage().scheduled_step(self.db, self.now)
+        self.assertEqual(result["result"], "ci", result)
+        self.assertEqual(deadline, self.now + train_runner.IDLE_RECHECK_S)
+        self.assertEqual(self.ops.train_read(self.key)["plan"]["head"], result["plan"]["head"])
 
     def test_competing_runner_cannot_touch_the_reserved_train_or_share_its_clone(self):
         first, second = self.passage(), self.passage(owner="runner-b")
@@ -580,7 +568,7 @@ class TrainRunnerTest(PgTestCase):
     def test_provider_and_ci_contract_are_required_before_reserving_target(self):
         for overrides, message in ((dict(provider=None), "provenance provider"),
                                    (dict(mechanics=None), "mechanics provider"),
-                                   (dict(policy=train.Policy(enabled=True, build_beta=False)), "canon cutoffs"),
+                                   (dict(policy=train.Policy(enabled=True, build_beta=False)), "build/beta packet mode"),
                                    (dict(workflows=()), "complete required workflow"),
                                    (dict(policy_commit="HEAD"), "exact audited canon commit")):
             with self.subTest(overrides=overrides), self.assertRaisesRegex(
@@ -588,16 +576,16 @@ class TrainRunnerTest(PgTestCase):
                 self.passage(**overrides).step(self.db, self.now)
         self.assertEqual(self.db.query("SELECT target FROM merge_locks"), [])
 
-    def test_compiled_calendar_controls_admission_cutoff_and_survives_restart(self):
+    def test_admission_instant_controls_the_packet_and_survives_restart(self):
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        # The calendar is a trusted compiled port. Choosing times relative
-        # to the actual queue timestamp keeps this independent of wall time.
+        # The admission instant is the actual queue timestamp; no calendar is
+        # involved. Choosing times relative to it keeps this independent of
+        # wall time.
         queued = self.ops.queue(None)[0]["queued_ts"]
-        rules.last_packet = lambda now: queued - 1 if now < queued + 100 else queued + 100
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         passage = self.passage(policy=train.Policy(enabled=True))
-        self.assertEqual(passage.step(self.db, queued + 50)["result"], "idle")
+        self.assertEqual(passage.step(self.db, queued - 50)["result"], "idle")
         self.assertEqual(self.api_calls, [])
         result = passage.step(self.db, queued + 100)
         self.assertEqual(result["result"], "ci", result)
@@ -606,59 +594,39 @@ class TrainRunnerTest(PgTestCase):
         self.assertEqual(len(self.ops.train_read(self.key)["attempts"]), 1)
         self.mechanics.load.assert_called_with(self.publisher, self.base, self.project.name)
 
-    def dst_passage(self, epochs):
-        # Explicit consumer fixture, not an implementation of the calendar.
-        # The cross-branch probe overrides this with #1757's real loader.
+    def test_pending_packet_survives_a_restart_on_a_fresh_connection(self):
+        """#9866: no cutoff to replay; a pending packet is read on its head."""
+        first = self.now
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        rules.merge_named_fire = False
-        rules.packet_cutoffs = tuple("%02d:00" % hour for hour in range(24))
-        rules.last_packet = lambda now: max(at for at in epochs if at <= now)
-        rules.next_packet = lambda now: min(at for at in epochs if at > now)
+        rules.merge_named_fire = False  # automatic merge: the green packet lands
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
-        return self.passage()
-
-    def pending_packet_across_dst(self, instants):
-        first, second, following = [datetime.fromisoformat(at).timestamp() for at in instants]
         self.db.execute("UPDATE merge_queue SET queued_at=to_timestamp(%s)", [first - 1])
-        passage = self.dst_passage((first, second, following))
-        rules = passage.runtime(self.db).policy.schedule
-        self.assertEqual(rules.last_packet(first + 5), first)
-        self.assertEqual(rules.last_packet(second + 5), second)
+        passage = self.passage()
         start = train_ci.GitHub.start
         with mock.patch.object(train_ci.GitHub, "start", autospec=True, side_effect=start) as ci_start:
-            result, deadline = passage.scheduled_step(self.db, first + 5)
+            result, deadline = passage.scheduled_step(self.db, first)
             self.assertEqual(result["result"], "ci", result)
-            self.assertEqual(deadline, second)
+            self.assertEqual(deadline, first + train_runner.IDLE_RECHECK_S)
             plan = result["plan"]
             other_db = db_mod.connect(self.__class__.cfg)
             self.addCleanup(other_db.close)
-            resumed = self.dst_passage((first, second, following))
+            resumed = self.passage()
             pending = dict(head=plan["head"], tree=plan["tree"], status="pending", complete=False)
             with mock.patch.object(train_ci.GitHub, "read", return_value=pending):
-                result, deadline = resumed.scheduled_step(other_db, second + 5)
+                result, deadline = resumed.scheduled_step(other_db, first + 100)
             self.assertEqual(result["result"], "ci", result)
             self.assertEqual(train.digest(result["plan"]), train.digest(plan))
-            self.assertEqual(deadline, following)
+            self.assertEqual(deadline, first + 100 + train_runner.IDLE_RECHECK_S)
             self.assertEqual(len(self.ops.train_read(self.key)["attempts"]), 1)
             self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
-            result, _ = resumed.scheduled_step(other_db, second + 10)
+            result, deadline = resumed.scheduled_step(other_db, first + 101)
             self.assertEqual(result["result"], "landed", result)
             self.assertEqual(self.git(self.origin, "rev-parse", "main"), plan["head"])
             ci_start.assert_called_once()
         self.assertEqual(self.git(self.origin, "for-each-ref", "--format=%(refname)",
                                   "refs/heads/integration/").splitlines(),
                          ["refs/heads/" + plan["branch"]])
-
-    def test_pending_packet_survives_repeated_hour_on_fresh_connection(self):
-        self.pending_packet_across_dst(("2026-10-25T02:00:00+02:00",
-                                       "2026-10-25T02:00:00+01:00",
-                                       "2026-10-25T03:00:00+01:00"))
-
-    def test_pending_packet_survives_spring_gap_on_fresh_connection(self):
-        self.pending_packet_across_dst(("2026-03-29T01:00:00+01:00",
-                                       "2026-03-29T03:00:00+02:00",
-                                       "2026-03-29T04:00:00+02:00"))
 
     def test_missing_invalid_or_incompatible_compiled_policy_refuses_before_effect(self):
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
@@ -982,12 +950,9 @@ class TrainRunnerTest(PgTestCase):
 
     def test_missing_merge_contract_never_falls_back_to_named_fire(self):
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
-        # le calendrier compile est exige avant la politique de fusion : le
-        # gabarit doit le porter pour que le controle vise tombe (les champs de
-        # fusion, eux, manquent volontairement au SimpleNamespace).
-        fields = dict(vars(rules), schema=rules.schema, ci_packet=rules.ci_packet,
-                      packet_cutoffs=rules.packet_cutoffs, last_packet=rules.last_packet,
-                      next_packet=rules.next_packet)
+        # le gabarit porte les champs lus avant la politique de fusion ; les
+        # champs de fusion, eux, manquent volontairement au SimpleNamespace.
+        fields = dict(vars(rules), schema=rules.schema, ci_packet=rules.ci_packet)
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = types.SimpleNamespace(**fields)
         with self.assertRaisesRegex(train.TrainError, "explicit compiled packet merge policy"):

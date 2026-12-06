@@ -500,6 +500,12 @@ class Mailbox(interface.Mailbox):
                    OR payload @> '{"verdict": true}'::jsonb
                    OR payload @> '{"arbitration": true}'::jsonb
                    OR payload ? 'reassigned')%s
+              -- #9886 : un verdict requalifié en information (tête remplacée
+              -- par un gel) attend le tour suivant, il n'interrompt pas.
+              -- L'avis de réassignation (#5006) porte `info` ET `reassigned`
+              -- par construction : il reste remis en cours de tour.
+              AND NOT (payload @> '{"info": true}'::jsonb
+                       AND NOT (payload ? 'reassigned'))
               AND NOT EXISTS (
                   SELECT 1 FROM agent_registry v
                   WHERE v.name = m.recipient AND (%s)

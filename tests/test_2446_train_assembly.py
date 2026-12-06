@@ -265,21 +265,28 @@ class AssemblyTest(unittest.TestCase):
         with self.assertRaisesRegex(train.TrainError, "compiled canon refused"):
             self.assemble(train=dict(self.config, projects={"ameesh": project}))
 
-    def test_canon_must_declare_the_packet_calendar_and_full_packet_ci(self):
+    def test_active_canon_need_not_declare_a_packet_calendar_but_shadow_does(self):
+        """#9866 : le train actif n'a plus de cadence ; l'ombre en a besoin."""
         before, _, after = MECHANICS.partition("packets:")
         _, _, rest = after.partition("build:")
         no_cadence = _Repo(os.path.join(self.tmp.name, "no-cadence"),
                            mechanics_text=before + "build:" + rest)
         project = dict(self.config["projects"]["ameesh"], canon=no_cadence.root,
                        canon_commit=no_cadence.git("rev-parse", "HEAD"))
+        # shadow compares one plan per compiled cutoff: without one, it refuses.
         with self.assertRaisesRegex(train.TrainError, "packet cadence"):
             self.assemble(train=dict(self.config, projects={"ameesh": project}))
+        # active composes on any ready lot; no calendar is required.
+        result = self.assemble(train=dict(self.config, mode="active",
+                                          projects={"ameesh": project}))
+        self.assertIsInstance(result.passages[0], train_runner.Passage)
         impacted = _Repo(os.path.join(self.tmp.name, "impacted"),
                          mechanics_text=MECHANICS.replace("packet: full", "packet: impacted"))
         project = dict(self.config["projects"]["ameesh"], canon=impacted.root,
                        canon_commit=impacted.git("rev-parse", "HEAD"))
         with self.assertRaisesRegex(train.TrainError, "full packet CI"):
-            self.assemble(train=dict(self.config, projects={"ameesh": project}))
+            self.assemble(train=dict(self.config, mode="active",
+                                     projects={"ameesh": project}))
 
     def test_deadline_is_never_a_default(self):
         project = dict(self.config["projects"]["ameesh"])

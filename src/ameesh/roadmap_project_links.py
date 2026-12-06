@@ -44,14 +44,19 @@ def open_canon(current, attached):
 
 def change_link(db, project_id, *, target_kind, target_id, relation, action, actor,
                 expected_revision, expected_version, request_id, binding_id=None,
-                signed_decision=None, milestone=None):
+                signed_decision=None, milestone=None, approval=None):
     """Record one change and return its receipt. Retries return the original receipt.
 
     The caller supplies the bound actor, current canon revision and link_version
     from its read. A request ID is unique within the project's link journal.
-    `verify` turns a proposed attachment into a verified one and requires
-    `signed_decision`: an owner-signed decision whose answered option names
-    the clause `roadmap_signed.link_scope` of that proposal (#9747).
+    `verify` turns a proposed attachment into a verified one. The responsible
+    human or a human link delegate applies it with `signed_decision`: an
+    owner-signed decision whose answered option names the clause
+    `roadmap_signed.link_scope` of that proposal (#9747). A bound agent
+    declared in `delegates.links` applies it with `approval` (the responsible
+    human or a human link delegate, the instant and the external reference)
+    and its active L41 binding; no signed decision is then used (#9898).
+    Exactly one of the two authorizations verifies, and only `verify`.
     """
     if action not in ("attach", "detach", "verify") or relation not in ("contribution", "prerequisite"):
         raise LinkError("expected attach/detach/verify and contribution/prerequisite")
@@ -64,8 +69,17 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         actor = actor.removeprefix("agent:")
     if type(expected_version) is not int or expected_version < 0:
         raise LinkError("expected a nonnegative integer link version")
-    if (signed_decision is not None) != (action == "verify"):
-        raise LinkError("a signed decision is required to verify, and only to verify")
+    if action == "verify":
+        if (signed_decision is None) == (approval is None):
+            raise LinkError("exactly one of a signed decision or an approval reference is "
+                            "required to verify")
+    elif signed_decision is not None or approval is not None:
+        raise LinkError("a signed decision or an approval reference is only to verify a proposed link")
+    if approval is not None:
+        try:
+            approval = lifecycle.approval_reference(approval)
+        except lifecycle.LifecycleError as exc:
+            raise LinkError(str(exc)) from exc
     if milestone is not None:
         if (not isinstance(milestone, str) or not milestone.strip()
                 or "\x00" in milestone):
@@ -91,11 +105,11 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
         if previous:
             receipt = previous[0]
             command = (expected_revision, expected_version + 1, action, relation, target_kind, target_id,
-                       signed_decision)
+                       signed_decision, approval)
             if (not _same_agent(tx, receipt["actor"], actor)
                     or command != tuple(receipt[k] for k in ("revision", "version", "action",
                                                              "relation", "target_kind", "target_id",
-                                                             "signed_decision"))
+                                                             "signed_decision", "approval"))
                     or (action == "attach" and receipt.get("milestone") != milestone)):
                 raise LinkError("request ID already used for a different change")
             return receipt
@@ -110,11 +124,23 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             for delegate in delegates))
         if actor != definition.get("responsible") and not delegated:
             raise LinkError("project link requires the responsible or a declared delegate")
-        if action == "verify" and not human:
-            # #9747 : the signed decision is the authority; applying it is the
-            # storage owner's gesture (no SECURITY DEFINER for agents).
-            raise LinkError("a signed verification is applied by the responsible human or a "
-                            "human link delegate, from the storage-owner connection")
+        if action == "verify":
+            if human:
+                if approval is not None:
+                    raise LinkError("a human link verification is signed, not an approval reference")
+            else:
+                if signed_decision is not None:
+                    # #9747 / #9898 : the signed decision is the storage
+                    # owner's gesture; an agent never uses it.
+                    raise LinkError("an agent verifies a proposed link with an approval reference; "
+                                    "a signed decision is applied by the responsible human from the "
+                                    "storage-owner connection")
+                allowed = {definition.get("responsible")}
+                allowed.update(delegate for delegate in delegates
+                               if isinstance(delegate, str) and delegate.startswith("human:"))
+                if approval["human"] not in allowed:
+                    raise LinkError("the approval reference must name the project's responsible "
+                                    "human or a human link delegate")
         if not human and (type(binding_id) is not int or binding_id <= 0):
             raise LinkError("project link requires an active L41 session binding")
         if store.version(tx, project_id) != expected_version:
@@ -145,7 +171,7 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             if action == "verify" and (not previous_state or previous_state["action"] != "attach"
                                        or previous_state["verification"] != "proposed"):
                 raise LinkError("link is not awaiting verification")
-            if action == "verify":
+            if action == "verify" and human:
                 try:
                     roadmap_signed.check(tx, signed_decision,
                                          roadmap_signed.link_scope(project_id, previous_state))
@@ -158,10 +184,14 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             effective_milestone = milestone
         elif action == "verify" and previous_state:
             effective_milestone = previous_state.get("milestone")
+        # #9898 : only the agent's approval path journals a delegated event.
+        event_delegated = action == "verify" and not human
         return store.append(tx, project_id, expected_version + 1, request_id, expected_revision,
                             action, relation, lot_id, package_id, canon, actor,
                             "verified" if human or action == "verify" else "proposed", binding_id,
-                            signed_decision, effective_milestone)
+                            signed_decision, effective_milestone,
+                            approval=approval if event_delegated else None,
+                            delegated=event_delegated)
 
 
 def _path(row):

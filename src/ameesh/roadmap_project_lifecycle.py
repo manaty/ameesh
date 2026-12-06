@@ -104,12 +104,14 @@ def _agent_name(actor):
     return actor[len("agent:"):] if actor.startswith("agent:") else actor
 
 
-def _approval(value):
+def approval_reference(value):
     """The approval reference an agent delegate attaches to its decision.
 
     It names the approving human, the approval instant and the external
-    reference kept by the client. The human must be the project's responsible:
-    an agent acts on that human's behalf, never on another principal's.
+    reference kept by the client. The caller checks that the named human is the
+    one the card authorizes: the project's responsible for a date delegate
+    (#9802), the responsible or a human link delegate for a link verification
+    (#9898). This helper only checks the shape.
     """
     _fields(value, ["human", "at", "ref"])
     human = _text(value["human"], "approval human")
@@ -366,7 +368,7 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
     if not isinstance(data, dict):
         raise LifecycleError("operation data must be a JSON object")
     if approval is not None:
-        approval = _approval(approval)
+        approval = approval_reference(approval)
     if binding_id is not None and (type(binding_id) is not int or binding_id <= 0):
         raise LifecycleError("binding_id must be a positive integer")
     decision = dict(operation=operation, actor=actor, revision=revision, data=data,

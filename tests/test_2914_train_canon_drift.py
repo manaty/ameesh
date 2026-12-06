@@ -279,6 +279,7 @@ class _Rules:
     commit = PIN
     project = "ameesh"
     ci_packet = "full"
+    packet_cutoffs = ("11:00", "23:00")
 
     @staticmethod
     def next_packet(now):

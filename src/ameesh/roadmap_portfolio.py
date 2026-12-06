@@ -48,7 +48,8 @@ def parse_decision(text):
             raise ValueError("attach/detach/verify need relation, target_kind and target_id")
         if "milestone" in data_fields and doc["operation"] != "attach":
             raise ValueError("only attach names a milestone")
-        optional = {"signed_decision"} if doc["operation"] == "verify" else set()
+        optional = ({"signed_decision", "approval"}
+                    if doc["operation"] == "verify" else set())
     else:
         required.add("source")
         optional = {"reason"}
@@ -60,6 +61,8 @@ def parse_decision(text):
         raise ValueError("missing fields: " + ", ".join(sorted(missing)))
     if unknown := doc.keys() - required - optional:
         raise ValueError("unknown fields: " + ", ".join(sorted(unknown)))
+    if "approval" in doc and "signed_decision" in doc:
+        raise ValueError("a decision takes an approval reference or a signed decision, not both")
     if "approval" in doc:
         if not isinstance(doc["approval"], dict) or set(doc["approval"]) != {"human", "at", "ref"}:
             raise ValueError("approval needs human, at and ref")
@@ -73,6 +76,7 @@ def apply(db, project_id, doc, actor, binding_id=None):
                                  action=doc["operation"], actor=actor, expected_revision=doc["revision"],
                                  request_id=doc["decision_id"], expected_version=doc["expected_version"], binding_id=binding_id,
                                  signed_decision=doc.get("signed_decision"),
+                                 approval=doc.get("approval"),
                                  milestone=doc["data"].get("milestone"))
     return lifecycle.apply(db, project_id, actor=actor, revision=doc["revision"],
                            expected_version=doc["expected_version"], decision_id=doc["decision_id"],
@@ -84,6 +88,13 @@ def apply(db, project_id, doc, actor, binding_id=None):
 def scope(tx, project_id, doc, actor):
     """The clause an owner-signed decision must name to approve this document (#9747)."""
     if doc["operation"] == "verify":
+        if doc.get("approval") is not None:
+            # #9898 : a delegated verification is authorized by the Project
+            # card's approval reference, not by an owner signature; there is no
+            # clause to name. The signed flow still asks for the clause before
+            # the decision exists, so a verify document without either
+            # authorization keeps its clause.
+            raise ValueError("an approval reference has no signed decision clause")
         data = doc["data"]
         target = links._lot_id(data["target_id"]) if data["target_kind"] == "lot" else data["target_id"]
         lot_id, package_id = (target, None) if data["target_kind"] == "lot" else (None, target)
@@ -191,12 +202,12 @@ def run(db, cfg, args, doc=None):
     if args.command == "apply":
         binding_id = None
         if not actor.startswith("human:") and (
-                doc["operation"] in ("attach", "detach")
+                doc["operation"] in ("attach", "detach", "verify")
                 or doc["operation"] in lifecycle.DELEGATED_OPERATIONS):
             from . import session_bindings
             row = session_bindings.by_ancestry(cfg, db)
             if not row or row.get("agent") != actor:
-                what = ("project link" if doc["operation"] in ("attach", "detach")
+                what = ("project link" if doc["operation"] in ("attach", "detach", "verify")
                         else "delegated project decision")
                 raise ValueError("%s requires this agent's active L41 session binding" % what)
             binding_id = row["id"]

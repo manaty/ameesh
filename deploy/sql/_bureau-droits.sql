@@ -10,8 +10,9 @@
 --   (#7870, `work external-executor <lot> --clear`), reçus de provenance
 --   (hooks), `agent-mail send|inbox|list` ; propositions de liens de projet
 --   (#9768, `portfolio apply` : lecture du projet et du journal, ajout d'un
---   événement `proposed` ; la garde 0637 vérifie l'acteur, l'hôte, la
---   délégation et la liaison L41).
+--   événement `proposed`, ou `verified` délégué avec approbation et
+--   `delegated=true` #9898 ; la garde invoker vérifie l'acteur, l'hôte, la
+--   délégation, la liaison L41 et la forme de l'approbation).
 --   #7565 : `release catchup` lit les attestations via la vue barrière
 --   ameesh_staging_attestations (staging.attested seulement), et les preuves
 --   publiques des décisions approuvées déjà consommées via la vue barrière

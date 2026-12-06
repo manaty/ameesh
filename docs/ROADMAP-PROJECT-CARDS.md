@@ -34,8 +34,11 @@ target: 2027-Q1
 
 An optional `delegates` object names the principals allowed to act for the
 responsible human. `links` lists humans or agents allowed to attach and detach
-project links; only a human delegate (or the responsible human) applies a
-signed verification. `dates` lists the humans and agents allowed to record
+project links; a bound agent link delegate may also verify a proposal with an
+approval reference, while only a human delegate (or the responsible human)
+applies a signed verification from the storage-owner connection. The approval
+names the responsible human or a human link delegate; the card is the authority
+granted to the agent. `dates` lists the humans and agents allowed to record
 milestones and date decisions. A human date delegate still needs an
 owner-signed decision for `accept-target` and `revise-forecast`. A bound agent
 date delegate records `milestone`, `accept-target` and `revise-forecast` with a
