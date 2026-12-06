@@ -868,6 +868,24 @@ def verify_recorded(db: Db, item_id: int, row: dict, sha: str, *, supersedes=())
     return recorded
 
 
+def _carried_verdict_pairs(plan: dict | None) -> tuple[tuple[str, str], ...]:
+    """#9886 : les couples `(acteur, tête)` des blocages que le report #2442
+    s'apprête à copier sur la tête gelée, d'après le plan lu avant le gel.
+
+    Le plan est une lecture préalable (`would_carry`) : la copie n'existe pas
+    encore quand le courrier de la tête remplacée est requalifié. Sans ces
+    couples, un blocage reporté perdrait son réveil (B mty-amh-impl-12)."""
+    pairs: list[tuple[str, str]] = []
+    for entry in (plan or {}).get("carried") or ():
+        if str((entry or {}).get("verdict") or "") != "blocked":
+            continue
+        actor = str((entry or {}).get("actor") or "").strip()
+        head = str((entry or {}).get("from") or "").strip()
+        if actor and head and (actor, head) not in pairs:
+            pairs.append((actor, head))
+    return tuple(pairs)
+
+
 def milestone(
     db: Db,
     item_id: int,
@@ -1264,6 +1282,7 @@ def milestone(
     drain: list | None = None
     prepared = None
     same_head = False
+    carried_pairs: tuple[tuple[str, str], ...] = ()
     carry_repo = ((os.path.abspath(repo) if repo else str(freeze_info.get("repo") or ""))
                   if kind == "frozen" else "")
     previous = None
@@ -1298,6 +1317,7 @@ def milestone(
                 # contrôle le portent sur ce chemin différé.
                 plan = activation.carried_plan(cfg, db, item_id, sha,
                                                repo=carry_repo or None)
+                carried_pairs = _carried_verdict_pairs(plan)
                 carried = (plan if plan and not plan.get("refused") else None)
                 if carried:
                     on_frozen = activation.hook(cfg, outcome, carried=carried)
@@ -1317,6 +1337,7 @@ def milestone(
                 # sinon un hôte sans réglage radar rend `no-repository`.
                 plan = activation.carried_plan(cfg, db, item_id, sha,
                                                repo=carry_repo or None)
+                carried_pairs = _carried_verdict_pairs(plan)
                 # Un plan partiel (certains verdicts reportables, d'autres non,
                 # #4582) ne fait pas s'abstenir : la désignation tourne pour les
                 # sièges manquants, et ses relecteurs reportés ne sont pas relancés.
@@ -1366,16 +1387,21 @@ def milestone(
         # #9886 : le gel remplace la tête des verdicts cités. Le courrier
         # encore non remis à l'auteur qui rapporte un tel verdict devient une
         # information, dans la transaction du jalon : un gel visible sans sa
-        # requalification n'existe pas. L'acteur du gel est l'auteur qui
-        # vient de regeler ; l'assigné est couvert par la fonction.
+        # requalification n'existe pas. Un retour A→B→A réactive le courrier ;
+        # les blocages que le report #2442 s'apprête à copier sur la nouvelle
+        # tête (`carried_pairs`) restent actifs malgré la copie encore absente.
+        # L'acteur du gel est l'auteur qui vient de regeler ; l'assigné est
+        # couvert par la fonction.
         mail_following = on_frozen
-        def supersede_mail_hook(tx, milestone, after_commit):
+        def reconcile_mail_hook(tx, milestone, after_commit):
             from . import mail as mail_mod
-            mail_mod.supersede_pending_verdict_mail(
-                tx, item_id, extra_recipients=(milestone.get("actor") or "",))
+            mail_mod.reconcile_pending_verdict_mail(
+                tx, item_id,
+                extra_recipients=(milestone.get("actor") or "",),
+                carried=carried_pairs)
             if mail_following is not None:
                 mail_following(tx, milestone, after_commit)
-        on_frozen = supersede_mail_hook
+        on_frozen = reconcile_mail_hook
     row = storage.of(db).work.add_milestone(
         item_id, kind, sha=sha.strip(), actor=actor, verdict=verdict, note=note.strip(),
         on_frozen=on_frozen, after_commit=after_commit, proof=proof)
@@ -1385,12 +1411,13 @@ def milestone(
             record(db.cfg, db)
     if kind == "verdict" and verdict == "blocked":
         # #9886 : un courrier de verdict peut précéder son jalon (ordre
-        # inverse du geste courant). Si un gel a déjà remplacé sa tête, il
-        # devient une information maintenant. Un échec de cette
-        # requalification ne défait pas le verdict écrit.
+        # inverse du geste courant). Si un gel, même antérieur au jalon, a
+        # remplacé sa tête, il devient une information maintenant — et
+        # redevient actif si cette tête est la tête courante. Un échec de
+        # cette requalification ne défait pas le verdict écrit.
         try:
             from . import mail as mail_mod
-            mail_mod.supersede_pending_verdict_mail(
+            mail_mod.reconcile_pending_verdict_mail(
                 db, item_id, extra_recipients=(actor or "",))
         except Exception as exc:  # noqa: BLE001 - le verdict est écrit
             print("warning: superseded verdict mail not marked: %s" % exc,
