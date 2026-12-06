@@ -398,6 +398,12 @@ GH_TIMEOUT = 124
 
 
 def _gh(args: list[str], *, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    # #9865 : une PR ouverte par le feu ne cite aucun contenu d'un dépôt privé
+    # dans un dépôt public ; le refus nomme la référence, rien n'est publié.
+    from .github_publication import refusal
+    refused = refusal(args)
+    if refused:
+        return subprocess.CompletedProcess(["gh", *args], 1, "", refused)
     try:
         return subprocess.run(["gh", *args], capture_output=True, text=True,
                               timeout=timeout, check=False,
