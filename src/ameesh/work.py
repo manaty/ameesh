@@ -5797,6 +5797,19 @@ def move(db: Db, item_id: int, state: str, *, note: str = "", actor: str = "",
     if unfrozen:
         row["freeze_warning"] = unfrozen
     if state == lifecycle.VALIDATED:
+        # #9866 : le train actif n'a plus de créneau compilé pour relire un lot
+        # devenu prêt. Le move explicite vers `validated` réveille donc son
+        # service. C'est un indice de routage sans autorité : la passe relit
+        # toutes les preuves, et un lot sans sujet de train (ancien schéma,
+        # cible vide) ne retient pas le move.
+        from . import merge_queue, train_events
+        try:
+            train_events.emit(db, kind="verdict",
+                              project=item.get("app") or "",
+                              target=merge_queue._remote_branch(
+                                  item.get("branch_target") or ""))
+        except Exception:  # noqa: BLE001 - le move est écrit ; le recheck couvre
+            pass
         # #9755 : un move explicite vers `validated` est un GO aussi (report de
         # verdicts, correction de quorum) : le courrier de fusion du canon part
         # ici. Idempotent par tête, un second passage ne le renvoie pas.

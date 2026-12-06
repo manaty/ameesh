@@ -87,16 +87,16 @@ class MemberDeferred(TrainError):
 @dataclass(frozen=True)
 class Policy:
     enabled: bool = False
-    # Build/beta uses the installed passage's compiled packet calendar.
+    # Build/beta: a ready lot starts a packet as soon as no packet is in
+    # progress. There is no compiled packet calendar (#9866, owner decision
+    # #244975 a): the target reservation still guarantees one packet CI at a
+    # time. The count/interval limits remain for the historical non-beta mode.
     build_beta: bool = True
     interval_s: int = 3600
     threshold: int = 5
     # No implicit extra CI for the packet-replaces-lot-CI rule (canon §12).
     ci_mode: str = "packet"
     max_failures: int = 8
-    # The installed passage supplies the compiled canon calendar (#1616).
-    # None has no calendar: a cutoff is refused, never a local default (#2451).
-    schedule: object | None = None
 
     def __post_init__(self):
         if self.ci_mode not in ("packet", "targeted"):
@@ -105,15 +105,6 @@ class Policy:
             raise ValueError("build/beta requires packet CI without per-lot CI")
         if self.interval_s <= 0 or self.threshold <= 0 or self.max_failures <= 0:
             raise ValueError("positive train limits expected")
-
-    def cutoff(self, now):
-        if self.schedule is None:
-            raise TrainError("compiled canon calendar required for a packet cutoff")
-        at = self.schedule.last_packet(now)
-        if isinstance(at, bool) or not isinstance(at, (int, float)) \
-                or not math.isfinite(at) or at > now:
-            raise TrainError("compiled canon must provide a packet cutoff at or before now")
-        return at
 
 
 def digest(value) -> str:
@@ -173,12 +164,12 @@ def ordered(rows: list[dict], dependencies: list[dict]) -> list[dict]:
     return result
 
 
-def _admitted(ports, rows: list[dict], cutoff: float) -> list[dict]:
-    """Rows admissible at `cutoff`, through the port or its queue fallback."""
+def _admitted(ports, rows: list[dict], at: float) -> list[dict]:
+    """Rows admissible at the pass instant, through the port or its queue fallback."""
     admitted = getattr(ports, "admitted", None)
     if callable(admitted):
-        return admitted(rows, cutoff)
-    return [r for r in rows if float(r["queued_ts"]) <= cutoff]
+        return admitted(rows, at)
+    return [r for r in rows if float(r["queued_ts"]) <= at]
 
 
 def due(rows: list[dict], now: float, policy: Policy, *, last_started: float = 0,
@@ -186,24 +177,11 @@ def due(rows: list[dict], now: float, policy: Policy, *, last_started: float = 0
     if not rows:
         return False
     if policy.build_beta:
-        # `rows` is already the admissible set for the cutoff: the engine
-        # filters by the candidate's admissibility instant, not by the queue
-        # insertion its own enrollment wrote after the cutoff (#2965). `due`
-        # must not re-apply the queue timestamp, or that rescued row would
-        # still skip the packet.
-        slot = policy.cutoff(now)
-        if recompose:
-            # #8096 : un plan paused invalidé (ou abandonné par le pilote)
-            # est un créneau consommé sans promotion. Le remplacement est dû
-            # tout de suite, sans attendre le créneau suivant (§11 bis).
-            return True
-        if chain:
-            # #8304 : le paquet suivant part dès que la fusion du précédent
-            # est vue, si un lot est prêt (décision owner #154026 a, §11 bis).
-            # Le créneau compilé reste le rythme quand aucun lot n'est prêt
-            # dans l'heure ; il n'est jamais une borne devant un lot déjà prêt.
-            return True
-        return last_started < slot and bool(rows)
+        # #9866 (owner decision #244975 a): the packet starts as soon as a lot
+        # is ready, with no compiled cutoff. Callers already excluded the rows
+        # that are not admissible at this pass and the members of a landed
+        # packet; the target reservation still serializes one packet CI.
+        return True
     if recompose or chain:
         return True
     # First train: at most an hour from the oldest admitted lot. Subsequent
@@ -220,7 +198,7 @@ class Ports(Protocol):
     (including withdrawal) and targeted CI only in that policy mode. It
     returns JSON evidence, not a boolean inferred from the latest verdict.
     `admitted` (#2965, optional) filters the queue rows to those admissible at
-    a packet cutoff: the rows the train enrolled itself are dated by the
+    the pass instant: the rows the train enrolled itself are dated by the
     admissibility instant of their admission proof, every other admission by
     its own queue instant. `authorize` binds
     (source,target,base,head,tree,members,proof) to the compiled merge policy,
@@ -237,7 +215,7 @@ class Ports(Protocol):
     def save(self, state: dict, expected: int, epoch: int) -> dict: ...
     def target(self) -> str: ...
     def entries(self) -> list[dict]: ...
-    def admitted(self, rows: list[dict], slot: float) -> list[dict]: ...
+    def admitted(self, rows: list[dict], at: float) -> list[dict]: ...
     def dependencies(self, rows: list[dict]) -> list[dict]: ...
     def qualify(self, rows: list[dict], base: str, mode: str) -> dict: ...
     def sync(self, base: str) -> dict | None: ...
@@ -486,35 +464,29 @@ class Engine:
                     state = self.ports.load()
                 rows = self.ports.entries()
                 recompose = self._recompose_pending(state)
-                # #8304 : un paquet livré (ou invalidé avec une composition
-                # devenue différente) rend le suivant dû sans attendre le
-                # créneau compilé. Le marqueur #8096 reste prioritaire : il
-                # prend les candidats courants sans filtre de créneau.
-                chain = (self.policy.build_beta and not recompose
-                         and self._chain_pending(state, now, rows))
-                if chain:
-                    rows = self._chain_candidates(state, rows)
+                phase = (state or {}).get("phase")
+                # #9866 : plus de créneau compilé. Un paquet atterri libère la
+                # cible : le suivant part dès qu'un lot admissible existe. Un
+                # plan terminal sans promotion (invalidé, ou vide) ne
+                # recompose que si sa composition a changé, sinon la même
+                # composition serait refusée à l'identique à chaque passe.
+                # Le marqueur #8096 (recompose) reste prioritaire : il prend
+                # les candidats courants sans filtre de composition.
+                pending = (self.policy.build_beta and not recompose
+                           and self._chain_pending(state, now, rows))
                 if self.policy.build_beta and not recompose:
-                    # A late admission belongs to the next packet, even if
-                    # this cutoff was empty or the executor has restarted.
-                    # #2965: the instant is the candidate's admissibility,
-                    # read by the admission reader — not the queue insertion
-                    # this train itself just wrote after the cutoff. A manual
-                    # admission keeps its own queue instant and stays late.
-                    # #8304 : l'enchaînement est jugé sur les candidats
-                    # admissibles à l'instant de la passe, jamais sur le
-                    # créneau que le paquet précédent a déjà consommé.
-                    slot = self.policy.cutoff(now)
-                    rows = _admitted(self.ports, rows, now if chain else slot)
-                # #8096 (B cx2 #45448) : quand un créneau a été consommé sans
-                # promotion, la recomposition due prend les candidats
-                # admissibles courants, y compris un nouveau gel qualifié
-                # après ce créneau ; sinon le train resterait idle jusqu'au
-                # suivant alors que le marqueur dit la recomposition due.
+                    if phase == "landed":
+                        rows = self._chain_candidates(state, rows)
+                    elif state is not None and not pending:
+                        return {"result": "idle"}
+                    # #2965 : l'instant d'admissibilité est celui de la preuve
+                    # du candidat (ou de son entrée en file), lu à l'instant de
+                    # la passe ; le train n'a plus de créneau à appliquer.
+                    rows = _admitted(self.ports, rows, now)
                 rows = ordered(rows, self.ports.dependencies(rows))
                 if not due(rows, now, self.policy,
                            last_started=float((state or {}).get("started_ts", 0)),
-                           recompose=recompose, chain=chain):
+                           recompose=recompose, chain=pending):
                     return {"result": "idle"}
                 from datetime import datetime, timezone
                 state = dict(schema=SCHEMA, source=self.source, target=self.target,
@@ -609,7 +581,7 @@ class Engine:
                     return result
                 # #8541 : aucun run dispatché (doc seule prouvé, #8175), donc
                 # aucun événement `ci-terminal` ne viendra : la preuve se lit
-                # dans cette passe, sans tenir la cible jusqu'au créneau.
+                # dans cette passe, sans tenir la cible plus longtemps.
             if state["phase"] in ("ci", "ci-intent"):
                 self._current(state)
                 ci = self._ci(state)
@@ -648,12 +620,9 @@ class Engine:
                 state = self._save(state)
                 self.ports.promote(state["plan"], fire, self.epoch)
                 state["phase"] = "landed"
-                # #8304 : l'instant de la fusion vue ouvre la fenêtre où le
-                # paquet suivant est dû dès qu'un lot est prêt (§11 bis), et
-                # la trace des candidats déjà prêts garde ce dû au-delà de
-                # l'heure après un redémarrage (B cx2 #234583).
-                state["landed_ts"] = now
-                state["landed_ready"] = self._landing_ready(now, state["plan"])
+                # #9866 : la passe suivante recompose immédiatement, sans
+                # créneau à attendre ; les membres encore en file sont exclus
+                # par `_chain_candidates`.
                 state = self._save(state)
                 return {"result": "landed", "plan": state["plan"]}
             if state["phase"] == "promoting":
@@ -664,8 +633,6 @@ class Engine:
                             or digest(receipt.get("plan")) != digest(state["plan"]):
                         raise TrainError("missing exact landed receipt after reconciliation")
                     state["phase"] = "landed"
-                    state["landed_ts"] = now
-                    state["landed_ready"] = self._landing_ready(now, state["plan"])
                     state = self._save(state)
                     return {"result": "landed", "plan": state["plan"]}
                 # An uncertain push/merge is inspected by the pilot. Do not
@@ -714,7 +681,7 @@ class Engine:
         est terminal — le `finally` rend l'époque — et le diagnostic porte les
         tests en échec. Comme après un CI rouge en build/beta, le train reste
         arrêté et attend le pilote : `step()` court-circuite `paused`, aucun
-        créneau ne repart tout seul (même comportement que `_red`). Aucun
+        paquet ne repart tout seul (même comportement que `_red`). Aucun
         diagnostic automatique n'est lancé : un échec multi-lots ne prouve pas
         un coupable.
         """
@@ -751,8 +718,8 @@ class Engine:
                                      plan=plan["id"], fire=request.get("fire"),
                                      applied_ts=now)
         if phase == "paused":
-            # #8096 : un abandon de plan en pause est un créneau consommé sans
-            # promotion ; la recomposition est due sans attendre le calendrier.
+            # #8096 : un abandon de plan en pause est un plan terminé sans
+            # promotion ; la recomposition est due tout de suite (#9866).
             terminal["recompose"] = dict(at_ts=now, previous_phase="paused",
                                          plan=plan["id"],
                                          reason=request.get("reason", ""))
@@ -870,8 +837,8 @@ class Engine:
         Écrit sous le bail de la passe, avec la trace des lots partis, puis
         rend l'époque : la passe suivante recompose sur la tête courante, sans
         eux. Aucune promotion n'est possible depuis une pause. Le marqueur
-        `recompose` rend cette recomposition due sans attendre le créneau
-        suivant (§11 bis) ; un plan en cours de CI n'entre jamais ici.
+        `recompose` rend cette recomposition due tout de suite (§11 bis,
+        #9866) ; un plan en cours de CI n'entre jamais ici.
         """
         plan = state.get("plan") or {}
         why = ("paused plan can no longer be promoted: member(s) %s left validated, "
@@ -890,7 +857,7 @@ class Engine:
 
     @staticmethod
     def _recompose_pending(state):
-        """#8096 : ce plan terminal a-t-il consommé un créneau sans promotion ?
+        """#8096 : ce plan terminal a-t-il été arrêté sans promotion ?
 
         Un plan paused invalidé par le service porte `recompose`; un abandon
         de pilote le porte aussi (et les documents antérieurs au déploiement
@@ -906,97 +873,57 @@ class Engine:
         return isinstance(abandoned, dict) and abandoned.get("previous_phase") == "paused"
 
     def _chain_pending(self, state, now, rows):
-        """#8304 : le paquet suivant est-il dû hors du créneau compilé ?
+        """#9866 : ce plan terminal permet-il de composer le paquet suivant ?
 
-        Canon §11 bis (décision owner #154026 a) : dès la fusion du précédent,
-        le paquet suivant part si un lot est prêt, sans attendre le créneau ;
-        l'heure reste un rythme quand rien n'est prêt. La fenêtre est l'heure
-        du `Policy` : passé ce délai, la fusion n'ouvre plus le créneau et le
-        calendrier reprend — sauf pour un candidat déjà prêt quand la fusion a
-        été vue (B cx2 #234583 : un redémarrage tardif ne perd pas ce dû non
-        consommé). Un plan invalidé a consommé son créneau : le remplacement
-        n'est dû que si la composition courante diffère de celle qui vient
-        d'échouer (membre parti, lot neuf, report levé), jamais pour le plan
-        identique qui serait refusé à l'identique. La comparaison porte sur
-        l'ensemble composable (admission à `now`, puis ordre et dépendances),
-        pas sur la file brute : un lot bloqué ou non admissible ne fait pas à
-        lui seul une composition nouvelle (B impl-12 #234582).
+        Un paquet livré libère la cible : le suivant part dès qu'un lot est
+        prêt, sans créneau compilé. Un plan terminé sans promotion (invalidé
+        par un refus de publication, une expiration, tous ses membres livrés ;
+        ou vide après reports de composition) ne recompose pas la même
+        composition à chaque passe : le plan identique serait refusé ou vide à
+        l'identique. Il la retente quand elle a changé, et pour un plan
+        invalidé ou vide au plus tard au bout du rythme `Policy.interval_s`
+        (une heure), afin qu'une cause transitoire (expiration, CI illisible,
+        contrat réparé sur la cible, transport ou numéro de migration
+        momentanément indisponible) ne laisse pas le train en sommeil pour
+        toujours. La comparaison porte sur l'ensemble composable (admission à
+        `now`, puis ordre et dépendances), pas sur la file brute : un lot
+        bloqué ou non admissible ne fait pas à lui seul une composition
+        nouvelle (B impl-12 #234582). Les lots reportés par la composition
+        font partie des entrées du plan : le même report ne rend pas la
+        composition « nouvelle » à chaque passe.
         """
         if not isinstance(state, dict) or not rows:
+            return False
+        phase = state.get("phase")
+        if phase == "landed":
+            return True
+        if phase not in ("invalidated", "empty"):
             return False
         plan = state.get("plan")
         members = plan.get("members") if isinstance(plan, dict) else None
         try:
             planned = ({identity(row) for row in members}
                        if isinstance(members, list) else set())
-        except (KeyError, TypeError):
+            planned |= {identity(row) for row in state.get("deferred") or []
+                        if isinstance(row, dict)}
+            current = {identity(row) for row in ordered(
+                _admitted(self.ports, rows, now),
+                self.ports.dependencies(rows))}
+        except (KeyError, TypeError, ValueError):
             return False
-        phase = state.get("phase")
-        if phase == "landed":
-            at = state.get("landed_ts")
-            if isinstance(at, bool) or not isinstance(at, (int, float)) \
-                    or not math.isfinite(at) or at > now:
-                return False
-            if now - at <= self.policy.interval_s:
-                return True
-            return self._chain_ready_since_landing(state, rows)
-        if phase == "invalidated":
-            if not isinstance(members, list) or not members:
-                return False
-            # Un report de composition fait partie des entrées du plan
-            # invalidé : le même lot reporté ne rend pas la composition
-            # « nouvelle » à chaque passe.
-            try:
-                planned |= {identity(row) for row in state.get("deferred") or []
-                            if isinstance(row, dict)}
-            except (KeyError, TypeError):
-                return False
-            try:
-                current = {identity(row) for row in ordered(
-                    _admitted(self.ports, rows, now),
-                    self.ports.dependencies(rows))}
-            except (KeyError, TypeError, ValueError):
-                return False
-            return current != planned
-        return False
-
-    def _landing_ready(self, now, plan):
-        """#8304 B cx2 #234583 : les candidats déjà prêts à la fusion vue.
-
-        L'ensemble est figé au moment de la fusion (identités des lignes
-        composables, membres du paquet exclus) : un redémarrage tardif garde
-        le dû non consommé pour eux, sans rouvrir la fenêtre à une admission
-        qui n'existait pas encore. Une lecture impossible rend le calendrier.
-        """
-        members = plan.get("members") if isinstance(plan, dict) else None
-        if not isinstance(members, list):
-            return []
-        try:
-            delivered = {identity(row) for row in members}
-            fresh = [row for row in self.ports.entries()
-                     if identity(row) not in delivered]
-            ready = ordered(_admitted(self.ports, fresh, now),
-                            self.ports.dependencies(fresh))
-            return [list(identity(row)) for row in ready]
-        except (KeyError, TypeError, ValueError, TrainError):
-            return []
-
-    def _chain_ready_since_landing(self, state, rows):
-        """B cx2 #234583 : le dû tracé à la fusion est-il encore en file ?
-
-        Les identités figées à la fusion et encore présentes gardent le paquet
-        dû au-delà de l'heure ; une ligne arrivée ensuite ne compte pas.
-        """
-        stored = state.get("landed_ready")
-        if not isinstance(stored, list) or not stored:
+        if current != planned:
+            return True
+        # Un plan terminé sans promotion (invalidation, composition vide) n'est
+        # pas toujours définitif : une réservation expirée, une CI devenue
+        # lisible, un contrat réparé sur la cible, un transport ou un numéro de
+        # migration momentanément indisponible peuvent rendre la même
+        # composition publiable. Sans créneau, la borne est le rythme du train,
+        # pas une boucle à chaque passe (B impl-11/impl-12 #9866).
+        started = state.get("started_ts")
+        if isinstance(started, bool) or not isinstance(started, (int, float)) \
+                or not math.isfinite(started):
             return False
-        try:
-            current = {identity(row) for row in rows}
-            ready = {tuple(item) for item in stored
-                     if isinstance(item, (list, tuple))}
-        except (KeyError, TypeError):
-            return False
-        return bool(current & ready)
+        return now - started >= self.policy.interval_s
 
     @staticmethod
     def _chain_candidates(state, rows):
@@ -1116,8 +1043,9 @@ class Engine:
         """#6978 : termine un plan dont la publication est refusée à l'identique.
 
         `invalidated` est terminal : le `finally` de `step` rend l'époque et
-        la réservation ; le créneau suivant recompose sur la tête courante.
-        Le diagnostic nomme le refus (contrat CI, suite due absente)."""
+        la réservation ; la passe suivante recompose sur la tête courante dès
+        que la composition a changé (#9866). Le diagnostic nomme le refus
+        (contrat CI, suite due absente)."""
         state["diagnosis"] = {"stage": "publication", "why": str(exc)}
         state["error"] = str(exc)
         state["phase"] = "invalidated"
@@ -1130,7 +1058,7 @@ class Engine:
         state["diagnosis"] = copy.deepcopy(state["attempts"][-1]["ci"].get("diagnosis"))
         members = state["plan"]["suspects"]
         if self.policy.build_beta:
-            # One complete CI per cutoff. A multi-lot failure alone proves
+            # One complete CI per packet. A multi-lot failure alone proves
             # no culprit; require factual diagnosis without dispatching
             # diagnostic halves or silently transferring a green result.
             state["phase"] = "paused"

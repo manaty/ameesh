@@ -14,7 +14,6 @@ import math
 import threading
 import time
 import uuid
-from dataclasses import replace
 
 from . import (merge_queue, radar, resolutions, storage, train, train_admissions,
                train_candidates, train_ci, train_events, train_fire, train_git,
@@ -45,11 +44,22 @@ RELOAD_RETRY_S = 60.0
 #: producer owed them. The retry re-enters `pass_once`, so it also applies the
 #: pending requests within this bound; it never polls CI or widens authority.
 PASSAGE_RETRY_S = 60.0
-#: #8096: a paused plan has no packet cutoff left to wake the service (its
-#: phase never composes again on its own). The passage revisits it within this
-#: bound so the "member left the validated set" rule is applied without a
-#: pilot gesture and without an external event; it neither polls CI nor merges.
+#: #8096: a paused plan is never restarted by an event (its phase never
+#: composes again on its own). The passage revisits it within this bound so the
+#: "member left the validated set" rule is applied without a pilot gesture and
+#: without an external event; it neither polls CI nor merges.
 PAUSED_RECHECK_S = 600.0
+#: #9866: no compiled packet cutoff wakes the active train any more. An idle
+#: passage is revisited within this bound so a lot readied without a wake-up
+#: hint (manual queue admission, lost notification) is composed without
+#: waiting for a calendar that no longer exists. The wake-up events remain the
+#: normal path; the active CI's terminal event still wakes a pending packet.
+IDLE_RECHECK_S = 3600.0
+#: #9866: a target held by another live train is looked at again within this
+#: bound. The other runner's CI/landing hints usually wake this service first;
+#: without them, this bound keeps a successor from waiting an hour on a stale
+#: lease.
+BUSY_RECHECK_S = 600.0
 #: #3134: how long the runner's shutdown waits for a train effect still in
 #: flight (push, promotion, SQL write) before releasing the lease. Far below
 #: the runner units' `TimeoutStopSec`; past it the lease expires with its TTL.
@@ -295,7 +305,7 @@ class Passage:
         if self.policy.ci_mode != "packet":
             raise train.TrainError("runner passage requires packet CI; no lot CI adapter installed")
         if not self.policy.build_beta:
-            raise train.TrainError("runner passage requires compiled canon cutoffs")
+            raise train.TrainError("runner passage requires build/beta packet mode")
         target = merge_queue._remote_branch(self.project.target)
         if not target:
             raise train.TrainError("explicit project target required for runner passage")
@@ -309,10 +319,10 @@ class Passage:
             raise train.TrainError("compiled mechanics belongs to another commit or project")
         if rules.ci_packet != "full":
             raise train.TrainError("train requires full packet CI in the compiled canon")
-        if not getattr(rules, "packet_cutoffs", None) \
-                or not callable(getattr(rules, "last_packet", None)) \
-                or not callable(getattr(rules, "next_packet", None)):
-            raise train.TrainError("explicit compiled packet calendar required; no release fallback")
+        # #9866 : le train n'a plus de cadence compilée à exiger. La cible
+        # reste réservée pendant toute la CI du paquet, donc une seule CI de
+        # paquet à la fois, et le prochain paquet part dès qu'un lot est
+        # admissible à la passe.
         # Missing fields never resurrect the old named-fire requirement.
         # Unsupported process changes require an explicit adapter first.
         try:
@@ -324,7 +334,6 @@ class Passage:
             fires = (train_fire.Fires if rules.merge_named_fire else train_fire.Automatic)
         except AttributeError as exc:
             raise train.TrainError("explicit compiled packet merge policy required") from exc
-        policy = replace(self.policy, schedule=rules)
         requirement = train_policy.Compiled(rules)
         # #2503: a dynamic contract resolves the due parts in the private
         # clone, against the plan's base and head; a static contract ignores
@@ -382,7 +391,7 @@ class Passage:
 
         return _fenced(train_runtime.Runtime(ledger=ledger, repository=repository, ci=ci,
             fires=authority, admissions=admissions,
-            target=target, policy=policy, notify=self.notify, inventory=inventory,
+            target=target, policy=self.policy, notify=self.notify, inventory=inventory,
             enrollment=enrollment, migrations=migrations, prevalidation=prevalidate),
             self.guard)
 
@@ -398,18 +407,32 @@ class Passage:
         return result
 
     def scheduled_step(self, db, now):
-        """Use the very same compiled object for execution and the next wake."""
+        """Run one passage and return (result, next deadline).
+
+        #9866: there is no compiled packet calendar to read. The next wake is a
+        bounded service recheck chosen from the passage's outcome; the normal
+        wake-up remains the committed train events (a ready lot, a terminal CI,
+        a fire, a requalification), never a CI poll.
+        """
         if not self.policy.enabled:
             return {"result": "off"}, None
         runtime = self.runtime(db)
-        deadline = runtime.policy.schedule.next_packet(now)
-        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) \
-                or not math.isfinite(deadline) or deadline <= now:
-            raise train.TrainError("compiled canon must provide a future packet cutoff")
         refused = self.canon_refusal(db, runtime)
         result = refused if refused is not None else self._step(runtime, now)
         self._notify_paused(db, runtime, result)
         self._notify_incident(db, result)
+        deadline = now + IDLE_RECHECK_S
+        if isinstance(result, dict) and result.get("result") in ("landed", "invalidated",
+                                                                 "abandoned"):
+            # The service re-passes this passage at once after a terminal
+            # plan; this bound only keeps a missed immediate pass from
+            # waiting for a calendar event that no longer exists.
+            deadline = now + PASSAGE_RETRY_S
+        elif isinstance(result, dict) and result.get("result") == "busy":
+            # Another live train holds the target reservation. Its CI/landing
+            # hints normally wake this service first; this bound only covers a
+            # lost hint.
+            deadline = now + BUSY_RECHECK_S
         if isinstance(result, dict) and result.get("result") == "paused":
             # #8096 : un plan en pause ne repart jamais seul et aucun créneau
             # ne le réveille. On le revoit dans l'heure pour appliquer la
@@ -530,11 +553,14 @@ class Passage:
 
 
 class Service:
-    """One independent runner task: startup, canon cutoffs and explicit events.
+    """One independent runner task: explicit events and bounded rechecks.
 
     No timer polls CI or reviews. A producer supplies explicit ``event`` hints;
     a failed passage is replayed once after ``PASSAGE_RETRY_S`` (#7803), so a
     transient failure never leaves the durable work without a future passage.
+    #9866 removed the compiled packet cutoffs: an idle passage wakes at the
+    next event (a ready lot, a terminal CI, a fire, a requalification) and is
+    otherwise revisited within ``IDLE_RECHECK_S``.
     Connections and runtime ports never survive a passage.
     """
     def __init__(self, cfg, passages, *, stop, report, clock=time.time, lease=None,
@@ -643,16 +669,11 @@ class Service:
             result, deadline = self.passages[index].scheduled_step(db, now)
             if isinstance(result, dict) and result.get("result") in (
                     "landed", "invalidated", "abandoned"):
-                # #2965: the target just freed. A cutoff the landed packet
-                # overran is composed at once, with the candidates admissible
-                # at that cutoff, instead of waiting for the next calendar
-                # hour (the "créneau manqué, traité dans la foulée" rule).
-                # #7967: an expiry-invalidated plan also frees the target; the
-                # pass that invalidated it must compose the due cutoff itself,
-                # not wait for the next hourly event.
-                # #8096 (B cx2 #45448): an abandon applied under the service
-                # lease frees the target too; its `recompose` marker must be
-                # consumed at once, not at the next calendar wake.
+                # #9866: the target just freed (landed, invalidated or
+                # abandoned). The next pass runs at once and composes on the
+                # current queue, with no calendar to wait for; the marker
+                # #8096 (a paused plan whose member left, or a pilot abandon)
+                # is consumed in that same immediate pass.
                 with self.condition:
                     self.pending.add(index)
             return deadline

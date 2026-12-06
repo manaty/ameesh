@@ -61,43 +61,50 @@ class TrainServiceTest(unittest.TestCase):
             self.assertEqual(service.pass_once(0, 101), 300)
         self.assertEqual(service.pending, set())
 
-    def test_schedule_and_engine_share_the_same_compiled_object(self):
+    def test_scheduled_step_uses_the_service_recheck_bounds(self):
+        """#9866 : plus de calendrier compilé, des bornes de relecture nommées."""
         passage = train_runner.Passage.__new__(train_runner.Passage)
         passage.policy = train.Policy(enabled=True)
         runtime = mock.Mock()
-        runtime.policy.schedule.next_packet.return_value = 1234
         passage.runtime = mock.Mock(return_value=runtime)
+        passage.canon_refusal = mock.Mock(return_value=None)
+        passage._notify_paused = mock.Mock()
+        passage._notify_incident = mock.Mock()
         passage._step = mock.Mock(return_value={"result": "ci"})
         db = object()
-        self.assertEqual(passage.scheduled_step(db, 100), ({"result": "ci"}, 1234))
+        self.assertEqual(passage.scheduled_step(db, 100),
+                         ({"result": "ci"}, 100 + train_runner.IDLE_RECHECK_S))
         passage.runtime.assert_called_once_with(db)
-        runtime.policy.schedule.next_packet.assert_called_once_with(100)
-        runtime.policy.schedule.next_cutoff.assert_not_called()
         passage._step.assert_called_once_with(runtime, 100)
-        for deadline in (True, 100, 99, float("nan"), float("inf")):
-            runtime.policy.schedule.next_packet.return_value = deadline
-            with self.assertRaises(train.TrainError):
-                passage.scheduled_step(db, 100)
-        self.assertEqual(passage._step.call_count, 1)
+        for result, bound in (
+                ({"result": "paused"}, train_runner.PAUSED_RECHECK_S),
+                ({"result": "busy"}, train_runner.BUSY_RECHECK_S),
+                ({"result": "landed"}, train_runner.PASSAGE_RETRY_S),
+                ({"result": "invalidated"}, train_runner.PASSAGE_RETRY_S),
+                ({"result": "abandoned"}, train_runner.PASSAGE_RETRY_S),
+                ({"result": "refused", "recheck": True}, train_runner.PASSAGE_RETRY_S),
+                ({"result": "idle"}, train_runner.IDLE_RECHECK_S)):
+            with self.subTest(result=result):
+                passage._step.return_value = result
+                self.assertEqual(passage.scheduled_step(db, 100), (result, 100 + bound))
 
     def test_8096_a_paused_passage_is_revisited_within_the_recheck_bound(self):
-        """#8096 : aucun créneau ne réveille une pause ; le service la revoit."""
+        """#8096 : aucun événement ne réveille une pause ; le service la revoit."""
         passage = train_runner.Passage.__new__(train_runner.Passage)
         passage.policy = train.Policy(enabled=True)
         runtime = mock.Mock()
-        runtime.policy.schedule.next_packet.return_value = 10_000
         passage.runtime = mock.Mock(return_value=runtime)
+        passage.canon_refusal = mock.Mock(return_value=None)
+        passage._notify_paused = mock.Mock()
+        passage._notify_incident = mock.Mock()
         passage._step = mock.Mock(return_value={"result": "paused"})
         db = object()
         self.assertEqual(passage.scheduled_step(db, 100),
                          ({"result": "paused"}, 100 + train_runner.PAUSED_RECHECK_S))
-        # Un créneau compilé plus proche reste prioritaire.
-        runtime.policy.schedule.next_packet.return_value = 200
-        self.assertEqual(passage.scheduled_step(db, 100), ({"result": "paused"}, 200))
-        # Les autres issues gardent le créneau compilé.
+        # Les autres issues gardent la borne inactive.
         passage._step.return_value = {"result": "ci"}
-        runtime.policy.schedule.next_packet.return_value = 1234
-        self.assertEqual(passage.scheduled_step(db, 100), ({"result": "ci"}, 1234))
+        self.assertEqual(passage.scheduled_step(db, 100),
+                         ({"result": "ci"}, 100 + train_runner.IDLE_RECHECK_S))
 
     def test_standby_host_refreshes_pin_without_executing_a_passage(self):
         for role_held in (False, True):
