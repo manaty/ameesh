@@ -300,6 +300,32 @@ class PlafondDeContexteTest(_Base):
                 "session": "dsh-session-1", "compaction": None}
             self.assertTrue(worker.context_rotation_due())
 
+    def test_la_cloture_au_plafond_apres_compaction_sans_apres_differe_la_rotation(self):
+        """CTX-03 (#9920) B impl-11 : la comptabilité publie l'observation
+        puis l'efface avant la clôture ; le drapeau figé par
+        `_keep_last_context` doit tenir la rotation forcée du chemin non
+        résident, sinon la garde de `context_rotation_due` ne sert à rien."""
+        _runner, worker = self._worker("ds-clos-compact")
+        worker.last_turn_context = 300_000
+        worker.last_turn_context_session = "dsh-session-1"
+        worker._context_observation = {
+            "session": "dsh-session-1",
+            "compaction": {"pre": 300_000, "post": None}}
+        worker._keep_last_context()
+        self.assertTrue(worker._last_context_stale)
+        # Ce que fait `_publier_contexte`, appelé par `_compta_termine` :
+        worker._context_observation = None
+        with mock.patch.object(worker, "_sweep_child_reports"), \
+                mock.patch.object(worker, "_fil_note"):
+            worker._turn_closed("context cap (250000)", 1.0)
+        self.assertTrue((worker.last_turn_closed or "").startswith("context cap"))
+        self.assertIsNone(worker.rotation_forcee)
+        # La mesure fraîche du tour suivant rend la main au plafond dur.
+        worker._context_observation = {
+            "session": "dsh-session-1", "compaction": None}
+        worker._keep_last_context()
+        self.assertFalse(worker._last_context_stale)
+
     def test_la_mesure_restauree_d_un_avant_de_compaction_ne_tourne_pas(self):
         """CTX-03 (#9920) : la mesure gardée par l'exécuteur précédent peut
         être l'avant d'une compaction sans après ; le marqueur `stale` empêche

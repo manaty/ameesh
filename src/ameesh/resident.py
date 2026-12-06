@@ -792,8 +792,10 @@ class ResidentDriver:
             usage = {k: v for k, v in self._usage.items()}
             if self._context is not None:
                 usage["context_tokens"] = self._context
-            if self._window is not None:
-                usage["context_window"] = self._window
+            # Toujours publier la clé, NULL compris : une fenêtre absente est
+            # une invalidation explicite (bascule de modèle), pas « pas de
+            # mesure ce tour » — le résident doit jeter sa copie périmée.
+            usage["context_window"] = self._window
             result = TurnResult(
                 status=status, final=self._final[-FINAL_MAX_CHARS:],
                 error=error if error is not None else self._error,

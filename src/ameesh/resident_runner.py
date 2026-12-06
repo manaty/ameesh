@@ -525,9 +525,11 @@ class ResidentProcess:
         if context is not None:
             self.last_context = int(context)
         window = usage.get("context_window")
-        # The driver carries a valid runtime window across turns itself. An
-        # absent window invalidates this copy after a model/profile switch.
-        self.context_window = int(window) if window else None
+        # Le driver publie toujours la clé, NULL compris : un NULL explicite
+        # invalide la copie (bascule de modèle) ; une clé absente est un tour
+        # sans usage, qui garde la dernière mesure (L81).
+        if "context_window" in usage:
+            self.context_window = int(window) if window else None
         profil = getattr(result, "profile", None)
         self.profile_window = (profil or {}).get("window_tokens") \
             if isinstance(profil, dict) else None

@@ -12901,7 +12901,11 @@ class AgentWorker(threading.Thread):
         # l'avant qui a déclenché la clôture n'est plus une mesure fraîche ;
         # la rotation forcée attend la mesure suivante (la garde bornée la
         # rend au plafond dur après un tour entier, jamais immédiatement).
-        differe = contexte and self._context_stale_for_rotation()
+        # `_keep_last_context` a figé le drapeau avant `_compta_termine` ;
+        # `_publier_contexte` efface l'observation du tour dans son finally,
+        # donc la relire ici manquerait la compaction du tour non résident.
+        differe = contexte and (self._last_context_stale
+                                or self._context_stale_for_rotation())
         if contexte:
             self.rotation_forcee = None if differe else raison
         log_async("[%s] turn closed after %ds (%s): %s" % (

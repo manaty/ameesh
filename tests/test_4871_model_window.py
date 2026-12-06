@@ -209,11 +209,22 @@ class ResidentObservationTest(DriverCase):
         rp.record_turn(resident.TurnResult(status=resident.COMPLETED,
                        usage={"context_tokens": 180_000, "context_window": 200_000}))
         self.assertEqual(rp.maintenance_due(), resident_runner.COMPACT)
+        # Ce que le driver publie après une bascule : la clé NULL, pas absente.
         rp.record_turn(resident.TurnResult(status=resident.COMPLETED,
-                       usage={"context_tokens": 180_000},
+                       usage={"context_tokens": 180_000, "context_window": None},
                        profile={"window_tokens": None}))
         self.assertIsNone(rp.context_window)
         self.assertEqual(rp.maintenance_due(), "")
+
+    def test_a_turn_without_a_known_window_publishes_an_explicit_null(self):
+        """Le résident distingue « fenêtre invalidée » (clé NULL) de « tour
+        sans usage » (clé absente) : le driver publie toujours la clé."""
+        driver = self.driver()
+        turn = resident.Turn("in-1")
+        driver._turn = turn
+        driver._finish(resident.COMPLETED)
+        self.assertIn("context_window", turn.result.usage)
+        self.assertIsNone(turn.result.usage["context_window"])
 
     def test_a_model_switch_invalidates_the_window_between_results(self):
         driver = self.driver()
