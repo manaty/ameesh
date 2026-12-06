@@ -114,7 +114,7 @@ class RefusalTest(unittest.TestCase):
                 idx = gp.Index(env={}, read=read, declared=declared)
                 message = gp.refusal(comment("nothing private here"), index=idx)
                 self.assertIsNotNone(message, declared)
-                self.assertIn("could not be read in full", message)
+                self.assertIn("could not be checked in full", message)
                 self.assertIn("Nothing was published", message)
                 self.assertTrue(idx.warnings)
         # cible privée : le doute ne retient rien
@@ -205,6 +205,106 @@ class RefusalTest(unittest.TestCase):
                          "  - acme/*\n  - Other/Repo\n  - not a repo\n---\n\nbody\n")
             env = {"AMEESH_CANON": root, gp.ENV_PRIVATE: "x/y"}
             self.assertEqual(gp.declared_private(env), ("x/y", "acme/*", "other/repo"))
+
+
+class EdgeCaseTest(unittest.TestCase):
+    """#9878 : cas limites relevés à la relecture de #9865."""
+
+    def test_references_beyond_max_lookups_are_a_doubt(self):
+        repos = ["vendor%d/lib" % i for i in range(gp.MAX_LOOKUPS + 1)]
+        vis = dict({PUBLIC: "public"}, **{r: "public" for r in repos})
+        text = " ".join("%s#1" % r for r in repos)
+        idx = index(vis)
+        message = gp.refusal(comment(text), index=idx)
+        self.assertIn("could not be checked in full", message)
+        self.assertIn("visibility of %s" % repos[-1], message)
+        # cible privée : la borne ne retient rien, la cible est lue hors borne
+        vis["acme/other"] = "private"
+        self.assertIsNone(gp.refusal(comment(text, repo="acme/other"), index=index(vis)))
+        # sous la borne : publié
+        self.assertIsNone(gp.refusal(comment(" ".join("%s#1" % r for r in repos[:-1])),
+                                     index=index(vis)))
+
+    def test_spent_refresh_budget_is_a_doubt_and_not_cached(self):
+        idx = index()
+        idx._started -= gp.REFRESH_BUDGET_S + 1
+        message = gp.refusal(comment("see acme/secret-app#3"), index=idx)
+        self.assertIn("visibility of acme/secret-app (refresh budget spent)", message)
+        self.assertNotIn(PRIVATE, idx._load()["visibility"])
+
+    def test_api_urls_are_references(self):
+        for url in ("https://api.github.com/repos/acme/secret-app/issues/9",
+                    "api.github.com/repos/acme/secret-app"):
+            self.assertIn("acme/secret-app", gp.refusal(comment(url), index=index()), url)
+            self.assertIn("acme/secret-app", gp.refusal(
+                comment(url), index=index(declared=["acme/*"])), url)
+        self.assertIn("acme/secret-app#9", gp.refusal(comment(
+            "https://api.github.com/repos/acme/secret-app/issues/9"), index=index()))
+        self.assertIsNone(gp.refusal(comment(
+            "https://api.github.com/repos/manaty/ameesh/issues/9"), index=index()))
+
+    def test_owner_fallback_lists_only_the_authenticated_account(self):
+        def read_as(login):
+            def read(argv):
+                path = [a for a in argv if a != "--paginate"][1]
+                if path.startswith("orgs/"):
+                    return 1, "", "HTTP 404"
+                if path == "user":
+                    return 0, login + "\n", ""
+                if path.startswith("user/repos"):
+                    return 0, json.dumps("acme/shared") + "\n", ""
+                if path.startswith("repos/acme/shared/issues"):
+                    return 0, json.dumps([1, "Shared roadmap"]) + "\n", ""
+                return 1, "", "HTTP 404"
+            return read
+        # un autre compte : `user/repos` ne rend que les dépôts partagés, doute
+        idx = gp.Index(env={}, read=read_as("someone"), declared=["acme/*"])
+        message = gp.refusal(comment("nothing private here"), index=idx)
+        self.assertIn("titles of acme/*", message)
+        # le compte authentifié lui-même : sa liste est complète
+        idx = gp.Index(env={}, read=read_as("acme"), declared=["acme/*"])
+        self.assertIsNone(gp.refusal(comment("nothing private here"), index=idx))
+        self.assertIn("acme/shared#1 (title)", gp.refusal(comment("the shared roadmap"),
+                                                          index=idx))
+
+    def test_unreadable_canon_card_is_a_doubt(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = {"AMEESH_CANON": root}
+            # carte absente
+            self.assertEqual(gp.declared_private(env), ())
+            idx = gp.Index(env=env, read=fake_read({PUBLIC: "public"}))
+            message = gp.refusal(comment("plain text"), index=idx)
+            self.assertIn("canon card", message)
+            # carte illisible, puis clé qui n'est pas une liste
+            os.makedirs(os.path.join(root, "processus"))
+            for front in ("private_repos: [unclosed\n", "private_repos: acme/*\n"):
+                with open(os.path.join(root, gp.CANON_CARD), "w", encoding="utf-8") as fh:
+                    fh.write("---\ntype: Process\n%s---\n\nbody\n" % front)
+                idx = gp.Index(env=env, read=fake_read({PUBLIC: "public"}))
+                self.assertIn("canon card", gp.refusal(comment("plain text"), index=idx),
+                              front)
+            # carte lisible sans la clé : aucun doute
+            with open(os.path.join(root, gp.CANON_CARD), "w", encoding="utf-8") as fh:
+                fh.write("---\ntype: Process\n---\n\nbody\n")
+            idx = gp.Index(env=env, read=fake_read({PUBLIC: "public"}))
+            self.assertIsNone(gp.refusal(comment("plain text"), index=idx))
+
+    def test_fill_and_editor_are_refused_on_a_public_target(self):
+        for argv in (["pr", "create", "--repo", PUBLIC, "--fill"],
+                     ["pr", "create", "--repo", PUBLIC, "-f", "--base", "main"],
+                     ["pr", "create", "--repo", PUBLIC, "--fill-verbose", "-t", "T"],
+                     ["pr", "comment", "1", "--repo", PUBLIC, "--editor"],
+                     ["issue", "create", "--repo", PUBLIC, "-e"],
+                     ["issue", "comment", "1", "--repo", PUBLIC, "--editor"]):
+            message = gp.refusal(argv, index=index())
+            self.assertIn("cannot read", message, argv)
+            self.assertIn("Nothing was published", message, argv)
+            # cible privée : admise
+            private = [PRIVATE if a == PUBLIC else a for a in argv]
+            self.assertIsNone(gp.refusal(private, index=index()), argv)
+        # titre et corps explicites : `--fill` n'ajoute rien
+        self.assertIsNone(gp.refusal(["pr", "create", "--repo", PUBLIC, "--fill",
+                                      "-t", "T", "-b", "B"], index=index()))
 
 
 class GuardTest(unittest.TestCase):

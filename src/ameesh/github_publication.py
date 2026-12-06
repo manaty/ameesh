@@ -45,11 +45,13 @@ MAX_LOOKUPS = 8
 REFRESH_BUDGET_S = 120.0
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
-#: `owner/repo`, `owner/repo#12`, les URL github.com et les URL Git scp
+#: `owner/repo`, `owner/repo#12`, les URL github.com, les URL d'API
+#: (`api.github.com/repos/owner/repo/issues/12`) et les URL Git scp
 #: (`git@github.com:owner/repo.git`, `github.com:owner/repo`)
 _REF_RE = re.compile(r"(?<![\w.@/:-])([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})"
                      r"(#[0-9]+)?")
-_URL_RE = re.compile(r"(?i)github\.com[/:]([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})"
+_URL_RE = re.compile(r"(?i)(?:api\.github\.com/repos/|github\.com[/:])"
+                     r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})"
                      r"(?:/(?:issues|pull|pulls|discussions)/([0-9]+))?")
 _API_REPO_RE = re.compile(r"^repos/([^/]+)/([^/?#]+)(?:/([^/?#]+))?")
 #: segments d'API sous `repos/O/R/` qui publient du texte lisible du public
@@ -87,6 +89,11 @@ _TEXT_OPTS = {"--body": "text", "-b": "text", "--body-file": "file", "-F": "file
 _WRITE_VERBS = {"issue": frozenset(("create", "comment", "edit", "close", "reopen")),
                 "pr": frozenset(("create", "comment", "edit", "review", "close", "reopen",
                                  "merge"))}
+#: options dont le texte publié n'est pas sur la ligne de commande (commits,
+#: éditeur) : sur une cible publique, la garde ne peut pas le relire
+_UNCHECKED_OPTS = {"--editor": ("create", "comment"), "-e": ("create", "comment"),
+                   "--fill": ("create",), "-f": ("create",), "--fill-first": ("create",),
+                   "--fill-verbose": ("create",)}
 _API_VALUE_OPTS = frozenset(("-X", "--method", "-H", "--header", "-f", "--raw-field",
                              "-F", "--field", "--input", "-q", "--jq", "-t", "--template",
                              "--hostname", "--cache", "-p", "--preview"))
@@ -95,10 +102,12 @@ _API_VALUE_OPTS = frozenset(("-X", "--method", "-H", "--header", "-f", "--raw-fi
 class Publication:
     """Le dépôt visé (`owner/repo` ou None) et les textes publiés."""
 
-    def __init__(self, repo, texts, stdin_used=False):
+    def __init__(self, repo, texts, stdin_used=False, unchecked=()):
         self.repo = repo.casefold() if repo else None
         self.texts = [t for t in texts if t]
         self.stdin_used = stdin_used
+        #: options qui publient un texte que la garde ne voit pas
+        self.unchecked = list(unchecked)
 
 
 def _read_file(path, stdin):
@@ -166,10 +175,13 @@ def _cli_publication(argv, stdin):
     verb = argv[1]
     opts, positional = _split_opts(argv[2:], _VALUE_OPTS)
     repo = os.environ.get("GH_REPO") or None
-    texts, used = [], False
+    texts, used, unchecked = [], False, []
     for name, value in opts:
         if name in ("--repo", "-R") and value:
             repo = value
+        if value is None and verb in _UNCHECKED_OPTS.get(name, ()) \
+                and (argv[0], name) != ("issue", "-f") and name not in unchecked:
+            unchecked.append(name)
         if value is None or name not in _TEXT_OPTS:
             continue
         if verb == "review" and name in ("--comment", "-c"):
@@ -190,7 +202,11 @@ def _cli_publication(argv, stdin):
         # `--repo [HOST/]OWNER/REPO`
         parts = repo.split("/")
         repo = _norm_repo(parts[-2], parts[-1]) if len(parts) >= 2 else None
-    return Publication(repo, texts, used)
+    names = {name for name, _value in opts}
+    if names & {"--title", "-t"} and names & {"--body", "-b", "--body-file", "-F"}:
+        # titre et corps explicites : `--fill` n'ajoute rien
+        unchecked = [u for u in unchecked if not u.startswith(("--fill", "-f"))]
+    return Publication(repo, texts, used, unchecked)
 
 
 def _api_publication(argv, stdin):
@@ -270,28 +286,41 @@ def _canon_dirs(env):
 
 def declared_private(env=None):
     """Les entrées `owner/repo` et `owner/*` du canon et de l'environnement."""
+    return _declared(env)[0]
+
+
+def _declared(env=None):
+    """(entrées, doutes) : un canon configuré dont la carte est absente ou
+    illisible est un doute, pas une liste vide."""
     env = os.environ if env is None else env
     entries = [e.strip() for e in (env.get(ENV_PRIVATE) or "").split(",")]
+    doubts = []
     for root in _canon_dirs(env):
+        path = os.path.join(root, CANON_CARD)
         try:
-            with open(os.path.join(root, CANON_CARD), encoding="utf-8") as handle:
+            with open(path, encoding="utf-8") as handle:
                 text = handle.read()
-        except OSError:
+        except OSError as exc:
+            doubts.append("canon card %s unreadable (%s)" % (path, exc.strerror or exc))
             continue
         from .canon import load_yaml, split_frontmatter
         try:
-            front = load_yaml(split_frontmatter(text) or "") or {}
-        except Exception:  # noqa: BLE001 - une carte illisible n'ajoute rien
-            front = {}
+            front = load_yaml(split_frontmatter(text) or "")
+        except Exception as exc:  # noqa: BLE001 - une carte illisible est un doute
+            doubts.append("canon card %s unreadable (%s)" % (path, type(exc).__name__))
+            continue
+        front = front or {}
         value = front.get(CANON_KEY) if isinstance(front, dict) else None
-        if isinstance(value, list):
+        if value is not None and not isinstance(value, list):
+            doubts.append("canon card %s: %s is not a list" % (path, CANON_KEY))
+        elif isinstance(value, list):
             entries.extend(str(v).strip() for v in value)
     out = []
     for entry in entries:
         if entry and (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/\*", entry)
                       or _REPO_RE.fullmatch(entry)):
             out.append(entry.casefold())
-    return tuple(dict.fromkeys(out))
+    return tuple(dict.fromkeys(out)), doubts
 
 
 def _default_read(env):
@@ -313,17 +342,28 @@ class Index:
     def __init__(self, *, env=None, read=None, declared=None, now=None):
         self.env = dict(os.environ if env is None else env)
         self.read = read or _default_read(self.env)
-        self.declared = tuple(declared_private(self.env) if declared is None else
-                              (d.casefold() for d in declared))
+        doubts = []
+        if declared is None:
+            declared, doubts = _declared(self.env)
+        self.declared = tuple(d.casefold() for d in declared)
         self.now = time.time() if now is None else float(now)
         self.dir = _state_dir(self.env)
         self.warnings: list[str] = []
-        #: les dépôts dont les titres n'ont pas pu être lus en entier
+        #: ce qui n'a pas pu être vérifié en entier (titres, visibilité, canon) :
+        #: un doute refuse la cible publique (`refusal`)
         self.incomplete: list[str] = []
         self._titles = None
         self._cache = None
         self._lookups = 0
+        self._out_of_budget = False
         self._started = time.monotonic()
+        for doubt in doubts:
+            self._doubt(doubt)
+
+    def _doubt(self, label):
+        if label not in self.incomplete:
+            self.incomplete.append(label)
+            self.warnings.append("%s: not checked" % label)
 
     # cache disque (0600 : il contient des titres privés)
     def _path(self):
@@ -360,6 +400,7 @@ class Index:
 
     def _api(self, argv):
         if time.monotonic() - self._started > REFRESH_BUDGET_S:
+            self._out_of_budget = True
             return None
         try:
             code, out, _err = self.read(argv)
@@ -371,8 +412,12 @@ class Index:
         owner = repo.split("/", 1)[0]
         return repo in self.declared or ("%s/*" % owner) in self.declared
 
-    def visibility(self, repo, *, lookup=True):
-        """`private`, `public` ou `unknown` (le canon d'abord, puis l'API)."""
+    def visibility(self, repo, *, lookup=True, bounded=True):
+        """`private`, `public` ou `unknown` (le canon d'abord, puis l'API).
+
+        Une référence citée que la borne (`MAX_LOOKUPS`, `REFRESH_BUDGET_S`)
+        empêche de lire est un doute ; la cible (`bounded=False`) est lue
+        hors borne."""
         repo = (repo or "").casefold()
         if not _REPO_RE.fullmatch(repo):
             return "unknown"
@@ -382,10 +427,19 @@ class Index:
         hit = cache.get(repo)
         if isinstance(hit, list) and len(hit) == 2 and self.now < float(hit[1]):
             return hit[0]
-        if not lookup or self._lookups >= MAX_LOOKUPS:
+        if not lookup:
             return "unknown"
-        self._lookups += 1
+        if bounded and self._lookups >= MAX_LOOKUPS:
+            self._doubt("visibility of %s (more than %d repositories to look up)"
+                        % (repo, MAX_LOOKUPS))
+            return "unknown"
+        if bounded:
+            self._lookups += 1
         out = self._api(["api", "repos/%s" % repo, "--jq", ".visibility // .private"])
+        if out is None and self._out_of_budget:
+            if bounded:
+                self._doubt("visibility of %s (refresh budget spent)" % repo)
+            return "unknown"              # non lue : rien en cache
         value = (out or "").strip().lower()
         value = {"true": "private", "internal": "private", "false": "public"}.get(value, value)
         if value not in ("private", "public"):
@@ -403,9 +457,7 @@ class Index:
         rows = fetch()
         if rows is None:
             # un doute ne publie pas : la cible publique est refusée (`refusal`)
-            self.warnings.append("titles of %s unreadable: not checked" % label)
-            if label not in self.incomplete:
-                self.incomplete.append(label)
+            self._doubt("titles of %s" % label)
             return [tuple(t) for t in (hit or {}).get("titles") or []] \
                 if isinstance(hit, dict) else []
         cache[key] = {"until": self.now + TITLES_TTL, "titles": rows}
@@ -436,17 +488,25 @@ class Index:
 
     def owner_repos(self, owner):
         """Tous les dépôts d'un propriétaire `owner/*` (organisation, sinon
-        ceux du compte authentifié qui lui appartiennent), ou None."""
+        compte authentifié lui-même), ou None.
+
+        Le repli `user/repos` n'est complet que si `owner` est le compte
+        authentifié : pour un autre compte, il ne rend que les dépôts partagés
+        avec nous, et la liste partielle est un doute (None)."""
         def parse(name):
             return str(name).casefold()
-        for path in ("orgs/%s/repos?type=all&per_page=100" % owner,
-                     "user/repos?affiliation=owner,collaborator,organization_member"
-                     "&per_page=100"):
-            rows = self._all(path, ".[] | .full_name | @json", parse)
-            if rows is not None:
-                rows = [r for r in rows if r.split("/", 1)[0] == owner.casefold()]
-                return rows or None       # aucun dépôt lisible : doute
-        return None
+        rows = self._all("orgs/%s/repos?type=all&per_page=100" % owner,
+                         ".[] | .full_name | @json", parse)
+        if rows is None:
+            login = (self._api(["api", "user", "--jq", ".login"]) or "").strip()
+            if login.casefold() != owner.casefold():
+                return None
+            rows = self._all("user/repos?affiliation=owner&per_page=100",
+                             ".[] | .full_name | @json", parse)
+        if rows is None:
+            return None
+        rows = [r for r in rows if r.split("/", 1)[0] == owner.casefold()]
+        return rows or None               # aucun dépôt lisible : doute
 
     def owner_titles(self, owner):
         """Les tickets de TOUS les dépôts d'un propriétaire `owner/*`."""
@@ -520,7 +580,7 @@ def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
 
     Une cible de visibilité inconnue est publique (#9865)."""
     pub = publication(argv, stdin)
-    if pub is None or not pub.texts:
+    if pub is None or not (pub.texts or pub.unchecked):
         return None
     index = index or Index(env=env, read=read)
     target = pub.repo or _cwd_repo(cwd)
@@ -534,25 +594,30 @@ def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None):
             sys.stderr.write("ameesh #9865: publication guard: %s\n" % warning)
         except Exception:  # noqa: BLE001
             pass
-    # la cible n'est lue qu'au besoin ; inconnue = publique
-    if not found and not index.incomplete:
+    # la cible n'est lue qu'au besoin, hors borne ; inconnue = publique
+    if not found and not index.incomplete and not pub.unchecked:
         return None
-    if target and index.visibility(target) == "private":
+    if target and index.visibility(target, bounded=False) == "private":
         return None
-    if not found:
+    where = target or "an unresolved repository"
+    if found:
         return ("ameesh #9865: publication refused on %s (public or unknown visibility): "
-                "the titles of %s could not be read in full, so the text could not be "
-                "checked for private content. Nothing was published. Retry once GitHub "
-                "answers, or put the details in the internal lot note "
-                "(`ameesh work note <lot> -`)."
-                % (target or "an unresolved repository", ", ".join(index.incomplete)))
+                "the text cites private repository content: %s. Nothing was published. "
+                "Put these details in the internal lot note (`ameesh work note <lot> -`) "
+                "and publish a text without any private title or reference."
+                % (where, ", ".join(found[:8])
+                   + (" and %d more" % (len(found) - 8) if len(found) > 8 else "")))
+    if pub.unchecked:
+        return ("ameesh #9865: publication refused on %s (public or unknown visibility): "
+                "%s publishes a text the guard cannot read (commits, editor), so it "
+                "could not be checked for private content. Nothing was published. Pass "
+                "the text with --title and --body or --body-file instead."
+                % (where, ", ".join(pub.unchecked)))
     return ("ameesh #9865: publication refused on %s (public or unknown visibility): "
-            "the text cites private repository content: %s. Nothing was published. "
-            "Put these details in the internal lot note (`ameesh work note <lot> -`) "
-            "and publish a text without any private title or reference."
-            % (target or "an unresolved repository", ", ".join(found[:8])
-               + (" and %d more" % (len(found) - 8) if len(found) > 8 else "")))
-
+            "%s could not be checked in full, so the text could not be checked for "
+            "private content. Nothing was published. Retry once GitHub answers, or put "
+            "the details in the internal lot note (`ameesh work note <lot> -`)."
+            % (where, ", ".join(index.incomplete)))
 
 def _cwd_repo(cwd):
     try:
