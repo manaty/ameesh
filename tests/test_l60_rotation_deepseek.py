@@ -281,6 +281,47 @@ class PlafondDeContexteTest(_Base):
                 self.assertTrue(worker.maybe_rotate())
         self.assertIsNone(registry.get(self.db, "ds-marge")["session_id"])
 
+    def test_la_rotation_ne_tourne_pas_sur_l_avant_d_une_compaction_sans_apres(self):
+        """CTX-03 (#9920) : une compaction native sans après laisse le
+        contexte d'avant comme mesure ; il n'est pas frais. Le tour suivant
+        (sans compaction) rend la mesure au plafond dur ; jamais de rotation
+        sur l'ancien."""
+        _runner, worker = self._worker("ds-compact-sans-apres")
+        worker.last_turn_context = 245_000
+        worker.last_turn_context_session = "dsh-session-1"
+        worker._context_observation = {
+            "session": "dsh-session-1",
+            "compaction": {"pre": 245_000, "post": None}}
+        with mock.patch.object(worker, "current_session",
+                               return_value="dsh-session-1"):
+            self.assertFalse(worker.context_rotation_due())
+            # Tour suivant : le document observé ne porte plus de compaction.
+            worker._context_observation = {
+                "session": "dsh-session-1", "compaction": None}
+            self.assertTrue(worker.context_rotation_due())
+
+    def test_la_mesure_restauree_d_un_avant_de_compaction_ne_tourne_pas(self):
+        """CTX-03 (#9920) : la mesure gardée par l'exécuteur précédent peut
+        être l'avant d'une compaction sans après ; le marqueur `stale` empêche
+        la rotation du passage, le premier tour frais la remplace."""
+        from ameesh.runner import LAST_CONTEXT_STATE
+        _runner, worker = self._worker("ds-relance-compact")
+        os.makedirs(worker.state_dir, exist_ok=True)
+        with open(os.path.join(worker.state_dir, LAST_CONTEXT_STATE), "w",
+                  encoding="utf-8") as fh:
+            fh.write("245000 dsh-session-1 stale")
+        worker._last_context_restore = True
+        with mock.patch.object(worker, "current_session",
+                               return_value="dsh-session-1"):
+            self.assertFalse(worker.context_rotation_due())
+            worker.last_turn_context = 245_000
+            worker.last_turn_context_session = "dsh-session-1"
+            worker._context_observation = {
+                "session": "dsh-session-1", "compaction": None}
+            worker._keep_last_context()
+            self.assertFalse(worker._last_context_stale)
+            self.assertTrue(worker.context_rotation_due())
+
     def test_la_mesure_survit_au_redemarrage_de_l_executeur(self):
         """#7825 : un exécuteur relancé entre une clôture au plafond et le tour
         suivant ne garde ni `rotation_forcee` ni la mesure en mémoire ; il la

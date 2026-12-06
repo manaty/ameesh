@@ -4,7 +4,7 @@
 |---|---|
 | **Version** | `ameesh-context/1`, révision 8 |
 | **Statut** | révision 8 (décision résidente CTX-03, #9920) ; stable à la fusion après verdict |
-| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) ; révision 7 du 2026-12-05 (#9852 : provenance de tous les réglages et réserves publiées, cumul Codex du tour, version de harnais/partiel/sous-agents au corpus) ; révision 8 du 2026-12-06 (#9920 : la décision résidente lit la fenêtre du modèle principal effectif et n'invente ni après de compaction ni nouvelle demande sur un avant non remesuré) |
+| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) ; révision 7 du 2026-12-05 (#9852 : provenance de tous les réglages et réserves publiées, cumul Codex du tour, version de harnais/partiel/sous-agents au corpus) ; révision 8 du 2026-12-06 (#9920 : la décision résidente lit la fenêtre du modèle principal effectif et n'invente ni après de compaction, ni nouvelle demande, ni rotation sur un avant non remesuré ; garde bornée d'un tour) |
 | **Source** | plan `e18` (CTX-01), `conversation:smichea:2026-10-17:roadmap-gestion-contexte` ; découpage #4510 ; relance par la décision owner #244783 a du 2026-12-05 |
 | **Base de code** | `main` `a897089de` (release 1.89.0, 2026-12-05 10:01) ; canon appliqué `home @ 96217b9e9b11` |
 | **Classe** | documentation/contrat ; lots classés **sensible** (runner, reprise de session, comptabilité) : avis d'une autre famille, aucune configuration appliquée |
@@ -52,7 +52,11 @@ fenêtres observées sont des **faits de runtime**, pas un catalogue universel.
    s'appliquent.
 5. **Une compaction n'est réussie que si le harnais publie l'après** ; une
    commande `/compact` n'est pas une preuve. Sans `post_tokens`, la mesure
-   reste l'avant, marquée incomplète, et la rotation reste prioritaire.
+   reste l'avant, marquée incomplète : elle ne fonde ni nouvelle demande ni
+   rotation pendant le passage qui suit la compaction. La mesure du tour
+   suivant tranche ; si un tour entier passe sans remesure, le plafond dur
+   juge l'avant comme seule mesure disponible (garde bornée), jamais
+   immédiatement.
 6. **Le budget cumulé clôture, la fenêtre entretient** : budget cumulé →
    clôture sûre au point sûr, même session ; occupation de fenêtre →
    compactage/renouvellement qualifié ; frontière de lot ou changement
@@ -519,8 +523,8 @@ rôle suivant pour se fabriquer une politique).
 
 | Combinaison | Support | Seuil natif | Événements | Échec / incomplet | Override Ameesh | Limites du contrôle |
 |---|---|---|---|---|---|---|
-| Claude non-résident | oui (`--autocompact`) | `auto` par défaut ; valeur exacte **non établie** ; explicite 100k–1M si fourni | `system/compact_boundary`, `compact_metadata` avant/après | après absent : pas de mesure d'après ; aucun échec exploité par Ameesh | aucun en non-résident | Ameesh ne demande pas `/compact` ; il ne peut que tourner dès le seuil de rotation (95 % du plafond, #7825) |
-| Claude résident | oui | natif `auto` + override Ameesh **50 % de `W`** (`COMPACT_SHARE`) | idem ; l'après met à jour `C_last` | pas d'après : garder l'avant, marquer `partial` ; retry 600 s borné ; pas de boucle | `/compact` à 50 % ; retry 600 s | la commande n'est pas un succès ; la rotation gagne sur le compactage |
+| Claude non-résident | oui (`--autocompact`) | `auto` par défaut ; valeur exacte **non établie** ; explicite 100k–1M si fourni | `system/compact_boundary`, `compact_metadata` avant/après | après absent : pas de mesure d'après ; aucun échec exploité par Ameesh | aucun en non-résident | Ameesh ne demande pas `/compact` ; il ne peut que tourner dès le seuil de rotation (95 % du plafond, #7825), sauf l'avant d'une compaction sans après (un tour de garde) |
+| Claude résident | oui | natif `auto` + override Ameesh **50 % de `W`** (`COMPACT_SHARE`) | idem ; l'après met à jour `C_last` | pas d'après : garder l'avant, marquer `partial` ; retry 600 s borné ; pas de boucle ; rotation différée d'un tour au plus | `/compact` à 50 % ; retry 600 s | la commande n'est pas un succès ; la rotation gagne sur le compactage sur une mesure fraîche |
 | Codex non-résident | oui au protocole | `model_auto_compact_token_limit` ; défaut **non établi** ; opt-in par agent `compact_tokens` (#6040) | item de rollout `compacted`, événement `context_compacted` ; lus par Ameesh (#6044) | après absent : `post` null, `C_last` garde l'avant, qualité `partial` | seuil passé au lancement (`-c`), sans demande en cours de tour | `codex exec --json` n'expose pas de contrôle en cours de tour ; le seuil est la seule prise ; plafond entre tours sinon |
 | Codex résident | oui au protocole | idem ; **non établi** | `thread/compacted` (déprécié) et item `contextCompaction` ; lus par Ameesh (#6044) | après absent : `post` null, `partial` | aucun ; Ameesh ne lance pas `thread/compact/start` | fenêtre `modelContextWindow` mesurée, mais décision de compaction non pilotée |
 | DeepSeek/dsh et ACP | non établi | non établi | aucun événement de compaction dans le pont ACP actuel | inconnu | aucun | seule la rotation au plafond est disponible |
@@ -539,9 +543,11 @@ rôle suivant pour se fabriquer une politique).
 * **Une compaction demandée n'est pas une compaction réussie.** Seul
   `post_tokens` (ou la mesure du prochain appel) prouve l'effet. Sans après :
   `C_last` reste l'avant, qualité `partial`, et la prochaine mesure tranche.
-* **La rotation gagne toujours** sur un compactage : si `C_last` atteint le
-  plafond dur, on clôture et on tourne ; on ne demande pas un compactage pour
-  éviter une rotation due.
+* **La rotation gagne toujours** sur un compactage : si une mesure **fraîche**
+  de `C_last` atteint le plafond dur, on clôture et on tourne ; on ne demande
+  pas un compactage pour éviter une rotation due. L'avant d'une compaction
+  sans après n'est pas frais : la rotation attend la mesure suivante, un tour
+  au plus (garde bornée §6.2).
 * **Pas de boucle** : après une demande, un délai de reprise (600 s en
   résident) empêche de redemander tant que le contexte n'est pas retombé.
 * **Pas de compaction en cours de tour non résident** : Claude/DeepSeek/ACP
@@ -719,7 +725,7 @@ exécutés le 2026-12-05 et sont verts.
 | **Sous-agent** | mesuré à part ; exclu de `C_last`, `R_turn`, `R_session` du fil principal ; jamais un point sûr du tour principal | EX-04 |
 | **Tour à plusieurs appels** | `O` est la sortie du tour, jamais celle du dernier appel ; `C_next` utilise seulement `O_last` ; si `O_last` n'est pas publié, projection `null`, pas de décision en pourcentage | EX-04, EX-05 |
 | **Interruption avant résultat** | usage par appel s'il existe (`partial`) ; sinon `null` ; pas de `0` ; `O_last` du dernier appel s'il est publié, sinon projection `null` ; Codex sans relevé d'appel : pas de rotation sur la somme ; le tour de résumé raté devient le dernier tour mesuré | EX-04, EX-05 |
-| **Compactage incomplet** | pas de `post_tokens` → garder l'avant, marquer `partial`, ne pas inventer l'après ; retry borné ; rotation si le plafond dur est atteint | EX-08 |
+| **Compactage incomplet** | pas de `post_tokens` → garder l'avant, marquer `partial`, ne pas inventer l'après ; retry borné ; ni nouvelle demande ni rotation sur cet avant pendant le passage qui suit ; la mesure suivante tranche ; si un tour entier passe sans remesure, le plafond dur juge l'avant (garde bornée) | EX-08 |
 | **Tour de résumé** | mesure `C_last` par appel si le flux en publie ; sinon repli `R_turn` du dernier tour, nommé `fallback`, **jamais** pour Codex | EX-05 |
 | **Session reprise après redémarrage** | `S_hist` relu du grand livre ; `C_last`/`R_turn` non rechargés ; la mesure de rotation du contexte survit au redémarrage (#7825) ; la décision de fenêtre attend le tour suivant | EX-04, EX-05 |
 | **Fenêtre absente** | `W=null` ; pas de compaction en pourcentage ; plafond absolu et rotation legacy seulement | EX-07 |
@@ -841,7 +847,7 @@ devient jamais une valeur par défaut silencieuse.
 | `ameesh-context-corpus/1` r4 | 2026-11-15 | #7463/#7468 : `counts` recopié sur liste blanche (compteurs entiers et noms d'outil bornés/filtrés), optionnel en lecture |
 | `ameesh-context/1` r6 | 2026-12-05 | revalidation au head 1.89.0 : précédence de la fiche canon (#7674), surcharge d'agent `session_max_tokens` (#5250), marge de rotation de 5 % (#7825), profil publié CTX-03b (#5146) et bloc `adapter` (#6662) ; couverture, deltas et inconnues au §10. Aucune valeur ni aucun seuil changé |
 | `ameesh-context/1` r7 | 2026-12-05 | #9852 (CTX-02) : `policy.contract_revision`, `turn_max_seconds`, réserves et `policy.sources` complets ; cumul Codex du tour (`usage_total`) pour `R_turn`/`O`/cache lu sans base cumulée ; observation seule, aucun seuil ni décision changés |
-| `ameesh-context/1` r8 | 2026-12-06 | #9920 (CTX-03) : la décision résidente legacy (`_window`, L81) lit la fenêtre du modèle principal effectif — même preuve runtime que le profil — et l'invalide au changement de modèle ; une compaction sans `post_tokens` n'invente pas l'après et ne fonde ni nouvelle demande ni renouvellement avant la mesure suivante. Aucun seuil, aucune configuration, aucun mode résident changés |
+| `ameesh-context/1` r8 | 2026-12-06 | #9920 (CTX-03) : la décision résidente legacy (`_window`, L81) lit la fenêtre du modèle principal effectif — même preuve runtime que le profil — et l'invalide au changement de modèle ; une compaction sans `post_tokens` n'invente pas l'après et ne fonde ni nouvelle demande ni renouvellement avant la mesure suivante ; la rotation (résidente, legacy ou forcée) ne part pas sur l'avant et attend un tour au plus (garde bornée). Aucun seuil, aucune configuration, aucun mode résident changés |
 | `ameesh-context-corpus/1` r5 | 2026-12-05 | #9852 : `harness_version`, `partial`, `subagents`, `policy.sources`/`contract_revision`/`turn_max_seconds`/réserves recopiés sur liste blanche ; optionnels en lecture, jamais `0` par défaut |
 
 ---
@@ -1190,9 +1196,12 @@ que le contrat décrit.
    seulement par une table versionnée, sinon `null` + motif ; une bascule de
    modèle invalide la fenêtre et le profil ; une compaction sans `post_tokens`
    laisse l'avant comme dernière mesure mais n'autorise ni nouvelle demande de
-   compactage sur cet avant ni renouvellement, jusqu'à la mesure suivante — le
-   plafond dur garde sa priorité. Aucun seuil, aucune configuration et aucun
-   mode résident ne changent.
+   compactage sur cet avant ni renouvellement, jusqu'à la mesure suivante. La
+   rotation — maintenance résidente, plafond legacy à 95 % ou rotation forcée
+   d'un tour clos — ne part pas non plus sur cet avant : elle attend la mesure
+   du tour suivant ; si un tour entier passe sans remesure, le plafond dur
+   juge l'avant comme seule mesure disponible (garde bornée). Aucun seuil,
+   aucune configuration et aucun mode résident ne changent.
 6. **Seuils natifs et alias.** Les seuils natifs Claude/Codex et la politique
    DeepSeek/ACP restent inconnus ; aucune table d'alias n'est activée par
    défaut (`NO_ALIASES`). Une fenêtre ou un seuil non prouvé reste `null`.

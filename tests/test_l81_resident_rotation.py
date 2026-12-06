@@ -118,14 +118,26 @@ class MaintenanceTest(unittest.TestCase):
     def test_a_stale_before_never_asks_for_a_new_compaction(self):
         """CTX-03 (#9920) : une compaction sans après laisse l'avant comme
         dernière mesure, mais aucune nouvelle demande ne s'appuie dessus ; le
-        plafond dur, lui, juge toujours."""
+        plafond dur attend la mesure suivante, un tour au plus (garde bornée)."""
         self.assertEqual(resident_runner.maintenance(
             context=100_000, window=200_000, reread=1_000, session_reread=1_000,
             context_stale=True), "")
+        # Le passage qui suit la compaction ne tourne pas sur l'ancien contexte.
         self.assertEqual(resident_runner.maintenance(
-            context=15_000_000, window=200_000, reread=15_000_000,
-            session_reread=15_000_000, cap=15_000_000,
-            context_stale=True), resident_runner.ROTATE)
+            context=900_000, window=1_000_000, reread=900_000,
+            session_reread=900_000, cap=800_000,
+            context_stale=True), "")
+        # Un tour entier sans remesure : l'avant est la seule mesure, la garde
+        # bornée rend la main au plafond dur.
+        self.assertEqual(resident_runner.maintenance(
+            context=900_000, window=1_000_000, reread=900_000,
+            session_reread=900_000, cap=800_000,
+            context_stale=True, stale_turns=1), resident_runner.ROTATE)
+        # Sans contexte publié, le relu du tour est une mesure fraîche : le
+        # plafond dur juge tout de suite (aucune rotation sur un contexte ancien).
+        self.assertEqual(resident_runner.maintenance(
+            context=None, window=None, reread=900_000, session_reread=900_000,
+            cap=800_000, context_stale=True), resident_runner.ROTATE)
 
     def test_compaction_does_not_loop_while_a_request_is_fresh(self):
         self.assertEqual(resident_runner.maintenance(
@@ -209,12 +221,31 @@ class ResidentMeasurementTest(unittest.TestCase):
         self.assertEqual(rp.last_context, 100_000)
         self.assertEqual(rp.maintenance_due(), "")
 
-    def test_a_compaction_without_after_keeps_the_hard_cap_priority(self):
+    def test_a_compaction_without_after_does_not_rotate_on_the_stale_before(self):
+        """CTX-03 (#9920) : l'avant d'une compaction sans après dépasse le
+        plafond dur, mais il n'est pas frais — la rotation attend la mesure
+        suivante ; un tour entier sans remesure borne l'attente."""
         rp = self._process()
         rp.record_turn(_result(compact={"pre": 900_000, "post": None},
                                context_tokens=900_000, context_window=1_000_000))
-        self.assertEqual(rp.maintenance_due(cap=800_000),
-                         resident_runner.ROTATE)
+        self.assertEqual(rp.maintenance_due(cap=800_000), "")
+        # Un tour sans mesure d'après : l'avant est la seule mesure disponible.
+        rp.record_turn(_result())
+        self.assertEqual(rp.compact_stale_turns, 1)
+        self.assertEqual(rp.maintenance_due(cap=800_000), resident_runner.ROTATE)
+
+    def test_a_fresh_measure_after_an_unknown_after_lifts_the_grace(self):
+        rp = self._process()
+        rp.record_turn(_result(compact={"pre": 900_000, "post": None},
+                               context_tokens=900_000, context_window=1_000_000))
+        rp.record_turn(_result(context_tokens=100_000, context_window=1_000_000))
+        self.assertFalse(rp.compact_post_unknown)
+        self.assertEqual(rp.compact_stale_turns, 0)
+        self.assertEqual(rp.last_context, 100_000)
+        self.assertEqual(rp.maintenance_due(cap=800_000), "")
+        # La mesure fraîche, elle, rend la rotation au plafond dur.
+        rp.record_turn(_result(context_tokens=850_000, context_window=1_000_000))
+        self.assertEqual(rp.maintenance_due(cap=800_000), resident_runner.ROTATE)
 
     def test_a_compaction_count_is_added_whole(self):
         rp = self._process()
@@ -419,10 +450,38 @@ class ResidentRotationTest(ResidentBench):
             self.assertEqual(worker._resident_maintenance(), "")   # délai
             rp.last_compact -= resident_runner.COMPACT_RETRY_S + 1
             # Avant frais inconnu : aucune nouvelle demande, aucune rotation
-            # d'entretien sur cette valeur.
+            # d'entretien sur cette valeur — même si elle dépasse le plafond
+            # dur ; la mesure du tour suivant tranche.
+            with mock.patch.object(worker, "context_max_tokens", return_value=500):
+                self.assertEqual(worker._resident_maintenance(), "")
+                self.assertFalse(worker.maybe_rotate())
+                self.assertIsNotNone(worker.resident)
+                self.assertTrue(self._turn(worker, "deux"))   # mesure fraîche 600
+                self.assertFalse(rp.compact_post_unknown)
+                self.assertEqual(worker._resident_maintenance(),
+                                 resident_runner.ROTATE)
+            self.assertEqual(self._prompts().count("/compact"), 1)
+
+    def test_a_turn_closed_at_the_cap_then_compacted_without_after_defers_rotation(self):
+        """CTX-03 (#9920) : le tour de compaction a été clos au plafond sur
+        l'avant, puis a compacté sans publier l'après ; la rotation forcée ne
+        part pas sur cet avant (la clôture a déjà eu lieu), la mesure suivante
+        tranche."""
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_CONTEXT": "600",
+                                          "FAKE_CLAUDE_WINDOW": "1000",
+                                          "FAKE_COMPACT_NO_POST": "1"}):
+            _runner, worker = self._worker(resident_reread_max="0")
+            self.assertTrue(self._turn(worker, "premier"))
+            rp = worker.resident
+            self.assertEqual(worker._resident_maintenance(), resident_runner.COMPACT)
+            with mock.patch.object(worker, "context_max_tokens", return_value=500):
+                self.assertTrue(worker._resident_maintain(resident_runner.COMPACT))
+            self.assertEqual(rp.compact_pre, 600)
+            self.assertIsNone(rp.compact_post)
+            self.assertIsNone(worker.rotation_forcee)
             self.assertEqual(worker._resident_maintenance(), "")
             self.assertFalse(worker.maybe_rotate())
-            self.assertEqual(self._prompts().count("/compact"), 1)
+            self.assertIsNotNone(worker.resident)
 
     def test_a_recent_human_message_holds_the_compaction(self):
         with mock.patch.dict(os.environ, {"FAKE_CLAUDE_CONTEXT": "600",
