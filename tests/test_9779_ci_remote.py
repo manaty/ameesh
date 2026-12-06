@@ -16,7 +16,7 @@ class RemoteTest(unittest.TestCase):
             self.assertEqual(remote.parse('ci-' + verb + ' 42'), (verb, '42'))
         for value in (None, '', 'ci-halt 0', 'ci-halt 01', 'ci-halt 1;id',
                       'ci-halt 1\n', 'ci-halt 1 extra', 'ci-halt 9223372036854775808',
-                      'ci-halt\t1', 'ci-other 1'):
+                      'ci-halt\t1', 'ci-other 1', '/bin/true', 'ci-alive 1'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 remote.parse(value)
 

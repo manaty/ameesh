@@ -904,8 +904,15 @@ d'hôte : elles ne portent que des runners GitHub. Une cible s'enrôle avec
 
 - `probe_agent`, `health_argv` et `reconcile_argv` sont facultatifs ; s'ils
   sont présents, ils sont validés comme pour une cible agent ;
-- `quiesce_argv`, `halt_argv` et `halted_argv` restent obligatoires : l'arrêt
-  de l'OS passe par les mêmes commandes opérateur ;
+- avec `ci_transition`, aucun fichier `cibles/ameesh-ci-N.json` ni commande
+  `quiesce_argv`, `halt_argv` ou `halted_argv` ne sont nécessaires. La cible
+  complète est celle de `ci-host` dans `enrollment.example.json` : remplacer
+  son nom, ses UUID, adresse, chemins, dépôt et noms de runners par ceux de
+  chaque VM. Quiesce et halt passent par `ci_transition_ssh` et son epoch ;
+  après intention d’arrêt, seul l’état fournisseur `stopped in place` témoigne
+  de l’arrêt, avant une intention d’archivage distincte. Ce choix évite une
+  sonde SSH incompatible avec ForceCommand ; il repose sur la fiabilité de
+  l’état fournisseur. Sans `ci_transition`, les trois commandes restent requises ;
 - `replica: true` est refusé (une VM CI ne porte pas de standby du hub).
 
 Le worker de l'adaptateur est le contrôleur de la cible : personne dans la VM

@@ -7,11 +7,13 @@ are substituted only for the fake root tree, exactly as the R3 tests do.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -365,6 +367,33 @@ class FakeInstallTest(unittest.TestCase):
         self.assertFalse(self.receipt()['already'])
         self.assertEqual(self.receipt()['files'], {})
 
+    def test_install_files_reads_the_source_path_of_the_repository_layout(self):
+        # #9876: the extracted source tree is the repository root, so each
+        # fixed file lives under deploy/… while its installed copy is
+        # checks/… or remote/….  Reading source/<destination> raised
+        # FileNotFoundError on the real hosts; this tree has the real layout.
+        expected = {}
+        for relative, path in catchup.FICHIERS:
+            origin = self.source / path
+            origin.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, origin)
+            expected[relative] = hashlib.sha256(origin.read_bytes()).hexdigest()
+        reads = []
+
+        def read(path, limit=catchup.MAX_JSON):
+            # The fake tree is not root-owned; keep the path proof, not the
+            # ownership checks (they have their own tests).
+            reads.append(path)
+            return Path(path).read_bytes()
+
+        with mock.patch.object(catchup, 'read_file', side_effect=read):
+            self.assertEqual(catchup.install_files(self.source), expected)
+        self.assertEqual(reads,
+                         [self.source / path for _, path in catchup.FICHIERS])
+        for relative, path in catchup.FICHIERS:
+            self.assertEqual((self.base / relative).read_bytes(),
+                             (ROOT / path).read_bytes())
+
     def test_untagged_staging_head_installs_through_the_staging_anchor(self):
         fetch_release = mock.Mock()
         self.assertEqual(self.install(tag=None, fetch=fetch_release), 0)
@@ -413,7 +442,6 @@ class FakeInstallTest(unittest.TestCase):
         self.assertEqual((self.base / 'venv').resolve(), self.new)
         self.assertFalse((self.source / 'old').exists())
         # A venv without its source can still be the rollback target.
-        import shutil
         shutil.rmtree(self.source)
         (self.base / 'catchup.json').unlink()
         with self.assertRaisesRegex(catchup.Refused, 'without source'):

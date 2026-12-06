@@ -1265,6 +1265,14 @@ _TRIGGER_MARKER = re.compile(r"--\s*ameesh\s*:\s*trigger\s+compatible\s+with\s+p
                              re.IGNORECASE)
 
 
+def declared_non_additive(migration: Migration) -> bool:
+    """La migration se déclare non additive (`-- ameesh: non additive`) : le
+    mécanisme d'exception L151 (docs/BASCULE.md), pas une alerte. Elle reste
+    refusée par `--additive-only` — la déclaration ne l'exempte pas du
+    contrôle, elle nomme l'exception assumée."""
+    return bool(_MARKER.search(migration.sql))
+
+
 def non_additive(migration: Migration) -> list[str]:
     """Raisons pour lesquelles `migration` casserait le code d'avant ; vide si
     elle ne fait qu'ajouter (tables, colonnes nullables ou avec défaut, index,

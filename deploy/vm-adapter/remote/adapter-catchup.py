@@ -453,8 +453,8 @@ def _atomic_file(destination, data, *, mode=0o644):
 def install_files(source):
     """Install the three fixed root copies from the verified source tree."""
     out = {}
-    for relative, _ in FICHIERS:
-        origin = source / relative
+    for relative, source_path in FICHIERS:
+        origin = source / source_path
         trusted(origin)
         data = read_file(origin)
         _atomic_file(BASE / relative, data)
