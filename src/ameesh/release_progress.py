@@ -46,6 +46,11 @@ def record_report(cfg, db, project, report):
     result = report.get('result')
     if result in ('already-recorded', 'not-due', 'waiting-quota'):
         return False
+    # #9867: a packet-merge wait consumes no slot and publishes nothing; read
+    # as a cutoff, it would reset the coverage (published_head NULL) each tick.
+    from .release import PACKET_WAITS
+    if report.get('trigger') == 'packet-merge' and result in PACKET_WAITS + ('waiting-ci',):
+        return False
     head = report.get('target_head') or report.get('head')
     if report.get('cutoff_at') is None:
         return False
