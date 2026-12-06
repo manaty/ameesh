@@ -51,9 +51,11 @@ class SequenceSimuleeTest(unittest.TestCase):
         venv = os.path.join(self.home, ".local", "share", "ameesh", "venv", "bin")
         os.makedirs(venv)
         self.log = os.path.join(self.tmp, "appels")
+        self.roles_role = os.path.join(self.tmp, "roles_role")
         python = os.path.join(venv, "python3")
         with open(python, "w", encoding="utf-8") as fh:
             fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$APPELS"\n'
+                     'case "$*" in *ameesh.droits_roles*) printf "%s" "${AMEESH_EXECUTOR_ROLE:-}" > "$ROLES_ROLE" ;; esac\n'
                      'case "$*" in *ameesh.droits_limites*) exit "${DROITS_RC:-0}" ;; esac\n'
                      'case "$*" in *ameesh.droits_superviseur*) exit "${SUPERVISEUR_RC:-0}" ;; esac\n'
                      'case "$*" in *ameesh.droits_roles*) exit "${ROLES_RC:-0}" ;; esac\n')
@@ -79,12 +81,14 @@ class SequenceSimuleeTest(unittest.TestCase):
         self.sha = git("rev-parse", "HEAD")
 
     def run_remote(self, droits_rc: int, superviseur_rc: int = 0,
-                   roles_rc: int = 0) -> subprocess.CompletedProcess:
+                   roles_rc: int = 0, role: str = "") -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["bash", "-s", "--", self.sha, self.depot, os.path.join(self.tmp, "snap")],
+            ["bash", "-s", "--", self.sha, self.depot, os.path.join(self.tmp, "snap"),
+             role],
             input=_remote_migrations(), capture_output=True, text=True, timeout=60,
             env=dict(os.environ, HOME=self.home, APPELS=self.log, DROITS_RC=str(droits_rc),
-                     SUPERVISEUR_RC=str(superviseur_rc), ROLES_RC=str(roles_rc)))
+                     SUPERVISEUR_RC=str(superviseur_rc), ROLES_RC=str(roles_rc),
+                     ROLES_ROLE=self.roles_role))
 
     def calls(self) -> list[str]:
         return _read(self.log).splitlines()
@@ -107,6 +111,16 @@ class SequenceSimuleeTest(unittest.TestCase):
         for name in ("rejeu-superviseur-contenus.sql", "rejeu-approve.sql",
                      "rejeu-module-writers.sql", "rejeu-pod-provisioner.sql"):
             self.assertTrue(os.path.isfile(os.path.join(snap, "deploy", "sql", name)), name)
+
+    def test_rejeu_executeur_role_personnalise(self):
+        """#9897 (B cx2) : le nom d'exécutant configuré traverse le ssh et le
+        rejeu automatique ; le défaut reste le nom historique."""
+        proc = self.run_remote(0, role="t_custom_executor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_read(self.roles_role), "t_custom_executor")
+        proc = self.run_remote(0)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_read(self.roles_role), "ameesh_executor")
 
     def test_refus_du_contrat_code_5(self):
         proc = self.run_remote(1)

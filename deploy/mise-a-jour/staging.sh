@@ -786,16 +786,20 @@ verifier_clone_migrations() {  # nom
   return 1
 }
 migrer_depuis_vm() {  # nom sha
-  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c
+  local nom=$1 sha=$2 cible=${CIBLE[$1]} a b c e
   printf -v a '%q' "$sha"
   printf -v b '%q' "$DEPOT_VM"
   printf -v c '%q' "$SNAP_VM"
+  # #9897 : le nom de l'exécutant configuré (ROLE_EXECUTOR dans BASCULE_ENV)
+  # traverse le ssh, sinon le rejeu automatique viserait le seul nom par défaut.
+  printf -v e '%q' "${ROLE_EXECUTOR:-ameesh_executor}"
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$cible" \
-    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c" <<'REMOTE'
+    "runuser -u ameesh -- env HOME=/home/ameesh bash -s -- $a $b $c $e" <<'REMOTE'
 set -euo pipefail
 R=$1
 depot=$2
 snap=$3
+executor_role=${4:-ameesh_executor}
 d="$snap/snap-${R:0:8}"
 rm -rf -- "$d"
 mkdir -p -- "$d"
@@ -818,7 +822,7 @@ PYTHONPATH="$d/src" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh migra
 # refus = code 7 ; un rôle absent est sauté, sans création ni altération.
 PYTHONPATH="$d/src" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_limites --sql-dir "$d/deploy/sql" || exit 5
 PYTHONPATH="$d/src" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_superviseur --sql-dir "$d/deploy/sql" || exit 6
-PYTHONPATH="$d/src" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_roles --sql-dir "$d/deploy/sql" || exit 7
+PYTHONPATH="$d/src" AMEESH_EXECUTOR_ROLE="$executor_role" "$HOME/.local/share/ameesh/venv/bin/python3" -m ameesh.droits_roles --sql-dir "$d/deploy/sql" || exit 7
 REMOTE
 }
 # #5692 : preflight de la base que le chemin sans poste va migrer. Meme

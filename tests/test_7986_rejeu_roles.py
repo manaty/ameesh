@@ -169,6 +169,10 @@ class SequenceTest(unittest.TestCase):
         self.assertLess(limites, superviseur)
         self.assertLess(superviseur, roles)
         self.assertIn('--sql-dir "$d/deploy/sql" || exit 7', remote)
+        # #9897 : le nom d'exécutant configuré traverse le ssh et le rejeu.
+        self.assertIn('executor_role=${4:-ameesh_executor}', remote)
+        self.assertIn('AMEESH_EXECUTOR_ROLE="$executor_role"', remote)
+        self.assertIn('bash -s -- $a $b $c $e', text)
 
     def test_staging_arrete_avant_installation_sur_refus_roles(self):
         text = _read(STAGING)
