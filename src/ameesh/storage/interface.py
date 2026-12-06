@@ -2108,13 +2108,14 @@ class Mailbox(Domain):
                             signed_payload: str | None, nonce: str | None,
                             created_us: int | None,
                             expires_us: int | None) -> dict:
-        """#8118 : dépose un avis qui peut rester passif sans perdre son réveil.
+        """#8118/#9887 : dépose un avis qui peut rester passif sans perdre son réveil.
 
         `passive_head` est la tête gelée que `body` annonce et que l'appelant
-        a déjà reconnue. Le pilote Postgres relit la demande de relecture sous
-        le verrou du destinataire et ne rend l'avis passif que si elle attend
-        encore livraison (B #231419). Le dépôt par défaut reste **actif** : un
-        stockage qui ne sert pas ce couplage ne retire jamais un réveil."""
+        a déjà reconnue. Le pilote Postgres relit le siège de relecture sous
+        le verrou du destinataire : un verdict rendu ou un nouveau gel gagné
+        entre la lecture et le dépôt laisse l'avis actif (B #231419, #9887).
+        Le dépôt par défaut reste **actif** : un stockage qui ne sert pas ce
+        couplage ne retire jamais un réveil."""
         return self.send(sender, recipient, body, host=host, kind=kind,
                          payload=payload, work_item_id=work_item_id,
                          signature=signature, signature_key=signature_key,
@@ -2195,17 +2196,19 @@ class Mailbox(Domain):
         début du jour ne puisse pas être masqué."""
 
     def review_notice_head(self, sender: str, recipient: str, lot: int) -> str:
-        """#8118 : tête gelée dont la demande de relecture attend livraison.
+        """#8118/#9887 : tête gelée dont le siège de relecture est encore dû.
 
         Rend le SHA de la dernière tête gelée quand l'avis de `sender` peut
-        doubler un réveil encore en attente : `sender` est l'auteur du contenu
-        gelé (acteur du jalon `frozen` ou assigné du lot), le lot est en `qa`,
+        doubler un réveil déjà obtenu : `sender` est l'auteur du contenu gelé
+        (acteur du jalon `frozen` ou assigné du lot), le lot est en `qa`,
         `recipient` est un relecteur désigné sans verdict sur cette tête, et
-        une demande de relecture de cette tête lui a été déposée **sans être
-        encore livrée** (`delivered_at IS NULL`). Une demande déjà livrée
-        n'est plus un réveil en attente : l'avis doit réveiller (B #231383).
-        Une demande seulement réservée pour un tour l'est aussi : le tour en
-        cours ne contient pas l'avis déposé maintenant (B #231450).
+        une demande de relecture de cette tête lui a été déposée. La demande
+        peut être livrée ou réservée pour un tour : le siège reste dû tant
+        qu'aucun verdict n'est rendu (#9887). Un verdict déjà rendu sur cette
+        tête rend le dialogue actif (B #231383). Un message du relecteur à
+        l'auteur sur ce lot **après** cette demande ouvre aussi le dialogue :
+        l'avis de l'auteur reste actif (B impl-12 #51342), y compris quand le
+        courrier n'est rattaché à aucun lot (B impl-12 #51353).
 
         Lecture locale au pilote Postgres : un stockage qui ne la sert pas
         (exécuteur médié) rend "", et l'avis reste actif."""
@@ -2869,11 +2872,22 @@ class WorkItems(Domain):
         prévue) ; None si introuvable ou terminé."""
 
     @abc.abstractmethod
+    def clear_estimate(self, item_id: int, *, source: str, actor: str) -> dict:
+        """#9899 : efface l'estimation en vigueur d'un lot non terminé quand sa
+        source correspond exactement et que son auteur n'est pas humain (ni
+        vide) ; écrit la ligne d'historique `kind = 'clear'` avec l'ancienne
+        estimation. Rend un dict `status` : `cleared`, `missing`, `finished`,
+        `none`, `human`, `module` ou `source` ; seul `cleared` écrit."""
+
+    @abc.abstractmethod
     def estimates(self, item_id: int) -> list[dict]:
         """L157 : l'historique des estimations d'un lot (`minutes`, `source`,
         `estimated_by`, `kind`, `p80_minutes`, `metric`, `at_ts`), de la plus
         ancienne à la plus récente. #9775 : `kind` distingue l'estimation
-        humaine de celle du module, qui porte en plus son p80 et sa grandeur."""
+        humaine de celle du module, qui porte en plus son p80 et sa grandeur.
+        #9899 : une ligne `kind = 'clear'` a `minutes` NULL et garde
+        `previous_minutes`, `previous_source`, `previous_by`,
+        `previous_at_ts`."""
 
     @abc.abstractmethod
     def record_module_estimate(self, item_id: int, *, minutes: int, p80: int | None,

@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
--- rejeu-exempte: future objects are covered by ALTER DEFAULT PRIVILEGES executed by the migration owner, so a migration does not leave a missing grant; the administrator wrapper role-executor.sh / poste.sh reapply_executor_role reapplies the script itself (#L56).
 -- L56: executor data access, without schema or database administration.
 -- Apply as the migration owner, with the mesh schema first in search_path:
 --   PGOPTIONS='-c search_path=<schema>' psql '<owner DSN>' -X \
@@ -7,6 +6,11 @@
 -- NOLOGIN group role; each host uses a separate LOGIN member.
 -- Reapply after migrations. This transaction fails closed on effective
 -- privileges, including PUBLIC and parent roles; it never repairs their ACLs.
+-- #9897: the same contract is replayed automatically after each migration by
+-- `python -m ameesh.droits_roles` (deploy/sql/rejeu-executor.sql, staging.sh
+-- and poste.sh migrer), under that same owner and without CREATEROLE: the
+-- role must already exist in replay mode. The administrator wrapper
+-- role-executor.sh / poste.sh reapply_executor_role still applies it too.
 -- The owner must separately revoke PUBLIC TEMP on this database before use.
 \set ON_ERROR_STOP on
 \if :{?role}
@@ -32,8 +36,22 @@ BEGIN
 END
 $owner$;
 
+-- L56: the group's creation is the administrator's gesture. In replay mode
+-- (#9897, rejeu-executor.sql under droits_roles) the role must exist and is
+-- never created nor altered; the audit below still checks it is NOLOGIN.
 SELECT format('CREATE ROLE %I NOLOGIN', :'role')
- WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'role') \gexec
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'role')
+   AND coalesce(current_setting('ameesh.rejeu_executor', true), '') <> '1' \gexec
+DO $replay$
+BEGIN
+    IF coalesce(current_setting('ameesh.rejeu_executor', true), '') = '1'
+       AND NOT EXISTS (SELECT 1 FROM pg_roles
+                        WHERE rolname = current_setting('ameesh.role')) THEN
+        RAISE EXCEPTION 'rejeu du contrat : rôle % absent (création : role-executor.sql, administrateur)',
+                        current_setting('ameesh.role');
+    END IF;
+END
+$replay$;
 SELECT format('GRANT USAGE ON SCHEMA %I TO %I', :'schema', :'role') \gexec
 SELECT format('REVOKE CREATE ON SCHEMA %I FROM %I', :'schema', :'role') \gexec
 -- #9801 (B #50935): relation by relation, only those of the migration owner
@@ -79,21 +97,32 @@ SELECT format('GRANT EXECUTE ON ROUTINE %I.%I(%s) TO %I',
  ORDER BY p.oid
 \gexec
 -- L244 (#420): ameesh_module_agent is SECURITY DEFINER (it takes the shared
--- lock on the registry for the isolated module roles). The bounded grant above
--- never gives EXECUTE on it; this REVOKE keeps the guarantee against an older
--- blanket grant, and the audit below flags any executable SECURITY DEFINER
--- function, and rightly so.
-SELECT format('REVOKE EXECUTE ON FUNCTION %I.ameesh_module_agent(text) FROM %I',
-              :'schema', :'role')
- WHERE EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-               WHERE n.nspname = :'schema' AND p.proname = 'ameesh_module_agent'
-                 AND p.prosecdef) \gexec
--- Repair grants made by 0632 under the owner's function default privileges.
-SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM %I', p.oid::regprocedure, :'role')
-  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
- WHERE n.nspname = :'schema' AND p.prosecdef
-   AND p.oid IN (to_regprocedure(format('%I.ameesh_roadmap_link_agent_authorized(text,text,text,bigint)', :'schema')),
-                 to_regprocedure(format('%I.ameesh_roadmap_link_lock_project(text,text)', :'schema'))) \gexec
+-- lock on the registry for the isolated module roles) and belongs to the
+-- isolated module writers only. #9897: no SECURITY DEFINER function belongs to
+-- the executor contract, and the audit below refuses any executable one.
+-- Revoke by kind, not by a list of names: 0632's two helpers and 0640's CI
+-- fence reached the executor through the owner's function default privileges,
+-- and a later migration would reopen the same hole. The bounded GRANT above
+-- never grants a definer function, so an explicit grant added later must come
+-- after this revocation. Only functions this owner may act on are revoked; a
+-- definer function of a dedicated owner stays a contract failure, never
+-- silently ignored.
+--
+-- This does not make a definer function invisible to PUBLIC: PostgreSQL grants
+-- EXECUTE to PUBLIC on every new function, so a migration creating one MUST
+-- revoke that grant (0632 and 0640 do). Without it the function is executable
+-- by everyone, the audit below refuses it, and the replay stops the deployment
+-- before any host installs the new code. That is fail closed for the
+-- deployment, not a repair: the audit does not revoke the PUBLIC grant, so the
+-- function remains executable until the migration that created it is fixed.
+SELECT format('REVOKE EXECUTE ON ROUTINE %I.%I(%s) FROM %I',
+              n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), :'role')
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = :'schema'
+   AND p.prosecdef
+   AND pg_has_role(current_user, p.proowner, 'USAGE')
+ ORDER BY p.oid \gexec
 -- Module policy writes belong exclusively to isolated canon synchronization.
 SELECT format('REVOKE INSERT, UPDATE, DELETE ON %I.project_modules FROM %I',
               :'schema', :'role') WHERE to_regclass(format('%I.project_modules', :'schema')) IS NOT NULL \gexec
@@ -134,7 +163,15 @@ SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT SELECT, INSERT, UPDAT
               'ON TABLES TO %I', :'schema', :'role') \gexec
 SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT USAGE, SELECT, UPDATE '
               'ON SEQUENCES TO %I', :'schema', :'role') \gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT EXECUTE ON FUNCTIONS TO %I',
+-- #9897: no default EXECUTE on functions. Such a default also covers a future
+-- SECURITY DEFINER function created by a migration, which the executor could
+-- then call before the next replay; the bounded GRANT above already gives
+-- EXECUTE to every non-definer function of this owner when the replay runs
+-- (and rejeu-executor.sql runs it automatically after each migration). This
+-- REVOKE also clears the default left by an older version of this script.
+-- It does not touch PUBLIC's hardcoded EXECUTE: a definer function that keeps
+-- it is refused by the audit, as explained above.
+SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE EXECUTE ON FUNCTIONS FROM %I',
               :'schema', :'role') \gexec
 
 DO $audit$

@@ -3254,14 +3254,19 @@ class AgentWorker(threading.Thread):
         autre harnais que le dernier tour, et les surcharges
         `session.max_tokens_by_harness` peuvent diverger d'un harnais à
         l'autre.
+
+        #9852 : le seuil se relit à chaque appel, comme avant le contrat de
+        mesure : le bloc gardé au tour (`canon_session`, #6046) ne sert qu'aux
+        budgets de relecture. Un canon devenu illisible en cours de tour
+        retombe donc sur le seuil commun (#4448), jamais sur un seuil de
+        harnais périmé.
         """
         from . import mechanics
-        propre = (self.agent or {}).get("session_max_tokens")
-        if propre:
-            return float(propre)
+        from .exploitation import session_max_tokens_source
         harnais = self._ledger_harness() if harness is None else harness
-        return mechanics.session_max_tokens(
-            self.cfg, harnais or "", self.runner.session_max_tokens)
+        return session_max_tokens_source(
+            self.agent or {}, harnais or "", self.runner.session_max_tokens,
+            mechanics.session_block(self.cfg))[0]
 
     def _restore_session_counters(self) -> None:
         """#4448 : reprendre les compteurs de la session depuis le grand livre.
@@ -3356,12 +3361,31 @@ class AgentWorker(threading.Thread):
                                         AgentWorker.canon_session(self))
 
     def context_setting_sources(self) -> dict:
-        """#6046 : la source de chaque réglage de contexte par rôle (`agent`,
-        `role:<classe>`, `host`, `default`), publiée dans `turn.context.policy`."""
-        from .exploitation import compact_tokens_source, turn_reread_budget_source
+        """#6046/#9852 : la source de chaque réglage de contexte publiée dans
+        `turn.context.policy` (`agent`, `role:<classe>`, `canon`, `avatar`,
+        `harness:<nom>`, `host`, `default`). Une réserve non déclarée (`< 0`)
+        est `default` ; une valeur positive ou nulle vient de l'hôte."""
+        from .exploitation import (compact_tokens_source, context_max_tokens_source,
+                                   session_max_tokens_source, session_policy_source,
+                                   turn_max_seconds_source,
+                                   turn_reread_budget_source)
         agent, session = getattr(self, "agent", None), AgentWorker.canon_session(self)
-        return {"turn_reread_budget": turn_reread_budget_source(self.cfg, agent, session)[1],
-                "compact_tokens": compact_tokens_source(agent, session)[1]}
+        harnais = self._ledger_harness() or ""
+        return {
+            "turn_reread_budget": turn_reread_budget_source(
+                self.cfg, agent, session)[1],
+            "compact_tokens": compact_tokens_source(agent, session)[1],
+            "context_max_tokens": context_max_tokens_source(
+                self.cfg, agent, harnais or None)[1],
+            "session_max_tokens": session_max_tokens_source(
+                agent, harnais, self.runner.session_max_tokens, session)[1],
+            "turn_max_seconds": turn_max_seconds_source(self.cfg, agent)[1],
+            "session_policy": session_policy_source(self.cfg, agent or {})[1],
+            "window_input_reserve": ("host" if self.cfg.window_input_reserve >= 0
+                                     else "default"),
+            "window_output_reserve": ("host" if self.cfg.window_output_reserve >= 0
+                                      else "default"),
+        }
 
     def turn_max_seconds(self) -> int:
         """Durée maximale d'un tour (L105) : réglage de l'agent
@@ -3787,8 +3811,10 @@ class AgentWorker(threading.Thread):
         l'attribue qu'au tour dont le ``task_started`` tombe dans la fenêtre
         du tour : un journal plus ancien (lancement raté, reprise) laisse
         ``C_last`` inconnu avec son motif, jamais l'usage d'un tour précédent.
-        Observation seule : ``R_turn`` et les caches cumulés restent au flux ;
-        aucune erreur n'est fatale au tour.
+        Observation seule : ``R_turn`` et les caches cumulés restent au flux
+        quand il en donne un total exploitable ; à défaut, la somme des appels
+        du tour lue au journal (#7494) les complète sans addition (#9852).
+        Aucune erreur n'est fatale au tour.
 
         #6044 : le même relevé donne le pic du tour (``peak_usage``) et les
         compactions natives observées ; ils sont confiés au normalisateur et
@@ -3812,6 +3838,15 @@ class AgentWorker(threading.Thread):
                     peak_usage=peak if isinstance(peak, dict) else None,
                     peak_partial=bool(result.get("peak_partial")),
                     peak_reasons=result.get("peak_reasons") or ())
+                # #9852 : le journal porte aussi la somme des appels du tour
+                # (`usage_total`, #7494) ; elle donne R_turn/O/cache lu quand
+                # `turn.completed` n'a pas de point de départ cumulé. Une
+                # mesure de flux complète reste prioritaire, jamais additionnée.
+                total = result.get("usage_total")
+                if isinstance(total, dict) and total:
+                    normalizer.journal_turn_total(
+                        total, partial=bool(result.get("peak_partial")),
+                        reasons=result.get("peak_reasons") or ())
             if isinstance(usage, dict) and usage:
                 return result
             reason = (result.get("reason") if isinstance(result, dict) else None) \
@@ -6637,33 +6672,44 @@ class AgentWorker(threading.Thread):
                 "context_max_tokens": self.context_max_tokens(),
                 "session_max_tokens": self.session_max_tokens(),
             }
-            # #6046 : la source des seuls réglages publiés dans la politique
-            publies = {"turn_reread_budget": self.turn_reread_budget() > 0,
-                       "compact_tokens": bool(self._turn_compact_tokens)}
+            # #6046/#9852 : les réglages publiés et leur provenance. Les
+            # opt-in restent absents quand ils sont éteints ; les réglages
+            # legacy et les réserves sont toujours publiés, y compris une
+            # réserve non déclarée (`< 0`, jamais supposée zéro).
+            politiques = {
+                "contract": context_metrics.SCHEMA,
+                # CTX-01 r6 : la révision du contrat qui donne sens aux
+                # champs ci-dessous, publiée avec la politique du tour.
+                "contract_revision": context_metrics.CONTRACT_REVISION,
+                "session": self.session_policy(),
+                "context_max_tokens": self.context_max_tokens(),
+                "session_max_tokens": self.session_max_tokens(),
+                "turn_max_seconds": self.turn_max_seconds(),
+                "window_input_reserve": self.cfg.window_input_reserve,
+                "window_output_reserve": self.cfg.window_output_reserve,
+                # CTX-04a : présents seulement en opt-in.
+                **({"turn_reread_budget": self.turn_reread_budget()}
+                   if self.turn_reread_budget() > 0 else {}),
+                **({"session_reread_budget": self.session_reread_budget()}
+                   if self.session_reread_budget() > 0 else {}),
+                # CTX-04b : présent seulement en opt-in.
+                **({"window_maintenance_share": self.cfg.window_maintenance_share}
+                   if self.cfg.window_maintenance_share > 0 else {}),
+                # #6040 : le seuil réellement passé au harnais du tour,
+                # pas le réglage (harnais emprunté ou sans option : absent).
+                **({"compact_tokens": self._turn_compact_tokens}
+                   if self._turn_compact_tokens else {}),
+            }
+            # #9852 : `session_policy` est le nom du réglage ; le champ publié
+            # dans la politique reste `session` (contrat ameesh-context/1).
+            publiee = {"session_policy": "session"}
             sources = {key: source
                        for key, source in self.context_setting_sources().items()
-                       if publies[key]}
+                       if publiee.get(key, key) in politiques}
+            if sources:
+                politiques["sources"] = sources
             decision = {
-                "policy": {
-                    "contract": context_metrics.SCHEMA,
-                    "session": self.session_policy(),
-                    "context_max_tokens": self.context_max_tokens(),
-                    "session_max_tokens": self.session_max_tokens(),
-                    # CTX-04a : présents seulement en opt-in.
-                    **({"turn_reread_budget": self.turn_reread_budget()}
-                       if self.turn_reread_budget() > 0 else {}),
-                    **({"session_reread_budget": self.session_reread_budget()}
-                       if self.session_reread_budget() > 0 else {}),
-                    # CTX-04b : présent seulement en opt-in.
-                    **({"window_maintenance_share": self.cfg.window_maintenance_share}
-                       if self.cfg.window_maintenance_share > 0 else {}),
-                    # #6040 : le seuil réellement passé au harnais du tour,
-                    # pas le réglage (harnais emprunté ou sans option : absent).
-                    **({"compact_tokens": self._turn_compact_tokens}
-                       if self._turn_compact_tokens else {}),
-                    # #6046 : d'où viennent ces réglages (agent, rôle, hôte).
-                    **({"sources": sources} if sources else {}),
-                },
+                "policy": politiques,
                 # Le journal partagé porte des états, pas du texte libre : le
                 # motif est normalisé (`kind`), les valeurs qui l'ont déclenché
                 # restent lisibles à côté.

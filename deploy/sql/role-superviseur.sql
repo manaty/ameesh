@@ -916,9 +916,14 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     -- L157 (0052) : historique des estimations d'un lot (de l'ÉTAT)
     -- #9775 (0643) : l'auteur de l'estimation (humain ou module), son p80 et
     -- sa grandeur — des nombres et un libellé, jamais un contenu.
+    -- #9899 (0647) : la ligne d'effacement (`kind = 'clear'`) et l'ancienne
+    -- estimation qu'elle retire (durée, source, auteur, instant) — de l'ÉTAT,
+    -- jamais un contenu.
     ('work_item_estimates', ARRAY[
         'id', 'work_item_id', 'minutes', 'source', 'estimated_by',
-        'kind', 'p80_minutes', 'metric', 'at'
+        'kind', 'p80_minutes', 'metric',
+        'previous_minutes', 'previous_source', 'previous_by', 'previous_at',
+        'at'
     ]),
     -- L157b (0054) : tables de référence des durées publiées par l'auditeur
     -- (des nombres par type, taille, hôte, harnais et estimateur : de l'ÉTAT)

@@ -2886,6 +2886,26 @@ def _stderr_log(text: str) -> None:
     print("ameesh notify: %s" % text, file=sys.stderr, flush=True)
 
 
+def _alert_lot_ids(alert: dict) -> list:
+    """#9905 : les identifiants de lot d'une alerte, entiers ou entrées dict.
+
+    `packet_ready_waiting` (#7759) porte des entrées `{"lot": id, ...}` ;
+    `int()` sur une entrée dict faisait tomber la préparation du courrier et
+    le pilote ne recevait jamais l'alerte. Une entrée illisible est sautée.
+    """
+    out = []
+    for entry in alert.get("lots") or ():
+        if isinstance(entry, dict):
+            entry = entry.get("lot")
+        try:
+            ident = int(entry)
+        except (TypeError, ValueError):
+            continue
+        if ident not in out:
+            out.append(ident)
+    return out
+
+
 class Notifier:
     """Un passage = lire les alertes, envoyer les nouvelles et les résolutions,
     retenter les canaux en échec, envoyer les résumés de débit."""
@@ -4567,10 +4587,10 @@ class Notifier:
                     covered = set(previous)
             try:
                 titles = {}
-                for lot in (alert.get("lots") or ())[:12]:
-                    item = storage.of(db).work.get(int(lot))
+                for lot in _alert_lot_ids(alert)[:12]:
+                    item = storage.of(db).work.get(lot)
                     if item:
-                        titles[int(lot)] = item.get("title") or ""
+                        titles[lot] = item.get("title") or ""
                 briefs = alert_briefs.briefs(
                     alert, listing, titles,
                     module_auditors if kind == "module_deviation" else auditors,

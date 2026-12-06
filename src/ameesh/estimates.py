@@ -3,6 +3,7 @@
 
   ameesh work add --title … --estimate 2h [--estimate-source S]
   ameesh work plan <id> --estimate 90m [--estimate-source S]
+  ameesh work plan <id> --estimate-clear --source S
   ameesh mail send <agent> "…" --new-lot "titre" --estimate 2h
   ameesh work estimates [--app P] [--json]
 
@@ -17,6 +18,12 @@ audite le processus d'estimation (qui dépend de l'organisation) et l'ajuste ».
   est refusée ; pour un humain, c'est un avertissement. Chaque estimation
   posée laisse une ligne d'historique (`work_item_estimates`) ; celle de la
   création est aussi dans la ligne de journal « création ».
+* **Effacement** (#9899, `work plan <id> --estimate-clear --source S`) : retire
+  l'estimation EN VIGUEUR quand `estimate_source` vaut exactement `S` et que
+  l'auteur n'est ni un humain (`human:*`, auteur vide) ni le module. La ligne
+  d'historique `kind = 'clear'` garde l'ancienne durée, source, auteur et
+  instant ; le lot redevient sans estimation en vigueur. Une ligne
+  d'effacement n'est ni une révision humaine ni une estimation au début.
 * **Réel** : début = premier passage en build (ou qa), ou premier tour de
   l'agent assigné sur le lot (noté par l'exécuteur), le premier des deux ;
   fin = jalon `merged`. La durée est du temps ÉCOULÉ (horloge murale), comme
@@ -121,6 +128,19 @@ def compact(minutes) -> str:
         return "%dh%02d" % (hours, rest) if rest else "%dh" % hours
     days, rest = divmod(minutes, 1440)
     return "%dd%dh" % (days, rest // 60) if rest >= 60 else "%dd" % days
+
+
+def history_label(row: dict) -> str:
+    """#9899 : une ligne de l'historique des estimations, pour l'affichage.
+    Une estimation : « 2 h (dev1) » ; un effacement : « cleared 4 h (source:
+    client-backlog-default, by client-agent; by dev5) »."""
+    if (row.get("kind") or "human") == "clear":
+        return "cleared %s (source: %s, by %s; by %s)" % (
+            label(row.get("previous_minutes")),
+            row.get("previous_source") or "?",
+            row.get("previous_by") or "?",
+            row.get("estimated_by") or "?")
+    return "%s (%s)" % (label(row.get("minutes")), row.get("estimated_by") or "?")
 
 
 def ratio_text(ratio) -> str:
@@ -289,6 +309,13 @@ def missing(item_id) -> str:
 # écrire
 # --------------------------------------------------------------------------
 
+def normalize_source(source) -> str | None:
+    """La source d'une estimation, normalisée comme à l'écriture : espaces
+    réduits, vide → None. C'est le jeton exact que compare l'effacement
+    (#9899)."""
+    return " ".join(str(source or "").split()) or None
+
+
 def set_estimate(db, item_id: int, estimate, *, source: str | None = None,
                  actor: str = "") -> dict:
     """Pose (ou révise) la durée estimée d'un lot non terminé. Rend le lot.
@@ -301,11 +328,62 @@ def set_estimate(db, item_id: int, estimate, *, source: str | None = None,
     if item["state"] in work_mod.MERGED_STATES or item["state"] == "closed":
         raise EstimateError("lot %s already %s: its estimate is frozen (the gap is measured "
                             "against the estimate at start)" % (item_id, item["state"]))
-    source = " ".join(str(source or "").split()) or None
+    source = normalize_source(source)
     row = storage.of(db).work.set_estimate(item_id, minutes, source=source, actor=actor)
     if row is None:
         raise EstimateError("lot %s finished in the meantime: estimate not set" % item_id)
     return row
+
+
+def clear_estimate(db, item_id: int, *, source: str | None,
+                   actor: str = "") -> dict:
+    """#9899 : efface l'estimation EN VIGUEUR d'un lot quand sa source est
+    exactement `source` et que son auteur n'est pas un humain.
+
+    La source est le jeton du client : normalisée comme `estimate_source`
+    (espaces réduits), elle doit être non vide et égale à la source en
+    vigueur. Un auteur vide (le défaut de `work plan` sans `--actor`) ou
+    `human:*` est une estimation humaine, jamais effacée ; l'estimation du
+    module (`source`/`by` = `module`) ne l'est pas non plus. L'auteur de
+    l'appel n'a pas à être l'auteur de l'estimation : un client peut avoir
+    changé de nom d'agent, la source exacte est la garde.
+
+    Rend `{item, clear, estimates}` ; lève `EstimateError` SANS RIEN ÉCRIRE
+    sur un lot terminé, sans estimation en vigueur, d'une autre source, d'un
+    auteur humain, d'une estimation du module, ou sans `source`."""
+    normalized = normalize_source(source)
+    if not normalized:
+        raise EstimateError(
+            "clear estimate: --source <source> is required (the exact source of the "
+            "estimate in force; nothing was written)")
+    result = storage.of(db).work.clear_estimate(
+        int(item_id), source=normalized, actor=actor)
+    status = result["status"]
+    if status == "cleared":
+        return {"item": result["item"], "clear": result["clear"],
+                "estimates": result["estimates"]}
+    if status == "missing":
+        raise EstimateError("lot %s not found" % item_id)
+    if status == "finished":
+        raise EstimateError("lot %s already %s: its estimate is frozen (the gap is measured "
+                            "against the estimate at start)" % (item_id, result["state"]))
+    if status == "none":
+        raise EstimateError("lot %s has no estimate in force: nothing to clear" % item_id)
+    if status == "human":
+        by = result.get("by") or ""
+        if by:
+            raise EstimateError("lot %s: the estimate in force is human (by %s): a human "
+                                "estimate is never cleared" % (item_id, by))
+        raise EstimateError("lot %s: the estimate in force has no author (work plan without "
+                            "--actor stores ''): a human estimate is never cleared" % item_id)
+    if status == "module":
+        raise EstimateError("lot %s: the estimate in force is the module's (source 'module'): "
+                            "it is never cleared" % item_id)
+    if status == "source":
+        current = result.get("source") or "none"
+        raise EstimateError("lot %s: source %r does not match the estimate in force (%s): "
+                            "nothing was written" % (item_id, normalized, current))
+    raise AssertionError("unknown clear status %r" % (status,))
 
 
 #: #3162 : le début de la ligne de journal du début mesuré (`mark_started`) ;

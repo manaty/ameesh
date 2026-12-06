@@ -249,8 +249,25 @@ def _dry_run(cfg, project, *, now, version, as_json: bool) -> int:
         from .db import open_db
         db = open_db(cfg)
     try:
+        slot = None
+        if provider is None:
+            # #9867: under packet-merge, no packet merge in reach is not due;
+            # never a plan for the empty slot (0.0, "")
+            rules, _ = release_cutoff.compiled_rules(cfg, project.name)
+            slot = release_cutoff.release_slot(project, rules, now)
+            if release_cutoff.packet_trigger(rules) and not slot[1]:
+                report = {"schema": release_cutoff.SCHEMA, "mode": "dry-run",
+                          "project": project.name, "trigger": "packet-merge",
+                          "result": "not-due",
+                          "reason": "no packet merge on %s" % project.target}
+                if as_json:
+                    print(json.dumps(report, ensure_ascii=False, indent=2))
+                else:
+                    print("rien à couper — aucune fusion de paquet sur %s"
+                          % project.target)
+                return 0
         plan = release_cutoff.build_plan(cfg, project, now=now, version=version,
-                                         state=state, db=db, ask=False)
+                                         state=state, db=db, ask=False, slot=slot)
     finally:
         if db is not None:
             db.close()

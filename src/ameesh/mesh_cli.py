@@ -3136,12 +3136,26 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                       % _fmt_moment(float(item["wake_ts"])))
             if item["type"] != "follow-up":
                 est = item["estimate"]
-                print("estimate : %s%s" % (est["label"], "".join([
-                    " (source: %s)" % est["source"] if est.get("source") else "",
-                    " — by %s, on %s" % (est["by"] or "?", _fmt_moment(est["at_ts"]))
-                    if est.get("minutes") else "",
-                    "" if est.get("started_ts") is None
-                    else " — measured start %s" % _fmt_moment(est["started_ts"])])))
+                clears = [e for e in item["estimates"]
+                          if (e.get("kind") or "human") == "clear"]
+                # #9899 : une estimation effacée n'est plus « en vigueur » ;
+                # la ligne d'effacement dit l'ancienne valeur et qui l'a posée.
+                if est.get("minutes") or not clears:
+                    print("estimate : %s%s" % (est["label"], "".join([
+                        " (source: %s)" % est["source"] if est.get("source") else "",
+                        " — by %s, on %s" % (est["by"] or "?", _fmt_moment(est["at_ts"]))
+                        if est.get("minutes") else "",
+                        "" if est.get("started_ts") is None
+                        else " — measured start %s" % _fmt_moment(est["started_ts"])])))
+                else:
+                    last = clears[-1]
+                    print("estimate : no estimate — cleared %s (source: %s, by %s) "
+                          "by %s, %s" % (
+                              estimates.label(last.get("previous_minutes")),
+                              last.get("previous_source") or "none",
+                              last.get("previous_by") or "?",
+                              last.get("estimated_by") or "?",
+                              _fmt_moment(last.get("at_ts"))))
                 div = est.get("divergence")
                 if div:
                     print("module   : %s %s p50 · %s p80 — human estimate %s is %s"
@@ -3160,8 +3174,7 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     print("size     : %s" % lot_measures.describe_size(item["measure"]))
                 if len(item["estimates"]) > 1:
                     print("estimates: %s" % " → ".join(
-                        "%s (%s)" % (estimates.label(e["minutes"]), e.get("estimated_by") or "?")
-                        for e in item["estimates"]))
+                        estimates.history_label(e) for e in item["estimates"]))
             if item.get("state") == "closed":
                 delivered = next((m.get("sha") for m in item.get("milestones", [])
                                   if m.get("kind") == "delivered" and m.get("sha")), "")

@@ -14,7 +14,10 @@
 -- `agent` sur `host` ; prendre et lever un geste externe réservé à `agent`
 -- (#6839) avec une liaison active, et lever SA propre réservation d'exécutant
 -- (#7870) ; proposer un lien de projet (attacher, ou détacher une proposition
--- non vérifiée) pour cet agent s'il est délégué (#9768) ; déposer
+-- non vérifiée) pour cet agent s'il est délégué (#9768) ; enregistrer une
+-- décision de date déléguée (`milestone`, `designate`, `accept-target`,
+-- `revise-forecast`, #9802/#9896) avec l'approbation et la liaison exigées par
+-- la garde ; déposer
 -- son courrier et ses reçus de provenance ; lire les seules attestations
 -- staging.attested via ameesh_staging_attestations, et les preuves publiques
 -- de décisions approuvées déjà consommées via ameesh_decision_proofs ; écrire

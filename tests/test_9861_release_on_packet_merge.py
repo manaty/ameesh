@@ -320,6 +320,66 @@ class PacketMergeReleaseTest(ReleaseFixtureMixin, unittest.TestCase):
                          (_paris(10), "paquet #100"))
 
 
+    def test_dry_run_without_a_packet_merge_is_not_due(self):
+        # #9867: never a plan for the empty slot (0.0, "")
+        import contextlib
+        import io
+        import json
+        from ameesh import release
+        out = io.StringIO()
+        with mock.patch.object(release_cutoff, "release_slot", return_value=(0.0, "")), \
+                mock.patch.object(release_cutoff, "build_plan") as plan, \
+                mock.patch("ameesh.db.open_db", return_value=mock.Mock()), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(release._dry_run(self.cfg, self.project, now=_paris(12),
+                                              version=None, as_json=True), 0)
+        plan.assert_not_called()
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["result"], "not-due", report)
+        self.assertEqual(report["trigger"], "packet-merge")
+
+    def test_dry_run_plans_the_newest_packet_merge(self):
+        import contextlib
+        import io
+        from ameesh import release
+        captured = {}
+
+        def fake_plan(*args, **kwargs):
+            captured.update(kwargs)
+            raise release_cutoff.ReleaseError("stop")
+        with mock.patch.object(release_cutoff, "build_plan", side_effect=fake_plan), \
+                mock.patch("ameesh.db.open_db", return_value=mock.Mock()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(release_cutoff.ReleaseError):
+                release._dry_run(self.cfg, self.project, now=_paris(12), version=None,
+                                 as_json=True)
+        self.assertEqual(captured["slot"], (_paris(10), "paquet #100"))
+
+
+class WaitCoverageTest(unittest.TestCase):
+
+    def test_packet_waits_leave_the_coverage_untouched(self):
+        # #9867: a wait is not a cutoff; recording it set published_head NULL
+        from ameesh import release_progress, role_run
+        db = mock.Mock()
+        project = types.SimpleNamespace(name="p", target="main", repo=".", remote="origin")
+        env = {role_run.ENV_ROLE: "role", role_run.ENV_PASS: "release"}
+        with mock.patch.dict(os.environ, env):
+            for result in ("debounce", "waiting-packet", "waiting-ci", "refused-red",
+                           "refused-push", "head-moved", "already-released"):
+                with self.subTest(result=result):
+                    report = {"trigger": "packet-merge", "result": result,
+                              "cutoff_at": _paris(10), "target_head": "b" * 40}
+                    self.assertFalse(release_progress.record_report(None, db, project,
+                                                                    report))
+            db.execute.assert_not_called()
+            released = {"trigger": "packet-merge", "result": "released",
+                        "cutoff_at": _paris(10), "target_head": "b" * 40,
+                        "base": "b" * 40}
+            self.assertTrue(release_progress.record_report(None, db, project, released))
+            self.assertEqual(db.execute.call_args[0][1][4], "b" * 40)
+
+
 class TickExitTest(unittest.TestCase):
 
     def test_packet_waits_are_not_failures(self):
