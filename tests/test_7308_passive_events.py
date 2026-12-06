@@ -19,8 +19,12 @@ class AlertTest(unittest.TestCase):
                                  {"pilot": {"info": True}})
                 self.assertEqual(alert_briefs.quiet_payloads(
                     dict(alert, urgent=True), ["pilot"], {}), {})
+                # #9892 (décision #245453 a) : un P1 en attente de véhicule
+                # sans CI rouge est passif au niveau 1, sans l'urgence.
                 self.assertEqual(alert_briefs.quiet_payloads(
-                    dict(alert, critical=True), ["pilot"], {}), {})
+                    dict(alert, critical=True), ["pilot"], {}),
+                    {"pilot": {"info": True, "urgent": False}}
+                    if alert["type"] == "slo_breach" else {})
 
     def test_fallback_to_a_higher_level_still_wakes(self):
         alert = dict(type="slo_breach", level=1, lot_state="validated",
