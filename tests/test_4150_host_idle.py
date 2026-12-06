@@ -143,6 +143,25 @@ class HostIdleTest(unittest.TestCase):
         self.assertEqual(self.project(lots=[dict(updated_ts=NOW - 60, state='closed')])['state'], 'busy')
         self.assertEqual(self.project(idle_after_s=3600)['state'], 'busy')
 
+    def test_9921_bookkeeping_on_a_session_lot_is_not_host_activity(self):
+        """A lot only held as an agent's session does not keep the host up.
+
+        #9921: `host_lots` carries the session lot of each placed agent even
+        when another agent (or nobody) owns it. A take refusal or a review
+        note on that lot reset the drained host's quiet interval, so it never
+        halted. Work assigned to the agent still bounds the interval.
+        """
+        session = dict(id=42, state='intake', assignee=None, updated_ts=NOW - 60)
+        out = self.project(lots=[session], session_lots={42})
+        self.assertEqual(out['state'], 'idle')
+        self.assertEqual(out['idle_since'], 7600)
+        # The same update without the session marking still counts (the
+        # caller declared this lot as host work), and a distinct lot assigned
+        # to the agent keeps bounding the interval.
+        self.assertEqual(self.project(lots=[session])['state'], 'busy')
+        self.assertEqual(self.project(lots=[dict(session, id=43, assignee='worker')],
+                                      session_lots={42})['state'], 'busy')
+
     def test_unknown_or_stale_is_never_idle(self):
         for reading in (self.reading(sampled_ts=NOW - 181),
                         self.reading(sampled_ts=NOW + 1),
