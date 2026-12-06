@@ -525,8 +525,9 @@ class ResidentProcess:
         if context is not None:
             self.last_context = int(context)
         window = usage.get("context_window")
-        if window:
-            self.context_window = int(window)
+        # The driver carries a valid runtime window across turns itself. An
+        # absent window invalidates this copy after a model/profile switch.
+        self.context_window = int(window) if window else None
         profil = getattr(result, "profile", None)
         self.profile_window = (profil or {}).get("window_tokens") \
             if isinstance(profil, dict) else None

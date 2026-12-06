@@ -204,6 +204,17 @@ class ResidentObservationTest(DriverCase):
                          (1_000_000, 1_000_000))
         self.assertEqual(rp.maintenance_due(), "")
 
+    def test_resident_discards_old_window_when_new_profile_is_unknown(self):
+        rp = resident_runner.ResidentProcess(mock.Mock(), key=(), life_id="l")
+        rp.record_turn(resident.TurnResult(status=resident.COMPLETED,
+                       usage={"context_tokens": 180_000, "context_window": 200_000}))
+        self.assertEqual(rp.maintenance_due(), resident_runner.COMPACT)
+        rp.record_turn(resident.TurnResult(status=resident.COMPLETED,
+                       usage={"context_tokens": 180_000},
+                       profile={"window_tokens": None}))
+        self.assertIsNone(rp.context_window)
+        self.assertEqual(rp.maintenance_due(), "")
+
     def test_a_model_switch_invalidates_the_window_between_results(self):
         driver = self.driver()
         driver._announced_model = "modele-a"
