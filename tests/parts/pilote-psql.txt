@@ -109,6 +109,7 @@ test_9655_roadmap_portfolio_order  # shared portfolio ACLs, moves, receipts and 
 test_9656_project_acceptance  # recette CLI des projets de roadmap et de leur portefeuille partagé (#9656)
 test_9657_roadmap_project_lifecycle  # stockage : décisions de projet, droits, jalons et concurrence (#9657)
 test_9802_roadmap_delegations  # stockage : décisions déléguées à un agent lié, notes de planning et jalon de rattachement (#9802)
+test_9898_roadmap_delegated_verify  # stockage : vérification déléguée d'un lien avec approbation, garde SQL et connexion limitée (#9898)
 test_9654_roadmap_project_links  # liens de projet : concurrence, rôles, déduplication des lots et journal (#9654)
 test_catalog_store  # stockage : le catalogue en base, opérations du domaine (paramètres en liste)
 test_events_attach  # notifications : le listener psql persistant (le test force AMEESH_DRIVER=psql)

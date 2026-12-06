@@ -49,6 +49,16 @@
 
    The approval names the responsible human (Alice), the approval instant and the client's external reference. `ameesh portfolio apply` resolves the agent's active L41 session binding from the process ancestry; the event records `binding_id` and `delegated: true`. The client keeps the external approval; ameesh checks its shape and that the card delegates that date to the agent, not the external approval itself. The SQL guard additionally requires the writer to be that agent's enrolled limited login on its registered host, with a binding on that host. A delegated `designate` names only a milestone the same agent created; the responsible human keeps the other designations and any clearing.
 
+   A Project card may also name a bound agent in `delegates.links`. That agent attaches and detaches proposals as before, and verifies a proposed attachment with the same top-level `approval` instead of a signed decision (#9898). Use `work.link_version` as `expected_version`; `human` is the responsible human or a human link delegate, and the event records `delegated: true` with the approval. The Project card is the authority; ameesh checks the shape, not the external confirmation. The human signed path is unchanged, and `ameesh portfolio scope` prints a clause only for that signed path:
+
+   ```json
+   {"schema":"ameesh-project-decision/1","operation":"verify","decision_id":"verify-125",
+    "revision":"<definition.revision>","expected_version":2,
+    "data":{"relation":"contribution","target_kind":"lot","target_id":123},
+    "approval":{"human":"human:alice","at":"2026-12-04T18:30:00Z",
+                "ref":"https://github.com/acme/collect/issues/12#issuecomment-1"}}
+   ```
+
 5. Build a portfolio screen from an explicit selection, open its detail by stable ID, and follow each lot back to affected projects.
 
    ```sh

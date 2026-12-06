@@ -585,6 +585,9 @@ HORS_CONTRAT = {
         # #9802 (0642) : jalon d'un rattachement, lu par le portefeuille, fermé
         # au rôle superviseur comme le reste de la table.
         "milestone",
+        # #9898 (0649) : approbation d'une vérification déléguée et marqueur
+        # du chemin agent, lus par le portefeuille, fermés au superviseur.
+        "approval", "delegated",
         "signed_decision", "signed_by", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",

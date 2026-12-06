@@ -14,14 +14,14 @@
     "data": {"type": "object"},
     "reason": {"type": "string", "minLength": 1},
     "source": {"$ref": "#/$defs/reference"},
-    "signed_decision": {"type": "integer", "minimum": 1, "description": "Owner-signed ameesh decide decision approving a verify or a delegated accept-target/revise-forecast (#9747)."},
+    "signed_decision": {"type": "integer", "minimum": 1, "description": "Owner-signed ameesh decide decision approving a verify or a delegated accept-target/revise-forecast (#9747). Never used by an agent for verify (#9898)."},
     "approval": {
       "type": "object",
-      "description": "The client's approval reference for a bound agent date delegate (#9802, #9896). The card's delegates.dates is the authority; ameesh checks the shape, not the external approval.",
+      "description": "The client's approval reference for a bound agent date delegate (#9802, #9896) or a bound agent link verification (#9898). The card is the authority; ameesh checks the shape, not the external approval.",
       "required": ["human", "at", "ref"],
       "additionalProperties": false,
       "properties": {
-        "human": {"type": "string", "pattern": "^human:"},
+        "human": {"type": "string", "pattern": "^human:", "description": "The project's responsible human; for a link verification, the responsible human or a human link delegate (#9898)."},
         "at": {"type": "string", "format": "date-time"},
         "ref": {"type": "string", "minLength": 1, "maxLength": 500}
       }
@@ -33,7 +33,7 @@
   }, {
     "if": {"required": ["approval"]},
     "then": {
-      "properties": {"operation": {"enum": ["milestone", "designate", "accept-target", "revise-forecast"]}},
+      "properties": {"operation": {"enum": ["verify", "milestone", "designate", "accept-target", "revise-forecast"]}},
       "not": {"required": ["signed_decision"]}
     }
   }, {
