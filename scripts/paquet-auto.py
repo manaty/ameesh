@@ -110,17 +110,20 @@ conservé) est l'instantané du début : un P1 qui y figure était déjà consid
 et reste à la coupure suivante, comme les P2/P3. Le manifeste nomme les P1
 admis et garde `KEEP_READY_REASON` pour les autres.
 
-#9889 (2e revue cx2) : ce départ se lit **à la forge**, au moment de la
-composition (`gh api .../actions/runs?head_sha=…`, frais et complet), jamais
-dans la collecte asynchrone d'`ameesh ci status` : un run démarré mais pas
-encore collecté y est invisible, et la fenêtre resterait ouverte à tort. La
-borne est la plus tôt des `run_started_at` des exécutions qui portent la
-ci-full (`pull_request` de l'étiquette, `workflow_dispatch` du planificateur) ;
-un `push` du même commit n'en est pas une. Un run encore en file n'a pas de
-départ : la fenêtre reste ouverte jusqu'à l'instant du relevé, ce qui admet un
-P1 validé pendant l'attente en file (le contrat le prévoit) mais pas après ce
-relevé, le run pouvant démarrer ensuite. Un run relancé est borné par sa date
-de création, plus sûre que le départ de l'essai courant.
+#9889 (revues cx2) : ce départ se lit **à la forge**, au moment de la
+composition (`gh api .../actions/runs?head_sha=…`, frais et complet, repli du
+gh 2.45 sans `--slurp`), jamais dans la collecte asynchrone d'`ameesh ci
+status` : un run démarré mais pas encore collecté y est invisible, et la
+fenêtre resterait ouverte à tort. La borne est la plus tôt des
+`run_started_at` des exécutions **de la ci-full** : le run de `tests.yml` dont
+le run-name porte `ci-full-<tête>` (#1343), ou une exécution dispatchée
+corrélée à sa demande par `id > seen` (`ci.py::_dispatch_request_runs`). Un run
+de PR étranger, un autre workflow ou un `push` du même commit ne datent pas ce
+départ. Un run encore en file n'a pas de départ : la fenêtre reste ouverte
+jusqu'à l'instant du relevé, ce qui admet un P1 validé pendant l'attente en
+file (le contrat le prévoit) mais pas après ce relevé, le run pouvant démarrer
+ensuite. Un run relancé est borné par sa date de création, plus sûre que le
+départ de l'essai courant.
 
 #6566 : une tête composée n'est poussée que si le gel de chacune de ses unités
 est encore celui de la liste calculée. Juste avant la poussée, la liste est
@@ -468,11 +471,18 @@ KEEP_ADMIT_PRIORITY = 1
 #: conservée ; `--paginate` lit les pages suivantes et `total_count` prouve que
 #: la liste est complète. Un relevé incomplet ne prouve aucun départ.
 KEEP_CI_RUNS_PER_PAGE = 100
-#: #9889 : événements qui portent une ci-full de paquet. L'étiquette
-#: `ci-full-<sha>` déclenche `pull_request` ; les dépôts sans étiquette passent
-#: par le planificateur en `workflow_dispatch`. Un `push` du même commit est un
-#: autre run (workflow de paquet), il ne date pas le départ de la ci-full.
-KEEP_CI_EVENTS = ("pull_request", "workflow_dispatch")
+#: #9889 : run-name de `tests.yml` (#1343, même motif que `ci.py::pr_run`) :
+#: `[PR #N ci-full-<sha> base <sha>]`. Il lie l'exécution à la demande
+#: `ci-full-<sha>` ; une étiquette étrangère, un run de PR ordinaire ou un
+#: autre workflow ne portent pas ce libellé et ne datent pas le départ.
+KEEP_CI_RUN_NAME_RE = re.compile(
+    r"\[PR #(?P<number>\d+) (?P<label>ci-(?:lot|full)-(?P<sha>[0-9a-f]{40})) "
+    r"base (?P<base>[0-9a-f]{40})\]")
+#: #9889 : une ci-full dispatchée (`workflow_dispatch`) n'a pas ce libellé :
+#: elle se corrèle à sa demande par `seen` (le plus grand identifiant
+#: d'exécution connu avant la pose, écrit par `ameesh ci run`).
+KEEP_CI_LABEL_EVENT = "pull_request"
+KEEP_CI_DISPATCH_EVENT = "workflow_dispatch"
 #: #9889 : statuts GitHub d'une exécution qui n'a pas encore démarré (pas de
 #: `run_started_at`) : elle ne ferme pas la fenêtre d'admission.
 KEEP_CI_NOT_STARTED = ("queued", "requested", "waiting", "pending")
@@ -1924,18 +1934,19 @@ def _ci_ts(value: object) -> float | None:
 class KeptCI:
     """#9889 : ce que le relevé **forgeron** prouve du départ de la ci-full.
 
-    `readable` : l'API a rendu une liste complète ; sinon aucune preuve, aucun
-    P1 n'est admis. `departed_ts` : la plus tôt des dates `run_started_at` des
-    exécutions de la tête qui portent la ci-full (`pull_request` de
-    l'étiquette, `workflow_dispatch` du planificateur), 0 si aucune n'a
-    démarré. C'est le départ réel du contrat, pas la création du run : un P1
-    validé pendant l'attente en file est admis. `checked_ts` : l'instant local
-    d'avant la requête ; un run encore en file au relevé n'a pas pu démarrer
-    avant lui, donc un P1 prêt au plus tard à cet instant est antérieur au
-    départ, tandis qu'un P1 plus tardif n'a aucune preuve. Un `push` du même
-    commit est un autre run (workflow de paquet), il ne date pas ce départ ;
-    un run relancé (`run_attempt > 1`) est borné par sa création, plus sûre que
-    le départ de l'essai courant.
+    `readable` : l'API a rendu une liste complète et la demande a été
+    identifiée ; sinon aucune preuve, aucun P1 n'est admis. `departed_ts` : la
+    plus tôt des dates `run_started_at` des exécutions **de la ci-full** de la
+    tête conservée — le run de `tests.yml` dont le run-name porte
+    `ci-full-<sha>` (#1343), ou une exécution dispatchée corrélée à sa demande
+    par `id > seen` — 0 si aucune n'a démarré. Un run de PR étranger, un autre
+    workflow ou un push du même commit ne datent pas ce départ. C'est le départ
+    réel du contrat, pas la création du run : un P1 validé pendant l'attente en
+    file est admis. `checked_ts` : l'instant local d'avant la requête ; un run
+    encore en file au relevé n'a pas pu démarrer avant lui, donc un P1 prêt au
+    plus tard à cet instant est antérieur au départ, tandis qu'un P1 plus
+    tardif n'a aucune preuve. Un run relancé (`run_attempt > 1`) est borné par
+    sa création, plus sûre que le départ de l'essai courant.
     """
 
     readable: bool = False
@@ -1944,19 +1955,121 @@ class KeptCI:
     why: str = ""
 
 
+def _json_pages(text: str) -> list | None:
+    """#9889 : pages concaténées d'un `gh api --paginate` sans `--slurp`."""
+    decoder = json.JSONDecoder()
+    pages: list = []
+    at = 0
+    while True:
+        while at < len(text) and text[at].isspace():
+            at += 1
+        if at >= len(text):
+            return pages
+        try:
+            page, at = decoder.raw_decode(text, at)
+        except ValueError:
+            return None
+        pages.append(page)
+
+
+def _gh_api_pages(worktree: Path, endpoint: str) -> tuple[list | None, str]:
+    """#9889 : les pages d'un `gh api --paginate`, avec le repli du gh 2.45.
+
+    `--slurp` rend une liste de pages (gh récent). Le gh des hôtes du mesh
+    (2.45) répond « unknown flag: --slurp » (#2285/#2295, même repli que
+    `fire._api_pages` et `train_ci`) : la lecture est rejouée sans lui et les
+    pages concaténées sont décodées une à une. Rend `(pages, why)` ; `pages`
+    est None si la lecture ne prouve rien.
+    """
+    try:
+        proc = _gh(worktree, "api", "--paginate", "--slurp", endpoint,
+                   timeout=GIT_TIMEOUT)
+    except PaquetAutoError:
+        return None, "relevé forgeron illisible"
+    if proc.returncode == 0:
+        try:
+            pages = json.loads(_decode(proc.stdout) or "[]")
+        except ValueError:
+            return None, "relevé forgeron illisible"
+        if not isinstance(pages, list):
+            return None, "relevé forgeron illisible"
+        return pages, ""
+    detail = _output(proc)
+    if "unknown flag: --slurp" not in detail.casefold():
+        return None, "relevé forgeron en échec : %s" % _tail(detail)
+    try:
+        proc = _gh(worktree, "api", "--paginate", endpoint, timeout=GIT_TIMEOUT)
+    except PaquetAutoError:
+        return None, "relevé forgeron illisible"
+    if proc.returncode != 0:
+        return None, "relevé forgeron en échec : %s" % _tail(_output(proc))
+    pages = _json_pages(_decode(proc.stdout))
+    if pages is None:
+        return None, "relevé forgeron illisible"
+    return pages, ""
+
+
+def _ci_full_request_mark(worktree: Path, carrier: int, head: str) -> dict | None:
+    """#9889 : la première demande `ci-full-<head>` appliquée, lue au journal.
+
+    Rend la marque `applied` (mode full, tête `head`) la plus ancienne avec son
+    `seen` : le plus grand identifiant d'exécution connu avant la pose. Pour un
+    dépôt dispatché, dont le run-name ne porte pas l'étiquette, c'est la seule
+    corrélation avec l'exécution produite (`id > seen`, comme
+    `ci.py::_dispatch_request_runs`) ; None si elle est absente, illisible ou
+    sans `seen`. Lecture dans le Python du projet : la base n'est pas
+    accessible au processus parent.
+    """
+    code = """
+import json, sys
+from ameesh import ci, config, db
+conn = None
+try:
+    conn = db.connect(config.load())
+    if conn is None:
+        raise RuntimeError("base absente")
+    marks = [m for m in ci.request_events(conn, int(sys.argv[1]))
+             if m["state"] == "applied" and m["mode"] == "full"
+             and m["sha"] == sys.argv[2] and m["seen"] is not None]
+    print(json.dumps(marks[0] if marks else None))
+finally:
+    if conn is not None:
+        conn.close()
+"""
+    try:
+        proc = run_command([project_python(worktree), "-c", code,
+                            str(carrier), head],
+                           cwd=worktree, env=python_env(worktree),
+                           timeout=EPOCH_CHECK_TIMEOUT)
+    except PaquetAutoError:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(_decode(proc.stdout) or "null")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
     """#9889 : le départ réel de la ci-full de la tête conservée, lu à la forge.
 
     `ameesh ci status` lit `st.ci.for_lot`, alimenté par une collecte
     asynchrone : un run démarré mais pas encore collecté y est invisible, et
     une absence locale ne prouve rien (revue cx2). On interroge donc l'API
-    GitHub à la composition (`--paginate --slurp`, `total_count` vérifié) :
-    la liste est fraîche et complète. Pour chaque exécution de la tête qui
-    porte la ci-full (`KEEP_CI_EVENTS`), le départ est `run_started_at` ;
-    une exécution encore en file n'en a pas et ne ferme pas la fenêtre, que
-    `checked_ts` borne alors à l'instant du relevé. Un run sans départ alors
-    qu'il n'est plus en file, un run relancé sans création, un relevé illisible
-    ou incomplet : aucune preuve, `readable` est faux et aucun P1 n'est admis.
+    GitHub à la composition (`--paginate`, repli du gh 2.45, `total_count`
+    vérifié) : la liste est fraîche et complète. Une exécution ne date le
+    départ que si elle porte **la demande ci-full** : run de `pull_request`
+    dont le run-name nomme `ci-full-<tête>` (#1343) — une étiquette étrangère,
+    un run de PR ordinaire ou un autre workflow ne comptent pas —, ou
+    `workflow_dispatch` corrélé à la marque `applied` de la demande par
+    `id > seen`. Le départ est `run_started_at` ; une exécution encore en file
+    n'en a pas et ne ferme pas la fenêtre, que `checked_ts` borne alors à
+    l'instant du relevé. Un run sans départ alors qu'il n'est plus en file, un
+    run relancé sans création, un run dispatché sans marque corrélable, un
+    relevé illisible ou incomplet : aucune preuve, `readable` est faux et
+    aucun P1 n'est admis.
     """
     if carrier <= 0 or not head:
         return KeptCI(False, 0.0, 0.0, "porteur ou tête absents")
@@ -1966,19 +2079,10 @@ def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
     # L'instant d'avant la requête : tout run encore en file au relevé n'a pas
     # pu démarrer avant lui, et un P1 prêt avant cet instant le précède.
     checked_ts = time.time()
-    try:
-        proc = _gh(worktree, "api", endpoint, "--paginate", "--slurp",
-                   timeout=GIT_TIMEOUT)
-    except PaquetAutoError:
-        return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
-    if proc.returncode != 0:
-        return KeptCI(False, 0.0, 0.0,
-                      "relevé forgeron en échec : %s" % _tail(_output(proc)))
-    try:
-        pages = json.loads(_decode(proc.stdout) or "[]")
-    except ValueError:
-        return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
-    if not isinstance(pages, list) or not pages:
+    pages, why = _gh_api_pages(worktree, endpoint)
+    if pages is None:
+        return KeptCI(False, 0.0, 0.0, why)
+    if not pages:
         return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
     runs: list[dict] = []
     totals: list[int] = []
@@ -1994,7 +2098,7 @@ def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
     if max(totals) != len(runs):
         # Une page perdue ou une liste tronquée ne prouve aucun départ.
         return KeptCI(False, 0.0, 0.0, "relevé forgeron incomplet")
-    starts: list[float] = []
+    events: list[tuple[dict, str]] = []
     for run in runs:
         if not isinstance(run, dict):
             return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
@@ -2003,7 +2107,35 @@ def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
         event = str(run.get("event") or "").strip().lower()
         if not event:
             return KeptCI(False, 0.0, 0.0, "run sans événement")
-        if event not in KEEP_CI_EVENTS:
+        events.append((run, event))
+    # Une exécution dispatchée n'a pas de run-name d'étiquette : sa demande se
+    # lit au journal (`seen`). Sans marque, aucune corrélation : pas de preuve.
+    mark = None
+    if any(event == KEEP_CI_DISPATCH_EVENT for _run, event in events):
+        mark = _ci_full_request_mark(worktree, carrier, head)
+        if mark is None:
+            return KeptCI(
+                False, 0.0, 0.0,
+                "exécution dispatchée sans marque de demande ci-full corrélable")
+    starts: list[float] = []
+    for run, event in events:
+        if event == KEEP_CI_LABEL_EVENT:
+            match = KEEP_CI_RUN_NAME_RE.search(
+                str(run.get("display_title") or ""))
+            if (not match or match.group("sha") != head
+                    or not match.group("label").startswith("ci-full-")):
+                # Étiquette étrangère, run de PR ordinaire ou autre workflow :
+                # ce n'est pas la ci-full, il ne date pas son départ.
+                continue
+        elif event == KEEP_CI_DISPATCH_EVENT:
+            try:
+                run_id = int(run.get("id"))
+            except (TypeError, ValueError):
+                return KeptCI(False, 0.0, 0.0, "run dispatché sans identifiant")
+            if run_id <= int(mark.get("seen") or 0):
+                # Né avant la demande : dispatch étranger, pas cette ci-full.
+                continue
+        else:
             # Un push du même commit est le workflow de paquet, pas la ci-full.
             continue
         try:
