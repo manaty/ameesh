@@ -10,11 +10,16 @@ clos reste une étiquette, signalée à l'expéditeur. Postgres réel.
 """
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 
 from ameesh import mail, registry, work
+from ameesh.runner import AgentWorker
 
+from .support import FAKEBIN
 from .test_l125_courrier_regroupe import _Base
+from .test_l165c_sessions_par_lot import _FORCE, _Base as _RunnerBase
 
 
 class ReponseInfoTest(_Base):
@@ -76,7 +81,74 @@ class ReponseInfoTest(_Base):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("already closed", proc.stderr)
         self.assertIn("kept as a plain thread label", proc.stderr)
+        self.assertIn("delivered on the recipient's next turn", proc.stderr)
         self.assertEqual(self._dernier("codex1")["work_item_id"], str(clos["id"]))
+
+
+class RemiseLotClosTest(_RunnerBase):
+    """Revue #51512 : un courrier ordinaire (sans citation, ni `--info`)
+    rattaché à un lot clos est REMIS au prochain tour du destinataire, qui
+    travaille sur un autre lot : le runner sert le tour du lot fini dans la
+    session sans lot (#1898, #2055), la session du lot ouvert est mise de
+    côté, jamais perdue. Vrai runner, faux harnais du banc."""
+
+    def _worker(self, name):
+        runner, lease = self.bail(name)
+        return AgentWorker(runner, registry.get(self.db, name), lease)
+
+    def _env(self, session):
+        return mock.patch.dict(os.environ, {
+            "AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
+            "AMEESH_SESSION_STORE_CHECK": "0", "AMEESH_TEST_NEW_SESSION": session})
+
+    def _tour(self, worker, session):
+        with self._env(session):
+            spec = worker.rotate_for_lot(worker.pick())
+            self.assertFalse(spec.get("lot_switch_failed"), spec)
+            self.assertTrue(worker.run_turn(spec))
+        return spec, " ".join(self.turns()[-1]["argv"])
+
+    def _remis(self, ident):
+        return self.db.query("SELECT delivered_at FROM agent_mailbox WHERE id = %s",
+                             (ident,))[0]["delivered_at"]
+
+    def _cas(self, name, clos_assignee):
+        worker = self._worker(name)
+        try:
+            ouvert = work.add(self.db, title="en cours", assignee=name, force=_FORCE)["id"]
+            work.move(self.db, ouvert, "build")
+            mail.send(self.db, "orch", name, "commence", work_item_id=str(ouvert))
+            spec, _ = self._tour(worker, "sess-ouvert")
+            self.assertEqual(spec["lot"], str(ouvert))
+            if clos_assignee and clos_assignee != name:
+                self.register(clos_assignee, "claude", cwd=self._cwd(clos_assignee))
+            clos = work.add(self.db, title="outillage", assignee=clos_assignee,
+                            force=_FORCE)["id"]
+            work.close(self.db, clos, abandoned=True, actor="test")
+            ident = mail.send(self.db, "bureau", name, "PAGE_ID relevé : 4d9e",
+                              work_item_id=str(clos))
+            self.assertEqual(mail.passive_reason(mail.unread(self.db, name)[-1]), "")
+            spec, argv = self._tour(worker, "sess-role")
+            self.assertIsNotNone(self._remis(ident), "le courrier est remis")
+            self.assertIn("PAGE_ID relevé : 4d9e", argv)
+            self.assertNotIn("dedicated to lot #%d" % clos, argv)
+            # la session du lot ouvert est mise de côté, puis reprise
+            self.assertEqual({r["work_item_id"]: r["session_id"]
+                              for r in self.st.listing(name)}, {ouvert: "sess-ouvert"})
+            mail.send(self.db, "orch", name, "suite", work_item_id=str(ouvert))
+            _, argv = self._tour(worker, "sess-jamais")
+            self.assertIn("--resume sess-ouvert", argv)
+        finally:
+            worker.watchdog_stop.set()
+
+    def test_lot_clos_du_destinataire(self):
+        self._cas("w9918a", "w9918a")
+
+    def test_lot_clos_d_un_autre_agent(self):
+        self._cas("w9918b", "autre9918")
+
+    def test_lot_clos_sans_assigne(self):
+        self._cas("w9918c", None)
 
 
 if __name__ == "__main__":  # pragma: no cover
