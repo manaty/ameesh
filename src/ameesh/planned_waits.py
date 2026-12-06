@@ -586,6 +586,73 @@ def explicit_holds(events, *, allowed=None) -> dict[int, dict]:
     return out
 
 
+def hold_series_since(events, lot: int, by, *, allowed=None) -> float | None:
+    """#9888 : le premier hold de la série courante de `by`, ou None.
+
+    Un hold posé par l'assigné sur son propre travail ne doit pas remettre à
+    zéro le compteur de son attente : reposer le hold, ou alterner
+    `hold:`/`unhold:`, ne change pas la condition. La série est donc la suite
+    des notes de **cet auteur** depuis le dernier changement d'état du lot ;
+    une levée du même auteur ne la finit pas, une levée d'une autre autorité
+    (pilote : `allowed`) la finit. Les notes ordinaires d'un tiers ne la
+    coupent pas : elles ne lèvent pas la retenue de `by` (#3219).
+
+    `events` : le journal du lot (ou le flux ciblé `lot_hold_events`) ; les
+    lignes d'un autre lot sont ignorées quand `work_item_id` est porté. Sans
+    `allowed` (lecture brute), un acteur `human:` est tenu pour pilote. Rend
+    l'horodatage du premier hold de la série, jamais une date devinée.
+    """
+    if not by:
+        return None
+    try:
+        ident = int(lot)
+    except (TypeError, ValueError):
+        return None
+    start = None
+    previous = None
+    for event in sorted(events or (),
+                        key=lambda e: (float(e.get("created_ts")
+                                             if e.get("created_ts") is not None
+                                             else e.get("at_ts") or 0.0),
+                                       int(e.get("id") or 0))):
+        value = event.get("work_item_id")
+        if value is not None:
+            try:
+                if int(value) != ident:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        at = float(event.get("created_ts")
+                   if event.get("created_ts") is not None
+                   else event.get("at_ts") or 0.0)
+        state = event.get("state")
+        if previous is not None and state != previous:
+            start = None            # le lot a repris : la série est finie
+        previous = state
+        text = str(event.get("note") or "").strip()
+        if not text:
+            continue
+        who = str(event.get("actor") or "")
+        if is_hold_note(text):
+            if who == str(by) and start is None:
+                start = at
+        elif is_lift_note(text) and who != str(by):
+            # Une levée d'une autre autorité (pilote) finit toute la retenue ;
+            # celle d'un tiers ordinaire ne lève que la sienne (#3219).
+            try:
+                if allowed is None:      # lecture brute : un humain est pilote
+                    pilot = who.startswith("human:")
+                elif callable(allowed):
+                    pilot = bool(allowed(who))
+                else:
+                    pilot = who in allowed
+            except Exception:       # noqa: BLE001 - autorité illisible : non
+                pilot = False
+            if pilot:
+                start = None
+    return start
+
+
 def _pilot_allowed(db, cfg, *, strict: bool = False, agents=None,
                    names=None):
     """Le prédicat d'autorisation d'un hold de pilote (#1664, #2916).
