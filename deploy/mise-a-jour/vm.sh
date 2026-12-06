@@ -2219,21 +2219,24 @@ preuve_venv_agents() {  # persona → 0 si le MainPID vivant exécute le venv in
 # exprès (runbook, étape 2) et le code installé ne peut plus lire la base
 # migrée : la preuve de vie (bail, doctor, minuteries) est impossible et
 # remplacée par la preuve d'arrêt, lue par systemd seul, sans base ni CLI.
-# Une unité d'exécuteur encore active rend le contrôle ordinaire : ni
-# demi-mesure ni exemption pour un exécuteur vivant. Le `controler` d'après
+# Une unité d'exécuteur encore active (ou en transition) ou une lecture
+# systemd non concluante fait échouer le préflight : un exécuteur vivant
+# pendant la fenêtre contredit le runbook. Le `controler` d'après
 # installation reste complet (code cible).
 verifier_fenetre_agents() {
-  local sortie u p etat pid echec=0
+  local sortie actives u p etat pid echec=0
   etape "fenêtre non additive : preuve d'arrêt des exécuteurs de $HOTE_AGENTS (sans base)"
   releve_agents || { echo "relevé du code impossible" >&2; echec=1; }
   sortie=$(utilisateur_agents systemctl --user list-units 'ameesh-runner-agent@*.service' \
     --all --plain --no-legend) \
     || { echo "unités ameesh-runner-agent@ illisibles sur $HOTE_AGENTS : arrêt non prouvé" >&2; return 1; }
-  if utilisateur_agents systemctl --user list-units 'ameesh-runner-agent@*.service' \
-      --state=active,activating,deactivating,reloading --plain --no-legend | grep -q .; then
-    echo "fenêtre non additive : un exécuteur tourne encore sur $HOTE_AGENTS — contrôle ordinaire (preuve de vie)"
-    controler_agents
-    return
+  actives=$(utilisateur_agents systemctl --user list-units 'ameesh-runner-agent@*.service' \
+    --state=active,activating,deactivating,reloading --plain --no-legend) \
+    || { echo "unités actives ameesh-runner-agent@ illisibles sur $HOTE_AGENTS : arrêt non prouvé" >&2; return 1; }
+  if [ -n "$actives" ]; then
+    echo "fenêtre non additive : exécuteur(s) encore vivant(s) sur $HOTE_AGENTS — les arrêter d'abord (runbook) :" >&2
+    printf '%s\n' "$actives" >&2
+    return 1
   fi
   while read -r u _; do
     [ -n "$u" ] || continue

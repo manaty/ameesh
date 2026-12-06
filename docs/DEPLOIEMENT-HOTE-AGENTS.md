@@ -667,8 +667,8 @@ exécuteurs arrêtés de bout en bout :
 3. `staging.sh --sans-retour[=ROLLBACK] <SHA>`. L’option déclare la fenêtre :
    `vm.sh agents verifier` prouve l’**arrêt** des exécuteurs par systemd
    (`inactive`, ou `failed` sans processus restant, `MainPID=0`), sans base ni
-   CLI ; une unité encore active rend le contrôle ordinaire, qui échoue sur
-   l’ancien code. `vm.sh agents installer` lit `schema_migrations` sans
+   CLI ; une unité encore active ou en transition, ou une lecture systemd
+   en échec, fait échouer le préflight (rien n’est modifié). `vm.sh agents installer` lit `schema_migrations` sans
    admission d’écrivain (`writer=False`), donc l’ancien code installé ne fait
    plus conclure à des migrations « absentes » ; une lecture en échec arrête
    l’installation. `redemarrer` puis `controler` tournent ensuite sur le code

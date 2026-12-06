@@ -53,11 +53,27 @@ class FenetreNonAdditiveTest(VmAgentsHarness):
         self.assertNotIn('schema_migrations', self.lu('python.log'))
         self.assertEqual(self.lu('systemd-run.log'), '')
 
-    def test_a_live_executor_in_the_window_gets_the_ordinary_control(self):
+    def test_a_live_executor_in_the_window_fails_the_preflight(self):
         (self.state / 'stopped-beta').unlink()
         p = self.run_fenetre('verifier')
-        self.assertIn('contrôle ordinaire', p.stdout)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('encore vivant', p.stderr)
+        self.assertIn('ameesh-runner-agent@beta.service', p.stderr)
         self.assertNotIn('préflight de fenêtre vert', p.stdout)
+        # Aucun contrôle ordinaire en repli : ni CLI ni base.
+        self.assertEqual(self.lu('systemd-run.log'), '')
+
+    def test_an_unreadable_active_listing_fails_the_preflight(self):
+        (self.state / 'list-units-actives-ko').touch()
+        p = self.run_fenetre('verifier')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('unités actives ameesh-runner-agent@ illisibles', p.stderr)
+
+    def test_an_unreadable_full_listing_fails_the_preflight(self):
+        (self.state / 'list-units-ko').touch()
+        p = self.run_fenetre('verifier')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('arrêt non prouvé', p.stderr)
 
     def test_outside_the_window_verifier_is_the_ordinary_control(self):
         p = self.run_vm('verifier')

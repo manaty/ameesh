@@ -183,6 +183,8 @@ elif 'list-units' in args:
     listed = state / 'unites'
     names = listed.read_text().split() if listed.exists() else []
     actives_only = any(a.startswith('--state=') and 'active' in a for a in args)
+    if (state / ('list-units-actives-ko' if actives_only else 'list-units-ko')).exists():
+        sys.exit('Failed to connect to bus (test)')
     for n in names:
         arrete = (state / ('stopped-' + n)).exists()
         if actives_only and arrete:
