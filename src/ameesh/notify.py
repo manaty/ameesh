@@ -47,11 +47,18 @@
         sends a test message on each of this human's channels.
   ameesh notify raise --app A --type T --key K (--to human:<id> | --route R)
                       [--severity normal|urgent] --text TEXT [--json]
+  ameesh notify send --app A --type T (--to human:<id> | --route R)
+                     [--key K] [--severity normal|urgent] --text TEXT
+                     [--require-live] [--json]
   ameesh notify resolve --app A --type T --key K [--json]
   ameesh notify list [--app A] [--all] [--json]
         #8344: an application raises and resolves its own alerts, typed by
         the `alerts:` block of its canon Application card; the `alerts` pass
         delivers them like the mesh's (`ameesh.app_alerts`).
+        #9928: `send` queues a one-shot notice (`ameesh.app_notices`), delivered
+        by the same pass with the same routes, avatar, quiet hours, rate limit
+        and retries, but without an open state or a resolution; an optional
+        `--key` deduplicates it while pending and for one hour after delivery.
 
 Alerts used to be PULLED only (`ameesh alerts`): nothing told a human that
 an orchestrator had stopped with mail (seen on 2026-10-07). This service
@@ -140,8 +147,8 @@ from dataclasses import dataclass, field, replace
 from . import migrations
 from . import config as config_mod
 from . import db as db_mod
-from . import alert_briefs, app_alerts, avatars, exploitation, fil, mail, notify_gap, \
-    sous_utilisation, storage, work
+from . import alert_briefs, app_alerts, app_notices, avatars, exploitation, fil, mail, \
+    notify_gap, sous_utilisation, storage, work
 from . import vocab
 from . import quiet_hours as quiet_mod
 from .config import Config
@@ -1109,6 +1116,12 @@ def _content_context(alert: dict) -> dict:
                if alert.get(name) is not None}
     if alert.get("title") is not None:      # le titre du LOT, pas celui du message
         context["lot_title"] = alert.get("title")
+    if alert.get("type") == app_notices.NOTICE_TYPE:
+        # #9928 : un avis se distingue d'une alerte jusque dans l'enveloppe.
+        context.update({name: alert.get(name) for name in
+                        ("app", "app_type", "app_key", "notice_id")
+                        if alert.get(name) is not None})
+        context["notice"] = True
     return context
 
 
@@ -1142,10 +1155,12 @@ def _account(alert: dict) -> str | None:
 
 
 def _subject(alert: dict, vocabulary=None) -> str:
-    if (alert or {}).get("type") == app_alerts.ALERT_TYPE:
-        return "app %s/%s %s" % (_clean(alert.get("app") or "?", 64),
-                                 _clean(alert.get("app_type") or "?", 64),
-                                 _clean(alert.get("app_key") or "", 120))
+    if (alert or {}).get("type") in (app_alerts.ALERT_TYPE,
+                                     app_notices.NOTICE_TYPE):
+        label = "notice" if alert.get("type") == app_notices.NOTICE_TYPE else "app"
+        return "%s %s/%s %s" % (label, _clean(alert.get("app") or "?", 64),
+                                _clean(alert.get("app_type") or "?", 64),
+                                _clean(alert.get("app_key") or "", 120))
     vocabulary = vocab.active() if vocabulary is None else vocabulary
     parts = []
     if _account(alert):
@@ -1180,6 +1195,29 @@ def _readable(title: str, body: str, detail_line: str | None) -> tuple:
 
 def _app_alert(alert: dict) -> bool:
     return (alert or {}).get("type") == app_alerts.ALERT_TYPE
+
+
+def _app_notice(alert: dict) -> bool:
+    return (alert or {}).get("type") == app_notices.NOTICE_TYPE
+
+
+def _render_notice(alert: dict, event: str, now: float) -> Message:
+    """#9928 : le message d'un avis one-shot — jamais de « resolved » ni de
+    durée d'ouverture : un avis n'a pas d'état, il se dit une fois."""
+    app = _clean(alert.get("app") or "?", 64)
+    kind = _clean(alert.get("app_type") or "?", 64)
+    key = _clean(alert.get("app_key") or "", 120)
+    label = kind.replace("_", " ")
+    head = "[%s/%s]%s" % (app, kind, (" " + key) if key else "")
+    detail = app_alerts.normalize_text(alert.get("detail"))
+    lines = [head]
+    if detail:
+        lines.append(detail)
+    suffix = " (%s)" % key if key else ""
+    title, body = _readable("%s: notice — %s%s" % (app, label, suffix),
+                            "\n".join(lines), detail)
+    return _identify(Message(title, body, urgent=bool(alert.get("urgent"))),
+                     alert, event, now)
 
 
 def _render_app(alert: dict, event: str, now: float, raised_ts=None) -> Message:
@@ -1218,6 +1256,8 @@ def render(alert: dict, event: str, now: float, *, raised_ts=None) -> Message:
     """Le message d'une alerte levée (`raised`) ou résolue (`resolved`)."""
     if _app_alert(alert):
         return _render_app(alert, event, now, raised_ts)
+    if _app_notice(alert):
+        return _render_notice(alert, event, now)
     vocabulary = vocab.active()
     kind = str(alert.get("type") or "?")
     if kind == "orphan_lot" and alert.get("grouped"):
@@ -1853,10 +1893,11 @@ class Router:
             human = normalize_human(self.ncfg.default_human)
             if human:
                 return human, "defaut"
-        if alert.get("type") == app_alerts.ALERT_TYPE and alert.get("route"):
-            # #8344 : une route d'équipe déclarée par la fiche Application ;
-            # elle a sa propre limite de débit et son propre registre, et
-            # jamais d'avatar.
+        if alert.get("type") in (app_alerts.ALERT_TYPE,
+                                 app_notices.NOTICE_TYPE) and alert.get("route"):
+            # #8344/#9928 : une route d'équipe déclarée par la fiche
+            # Application ; elle a sa propre limite de débit et son propre
+            # registre, et jamais d'avatar.
             return self.route_recipient(alert), "route"
         if alert.get("type") == "module_deviation" and alert.get("project"):
             # A project procedure finding belongs to the lot, even when its
@@ -2002,6 +2043,9 @@ def hold_log(verb: str, path: str, detail: str = "") -> str:
 def empty_state() -> dict:
     return {"schema": STATE_SCHEMA, "active": {}, "resolved": {}, "rate": {},
             "summary": {}, "last_summary": {}, "briefs": {}, "notified": {},
+            #: #9928 : avis one-shot en cours de livraison, par identifiant de
+            #: ligne `app_notices` (jamais dans `active` : aucun état ouvert)
+            "notices": {},
             #: #3536 : replis de canal déjà envoyés (une fois par alert_id)
             "fallback": {},
             #: #3761 : verdicts de porte des avis, relus seulement quand le
@@ -2965,6 +3009,9 @@ class Notifier:
         #: #8345 : Members et états d'heures calmes, lus une fois par passe.
         self._quiet_members = None
         self._quiet_states: dict = {}
+        #: #9928 : la base de la passe courante, pour marquer un avis livré
+        #: dès qu'un canal direct a livré (jamais pendant `--dry-run`).
+        self._run_db = None
 
     def _quiet_state(self, human: str, now: float) -> quiet_mod.State:
         """L'état d'heures calmes de `human`, calculé une fois par passe."""
@@ -3100,6 +3147,7 @@ class Notifier:
         if selected is None and self.skip:
             selected = frozenset(ONLY_PASSES) - self.skip
         now = float(self.clock())
+        self._run_db = None if self.dry_run else db
         self._app_routes = None
         self._quiet_members = None
         self._quiet_states = {}
@@ -3344,6 +3392,9 @@ class Notifier:
                 else:
                     self._retry(entry, "raised", now, db=db)
             entry.update(severity=level, ack_subjects=subjects)
+        # #9928 : les avis one-shot des applications passent par le même
+        # livreur, mais jamais par `active` ni par une résolution.
+        self._notices(db, router, now)
         self._journal_capacity(db, current, now)
         self._brief_agents(db, current, router, now, unreadable=unreadable)
         self._pause_pose_notices(db, now)
@@ -3362,6 +3413,9 @@ class Notifier:
             if not self._pending(entry):
                 del self.state["resolved"][key]
         self._summaries(now)
+        # #9928 : un avis retenu par les heures calmes ou le débit a voyagé
+        # dans le résumé ; il est marqué livré avec lui, jamais re-poussé.
+        self._notice_settle(db, now)
         take = selected is None or "take" in selected
         if take and self.handoff:
             self._budget_handoff(db, now)
@@ -3450,6 +3504,7 @@ class Notifier:
         now = float(self.clock() if now is None else now)
         records: list = []
         self._records = records
+        self._run_db = None
         self._quiet_members = None
         self._quiet_states = {}
         from . import db_sante, migration_alerts, pgbouncer_local
@@ -3985,6 +4040,7 @@ class Notifier:
         message = render(alert, "raised", now, raised_ts=entry.get("raised_ts"))
         payload = {"alert": alert.get("type"), "human": human,
                    "avatar": avatar, "key": entry.get("key")}
+        notice_id = entry.get("notice_id")
         if _app_alert(alert):
             payload.update(app=alert.get("app"), app_type=alert.get("app_type"),
                            app_key=alert.get("app_key"))
@@ -3992,6 +4048,15 @@ class Notifier:
                 # #8344 : seule une alerte d'application urgente réveille
                 # l'avatar tout de suite ; les autres attendent sa fenêtre de
                 # regroupement (`reveil`), comme tout événement.
+                payload["urgent"] = True
+        if _app_notice(alert):
+            # #9928 : l'avis se distingue de l'alerte dans la boîte de
+            # l'avatar ; sa livraison est marquée dans la même transaction.
+            payload.update(notice=True, app=alert.get("app"),
+                           app_type=alert.get("app_type"),
+                           app_key=alert.get("app_key"),
+                           notice_id=notice_id)
+            if alert.get("urgent"):
                 payload["urgent"] = True
         if db is None and not self.dry_run:
             entry["status"] = "sans_destinataire"
@@ -4003,9 +4068,17 @@ class Notifier:
             entry["avatar_mail_id"] = None
         else:
             try:
-                entry["avatar_mail_id"] = mail.send(
-                    db, work.SYSTEM_SENDER, avatar, message.text,
-                    kind="event", payload=payload)
+                if notice_id is not None:
+                    with db.transaction() as tx:
+                        entry["avatar_mail_id"] = mail.send(
+                            tx, work.SYSTEM_SENDER, avatar, message.text,
+                            kind="event", payload=payload)
+                        app_notices.mark_delivered(tx, [notice_id])
+                    entry["notice_delivered"] = True
+                else:
+                    entry["avatar_mail_id"] = mail.send(
+                        db, work.SYSTEM_SENDER, avatar, message.text,
+                        kind="event", payload=payload)
             except Exception as exc:  # noqa: BLE001 — la route directe reprend
                 self.log("[%s] avatar %s unreachable (%s): direct route"
                          % (alert.get("type"), avatar,
@@ -4111,7 +4184,8 @@ class Notifier:
         # tenter une boîte avatar qui ne peut pas être écrite (relecture cx1).
         avatar = (None if db is None or entry.get("avatar_fallback")
                   else router.avatar_for(
-                      human, alert.get("avatar") if _app_alert(alert) else None))
+                      human, alert.get("avatar")
+                      if (_app_alert(alert) or _app_notice(alert)) else None))
         if (avatar and alert.get("type") == "follow_up_unfollowed"
                 and avatar == alert.get("agent")):
             # #8196 : l'avatar est l'assigné du suivi, déjà briefé ; l'humain
@@ -4161,6 +4235,152 @@ class Notifier:
         entry["channels"] = {c.name: {"ok": False, "attempts": 0, "error": None}
                              for c in channels}
         self._attempt(entry, "raised", now)
+
+    # -- avis one-shot des applications (#9928) -------------------------------
+    def _notice_mark(self, entry: dict) -> None:
+        """Mark a notice delivered as soon as a channel has delivered it.
+
+        The mark is written before the pass state is saved, so a crash right
+        after a send does not re-deliver the notice on the next start. A DB
+        error leaves the entry to `_notice_settle`, which retries the mark.
+        """
+        notice_id = entry.get("notice_id")
+        if (notice_id is None or entry.get("notice_delivered")
+                or self.dry_run or self._run_db is None):
+            return
+        try:
+            app_notices.mark_delivered(self._run_db, [notice_id])
+        except Exception as exc:  # noqa: BLE001 — `_notice_settle` réessaie
+            self.log("application notice #%s not marked delivered (%s)"
+                     % (notice_id, type(exc).__name__))
+            return
+        entry["notice_delivered"] = True
+
+    def _notices(self, db, router: Router, now: float) -> None:
+        """Collect the pending one-shot notices and hand them to the deliverer.
+
+        Each row of `app_notices` becomes an entry of `state["notices"]`, never
+        of `state["active"]`: the `alerts` pass never resolves it. The entry
+        goes through `_raise`/`_retry`, so the avatar first (#7634), the
+        application routes, quiet hours, the per-human rate limit, channel
+        retries and the `notified` ledger are those of an alert. A row never
+        seen again (delivered by another notifier or pruned) leaves the state
+        without a resolution: a notice has no open state to close.
+        """
+        if db is None or not self._delivery_open():
+            return
+        if not self.dry_run:
+            try:
+                pruned = app_notices.prune(db, now=now)
+                if pruned:
+                    self.log("application notices: %d delivered row(s) pruned" % pruned)
+            except Exception as exc:  # noqa: BLE001 — le ménage ne bloque pas
+                self.log("application notices prune failed (%s)" % type(exc).__name__)
+        notices = self.state.get("notices")
+        if not isinstance(notices, dict):
+            notices = self.state["notices"] = {}
+        from . import alert_ack
+        try:
+            pending = app_notices.pending(db)
+        except Exception as exc:  # noqa: BLE001 — une table illisible ne bloque pas le mesh
+            self.log("application notices unreadable (%s): notices wait"
+                     % type(exc).__name__)
+            return
+        seen = set()
+        for row in pending:
+            ident = str(row["id"])
+            seen.add(ident)
+            entry = notices.get(ident)
+            if entry is None:
+                alert = app_notices.as_alert(row)
+                entry = notices[ident] = {
+                    "alert": alert, "key": key_of(alert),
+                    "severity": alert_ack.severity(alert),
+                    "raised_ts": row["created_ts"], "human": None,
+                    "source": "application notice", "status": "nouvelle",
+                    "channels": {}, "notice_id": int(row["id"])}
+                self._raise(entry, router, now, db=db)
+            elif entry.get("status") in ("nouvelle", "sans_destinataire",
+                                         "sans_canal"):
+                # no recipient or channel yet: the route may have appeared
+                self._raise(entry, router, now, db=db)
+            else:
+                self._retry(entry, "raised", now, db=db)
+        for ident in list(notices):
+            if ident not in seen:
+                del notices[ident]
+
+    def _notice_in_summary(self, human: str, identity: str) -> bool:
+        bucket = (self.state.get("summary") or {}).get(human)
+        if not isinstance(bucket, dict):
+            return False
+        frozen = bucket.get("frozen") or {}
+        for event in ("raised", "resolved"):
+            if identity in (bucket.get(event) or {}):
+                return True
+            if identity in (frozen.get(event) or {}):
+                return True
+        return False
+
+    def _notice_settle(self, db, now: float) -> None:
+        """Mark a notice delivered once — or failed after its retries.
+
+        Runs after `_summaries`: a notice held by quiet hours or the rate
+        limit travels in the summary, and is delivered with it (the summary
+        marks its members in the `notified` ledger). A summary dropped because
+        no channel was left sends the notice back to the queue instead of
+        leaving it waiting forever. The DB mark is conditional on `pending`,
+        so a row delivered by another notifier is never overwritten.
+        """
+        if db is None or self.dry_run or not self._delivery_open():
+            return
+        notices = self.state.get("notices")
+        if not isinstance(notices, dict):
+            return
+        for ident, entry in list(notices.items()):
+            notice_id = entry.get("notice_id")
+            if notice_id is None:
+                del notices[ident]
+                continue
+            status = entry.get("status")
+            channels = entry.get("channels") or {}
+            delivered = (entry.get("notice_delivered")
+                         or status in ("avatar", "notifiee")
+                         or any(state.get("ok") for state in channels.values()))
+            if status == "resumee":
+                human = entry.get("human")
+                member_id = None
+                if human:
+                    member = self._summary_member(entry, human)
+                    member_id = self._summary_member_id(member)
+                if member_id is not None and member_id in (self.state.get("notified") or {}):
+                    delivered = True
+                elif human and not self._notice_in_summary(human, member_id):
+                    # the summary was dropped (no channel left): retry direct
+                    entry.update(status="nouvelle", channels={})
+                else:
+                    continue
+            if delivered:
+                try:
+                    app_notices.mark_delivered(db, [notice_id])
+                except Exception as exc:  # noqa: BLE001 — la passe suivante réessaie
+                    self.log("application notice #%s not marked delivered (%s)"
+                             % (notice_id, type(exc).__name__))
+                    continue
+                del notices[ident]
+                continue
+            if status == "envoi" and not self._pending(entry):
+                # every primary and fallback channel gave up: close the row;
+                # a notice never sends a `resolved`.
+                try:
+                    app_notices.mark_failed(db, [notice_id])
+                except Exception as exc:  # noqa: BLE001
+                    self.log("application notice #%s not marked failed (%s)"
+                             % (notice_id, type(exc).__name__))
+                    continue
+                self.log("application notice #%s (%s) abandoned: no channel delivered"
+                         % (notice_id, _subject(entry.get("alert") or {})))
+                del notices[ident]
 
     # -- agents qui peuvent agir (L132) ---------------------------------------
     def _pause_pose_notices(self, db, now: float) -> None:
@@ -5105,6 +5325,9 @@ class Notifier:
             if ok:
                 st.update(ok=True, error=None, ts=round(now, 3))
                 results[name] = "a_blanc" if self.dry_run else "ok"
+                # #9928 : un avis est livré dès le premier canal primaire ;
+                # la ligne quitte la file avant l'écriture de l'état.
+                self._notice_mark(entry)
                 continue
             if error.permanent:
                 st["attempts"] = self.ncfg.max_attempts
@@ -5205,6 +5428,7 @@ class Notifier:
         st["attempts"] = st.get("attempts", 0) + 1
         if ok:
             st.update(ok=True, error=None, ts=round(now, 3))
+            self._notice_mark(entry)
             self.state.setdefault("fallback", {})[message_alert_id(message)] = \
                 round(now, 3)
             self.log("[%s] %s: fallback %s sent (primary: %s)"
