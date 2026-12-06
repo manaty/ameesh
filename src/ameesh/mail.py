@@ -1548,14 +1548,15 @@ def mid_turn(row: Any) -> bool:
     end of the turn (L125).
 
     #9886 : un verdict de blocage requalifié en information (tête remplacée
-    par un gel, `superseded_block_verdict`) n'interrompt plus un tour. Seule
-    la marque `info` est concernée : un courrier passif d'une autre nature
-    garde la règle de la L514, identique au SQL de `mailbox.unread_mid_turn`.
+    par un gel, `superseded_block_verdict`) n'interrompt plus un tour. La
+    marque `info` seule est concernée : l'avis de réassignation (#5006) porte
+    `info` ET `reassigned` par construction, il reste remis en cours de tour,
+    comme le dit le SQL de `mailbox.unread_mid_turn`.
     """
     payload = _payload(row)
     if payload.get("urgent") or payload.get("human"):
         return True
-    if payload.get("info"):
+    if payload.get("info") and not payload.get("reassigned"):
         return False
     return any(payload.get(key) for key in MID_TURN_KEYS)
 

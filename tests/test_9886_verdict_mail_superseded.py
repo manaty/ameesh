@@ -616,5 +616,23 @@ class SupersededVerdictMailTest(_ActivationFixture, PgTestCase):
         return runner, worker
 
 
+class MidTurnRuleTest(unittest.TestCase):
+    """#9886 : la marque `info` n'efface pas la L514 ; seul le verdict
+    requalifié perd son passage en cours de tour. L'avis de réassignation
+    (#5006) porte `info` ET `reassigned` par construction : il reste remis
+    au point sûr du tour, sinon l'ancien assigné ne l'apprend qu'à la fin."""
+
+    def test_un_avis_de_reassignation_info_reste_en_cours_de_tour(self):
+        row = {"payload": {"info": True, "reassigned": {"lot": 1}},
+               "kind": "notify", "body": ""}
+        self.assertTrue(mail.mid_turn(row))
+
+    def test_un_verdict_requalifie_info_n_interrompt_plus(self):
+        row = {"payload": {"info": True, "verdict": True,
+                           mail.SUPERSEDED_BY_FREEZE: 12},
+               "kind": "notify", "body": ""}
+        self.assertFalse(mail.mid_turn(row))
+
+
 if __name__ == "__main__":
     unittest.main()
