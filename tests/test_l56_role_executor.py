@@ -1502,6 +1502,249 @@ class RoleExecutorTest(PgTestCase):
         finally:
             self.db.execute("DROP TABLE executor_future")
 
+    def test_future_function_gets_execute_only_from_the_next_replay(self):
+        """#9897 : plus de défaut EXECUTE sur les fonctions du propriétaire.
+
+        Une migration qui crée une fonction ordinaire ne la rend pas
+        exécutable par l'exécutant avant le rejeu du contrat (le rejeu la
+        repose, cf. le GRANT borné du script) ; une SECURITY DEFINER n'est
+        jamais accordée. PostgreSQL accorde en revanche EXECUTE à PUBLIC sur
+        toute fonction neuve : une migration qui crée une telle fonction sans
+        le `REVOKE … FROM PUBLIC` d'usage (0632, 0640) la laisse exécutable par
+        tous ; le rejeu refuse alors le schéma et n'accorde rien, mais ne
+        retire pas ce droit PUBLIC : la fonction reste ouverte tant que la
+        migration n'est pas corrigée.
+        """
+        q = db_mod.quote_ident
+        reader = 'executor_future_reader'
+        definer = 'executor_future_definer'
+        public_definer = 'executor_future_public'
+        self.db.execute("CREATE FUNCTION %s() RETURNS int"
+                        " LANGUAGE sql AS 'SELECT 1'" % q(reader))
+        self.db.execute("CREATE FUNCTION %s() RETURNS int"
+                        " LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'" % q(definer))
+        self.db.execute("REVOKE ALL ON FUNCTION %s(), %s() FROM PUBLIC" % (q(reader), q(definer)))
+        try:
+            for name in (reader, definer):
+                self.assertFalse(self.db.query(
+                    "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                    (self.login, name + "()"))[0]["p"], name)
+            # A definer function left executable by PUBLIC makes the replay
+            # refuse: the transaction rolls back, nothing is granted.
+            self.db.execute("CREATE FUNCTION %s() RETURNS int"
+                            " LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'" % q(public_definer))
+            self.assertTrue(self.db.query(
+                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                (self.login, public_definer + "()"))[0]["p"],
+                "le défaut PUBLIC rend la fonction exécutable avant le rejeu")
+            try:
+                refused = self.run_script(self.role)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("executable SECURITY DEFINER function", refused.stderr,
+                              attendu(refused.stderr))
+                self.assertFalse(self.db.query(
+                    "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                    (self.login, reader + "()"))[0]["p"],
+                    "le rejeu refusé ne doit rien accorder")
+            finally:
+                self.db.execute("REVOKE ALL ON FUNCTION %s() FROM PUBLIC" % q(public_definer))
+            result = self.run_script(self.role)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(self.db.query(
+                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                (self.login, reader + "()"))[0]["p"])
+            for name in (definer, public_definer):
+                self.assertFalse(self.db.query(
+                    "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                    (self.login, name + "()"))[0]["p"], name)
+        finally:
+            self.db.execute("DROP FUNCTION IF EXISTS %s(), %s(), %s()" % (
+                q(reader), q(definer), q(public_definer)))
+
+
+class RoleExecutorUpgradeTest(PgTestCase):
+    """#9897 : un schéma 1.84 (0629) migré jusqu'à la tête rejoue le contrat.
+
+    Le propriétaire des migrations porte un défaut EXECUTE sur les fonctions.
+    La migration 0640 crée pourtant `ci_vm_reservation_fence()` SECURITY
+    DEFINER : sur un schéma existant, l'exécutant y gagnait EXECUTE, l'audit
+    du contrat refusait toute la transaction, et le `REVOKE ALL` sur les tables
+    `human_effort*` (0641/0644) était annulé avec elle. Le rejeu doit réparer
+    cet héritage (révocation par genre, plus aucun défaut EXECUTE) et rester
+    vert.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # Same cluster-wide ACL serialization as RoleExecutorTest (#8481).
+        serialize_role_acl(cls)
+        cls.admin_db = cls.db
+        cls.database = "t_executor_upgrade_" + uuid.uuid4().hex[:8]
+        cls.addClassCleanup(cls.drop_database)
+        _create_database(cls.cfg, cls.database)
+        parts = urllib.parse.urlsplit(TEST_DSN)
+        if not parts.scheme.startswith("postgres"):
+            raise AssertionError("Executor upgrade tests require a PostgreSQL URL DSN")
+        cls.owner_dsn = urllib.parse.urlunsplit(parts._replace(path="/" + cls.database))
+        cls.admin_db.execute("DROP SCHEMA %s CASCADE" % db_mod.quote_ident(cls.schema))
+        cls.cfg = dataclasses.replace(cls.cfg, dsn=cls.owner_dsn)
+        cls.db = db_mod.connect(cls.cfg)
+        cls.db.execute("REVOKE TEMP ON DATABASE %s FROM PUBLIC"
+                       % db_mod.quote_ident(cls.database))
+        suffix = uuid.uuid4().hex[:8]
+        cls.role = "t_executor_upgrade_%s" % suffix
+        cls.addClassCleanup(cls.drop_role)
+        try:
+            # 1.84.0's last migration is 0629; the administrator then applies
+            # the executor contract on that schema (L56).
+            import shutil
+            import tempfile
+            with tempfile.TemporaryDirectory() as directory:
+                for name in os.listdir(migrations.MIGRATIONS_DIR):
+                    if name.endswith(".sql") and int(name[:4]) <= 629:
+                        shutil.copy(os.path.join(migrations.MIGRATIONS_DIR, name), directory)
+                migrations.migrate(cls.db, directory)
+            proc = cls.run_script()
+            if proc.returncode:
+                raise AssertionError("role-executor.sql on 0629: %s" % proc.stderr)
+            # The 1.84 script left a default EXECUTE for every future function
+            # of the migration owner, SECURITY DEFINER included.
+            cls.db.execute(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT EXECUTE ON FUNCTIONS TO %s"
+                % (db_mod.quote_ident(cls.schema), db_mod.quote_ident(cls.role)))
+            migrations.migrate(cls.db)
+        except Exception:
+            cls.drop_role()
+            raise
+
+    @classmethod
+    def drop_role(cls) -> None:
+        db = cls.__dict__.get("db")
+        if db is None:
+            return
+        try:
+            db.execute("DROP OWNED BY %s" % db_mod.quote_ident(cls.role))
+            db.execute("DROP ROLE IF EXISTS %s" % db_mod.quote_ident(cls.role))
+        except Exception:  # noqa: BLE001 — cleanup
+            pass
+
+    @classmethod
+    def drop_database(cls) -> None:
+        if cls.db is not cls.admin_db:
+            cls.db.close()
+        try:
+            _drop_database(cls.admin_db.cfg, cls.database)
+        finally:
+            cls.admin_db.close()
+
+    @classmethod
+    def run_script(cls) -> subprocess.CompletedProcess:
+        env = dict(os.environ, PGOPTIONS="-c search_path=%s" % cls.schema)
+        return subprocess.run(["psql", cls.owner_dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1",
+                               "-v", "role=%s" % cls.role, "-f", ROLE_SQL],
+                              capture_output=True, text=True, timeout=120, env=env)
+
+    def allowed(self, sql: str, params=()) -> bool:
+        return bool(self.db.query(sql, params)[0]["p"])
+
+    def test_upgrade_from_184_is_green_and_revokes_all_executor_rights(self):
+        q = db_mod.quote_ident
+        tables = ('human_effort', 'human_effort_aggregates', 'human_effort_state',
+                  'human_effort_settings', 'human_effort_people',
+                  'human_effort_responsibles')
+        # The reported hole is present before the replay: the 0640 definer
+        # function and the private effort tables are reachable by the executor.
+        self.assertTrue(self.allowed(
+            "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+            (self.role, "ci_vm_reservation_fence()")))
+        for table in tables:
+            self.assertTrue(self.allowed(
+                "SELECT has_table_privilege(%s,%s,%s) AS p",
+                (self.role, table, "SELECT")), table)
+
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # No SECURITY DEFINER function of the schema is executable any more.
+        self.assertEqual(self.db.query(
+            "SELECT p.oid::regprocedure::text AS fn FROM pg_proc p"
+            " JOIN pg_namespace n ON n.oid = p.pronamespace"
+            " WHERE n.nspname = %s AND p.prosecdef"
+            "   AND has_function_privilege(%s, p.oid, 'EXECUTE')",
+            (self.schema, self.role)), [])
+        self.assertFalse(self.allowed(
+            "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+            (self.role, "ameesh_module_agent(text)")))
+        # The default EXECUTE on functions is gone (see the next replay below).
+        self.assertEqual(self.db.query(
+            "SELECT acl.privilege_type AS privilege FROM pg_default_acl d"
+            " CROSS JOIN LATERAL aclexplode(d.defaclacl) acl"
+            " WHERE d.defaclobjtype = 'f'"
+            "   AND d.defaclnamespace = (SELECT oid FROM pg_namespace WHERE nspname = %s)"
+            "   AND acl.grantee = (SELECT oid FROM pg_roles WHERE rolname = %s)",
+            (self.schema, self.role)), [])
+        # Human effort is private: no table, column or PUBLIC right.
+        for table in tables:
+            for privilege in ('SELECT', 'INSERT', 'UPDATE', 'DELETE'):
+                with self.subTest(table=table, privilege=privilege):
+                    self.assertFalse(self.allowed(
+                        "SELECT has_table_privilege(%s,%s,%s) AS p",
+                        (self.role, table, privilege)))
+                    if privilege != 'DELETE':
+                        self.assertFalse(self.allowed(
+                            "SELECT has_any_column_privilege(%s,%s,%s) AS p",
+                            (self.role, table, privilege)))
+            relation = "%s.%s" % (q(self.schema), q(table))
+            self.assertEqual(self.db.query(
+                "SELECT acl.privilege_type AS privilege FROM pg_class c"
+                " CROSS JOIN LATERAL aclexplode("
+                "   coalesce(c.relacl, acldefault('r', c.relowner))) acl"
+                " WHERE c.oid = %s::regclass AND acl.grantee = 0", (relation,)), [],
+                "%s : droit PUBLIC" % table)
+            self.assertEqual(self.db.query(
+                "SELECT acl.privilege_type AS privilege FROM pg_attribute a"
+                " CROSS JOIN LATERAL aclexplode(a.attacl) acl"
+                " WHERE a.attrelid = %s::regclass AND a.attnum > 0"
+                "   AND NOT a.attisdropped AND acl.grantee = 0", (relation,)), [],
+                "%s : droit PUBLIC de colonne" % table)
+        # A future migration does not reopen the window: a new SECURITY DEFINER
+        # function is not executable, and a non-definer one gets EXECUTE from
+        # the next replay only.
+        suffix = uuid.uuid4().hex[:8]
+        definer = "t_future_definer_" + suffix
+        reader = "t_future_reader_" + suffix
+        self.db.execute("CREATE FUNCTION %s() RETURNS int LANGUAGE sql"
+                        " SECURITY DEFINER AS 'SELECT 1'" % q(definer))
+        # What every migration creating a SECURITY DEFINER function must do
+        # (0632, 0640): the hardcoded PUBLIC EXECUTE is not the executor's.
+        self.db.execute("REVOKE ALL ON FUNCTION %s() FROM PUBLIC" % q(definer))
+        self.db.execute("CREATE FUNCTION %s() RETURNS int LANGUAGE sql"
+                        " AS 'SELECT 1'" % q(reader))
+        # PUBLIC's hardcoded EXECUTE would mask the executor's own grant.
+        self.db.execute("REVOKE ALL ON FUNCTION %s() FROM PUBLIC" % q(reader))
+        try:
+            self.assertFalse(self.allowed(
+                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                (self.role, definer + "()")))
+            self.assertFalse(self.allowed(
+                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                (self.role, reader + "()")))
+            result = self.run_script()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(self.allowed(
+                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                (self.role, definer + "()")))
+            self.assertTrue(self.allowed(
+                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                (self.role, reader + "()")))
+        finally:
+            self.db.execute("DROP FUNCTION IF EXISTS %s()" % q(definer))
+            self.db.execute("DROP FUNCTION IF EXISTS %s()" % q(reader))
+        # Idempotent on an already repaired schema.
+        again = self.run_script()
+        self.assertEqual(again.returncode, 0, again.stderr)
+
 
 class ExecutorUpdateScriptTest(unittest.TestCase):
     def test_reapply_only_existing_role(self):

@@ -677,7 +677,8 @@ migrer() {
   # module-writers, pod-provisioner), même connexion ; un rôle absent est
   # sauté, un contrat refusé arrête avant l'installation.
   etape "contrats de rôle rejouables, base du mesh (rejeu puis audit)"
-  if ! AMEESH_CONFIG="$CONFIG" PYTHONPATH="$cible/src" "$VENV/bin/python" \
+  if ! AMEESH_CONFIG="$CONFIG" AMEESH_EXECUTOR_ROLE="$EXECUTOR_ROLE" \
+       PYTHONPATH="$cible/src" "$VENV/bin/python" \
        -m ameesh.droits_roles --sql-dir "$cible/deploy/sql"; then
     roles=1
   fi
@@ -690,6 +691,17 @@ migrer() {
       return 1
     fi
     AMEESH_CONFIG="$CONFIG_RESTE" migrer_base "$cible" ${garde[@]+"${garde[@]}"} || incompatible=1
+    # #9897 : le contrat de l'exécutant est rejoué sur l'ancienne base aussi,
+    # sinon une migration qui retire l'EXECUTE par défaut d'une fonction
+    # ordinaire (motif 0635) laisse ses exécuteurs en échec jusqu'au geste
+    # manuel. Rôle absent sauté ; un refus s'ajoute au même arrêt `roles=1`.
+    etape "contrat de l'exécutant, ancienne base (rejeu puis audit)"
+    if ! AMEESH_CONFIG="$CONFIG_RESTE" AMEESH_EXECUTOR_ROLE="$EXECUTOR_ROLE" \
+         PYTHONPATH="$cible/src" "$VENV/bin/python" \
+         -m ameesh.droits_roles --sql-dir "$cible/deploy/sql" \
+         --only role-executor.sql; then
+      roles=1
+    fi
   fi
   # #7873/#7982/#7986 : un audit refusé arrête la mise à jour avant toute
   # installation, sauf quand l'ancien code ne sert plus le schéma migré
