@@ -303,14 +303,18 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     return out
 
 
-def exhausted_rest(cfg, db, members, startable):
+def exhausted_rest(cfg, db, members, startable, exhausted=None):
     """#8029: the canon's `veille.repos_epuise_s` when every project served by
     `members` (the agents placed on one host) has an exhausted roadmap, else
     None (the ordinary rest applies).
 
     Canon §4: there is no exhausted roadmap while a lot waits. `startable` is
-    a callable returning the unassigned startable lots (None if unreadable);
-    one in a served project, or without a project, keeps the ordinary rest.
+    a callable returning the unassigned startable lots and the ready baskets
+    (#9912: a basket waiting for a taker is work, as for the sleep of
+    `file_decoupage`, #8119), None if unreadable; one in a served project, or
+    without a project, keeps the ordinary rest. `exhausted` (#9912) is
+    `file_decoupage.exhausted_projects` bound to `db` by default; a view
+    passes a cached one so each project is read once, not once per host.
     Any doubt (unreadable canon or lots, an agent with no declared project,
     no agent at all) also keeps it: a shorter rest is earned, never assumed.
     The guards of the idle verdict (turns, leases, mail, quiet samples) and
@@ -335,9 +339,56 @@ def exhausted_rest(cfg, db, members, startable):
         project = projects_mod.lot_project(lot)
         if project is None or project in served:
             return None
-    if file_decoupage.exhausted_projects(db, sorted(served)) != served:
+    if exhausted is None:
+        def exhausted(projects):
+            return file_decoupage.exhausted_projects(db, projects)
+    if exhausted(sorted(served)) != served:
         return None
     return float(rest)
+
+
+def view_startable(db, now):
+    """#8029: the `startable` callable of `exhausted_rest` for one view, read
+    once and only for a host that may rest shorter. #9912: the ready baskets
+    (`work.backlog`) count as waiting work, as for the sleep of
+    `file_decoupage` (#8119). Any failed read is None: doubt keeps the
+    ordinary rest."""
+    cache = []
+
+    def startable():
+        if not cache:
+            from . import host_release
+            try:
+                st = storage.of(db)
+                rows = st.operations.open_lots_activity(None)
+                waiting = list(host_release.startable_unassigned_lots(
+                    db, rows, now=now, strict=True))
+                waiting.extend(st.work.backlog(open_only=True, limit=200,
+                                               ready_only=True) or ())
+                cache.append(waiting)
+            except Exception:  # noqa: BLE001 - doubt keeps the ordinary rest
+                cache.append(None)
+        return cache[0]
+    return startable
+
+
+def view_exhausted(db):
+    """#9912: `file_decoupage.exhausted_projects` cached per view, so each
+    project's roadmap is read once, not once per host. A failed read is
+    cached as doubt (None) for the projects it covered."""
+    cache = {}
+
+    def exhausted(projects):
+        from . import file_decoupage
+        missing = [p for p in projects if p not in cache]
+        if missing:
+            got = file_decoupage.exhausted_projects(db, missing)
+            for p in missing:
+                cache[p] = None if got is None else p in got
+        if any(cache[p] is None for p in projects):
+            return None
+        return {p for p in projects if cache[p]}
+    return exhausted
 
 
 def apply_release(footprint, control):
@@ -633,19 +684,8 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
             agents = None
         capacity, costs = capacities(canons, names, protected=protected,
                                      baseline_hosts=cfg.baseline_hosts)
-    startable_cache = []
-
-    def startable():
-        # #8029: one read per view, only for a host that may rest shorter.
-        if not startable_cache:
-            from . import host_release
-            try:
-                rows = storage.of(db).operations.open_lots_activity(None)
-                startable_cache.append(host_release.startable_unassigned_lots(
-                    db, rows, now=now, strict=True))
-            except Exception:  # noqa: BLE001 - doubt keeps the ordinary rest
-                startable_cache.append(None)
-        return startable_cache[0]
+    startable = view_startable(db, now)
+    exhausted = view_exhausted(db)
 
     out = {}
     for host, reading in readings.items():
@@ -681,7 +721,7 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                 history = None
         rest_s = None
         if host in candidates and capacity[host] == 'burst' and host_lots is not None:
-            rest_s = exhausted_rest(cfg, db, members, startable)
+            rest_s = exhausted_rest(cfg, db, members, startable, exhausted)
         out[host] = project(reading, history, members, host_lots, now=now,
                             idle_after_s=idle_s, fresh_within=fresh,
                             capacity=capacity[host], cost=costs.get(host), holds=holds,
