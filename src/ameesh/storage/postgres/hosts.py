@@ -481,8 +481,9 @@ class Hosts(interface.HostResources):
         (30 KiB/s), ce transfert prenait 53-63 s par hôte, pour une requête
         serveur à ~0,1 s. Le sous-échantillonnage se fait donc en base — le
         DERNIER relevé de chaque tranche, pour que le point le plus récent
-        reste frais — et chaque volume n'est rendu que par les champs de la
-        tendance (`path`, `paths`, `disk_free_bytes`) : quelques Ko par hôte.
+        reste frais — et chaque volume n'est rendu que par les champs utiles
+        (`path`, `paths`, `disk_free_bytes`, `disk_total_bytes` pour la part
+        utilisée de l'hystérésis #9914) : quelques Ko par hôte.
         """
         return [_reading(row) for row in self.db.query(
             """
@@ -504,7 +505,8 @@ class Hosts(interface.HostResources):
                    coalesce((SELECT jsonb_agg(jsonb_build_object(
                                  'path', v->'path',
                                  'paths', v->'paths',
-                                 'disk_free_bytes', v->'disk_free_bytes') ORDER BY ord)
+                                 'disk_free_bytes', v->'disk_free_bytes',
+                                 'disk_total_bytes', v->'disk_total_bytes') ORDER BY ord)
                                FROM jsonb_array_elements(picked.volumes)
                                     WITH ORDINALITY AS t(v, ord)),
                             '[]'::jsonb) AS volumes,
