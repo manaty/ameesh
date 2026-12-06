@@ -571,6 +571,19 @@ def send(
     if in_reply_to is None:
         passive_head = _review_notice_head(db, sender, recipient, kind,
                                            payload, work_item_id, body)
+    if in_reply_to is None and not passive_head:
+        # #9886 : un verdict de blocage qui rapporte une tête déjà remplacée
+        # par un gel part en information : l'auteur n'a plus rien à en faire.
+        # La décision précède le dépôt, donc la charge utile est écrite avec
+        # le message et aucune remise concurrente n'est réécrite.
+        found = superseded_block_verdict(db, {
+            "sender": sender, "recipient": recipient, "body": body,
+            "kind": kind, "payload": payload or {},
+            "work_item_id": work_item_id})
+        if found:
+            payload = dict(payload or {})
+            payload["info"] = True
+            payload[SUPERSEDED_BY_FREEZE] = int(found["freeze"])
     mailbox = storage.of(db).mailbox
     args = dict(host=host, kind=kind, payload=payload,
                 work_item_id=work_item_id, signature=signature,
@@ -1506,10 +1519,16 @@ def mid_turn(row: Any) -> bool:
     """L514: delivered DURING a dsh or codex turn, at its next safe point
     (PostToolUse hook): a verdict, an arbitration, a human's message (a
     decision answer included) or an urgent one. Anything else waits for the
-    end of the turn (L125)."""
+    end of the turn (L125).
+
+    #9886 : un verdict de blocage requalifié en information (tête remplacée
+    par un gel, `superseded_block_verdict`) n'interrompt plus un tour."""
     payload = _payload(row)
-    return bool(payload.get("urgent") or payload.get("human")
-                or any(payload.get(key) for key in MID_TURN_KEYS))
+    if payload.get("urgent") or payload.get("human"):
+        return True
+    if passive_reason(row):
+        return False
+    return any(payload.get(key) for key in MID_TURN_KEYS)
 
 
 def passive_label(row: Any) -> str:
@@ -1518,9 +1537,195 @@ def passive_label(row: Any) -> str:
     if reason == "cc":
         cible = str(_payload(row).get("cc") or "")
         return "copy of a message to %s" % (cible if NAME_RE.match(cible) else "?")
-    return {"ack": "acknowledgement", "broadcast": "broadcast to all",
-            "radar": "conflict radar", "ci_passif": "CI without base reference",
-            "info": "information, no action expected"}.get(reason, "")
+    label = {"ack": "acknowledgement", "broadcast": "broadcast to all",
+             "radar": "conflict radar", "ci_passif": "CI without base reference",
+             "info": "information, no action expected"}.get(reason, "")
+    if reason == "info":
+        # #9886 : le courrier d'un verdict bloquant dont la tête a été
+        # remplacée par un gel reste lisible, mais il ne demande plus rien.
+        freeze = _payload(row).get("verdict_superseded_by_freeze")
+        if freeze is not None:
+            label += "; superseded by freeze #%s" % freeze
+    return label
+
+
+#: #9886 : la tête qu'un courrier de verdict cite. Douze hexadécimaux au
+#: moins, comme partout où un SHA est cité (même borne que #9887).
+_VERDICT_HEAD = re.compile(r"(?i)\b[0-9a-f]{12,40}\b")
+
+#: #9886 : les mots d'un verdict de blocage dans un corps non marqué
+#: `--verdict`. Le jalon reste l'autorité ; le corps ne sert qu'à rattacher
+#: le message à la tête qu'il cite.
+_BLOCKED_VERDICT = re.compile(
+    r"(?i)\b(?:blocked|bloqu[ée]e?s?|blocage|bloquant[e]?s?)\b")
+
+#: #9886 : préfixe de la note d'un verdict recopié sur un regel (#2442). Un
+#: blocage reporté bloque encore la nouvelle tête : son courrier n'est pas
+#: périmé.
+CARRIED_VERDICT = "verdict carried: alignment"
+
+#: #9886 : marque de charge utile d'un verdict rendu périmé par un gel. La
+#: valeur est l'id du jalon `frozen` qui a remplacé la tête relue.
+SUPERSEDED_BY_FREEZE = "verdict_superseded_by_freeze"
+
+
+def _block_verdict_heads(row: Any) -> list[str]:
+    """#9886 : les têtes qu'un courrier de verdict de blocage cite, ou [].
+
+    Le corps doit citer au moins douze hexadécimaux et, faute de la marque
+    `--verdict`, un mot de blocage : un message ordinaire ne déclenche aucune
+    lecture de jalons. Urgent, humain (à l'envoi), demande de décision et
+    sonde de retour ne sont jamais des verdicts de blocage."""
+    payload = _payload(row)
+    if payload.get("urgent") or payload.get("human"):
+        return []
+    if is_decision_request(row) or is_probe(row):
+        return []
+    body = str(row.get("body") or row.get("text") or "")
+    if not body:
+        return []
+    if not payload.get("verdict") and not _BLOCKED_VERDICT.search(body):
+        return []
+    heads: list[str] = []
+    seen = set()
+    for match in _VERDICT_HEAD.finditer(body):
+        head = match.group(0).lower()
+        if head not in seen:
+            seen.add(head)
+            heads.append(head)
+    return heads
+
+
+def superseded_block_verdict(db: Db, row: Any) -> dict | None:
+    """#9886 : le gel qui a remplacé la tête d'un verdict de blocage.
+
+    Un courrier qui rapporte un verdict `blocked` sur une tête A, quand un
+    gel B (sha différent) lui a succédé, ne demande plus rien à l'auteur :
+    A n'est plus la tête gelée et le verdict de A ne compte plus. Rend
+    `{freeze, lot, sha, verdict}` du premier gel qui a remplacé A, ou None.
+
+    Le jalon est l'autorité, jamais le corps : le message doit seulement
+    citer A (douze hexadécimaux) et venir du relecteur qui a écrit ce verdict.
+    Un blocage **reporté** sur B (#2442, note `verdict carried: alignment`)
+    n'est pas périmé : il bloque encore. Le destinataire doit être l'auteur
+    (assigné du lot ou acteur du gel) : le courrier d'un pilote ou d'un
+    relecteur garde son réveil, comme celui d'un humain. Une lecture en
+    échec lève : l'appelant décide (le gel échoue, le courrier reste actif).
+    """
+    if db is None or storage.is_remote(db):
+        return None
+    heads = _block_verdict_heads(row)
+    if not heads:
+        return None
+    if is_human(row):
+        return None
+    sender = str(row.get("sender") or row.get("from") or "").strip()
+    if not sender or sender.startswith("human:") or sender == "ameesh":
+        return None
+    recipient = str(row.get("recipient") or row.get("to") or "").strip()
+    if not recipient or recipient.startswith("human:"):
+        return None
+    cfg = getattr(db, "cfg", None)
+    if recipient in getattr(cfg, "human_names", ()):
+        return None
+    patterns = [head + "%" for head in heads]
+    verdicts = db.query(
+        "SELECT id, work_item_id, sha, actor"
+        "  FROM work_item_milestones"
+        " WHERE kind = 'verdict' AND verdict = 'blocked' AND actor = %s"
+        "   AND lower(sha) LIKE ANY(%s::text[])"
+        " ORDER BY id DESC LIMIT 1",
+        (sender, patterns))
+    if not verdicts:
+        return None
+    verdict = verdicts[0]
+    try:
+        lot = int(verdict["work_item_id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    freeze = db.query(
+        "SELECT id, sha, actor"
+        "  FROM work_item_milestones"
+        " WHERE work_item_id = %s AND kind = 'frozen' AND id > %s"
+        "   AND lower(sha) <> lower(%s)"
+        " ORDER BY id ASC LIMIT 1",
+        (lot, int(verdict["id"]), verdict.get("sha") or ""))
+    if not freeze:
+        return None
+    freeze = freeze[0]
+    # #2442 : un blocage reporté sur la nouvelle tête reste la tête gelée ;
+    # son courrier n'est pas une information périmée.
+    carried = db.query(
+        "SELECT verdict, note FROM work_item_milestones"
+        " WHERE work_item_id = %s AND kind = 'verdict' AND actor = %s"
+        "   AND lower(sha) = lower(%s)"
+        " ORDER BY id DESC LIMIT 1",
+        (lot, sender, freeze.get("sha") or ""))
+    if carried and (carried[0].get("verdict") or "") == "blocked" \
+            and str(carried[0].get("note") or "").startswith(CARRIED_VERDICT):
+        return None
+    item = db.query("SELECT assignee FROM work_items WHERE id = %s", (lot,))
+    if not item:
+        return None
+    author = str(item[0].get("assignee") or "").strip()
+    freezer = str(freeze.get("actor") or "").strip()
+    if recipient not in (author, freezer):
+        return None
+    return {"freeze": int(freeze["id"]), "lot": lot,
+            "sha": str(verdict.get("sha") or ""), "verdict": int(verdict["id"])}
+
+
+def supersede_pending_verdict_mail(db: Db, item_id: int,
+                                   extra_recipients: Sequence[str] = ()) -> list[int]:
+    """#9886 : classe en information le courrier de verdict d'une tête remplacée.
+
+    Appelé après un gel (dans sa transaction) : les messages encore non
+    remis à l'auteur qui rapportent un verdict `blocked` sur une tête que ce
+    gel remplace reçoivent `info` et la marque `verdict_superseded_by_freeze`.
+    Ils restent lisibles et partent au tour suivant, sans réveil ; leur
+    en-tête dit « superseded by freeze #n ».
+
+    La lecture est bornée aux destinataires auteurs : l'assigné du lot et les
+    destinataires nommés par l'appelant (l'acteur du gel). Un courrier au
+    pilote ou à un relecteur garde son réveil. Rend les ids effectivement
+    marqués (une remise concurrente n'est jamais réécrite)."""
+    if storage.is_remote(db):
+        return []
+    item = db.query("SELECT assignee FROM work_items WHERE id = %s", (int(item_id),))
+    if not item:
+        return []
+    recipients = []
+    for name in [item[0].get("assignee"), *extra_recipients]:
+        name = str(name or "").strip()
+        if name and name not in recipients:
+            recipients.append(name)
+    if not recipients:
+        return []
+    rows = db.query(
+        "SELECT id, sender, recipient, body, payload, kind, work_item_id"
+        "  FROM agent_mailbox"
+        " WHERE recipient = ANY(%s::text[]) AND delivered_at IS NULL"
+        "   AND NOT (payload @> '{\"urgent\": true}'::jsonb)"
+        "   AND NOT (payload @> '{\"human\": true}'::jsonb)"
+        "   AND NOT (payload @> '{\"info\": true}'::jsonb)"
+        " ORDER BY id", (recipients,))
+    marked: list[int] = []
+    for row in rows:
+        found = superseded_block_verdict(db, row)
+        if not found:
+            continue
+        changed = db.query(
+            "UPDATE agent_mailbox"
+            "   SET payload = coalesce(payload, '{}'::jsonb) || %s::jsonb"
+            " WHERE id = %s AND delivered_at IS NULL"
+            "   AND NOT (payload @> '{\"info\": true}'::jsonb)"
+            " RETURNING id",
+            (json.dumps({"info": True,
+                         SUPERSEDED_BY_FREEZE: int(found["freeze"])}),
+             int(row["id"])))
+        if changed:
+            marked.append(int(row["id"]))
+    return marked
 
 
 def _nature(row: Any) -> str:
