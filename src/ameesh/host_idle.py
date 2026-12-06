@@ -147,7 +147,7 @@ def _turn_open(agent):
 
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             fresh_within=180, capacity='burst', cost_eur_h=None, holds=None,
-            runs_declared=None, cost=None, latest_ts=None):
+            runs_declared=None, cost=None, latest_ts=None, rest_after_s=None):
     """Pure projection. None inputs mean unreadable sources, never empty ones.
 
     `runs_declared` (#5905) is the `(interface, origin)` of `runs_interface`;
@@ -159,8 +159,13 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     `lots` may be the reduced open-lot projection of `work.activity` (#7327);
     `latest_ts` then carries the latest `updated_at` over every lot, closed
     ones included, so the quiet interval is bounded exactly as with the full
-    per-agent lists."""
+    per-agent lists.
+
+    `rest_after_s` (#8029): the shorter rest of `exhausted_rest`; it replaces
+    `idle_after_s` for the idle verdict only, scheduled wakes keep the
+    ordinary horizon. The footprint's `idle_after_s` is the threshold applied."""
     reading = reading or {}
+    rest_s = idle_after_s if rest_after_s is None else min(idle_after_s, rest_after_s)
     out = resources.footprint(reading)
     interface, origin = runs_declared or (None, None)
     ts = resources.finite_float(reading.get('sampled_ts'))
@@ -193,7 +198,7 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                cost_eur_h=cost.get('on', cost_eur_h),
                cost_off_eur_h=cost.get('off'), cost_parts=cost.get('parts'),
                cost_source=cost.get('source'), cost_problem=cost.get('problem'),
-               idle_after_s=idle_after_s, unknown=[])
+               idle_after_s=rest_s, unknown=[])
     unknown = out['unknown']
     if not fresh:
         unknown.append('host sample stale or unreadable')
@@ -293,9 +298,46 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
         unknown.append('quiet sample history unavailable')
         return out
     out['idle_since'] = max(quiet_since, since)
-    if now - out['idle_since'] >= idle_after_s:
+    if now - out['idle_since'] >= rest_s:
         out['state'] = 'idle'
     return out
+
+
+def exhausted_rest(cfg, db, members, startable):
+    """#8029: the canon's `veille.repos_epuise_s` when every project served by
+    `members` (the agents placed on one host) has an exhausted roadmap, else
+    None (the ordinary rest applies).
+
+    Canon §4: there is no exhausted roadmap while a lot waits. `startable` is
+    a callable returning the unassigned startable lots (None if unreadable);
+    one in a served project, or without a project, keeps the ordinary rest.
+    Any doubt (unreadable canon or lots, an agent with no declared project,
+    no agent at all) also keeps it: a shorter rest is earned, never assumed.
+    The guards of the idle verdict (turns, leases, mail, quiet samples) and
+    of the adapter's stop are unchanged."""
+    from . import file_decoupage, mechanics, projects as projects_mod
+    try:
+        rest = mechanics.configured(cfg).veille_repos_epuise_s
+    except Exception:  # noqa: BLE001 - unreadable canon: ordinary rest
+        return None
+    if rest is None or not members:
+        return None
+    served = set()
+    for agent in members:
+        names = projects_mod.agent_projects(agent)
+        if not names:
+            return None
+        served.update(names)
+    lots = startable()
+    if lots is None:
+        return None
+    for lot in lots:
+        project = projects_mod.lot_project(lot)
+        if project is None or project in served:
+            return None
+    if file_decoupage.exhausted_projects(db, sorted(served)) != served:
+        return None
+    return float(rest)
 
 
 def apply_release(footprint, control):
@@ -591,6 +633,20 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
             agents = None
         capacity, costs = capacities(canons, names, protected=protected,
                                      baseline_hosts=cfg.baseline_hosts)
+    startable_cache = []
+
+    def startable():
+        # #8029: one read per view, only for a host that may rest shorter.
+        if not startable_cache:
+            from . import host_release
+            try:
+                rows = storage.of(db).operations.open_lots_activity(None)
+                startable_cache.append(host_release.startable_unassigned_lots(
+                    db, rows, now=now, strict=True))
+            except Exception:  # noqa: BLE001 - doubt keeps the ordinary rest
+                startable_cache.append(None)
+        return startable_cache[0]
+
     out = {}
     for host, reading in readings.items():
         members = ([a for a in agents if a.get('host') == host]
@@ -623,10 +679,13 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                 history = storage.of(db).hosts.since(host, max(idle_s, history_s or 0) + fresh)
             except Exception:
                 history = None
+        rest_s = None
+        if host in candidates and capacity[host] == 'burst' and host_lots is not None:
+            rest_s = exhausted_rest(cfg, db, members, startable)
         out[host] = project(reading, history, members, host_lots, now=now,
                             idle_after_s=idle_s, fresh_within=fresh,
                             capacity=capacity[host], cost=costs.get(host), holds=holds,
-                            latest_ts=latest_ts,
+                            latest_ts=latest_ts, rest_after_s=rest_s,
                             runs_declared=runs_interface(cfg, canons, host))
         out[host]["baseline_guard"] = host in protected
         control = (controls or {}).get(host) if isinstance(controls, dict) else None

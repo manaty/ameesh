@@ -77,6 +77,14 @@ mécanique, ce que l'outillage exécute sans agent :
   jamais fermé par une fusion constatée, aucune branche n'est supposée.
   `production: none` (#7726) déclare explicitement un projet sans production ;
   compilé en chaîne vide, distincte de None (déclaration absente).
+- `veille.repos_epuise_s` (#8029, bloc optionnel, canon §4) : le repos
+  (secondes) au-delà duquel un hôte burst dont **tous** les projets servis
+  ont une feuille de route épuisée, sans lot démarrable, est rendu à
+  l'adaptateur VM, au lieu du repos ordinaire (`AMEESH_IDLE_AFTER_S`, 30 min).
+  Bloc absent : `None`, le repos ordinaire s'applique, jamais un seuil
+  supposé ; une valeur plus longue que le repos ordinaire ne l'allonge pas.
+  Comme #4619, la clé n'entre au canon qu'une fois ce lecteur déployé : un
+  lecteur antérieur refuse un bloc inconnu.
 - `accounts.pace_multipliers` et `accounts.underused_loss` (#3647, canon §11,
   décision owner #141793 a) : le multiplicateur de rythme de chaque compte de
   forfait, par harnais et nom de compte (absent : ×1), et la perte prévue au
@@ -147,7 +155,7 @@ _SHA = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
 _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "reviews",
                   "merge", "prevalidation", "backlog", "staging", "accounts",
                   "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours",
-                  "post_incident_bounds", "release")
+                  "post_incident_bounds", "release", "veille")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
@@ -182,6 +190,7 @@ _PACKET_TESTS_KEYS = ("unit_timeout_seconds", "parallel", "total_timeout_seconds
 _PACKET_TESTS_OPTIONAL = ("total_timeout_seconds", "contracts_timeout_seconds")
 #: #3256 A : clés du bloc optionnel `file` (déclencheur du lot de découpage)
 _FILE_KEYS = ("repos_part", "repos_s", "wake_mail_s")
+_VEILLE_KEYS = ("repos_epuise_s",)
 #: #5005 : routage temporaire des prises automatiques.
 _AUTO_TAKE_KEYS = ("excluded_families", "expire")
 #: #4448 : clés du bloc optionnel `session` (rotation par harnais) ; #6046 :
@@ -517,6 +526,9 @@ class Document:
     #: #6990 : délai minimal de reprise d'une famille en pause budget pour le
     #: repli de la porte ; 0 = aucun repli ouvert
     paused_family_min_hours: int = 0
+    #: #8029 : repos d'un hôte dont toutes les routes sont épuisées ; None =
+    #: bloc absent (repos ordinaire)
+    veille_repos_epuise_s: int | None = None
 
     # #7726: absent means production attestations cannot be issued.
     prod_go_max_hours: int | None = None
@@ -633,6 +645,9 @@ class Document:
             payload["post_incident_bounds"] = as_dict(self.post_incident_bounds)
         if self.auto_take is not None:
             payload["auto_take"] = self.auto_take.to_dict()
+        if self.veille_repos_epuise_s is not None:
+            # #8029 : absent, la clé n'existe pas (compilation identique)
+            payload["veille"] = {"repos_epuise_s": self.veille_repos_epuise_s}
         return payload
 
 
@@ -1385,6 +1400,12 @@ def _queue_fill(value, where: str) -> QueueFill:
                                   if wake is not None else None))
 
 
+def _veille(value, where: str) -> int:
+    """Le bloc `veille` (#8029, canon §4) : `repos_epuise_s` entier > 0, requis."""
+    data = _mapping(value, where, _VEILLE_KEYS)
+    return _positive_int(data.get("repos_epuise_s"), where + ".repos_epuise_s")
+
+
 def _auto_take(value, where: str, families: tuple[str, ...]) -> AutoTake:
     data = _mapping(value, where, _AUTO_TAKE_KEYS)
     excluded = data.get("excluded_families")
@@ -1506,6 +1527,8 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
                    if "auto_take" in parsed else None),
         session=(_session(parsed["session"], source + ".session", families)
                  if "session" in parsed else None),
+        veille_repos_epuise_s=(_veille(parsed["veille"], source + ".veille")
+                               if "veille" in parsed else None),
     )
 
 
