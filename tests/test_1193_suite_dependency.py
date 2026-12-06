@@ -165,13 +165,14 @@ class LockOrderTest(PgTestCase):
     def edges(self, item_id):
         return storage.of(self.db).work_dependencies.for_items([item_id])
 
-    def _wait_until_a_witness_waits(self, timeout=5.0) -> bool:
-        """Attend qu'une transaction du témoin soit en attente d'un verrou."""
+    def _wait_until_a_witness_waits(self, waiter, blocker, timeout=60.0) -> bool:
+        """Attend que T1 soit effectivement bloquée par T2, pas un autre test."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             rows = self.db.query(
                 "SELECT count(*)::int AS n FROM pg_stat_activity"
-                " WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()")
+                " WHERE pid = %s AND wait_event_type = 'Lock'"
+                " AND %s = ANY(pg_blocking_pids(pid))", (waiter, blocker))
             if int(rows[0]["n"]) > 0:
                 return True
             time.sleep(0.05)
@@ -184,37 +185,47 @@ class LockOrderTest(PgTestCase):
         attribués ; toute erreur d'une transaction (interblocage) est rendue
         dans le bilan et fait échouer le témoin."""
         done1, done2 = {}, {}
+        pids = {}
         entered, release = threading.Event(), threading.Event()
         real_pending = pg_work.WorkItems._pending
 
-        def run(call, done):
+        def run(call, done, name):
             conn = db_mod.connect(self.cfg)
             try:
+                pids[name] = conn.query("SELECT pg_backend_pid() AS pid")[0]["pid"]
                 done["item"] = call(conn)
             except Exception as exc:  # noqa: BLE001 — le témoin doit voir l'interblocage
                 done["error"] = "%s: %s" % (type(exc).__name__, exc)
             finally:
                 conn.close()
 
-        thread2 = threading.Thread(target=run, args=(assign_call, done2), daemon=True)
-        thread1 = threading.Thread(target=run, args=(add_call, done1), daemon=True)
+        thread2 = threading.Thread(target=run, args=(assign_call, done2, "t2"), daemon=True)
+        thread1 = threading.Thread(target=run, args=(add_call, done1, "t1"), daemon=True)
 
         def gated_pending(self_, assignee, item_id):
             if threading.current_thread() is thread2:
                 entered.set()
-                if not release.wait(10):
+                if not release.wait(180):
                     raise AssertionError("T2 n'a pas été lâchée")
             return real_pending(self_, assignee, item_id)
 
         with mock.patch.object(pg_work.WorkItems, "_pending", gated_pending):
             thread2.start()
-            self.assertTrue(entered.wait(10), "T2 n'a pas pris le verrou de sa ligne")
-            thread1.start()
-            self.assertTrue(self._wait_until_a_witness_waits(),
-                            "T1 n'a pas atteint son verrou")
-            release.set()
-            thread1.join(20)
-            thread2.join(20)
+            try:
+                self.assertTrue(entered.wait(60), "T2 n'a pas pris le verrou de sa ligne")
+                thread1.start()
+                # T1 publie son PID avant de tenter le verrou.
+                deadline = time.monotonic() + 60
+                while "t1" not in pids and thread1.is_alive() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("t1", pids, done1)
+                self.assertTrue(self._wait_until_a_witness_waits(pids["t1"], pids["t2"]),
+                                "T1 n'a pas attendu le verrou de T2")
+            finally:
+                release.set()
+                if thread1.ident is not None:
+                    thread1.join(60)
+                thread2.join(60)
         self.assertFalse(thread1.is_alive(), "T1 encore bloquée")
         self.assertFalse(thread2.is_alive(), "T2 encore bloquée")
         self.assertNotIn("error", done1, done1)
