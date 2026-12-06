@@ -438,7 +438,8 @@ class RetourFinitParLeControleTest(unittest.TestCase):
         # dernier geste, après le redémarrage et la pose.
         self.assertTrue(corps.rstrip().endswith('controler_agents'), corps[-200:])
         self.assertLess(corps.index('redemarrer_agents'), corps.index('controler_agents'))
-        self.assertRegex(texte, r'\n    verifier\|controler\) controler_agents ;;\n')
+        # #9909 : hors fenêtre non additive, `verifier` reste controler_agents.
+        self.assertIn('      else controler_agents; fi ;;\n    controler) controler_agents ;;\n', texte)
 
 
 

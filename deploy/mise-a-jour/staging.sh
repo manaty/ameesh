@@ -103,6 +103,10 @@
 # src/ameesh/migrations/rollback/0518_generic_delivery_state.sql), puis retour
 # de code de l'hote. L'attestation d'une sequence saine porte la mention
 # « retour automatique desactive ». Sans l'option, rien ne change.
+# #9909 : l'option declare aussi la fenetre au preflight des VM d'agents :
+# executeurs arretes expres, l'ancien code ne lisant plus la base migree,
+# `vm.sh agents verifier` prouve leur arret (systemd) au lieu de leur vie ;
+# le `controler` d'apres installation reste complet.
 #
 # --lots / --rapporteurs (ou LOTS_VERIF / RAPPORTEURS_VERIF) : les lots livres
 # par ce deploiement et les agents a reveiller quand il est reellement actif.
@@ -709,7 +713,10 @@ exec_hote() {  # nom action [args…]
         redemarrer|retour) poste_transitoire "$@" ;;
         *) "$POSTE_SH" "$@" ;;
       esac ;;
-    agents) env BASCULE_ENV="${FICHIER_HOTE[$nom]}" STAGING_PROGRES="$SUIVI_PROGRES" "$VM_SH" agents "$@" ;;
+    # #9909 : --sans-retour declare la fenetre non additive ; `agents verifier`
+    # y prouve l'arret des executeurs au lieu de leur vie (sans base).
+    agents) env BASCULE_ENV="${FICHIER_HOTE[$nom]}" STAGING_PROGRES="$SUIVI_PROGRES" \
+      FENETRE_NON_ADDITIVE="$SANS_RETOUR" "$VM_SH" agents "$@" ;;
     serveur) env BASCULE_ENV="${FICHIER_HOTE[$nom]}" STAGING_PROGRES="$SUIVI_PROGRES" "$VM_SH" "$@" ;;
   esac
 }

@@ -669,6 +669,11 @@ policy:
     max_cgroup_memory_used: 80%
     max_cgroup_throttled: 20%
     min_disk_free: 2GiB
+    # #9914 : le volume est la racine du nœud, partagée avec les images des
+    # pods ; déclarer le GC d'images du kubelet (paire, cible < seuil haut)
+    # pour que la projection disque ne l'ignore pas.
+    image_gc_high: 85%
+    image_gc_target: 80%
   workspaces:
     root: "~/work"                # ~ = home du tenant
 ```

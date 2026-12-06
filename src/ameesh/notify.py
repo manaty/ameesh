@@ -2022,7 +2022,10 @@ def empty_state() -> dict:
             "pause_notices": {},
             #: #8431 : hôtes dont l'avis de pose n'a pas trouvé de pilote, déjà
             #: journalisés pour l'épisode (hôte → instant du journal).
-            "pause_notices_unrouted": {}}
+            "pause_notices_unrouted": {},
+            #: #9914 : épisodes de niveau disque tenus au-delà de l'historique
+            #: de tendance (hôte → {volume : {used, free}}).
+            "disk_episodes": {}}
 
 
 #: #3576 : le document d'envoi et son bail d'exécution sont partagés en base
@@ -3157,6 +3160,9 @@ class Notifier:
             gate_cache = self.state.get("gates")
             if not isinstance(gate_cache, dict):
                 gate_cache = self.state["gates"] = {}
+            disk_episodes = self.state.get("disk_episodes")
+            if not isinstance(disk_episodes, dict):
+                disk_episodes = self.state["disk_episodes"] = {}
             from . import canon as canon_mod
             with canon_mod.configured_cache():
                 # #4579 : la passe de livraison, sous bail, date seule les
@@ -3164,6 +3170,7 @@ class Notifier:
                 current = exploitation.alerts(
                     self.cfg, db, now=now, local_pool=False,
                     unreadable=unreadable, gate_cache=gate_cache,
+                    disk_episodes=disk_episodes,
                     record_footprint=not self.dry_run, refresh_gates=True, **thresholds)
         # #3913 B1 : la lecture/le calcul a pu durer plus que le bail. Avant
         # la première écriture (les accusés) et la première poussée, on
@@ -3395,11 +3402,15 @@ class Notifier:
             gate_cache = self.state.get("gates")
             if not isinstance(gate_cache, dict):
                 gate_cache = self.state["gates"] = {}
+            disk_episodes = self.state.get("disk_episodes")
+            if not isinstance(disk_episodes, dict):
+                disk_episodes = self.state["disk_episodes"] = {}
             from . import canon as canon_mod
             with canon_mod.configured_cache():
                 current = exploitation.alerts(
                     self.cfg, db, now=now, local_pool=False,
-                    gate_cache=gate_cache, **thresholds)
+                    gate_cache=gate_cache, disk_episodes=disk_episodes,
+                    **thresholds)
             if self.handoff:
                 self._budget_handoff(db, now)
             if self.take:

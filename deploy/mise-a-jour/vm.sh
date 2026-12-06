@@ -2162,18 +2162,27 @@ releve_agents() {  # identité et pièces du bon hôte, avant tout geste
 }
 # Versions de migration du commit $1 (clone de la VM) absentes de la base
 # commune du mesh : même garde que le mode serveur.
+# #9909 : après une migration non additive, le code installé refuse toute
+# connexion d'écrivain à la base migrée (« writes refused … unknown to this
+# code »). Cette lecture de schema_migrations est un diagnostic : elle ouvre
+# la connexion sans admission d'écrivain (`writer=False`, connu de tout code
+# depuis #4975), donc l'ancien code la sert comme le code cible. Une lecture en
+# échec arrête l'installation : elle ne se lit jamais comme « tout absent ».
 migrations_absentes_agents() {
   local connues faites
   connues=$({ utilisateur_agents bash -c "git -C /home/ameesh/.local/share/ameesh/src ls-tree --name-only '$1' src/ameesh/migrations/" || true; } \
     | sed -nE 's#.*/0*([0-9]+)_[^/]*\.sql$#\1#p' | sort -n)
   [ -n "$connues" ] || { echo "aucune migration lue dans $1" >&2; exit 1; }
-  faites=$({ python_agents -c 'from ameesh import config,db
-conn = db.connect(config.load())
+  faites=$(python_agents -c 'from ameesh import config,db
+conn = db.connect(config.load(), writer=False)
 try:
     for row in conn.query("SELECT version FROM schema_migrations"):
         print(row["version"])
 finally:
-    conn.close()' || true; } | sort -n)
+    conn.close()') \
+    || { echo "schema_migrations illisible sur la base du mesh depuis $HOTE_AGENTS : migrations non prouvées" >&2; exit 1; }
+  faites=$(sort -n <<<"$faites")
+  [ -n "$faites" ] || { echo "schema_migrations vide sur la base du mesh : migrations non prouvées" >&2; exit 1; }
   comm -23 <(sort <<<"$connues") <(sort <<<"$faites") | sort -n
 }
 exiger_migrations_agents() {
@@ -2203,6 +2212,51 @@ preuve_venv_agents() {  # persona → 0 si le MainPID vivant exécute le venv in
   # vérifier /proc/PID/exe. Le transport agents est déjà administratif.
   ENTREE_STDIN=1 ssh_agents "python3 - '$pid' '$VENV_AGENTS' '$u'" \
     < "$ICI/venv-processus.py"
+}
+
+# #9909 : préflight d'une fenêtre non additive déclarée (staging.sh
+# --sans-retour pose FENETRE_NON_ADDITIVE=1). Les exécuteurs y sont arrêtés
+# exprès (runbook, étape 2) et le code installé ne peut plus lire la base
+# migrée : la preuve de vie (bail, doctor, minuteries) est impossible et
+# remplacée par la preuve d'arrêt, lue par systemd seul, sans base ni CLI.
+# Une unité d'exécuteur encore active (ou en transition) ou une lecture
+# systemd non concluante fait échouer le préflight : un exécuteur vivant
+# pendant la fenêtre contredit le runbook. Le `controler` d'après
+# installation reste complet (code cible).
+verifier_fenetre_agents() {
+  local sortie actives u p etat pid echec=0
+  etape "fenêtre non additive : preuve d'arrêt des exécuteurs de $HOTE_AGENTS (sans base)"
+  releve_agents || { echo "relevé du code impossible" >&2; echec=1; }
+  sortie=$(utilisateur_agents systemctl --user list-units 'ameesh-runner-agent@*.service' \
+    --all --plain --no-legend) \
+    || { echo "unités ameesh-runner-agent@ illisibles sur $HOTE_AGENTS : arrêt non prouvé" >&2; return 1; }
+  actives=$(utilisateur_agents systemctl --user list-units 'ameesh-runner-agent@*.service' \
+    --state=active,activating,deactivating,reloading --plain --no-legend) \
+    || { echo "unités actives ameesh-runner-agent@ illisibles sur $HOTE_AGENTS : arrêt non prouvé" >&2; return 1; }
+  if [ -n "$actives" ]; then
+    echo "fenêtre non additive : exécuteur(s) encore vivant(s) sur $HOTE_AGENTS — les arrêter d'abord (runbook) :" >&2
+    printf '%s\n' "$actives" >&2
+    return 1
+  fi
+  while read -r u _; do
+    [ -n "$u" ] || continue
+    p=${u#ameesh-runner-agent@}; p=${p%.service}
+    if [ "$(unite_agents "$p")" != "$u" ] \
+        || ! [[ $p =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+      echo "unité $u : nom invalide, ignorée" >&2; continue
+    fi
+    etat=$(unite_systemctl "$u" show -p ActiveState --value) || etat=
+    pid=$(unite_systemctl "$u" show -p MainPID --value) || pid=
+    case "$etat:$pid" in
+      inactive:0) echo "$u : arrêté (inactive, MainPID=0)" ;;
+      failed:0)
+        if cgroup_vide "$u"; then echo "$u : arrêté (failed, aucun processus restant)"
+        else echo "$u : failed avec processus restant ou cgroup illisible — arrêt non prouvé" >&2; echec=1; fi ;;
+      *) echo "$u : arrêt non prouvé (ActiveState=${etat:-?}, MainPID=${pid:-?})" >&2; echec=1 ;;
+    esac
+  done <<<"$sortie"
+  [ "$echec" = 0 ] || { echo "préflight de fenêtre en échec sur $HOTE_AGENTS" >&2; return 1; }
+  echo "préflight de fenêtre vert : aucun exécuteur vivant sur $HOTE_AGENTS ; la preuve de vie est due au « controler » d'après installation"
 }
 
 controler_agents() {
@@ -2861,7 +2915,10 @@ retour() {
 if [ "$MODE" = agents ]; then
   case "$ACTION" in
     redemarrer) redemarrer_agents ;;
-    verifier|controler) controler_agents ;;
+    verifier)
+      if [ "${FENETRE_NON_ADDITIVE:-0}" = 1 ]; then verifier_fenetre_agents
+      else controler_agents; fi ;;
+    controler) controler_agents ;;
     installer) installer_agents "${2:-HEAD}" ;;
     timers) timers_agents ;;
     canon-executant) canon_executant_agents ;;

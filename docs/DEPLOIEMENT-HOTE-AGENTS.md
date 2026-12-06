@@ -653,6 +653,32 @@ vérifier (doctor, courrier). Une séquence saine menée ainsi passe
 `--sans-retour` à `actif.py` : l’attestation, sa copie partagée et le courrier
 portent « retour automatique désactivé ». Sans l’option, rien ne change.
 
+**Fenêtre non additive : ordre des gestes (#9909).** Après la migration, le
+code déjà installé refuse toute connexion d’écrivain à la base migrée
+(« writes refused: … non-additive migration(s) unknown to this code »). Ordre,
+exécuteurs arrêtés de bout en bout :
+
+1. arrêter les exécuteurs de chaque VM d’agents (unités
+   `ameesh-runner-agent@`), sauvegarde, puis migrer depuis l’instantané du SHA
+   visé, et rejouer les contrats (paragraphe suivant, #9903) ;
+2. mettre le venv de l’exécutant staging (`ameesh-staging`) sur le SHA visé
+   (`staging_executor.refresh_venv`) : `staging.sh` lit la base avec ce venv
+   (doctor, santé, attestation) ;
+3. `staging.sh --sans-retour[=ROLLBACK] <SHA>`. L’option déclare la fenêtre :
+   `vm.sh agents verifier` prouve l’**arrêt** des exécuteurs par systemd
+   (`inactive`, ou `failed` sans processus restant, `MainPID=0`), sans base ni
+   CLI ; une unité encore active ou en transition, ou une lecture systemd
+   en échec, fait échouer le préflight (rien n’est modifié). `vm.sh agents installer` lit `schema_migrations` sans
+   admission d’écrivain (`writer=False`), donc l’ancien code installé ne fait
+   plus conclure à des migrations « absentes » ; une lecture en échec arrête
+   l’installation. `redemarrer` puis `controler` tournent ensuite sur le code
+   visé, preuve de vie complète ;
+4. `manaty-mesh-1` (serveur sans root) est reportable (`--absent`) et rattrapé
+   à son retour, jamais en dessous du SHA attesté ; `pc-smichea` éteint, de
+   même.
+
+Plus besoin d’installer le code visé sur les VM à la main avant `staging.sh`.
+
 **Migration ou rollback appliqué à la main : rejeu des contrats obligatoire
 (#9903).** Une migration non additive posée par le bureau dans sa fenêtre, ou
 un rollback SQL de la marche manuelle, passe hors de `staging.sh` et de

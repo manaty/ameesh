@@ -141,13 +141,13 @@ class PassageRecheckTest(unittest.TestCase):
         passage = train_runner.Passage.__new__(train_runner.Passage)
         passage.policy = train.Policy(enabled=True)
         runtime = mock.Mock()
-        runtime.policy.schedule.next_packet.return_value = 10_000
         passage.runtime = mock.Mock(return_value=runtime)
         passage._step = mock.Mock(return_value={"result": "refused", "recheck": True})
         _, deadline = passage.scheduled_step(object(), 100)
         self.assertEqual(deadline, 100 + train_runner.PASSAGE_RETRY_S)
         passage._step.return_value = {"result": "refused"}
-        self.assertEqual(passage.scheduled_step(object(), 100)[1], 10_000)
+        self.assertEqual(passage.scheduled_step(object(), 100)[1],
+                         100 + train_runner.IDLE_RECHECK_S)
 
 
 if __name__ == "__main__":
