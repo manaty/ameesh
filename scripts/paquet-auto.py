@@ -94,6 +94,37 @@ de la liste prête n'est pas admis : il est écrit aux écartés avec le motif
 « coupure suivante : … ». Après un rouge, le paquet ne grossit donc plus à
 chaque recomposition, et aucune tête neuve n'entre sans ci de paquet.
 
+#9889 : un lot **P1** devenu prêt depuis le début de la composition, et
+**avant le départ de sa ci-full**, est la seule exception. À la recomposition,
+il est admis avec les membres si sa source fusionne proprement sur la base ; il
+entre alors dans la même passe de contrats et de tests ciblés, et un rouge le
+retire par le chemin ordinaire. La date des jalons du lot (`ready_ts`) est
+comparée à la **borne prouvée du départ** de la ci-full du paquet conservé :
+la date de **création** du run de sa tête (un run ne démarre jamais avant
+d'exister ; le premier relevé qui le voit en cours est postérieur au départ et
+ne date donc rien — revue cx2). Un P1 validé après cette création n'appartient
+pas au paquet rouge et reste à la coupure suivante, comme un P1 sans relevé
+lisible ; aucun run de la tête (cible déplacée avant le premier départ) laisse
+la fenêtre ouverte. `prior_discarded` (la table `## Écartés` du manifeste
+conservé) est l'instantané du début : un P1 qui y figure était déjà considéré
+et reste à la coupure suivante, comme les P2/P3. Le manifeste nomme les P1
+admis et garde `KEEP_READY_REASON` pour les autres.
+
+#9889 (revues cx2) : ce départ se lit **à la forge**, au moment de la
+composition (`gh api .../actions/runs?head_sha=…`, frais et complet, repli du
+gh 2.45 sans `--slurp`), jamais dans la collecte asynchrone d'`ameesh ci
+status` : un run démarré mais pas encore collecté y est invisible, et la
+fenêtre resterait ouverte à tort. La borne est la plus tôt des
+`run_started_at` des exécutions **de la ci-full** : le run de `tests.yml` dont
+le run-name porte `ci-full-<tête>` (#1343), ou une exécution dispatchée
+corrélée à sa demande par `id > seen` (`ci.py::_dispatch_request_runs`). Un run
+de PR étranger, un autre workflow ou un `push` du même commit ne datent pas ce
+départ. Un run encore en file n'a pas de départ : la fenêtre reste ouverte
+jusqu'à l'instant du relevé, ce qui admet un P1 validé pendant l'attente en
+file (le contrat le prévoit) mais pas après ce relevé, le run pouvant démarrer
+ensuite. Un run relancé est borné par sa date de création, plus sûre que le
+départ de l'essai courant.
+
 #6566 : une tête composée n'est poussée que si le gel de chacune de ses unités
 est encore celui de la liste calculée. Juste avant la poussée, la liste est
 relue depuis un worktree à la base exacte (le code de la cible, jamais l'arbre
@@ -430,6 +461,31 @@ CARRIED_ELSEWHERE_REASON = "déjà porté par un autre paquet ouvert"
 KEEP_READY_REASON = "coupure suivante : recomposition"
 KEEP_REFROZEN_REASON = "coupure suivante : tête regelée"
 KEEP_NOT_READY_REASON = "coupure suivante : membre non prêt"
+#: #9889 : à une recomposition, un lot P1 devenu prêt **depuis le début de la
+#: composition et avant le départ de sa ci-full** est admis avec les membres
+#: (même passe de contrats et de tests ciblés) s'il fusionne proprement sur la
+#: base. Les P2/P3, les P1 déjà considérés et les P1 validés plus tard gardent
+#: `KEEP_READY_REASON` : coupure suivante.
+KEEP_ADMIT_PRIORITY = 1
+#: #9889 : taille de page du relevé forgeron des exécutions de la tête
+#: conservée ; `--paginate` lit les pages suivantes et `total_count` prouve que
+#: la liste est complète. Un relevé incomplet ne prouve aucun départ.
+KEEP_CI_RUNS_PER_PAGE = 100
+#: #9889 : run-name de `tests.yml` (#1343, même motif que `ci.py::pr_run`) :
+#: `[PR #N ci-full-<sha> base <sha>]`. Il lie l'exécution à la demande
+#: `ci-full-<sha>` ; une étiquette étrangère, un run de PR ordinaire ou un
+#: autre workflow ne portent pas ce libellé et ne datent pas le départ.
+KEEP_CI_RUN_NAME_RE = re.compile(
+    r"\[PR #(?P<number>\d+) (?P<label>ci-(?:lot|full)-(?P<sha>[0-9a-f]{40})) "
+    r"base (?P<base>[0-9a-f]{40})\]")
+#: #9889 : une ci-full dispatchée (`workflow_dispatch`) n'a pas ce libellé :
+#: elle se corrèle à sa demande par `seen` (le plus grand identifiant
+#: d'exécution connu avant la pose, écrit par `ameesh ci run`).
+KEEP_CI_LABEL_EVENT = "pull_request"
+KEEP_CI_DISPATCH_EVENT = "workflow_dispatch"
+#: #9889 : statuts GitHub d'une exécution qui n'a pas encore démarré (pas de
+#: `run_started_at`) : elle ne ferme pas la fenêtre d'admission.
+KEEP_CI_NOT_STARTED = ("queued", "requested", "waiting", "pending")
 #: #6567 : un moteur de conteneurs inutilisable dans l'environnement du test.
 #: Ces signes le prouvent seuls : le message du shim du ménage
 #: (`menage/bin/docker` sans `AMEESH_REAL_DOCKER`), l'exécutable introuvable,
@@ -885,6 +941,17 @@ class Candidate:
     #: #3916 : la ref de la remise (`refs/ameesh/resolutions/<lot>/…`) quand
     #: la source en est une ; elle n'est sur aucune branche, on la fetch.
     remise_ref: str = ""
+    #: #9889 : priorité du lot (1 = P1) et état de cycle de vie, lus dans la
+    #: liste calculée. Un lot P1 devenu prêt pendant la composition se reprend
+    #: à la recomposition ; les P2/P3 restent à la coupure suivante.
+    priority: int | None = None
+    state: str = ""
+    #: #9889 : instant où le lot est devenu prêt selon ses jalons (gel effectif
+    #: et dernier avis applicable, le plus récent des deux). Comparé au départ
+    #: réel de la ci-full du paquet conservé (lu à la forge), il distingue un
+    #: P1 validé pendant la composition d'un P1 validé après ce départ. 0 :
+    #: aucun jalon daté, donc aucune preuve — le lot n'est pas admis.
+    ready_ts: float = 0.0
 
 
 @dataclass
@@ -930,6 +997,9 @@ class Composition:
     selection: str = ""
     #: #8395 : le pliage du contrat, quand ce paquet porte des fragments
     contract: ContractFold | None = None
+    #: #9889 : les P1 admis à une recomposition, effectivement composés. Le
+    #: manifeste les nomme avec la raison de leur admission.
+    admitted: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -1827,20 +1897,308 @@ def composition_text(repo: Path, head: str, name: str, *,
     return text
 
 
-def composition_specs(repo: Path, reference: str, name: str, *,
-                      target: str | None = None, carrier: int = 0) -> list[tuple[list[int], str]]:
-    """#4581 : la table `## Composition` du manifeste gelé à `reference`."""
+def composition_manifest(repo: Path, reference: str, name: str, *,
+                         target: str | None = None, carrier: int = 0) -> str:
+    """#4581/#9889 : le manifeste gelé à `reference`, relu pour la recomposition."""
     sha = rev(repo, reference)
     if sha is None:
         raise InputError("--keep-composition : référence %r introuvable" % reference)
     rel = manifest_rel(name)
     try:
-        return parse_composition_table(composition_text(
-            repo, sha, name, target=target, carrier=carrier))
+        return composition_text(repo, sha, name, target=target, carrier=carrier)
     except InputError as error:
         raise InputError(
             "--keep-composition : %s illisible sur %s : %s"
             % (rel, sha[:12], error)) from error
+
+
+#: #9889 : une ligne de la table `## Écartés` (le lot sujet est en tête).
+DISCARDED_ROW_RE = re.compile(r"^\|\s*#(\d+)\s*\|")
+#: #9889 : mêmes titres que `paquet-inclusion.py` pour la table des écartés.
+DISCARDED_HEADING_RE = re.compile(
+    r"écart|ecart|retrait|retir|revert|report|exclu|différ", re.IGNORECASE)
+
+
+def _ci_ts(value: object) -> float | None:
+    """#9889 : un horodatage ISO 8601 de la forge en epoch, None si illisible."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class KeptCI:
+    """#9889 : ce que le relevé **forgeron** prouve du départ de la ci-full.
+
+    `readable` : l'API a rendu une liste complète et la demande a été
+    identifiée ; sinon aucune preuve, aucun P1 n'est admis. `departed_ts` : la
+    plus tôt des dates `run_started_at` des exécutions **de la ci-full** de la
+    tête conservée — le run de `tests.yml` dont le run-name porte
+    `ci-full-<sha>` (#1343), ou une exécution dispatchée corrélée à sa demande
+    par `id > seen` — 0 si aucune n'a démarré. Un run de PR étranger, un autre
+    workflow ou un push du même commit ne datent pas ce départ. C'est le départ
+    réel du contrat, pas la création du run : un P1 validé pendant l'attente en
+    file est admis. `checked_ts` : l'instant local d'avant la requête ; un run
+    encore en file au relevé n'a pas pu démarrer avant lui, donc un P1 prêt au
+    plus tard à cet instant est antérieur au départ, tandis qu'un P1 plus
+    tardif n'a aucune preuve. Un run relancé (`run_attempt > 1`) est borné par
+    sa création, plus sûre que le départ de l'essai courant.
+    """
+
+    readable: bool = False
+    departed_ts: float = 0.0
+    checked_ts: float = 0.0
+    why: str = ""
+
+
+def _json_pages(text: str) -> list | None:
+    """#9889 : pages concaténées d'un `gh api --paginate` sans `--slurp`."""
+    decoder = json.JSONDecoder()
+    pages: list = []
+    at = 0
+    while True:
+        while at < len(text) and text[at].isspace():
+            at += 1
+        if at >= len(text):
+            return pages
+        try:
+            page, at = decoder.raw_decode(text, at)
+        except ValueError:
+            return None
+        pages.append(page)
+
+
+def _gh_api_pages(worktree: Path, endpoint: str) -> tuple[list | None, str]:
+    """#9889 : les pages d'un `gh api --paginate`, avec le repli du gh 2.45.
+
+    `--slurp` rend une liste de pages (gh récent). Le gh des hôtes du mesh
+    (2.45) répond « unknown flag: --slurp » (#2285/#2295, même repli que
+    `fire._api_pages` et `train_ci`) : la lecture est rejouée sans lui et les
+    pages concaténées sont décodées une à une. Rend `(pages, why)` ; `pages`
+    est None si la lecture ne prouve rien.
+    """
+    try:
+        proc = _gh(worktree, "api", "--paginate", "--slurp", endpoint,
+                   timeout=GIT_TIMEOUT)
+    except PaquetAutoError:
+        return None, "relevé forgeron illisible"
+    if proc.returncode == 0:
+        try:
+            pages = json.loads(_decode(proc.stdout) or "[]")
+        except ValueError:
+            return None, "relevé forgeron illisible"
+        if not isinstance(pages, list):
+            return None, "relevé forgeron illisible"
+        return pages, ""
+    detail = _output(proc)
+    if "unknown flag: --slurp" not in detail.casefold():
+        return None, "relevé forgeron en échec : %s" % _tail(detail)
+    try:
+        proc = _gh(worktree, "api", "--paginate", endpoint, timeout=GIT_TIMEOUT)
+    except PaquetAutoError:
+        return None, "relevé forgeron illisible"
+    if proc.returncode != 0:
+        return None, "relevé forgeron en échec : %s" % _tail(_output(proc))
+    pages = _json_pages(_decode(proc.stdout))
+    if pages is None:
+        return None, "relevé forgeron illisible"
+    return pages, ""
+
+
+def _ci_full_request_mark(worktree: Path, carrier: int, head: str) -> dict | None:
+    """#9889 : la première demande `ci-full-<head>` appliquée, lue au journal.
+
+    Rend la marque `applied` (mode full, tête `head`) la plus ancienne avec son
+    `seen` : le plus grand identifiant d'exécution connu avant la pose. Pour un
+    dépôt dispatché, dont le run-name ne porte pas l'étiquette, c'est la seule
+    corrélation avec l'exécution produite (`id > seen`, comme
+    `ci.py::_dispatch_request_runs`) ; None si elle est absente, illisible ou
+    sans `seen`. Lecture dans le Python du projet : la base n'est pas
+    accessible au processus parent.
+    """
+    code = """
+import json, sys
+from ameesh import ci, config, db
+conn = None
+try:
+    conn = db.connect(config.load())
+    if conn is None:
+        raise RuntimeError("base absente")
+    marks = [m for m in ci.request_events(conn, int(sys.argv[1]))
+             if m["state"] == "applied" and m["mode"] == "full"
+             and m["sha"] == sys.argv[2] and m["seen"] is not None]
+    print(json.dumps(marks[0] if marks else None))
+finally:
+    if conn is not None:
+        conn.close()
+"""
+    try:
+        proc = run_command([project_python(worktree), "-c", code,
+                            str(carrier), head],
+                           cwd=worktree, env=python_env(worktree),
+                           timeout=EPOCH_CHECK_TIMEOUT)
+    except PaquetAutoError:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(_decode(proc.stdout) or "null")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
+    """#9889 : le départ réel de la ci-full de la tête conservée, lu à la forge.
+
+    `ameesh ci status` lit `st.ci.for_lot`, alimenté par une collecte
+    asynchrone : un run démarré mais pas encore collecté y est invisible, et
+    une absence locale ne prouve rien (revue cx2). On interroge donc l'API
+    GitHub à la composition (`--paginate`, repli du gh 2.45, `total_count`
+    vérifié) : la liste est fraîche et complète. Une exécution ne date le
+    départ que si elle porte **la demande ci-full** : run de `pull_request`
+    dont le run-name nomme `ci-full-<tête>` (#1343) — une étiquette étrangère,
+    un run de PR ordinaire ou un autre workflow ne comptent pas —, ou
+    `workflow_dispatch` corrélé à la marque `applied` de la demande par
+    `id > seen`. Le départ est `run_started_at` ; une exécution encore en file
+    n'en a pas et ne ferme pas la fenêtre, que `checked_ts` borne alors à
+    l'instant du relevé. Un run sans départ alors qu'il n'est plus en file, un
+    run relancé sans création, un run dispatché sans marque corrélable, un
+    relevé illisible ou incomplet : aucune preuve, `readable` est faux et
+    aucun P1 n'est admis.
+    """
+    if carrier <= 0 or not head:
+        return KeptCI(False, 0.0, 0.0, "porteur ou tête absents")
+    head = head.strip().lower()
+    endpoint = ("repos/{owner}/{repo}/actions/runs?head_sha=%s&per_page=%d"
+                % (head, KEEP_CI_RUNS_PER_PAGE))
+    # L'instant d'avant la requête : tout run encore en file au relevé n'a pas
+    # pu démarrer avant lui, et un P1 prêt avant cet instant le précède.
+    checked_ts = time.time()
+    pages, why = _gh_api_pages(worktree, endpoint)
+    if pages is None:
+        return KeptCI(False, 0.0, 0.0, why)
+    if not pages:
+        return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
+    runs: list[dict] = []
+    totals: list[int] = []
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(
+                page.get("workflow_runs"), list):
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
+        try:
+            totals.append(int(page.get("total_count")))
+        except (TypeError, ValueError):
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron sans total")
+        runs.extend(page["workflow_runs"])
+    if max(totals) != len(runs):
+        # Une page perdue ou une liste tronquée ne prouve aucun départ.
+        return KeptCI(False, 0.0, 0.0, "relevé forgeron incomplet")
+    events: list[tuple[dict, str]] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
+        if str(run.get("head_sha") or "").strip().lower() != head:
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron d'une autre tête")
+        event = str(run.get("event") or "").strip().lower()
+        if not event:
+            return KeptCI(False, 0.0, 0.0, "run sans événement")
+        events.append((run, event))
+    # Une exécution dispatchée n'a pas de run-name d'étiquette : sa demande se
+    # lit au journal (`seen`). Sans marque, aucune corrélation : pas de preuve.
+    mark = None
+    if any(event == KEEP_CI_DISPATCH_EVENT for _run, event in events):
+        mark = _ci_full_request_mark(worktree, carrier, head)
+        if mark is None:
+            return KeptCI(
+                False, 0.0, 0.0,
+                "exécution dispatchée sans marque de demande ci-full corrélable")
+    starts: list[float] = []
+    for run, event in events:
+        if event == KEEP_CI_LABEL_EVENT:
+            match = KEEP_CI_RUN_NAME_RE.search(
+                str(run.get("display_title") or ""))
+            if (not match or match.group("sha") != head
+                    or not match.group("label").startswith("ci-full-")):
+                # Étiquette étrangère, run de PR ordinaire ou autre workflow :
+                # ce n'est pas la ci-full, il ne date pas son départ.
+                continue
+        elif event == KEEP_CI_DISPATCH_EVENT:
+            try:
+                run_id = int(run.get("id"))
+            except (TypeError, ValueError):
+                return KeptCI(False, 0.0, 0.0, "run dispatché sans identifiant")
+            if run_id <= int(mark.get("seen") or 0):
+                # Né avant la demande : dispatch étranger, pas cette ci-full.
+                continue
+        else:
+            # Un push du même commit est le workflow de paquet, pas la ci-full.
+            continue
+        try:
+            attempt = int(run.get("run_attempt") or 1)
+        except (TypeError, ValueError):
+            return KeptCI(False, 0.0, 0.0, "run sans numéro d'essai")
+        created = _ci_ts(run.get("created_at"))
+        if attempt > 1:
+            # `run_started_at` date l'essai courant : un premier essai a pu
+            # partir dès la création, seule borne sûre pour un rerun.
+            if created is None:
+                return KeptCI(False, 0.0, 0.0, "run relancé sans création")
+            starts.append(created)
+            continue
+        started = _ci_ts(run.get("run_started_at"))
+        if started is not None:
+            starts.append(started)
+            continue
+        if str(run.get("status") or "").strip().lower() in KEEP_CI_NOT_STARTED:
+            continue
+        return KeptCI(False, 0.0, 0.0, "run sans date de démarrage")
+    return KeptCI(True, min(starts) if starts else 0.0, checked_ts)
+
+
+def parse_discarded_lots(text: str) -> set[int]:
+    """#9889 : les lots déjà écartés au manifeste de la composition conservée.
+
+    Un lot qui y figure était déjà prêt (ou en erreur, ou exclu) quand la
+    composition a été décidée : il a été considéré et n'est pas un P1 « devenu
+    prêt depuis ». Un P1 qui n'y figure pas et n'est pas membre est un candidat
+    à l'exception, sous réserve de la date de ses jalons. Seul le premier lot
+    de la ligne est sujet ; un id cité dans le motif est une référence, jamais
+    une exclusion.
+    """
+    lots: set[int] = set()
+    section = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            section = stripped
+            continue
+        if not section or not DISCARDED_HEADING_RE.search(section):
+            continue
+        match = DISCARDED_ROW_RE.match(stripped)
+        if match:
+            lots.add(int(match.group(1)))
+    return lots
+
+
+def composition_snapshot(repo: Path, reference: str, name: str, *,
+                         target: str | None = None, carrier: int = 0
+                         ) -> tuple[list[tuple[list[int], str]], set[int]]:
+    """#9889 : membres composés et lots déjà écartés au manifeste conservé."""
+    text = composition_manifest(repo, reference, name,
+                                target=target, carrier=carrier)
+    return parse_composition_table(text), parse_discarded_lots(text)
+
+
+def composition_specs(repo: Path, reference: str, name: str, *,
+                      target: str | None = None, carrier: int = 0) -> list[tuple[list[int], str]]:
+    """#4581 : la table `## Composition` du manifeste gelé à `reference`."""
+    return composition_snapshot(repo, reference, name,
+                                target=target, carrier=carrier)[0]
 
 
 def same_source(worktree: Path, composed: str, candidate: str) -> bool:
@@ -1861,10 +2219,43 @@ def same_source(worktree: Path, composed: str, candidate: str) -> bool:
     return resolved == (rev(worktree, candidate) or candidate)
 
 
+def _is_p1(candidate: Candidate) -> bool:
+    """#9889 : le lot est-il P1 dans la liste calculée ?"""
+    try:
+        return int(candidate.priority) == KEEP_ADMIT_PRIORITY
+    except (TypeError, ValueError):
+        return False
+
+
+def merges_clean(worktree: Path, base: str, candidate: Candidate) -> bool:
+    """#9889 : la source du candidat fusionne-t-elle proprement sur la base ?
+
+    La liste calculée a déjà fait cet essai à sa lecture ; il est refait ici,
+    sur la base exacte de la recomposition, parce que l'admission d'un P1 ne
+    doit jamais composer une source qui ne s'applique pas proprement. Une
+    source absente du clone (remise non fetchée, branche disparue) n'est pas
+    admise : sa lecture n'est pas une preuve de propreté.
+    """
+    if not base:
+        return False
+    try:
+        ensure_source(worktree, candidate)
+    except PaquetAutoError:
+        return False
+    if not candidate.source:
+        return False
+    return git(worktree, "merge-tree", "--write-tree", base, candidate.source,
+               check=False).returncode == 0
+
+
 def keep_composition(candidates: list[Candidate],
                      specs: list[tuple[list[int], str]], *,
                      worktree: Path,
-                     already_discarded: set[int]) -> tuple[list[Candidate], list[Discarded]]:
+                     already_discarded: set[int],
+                     prior_discarded: set[int] | None = None,
+                     base: str = "",
+                     kept_ci: KeptCI | None = None
+                     ) -> tuple[list[Candidate], list[Discarded]]:
     """#4581 : restreint la liste prête aux membres de la composition précédente.
 
     `specs` vient du manifeste gelé de la composition à conserver ;
@@ -1874,7 +2265,22 @@ def keep_composition(candidates: list[Candidate],
     lots d'une unité de résolution sont écrits aux écartés pour la coupure
     suivante, jamais composés ici. Tout lot prêt qui n'était pas dans la
     composition précédente est nommé de même.
+
+    #9889 : un lot **P1** qui n'était pas au manifeste
+    conservé (`prior_discarded` est la table `## Écartés` de ce manifeste, donc
+    l'instantané du début de composition), qui n'a pas été écarté depuis et
+    dont les jalons (`ready_ts`) datent d'au plus le départ réel de la ci-full
+    du paquet conservé (`kept_ci.departed_ts`, lu à la forge) est admis avec
+    les membres, s'il fusionne proprement sur `base`. Il entre dans la même
+    passe de contrats et de tests ciblés ; un rouge le retire par le chemin
+    ordinaire. Les P2/P3, les P1 déjà considérés au départ, les P1 validés
+    après ce départ et les conflits gardent `KEEP_READY_REASON` ; un run encore
+    en file (fenêtre ouverte jusqu'à `kept_ci.checked_ts`) et un relevé
+    illisible (pas de preuve) sont distingués.
     """
+    kept_ci = kept_ci or KeptCI()
+    prior_discarded = set(prior_discarded or ())
+    base = base or rev(worktree, "HEAD") or ""
     by_lot = {candidate.lot: candidate for candidate in candidates}
     members: list[Candidate] = []
     discarded: list[Discarded] = []
@@ -1920,9 +2326,60 @@ def keep_composition(candidates: list[Candidate],
         if candidate.lot in seen:
             continue
         seen.add(candidate.lot)
-        discarded.append(Discarded(
-            candidate.lot, KEEP_READY_REASON,
-            "hors de la composition conservée ; non admis, coupure suivante"))
+        if _is_p1(candidate) and candidate.lot not in prior_discarded:
+            # #9889 : la fenêtre est [début de la composition, départ réel de
+            # sa ci-full], lu à la forge. Un run encore en file n'a pas de
+            # départ : la fenêtre reste ouverte jusqu'à l'instant du relevé,
+            # et un P1 prêt plus tard n'a plus de preuve (le run peut démarrer
+            # entre les deux). Un relevé illisible ne prouve rien.
+            if candidate.ready_ts <= 0:
+                discarded.append(Discarded(
+                    candidate.lot, KEEP_READY_REASON,
+                    "P1 sans date de jalon : pas de preuve qu'il a manqué le "
+                    "paquet avant le départ de sa ci-full ; non admis, coupure "
+                    "suivante"))
+                continue
+            if not kept_ci.readable:
+                discarded.append(Discarded(
+                    candidate.lot, KEEP_READY_REASON,
+                    "P1 sans relevé de ci-full lisible (%s) : pas de preuve du "
+                    "départ ; non admis, coupure suivante"
+                    % (kept_ci.why or "relevé illisible")))
+                continue
+            if kept_ci.departed_ts > 0:
+                if candidate.ready_ts > kept_ci.departed_ts:
+                    discarded.append(Discarded(
+                        candidate.lot, KEEP_READY_REASON,
+                        "P1 prêt après le départ réel de la ci-full de la "
+                        "composition conservée (%s > %s) ; non admis, coupure "
+                        "suivante"
+                        % ("%.0f" % candidate.ready_ts,
+                           "%.0f" % kept_ci.departed_ts)))
+                    continue
+            elif (kept_ci.checked_ts <= 0
+                  or candidate.ready_ts > kept_ci.checked_ts):
+                # Aucun départ au relevé, mais le P1 est devenu prêt après :
+                # le run peut démarrer avant ce jalon, rien ne prouve l'ordre.
+                discarded.append(Discarded(
+                    candidate.lot, KEEP_READY_REASON,
+                    "P1 prêt après le relevé forgeron, aucun départ constaté : "
+                    "le run peut démarrer avant ce jalon ; non admis, coupure "
+                    "suivante"))
+                continue
+            if merges_clean(worktree, base, candidate):
+                members.append(candidate)
+                continue
+            discarded.append(Discarded(
+                candidate.lot, KEEP_READY_REASON,
+                "P1 prêt depuis le début de la composition, mais sa source "
+                "(%s) ne fusionne pas proprement sur la base %s ; coupure "
+                "suivante" % (candidate.source[:12], base[:12])))
+            continue
+        detail = ("déjà écarté au départ de la composition ; non admis, "
+                  "coupure suivante" if candidate.lot in prior_discarded
+                  else "hors de la composition conservée ; non admis, coupure "
+                       "suivante")
+        discarded.append(Discarded(candidate.lot, KEEP_READY_REASON, detail))
     return members, discarded
 
 
@@ -1970,6 +2427,31 @@ def changed_units(units: list[Unit], current: dict[int, str]) -> list[Discarded]
                 "composé %s, tête actuelle %s : pas de ci de paquet sur la "
                 "nouvelle tête" % (unit.source[:12], source[:12])))
     return changes
+
+
+def _mark_time(mark: object) -> float:
+    """#9889 : l'instant d'un jalon (`at_ts`), 0 s'il est absent ou illisible."""
+    if not isinstance(mark, dict):
+        return 0.0
+    try:
+        return float(mark.get("at_ts") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def candidate_ready_ts(entry: dict) -> float:
+    """#9889 : l'instant où la liste calculée a vu le lot prêt.
+
+    Le gel effectif et le dernier avis applicable sont les deux jalons de la
+    liste ; le lot n'est prêt qu'une fois les deux acquis, donc le plus récent
+    des deux. Un gel effectif sans avis (classe légère, dispense) suffit : le
+    gel est alors le jalon. Aucun jalon daté rend 0, jamais une date inventée.
+    """
+    freeze = entry.get("freeze")
+    if not isinstance(freeze, dict):
+        return 0.0
+    return max(_mark_time(freeze.get("declared")),
+               _mark_time(freeze.get("verdict")))
 
 
 def compute_candidates(worktree: Path, target: str, base_sha: str,
@@ -2064,9 +2546,17 @@ def compute_candidates(worktree: Path, target: str, base_sha: str,
             raise PaquetAutoError("paquet-candidats : #%d prêt sans source" % lot)
         remise = entry.get("remise")
         remise_ref = str(remise.get("ref") or "") if isinstance(remise, dict) else ""
+        try:
+            priority = int(entry["priority"]) if entry.get("priority") is not None else None
+        except (TypeError, ValueError):
+            priority = None
         candidates.append(Candidate(
             lot=lot, source=source, branch=str(entry.get("branch") or ""),
-            title=str(entry.get("title") or ""), remise_ref=remise_ref))
+            title=str(entry.get("title") or ""), remise_ref=remise_ref,
+            # #9889 : l'admission à une recomposition lit la priorité, l'état
+            # et les jalons datés de la liste calculée, jamais un courrier.
+            priority=priority, state=str(entry.get("state") or ""),
+            ready_ts=candidate_ready_ts(entry)))
     return candidates, payload
 
 
@@ -6561,6 +7051,24 @@ def build_manifest(*, name: str, target: str, base_sha: str, carrier: int,
         for lot in members:
             lines.append("| #%d | `%s` |" % (lot, source))
     lines += ["", table.rstrip(), ""]
+    if composition.admitted:
+        # #9889 : la raison de l'admission d'un P1 à une recomposition, au
+        # manifeste. Les lots déjà considérés au départ et les P2/P3 gardent
+        # leur ligne « Écartés » avec KEEP_READY_REASON.
+        lines += [
+            "## Recomposition (#9889)",
+            "",
+            "- P1 admis : %s." % ", ".join(
+                "#%d" % lot for lot in composition.admitted),
+            "- Motif : P1 prêt depuis le début de la composition conservée et "
+            "avant le départ de sa ci-full, merge-tree propre sur la base "
+            "`%s` ; contrats et tests ciblés joués dans la même passe. La "
+            "règle « %s » ne s'applique pas à eux ; les P2/P3, les P1 déjà "
+            "considérés au départ et ceux validés après le départ de la "
+            "ci-full restent à la coupure suivante."
+            % (base_sha[:12], KEEP_READY_REASON),
+            "",
+        ]
     # #8395 : le pliage des fragments de révision du contrat, cité au
     # manifeste. Un paquet sans fragment le dit : aucune révision attribuée.
     lines += ["## Contrat module v1", ""]
@@ -8206,15 +8714,36 @@ def compose_packet(args: argparse.Namespace) -> int:
                     for candidate in outside]
         # #4581 : une recomposition après un rouge garde les membres de la
         # composition précédente, moins les exclus, à leur source composée.
-        # Les lots devenus prêts entre-temps vont à la coupure suivante ; ils
-        # sont nommés aux écartés (le contrôle d'inclusion lit ce motif).
+        # #9889 : un P1 devenu prêt depuis le début de la composition, avant le
+        # départ de sa ci-full, est admis avec eux s'il fusionne proprement sur
+        # la base ; les P2/P3, les P1 déjà considérés au départ, ceux validés
+        # après le départ de la ci-full et les conflits vont à la coupure
+        # suivante, nommés aux écartés (le contrôle d'inclusion lit ce motif).
         keep = str(getattr(args, "keep_composition", None) or "")
+        admitted_lots: list[int] = []
         if keep:
-            specs = composition_specs(repo, keep, args.name,
-                                      target=args.target, carrier=args.carrier)
+            specs, prior_discarded = composition_snapshot(
+                repo, keep, args.name, target=args.target,
+                carrier=args.carrier)
+            kept_sha = rev(repo, keep) or ""
+            kept_ci = kept_ci_started(worktree, args.carrier, kept_sha)
             candidates, kept_discards = keep_composition(
                 candidates, specs, worktree=worktree,
-                already_discarded={item.lot for item in errors})
+                already_discarded={item.lot for item in errors},
+                prior_discarded=prior_discarded, base=base_sha,
+                kept_ci=kept_ci)
+            member_lots = {lot for lots, _source in specs for lot in lots}
+            admitted_lots = [candidate.lot for candidate in candidates
+                             if candidate.lot not in member_lots]
+            for candidate in candidates:
+                if candidate.lot not in admitted_lots:
+                    continue
+                print("admis #%d : P1 (%s) prêt depuis le début de la "
+                      "composition, avant le départ de sa ci-full, fusion "
+                      "propre sur %s ; la règle « %s » ne s'applique pas "
+                      "(même passe de contrats et de tests ciblés)"
+                      % (candidate.lot, candidate.state or "état inconnu",
+                         base_sha[:12], KEEP_READY_REASON), flush=True)
             errors = errors + kept_discards
         if not args.no_packet_record:
             # #8290 : une unité déjà portée par un autre paquet ouvert n'entre
@@ -8246,6 +8775,11 @@ def compose_packet(args: argparse.Namespace) -> int:
             expect_pushed=remote_sha or "", removed=removed_sources,
             guard=guard,
             contract_date=getattr(args, "contract_date", "") or "")
+        # #9889 : ne nommer au manifeste que les P1 admis effectivement
+        # composés (un conflit avec une autre unité les écarte).
+        composed_lots = {unit.lot for unit in composition.units}
+        composition.admitted = [lot for lot in admitted_lots
+                                if lot in composed_lots]
         if not composition.units:
             print("aucune unité composée : %s"
                   % ", ".join("#%d (%s)" % (item.lot, item.reason)
@@ -8532,6 +9066,9 @@ def compose_packet(args: argparse.Namespace) -> int:
                             expect_pushed=lease or "", removed=removed_sources,
                             guard=guard,
                             contract_date=getattr(args, "contract_date", "") or "")
+                        composed = {unit.lot for unit in composition.units}
+                        composition.admitted = [lot for lot in admitted_lots
+                                                if lot in composed]
                         composition.discarded = unique_discarded(
                             previous + composition.discarded + changes,
                             composition.units)
@@ -8658,6 +9195,9 @@ def compose_packet(args: argparse.Namespace) -> int:
                 expect_pushed=lease or "", removed=removed_sources,
                 guard=guard,
                 contract_date=getattr(args, "contract_date", "") or "")
+            composed = {unit.lot for unit in composition.units}
+            composition.admitted = [lot for lot in admitted_lots
+                                    if lot in composed]
             composition.discarded = unique_discarded(
                 previous + composition.discarded + reasons,
                 composition.units)
@@ -8974,7 +9514,10 @@ def main(argv: list[str] | None = None) -> int:
                              "que les membres de la composition du manifeste gelé "
                              "à REF, moins les --exclude, chacun à sa source "
                              "composée ; un lot prêt depuis, regelé ou disparu va "
-                             "à la coupure suivante (écarté, non composé)")
+                             "à la coupure suivante (écarté, non composé), sauf "
+                             "un P1 (#9889 : admis s'il est devenu prêt depuis le "
+                             "début de la composition, avant le départ de sa "
+                             "ci-full, et fusionne proprement)")
     parser.add_argument("--replay", default=None, metavar="REF",
                         help="rejouer le manifeste d'une référence et comparer "
                              "les arbres (avec --candidates-json : refuser une "

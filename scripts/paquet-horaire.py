@@ -70,7 +70,10 @@ Un tic (la minuterie `deploy/systemd/ameesh-paquet-horaire.timer`, sous
    reprend les membres de la composition précédente moins les exclus, à leur
    source composée : un lot prêt entre-temps, un membre regelé (nouvelle tête)
    ou sorti de la liste prête va à la coupure suivante, nommé aux écartés du
-   manifeste (#4581). Chaque lot retiré repasse en `build`
+   manifeste (#4581) — sauf un P1 devenu prêt depuis le début de la
+   composition et avant le départ de sa ci-full, admis s'il fusionne proprement
+   (#9889). Chaque lot retiré
+   repasse en `build`
    avec sa trace (`paquet-horaire: exclu …` : paquet, porteur, run, tests ;
    #4028), sans consommer de boucle d'auteur (#4043) : il attend le correctif
    de son assigné jusqu'à un nouveau gel, et l'alerte SLO vise l'auteur, pas
@@ -145,7 +148,10 @@ Comme le retrait automatique, elle est **bornée par `--keep-composition`**
 (`this.base`, la tête gelée du paquet rouge) : elle reprend les membres de la
 composition précédente moins les exclus, chacun à sa source composée ; un lot
 prêt entre-temps, un membre regelé ou sorti de la liste prête va à la coupure
-suivante, nommé aux écartés. La **preuve parallèle** (#4319, `parallel-proof`),
+suivante, nommé aux écartés — sauf un P1 devenu prêt depuis le début de la
+composition et avant le départ de sa ci-full, admis s'il fusionne proprement
+(#9889). La **preuve parallèle**
+(#4319, `parallel-proof`),
 qui rejoue la ci-full ordinaire sur le même porteur, passe par le même chemin
 et la même borne. Une recomposition qui a publié une tête — ou l'a publiée
 puis retirée — n'est jamais lue comme « rien composé » : l'abandon du porteur
