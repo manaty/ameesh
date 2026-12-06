@@ -2606,7 +2606,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # porte. Le hold reste une attente d'agent ; le signalement dit le
             # geste qui manque (poser la demande, ou reprendre le travail).
             row["flag"] = (
-                "attente humaine sans demande ouverte (AUDITEUR point 12.1) : "
+                "attente humaine sans demande ouverte (point 12.1) : "
                 "poser la demande (`ameesh decide ask --lot %d --question "
                 "\"…\"`) ou reprendre le travail et lever le hold (`unhold: …`)"
                 % int(row["lot"]))
@@ -4714,7 +4714,7 @@ def format_text(report: Mapping[str, Any]) -> str:
     if flagged:
         lines.append("")
         lines.append("Holds signalés — décision owner réclamée sans demande "
-                     "ouverte (AUDITEUR point 12.1, %d) :" % len(flagged))
+                     "ouverte (point 12.1, %d) :" % len(flagged))
         for row in flagged[:20]:
             lines.append("  #%-6d %-22s %8s  %s"
                          % (int(row.get("lot") or 0),
