@@ -4306,9 +4306,22 @@ class Notifier:
                 self._raise(entry, router, now, db=db)
             else:
                 self._retry(entry, "raised", now, db=db)
-        for ident in list(notices):
-            if ident not in seen:
-                del notices[ident]
+        for ident, entry in list(notices.items()):
+            if ident in seen:
+                continue
+            # #9928 (relecture cx2/auditeur) : le dépôt chez l'avatar marque
+            # la ligne livrée — elle sort de `pending` — mais l'avis reste
+            # suivi ici jusqu'à lecture ou repli. Le suivi survit au
+            # redémarrage (état partagé) et `_retry`/`_avatar_followup` font
+            # partir le texte entier après `AVATAR_FALLBACK_S`. Même suivi des
+            # reprises d'un repli déjà engagé (`envoi`).
+            if entry.get("status") == "avatar":
+                self._retry(entry, "raised", now, db=db)
+                continue
+            if entry.get("status") == "envoi" and self._pending(entry):
+                self._retry(entry, "raised", now, db=db)
+                continue
+            del notices[ident]
 
     def _notice_in_summary(self, human: str, identity: str) -> bool:
         bucket = (self.state.get("summary") or {}).get(human)
@@ -4343,9 +4356,19 @@ class Notifier:
                 del notices[ident]
                 continue
             status = entry.get("status")
+            if status == "avatar":
+                # #9928 (relecture cx2/auditeur) : la ligne est déjà marquée
+                # livrée au dépôt (pas de renvoi après redémarrage), mais
+                # l'avis n'est clos qu'une fois le courrier lu par l'avatar
+                # joignable — sinon `_notices` laisse le repli direct partir.
+                if (self._avatar_mail_delivered(entry, db)
+                        and self._avatar_reachable(entry.get("avatar"), db)):
+                    del notices[ident]
+                continue
             channels = entry.get("channels") or {}
-            delivered = (entry.get("notice_delivered")
-                         or status in ("avatar", "notifiee")
+            # `notice_delivered` dit « ligne marquée au dépôt avatar », pas
+            # « humain servi » : après un repli, seuls les canaux comptent.
+            delivered = (status == "notifiee"
                          or any(state.get("ok") for state in channels.values()))
             if status == "resumee":
                 human = entry.get("human")

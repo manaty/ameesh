@@ -11,10 +11,12 @@ and the optional keyed deduplication while pending and after delivery.
 """
 from __future__ import annotations
 
+import copy
 import json
 from datetime import datetime, timezone
+from unittest import mock
 
-from ameesh import app_alerts, app_notices, notify, quiet_hours, registry
+from ameesh import app_alerts, app_notices, mail, notify, quiet_hours, registry
 
 from . import test_8344_app_alerts as t8344
 from .test_8344_app_alerts import ALICE, APP, _PgCase
@@ -338,6 +340,55 @@ class AvatarTest(_NoticeCase):
         self.pass_()
         self.assertEqual(self.mails(), [])
         self.assertEqual(self.sender.sent[0][0], "team")
+
+    def test_avatar_non_lu_replie_apres_le_delai_une_seule_fois(self):
+        """#9928 (relecture cx2/auditeur) : le dépôt ne vaut pas lecture."""
+        self.send_(key="a")
+        self.pass_()
+        self.assertEqual(len(self.mails()), 1)
+        [entry] = self.notifier.state["notices"].values()
+        self.assertEqual(entry["status"], "avatar")
+        signal = len(self.sender.sent)                 # le signal court seul
+        with mock.patch.object(notify, "AVATAR_FALLBACK_S", 60.0):
+            self.now += 61.0
+            self.pass_()
+        self.assertEqual(len(self.sender.sent), signal + 1)
+        self.assertIn("deadlines", self.sender.sent[-1][1].body)
+        self.assertEqual(self.notifier.state["notices"], {})
+        self.assertEqual(self.notices_()[0]["state"], "delivered")
+        # une passe plus tard : rien de plus, ni dépôt ni repli
+        self.now += 61.0
+        self.pass_()
+        self.assertEqual(len(self.sender.sent), signal + 1)
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_avatar_non_lu_replie_apres_redemarrage(self):
+        self.send_(key="a")
+        self.pass_()
+        self.assertEqual(len(self.mails()), 1)
+        state = copy.deepcopy(self.notifier.state)
+        restarted = self.make_notifier(state=state)
+        signal = len(self.sender.sent)
+        with mock.patch.object(notify, "AVATAR_FALLBACK_S", 60.0):
+            self.now += 61.0
+            self.pass_(restarted)
+        self.assertEqual(len(self.mails()), 1)          # pas de second dépôt
+        self.assertEqual(len(self.sender.sent), signal + 1)
+        self.assertIn("deadlines", self.sender.sent[-1][1].body)
+        self.assertEqual(restarted.state["notices"], {})
+
+    def test_avatar_lecture_clot_le_suivi_sans_repli(self):
+        self.send_(key="a")
+        self.pass_()
+        [entry] = self.notifier.state["notices"].values()
+        self.assertTrue(mail.mark_delivered(self.db, [entry["avatar_mail_id"]]))
+        signal = len(self.sender.sent)
+        with mock.patch.object(notify, "AVATAR_FALLBACK_S", 60.0):
+            self.now += 61.0
+            self.pass_()
+        self.assertEqual(len(self.sender.sent), signal)  # pas de repli
+        self.assertEqual(self.notifier.state["notices"], {})
+        self.assertEqual(self.notices_()[0]["state"], "delivered")
 
 
 class ListTest(_NoticeCase):
