@@ -881,9 +881,10 @@ class Engine:
         ou vide après reports de composition) ne recompose pas la même
         composition à chaque passe : le plan identique serait refusé ou vide à
         l'identique. Il la retente quand elle a changé, et pour un plan
-        invalidé au plus tard au bout du rythme `Policy.interval_s` (une
-        heure), afin qu'une cause transitoire (expiration, CI illisible,
-        contrat réparé sur la cible) ne laisse pas le train en sommeil pour
+        invalidé ou vide au plus tard au bout du rythme `Policy.interval_s`
+        (une heure), afin qu'une cause transitoire (expiration, CI illisible,
+        contrat réparé sur la cible, transport ou numéro de migration
+        momentanément indisponible) ne laisse pas le train en sommeil pour
         toujours. La comparaison porte sur l'ensemble composable (admission à
         `now`, puis ordre et dépendances), pas sur la file brute : un lot
         bloqué ou non admissible ne fait pas à lui seul une composition
@@ -912,12 +913,12 @@ class Engine:
             return False
         if current != planned:
             return True
-        if phase != "invalidated":
-            return False
-        # Une invalidation n'est pas toujours définitive : une réservation
-        # expirée, une CI devenue lisible ou un contrat réparé sur la cible
-        # peuvent rendre la même composition publiable. Sans créneau, la
-        # borne est le rythme du train, pas une boucle à chaque passe.
+        # Un plan terminé sans promotion (invalidation, composition vide) n'est
+        # pas toujours définitif : une réservation expirée, une CI devenue
+        # lisible, un contrat réparé sur la cible, un transport ou un numéro de
+        # migration momentanément indisponible peuvent rendre la même
+        # composition publiable. Sans créneau, la borne est le rythme du train,
+        # pas une boucle à chaque passe (B impl-11/impl-12 #9866).
         started = state.get("started_ts")
         if isinstance(started, bool) or not isinstance(started, (int, float)) \
                 or not math.isfinite(started):

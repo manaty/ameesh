@@ -205,8 +205,8 @@ fois**. Après une fusion, la passe immédiate compose le paquet suivant en
 excluant les membres du paquet livré encore présents dans la file ; après une
 invalidation ou une composition vide, il ne recompose que si la composition a
 changé (sinon le même plan serait refusé ou vide à l'identique en boucle) ;
-une invalidation retente aussi la même composition au plus tard après le
-rythme d'une heure, pour qu'une cause transitoire ne l'endorme pas.
+un plan invalidé ou vide retente aussi la même composition au plus tard après
+le rythme d'une heure, pour qu'une cause transitoire ne l'endorme pas.
 Les réveils sont les événements de train (verdict, y compris le move explicite
 vers `validated`, CI terminale, feu, requalification) ; à défaut, le service
 relit une passe inactive dans l'heure (`IDLE_RECHECK_S`), une pause en dix

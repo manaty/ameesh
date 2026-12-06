@@ -206,6 +206,29 @@ class ImmediatePacketTest(unittest.TestCase):
         self.assertEqual(result["result"], "ci", result)
         self.assertEqual([r["work_item_id"] for r in result["plan"]["members"]], [1, 2])
 
+    def test_an_empty_plan_retries_the_same_composition_after_the_interval(self):
+        """B impl-11/impl-12 #9866 : un report transitoire qui vide la
+        composition ne doit pas endormir le train pour toujours."""
+        engine = self.engine([admitted(1)])
+        compose = self.ports.compose
+        attempts = []
+
+        def defer_one(base, rows, nonce, sync=None):
+            attempts.append(1)
+            raise train.MemberDeferred(rows[0], "incompatible context")
+
+        self.ports.compose = defer_one
+        start = stamp("2026-10-15T12:00:00")
+        self.assertEqual(engine.step(start)["result"], "empty")
+        self.assertEqual(engine.step(start + 3599)["result"], "idle")
+        self.assertEqual(len(attempts), 1, "composition retried before the bound")
+        # Même composition, cause transitoire réparée : la borne d'une heure
+        # relance la composition identique au lieu d'attendre un nouveau lot.
+        self.ports.compose = compose
+        result = engine.step(start + 3600)
+        self.assertEqual(result["result"], "ci", result)
+        self.assertEqual([r["work_item_id"] for r in result["plan"]["members"]], [1])
+
     def test_red_packet_pauses_without_any_diagnostic_or_second_ci(self):
         engine = self.engine([admitted(1), admitted(2)])
         result = engine.step(stamp("2026-10-15T11:00:00"))
