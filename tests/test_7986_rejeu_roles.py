@@ -9,10 +9,11 @@ le rôle sans le droit jusqu'à un geste d'administrateur. Ce témoin :
 * vérifie que chaque `role-*.sql` est soit rejoué par un appelant déclaré
   (`droits_superviseur`, `droits_limites`, `droits_roles`), soit exempté avec
   sa raison ;
-* rejoue sur un vrai Postgres les quatre scripts de `droits_roles`
-  (superviseur-contenus, approve, module-writers, pod-provisioner) sous un
-  propriétaire des tables sans CREATEROLE : un droit retiré est reposé, un
-  rôle absent est sauté sans création, un audit en échec annule le rejeu ;
+* rejoue sur un vrai Postgres les scripts de `droits_roles` (exécutant,
+  roadmap-portfolio, superviseur-contenus, approve, module-writers,
+  pod-provisioner) sous un propriétaire des tables sans CREATEROLE : un droit
+  retiré est reposé, un rôle absent est sauté sans création, un audit en échec
+  annule le rejeu ;
 * vérifie que la séquence staging et `poste.sh migrer` appellent le rejeu après
   les migrations et s'arrêtent avant toute installation sur un refus.
 """
@@ -186,6 +187,16 @@ class SequenceTest(unittest.TestCase):
                       migrer[migrer.rindex("\n", 0, rejeu - 80):rejeu])
         garde = migrer.index('if { [ "$droits" = 1 ] || [ "$superviseur" = 1 ] || [ "$roles" = 1 ]; }')
         self.assertLess(garde, migrer.index('if [ "$incompatible" = 1 ]; then'))
+        # #9897 : l'ancienne base reçoit le même rejeu de l'exécutant, avec le
+        # nom de rôle configuré, avant le même arrêt sur refus.
+        ancienne = migrer.index('AMEESH_CONFIG="$CONFIG_RESTE" migrer_base')
+        rejeu_ancienne = migrer.index(
+            '-m ameesh.droits_roles --sql-dir "$cible/deploy/sql" \\\n         --only role-executor.sql',
+            ancienne)
+        self.assertLess(ancienne, rejeu_ancienne)
+        self.assertLess(rejeu_ancienne, garde)
+        self.assertIn('AMEESH_EXECUTOR_ROLE="$EXECUTOR_ROLE"',
+                      migrer[ancienne:rejeu_ancienne])
 
 
 class RejeuRolesTest(PgTestCase):
@@ -465,6 +476,64 @@ class RejeuRolesTest(PgTestCase):
             with self.db.transaction() as tx:
                 tx.execute('SET LOCAL ROLE "%s"' % self.owner)
                 tx.execute('DROP FUNCTION "%s".%s()' % (self.schema, function))
+
+    def test_rejeu_executeur_suit_le_role_configure(self):
+        """#9897 (B cx2) : le rejeu automatique porte le nom de rôle configuré,
+        pas seulement le nom par défaut ; une installation qui a renommé
+        l'exécutant garde donc son EXECUTE automatique."""
+        item = next(i for i in droits_roles.REPLAYS
+                    if i.role_script == "role-executor.sql")
+        captured = []
+
+        class Driver:
+            def __init__(self, cfg):
+                pass
+
+            def _run(self, args):
+                captured.append(args)
+                return subprocess.CompletedProcess(args, 0, "ok", "")
+
+            def close(self):
+                pass
+
+        original = droits_roles.db_mod.PsqlDriver
+        ancien = os.environ.get("AMEESH_EXECUTOR_ROLE")
+        droits_roles.db_mod.PsqlDriver = Driver
+        os.environ["AMEESH_EXECUTOR_ROLE"] = "t_custom_executor"
+        try:
+            code, verdict = droits_roles.replay(None, SQL, item)
+        finally:
+            droits_roles.db_mod.PsqlDriver = original
+            if ancien is None:
+                os.environ.pop("AMEESH_EXECUTOR_ROLE", None)
+            else:
+                os.environ["AMEESH_EXECUTOR_ROLE"] = ancien
+        self.assertEqual(code, 0, verdict)
+        self.assertIn("-v", captured[0])
+        self.assertIn("role=t_custom_executor", captured[0])
+
+    def test_rejeu_executeur_role_personnalise(self):
+        """#9897 (B cx2) : le contrat rejoué avec un nom personnalisé accorde
+        EXECUTE à une fonction ordinaire révoquée de PUBLIC (motif 0635)."""
+        role = "t_rejeu_custom_" + uuid.uuid4().hex[:8]
+        function = "t_rejeu_custom_reader_" + uuid.uuid4().hex[:8]
+        self.db.execute('CREATE ROLE "%s" NOLOGIN' % role)
+        self.addCleanup(lambda: (self.db.execute('DROP OWNED BY "%s"' % role),
+                                 self.db.execute('DROP ROLE IF EXISTS "%s"' % role)))
+        with self.db.transaction() as tx:
+            tx.execute('SET LOCAL ROLE "%s"' % self.owner)
+            tx.execute('CREATE FUNCTION "%s".%s() RETURNS int LANGUAGE sql'
+                       ' AS $$ SELECT 1 $$' % (self.schema, function))
+            tx.execute('REVOKE ALL ON FUNCTION "%s".%s() FROM PUBLIC'
+                       % (self.schema, function))
+        try:
+            self.assertFalse(self.function_priv(role, function))
+            proc = self.replay("rejeu-executor.sql", role=role)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(self.function_priv(role, function))
+        finally:
+            self.db.execute('DROP FUNCTION IF EXISTS "%s".%s()'
+                            % (self.schema, function))
 
     def test_pod_provisioner_rejoue_un_grant(self):
         self.db.execute('REVOKE SELECT ON "%s".pod_templates FROM ameesh_pod_provisioner'

@@ -112,7 +112,9 @@ SELECT format('GRANT EXECUTE ON ROUTINE %I.%I(%s) TO %I',
 -- EXECUTE to PUBLIC on every new function, so a migration creating one MUST
 -- revoke that grant (0632 and 0640 do). Without it the function is executable
 -- by everyone, the audit below refuses it, and the replay stops the deployment
--- before any host installs the new code: fail closed, never a silent grant.
+-- before any host installs the new code. That is fail closed for the
+-- deployment, not a repair: the audit does not revoke the PUBLIC grant, so the
+-- function remains executable until the migration that created it is fixed.
 SELECT format('REVOKE EXECUTE ON ROUTINE %I.%I(%s) FROM %I',
               n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), :'role')
   FROM pg_proc p

@@ -50,6 +50,9 @@ class Replay:
     roles: tuple[str, ...] = ()
     #: extra psql -v variables required by the replay script
     variables: tuple[tuple[str, str], ...] = ()
+    #: environment variable holding the role name passed as `-v role=...`
+    #: (executor contract, whose role may be renamed by the administrator)
+    role_env: str | None = None
 
 
 #: The role scripts replayed by this module. Each one is a grant-only contract:
@@ -66,6 +69,7 @@ REPLAYS: tuple[Replay, ...] = (
         "role-executor.sql",
         "rejeu-executor.sql",
         ("ameesh_executor",),
+        role_env="AMEESH_EXECUTOR_ROLE",
     ),
     Replay("role-roadmap-portfolio.sql", "role-roadmap-portfolio.sql"),
     Replay(
@@ -150,6 +154,9 @@ def replay(cfg, sql_dir: str, item: Replay) -> tuple[int, str]:
         return 2, "%s : %s" % (item.role_script, exc)
     try:
         args: list[str] = []
+        if item.role_env:
+            role = os.environ.get(item.role_env) or "ameesh_executor"
+            args += ["-v", "role=%s" % role]
         for key, value in item.variables:
             args += ["-v", "%s=%s" % (key, value)]
         args += ["-f", path]

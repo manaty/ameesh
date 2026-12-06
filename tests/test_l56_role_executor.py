@@ -1511,8 +1511,9 @@ class RoleExecutorTest(PgTestCase):
         jamais accordée. PostgreSQL accorde en revanche EXECUTE à PUBLIC sur
         toute fonction neuve : une migration qui crée une telle fonction sans
         le `REVOKE … FROM PUBLIC` d'usage (0632, 0640) la laisse exécutable par
-        tous, et le rejeu refuse alors le schéma — fail closed, jamais un
-        contrat vert avec une fonction ouverte.
+        tous ; le rejeu refuse alors le schéma et n'accorde rien, mais ne
+        retire pas ce droit PUBLIC : la fonction reste ouverte tant que la
+        migration n'est pas corrigée.
         """
         q = db_mod.quote_ident
         reader = 'executor_future_reader'
@@ -1532,6 +1533,10 @@ class RoleExecutorTest(PgTestCase):
             # refuse: the transaction rolls back, nothing is granted.
             self.db.execute("CREATE FUNCTION %s() RETURNS int"
                             " LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'" % q(public_definer))
+            self.assertTrue(self.db.query(
+                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                (self.login, public_definer + "()"))[0]["p"],
+                "le défaut PUBLIC rend la fonction exécutable avant le rejeu")
             try:
                 refused = self.run_script(self.role)
                 self.assertNotEqual(refused.returncode, 0)
