@@ -1003,6 +1003,10 @@ class Mailbox(interface.Mailbox):
         `info` évite le tour vide (39 avis, ≥ 48 tours en 24 h).
         B #231383 reste la frontière du dialogue : une question ou une réponse
         de l'auteur réveille (le corps doit annoncer la tête, sans « ? »).
+        #9887 (B impl-12 #51342) : un message du relecteur à l'auteur sur ce
+        lot **après** cette demande ouvre le dialogue ; l'avis de l'auteur
+        reste actif même s'il se présente comme une annonce. Un message
+        antérieur à la demande ne compte pas : il appartient au tour précédent.
         Seul l'auteur du contenu gelé (acteur du jalon `frozen` ou assigné du
         lot) est concerné : une consigne du pilote ou de mesh-design garde son
         réveil. Un verdict déjà rendu sur la tête (ok ou blocked) garde le
@@ -1036,9 +1040,17 @@ class Mailbox(interface.Mailbox):
                        AND r.kind = 'request'
                        AND btrim(r.work_item_id) = w.id::text
                        AND lower(coalesce(r.payload->'review_designation'->>'sha', ''))
-                           = lower(coalesce(f.sha, '')))
+                           = lower(coalesce(f.sha, ''))
+                       AND NOT EXISTS (
+                            SELECT 1
+                              FROM agent_mailbox d
+                             WHERE d.sender = %s
+                               AND d.recipient = %s
+                               AND btrim(d.work_item_id) = w.id::text
+                               AND d.id > r.id))
              LIMIT 1
-            """, (int(lot), recipient, sender, sender, recipient, recipient))
+            """, (int(lot), recipient, sender, sender, recipient, recipient,
+                  recipient, sender))
         return str(rows[0]["sha"] or "") if rows else ""
 
     def delivered_for_lot(self, recipient, lot, limit) -> list[dict]:

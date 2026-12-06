@@ -2205,7 +2205,9 @@ class Mailbox(Domain):
         une demande de relecture de cette tête lui a été déposée. La demande
         peut être livrée ou réservée pour un tour : le siège reste dû tant
         qu'aucun verdict n'est rendu (#9887). Un verdict déjà rendu sur cette
-        tête rend le dialogue actif (B #231383).
+        tête rend le dialogue actif (B #231383). Un message du relecteur à
+        l'auteur sur ce lot **après** cette demande ouvre aussi le dialogue :
+        l'avis de l'auteur reste actif (B impl-12 #51342).
 
         Lecture locale au pilote Postgres : un stockage qui ne la sert pas
         (exécuteur médié) rend "", et l'avis reste actif."""

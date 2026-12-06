@@ -228,22 +228,132 @@ _HEAD_STOP = re.compile(
     r"probl[èe]mes?|r[ée]gressions?|incidents?|dangers?|urgence|urgent|"
     r"attention)\b")
 
-#: #9887 : une défense adressée au relecteur (« ne fusionne pas ») réveille ;
-#: « je ne fusionne pas » est une information sur l'auteur, pas une consigne.
+#: #9887 : une négation ou un point resté ouvert réveille (« ne sont pas
+#: vérifiés », « B non traité », « le B reste ouvert »). « je ne fusionne
+#: pas » est une information sur l'auteur, pas une consigne au relecteur.
 _HEAD_NEGATIVE = re.compile(
-    r"(?i)(?<![Jj]e\s)\bne\s+(?:pas|fusionne|pousse|d[ée]ploie|relance|merge|push)\b")
-
-#: #9887 : une instruction qui ouvre une ligne du texte ultérieur réveille.
-_HEAD_INSTRUCTION_LINE = re.compile(
     r"""(?ix)
-    ^\s*(?:merci\s+de\s+|please\s+)?
+    (?<![Jj]e\s)
     (?:
-        ne\s+(?:pas|fusionne|pousse|d[ée]ploie|relance|merge|push)
-      | v[ée]rifie[rz]? | relis | r[ée]ponds | dis[- ](?:moi|le|nous)
-      | confirme[rz]? | pr[ée]cise[rz]? | corrige[rz]? | pousse[rz]?
+        \bne\s+(?:\w+\s+){0,3}pas\b
+      | \bn['’](?:\w+\s+){0,3}pas\b
+      | \bnon\s+(?:corrig[ée]e?s?|trait[ée]e?s?|lev[ée]e?s?|v[ée]rifi[ée]e?s?|fait[e]?s?)\b
+      | \bpas\s+(?:encore\s+)?(?:corrig[ée]e?s?|trait[ée]e?s?|lev[ée]e?s?|v[ée]rifi[ée]e?s?|fait[e]?s?)\b
+      | \breste(?:nt)?\s+(?:ouvert[e]?s?|dû|due|dus|dues)\b
+    )""")
+
+#: #9887 (B cx2 #51341) : une instruction ou une demande réveille, **où
+#: qu'elle soit** — y compris sur la ligne de l'annonce : « Nouvelle tête
+#: <sha> ; vérifie les droits… » n'est pas une simple annonce. Les formes sont
+#: cherchées au début d'une proposition (début, ou après `.` `;` `,` `:` `—`
+#: et un saut de ligne) pour ne pas confondre le participe « corrigé » avec
+#: l'impératif « corrige ».
+_HEAD_INSTRUCTION = re.compile(
+    r"""(?ix)
+    (?:^|[\n.;:,!?—])\s*
+    (?:merci\s+de\s+|please\s+|pri[èe]re\s+de\s+)?
+    (?:
+        v[ée]rifie[rz]? | v[ée]rifions | relis | relisez | relisons
+      | regarde[rz]? | lis | lisez | confirme[rz]? | r[ée]ponds | r[ée]pondez
+      | dis | dites | pr[ée]cise[rz]? | corrige[rz]? | pousse[rz]?
       | fusionne[rz]? | d[ée]ploie[rz]? | lance[rz]? | bloque[rz]?
-      | attends? | reprends | applique[rz]? | fais
-    )\b""")
+      | arr[êe]te[rz]? | reprends | reprenez | applique[rz]? | fais | faites
+      | pense[rz]? | oublie[rz]? | tiens | tenez | pr[ée]viens | pr[ée]venez
+      | donne[rz]? | envoie[rz]? | [ée]cris | [ée]crivez | ouvre[rz]?
+      | ferme[rz]? | mets | mettez | prends | prenez | laisse[rz]?
+      | continue[rz]? | commence[rz]? | termine[rz]? | teste[rz]?
+      | rejoue[rz]? | compare[rz]? | choisis | choisissez | propose[rz]?
+      | d[ée]cide[rz]? | tranche[rz]? | explique[rz]? | inspecte[rz]?
+      | contr[ôo]le[rz]? | valide[rz]?
+      | v[ée]rifier | relire | lire | regarder | confirmer | r[ée]pondre
+      | dire | pr[ée]ciser | corriger | pousser | fusionner | d[ée]ployer
+      | lancer | bloquer | arr[êe]ter | attendre | reprendre | appliquer
+      | faire | penser | oublier | tenir | pr[ée]venir | donner | envoyer
+      | [ée]crire | ouvrir | fermer | mettre | prendre | laisser | continuer
+      | commencer | terminer | tester | rejouer | comparer | choisir
+      | proposer | d[ée]cider | trancher | expliquer | inspecter | contr[ôo]ler
+      | valider | noter | compter
+    )\b
+    """)
+
+#: #9887 : une demande ou une adresse directe au relecteur réveille, au fil
+#: de la phrase comme sur la ligne de l'annonce.
+_HEAD_REQUEST = re.compile(
+    r"""(?ix)
+    \b(?:
+        merci | please | svp | s['’]il\s+vous\s+pla[îi]t
+      | il\s+faut | il\s+reste\s+à | reste\s+à
+      | (?:nous\s+)?(?:te|vous)\s+(?:demandons?|demande|demandez|prions?|prie|priez)
+      | (?:peux|peut|pouvez|pourrais|pourriez|veux|voulez|souhaites|souhaitez)
+        (?:[- ](?:tu|vous|on))?
+      | j['’]attends | en\s+attente | dans\s+l['’]attente
+      | attendu(?:e|s|es)? | attends? | attendez
+      | \bdemande(?:nt|r|z)?\b | \bsouhaite(?:nt)?\b
+      | \bn[ée]cessaire\b | \brequis(?:e|es)?\b | \bbesoin\b
+      | \b(?:dû|due|dus|dues)\b
+      | \btu\s+ | \bvous\s+ | \btoi\b
+      | (?:à|de|sans|avant\s+de|pour)\s+(?:v[ée]rifier|relire|lire|regarder|
+            confirmer|r[ée]pondre|dire|pr[ée]ciser|corriger|pousser|fusionner|
+            d[ée]ployer|lancer|bloquer|arr[êe]ter|attendre|reprendre|appliquer|
+            faire|penser|oublier|tenir|pr[ée]venir|donner|envoyer|[ée]crire|
+            ouvrir|fermer|mettre|prendre|laisser|continuer|commencer|terminer|
+            tester|rejouer|comparer|choisir|proposer|d[ée]cider|trancher|
+            expliquer|inspecter|contr[ôo]ler|valider|noter|compter)\b
+      | \bneed(?:s|ed)?\b | \bmust\b | \bshould\b
+    )""")
+
+#: #9887 : une fois l'annonce passée, chaque phrase doit ouvrir sur une forme
+#: déclarative connue (sujet, participe, nom de résultat). Un impératif
+#: inconnu (« Contrôle les droits »), une demande ou un mot hors de cette
+#: liste réveille : le défaut est actif (B cx2 #51341).
+_HEAD_REPORT_WORDS = frozenset("""
+et puis ensuite enfin aussi également par toutefois mais or donc car cependant
+désormais maintenant ainsi après avant en dans avec sans côté concernant quant
+pour sur sous entre depuis aujourd'hui hier demain si quand lorsque pendant
+comme afin tandis alors at in on by from with
+je j' il elle on nous ce c' cela ça la le les l' un une des du de mon ma mes
+ton ta tes son sa ses notre nos votre vos leur leurs
+b b1 b2 b3 n n1 n2 test tests branche correction correctif gel delta base
+prévalidation configuration relecteur relecteurs review relecture aucun aucune
+rien personne tout tous toute toutes seul seule seuls seules chaque plusieurs
+deux trois quatre cinq six sept huit neuf dix the this these it we i no nothing
+only ci staging release after your fixed frozen re-frozen
+corrigé corrigée corrigés corrigées poussé poussée poussés poussées
+gelé gelée gelés gelées regelé regelée fixé fixée
+""".split())
+
+#: #9887 : la tête est citée par ses 12 premiers caractères au moins.
+_HEAD_SHA = re.compile(r"(?i)\b[0-9a-f]{12,40}\b")
+
+
+def _head_sentence_is_report(sentence: str) -> bool:
+    """La phrase qui suit l'annonce est-elle une information déclarative ?
+
+    Une phrase vide (SHA, ponctuation, rappel de base) passe. Sinon son
+    premier mot doit appartenir à la liste fermée des ouvertures de rapport ;
+    un impératif, une demande ou un mot inconnu réveille. Le défaut est actif :
+    aucune liste d'interdits ne peut prouver qu'un texte libre n'agit pas.
+    """
+    text = str(sentence or "").strip()
+    if not text:
+        return True
+    text = re.sub(r"^[\s>*_`#\-–—•(\[«\"']+", "", text)
+    text = _HEAD_SHA.sub(" ", text).strip()
+    text = re.sub(r"^[\s,;:—–\-)]+", "", text)
+    if not text:
+        return True
+    if text[0].isdigit():
+        # Un numéro de liste ou un compte (« 54 tests verts ») précède la
+        # phrase ; le mot qui suit est vérifié comme les autres.
+        text = re.sub(r"^[0-9][0-9\s.,;:()\[\]/–—-]*", "", text).strip()
+        if not text:
+            return True
+    word = re.match(r"[A-Za-zÀ-ÖØ-öø-ÿ'’]+", text)
+    if not word:
+        return True
+    token = word.group(0).lower().replace("’", "'")
+    token = token.split("_", 1)[0].split("/", 1)[0]
+    return token in _HEAD_REPORT_WORDS
 
 
 def _announces_head(body: str, head: str) -> bool:
@@ -252,20 +362,27 @@ def _announces_head(body: str, head: str) -> bool:
     L'avis doit **ouvrir** sur l'annonce de la tête (« nouvelle tête <sha> »,
     « gel <sha> », « re-frozen at <sha> », « corrigé sur <sha> »…) et citer
     ses 12 premiers caractères ; une réponse, une précision ou une instruction
-    qui commence autrement réveille. Une question (« ? ») n'annonce jamais
-    (#231383, B1 #45616) ; un arrêt, un danger ou une instruction du texte
-    ultérieur non plus (B cx2 #51341). Le silence ne se devine pas.
+    qui commence autrement réveille. Une question ou une exclamation
+    n'annonce jamais (#231383, B1 #45616). Un arrêt, un danger, une négation,
+    une instruction ou une demande — **y compris sur la ligne de l'annonce** —
+    réveillent (B cx2 #51341). Chaque phrase qui suit l'annonce doit en outre
+    ouvrir sur une forme déclarative connue : un impératif inconnu réveille.
+    Le silence ne se devine pas.
     """
     text = str(body or "")
     sha = str(head or "").strip().lower()
-    if len(sha) < 12 or "?" in text or sha[:12] not in text.lower():
+    if len(sha) < 12 or "?" in text or "!" in text or sha[:12] not in text.lower():
         return False
-    if not _HEAD_ANNOUNCEMENT.match(text):
+    match = _HEAD_ANNOUNCEMENT.match(text)
+    if not match:
         return False
     if _HEAD_STOP.search(text) or _HEAD_NEGATIVE.search(text):
         return False
-    return not any(_HEAD_INSTRUCTION_LINE.match(line)
-                   for line in text.splitlines()[1:])
+    if _HEAD_INSTRUCTION.search(text) or _HEAD_REQUEST.search(text):
+        return False
+    tail = text[match.end():]
+    return all(_head_sentence_is_report(sentence)
+               for sentence in re.split(r"(?<=[.;])\s+|\n+|\s+[—–]\s+", tail))
 
 
 def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,

@@ -135,6 +135,41 @@ class AuthorHeadNoticeTest(_ActivationFixture, PgTestCase):
                           "fusionner." % (self.lot, self.frozen[:12]))
         self.assertEqual(mail.passive_reason(self._last()), "")
 
+    def test_une_instruction_sur_la_ligne_de_l_annonce_reveille(self):
+        # B cx2 #51341 : l'instruction est sur la première ligne, après le
+        # SHA ; l'ancien filtre ne regardait que les lignes suivantes.
+        self._author_note("#%d nouvelle tête %s ; vérifie les droits avant "
+                          "de rendre ton avis." % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_une_instruction_au_fil_de_l_annonce_reveille(self):
+        # Même hors début de ligne : après une virgule, l'impératif réveille.
+        self._author_note("#%d nouvelle tête %s, relis le delta."
+                          % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_merci_de_relire_reveille(self):
+        # Forme réelle de l'incident (244562) : l'auteur demande la relecture
+        # et laisse le reste du message en forme d'annonce.
+        self._author_note("#%d nouvelle tête %s. Merci de relire la nouvelle "
+                          "tête ; je ne fusionne pas."
+                          % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_un_imperatif_inconnu_reveille(self):
+        # Le défaut est actif : une phrase qui n'ouvre pas sur une forme
+        # déclarative connue réveille, même hors de la liste des verbes.
+        self._author_note("#%d nouvelle tête %s. Contrôle les droits."
+                          % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_une_instruction_numerotee_reveille(self):
+        # Un numéro de liste ne doit pas servir de préfixe déclaratif à un
+        # impératif.
+        self._author_note("#%d nouvelle tête %s. 1) contrôle les droits."
+                          % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
     def test_une_defense_adressee_apres_l_annonce_reveille(self):
         self._author_note("#%d nouvelle tête %s.\nNe fusionne pas avant mon "
                           "retour." % (self.lot, self.frozen[:12]))
@@ -163,6 +198,34 @@ class AuthorHeadNoticeTest(_ActivationFixture, PgTestCase):
                   kind="notify", work_item_id=str(self.lot))
         self.assertEqual(mail.passive_reason(self._last()), "")
 
+    def test_un_dialogue_ouvert_par_le_relecteur_reveille(self):
+        # B impl-12 #51342 : le relecteur a écrit à l'auteur sur ce lot après
+        # la demande ; la réponse de l'auteur, même en forme d'annonce, reste
+        # active. Le texte seul ne peut pas distinguer une annonce d'une
+        # réponse : l'état le fait.
+        mail.send(self.db, "r1", "author",
+                  "Branche lot/9887 introuvable sur origin, peux-tu pousser ?",
+                  kind="notify", work_item_id=str(self.lot))
+        self._author_note("gel %s poussé sur origin, branche lisible."
+                          % self.frozen[:12])
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_review_notice_head_se_ferme_apres_un_message_du_relecteur(self):
+        box = _pg.Mailbox(self.db)
+        self.assertEqual(box.review_notice_head("author", "r1", self.lot),
+                         self.frozen)
+        mail.send(self.db, "r1", "author", "branche introuvable",
+                  kind="notify", work_item_id=str(self.lot))
+        self.assertEqual(box.review_notice_head("author", "r1", self.lot), "")
+
+    def test_un_message_du_relecteur_sur_un_autre_lot_ne_ferme_pas_le_siege(self):
+        other = work.add(self.db, title="Autre lot", app="ameesh",
+                         assignee="author")
+        mail.send(self.db, "r1", "author", "autre lot",
+                  kind="notify", work_item_id=str(other["id"]))
+        self._author_note()
+        self.assertEqual(mail.passive_reason(self._last()), "info")
+
     def test_un_humain_ou_le_systeme_reveille(self):
         for sender in ("human:alice", "ameesh"):
             mail.send(self.db, sender, "r1",
@@ -189,6 +252,30 @@ class AuthorHeadNoticeTest(_ActivationFixture, PgTestCase):
             self._author_note()
         self.assertEqual(len(calls), 2, calls)
         self.assertEqual(mail.passive_reason(self._last()), "")
+
+
+class DialogueBeforeDesignationTest(_ActivationFixture, PgTestCase):
+    """Un message du relecteur antérieur à la demande n'ouvre pas le dialogue."""
+
+    def test_un_message_anterieur_a_la_demande_ne_ferme_pas_le_siege(self):
+        # B impl-12 #51342 : seul un message POSTÉRIEUR à la demande de
+        # relecture de cette tête compte. Un échange du tour précédent ne doit
+        # pas rendre actif l'avis qui suit le gel.
+        mail.send(self.db, "r1", "author", "question avant le gel",
+                  kind="notify", work_item_id=str(self.lot))
+        _mark, out = self.freeze()
+        self.assertEqual(out["state"], "designated", out)
+        self.db.execute(
+            "UPDATE agent_mailbox SET delivered_at = now()"
+            " WHERE work_item_id = %s AND kind = 'request'",
+            (str(self.lot),))
+        mail.send(self.db, "author", "r1",
+                  "#%d nouvelle tête %s, branche poussée."
+                  % (self.lot, self.frozen),
+                  kind="notify", work_item_id=str(self.lot))
+        rows = [m for m in self.mailbox()
+                if m["recipient"] == "r1" and m["kind"] == "notify"]
+        self.assertEqual(mail.passive_reason(rows[-1]), "info")
 
 
 if __name__ == "__main__":
