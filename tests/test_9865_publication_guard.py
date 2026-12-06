@@ -350,6 +350,31 @@ class ChokePointTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(len(_records(record)), 1)
 
+    def test_agent_shim_ignores_an_intermediate_ameesh_that_has_the_module(self):
+        """#9880 : un ameesh intermédiaire porte déjà `github_publication`
+        (version antérieure, garde plus faible). L'import réussit, donc le
+        repli sur ImportError ne s'applique pas : le gh doit charger la racine
+        de son auteur sans condition, jamais ce paquet-là."""
+        with tempfile.TemporaryDirectory() as d:
+            real, record = _fake_gh(d)
+            shim = github_identity.write_shim(os.path.join(d, "bin"))
+            old = os.path.join(d, "py", "ameesh")
+            os.makedirs(old)
+            open(os.path.join(old, "__init__.py"), "w", encoding="utf-8").close()
+            with open(os.path.join(old, "github_publication.py"), "w",
+                      encoding="utf-8") as fh:
+                # garde d'une version intermédiaire : elle laisse tout passer
+                fh.write("def refusal(argv, stdin=''):\n    return ''\n")
+            env = dict(os.environ, PYTHONPATH=os.path.dirname(old), AMEESH_GH_REAL=real,
+                       AMEESH_GITHUB_STATE=os.path.join(d, "state"))
+            env.pop("AMEESH_TURN_ID", None)
+            proc = subprocess.run([shim, "issue", "comment", "1", "--repo", PUBLIC,
+                                   "--body", "see acme/secret-app#5"], capture_output=True,
+                                  text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("acme/secret-app#5", proc.stderr)
+            self.assertEqual(_records(record), [])
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -428,3 +453,34 @@ class MirrorDoubtTest(PgTestCase):
                          [(lot["id"], "deferred")])
         after = gh.issue(repo, "Export CSV")
         self.assertEqual((after["title"], after["body"]), (before["title"], before["body"]))
+
+    def test_deferred_lot_never_comments_nor_closes_its_duplicates(self):
+        """#9880 : le report sur doute est strictement silencieux — la boucle
+        des doublons ne commente ni ne ferme un second miroir du même lot."""
+        repo = "acme/web"
+        gh = FakeGh()
+        gh.repo(repo)["visibility"] = "public"
+        settings = plan_github.parse_settings({"projects": {"web": repo}, "host": "atelier"})
+        lot = _work.add(self.db, title="Export CSV", app="web",
+                        body="Résumé public : l'export perd des lignes")
+        plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
+        kept = gh.issue(repo, "Export CSV")
+        # un second miroir du même lot (marqueur identique) : la passe le
+        # fermerait comme doublon, même quand le lot est reporté sur doute
+        duplicate = dict(kept)
+        duplicate.update({"id": 9999, "number": 999, "state": "open",
+                          "body": "<!-- ameesh:work=%d -->\nancien miroir"
+                                  % lot["id"]})
+        gh.repo(repo)["issues"].append(duplicate)
+        gh.repo(repo)["comments"].clear()
+        self.db.execute("UPDATE work_items SET body = %s WHERE id = %s",
+                        ("Résumé public : nouveau résumé", lot["id"]))
+        gh.reset_calls()
+        with mock.patch.object(gp, "Index", _DoubtfulIndex):
+            report = plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
+        self.assertEqual([(r["work_item"], r["action"]) for r in report["issues"]],
+                         [(lot["id"], "deferred")])
+        self.assertEqual(gh.writes(), [])
+        after = gh.repo(repo)["issues"][-1]
+        self.assertEqual((after["state"], after.get("state_reason")), ("open", None))
+        self.assertEqual(gh.repo(repo)["comments"], {})

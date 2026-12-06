@@ -3426,8 +3426,12 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
         if PRIVATE_UNVERIFIED in view.refused or any(
                 PRIVATE_UNVERIFIED in part["reasons"] for part in view.withheld):
             # #9865 : un doute de lecture n'efface rien ; l'issue garde son
-            # titre et son corps, le passage suivant reprend
+            # titre et son corps, le passage suivant reprend.
+            # #9880 : sans l'exclusion de refused_lots, la boucle des doublons
+            # commentait et fermait encore les doublons du lot, et `issue_ref`
+            # se posait : un report sur doute est STRICTEMENT sans écriture.
             entry["action"] = "deferred"
+            refused_lots.add(lot_id)
             stage_closings.pop(lot_id, None)
             continue
         if issue is None:

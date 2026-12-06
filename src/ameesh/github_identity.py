@@ -643,17 +643,16 @@ def _writes(args):
 
 
 try:
-    try:
-        from ameesh.github_publication import refusal
-    except ImportError:
-        # l'interpréteur ne voit pas ameesh, ou un ameesh plus ancien que la
-        # garde (venv partagé pendant un déploiement) : celui qui a écrit ce
-        # gh passe devant, et l'ancien paquet chargé est oublié
-        sys.path.insert(0, {package_root!r})
-        for _name in [m for m in sys.modules
-                      if m == "ameesh" or m.startswith("ameesh.")]:
-            del sys.modules[_name]
-        from ameesh.github_publication import refusal
+    # #9865/#9880 : la garde est TOUJOURS celle de l'ameesh qui a écrit ce gh.
+    # Un ameesh plus ancien visible dans l'environnement de l'exécuteur (venv
+    # partagé pendant un déploiement) peut déjà porter `github_publication` :
+    # un import qui réussit ne prouve pas sa version. La racine de l'auteur
+    # passe donc devant sans condition, et le paquet déjà chargé est oublié.
+    sys.path.insert(0, {package_root!r})
+    for _name in [m for m in sys.modules
+                  if m == "ameesh" or m.startswith("ameesh.")]:
+        del sys.modules[_name]
+    from ameesh.github_publication import refusal
 except Exception as exc:  # garde absente : aucune écriture ne part (fail closed)
     refusal = None
     if _writes(argv):
