@@ -1522,11 +1522,14 @@ def mid_turn(row: Any) -> bool:
     end of the turn (L125).
 
     #9886 : un verdict de blocage requalifié en information (tête remplacée
-    par un gel, `superseded_block_verdict`) n'interrompt plus un tour."""
+    par un gel, `superseded_block_verdict`) n'interrompt plus un tour. Seule
+    la marque `info` est concernée : un courrier passif d'une autre nature
+    garde la règle de la L514, identique au SQL de `mailbox.unread_mid_turn`.
+    """
     payload = _payload(row)
     if payload.get("urgent") or payload.get("human"):
         return True
-    if passive_reason(row):
+    if payload.get("info"):
         return False
     return any(payload.get(key) for key in MID_TURN_KEYS)
 
@@ -1596,21 +1599,27 @@ def _block_verdict_heads(row: Any) -> list[str]:
     return heads
 
 
-def superseded_block_verdict(db: Db, row: Any) -> dict | None:
-    """#9886 : le gel qui a remplacé la tête d'un verdict de blocage.
+def superseded_block_verdict(db: Db, row: Any, *,
+                             carried: Sequence[tuple[str, str]] = ()) -> dict | None:
+    """#9886 : le gel courant a-t-il remplacé la tête d'un verdict bloquant ?
 
-    Un courrier qui rapporte un verdict `blocked` sur une tête A, quand un
-    gel B (sha différent) lui a succédé, ne demande plus rien à l'auteur :
+    Un courrier qui rapporte un verdict `blocked` sur une tête A ne demande
+    plus rien à l'auteur quand le **dernier** gel du lot porte une autre tête :
     A n'est plus la tête gelée et le verdict de A ne compte plus. Rend
-    `{freeze, lot, sha, verdict}` du premier gel qui a remplacé A, ou None.
+    `{freeze, lot, sha, verdict}` de ce gel, ou None quand A est encore la
+    tête courante — un retour A→B→A réactive donc le verdict.
 
     Le jalon est l'autorité, jamais le corps : le message doit seulement
     citer A (douze hexadécimaux) et venir du relecteur qui a écrit ce verdict.
-    Un blocage **reporté** sur B (#2442, note `verdict carried: alignment`)
-    n'est pas périmé : il bloque encore. Le destinataire doit être l'auteur
-    (assigné du lot ou acteur du gel) : le courrier d'un pilote ou d'un
-    relecteur garde son réveil, comme celui d'un humain. Une lecture en
-    échec lève : l'appelant décide (le gel échoue, le courrier reste actif).
+    Un blocage **reporté** sur la nouvelle tête (#2442, note
+    `verdict carried: alignment`) n'est pas périmé : il bloque encore.
+    `carried` nomme les couples `(acteur, tête)` des blocages que le report
+    s'apprête à copier sur la tête gelée (plan lu avant le gel) : leur
+    courrier garde son réveil même si la copie n'est pas encore écrite. Le
+    destinataire doit être l'auteur (assigné du lot ou acteur du gel) : le
+    courrier d'un pilote ou d'un relecteur garde son réveil, comme celui d'un
+    humain. Une lecture en échec lève : l'appelant décide (le gel échoue, le
+    courrier reste actif).
     """
     if db is None or storage.is_remote(db):
         return None
@@ -1643,26 +1652,34 @@ def superseded_block_verdict(db: Db, row: Any) -> dict | None:
         lot = int(verdict["work_item_id"])
     except (KeyError, TypeError, ValueError):
         return None
+    verdict_sha = str(verdict.get("sha") or "").strip().lower()
+    pairs = {(str(actor or "").strip().lower(),
+              str(head or "").strip().lower()) for actor, head in carried or ()}
+    if (sender.lower(), verdict_sha) in pairs:
+        return None
     freeze = db.query(
         "SELECT id, sha, actor"
         "  FROM work_item_milestones"
-        " WHERE work_item_id = %s AND kind = 'frozen' AND id > %s"
-        "   AND lower(sha) <> lower(%s)"
-        " ORDER BY id ASC LIMIT 1",
-        (lot, int(verdict["id"]), verdict.get("sha") or ""))
+        " WHERE work_item_id = %s AND kind = 'frozen'"
+        " ORDER BY id DESC LIMIT 1",
+        (lot,))
     if not freeze:
         return None
     freeze = freeze[0]
+    if str(freeze.get("sha") or "").strip().lower() == verdict_sha:
+        # La tête du verdict est redevenue la tête gelée : le blocage est
+        # actif, son courrier ne doit pas être déclassé (A→B→A, impl-11).
+        return None
     # #2442 : un blocage reporté sur la nouvelle tête reste la tête gelée ;
     # son courrier n'est pas une information périmée.
-    carried = db.query(
+    carried_verdict = db.query(
         "SELECT verdict, note FROM work_item_milestones"
         " WHERE work_item_id = %s AND kind = 'verdict' AND actor = %s"
         "   AND lower(sha) = lower(%s)"
         " ORDER BY id DESC LIMIT 1",
         (lot, sender, freeze.get("sha") or ""))
-    if carried and (carried[0].get("verdict") or "") == "blocked" \
-            and str(carried[0].get("note") or "").startswith(CARRIED_VERDICT):
+    if carried_verdict and (carried_verdict[0].get("verdict") or "") == "blocked" \
+            and str(carried_verdict[0].get("note") or "").startswith(CARRIED_VERDICT):
         return None
     item = db.query("SELECT assignee FROM work_items WHERE id = %s", (lot,))
     if not item:
@@ -1675,57 +1692,74 @@ def superseded_block_verdict(db: Db, row: Any) -> dict | None:
             "sha": str(verdict.get("sha") or ""), "verdict": int(verdict["id"])}
 
 
-def supersede_pending_verdict_mail(db: Db, item_id: int,
-                                   extra_recipients: Sequence[str] = ()) -> list[int]:
-    """#9886 : classe en information le courrier de verdict d'une tête remplacée.
+def reconcile_pending_verdict_mail(
+        db: Db, item_id: int, extra_recipients: Sequence[str] = (),
+        *, carried: Sequence[tuple[str, str]] = ()) -> dict:
+    """#9886 : aligne les courriers de verdict en boîte sur le gel courant.
 
-    Appelé après un gel (dans sa transaction) : les messages encore non
-    remis à l'auteur qui rapportent un verdict `blocked` sur une tête que ce
-    gel remplace reçoivent `info` et la marque `verdict_superseded_by_freeze`.
-    Ils restent lisibles et partent au tour suivant, sans réveil ; leur
-    en-tête dit « superseded by freeze #n ».
+    Appelé dans la transaction d'un gel et après un verdict : chaque message
+    encore non remis à l'auteur qui rapporte un verdict `blocked` sur une tête
+    remplacée reçoit `info` et la marque `verdict_superseded_by_freeze` ; il
+    reste lisible et part au tour suivant, sans réveil, avec l'en-tête
+    « superseded by freeze #n ». Inversement, un courrier déjà requalifié dont
+    la tête redevient la tête courante (A→B→A) est réactivé : `info` et la
+    marque sont retirées. `carried` nomme les couples `(acteur, tête)` que le
+    report #2442 s'apprête à copier : leur blocage reste actif.
 
     La lecture est bornée aux destinataires auteurs : l'assigné du lot et les
     destinataires nommés par l'appelant (l'acteur du gel). Un courrier au
-    pilote ou à un relecteur garde son réveil. Rend les ids effectivement
-    marqués (une remise concurrente n'est jamais réécrite)."""
+    pilote ou à un relecteur garde son réveil. Rend `{marked, restored}` : les
+    ids effectivement marqués et réactivés (une remise concurrente n'est
+    jamais réécrite)."""
+    none = {"marked": [], "restored": []}
     if storage.is_remote(db):
-        return []
+        return none
     item = db.query("SELECT assignee FROM work_items WHERE id = %s", (int(item_id),))
     if not item:
-        return []
+        return none
     recipients = []
     for name in [item[0].get("assignee"), *extra_recipients]:
         name = str(name or "").strip()
         if name and name not in recipients:
             recipients.append(name)
     if not recipients:
-        return []
+        return none
     rows = db.query(
         "SELECT id, sender, recipient, body, payload, kind, work_item_id"
         "  FROM agent_mailbox"
         " WHERE recipient = ANY(%s::text[]) AND delivered_at IS NULL"
         "   AND NOT (payload @> '{\"urgent\": true}'::jsonb)"
         "   AND NOT (payload @> '{\"human\": true}'::jsonb)"
-        "   AND NOT (payload @> '{\"info\": true}'::jsonb)"
         " ORDER BY id", (recipients,))
     marked: list[int] = []
+    restored: list[int] = []
     for row in rows:
-        found = superseded_block_verdict(db, row)
-        if not found:
-            continue
-        changed = db.query(
-            "UPDATE agent_mailbox"
-            "   SET payload = coalesce(payload, '{}'::jsonb) || %s::jsonb"
-            " WHERE id = %s AND delivered_at IS NULL"
-            "   AND NOT (payload @> '{\"info\": true}'::jsonb)"
-            " RETURNING id",
-            (json.dumps({"info": True,
-                         SUPERSEDED_BY_FREEZE: int(found["freeze"])}),
-             int(row["id"])))
-        if changed:
-            marked.append(int(row["id"]))
-    return marked
+        found = superseded_block_verdict(db, row, carried=carried)
+        tag = _payload(row).get(SUPERSEDED_BY_FREEZE)
+        if found:
+            if tag is not None and int(tag) == int(found["freeze"]):
+                continue
+            changed = db.query(
+                "UPDATE agent_mailbox"
+                "   SET payload = coalesce(payload, '{}'::jsonb) || %s::jsonb"
+                " WHERE id = %s AND delivered_at IS NULL"
+                " RETURNING id",
+                (json.dumps({"info": True,
+                             SUPERSEDED_BY_FREEZE: int(found["freeze"])}),
+                 int(row["id"])))
+            if changed:
+                marked.append(int(row["id"]))
+        elif tag is not None:
+            changed = db.query(
+                "UPDATE agent_mailbox"
+                "   SET payload = payload - %s::text - %s::text"
+                " WHERE id = %s AND delivered_at IS NULL"
+                "   AND payload @> '{\"info\": true}'::jsonb"
+                " RETURNING id",
+                (SUPERSEDED_BY_FREEZE, "info", int(row["id"])))
+            if changed:
+                restored.append(int(row["id"]))
+    return {"marked": marked, "restored": restored}
 
 
 def _nature(row: Any) -> str:

@@ -165,6 +165,58 @@ class SupersededVerdictMailTest(_ActivationFixture, PgTestCase):
         self.assertEqual(mail.passive_reason(row), "")
         self.assertIsNone(mail.superseded_block_verdict(self.db, row))
 
+    def test_la_tete_revenue_au_verdict_reactive_le_courrier(self):
+        # B mty-amh-impl-11 : gel A, verdict bloquant A, gel B, puis retour
+        # à A. A est de nouveau la tête courante : le blocage est actif et
+        # son courrier, requalifié au gel B, doit être réactivé.
+        message = self._mail()
+        self._block()
+        head_a = self.frozen
+        self._freeze_next("next")
+        self.assertEqual(mail.passive_reason(self._row(message)), "info")
+        self.frozen = head_a
+        self.freeze(hook=_NoDesignation())
+        row = self._row(message)
+        self.assertEqual(mail.passive_reason(row), "")
+        self.assertNotIn("info", row["payload"])
+        self.assertNotIn("verdict_superseded_by_freeze", row["payload"])
+        self.assertIsNone(mail.superseded_block_verdict(self.db, row))
+
+    def test_un_courrier_en_boite_survit_au_report_du_gel(self):
+        # B mty-amh-impl-12 : dans la transaction du gel B, la copie
+        # « verdict carried » n'existe pas encore. Le plan du report, lu
+        # avant le gel, garde le courrier actif ; une fois la copie écrite,
+        # il le reste.
+        message = self._mail()
+        self._block()
+        old = self.frozen
+        self._freeze_next("next")
+        self.assertEqual(mail.passive_reason(self._row(message)), "info")
+        result = mail.reconcile_pending_verdict_mail(
+            self.db, self.lot, extra_recipients=("author",),
+            carried=(("r1", old),))
+        self.assertEqual(result["restored"], [int(message)])
+        row = self._row(message)
+        self.assertEqual(mail.passive_reason(row), "")
+        self.assertNotIn("verdict_superseded_by_freeze", row["payload"])
+        work.milestone(
+            self.db, self.lot, "verdict", sha=self.frozen, actor="r1",
+            verdict="blocked", repo=self.repo.root, after_commit=[],
+            note="verdict carried: alignment test")
+        self.assertEqual(mail.passive_reason(self._row(message)), "")
+        self.assertIsNone(mail.superseded_block_verdict(
+            self.db, self._row(message)))
+
+    def test_le_plan_du_report_nomme_les_blocages_a_conserver(self):
+        from ameesh.freeze_gate import _carried_verdict_pairs
+        head_a, head_b = "a" * 40, "b" * 40
+        plan = {"carried": [
+            {"actor": "r1", "verdict": "blocked", "from": head_a},
+            {"actor": "r2", "verdict": "ok", "from": head_b},
+        ]}
+        self.assertEqual(_carried_verdict_pairs(plan), (("r1", head_a),))
+        self.assertEqual(_carried_verdict_pairs(None), ())
+
     # -- le tour ----------------------------------------------------------
     def _freeze_id(self):
         return int(self.db.query(
