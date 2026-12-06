@@ -1505,6 +1505,16 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 q.complete(request, 'compute stopped')
                 return 'stopped'
             result = request.get('result')
+            if (target.get('kind') == 'ci' and target.get('ci_transition') and state == 'running'
+                    and result in (HALT_INTENT, HALT_SENT, HALT_LATE)):
+                # #9931: these markers are only written while this host holds
+                # the transition slot (checked above: it no longer does). The
+                # cycle failed and its recovery resumed the runners and freed
+                # the slot, so no halt is in flight: return to active instead
+                # of keeping a drained, billed VM until a human steps in.
+                q.finish(request, 'obsolete', 'CI transition recovered without halt')
+                q.return_intent(host, reason='CI transition recovered without halt')
+                return 'CI transition recovered; return requested'
             if result in HALTING:
                 q.refresh_stop_intent(host)
             if result in (HALT_INTENT, HALT_SENT):
