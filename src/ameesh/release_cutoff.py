@@ -708,6 +708,22 @@ def ci_reading(project: "ProjectRelease", sha: str) -> dict:
             if workflow and (workflow not in by_workflow
                              or int(row["id"]) > int(by_workflow[workflow]["id"])):
                 by_workflow[workflow] = row
+        # #9894 : un workflow lancé à la main seulement (carte, disque CI) sur
+        # la tête, hors des requis, est une mesure ou une maintenance : en
+        # cours, il ne retient pas la release (§3, check facultatif en
+        # attente) et n'ouvre aucun lot ; il reste nommé dans
+        # `manual_pending`. Un rouge garde sa classe ; un workflow qui a
+        # aussi couru sur `push` ou `pull_request` n'est pas filtré.
+        required_names = {str(value if isinstance(value, str) else value[0])
+                          for value in (required or ())}
+        events_of: dict = {}
+        for row in suite.get("runs", ()):
+            events_of.setdefault(row.get("workflow") or "", set()).add(row.get("event") or "")
+        manual = {workflow for workflow, events in events_of.items()
+                  if workflow and events == {"workflow_dispatch"}
+                  and workflow not in required_names}
+        manual_pending = [name for name in pending if name in manual]
+        pending = [name for name in pending if name not in manual]
         for name in inconclusive:
             if name in by_workflow:
                 runs_of[name] = _run_ref(by_workflow[name])
@@ -735,7 +751,7 @@ def ci_reading(project: "ProjectRelease", sha: str) -> dict:
                           and not reading.get("missing") and not reading.get("unconcluded"))
         return dict(reading, green=acceptable, acceptable=acceptable,
                     negative=negative, pending=pending, inconclusive=inconclusive,
-                    inconclusive_runs=runs_of)
+                    inconclusive_runs=runs_of, manual_pending=manual_pending)
     except plan_github.GithubError as exc:
         raise TransientReleaseError("CI of %s unreadable: %s" % (sha[:12], exc)) from exc
 
