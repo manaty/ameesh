@@ -532,7 +532,8 @@ kill -KILL $$
         source = self.script()
         for stage in ("installer", "role", "redemarrer", "timers", "controler", "sante"):
             self.assertIn('debut_etape "$nom" ' + stage, source)
-        self.assertIn('STAGING_PROGRES="$SUIVI_PROGRES" "$VM_SH" agents', source)
+        # #9909 : l'appel des VM d'agents porte aussi FENETRE_NON_ADDITIVE.
+        self.assertRegex(source, r'STAGING_PROGRES="\$SUIVI_PROGRES"[^;]*"\$VM_SH" agents')
         vm = (self.ROOT / "deploy/mise-a-jour/vm.sh").read_text()
         self.assertEqual(vm.count('signaler_progres "${#restantes[@]}"'), 2)
 
