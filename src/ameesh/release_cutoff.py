@@ -709,18 +709,21 @@ def ci_reading(project: "ProjectRelease", sha: str) -> dict:
                              or int(row["id"]) > int(by_workflow[workflow]["id"])):
                 by_workflow[workflow] = row
         # #9894 : un workflow de mesure ou de maintenance (carte, disque CI)
-        # dont le dernier run sur la tête a été lancé à la main ou par sa
-        # planification, hors des requis et sans run `push` sur la tête : en
-        # cours, il ne retient pas la release (§3, check facultatif en
-        # attente) et n'ouvre aucun lot ; il reste nommé dans
-        # `manual_pending`. Un rouge garde sa classe ; un workflow de la
-        # suite relancé à la main (run `push` sur la tête) attend toujours.
+        # dont le run retenu par le rollup (`events` de radar.commit_ci, la
+        # dernière activité — jamais le plus grand identifiant, avis B
+        # d'impl-11) a été lancé à la main ou par sa planification, hors des
+        # requis et sans run `push` sur la tête : en cours, il ne retient pas
+        # la release (§3, check facultatif en attente) et n'ouvre aucun lot ;
+        # il reste nommé dans `manual_pending`. Un rouge garde sa classe ; un
+        # workflow de la suite relancé à la main (run `push` sur la tête)
+        # attend toujours ; un événement inconnu attend aussi.
         required_names = {str(value if isinstance(value, str) else value[0])
                           for value in (required or ())}
         pushed = {row.get("workflow") for row in suite.get("runs", ())
                   if row.get("event") == "push"}
-        manual = {workflow for workflow, row in by_workflow.items()
-                  if row.get("event") in ("workflow_dispatch", "schedule")
+        events = reading.get("events") or {}
+        manual = {workflow for workflow, event in events.items()
+                  if event in ("workflow_dispatch", "schedule")
                   and workflow not in pushed and workflow not in required_names}
         manual_pending = [name for name in pending if name in manual]
         pending = [name for name in pending if name not in manual]
