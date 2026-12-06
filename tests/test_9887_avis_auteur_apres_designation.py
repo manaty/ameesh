@@ -97,6 +97,13 @@ class AuthorHeadNoticeTest(_ActivationFixture, PgTestCase):
         self._author_note("Nouveau gel\n%s, corrigé." % self.frozen)
         self.assertEqual(mail.passive_reason(self._last()), "info")
 
+    def test_je_ne_fusionne_pas_reste_une_annonce(self):
+        # « je ne fusionne pas » informe sur l'auteur, ce n'est pas une
+        # défense adressée au relecteur.
+        self._author_note("#%d nouvelle tête %s ; je ne fusionne pas, le "
+                          "pilote s'en charge." % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "info")
+
     # -- ce qui réveille toujours ----------------------------------------
     def test_une_question_reveille(self):
         # #231383 : une question attend une réponse, même quand elle cite la
@@ -114,6 +121,28 @@ class AuthorHeadNoticeTest(_ActivationFixture, PgTestCase):
         # La tête doit être l'objet du message (première ligne), pas une
         # citation au fil d'un long texte.
         self._author_note("Bonjour,\n\nTon B est corrigé sur %s." % self.frozen)
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_un_arret_ou_une_faille_sur_la_tete_reveille(self):
+        # B cx2 #51341 : « Sur <sha>, arrête la revue : une faille… » n'est
+        # pas une annonce, même avec le SHA en première ligne.
+        self._author_note("Sur %s, arrête la revue : une faille vient d'être "
+                          "trouvée." % self.frozen[:12])
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_une_instruction_apres_l_annonce_reveille(self):
+        self._author_note("#%d nouvelle tête %s.\nVérifie le B avant de "
+                          "fusionner." % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_une_defense_adressee_apres_l_annonce_reveille(self):
+        self._author_note("#%d nouvelle tête %s.\nNe fusionne pas avant mon "
+                          "retour." % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
+    def test_une_defense_dans_l_annonce_reveille(self):
+        self._author_note("#%d nouvelle tête %s — ne fusionne pas encore."
+                          % (self.lot, self.frozen[:12]))
         self.assertEqual(mail.passive_reason(self._last()), "")
 
     def test_urgent_reste_urgent(self):

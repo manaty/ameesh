@@ -197,37 +197,75 @@ def _avatar_correspondence(db, *agents) -> bool:
     return any(fil.avatar_conversation(row) for row in rows)
 
 
-#: #8118 : une annonce de gel ouvre sur le gel (français et anglais), après un
-#: éventuel rappel de lot (« #8118 : … »). Conservée pour les avis dont la
-#: tête n'est pas sur la première ligne : #9887 ne rétrécit pas la règle.
-_FREEZE_ANNOUNCEMENT = re.compile(
-    r"^\s*(?:#\d+\s*[:\-—]\s*)?(?:nouveau\s+|new\s+)?(?:gel|freeze|frozen)\b",
-    re.IGNORECASE)
+#: #9887 : une annonce de tête **ouvre** sur l'annonce elle-même (après un
+#: rappel de lot éventuel) : « nouvelle tête <sha> », « gel <sha> »,
+#: « re-frozen at <sha> », « corrigé sur <sha> »… Un texte qui commence
+#: autrement (« Sur <sha>, … », « Précision … », « BLOCKED @<sha> ») n'est pas
+#: une annonce et réveille (B cx2 #51341).
+_HEAD_ANNOUNCEMENT = re.compile(
+    r"""(?ix)
+    ^\s*
+    (?:relecture\s+\#\d+\s*[,:]\s*)?          # « Relecture #9833, … »
+    (?:\#\d+\s*[:\-—]?\s*)?                   # rappel de lot
+    (?:
+        nouvelle\s+t[êe]te(?:\s+gel[ée]e)?
+      | nouveau\s+gel
+      | gel\b | freeze\b | frozen\b
+      | re-?frozen\b
+      | regel[ée]\b
+      | corrig[ée]\b
+      | correction\s+pouss[ée]e\s+et\s+gel[ée]e
+      | correctif\s+gel[ée]
+      | B\s+(?:trait[ée]|corrig[ée])
+      | your\s+B\b.*?\bfixed\s+in
+      | fixed\s+in
+    )""")
+
+#: #9887 (B cx2 #51341) : une annonce ne retient pas un arrêt ou un danger —
+#: « arrête la revue », « une faille »… réveillent.
+_HEAD_STOP = re.compile(
+    r"(?i)\b(?:arr[êe]te[rz]?|stop|annule[rz]?|suspend[rz]?|failles?|"
+    r"probl[èe]mes?|r[ée]gressions?|incidents?|dangers?|urgence|urgent|"
+    r"attention)\b")
+
+#: #9887 : une défense adressée au relecteur (« ne fusionne pas ») réveille ;
+#: « je ne fusionne pas » est une information sur l'auteur, pas une consigne.
+_HEAD_NEGATIVE = re.compile(
+    r"(?i)(?<![Jj]e\s)\bne\s+(?:pas|fusionne|pousse|d[ée]ploie|relance|merge|push)\b")
+
+#: #9887 : une instruction qui ouvre une ligne du texte ultérieur réveille.
+_HEAD_INSTRUCTION_LINE = re.compile(
+    r"""(?ix)
+    ^\s*(?:merci\s+de\s+|please\s+)?
+    (?:
+        ne\s+(?:pas|fusionne|pousse|d[ée]ploie|relance|merge|push)
+      | v[ée]rifie[rz]? | relis | r[ée]ponds | dis[- ](?:moi|le|nous)
+      | confirme[rz]? | pr[ée]cise[rz]? | corrige[rz]? | pousse[rz]?
+      | fusionne[rz]? | d[ée]ploie[rz]? | lance[rz]? | bloque[rz]?
+      | attends? | reprends | applique[rz]? | fais
+    )\b""")
 
 
-#: #9887 : l'avis d'un auteur annonce une tête quand il la cite dans sa
-#: **première ligne** — c'est l'objet du message — et ne pose pas de question.
-#: Le libellé est libre (« nouvelle tête <sha> », « re-frozen at <sha> »,
-#: « corrigé sur <sha> »…), contrairement à l'annonce de gel de #8118 qui
-#: ouvrait sur « gel » : les auteurs annoncent la tête autrement.
 def _announces_head(body: str, head: str) -> bool:
     """#9887 : le message n'annonce-t-il que cette tête gelée ?
 
-    La tête est reconnue par ses 12 premiers caractères dans la **première
-    ligne** du corps : un avis qui la cite au fil d'un long texte ne l'annonce
-    pas. L'annonce de gel de #8118 (« nouveau gel <sha> ») reste reconnue
-    quand le SHA est ailleurs dans le corps. Une question (« ? ») n'annonce
-    jamais : elle attend une réponse et réveille (#231383, B1 #45616). Le
-    silence ne se devine pas.
+    L'avis doit **ouvrir** sur l'annonce de la tête (« nouvelle tête <sha> »,
+    « gel <sha> », « re-frozen at <sha> », « corrigé sur <sha> »…) et citer
+    ses 12 premiers caractères ; une réponse, une précision ou une instruction
+    qui commence autrement réveille. Une question (« ? ») n'annonce jamais
+    (#231383, B1 #45616) ; un arrêt, un danger ou une instruction du texte
+    ultérieur non plus (B cx2 #51341). Le silence ne se devine pas.
     """
     text = str(body or "")
     sha = str(head or "").strip().lower()
-    if len(sha) < 12 or "?" in text:
+    if len(sha) < 12 or "?" in text or sha[:12] not in text.lower():
         return False
-    if _FREEZE_ANNOUNCEMENT.match(text) and sha[:12] in text.lower():
-        return True
-    opening = next((line for line in text.splitlines() if line.strip()), "")
-    return sha[:12] in opening.lower()
+    if not _HEAD_ANNOUNCEMENT.match(text):
+        return False
+    if _HEAD_STOP.search(text) or _HEAD_NEGATIVE.search(text):
+        return False
+    return not any(_HEAD_INSTRUCTION_LINE.match(line)
+                   for line in text.splitlines()[1:])
 
 
 def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
