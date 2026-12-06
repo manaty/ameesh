@@ -204,6 +204,11 @@ class TrainRunnerTest(PgTestCase):
         result = passage.step(self.db, before)
         self.assertEqual(result["result"], "idle", result)
         entry = result["enrollment"]["admitted"][0]["entry"]
+        # #9866: the admission instant is when freeze *and verdicts* complete
+        # (a few DB writes after `freeze_at`); step from it, never from a
+        # fixed second after the freeze, or a slow bench makes the row late.
+        admitted_at = float(result["enrollment"]["admitted"][0]["proof"]["members"][0]
+                            ["history"]["reviews"]["admitted_ts"])
         self.assertGreater(entry["generation"], original["generation"])
         self.assertEqual(result["enrollment"]["deferred"], [])
         self.assertEqual(self.api_calls, [])
@@ -212,14 +217,14 @@ class TrainRunnerTest(PgTestCase):
         other_db = db_mod.connect(self.__class__.cfg)
         self.addCleanup(other_db.close)
         restarted = self.passage(candidate=reader)  # No initial-history fixture on replay.
-        result = restarted.step(other_db, freeze_at + 1)
+        result = restarted.step(other_db, admitted_at + 1)
         self.assertEqual(result["result"], "ci", result)
         self.assertEqual(result["enrollment"]["admitted"][0]["entry"], entry)
         plan = result["plan"]
         self.assertEqual([train.identity(row) for row in plan["members"]], [train.identity(entry)])
         self.assertEqual(self.git(self.origin, "rev-parse", plan["branch"]), plan["head"])
         reader.reset_mock()
-        result = restarted.step(other_db, freeze_at + 2)
+        result = restarted.step(other_db, admitted_at + 2)
         self.assertEqual(result["result"], "awaiting-fire", result)
         self.assertNotIn("enrollment", result)
         reader.assert_not_called()
@@ -347,7 +352,7 @@ class TrainRunnerTest(PgTestCase):
         self.assertEqual(self.api_calls, [])
 
         # #2965/#9866: before its admission instant the candidate is late;
-        # no cutoff is involved, and the first pass after the freeze composes.
+        # no cutoff is involved, and the first pass after that instant composes.
         slot = freeze["at_ts"] - 1
         rules = FixtureMechanics(self.publisher, self.base, self.project.name)
         self.mechanics.load.side_effect = None
@@ -370,7 +375,12 @@ class TrainRunnerTest(PgTestCase):
             candidate, self.base, actor="restarted-fixture")
         self.assertEqual(replay, enrolled)
         self.assertEqual(self.ops.milestones(item_id, None), marks)
-        result = restarted.step(other_db, slot + 2)
+        # The freeze and its two verdicts complete the admission a few DB
+        # writes later; stepping at a fixed second after the freeze made the
+        # row late on a slow bench (packet #9923). Read the actual instant.
+        admitted_at = float(enrolled["proof"]["members"][0]["history"]["reviews"]
+                            ["admitted_ts"])
+        result = restarted.step(other_db, admitted_at + 1)
         self.assertEqual(result["result"], "ci", result)
         plan = result["plan"]
         self.assertEqual([train.identity(row) for row in plan["members"]], [train.identity(entry)])
