@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.21, 6 December 2026**. Scope: an
+Contract revision: **1.22, 6 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -93,6 +93,12 @@ reference of a bound agent date delegate in `ameesh-project-decision/1`, and
 an attachment's optional `milestone` with the Gantt `lots` and `progress` per
 phase; all additive to 1.19.
 Revision 1.21 adds `ameesh-project-decision/1` link verification by a bound agent link delegate (#9898, manaty/ameesh#7205): a top-level `approval` reference on `verify`, the `approval` and `delegated` receipt fields of a link event, and the same `delegates.links` / enrolled limited-login / L41 boundary as the date path; it is additive to 1.20.
+Revision 1.22 adds `estimate` on each lot of the `ameesh-portfolio-gantt/1` snapshot (#9913,
+manaty/ameesh#7221). It carries `minutes` (the estimate in force, as
+`estimate_minutes`), `kind` (`module` or `human`), `p80_minutes` and `metric`
+of the estimate in force, and the latest module estimate in `module`. The
+field is additive to 1.21, and a read-only application now needs SELECT
+on `work_item_estimates`.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
