@@ -7,7 +7,8 @@ import types
 import unittest
 from unittest import mock
 
-from ameesh import ci, storage, train_events, train_runner, train_store, work
+from ameesh import (canon_merge_notice, ci, merge_queue, storage, train_events,
+                    train_runner, train_store, work)
 from ameesh.runner import Runner
 from .support import PgTestCase
 
@@ -417,3 +418,22 @@ class TrainEventTransactionTest(PgTestCase):
         storage.of(self.db).ci.open_run("another/r", 4, **other)
         self.assertTrue(storage.of(self.db).ci.conclude("another/r", 4, "success"))
         self.assertIsNone(listener.wait(0.1))
+
+    def test_validated_move_wakes_the_train_without_any_packet_cutoff(self):
+        """#9866: the ready lot used to wait for the next compiled cutoff. The
+        explicit move to `validated` now carries the routing hint itself."""
+        listener = self.listener()
+        item = work.add(self.db, title="wake", app="event-test",
+                        branch="lot/9866-wake", branch_target="main")
+        self.db.execute("UPDATE work_items SET state = 'qa' WHERE id = %s",
+                        (item["id"],))
+        with mock.patch.object(merge_queue, "review_gate_for_item",
+                               return_value={"ok": True}), \
+                mock.patch.object(canon_merge_notice, "notify", return_value=None):
+            work.move(self.db, item["id"], "validated", actor="human:test")
+        event = listener.wait(3)
+        self.assertIsNotNone(event, "validated lot did not wake the train")
+        signal = json.loads(event["payload"])
+        self.assertEqual((signal["kind"], signal["project"], signal["target"]),
+                         ("verdict", "event-test", "main"))
+        self.assertIsNone(listener.wait(0.1), "the move emitted twice")

@@ -68,6 +68,11 @@ _INFLIGHT = "refs/ameesh/shadow-inflight/"
 #: #7978 : the clone owns its objects; a base the caller read outside it is
 #: fetched here, under a private ref, before comparing.
 _BASE_REF = "refs/ameesh/shadow-base/"
+#: #9866 : l'ombre compare un plan par créneau compilé. Sans cadence
+#: (`packets.cutoffs` absent du canon), elle n'a plus d'instant de comparaison :
+#: la passe rend un résultat nommé et se revoit dans cette borne, au lieu de
+#: lever une erreur mécanique à chaque réveil du service.
+NO_CADENCE_RECHECK_S = 3600.0
 
 
 def _atom(tag):
@@ -225,6 +230,10 @@ class Passage:
             raise train.TrainError("compiled canon belongs to another commit or project")
         if rules.ci_packet != "full":
             raise train.TrainError("shadow train requires full packet CI in the compiled canon")
+        if not getattr(rules, "packet_cutoffs", None):
+            return {"result": "no-cadence",
+                    "reason": "compiled canon declares no packet cadence; the shadow "
+                              "comparison has no cutoff"}, now + NO_CADENCE_RECHECK_S
         deadline = rules.next_packet(now)
         slot = rules.last_packet(now)
         reading = self.canon_reading(db)
