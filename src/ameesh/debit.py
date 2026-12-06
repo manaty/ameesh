@@ -2226,12 +2226,18 @@ def build(*, items: Iterable[Mapping[str, Any]],
                         continue
                 named = {int(match.group(1))
                          for match in _DECISION_REF_RE.finditer(note)}
-                # Une année (« décision 2026 ») et un numéro de lot ne sont
-                # pas des identifiants de décision (même lecture que #9846).
+                # Une année (« décision 2026 ») n'est pas un identifiant.
                 named = {number for number in named
                          if not 1900 <= number <= 2100}
-                named.discard(ident)
-                named.difference_update(by_id)
+                # #9888 : décisions et lots sont deux espaces d'identifiants
+                # distincts. Une collision avec un numéro de lot (le lot
+                # lui-même compris) n'écarte pas une référence qu'une demande
+                # ouverte du lot reconnaît explicitement : c'est la demande
+                # qui tranche, pas l'existence d'un lot du même numéro. Les
+                # autres numéros de lot restent des références de lot.
+                named.difference_update(set(by_id) - open_here)
+                if ident not in open_here:
+                    named.discard(ident)
                 state = state_by_lot.get(ident)
                 entry["open_decision"] = bool(
                     (named & open_here)

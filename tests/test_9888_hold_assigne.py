@@ -140,6 +140,47 @@ class SelfHoldDebitTest(unittest.TestCase):
         self.assertEqual([row["kind"] for row in report["slow_waits"]], ["hold"])
         self.assertEqual(report["totals"]["flagged_holds"], 1)
 
+    def test_decision_ouverte_en_collision_avec_un_numero_de_lot_reste_humaine(self):
+        # #9888 : décisions et lots sont deux espaces d'identifiants. Une
+        # décision ouverte du lot garde son effet même si un autre lot porte
+        # le même numéro ; le filtrage des numéros de lot ne doit pas
+        # l'écarter.
+        report = run(
+            items=[item(6625), item(246019)],
+            events=[event(6625, 1, T - 3 * H,
+                          "hold: attend la décision #246019 sur la prod")],
+            decisions=[{"id": 246019, "lot": 6625,
+                        "due_ts": T + 2 * H, "state": "pending"}])
+        self.assertEqual(report["slow_waits"], [])
+        self.assertEqual([row["lot"] for row in report["human_waits"]], [6625])
+        self.assertEqual(report["totals"]["flagged_holds"], 0)
+
+    def test_decision_ouverte_au_numero_du_lot_lui_meme_reste_humaine(self):
+        # #9888 : la collision peut porter sur le numéro du lot lui-même ;
+        # la demande ouverte du lot tranche de la même façon.
+        report = run(
+            items=[item(6625)],
+            events=[event(6625, 1, T - 3 * H,
+                          "hold: attend la décision #6625 sur la prod")],
+            decisions=[{"id": 6625, "lot": 6625,
+                        "due_ts": T + 2 * H, "state": "pending"}])
+        self.assertEqual(report["slow_waits"], [])
+        self.assertEqual([row["lot"] for row in report["human_waits"]], [6625])
+        self.assertEqual(report["totals"]["flagged_holds"], 0)
+
+    def test_une_decision_d_un_autre_lot_ne_fait_pas_d_un_numero_de_lot_une_decision(self):
+        # Contrôle de la désambiguïsation : le numéro cité reste un lot
+        # (présent dans items) ; une décision d'un autre lot portant le même
+        # numéro ne rend pas le self-hold humain.
+        report = run(
+            items=[item(6624), item(6625)],
+            events=[event(6625, 1, T - 3 * H,
+                          "hold: attend #6624 avant la bascule")],
+            decisions=[{"id": 6624, "lot": 1234,
+                        "due_ts": T + 2 * H, "state": "pending"}])
+        self.assertEqual([row["kind"] for row in report["slow_waits"]], ["hold"])
+        self.assertEqual(report["human_waits"], [])
+
     def test_hold_citant_une_dependance_declaree_n_est_pas_une_attente_d_agent(self):
         report = run(
             items=[item(6624, branch="lot/6624-amont"),
