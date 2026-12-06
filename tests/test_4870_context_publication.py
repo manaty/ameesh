@@ -558,6 +558,19 @@ class TurnContextEventTest(PgTestCase):
             mechanics.session_max_tokens(self.cfg, "deepseek",
                                          self.cfg.session_max_tokens))
         self.assertEqual(data["policy"]["session"], self.cfg.session_policy)
+        # #9852 : la politique dit sa révision, publie les réserves (même une
+        # valeur non déclarée, < 0) et la provenance de chaque réglage.
+        self.assertEqual(data["policy"]["contract_revision"],
+                         context_metrics.CONTRACT_REVISION)
+        self.assertEqual(data["policy"]["window_input_reserve"],
+                         self.cfg.window_input_reserve)
+        self.assertEqual(data["policy"]["window_output_reserve"],
+                         self.cfg.window_output_reserve)
+        # le canon de test déclare deepseek dans
+        # `context_max_tokens_by_harness` : la source est le harnais, pas l'hôte
+        self.assertEqual(data["policy"]["sources"]["context_max_tokens"],
+                         "harness:deepseek")
+        self.assertEqual(data["policy"]["sources"]["session_policy"], "host")
         self.assertIsNone(data["decision"]["close"])
         # Aucun texte libre du tour (prompt, réponse du harnais) ne fuit.
         encoded = json.dumps(data)

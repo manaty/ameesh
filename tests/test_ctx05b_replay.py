@@ -213,6 +213,29 @@ class InconnuesTest(unittest.TestCase):
                 self.assertEqual(cf["decision"], "none")
                 self.assertIn(nom, cf["unknowns"])
 
+    def test_reserves_du_tour_quand_le_candidat_les_omet(self):
+        """#9852 : une réserve publiée au tour est reprise ; absente, elle
+        reste inconnue au lieu d'être supposée zéro (§10.4 point 4)."""
+        line = resident(fixture("r4_cumulative_budget")[0])
+        line["C_last"]["value"] = 990_000
+        line["policy"]["window_input_reserve"] = 10_000
+        line["policy"]["window_output_reserve"] = 10_000
+        with_line = context_replay.replay_turns(
+            [copy.deepcopy(line)],
+            candidates(window_maintenance_share=0.5))[0]["counterfactual"]
+        explicit = context_replay.replay_turns(
+            [copy.deepcopy(line)], candidates(**WINDOW))[0]["counterfactual"]
+        self.assertEqual(with_line["window"], explicit["window"])
+        self.assertEqual(with_line["decision"], "compaction")
+        bare = copy.deepcopy(line)
+        del bare["policy"]["window_input_reserve"]
+        del bare["policy"]["window_output_reserve"]
+        cf = context_replay.replay_turns(
+            [bare], candidates(window_maintenance_share=0.5))[0]["counterfactual"]
+        self.assertEqual(cf["decision"], "none")
+        self.assertIn("G_input_reserve", cf["unknowns"])
+        self.assertIn("O_reserve_next", cf["unknowns"])
+
     def test_compaction_non_publiee_aucune_decision(self):
         line = resident(fixture("r4_cumulative_budget")[0])
         line["C_last"]["value"] = 990_000

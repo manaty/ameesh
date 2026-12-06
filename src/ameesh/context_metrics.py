@@ -62,6 +62,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 SCHEMA = "ameesh-context/1"
+#: révision du contrat publiée avec la politique du tour (CTX-01 r7).
+CONTRACT_REVISION = 7
 
 #: qualités du contrat §2.4
 MEASURED = "measured"
@@ -70,6 +72,9 @@ FALLBACK = "fallback"
 PARTIAL = "partial"
 UNKNOWN = "unknown"
 QUALITIES = (MEASURED, DERIVED, FALLBACK, PARTIAL, UNKNOWN)
+#: ordre de confiance pour préférer une source à une autre sans additionner
+#: deux mesures du même tour (CTX-02).
+_QUALITY_RANK = {MEASURED: 5, DERIVED: 4, PARTIAL: 3, FALLBACK: 2, UNKNOWN: 1}
 #: le nom **demandé** au lancement n'est pas une mesure runtime (§3.1) ; cette
 #: qualité ne s'applique qu'au nom du modèle, jamais à un compteur.
 REQUESTED = "requested"
@@ -599,6 +604,11 @@ class TurnNormalizer:
         self._journal_peak_partial = False
         self._journal_peak_reasons: tuple[str, ...] = ()
         self._journal_reason: str | None = None
+        #: #9852 : cumul des appels du tour lu au journal Codex. Il complète
+        #: ``R_turn``/``O``/``cache_read`` quand le flux n'a pas de point de
+        #: départ cumulé (``cumulative_baseline_unknown``) ; ce n'est jamais
+        #: additionné à un total de flux déjà mesuré.
+        self._journal_totals: dict[str, Measure] | None = None
         self._index: dict[tuple[bool, str], int] = {}
         self._content_counts = dict.fromkeys(CONTENT_COUNT_KEYS, 0)
         self._content_counts["tool_output_chars_by_tool"] = {}
@@ -842,6 +852,47 @@ class TurnNormalizer:
             self._journal_peak = self._journal_call.c_last
         return self
 
+    def journal_turn_total(self, usage: Mapping | None, *,
+                           partial: bool = False,
+                           reasons: Iterable[str] = ()) -> "TurnNormalizer":
+        """Le cumul **des appels du tour** lu au journal Codex (#9852).
+
+        ``codex exec --json`` publie un cumul de fil dont le point de départ
+        manque souvent : ``R_turn`` restait alors inconnu avec
+        ``cumulative_baseline_unknown`` sur tous les tours Codex. Le journal
+        porte déjà la somme des ``last_token_usage`` du tour (#7494, ``usage_total``
+        dans :meth:`cost.CostBook.codex_turn_last_call_usage`) ; c'est un
+        cumul de tour, sans base à retrancher, qui alimente ``R_turn``,
+        ``O`` et le cache lu. Il ne complète jamais un total de flux déjà
+        mesuré (priorité au flux, jamais d'addition) et n'entre pas dans
+        ``C_last``/``C_peak`` : ces mesures restent au dernier appel et au pic
+        du journal.
+
+        ``partial`` et ``reasons`` viennent du journal quand un appel du tour
+        est illisible : la somme est alors un minorant nommé, jamais présentée
+        comme complète.
+        """
+        self._ensure_open()
+        if self._session_mismatch or not isinstance(usage, Mapping):
+            return self
+        measure = call_measure(self.harness, usage, source=SOURCE_JOURNAL)
+        values = {
+            "reread": measure.reread,
+            "output": measure.o_last,
+            "cache_read": measure.cache_read,
+        }
+        extra = tuple(str(reason) for reason in (reasons or ()) if reason)
+        if partial and not extra:
+            extra = (REASON_CALL_USAGE_UNKNOWN,)
+        self._journal_totals = {
+            name: Measure(
+                value.value,
+                PARTIAL if (partial and value.value is not None) else value.quality,
+                _reasons(value.reasons, extra), "turn", value.source)
+            for name, value in values.items()
+        }
+        return self
+
     def journal_unavailable(self, reason: str | None = None) -> "TurnNormalizer":
         """Nomme le motif d'un journal Codex muet pour ce tour (#5148).
 
@@ -1000,6 +1051,11 @@ class TurnNormalizer:
                                    missing_reason=REASON_NO_CALL)
             cache_read = _sum_measures([call.cache_read for call in self._calls],
                                        missing_reason=REASON_NO_CALL)
+        # #9852 : le cumul du tour lu au journal Codex ne remplace une mesure
+        # de flux que s'il est plus complet (jamais les deux additionnés).
+        r_turn = self._prefer_journal_total("reread", r_turn)
+        output = self._prefer_journal_total("output", output)
+        cache_read = self._prefer_journal_total("cache_read", cache_read)
         cache_write = self._cache_write_measure()
         return {
             "C_last": c_last,
@@ -1011,6 +1067,28 @@ class TurnNormalizer:
             "cache_read_tokens": cache_read,
             "cache_write_tokens": cache_write,
         }
+
+    def _prefer_journal_total(self, name: str, current: Measure) -> Measure:
+        """Remplace un total de flux absent ou moins complet par celui du journal.
+
+        Le flux reste prioritaire à qualité égale ; le journal ne sert que
+        lorsque sa mesure est meilleure (tour Codex sans point de départ
+        cumulé, flux interrompu avant son total). Les deux ne sont jamais
+        additionnés.
+        """
+        total = (self._journal_totals or {}).get(name)
+        if total is None:
+            return current
+        if current.value is not None and (
+                total.value is None
+                or _QUALITY_RANK.get(current.quality, 0)
+                >= _QUALITY_RANK.get(total.quality, 0)):
+            return current
+        if total.value is None and current.value is None:
+            return Measure(None, current.quality,
+                           _reasons(current.reasons, total.reasons),
+                           current.granularity, current.source)
+        return total
 
     def _peak_measure(self, calls: list[CallMeasure]) -> Measure:
         """#6044 : le plus gros contexte d'appel du tour, fil principal.

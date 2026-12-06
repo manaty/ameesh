@@ -321,6 +321,57 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(result["measures"]["R_turn"]["value"], 600000)
         self.assertEqual(result["measures"]["R_turn"]["quality"], "measured")
 
+    def test_cumul_du_tour_au_journal_complete_r_turn_sans_base(self):
+        """#9852 : le journal Codex donne la somme des appels du tour, sans
+        point de départ cumulé ; R_turn et O deviennent mesurables."""
+        normalizer = context_metrics.TurnNormalizer(
+            "codex", session="ctx-codex-1", session_reread=500000)
+        normalizer.journal_call({"input_tokens": 60000,
+                                 "cached_input_tokens": 10000,
+                                 "output_tokens": 500})
+        normalizer.journal_turn_total({"input_tokens": 60000,
+                                       "cached_input_tokens": 10000,
+                                       "output_tokens": 500})
+        document = normalizer.finish()
+        measures = document["measures"]
+        self.assertEqual(measures["R_turn"]["value"], 60000)
+        self.assertEqual(measures["R_turn"]["quality"], "measured")
+        self.assertEqual(measures["R_turn"]["granularity"], "turn")
+        self.assertEqual(measures["R_turn"]["source"], "journal")
+        self.assertEqual(measures["R_session"]["value"], 560000)
+        self.assertEqual(measures["O"]["value"], 500)
+        self.assertNotIn("cumulative_baseline_unknown", measures["R_turn"]["reasons"])
+        # C_last reste l'appel du journal, jamais la somme du tour
+        self.assertEqual(measures["C_last"]["value"], 60000)
+
+    def test_cumul_du_journal_ne_double_pas_un_total_de_flux(self):
+        """#9852 : un total de flux mesuré reste prioritaire ; jamais l'addition."""
+        normalizer = context_metrics.TurnNormalizer(
+            "codex", session="ctx-codex-1", session_reread=500000,
+            cumulative={"input_tokens": 540000, "cached_input_tokens": 90000,
+                        "output_tokens": 2500})
+        normalizer.observe({"usage": {"input_tokens": 600000,
+                                      "cached_input_tokens": 100000,
+                                      "output_tokens": 3000}})
+        normalizer.journal_turn_total({"input_tokens": 999999,
+                                       "cached_input_tokens": 0,
+                                       "output_tokens": 9999})
+        measures = normalizer.finish()["measures"]
+        self.assertEqual(measures["R_turn"]["value"], 60000)
+        self.assertEqual(measures["O"]["value"], 500)
+        self.assertEqual(measures["R_turn"]["granularity"], "turn")
+
+    def test_cumul_du_journal_partiel_reste_minorant(self):
+        normalizer = context_metrics.TurnNormalizer("codex", session="ctx-codex-1")
+        normalizer.journal_turn_total(
+            {"input_tokens": 60000, "cached_input_tokens": 10000,
+             "output_tokens": 500},
+            partial=True)
+        measures = normalizer.finish()["measures"]
+        self.assertEqual(measures["R_turn"]["value"], 60000)
+        self.assertEqual(measures["R_turn"]["quality"], "partial")
+        self.assertIn("call_usage_unknown", measures["R_turn"]["reasons"])
+
 
 class DeepSeekTest(unittest.TestCase):
     def test_convention_dsh(self):

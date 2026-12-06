@@ -157,6 +157,73 @@ class CorpusLineTest(unittest.TestCase):
         with self.assertRaises(context_corpus.CorpusError):
             context_corpus.validate_line(broken)
 
+    def test_politique_sources_et_reserves_copiees(self):
+        """#9852 : la provenance des réglages et les réserves suivent au corpus."""
+        line = build(policy={
+            "contract": "ameesh-context/1",
+            "contract_revision": 6,
+            "session": "par-lot",
+            "context_max_tokens": 15000000,
+            "session_max_tokens": 150000,
+            "turn_max_seconds": 3600,
+            "window_input_reserve": 0.1,
+            "window_output_reserve": -1,
+            "sources": {
+                "context_max_tokens": "canon",
+                "session_max_tokens": "canon:harness",
+                "session_policy": "canon",
+                "window_input_reserve": "host",
+                "window_output_reserve": "default",
+            },
+        })
+        self.assertEqual(line["policy"]["contract_revision"], 6)
+        self.assertEqual(line["policy"]["turn_max_seconds"], 3600)
+        # une réserve non déclarée reste < 0, jamais zéro par défaut
+        self.assertEqual(line["policy"]["window_output_reserve"], -1)
+        self.assertEqual(line["policy"]["window_input_reserve"], 0.1)
+        self.assertEqual(line["policy"]["sources"]["context_max_tokens"], "canon")
+        self.assertEqual(line["policy"]["sources"]["window_output_reserve"], "default")
+        context_corpus.validate_line(line)
+
+    def test_politique_source_inconnue_refusee(self):
+        line = build()
+        line["policy"]["sources"] = {"prompt_secret": "canon"}
+        with self.assertRaises(context_corpus.CorpusError):
+            context_corpus.validate_line(line)
+
+    def test_version_de_harnais_et_partiel_recopies(self):
+        line = build(context_extra={"profile": {
+            "harness": "claude",
+            "harness_version": "2.1.296",
+            "model_effective": "claude-opus-5-5",
+            "model_quality": "measured",
+            "window_tokens": 1000000,
+            "window_quality": "measured",
+            "reasons": [],
+            "auxiliary_models": [],
+        }}, partial=True)
+        self.assertEqual(line["harness_version"], "2.1.296")
+        self.assertIs(line["partial"], True)
+        context_corpus.validate_line(line)
+
+    def test_sous_agents_separes_du_fil_principal(self):
+        """#9852 : les mesures des sous-agents restent lisibles à part."""
+        subs = {
+            "calls": 1,
+            "C_last": measure(4000),
+            "O_last": measure(50),
+            "R_turn": measure(4000),
+            "O": measure(50),
+            "cache": {"read_tokens": measure(0),
+                      "write_tokens": measure(0)},
+        }
+        line = build(context_extra={"subagents": subs})
+        self.assertEqual(line["subagents"]["calls"], 1)
+        self.assertEqual(line["subagents"]["R_turn"]["value"], 4000)
+        # le fil principal garde sa propre mesure
+        self.assertEqual(line["R_turn"]["value"], 1000)
+        context_corpus.validate_line(line)
+
     def test_serie_par_etape_recopiee_et_validee(self):
         series = {
             "steps": 3,

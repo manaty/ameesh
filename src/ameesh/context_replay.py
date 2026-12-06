@@ -168,6 +168,16 @@ def _session_policy(settings: Mapping, line: Mapping):
     return settings.get("session_policy") or (line.get("policy") or {}).get("session")
 
 
+def _reserve(settings: Mapping, line: Mapping, name: str):
+    """Une réserve observée au tour, sinon le sentinelle « non déclarée » (< 0).
+
+    Une réserve absente n'est jamais zéro : le contrat §10.4 interdit de la
+    supposer, et `window_maintenance` refuse alors la projection.
+    """
+    value = _setting(settings, line, name)
+    return -1 if value is None else value
+
+
 def _guards(line: Mapping, settings: Mapping) -> tuple[dict | None, dict | None, list[str]]:
     """(plafond de contexte, garde de taille, inconnues), comme `maybe_rotate`."""
     unknowns: list[str] = []
@@ -246,8 +256,8 @@ def _window(line: Mapping, settings: Mapping, *, compact_tried: bool,
         # `W` du profil du modèle effectif seulement ; hors résident, pas de `W`.
         window=_reliable(line, "W") if resident else None,
         share=share,
-        input_reserve=settings.get("window_input_reserve", -1),
-        output_reserve=settings.get("window_output_reserve", -1),
+        input_reserve=_reserve(settings, line, "window_input_reserve"),
+        output_reserve=_reserve(settings, line, "window_output_reserve"),
         compact_supported=line.get("harness") in resident_runner.NATIVE_COMPACT_HARNESSES,
         compact_tried=compact_tried)
     if compacted is None:
