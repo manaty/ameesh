@@ -241,3 +241,82 @@ class ClearEstimatePgTest(PgTestCase):
                           item["estimate_by"]), (90, "design", "dev5"))
         self.assertEqual([row["kind"] for row in self._history(lot["id"])],
                          ["human", "clear", "human"])
+
+    def test_a_clear_before_the_start_leaves_no_estimate_at_start(self):
+        lot = self._lot()
+        estimates.clear_estimate(self.db, lot["id"],
+                                 source="client-backlog-default", actor="dev5")
+        work.move(self.db, lot["id"], "build")
+        work.close_merged(self.db, lot["id"], sha="abcdef1")
+
+        # le lecteur du rapport ne ressuscite pas l'estimation effacée par le
+        # repli `f` : l'état au début est « aucune estimation ».
+        history = storage.of(self.db).work.estimate_history(app="p", limit=10)
+        self.assertEqual(len(history), 1)
+        self.assertIsNone(history[0]["estimate_minutes"])
+        self.assertFalse(history[0]["late"])
+        self.assertEqual(history[0]["revisions"], 1)
+
+        report = estimates.report(self.db, app="p")
+        self.assertEqual(report["delivered"], 1)
+        self.assertEqual(report["lots"], [])
+        self.assertEqual(report["excluded"]["no_estimate"], 1)
+        self.assertIn(lot["id"], report["excluded"]["no_estimate_ids"])
+        self.assertEqual(report["overall"]["lots"], 0)
+
+    def test_estimate_after_a_clear_before_the_start_is_the_one_at_start(self):
+        lot = self._lot()
+        estimates.clear_estimate(self.db, lot["id"],
+                                 source="client-backlog-default", actor="dev5")
+        estimates.set_estimate(self.db, lot["id"], "90m", source="design",
+                               actor="dev5")
+        work.move(self.db, lot["id"], "build")
+        work.close_merged(self.db, lot["id"], sha="abcdef1")
+
+        history = storage.of(self.db).work.estimate_history(app="p", limit=10)
+        self.assertEqual(history[0]["estimate_minutes"], 90)
+        self.assertEqual(history[0]["estimate_source"], "design")
+        self.assertFalse(history[0]["late"])
+        self.assertEqual(history[0]["revisions"], 2)
+        report = estimates.report(self.db, app="p")
+        self.assertEqual(report["lots"][0]["estimate_minutes"], 90)
+        self.assertFalse(report["lots"][0]["late"])
+
+    def test_estimate_after_the_start_is_late_even_after_an_earlier_clear(self):
+        lot = self._lot()
+        estimates.clear_estimate(self.db, lot["id"],
+                                 source="client-backlog-default", actor="dev5")
+        work.move(self.db, lot["id"], "build")
+        estimates.set_estimate(self.db, lot["id"], "90m", source="design",
+                               actor="dev5")
+        work.close_merged(self.db, lot["id"], sha="abcdef1")
+
+        # le repli `f` prend la première estimation POSÉE APRÈS le début : la
+        # 4 h effacée avant le début ne revient pas comme estimation tardive.
+        history = storage.of(self.db).work.estimate_history(app="p", limit=10)
+        self.assertEqual(history[0]["estimate_minutes"], 90)
+        self.assertEqual(history[0]["estimate_source"], "design")
+        self.assertTrue(history[0]["late"])
+        report = estimates.report(self.db, app="p")
+        self.assertEqual(report["lots"][0]["estimate_minutes"], 90)
+        self.assertTrue(report["lots"][0]["late"])
+        self.assertEqual(report["overall"]["lots"], 0)
+
+    def test_a_late_estimate_removed_by_a_clear_is_not_reported(self):
+        lot = self._lot()
+        estimates.clear_estimate(self.db, lot["id"],
+                                 source="client-backlog-default", actor="dev5")
+        work.move(self.db, lot["id"], "build")
+        estimates.set_estimate(self.db, lot["id"], "90m", source="design",
+                               actor="dev5")
+        estimates.clear_estimate(self.db, lot["id"], source="design", actor="dev5")
+        work.close_merged(self.db, lot["id"], sha="abcdef1")
+
+        # le repli `f` saute aussi l'estimation tardive qu'un `clear` a retirée
+        history = storage.of(self.db).work.estimate_history(app="p", limit=10)
+        self.assertIsNone(history[0]["estimate_minutes"])
+        self.assertFalse(history[0]["late"])
+        report = estimates.report(self.db, app="p")
+        self.assertEqual(report["lots"], [])
+        self.assertEqual(report["excluded"]["no_estimate"], 1)
+        self.assertIn(lot["id"], report["excluded"]["no_estimate_ids"])

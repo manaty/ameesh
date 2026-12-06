@@ -4423,18 +4423,33 @@ class WorkItems(interface.WorkItems):
             # en a une ; la ligne du module, écrite à la création à côté de
             # l'humaine, ne la remplace pas dans le rapport.
             # #9899 : la ligne d'effacement (`kind = 'clear'`) n'est jamais
-            # l'estimation en vigueur au début ; on lit la dernière estimation
-            # réelle avant le début.
+            # l'estimation en vigueur au début. L'état au début se lit APRÈS le
+            # dernier effacement : une estimation suivie d'un `clear` avant le
+            # début ne compte plus (avis B, 06/12).
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e"
             "                      WHERE e.work_item_id = w.id AND w.started_at IS NOT NULL"
             "                        AND e.at <= w.started_at"
             "                        AND coalesce(e.kind, 'human') <> 'clear'"
+            "                        AND NOT EXISTS (SELECT 1 FROM work_item_estimates c"
+            "                                         WHERE c.work_item_id = w.id"
+            "                                           AND c.kind = 'clear'"
+            "                                           AND c.at <= w.started_at"
+            "                                           AND (c.at, c.id) > (e.at, e.id))"
             "                      ORDER BY (coalesce(e.kind, 'human') <> 'human'),"
             "                               e.at DESC, e.id DESC LIMIT 1) b ON true"
+            # #9899 (avis B) : le repli `f` saute aussi les estimations qu'un
+            # `clear` a retirées, sinon une estimation effacée avant le début
+            # reviendrait par le repli ; il ne reprend pas non plus une ligne
+            # antérieure au début.
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e WHERE e.work_item_id = w.id"
             "                        AND coalesce(e.kind, 'human') <> 'clear'"
+            "                        AND (w.started_at IS NULL OR e.at > w.started_at)"
+            "                        AND NOT EXISTS (SELECT 1 FROM work_item_estimates c"
+            "                                         WHERE c.work_item_id = w.id"
+            "                                           AND c.kind = 'clear'"
+            "                                           AND (c.at, c.id) > (e.at, e.id))"
             "                      ORDER BY e.at, e.id LIMIT 1) f ON true"
             # #9775 : une révision est une estimation HUMAINE ; les lignes du
             # module (création, assignation) ne comptent pas comme corrections.
