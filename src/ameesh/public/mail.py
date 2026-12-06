@@ -1185,9 +1185,19 @@ def _reply_once(db: Db, name: str, claim: Lease, ident: int,
     """One reply transaction; ``threads`` receives the deferred thread write."""
     with db.transaction() as tx:
         # #7778 : le destinataire de la réponse (l'expéditeur de la demande,
-        # immuable) est lu sans verrou, pour prendre les deux lignes du
-        # registre dans l'ordre des noms avant toute autre prise.
+        # immuable) est lu sans verrou ; puis le verrou du lot (#9886, avant
+        # les lignes du registre) et les deux lignes du registre dans l'ordre
+        # des noms.
         asked = storage.of(tx).mailbox.get(ident)
+        # #9886 : une réponse qui rapporte un verdict bloquant prend le verrou
+        # du lot dans `mail.send` pour être classée sous le gel courant. Il se
+        # prend AVANT les lignes du registre : le gel tient `work_items` en
+        # écriture puis prend le registre de ses relecteurs ; l'inverse
+        # (registre, puis lot) interbloquerait avec une désignation.
+        lot = str((asked or {}).get("work_item_id") or "").strip()
+        if lot.isdigit():
+            tx.query("SELECT 1 FROM work_items WHERE id = %s FOR SHARE",
+                     (int(lot),))
         ok, reason, _row = registry.lease_agent_locked(
             tx, name, claim.owner, claim.epoch,
             peer=(str(asked.get("sender") or "") or None) if asked else None)

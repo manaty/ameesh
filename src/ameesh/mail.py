@@ -589,7 +589,11 @@ def send(
     review_request = (kind == "request" and isinstance(payload, dict)
                       and ("review_designation" in payload
                            or "review_request" in payload))
-    verdict_mail = bool(in_reply_to is None and not passive_head
+    # Une réponse reste active (c'est le dialogue, jamais l'annonce d'une
+    # désignation) mais peut porter un verdict de blocage : #9886 (B impl-11)
+    # la classe et la sérialise comme un envoi ordinaire, en gardant son fil
+    # dans le dépôt (`send_reply` plus bas).
+    verdict_mail = bool(not passive_head
                         and not storage.is_remote(db)
                         and not review_request
                         and _block_verdict_heads(probe))
