@@ -77,7 +77,7 @@ Un refus local et déterministe avant tout effet distant (#6978) n'est pas une
 publication incertaine : contrat CI audité différent ou absent à la tête du
 plan (`full-suite source differs…`, suite due absente, sélecteur Nexlink
 modifié), le plan passe `invalidated` avec `diagnosis.stage = publication` et
-la réservation est rendue ; le créneau suivant recompose. Une prévalidation
+la réservation est rendue ; la passe suivante recompose dès que la composition a changé. Une prévalidation
 indisponible (outillage absent au SHA) reste non bloquante. Seul un plan dont
 une passe antérieure a été incertaine (`publication_uncertain`) garde
 `publishing` et sa réservation, car il a pu être poussé.
@@ -90,7 +90,7 @@ n'aura jamais de run : il est terminé. Et si tous les membres du plan sont déj
 livrés, fusionnés ou clos par une autre voie, le plan est terminé quelle que
 soit la phase en attente, même pendant une CI. Dans les deux cas il passe
 `invalidated` avec `diagnosis.stage = draining`, la réservation est rendue, le
-journal le nomme et le créneau suivant recompose. Une CI `pending` réelle reste
+journal le nomme et la passe suivante recompose. Une CI `pending` réelle reste
 attendue.
 
 `train_cli abandon` sur un plan non donné dont le service vivant tient le bail
@@ -172,7 +172,13 @@ laisse son lot manquant (`sync.refused`) : une synchro non prouvée n'est pas un
 
 Rien n'est réservé, poussé, dispatché ni fusionné : aucun `merge_locks` de
 cible, aucune branche `integration/**`, aucune CI. C'est le mode qui doit
-tourner sur au moins deux paquets horaires réels avant la bascule.
+tourner sur au moins deux paquets réels avant la bascule.
+
+#9866 : l'ombre garde la cadence compilée, parce qu'elle compare un plan **par
+créneau**. Un canon sans `packets.cutoffs` n'a plus d'instant de comparaison :
+l'assemblage refuse l'ombre par son nom (`shadow mode needs a compiled packet
+cadence`), et un passage d'ombre construit à la main rend `no-cadence` au lieu
+de lever une erreur à chaque passe. Le mode actif, lui, n'a plus de cadence.
 
 Lecture :
 
@@ -189,7 +195,25 @@ paquet n'a pas encore atterri n'apparaît pas dans `comparisons`.
 
 Le passage réel du moteur #1467 : il compose la tête du paquet, publie la
 branche immuable `integration/train-*`, attend l'unique CI complète du paquet
-et fusionne au vert. La forme de cette preuve est celle du contrat CI du
+et fusionne au vert.
+
+#9866 (décision owner #244975 a) : plus de créneaux `packets.cutoffs`. Dès
+qu'un lot est admissible (preuve de gel et d'avis acquise, entrée en file
+manuelle incluse) et qu'aucun paquet n'est en cours, le train compose. La
+réservation de la cible sérialise toujours **une seule CI de paquet à la
+fois**. Après une fusion, la passe immédiate compose le paquet suivant en
+excluant les membres du paquet livré encore présents dans la file ; après une
+invalidation ou une composition vide, il ne recompose que si la composition a
+changé (sinon le même plan serait refusé ou vide à l'identique en boucle) ;
+une invalidation retente aussi la même composition au plus tard après le
+rythme d'une heure, pour qu'une cause transitoire ne l'endorme pas.
+Les réveils sont les événements de train (verdict, y compris le move explicite
+vers `validated`, CI terminale, feu, requalification) ; à défaut, le service
+relit une passe inactive dans l'heure (`IDLE_RECHECK_S`), une pause en dix
+minutes, et une cible tenue par un autre train en dix minutes. Ce ne sont pas
+des sondages de CI : la CI en cours reste réveillée par son événement terminal.
+
+La forme de cette preuve est celle du contrat CI du
 projet (voir « Contrat CI ») : pour ameesh, le run `push` de `paquet.yml`, dont
 le job `suite` appelle `tests.yml` (jobs appelés dans le même run, préfixés
 par le job appelant) ; pour Nexlink, les runs `workflow_dispatch` des seules
@@ -325,7 +349,7 @@ sources de la porte sur le canon épinglé (références configurées,
 plancher/drapeaux, familles compilées), ou qualifier un nouveau canon si
 l'épingle doit changer. Le plan d'ombre suit la lecture à chaque passage :
 `plan.canon` est réécrit si l'écart apparaît (ou se résout) après
-l'enregistrement du plan du créneau.
+l'enregistrement du plan.
 
 ## Contrat CI
 

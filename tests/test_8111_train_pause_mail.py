@@ -37,7 +37,6 @@ class PauseMailTest(unittest.TestCase):
         passage.project = SimpleNamespace(name="nexlink", target="develop", github="manaty/nexlink")
         passage.policy = SimpleNamespace(enabled=True)
         runtime = mock.Mock()
-        runtime.policy.schedule.next_packet.return_value = 10000
         runtime.load.return_value = {"phase": "paused", "plan": {
             "id": "b" * 64, "members": [{"work_item_id": 8087}]},
             "attempts": [{"ci": {"workflows": [{"run": 123}]}}]}

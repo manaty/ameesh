@@ -136,17 +136,16 @@ class ExpiredReservationTest(unittest.TestCase):
         self.assertFalse(self.ports.held)
 
     def test_expiry_in_build_beta_does_not_compose_over_a_running_ci(self):
-        # Le témoin demandé en build/beta : la coupure due (7300 > dernier
-        # départ 3600) ne part pas tant que la CI du paquet n'a pas d'issue
-        # terminale ; elle repart seulement après l'invalidation.
+        # Le témoin demandé en build/beta : le paquet suivant (le plan a
+        # démarré à 3600, la borne d'une heure est passée) ne part pas tant que
+        # la CI du paquet n'a pas d'issue terminale ; il repart seulement après
+        # l'invalidation.
         self.make()
         state = self.draining()
         previous = self.engine.epoch
-        schedule = types.SimpleNamespace(last_packet=lambda now: 7200.0)
         self.engine = train.Engine(self.ports, source="github.com/o/r",
                                    target="main",
-                                   policy=train.Policy(enabled=True, build_beta=True,
-                                                       schedule=schedule))
+                                   policy=train.Policy(enabled=True, build_beta=True))
         self.engine.epoch = previous      # même bail, autre politique
         self.expire(1500.0)
         probes = len(self.ports.probes)
@@ -157,7 +156,7 @@ class ExpiredReservationTest(unittest.TestCase):
         self.ports.ci_by_head[state["plan"]["head"]] = "green"
         self.assertEqual(self.engine.step(7301.0)["result"], "invalidated")
         self.assertEqual(len(self.ports.probes), probes)
-        # La cible est libérée : la passe suivante compose la coupure due.
+        # La cible est libérée : la passe suivante compose le paquet suivant.
         self.assertEqual(self.engine.step(7302.0)["result"], "ci")
         self.assertEqual(len(self.ports.probes), probes + 1)
 

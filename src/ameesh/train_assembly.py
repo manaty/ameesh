@@ -11,8 +11,9 @@ that caller:
   lot note or the current checkout;
 * ``processus/mecanique.yaml`` and ``federation.yaml`` are both read at that
   exact commit (``mechanics.load`` and ``train_policy.Versioned``), so the
-  packet calendar, the review counts and the automatic merge policy are the
-  audited ones;
+  review counts and the automatic merge policy are the audited ones; the
+  active train no longer reads a packet calendar (#9866), the shadow mode
+  still requires one;
 * the CI contract, the provenance provider and the packet reservation provider
   are named in the configuration and resolved to one exact module; an unknown
   name, an absent piece or a malformed value refuses by name, never by a
@@ -663,8 +664,12 @@ def _passage(cfg, spec: ProjectConfig, mode, report):
     if (rules.commit, rules.project) != (commit, spec.name):
         raise ConfigurationError("`%s`: compiled canon belongs to another commit or "
                                  "project" % where)
-    if not rules.packet_cutoffs:
-        raise ConfigurationError("`%s`: compiled canon declares no packet cadence "
+    if mode == "shadow" and not rules.packet_cutoffs:
+        # #9866 : le mode actif n'a plus de cadence de paquet. L'ombre, elle,
+        # compare un plan par créneau compilé : sans `packets.cutoffs`, elle
+        # n'a plus d'instant de comparaison et refuse par son nom au lieu de
+        # lever une erreur mécanique à la première passe.
+        raise ConfigurationError("`%s`: shadow mode needs a compiled packet cadence "
                                  "(packets.cutoffs)" % where)
     if rules.ci_packet != "full":
         raise ConfigurationError("`%s`: the train requires full packet CI in the compiled "
