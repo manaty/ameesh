@@ -653,6 +653,20 @@ vérifier (doctor, courrier). Une séquence saine menée ainsi passe
 `--sans-retour` à `actif.py` : l’attestation, sa copie partagée et le courrier
 portent « retour automatique désactivé ». Sans l’option, rien ne change.
 
+**Migration ou rollback appliqué à la main : rejeu des contrats obligatoire
+(#9903).** Une migration non additive posée par le bureau dans sa fenêtre, ou
+un rollback SQL de la marche manuelle, passe hors de `staging.sh` et de
+`poste.sh`, donc sans leurs rejeux. Juste après, et avant de relancer le
+moindre exécuteur, l’opérateur rejoue sous la même connexion (propriétaire des
+tables) `python -m ameesh.droits_limites`, `ameesh.droits_superviseur` puis
+`ameesh.droits_roles`, chacun avec `--sql-dir <source>/deploy/sql`
+(`AMEESH_EXECUTOR_ROLE` si l’exécutant est renommé) : sans défaut EXECUTE
+(#9897), une fonction révoquée de PUBLIC resterait sinon inaccessible à
+l’exécutant jusqu’au rejeu. Un refus arrête là, comme en staging.
+`installer-serveur.sh` et `basculer-mesh.sh copier` enchaînent déjà
+`droits_roles` après leur `ameesh migrate` ; le pod Kubernetes migre sous le
+rôle de l’exécuteur lui-même, propriétaire, sans contrat à rejouer.
+
 **Hôte déjà au commit visé (#6778).** Quand `installer` est sauté parce que
 l’hôte porte déjà le commit visé avant la séquence, un échec des étapes
 suivantes (`redemarrer`, `timers`, `controler`, `sante`) n’appelle pas
