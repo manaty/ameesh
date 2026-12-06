@@ -179,6 +179,28 @@ class TriggerTest(unittest.TestCase):
         self.assertIn("repli", alert["gesture"])
         self.assertIn("empreinte", alert["gesture"])
 
+    def test_short_packet_wait_is_listed_separately_until_two_hours(self):
+        lots = [{"id": 12, "app": "ameesh", "state": "intake"}]
+        for age, alerts in ((2 * H - 1, 0), (2 * H, 1)):
+            with self.subTest(age=age):
+                cap = measure(team(2, 8), open_lots=lots,
+                              footprint={12: [{"id": 9, "state": "qa"}]},
+                              packet_waits=[{"lot": 9, "packet_wait_since_ts": T - age}])
+                self.assertEqual(len(cap["alerts"]), alerts)
+                self.assertEqual(len(cap["projects"][0]["footprint_packet_wait_lots"]),
+                                 1 - alerts)
+                if alerts:
+                    self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+                else:
+                    self.assertIn("moins de 2 h", " ".join(debit._capacity_text(cap)))
+
+    def test_other_blocker_keeps_footprint_actionable(self):
+        cap = measure(team(2, 8),
+                      open_lots=[{"id": 12, "app": "ameesh", "state": "intake"}],
+                      footprint={12: [{"id": 9}, {"id": 10}]},
+                      packet_waits=[{"lot": 9, "packet_wait_since_ts": T - H}])
+        self.assertEqual(cap["alerts"][0]["footprint_lots"][0]["lot"], 12)
+
     def test_an_observation_window_holds_the_fallback(self):
         # #8199 : une fenêtre d'observation non échue tient le repli, même
         # quand un lot retenu par empreinte fait lever l'alerte.
