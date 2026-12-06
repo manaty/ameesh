@@ -2590,33 +2590,38 @@ def _disk_low_water(limits: dict, total) -> tuple[float | None, float | None]:
     return used_low, free_low
 
 
-def _disk_level_held(timeline, raw, released) -> bool:
-    """#9914: whether a level reason (`used`, `free`) is still in its episode.
-    Walk the timeline back to the last decisive sample: a raw breach holds the
-    episode, a sample back under the low-water mark releases it; the samples
-    in the hysteresis band change nothing. A timeline that never decides (the
-    level stayed in the band for the whole history) does not hold: without a
-    raise in the window, there is no episode to keep."""
+def _disk_level_state(timeline, raw, released) -> bool | None:
+    """#9914: whether a level reason (`used`, `free`) is held by the timeline,
+    or None when it does not decide. Walk the timeline back to the last
+    decisive sample: a raw breach returns True, a sample back under the
+    low-water mark returns False; the samples in the hysteresis band change
+    nothing. A timeline that never decides (the level stayed in the band for
+    the whole history) returns None: the caller then falls back on the
+    persisted episode."""
     for _when, free, total in reversed(timeline):
         if raw(free, total):
             return True
         if released(free, total):
             return False
-    return False
+    return None
 
 
 def _disk_reason_held(raw_now, released_now, active, timeline,
                       is_raw, is_released) -> bool:
     """#9914: state of one level reason for this sample. A raw breach raises
-    it, a decided return under the low-water mark releases it, a persisted
-    episode (`active`, kept by the notifier beyond the trend history) holds it
-    through the band; without either, the timeline is walked back to its last
-    decisive sample."""
+    it, a decided return under the low-water mark releases it. The timeline
+    is reconciled newest first: a release that happened while no notifier pass
+    observed it (host or notifier down) closes the episode even when the
+    persisted `active` flag is older. The persisted episode only covers a
+    timeline that stays in the band; it never overrides a decisive sample."""
     if raw_now:
         return True
     if released_now:
         return False
-    return bool(active) or _disk_level_held(timeline, is_raw, is_released)
+    state = _disk_level_state(timeline, is_raw, is_released)
+    if state is not None:
+        return state
+    return bool(active)
 
 
 def disk_warnings(reading: dict, limits: dict, history=(), episodes=None) -> list[dict]:

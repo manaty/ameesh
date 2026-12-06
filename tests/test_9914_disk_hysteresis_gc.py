@@ -202,6 +202,38 @@ class LevelHysteresisTest(unittest.TestCase):
         self.assertEqual(found, [])
         self.assertEqual(episodes, {})
 
+    def test_a_release_missed_between_passes_is_reconciled_from_history(self):
+        # the notifier last saw 86 % (active); it missed 78 % (release) then
+        # 82 % (band): the next pass reconciles the release from the history,
+        # and a later breach raises a new episode.
+        history = [stored(reading(99 * HOUR, 70 * GIB, rid=1)),
+                   stored(reading(99 * HOUR + 300, 110 * GIB, rid=2)),
+                   stored(reading(99 * HOUR + 600, 90 * GIB, rid=3))]
+        episodes = {"/": {"used": True}}
+        found = resources.disk_warnings(
+            reading(99 * HOUR + 900, 90 * GIB), LIMITS, history,
+            episodes=episodes)
+        self.assertEqual(found, [])
+        self.assertEqual(episodes, {})
+        found = resources.disk_warnings(
+            reading(99 * HOUR + 1200, 60 * GIB), LIMITS, history,
+            episodes=episodes)
+        self.assertEqual(found[0]["reasons"], ["used"])
+        self.assertEqual(episodes, {"/": {"used": True, "free": False}})
+
+    def test_a_free_release_missed_between_passes_is_reconciled(self):
+        total = 40 * GIB
+        history = [stored(reading(99 * HOUR, 14 * GIB, total, rid=1)),
+                   stored(reading(99 * HOUR + 300, 17 * GIB, total, rid=2)),
+                   stored(reading(99 * HOUR + 600, int(15.5 * GIB), total,
+                                  rid=3))]
+        episodes = {"/": {"free": True}}
+        found = resources.disk_warnings(
+            reading(99 * HOUR + 900, int(15.5 * GIB), total), LIMITS,
+            history, episodes=episodes)
+        self.assertEqual(found, [])
+        self.assertEqual(episodes, {})
+
     def test_free_fires_under_15_and_releases_above_the_margin(self):
         total = 40 * GIB        # 14 GiB free is 65 % used: no `used` reason
         history = [stored(reading(98 * HOUR, int(14.5 * GIB), total, rid=1)),
