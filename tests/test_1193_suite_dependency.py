@@ -4,6 +4,7 @@ written in the same operation as the creation), and the L165 queue never offers
 a lot whose explicit prerequisite is not finished."""
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 import unittest
@@ -165,14 +166,17 @@ class LockOrderTest(PgTestCase):
     def edges(self, item_id):
         return storage.of(self.db).work_dependencies.for_items([item_id])
 
-    def _wait_until_a_witness_waits(self, waiter, blocker, timeout=60.0) -> bool:
+    def _wait_until_a_witness_waits(self, pids, timeout=60.0) -> bool:
         """Attend que T1 soit effectivement bloquée par T2, pas un autre test."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if "t1" not in pids or "t2" not in pids:
+                time.sleep(0.05)
+                continue
             rows = self.db.query(
                 "SELECT count(*)::int AS n FROM pg_stat_activity"
                 " WHERE pid = %s AND wait_event_type = 'Lock'"
-                " AND %s = ANY(pg_blocking_pids(pid))", (waiter, blocker))
+                " AND %s = ANY(pg_blocking_pids(pid))", (pids["t1"], pids["t2"]))
             if int(rows[0]["n"]) > 0:
                 return True
             time.sleep(0.05)
@@ -192,8 +196,16 @@ class LockOrderTest(PgTestCase):
         def run(call, done, name):
             conn = db_mod.connect(self.cfg)
             try:
-                pids[name] = conn.query("SELECT pg_backend_pid() AS pid")[0]["pid"]
-                done["item"] = call(conn)
+                transaction = conn.transaction
+
+                @contextlib.contextmanager
+                def witnessed_transaction(*args, **kwargs):
+                    with transaction(*args, **kwargs) as tx:
+                        pids[name] = tx.query("SELECT pg_backend_pid() AS pid")[0]["pid"]
+                        yield tx
+
+                with mock.patch.object(conn, "transaction", side_effect=witnessed_transaction):
+                    done["item"] = call(conn)
             except Exception as exc:  # noqa: BLE001 — le témoin doit voir l'interblocage
                 done["error"] = "%s: %s" % (type(exc).__name__, exc)
             finally:
@@ -214,12 +226,8 @@ class LockOrderTest(PgTestCase):
             try:
                 self.assertTrue(entered.wait(60), "T2 n'a pas pris le verrou de sa ligne")
                 thread1.start()
-                # T1 publie son PID avant de tenter le verrou.
-                deadline = time.monotonic() + 60
-                while "t1" not in pids and thread1.is_alive() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertIn("t1", pids, done1)
-                self.assertTrue(self._wait_until_a_witness_waits(pids["t1"], pids["t2"]),
+                # Le PID peut changer si l'opération ouvre plusieurs transactions.
+                self.assertTrue(self._wait_until_a_witness_waits(pids),
                                 "T1 n'a pas attendu le verrou de T2")
             finally:
                 release.set()
