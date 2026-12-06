@@ -2,13 +2,13 @@
 
 | Champ | Valeur |
 |---|---|
-| **Version** | `ameesh-context/1`, révision 7 |
-| **Statut** | révision 7 (mesure CTX-02) ; stable à la fusion après verdict |
-| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) ; révision 7 du 2026-12-05 (#9852 : provenance de tous les réglages et réserves publiées, cumul Codex du tour, version de harnais/partiel/sous-agents au corpus) |
+| **Version** | `ameesh-context/1`, révision 8 |
+| **Statut** | révision 8 (décision résidente CTX-03, #9920) ; stable à la fusion après verdict |
+| **Date** | 2026-10-29 ; révision 2 du 2026-11-06 (`compact_tokens`) ; révision 3 du 2026-11-06 (`C_peak`, compactions Codex) ; révision 4 du 2026-11-09 (série par étape, #6433) ; révision 5 du 2026-11-15 (bloc `counts`, #7463/#7468) ; révision 6 du 2026-12-05 (revalidation au head 1.89.0 : précédence de la fiche canon #7674, marge de rotation #7825, profil publié CTX-03b, bloc `adapter` #6662, rôles #7792, modules CTX-04/05/06 livrés) ; révision 7 du 2026-12-05 (#9852 : provenance de tous les réglages et réserves publiées, cumul Codex du tour, version de harnais/partiel/sous-agents au corpus) ; révision 8 du 2026-12-06 (#9920 : la décision résidente lit la fenêtre du modèle principal effectif et n'invente ni après de compaction ni nouvelle demande sur un avant non remesuré) |
 | **Source** | plan `e18` (CTX-01), `conversation:smichea:2026-10-17:roadmap-gestion-contexte` ; découpage #4510 ; relance par la décision owner #244783 a du 2026-12-05 |
 | **Base de code** | `main` `a897089de` (release 1.89.0, 2026-12-05 10:01) ; canon appliqué `home @ 96217b9e9b11` |
 | **Classe** | documentation/contrat ; lots classés **sensible** (runner, reprise de session, comptabilité) : avis d'une autre famille, aucune configuration appliquée |
-| **Portée** | spécification, revalidation (r6) et instrumentation de mesure (r7, #9852) : aucun seuil, aucune configuration, aucun comportement de décision n'est modifié |
+| **Portée** | spécification, revalidation (r6), instrumentation de mesure (r7, #9852) et requalification de la source de la fenêtre de la décision résidente (r8, #9920) : aucun seuil, aucune configuration, aucun mode résident n'est modifié |
 
 Ce document fixe le **sens** des mesures de contexte avant toute modification de
 seuil. Il ne remplace ni les décisions 0018 (rotation), 0025 (session par lot)
@@ -788,9 +788,14 @@ tests, §10) et n'attendent qu'une décision d'activation.
   budget de performance et invariance dans
   [`ctx-02-mesures-contexte.md`](ctx-02-mesures-contexte.md). Observation
   seule, aucun seuil ni décision changés.
-* **CTX-03** (déjà livré) : `modelUsage` avec auxiliaire en premier ; alias ;
-  bascule de modèle ; `post_tokens` absent ; fenêtre `null` ; bloc `adapter`
-  absent.
+* **CTX-03** (déjà livré ; décision résidente requalifiée par #9920, r8) :
+  `modelUsage` avec auxiliaire en premier — le profil **et** la décision
+  résidente (`resident._on_result`, `_window` L81) retiennent la fenêtre du
+  modèle principal effectif ; modèle absent ou ambigu → `W=null` avec motif,
+  jamais la fenêtre d'un auxiliaire ou d'un modèle précédent ; une bascule de
+  modèle invalide `_window` et le profil ; `post_tokens` absent → aucun après
+  inventé et aucune nouvelle demande sur l'avant non remesuré ; une compaction
+  rejouée ne compte qu'une fois ; bloc `adapter` absent.
 * **CTX-04** (déjà livré, éteint) : budget de tour opt-in → clôture sûre sans
   rotation ; fenêtre connue → compactage/renouvellement ; budget legacy
   inchangé.
@@ -836,6 +841,7 @@ devient jamais une valeur par défaut silencieuse.
 | `ameesh-context-corpus/1` r4 | 2026-11-15 | #7463/#7468 : `counts` recopié sur liste blanche (compteurs entiers et noms d'outil bornés/filtrés), optionnel en lecture |
 | `ameesh-context/1` r6 | 2026-12-05 | revalidation au head 1.89.0 : précédence de la fiche canon (#7674), surcharge d'agent `session_max_tokens` (#5250), marge de rotation de 5 % (#7825), profil publié CTX-03b (#5146) et bloc `adapter` (#6662) ; couverture, deltas et inconnues au §10. Aucune valeur ni aucun seuil changé |
 | `ameesh-context/1` r7 | 2026-12-05 | #9852 (CTX-02) : `policy.contract_revision`, `turn_max_seconds`, réserves et `policy.sources` complets ; cumul Codex du tour (`usage_total`) pour `R_turn`/`O`/cache lu sans base cumulée ; observation seule, aucun seuil ni décision changés |
+| `ameesh-context/1` r8 | 2026-12-06 | #9920 (CTX-03) : la décision résidente legacy (`_window`, L81) lit la fenêtre du modèle principal effectif — même preuve runtime que le profil — et l'invalide au changement de modèle ; une compaction sans `post_tokens` n'invente pas l'après et ne fonde ni nouvelle demande ni renouvellement avant la mesure suivante. Aucun seuil, aucune configuration, aucun mode résident changés |
 | `ameesh-context-corpus/1` r5 | 2026-12-05 | #9852 : `harness_version`, `partial`, `subagents`, `policy.sources`/`contract_revision`/`turn_max_seconds`/réserves recopiés sur liste blanche ; optionnels en lecture, jamais `0` par défaut |
 
 ---
@@ -1124,6 +1130,7 @@ CTX-02 est la **mesure** sur des tours réels, pas la spécification.
 | `session_policy` | réglage de l'agent, sinon exécuteur | fiche du canon (`fresh_session: true` → `jamais`), puis avatar `preference` → `jamais` (#8204), puis agent, puis exécuteur |
 | Rotation de contexte | clôture au plafond, puis rotation | clôture au plafond ; rotation entre deux tours dès 95 % du plafond (#7825) ; mesure gardée au redémarrage (`LAST_CONTEXT_STATE`) |
 | Profil `W` | publication CTX-02b sans profil ; `W=null` en réel | `turn.context.profile` (CTX-03b #5146) ; `W` peut être `measured` en non résident Claude et en résident ; sinon `null` + `window_unknown` |
+| Décision résidente (L81) | première entrée de `modelUsage` (défaut R1 latent) | fenêtre du modèle principal effectif, même preuve que le profil (#9920, r8) ; compaction sans après non réutilisée |
 | Identité de compte | dans la clé de profil, non publiée | bloc additif `turn.context.adapter` (M4 #6662) : nom, identifiant de facturation, mode ; aucun secret |
 | Rôles | mapping dans `context_profile` | même mapping, source `roles.py` (#7792) ; premier rôle déclaré, sinon `other` |
 | CTX-04/05/06 | « cible » ou non livré | modules livrés (`reread_budget_due`, `window_maintenance`, `context_corpus`, `context_replay`, `context_pilot`), éteints par défaut |
@@ -1175,12 +1182,17 @@ que le contrat décrit.
    déclarée restant `< 0`. Un rejeu qui recalcule la projection les reçoit du
    tour observé quand le candidat les omet, et refuse la projection si elles
    manquent : jamais supposées zéro.
-5. **Décision résidente legacy vs profil.** Le profil CTX-03 résout correctement
-   le modèle principal (R1), mais le chemin de décision résident legacy
-   `resident._on_result` lit encore la première entrée `modelUsage` pour `W`.
-   Ce lot ne change pas la décision (hors périmètre) ; le profil est la mesure
-   de référence, la décision legacy reste à requalifier dans un lot dédié si
-   l'écart est observé en production.
+5. **Décision résidente legacy vs profil — fermé par #9920 (r8).** Le profil
+   CTX-03 résolvait le modèle principal (R1), mais le chemin de décision
+   résident legacy `resident._on_result` lisait la première entrée `modelUsage`
+   pour `W`. #9920 fait lire à la décision résidente (`_window`, L81) la même
+   preuve runtime que le profil : modèle principal **annoncé**, alias résolu
+   seulement par une table versionnée, sinon `null` + motif ; une bascule de
+   modèle invalide la fenêtre et le profil ; une compaction sans `post_tokens`
+   laisse l'avant comme dernière mesure mais n'autorise ni nouvelle demande de
+   compactage sur cet avant ni renouvellement, jusqu'à la mesure suivante — le
+   plafond dur garde sa priorité. Aucun seuil, aucune configuration et aucun
+   mode résident ne changent.
 6. **Seuils natifs et alias.** Les seuils natifs Claude/Codex et la politique
    DeepSeek/ACP restent inconnus ; aucune table d'alias n'est activée par
    défaut (`NO_ALIASES`). Une fenêtre ou un seuil non prouvé reste `null`.

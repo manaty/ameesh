@@ -4288,11 +4288,20 @@ class AgentWorker(threading.Thread):
                 % resident_runner.COMPACT_COMMAND,
                 meta={"action": "compaction", "etat": "sans-frontiere"})
             return False
-        self._conversation_state(
-            "Session compacted: context %s → %s tokens."
-            % (courant.compact_pre, courant.compact_post),
-            meta={"action": "compaction", "pre": courant.compact_pre,
-                  "post": courant.compact_post})
+        if courant.compact_post is None:
+            # Contrat §4.2 : sans après publié, la taille d'après reste
+            # inconnue ; l'avant n'est pas présenté comme un après.
+            self._conversation_state(
+                "Session compacted: context %s → unknown tokens (the harness "
+                "did not publish the after)." % courant.compact_pre,
+                meta={"action": "compaction", "pre": courant.compact_pre,
+                      "post": None})
+        else:
+            self._conversation_state(
+                "Session compacted: context %s → %s tokens."
+                % (courant.compact_pre, courant.compact_post),
+                meta={"action": "compaction", "pre": courant.compact_pre,
+                      "post": courant.compact_post})
         return True
 
     def _rotation_allowed(self) -> bool:
