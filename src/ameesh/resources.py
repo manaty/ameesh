@@ -2590,6 +2590,21 @@ def _disk_low_water(limits: dict, total) -> tuple[float | None, float | None]:
     return used_low, free_low
 
 
+def _disk_level_held(timeline, raw, released) -> bool:
+    """#9914: whether a level reason (`used`, `free`) is still in its episode.
+    Walk the timeline back to the last decisive sample: a raw breach holds the
+    episode, a sample back under the low-water mark releases it; the samples
+    in the hysteresis band change nothing. A timeline that never decides (the
+    level stayed in the band for the whole history) does not hold: without a
+    raise in the window, there is no episode to keep."""
+    for _when, free, total in reversed(timeline):
+        if raw(free, total):
+            return True
+        if released(free, total):
+            return False
+    return False
+
+
 def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
     """#2022: the volumes of `reading` to warn about BEFORE `min_disk_free`
     pauses the agents, one entry per volume: `path`, `free`, `total`,
@@ -2654,13 +2669,8 @@ def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
             previous = timeline[-(DISK_HOLD_SAMPLES - 1):] if DISK_HOLD_SAMPLES > 1 else []
         else:
             previous = timeline[-DISK_HOLD_SAMPLES:-1] if len(timeline) > 1 else []
-        prev = {"used": False, "free": False, "trend": False}
+        prev = {"trend": False}
         for when, past_free, past_total in previous:
-            if warn_used is not None and past_total:
-                prev["used"] = prev["used"] or \
-                    (1.0 - past_free / past_total) >= warn_used
-            if warn_free is not None and past_free < warn_free:
-                prev["free"] = True
             if trend_watched:
                 past_eta, past_gc = _trend_sample(samples, when, past_free,
                                                   past_total, gc, floor)
@@ -2668,17 +2678,39 @@ def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
                         and past_eta <= DISK_TREND_HORIZON_S:
                     prev["trend"] = True
         used_low, free_low = _disk_low_water(limits, total)
+        # #9914: a level reason holds until the timeline decisively shows the
+        # level back under its low-water mark. The last two samples are not
+        # enough: a level steady in the band would release after 10 min and
+        # re-raise on the next breach. The current reading is part of the
+        # timeline when it has a timestamp; without one, append it so a
+        # current release still decides.
+        walk = timeline if current_ts is not None else \
+            timeline + [(None, float(free), total)]
+        used_held = False
+        if used_low is not None and warn_used is not None:
+            used_held = _disk_level_held(
+                [sample for sample in walk if sample[2]],
+                lambda past_free, past_total:
+                    (1.0 - past_free / past_total) >= warn_used,
+                lambda past_free, past_total:
+                    (1.0 - past_free / past_total) < used_low)
+        free_held = False
+        if free_low is not None and warn_free is not None:
+            free_held = _disk_level_held(
+                walk,
+                lambda past_free, _past_total: past_free < warn_free,
+                lambda past_free, _past_total: past_free > free_low)
         reasons = []
-        if raw["used"] or (used is not None and used_low is not None
-                           and used >= used_low and prev["used"]):
+        if raw["used"] or used_held:
             reasons.append("used")
-        if raw["free"] or (free_low is not None and free <= free_low and prev["free"]):
+        if raw["free"] or free_held:
             reasons.append("free")
         if raw["trend"] or prev["trend"]:
             reasons.append("trend")
         if not reasons:
             continue
         out.append({"path": vol.get("path"), "free": free, "total": total, "used": used,
+                    "node_root": _volume_node_root(vol),
                     "reasons": reasons, "floor_eta_s": eta, "floor_crossed": crossed,
                     "image_gc_eta_s": round(gc_eta) if gc_eta is not None else None,
                     "critical": free < floor or (eta is not None

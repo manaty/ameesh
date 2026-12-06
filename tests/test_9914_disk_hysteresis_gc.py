@@ -30,9 +30,9 @@ GC_LIMITS = resources.thresholds({"resources": {
     "image_gc_high": "85%", "image_gc_target": "80%"}})
 
 
-def reading(ts, free, total=TOTAL, path="/", cgroup=None, rid=99):
+def reading(ts, free, total=TOTAL, path="/", cgroup=None, rid=99, paths=None):
     out = {"id": rid, "host": "pc", "sampled_ts": ts,
-           "volumes": [{"path": path, "paths": [path],
+           "volumes": [{"path": path, "paths": list(paths or [path]),
                         "disk_free_bytes": free, "disk_total_bytes": total}]}
     if cgroup is not None:
         out["cgroup"] = {"container": cgroup, "bounded": cgroup}
@@ -72,7 +72,8 @@ def episode_history(ts: float) -> list[dict]:
     return out
 
 
-def alert_at(history, when, free, limits=LIMITS, cgroup=None, rid=99):
+def alert_at(history, when, free, limits=LIMITS, cgroup=None, rid=99,
+             path="/", paths=None):
     """`_disk_soon_full_alert` over a mocked `disk_history`."""
     store = mock.MagicMock()
     store.hosts.disk_history.return_value = list(history)
@@ -80,7 +81,8 @@ def alert_at(history, when, free, limits=LIMITS, cgroup=None, rid=99):
     store.housekeeping.latest_by_path.return_value = []
     with mock.patch.object(storage, "of", return_value=store):
         return exploitation._disk_soon_full_alert(
-            None, reading(when, free, cgroup=cgroup, rid=rid), limits)
+            None, reading(when, free, cgroup=cgroup, rid=rid, path=path,
+                          paths=paths), limits)
 
 
 class ThresholdsTest(unittest.TestCase):
@@ -128,6 +130,35 @@ class LevelHysteresisTest(unittest.TestCase):
         found = resources.disk_warnings(reading(99 * HOUR, 110 * GIB),
                                         LIMITS, history)
         self.assertEqual(found, [])
+
+    def test_a_band_held_past_the_hold_stays_one_episode(self):
+        # raised at 86 %, then steady at 82 % (band 80-85 %) for five samples:
+        # still one episode, never a release after DISK_HOLD_SAMPLES samples.
+        history = [stored(reading(99 * HOUR, 70 * GIB, rid=1))]
+        for index in range(5):
+            history.append(stored(reading(99 * HOUR + 300 * (index + 1),
+                                          90 * GIB, rid=index + 2)))
+        found = resources.disk_warnings(
+            reading(99 * HOUR + 1800, 90 * GIB), LIMITS, history)
+        self.assertEqual(found[0]["reasons"], ["used"])
+        # 78 % is under the 80 % low-water mark: the episode releases
+        released = resources.disk_warnings(
+            reading(99 * HOUR + 2100, 110 * GIB), LIMITS, history)
+        self.assertEqual(released, [])
+
+    def test_a_free_band_held_past_the_hold_stays_one_episode(self):
+        total = 40 * GIB
+        history = [stored(reading(99 * HOUR, 14 * GIB, total, rid=1))]
+        for index in range(5):
+            history.append(stored(reading(99 * HOUR + 300 * (index + 1),
+                                          int(15.5 * GIB), total,
+                                          rid=index + 2)))
+        found = resources.disk_warnings(
+            reading(99 * HOUR + 1800, int(15.5 * GIB), total), LIMITS, history)
+        self.assertEqual(found[0]["reasons"], ["free"])
+        released = resources.disk_warnings(
+            reading(99 * HOUR + 2100, 17 * GIB, total), LIMITS, history)
+        self.assertEqual(released, [])
 
     def test_free_fires_under_15_and_releases_above_the_margin(self):
         total = 40 * GIB        # 14 GiB free is 65 % used: no `used` reason
@@ -306,6 +337,15 @@ class ContainerAdviceTest(unittest.TestCase):
         alert = alert_at([], 100 * HOUR, 60 * GIB, LIMITS)
         self.assertIn("space on the listed volumes (`ameesh menage`)",
                       alert["detail"])
+
+    def test_a_node_root_mounted_elsewhere_gets_the_gc_advice(self):
+        # N #9914: the advice follows `paths`, like `_volume_node_root`
+        alert = alert_at([], 100 * HOUR, 60 * GIB, GC_LIMITS, cgroup=True,
+                         path="/var/lib/containers",
+                         paths=["/", "/var/lib/containers"])
+        self.assertIn("node root", alert["detail"])
+        self.assertIn("crictl rmi --prune", alert["detail"])
+        self.assertNotIn("space on the listed volumes", alert["detail"])
 
     def test_the_gc_deadline_is_named_instead_of_the_floor(self):
         limits = resources.thresholds({"resources": {
