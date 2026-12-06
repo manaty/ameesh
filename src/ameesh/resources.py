@@ -142,6 +142,37 @@ DISK_TREND_MIN_SPAN_S = 3600.0
 #: 72 points cover the window — a few KB — and the least-squares fit sees
 #: the same line (a bucket is well under `DISK_TREND_MIN_SPAN_S`).
 DISK_TREND_STEP_S = 300.0
+#: #9914: hysteresis of the early warning. A reason that held on a sample is
+#: kept until the reason is clear for this many consecutive samples (the
+#: current one included, one sample per `DISK_TREND_STEP_S`: 15 min), so a
+#: garbage collection or a single image pull cannot resolve and re-raise the
+#: same episode (TPK, 06/12: raise, GC 42 s later, re-raise 2 min later, two
+#: Slack messages per cycle). The level reasons also release below a
+#: low-water mark, like a thermostat.
+DISK_HOLD_SAMPLES = 3
+#: #9914: the used-share low-water mark: `warn_disk_used` minus this margin,
+#: kept above the share `warn_disk_free` represents (the margin never makes
+#: the free-space threshold stricter than the used one).
+DISK_USED_HYSTERESIS = 0.05
+#: #9914: the free-space low-water mark is `warn_disk_free` plus this share
+#: (at least `DISK_FREE_HYSTERESIS_MIN`), so a level that just crossed the
+#: threshold is not re-armed by a small clean-up.
+DISK_FREE_HYSTERESIS = 0.10
+DISK_FREE_HYSTERESIS_MIN = 1024 ** 3
+#: #9914: the container runtime's image garbage collector, declared in the
+#: Host card (`policy.resources`): above `image_gc_high` used share it
+#: reclaims images down to `image_gc_target` (kubelet:
+#: `imageGCHighThresholdPercent` 85, `imageGCLowThresholdPercent` 80). When
+#: the trend would reach the pause floor only after the GC high-water mark,
+#: the floor is not a credible deadline: the GC reclaims first. No default:
+#: only a host whose runtime really does this declares it.
+IMAGE_GC_KEYS = ("image_gc_high", "image_gc_target")
+#: #9914: an explicit `policy.resources.warn_disk_trend: false` silences the
+#: projection on a host whose volume is replenished by something ameesh
+#: cannot model (default true: every volume keeps its trend).
+TREND_KEYS = ("warn_disk_trend",)
+#: #9914: booleans of `policy.resources` (not thresholds: no numeric merge)
+BOOLEAN_KEYS = TREND_KEYS
 #: #2022: zombies of a host at or over this count raise `host_zombies` — a
 #: warning, no pause (16/10, found by hand: 99 on ameesh-ci-3, 5 900 on the
 #: workstation, 11 000 on agents-1, #1749)
@@ -189,11 +220,12 @@ DEFAULT_MAX_CGROUP_THROTTLED = 0.5
 CGROUP_KEYS = ("max_cgroup_memory_used", "max_cgroup_throttled",
                "max_cgroup_cpu_used", "max_cgroup_throttled_periods")
 #: seuils exprimés en PART (0 < x <= 1, ou texte « 80% ») et non en octets
-FRACTION_KEYS = ("max_tmpfs_used", "warn_disk_used", *CGROUP_KEYS)
+FRACTION_KEYS = ("max_tmpfs_used", "warn_disk_used", *CGROUP_KEYS, *IMAGE_GC_KEYS)
 #: clés de seuil reconnues dans `policy.resources` (liste fermée)
 THRESHOLD_KEYS = ("min_mem_available", "max_swap_used", "max_load", "min_disk_free",
                   "max_tmpfs_used", *POWER_KEYS, *PRESSURE_KEYS,
-                  *BTRFS_KEYS, *WARN_KEYS, *ZOMBIE_KEYS, *CGROUP_KEYS)
+                  *BTRFS_KEYS, *WARN_KEYS, *ZOMBIE_KEYS, *CGROUP_KEYS,
+                  *IMAGE_GC_KEYS, *BOOLEAN_KEYS)
 #: dossier des sources d'alimentation (Linux) ; surchargé par les tests
 POWER_SUPPLY_ENV = "AMEESH_POWER_SUPPLY_DIR"
 POWER_SUPPLY_DIR = platform.host.POWER_SUPPLY_DIR
@@ -1914,6 +1946,16 @@ def thresholds(policy=None, *, local: bool = True,
     zombies = parse_count(raw.get("max_zombies"))
     warn_used = parse_fraction(raw.get("warn_disk_used"))
     warn_free = parse_bytes(raw.get("warn_disk_free"))
+    # #9914: the image GC is a pair (high > target); a lone or inconsistent
+    # declaration is ignored as a whole — no suppression, never a crash.
+    gc_high = parse_fraction(raw.get("image_gc_high"))
+    gc_target = parse_fraction(raw.get("image_gc_target"))
+    if not (gc_high is not None and gc_target is not None
+            and 0 < gc_target < gc_high <= 1):
+        gc_high = gc_target = None
+    trend = raw.get("warn_disk_trend")
+    if not isinstance(trend, bool):
+        trend = True  # absent or unreadable: the projection stays watched
     cpus = cpu_count() or 1
     return {
         "min_mem_available": DEFAULT_MIN_MEM_AVAILABLE if mem is None else mem,
@@ -1950,6 +1992,11 @@ def thresholds(policy=None, *, local: bool = True,
         # #2022: early disk warning (never a pause)
         "warn_disk_used": DEFAULT_WARN_DISK_USED if warn_used is None else warn_used,
         "warn_disk_free": DEFAULT_WARN_DISK_FREE if warn_free is None else warn_free,
+        # #9914: the projection and the runtime's image GC (no default: only
+        # a Host card that knows the runtime declares it)
+        "warn_disk_trend": trend,
+        "image_gc_high": gc_high,
+        "image_gc_target": gc_target,
         # #2022: zombies of the host (a warning, never a pause)
         "max_zombies": DEFAULT_MAX_ZOMBIES if zombies is None else zombies,
     }
@@ -1959,6 +2006,11 @@ def thresholds(policy=None, *, local: bool = True,
 #: des plafonds (plus strict = plus bas)
 FLOOR_KEYS = ("min_mem_available", "min_disk_free", *POWER_KEYS, *BTRFS_KEYS,
               "warn_disk_free")
+#: #9914 : quand deux fiches déclarent la clé, la valeur retenue est la plus
+#: CONSERVATRICE, qui est la plus HAUTE ici : `warn_disk_trend: true` garde la
+#: projection, et un GC plus haut (ou une cible plus haute, donc moins de
+#: place rendue) supprime moins d'alertes.
+CONSERVATIVE_HIGH_KEYS = (*FLOOR_KEYS, *BOOLEAN_KEYS, *IMAGE_GC_KEYS)
 #: provenance d'une limite qu'aucune fiche Host ne déclare
 DEFAULT_ORIGIN = "défaut"
 
@@ -1975,6 +2027,11 @@ def declared(policy) -> dict:
     if isinstance(scope, str) and scope in PRESSURE_SCOPES:
         out[PRESSURE_SCOPE_KEY] = scope
     for key in THRESHOLD_KEYS:
+        if key in BOOLEAN_KEYS:
+            value = raw.get(key)
+            if isinstance(value, bool):
+                out[key] = value
+            continue
         value = (finite_float(raw.get(key)) if key == "max_load"
                  else parse_count(raw.get(key)) if key in ZOMBIE_KEYS
                  else parse_fraction(raw.get(key)) if key in FRACTION_KEYS
@@ -2057,7 +2114,7 @@ def host_limits(canons, host: str, *, reading: dict | None = None,
             if key == "max_load" and pod:
                 continue
             current = best.get(key)
-            if current is None or (value > current[0] if key in FLOOR_KEYS
+            if current is None or (value > current[0] if key in CONSERVATIVE_HIGH_KEYS
                                    else value < current[0]):
                 best[key] = (value, label)
     for key, (value, label) in best.items():
@@ -2418,9 +2475,10 @@ def disk_floor_eta(points, floor: int) -> float | None:
     return max(0.0, (fitted - floor) / -slope)
 
 
-def _volume_series(history, path: str) -> list[tuple[float, int]]:
-    """(ts, free) of the volume `path` along `history` (readings); a reading
-    from before 0359 (no `volumes`) counts when its `disk_path` is `path`."""
+def _volume_history(history, path: str) -> list[tuple[float, int, int | None]]:
+    """(ts, free, total) of the volume `path` along `history` (readings); a
+    reading from before 0359 (no `volumes`) counts when its `disk_path` is
+    `path`."""
     out = []
     for past in history or ():
         ts = past.get("sampled_ts")
@@ -2428,13 +2486,145 @@ def _volume_series(history, path: str) -> list[tuple[float, int]]:
         match = next((v for v in vols if isinstance(v, dict) and (
             v.get("path") == path or path in (v.get("paths") or ()))), None)
         if match is not None:
-            out.append((ts, match.get("disk_free_bytes")))
+            out.append((ts, match.get("disk_free_bytes"), match.get("disk_total_bytes")))
         elif not vols and past.get("disk_path") == path:
-            out.append((ts, past.get("disk_free_bytes")))
+            out.append((ts, past.get("disk_free_bytes"), past.get("disk_total_bytes")))
     return out
 
 
-def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
+def _volume_series(history, path: str) -> list[tuple[float, int]]:
+    """(ts, free) of the volume `path` along `history` (readings)."""
+    return [(ts, free) for ts, free, _total in _volume_history(history, path)]
+
+
+def _disk_samples(history, path: str, ts, free, total) -> list[tuple[float, float, float | None]]:
+    """#9914: (ts, free, total) of the volume along the history and the current
+    reading, oldest first, one point per instant. The current reading wins on
+    a shared instant; a sample without a total borrows the current one (the
+    narrow history read always carries it, older rows may not)."""
+    points = list(_volume_history(history, path))
+    if ts is not None:
+        points.append((ts, free, total))
+    by_ts: dict[float, tuple[float, float | None]] = {}
+    for sample_ts, sample_free, sample_total in points:
+        if sample_ts is None or sample_free is None:
+            continue
+        by_ts[float(sample_ts)] = (float(sample_free),
+                                   sample_total if sample_total is not None else total)
+    return [(when, by_ts[when][0], by_ts[when][1]) for when in sorted(by_ts)]
+
+
+def image_gc_limits(limits: dict) -> tuple[float, float] | None:
+    """#9914: `(high, target)` used shares of the runtime's image GC, or None
+    when the host declares no (consistent) pair: `0 < target < high <= 1`."""
+    high, target = limits.get("image_gc_high"), limits.get("image_gc_target")
+    if high is None or target is None:
+        return None
+    try:
+        high, target = float(high), float(target)
+    except (TypeError, ValueError):
+        return None
+    if not 0 < target < high <= 1:
+        return None
+    return high, target
+
+
+def _volume_node_root(vol: dict) -> bool:
+    """#9914: the volume carries the node root: `/` is its path, or one of the
+    paths on the same filesystem. The image GC reclaims the runtime's images
+    there; another volume's floor is not made less credible by it."""
+    return vol.get("path") == "/" or "/" in (vol.get("paths") or ())
+
+
+def _trend_sample(samples, ts: float, free: float, total, gc,
+                  floor: int) -> tuple[float | None, float | None]:
+    """#9914: `(eta, gc_eta)` for one sample: `eta` is the seconds until the
+    floor by the fit of the sample's trailing `DISK_TREND_WINDOW_S`, or None
+    (not enough history, or no decline); `gc_eta` is the time until the image
+    GC's high-water mark when `gc` (`(high, target)`, or None) reclaims before
+    the floor. The measured floor breach takes precedence over the smoothed
+    trend."""
+    window = [(when, value) for when, value, _total in samples
+              if ts - DISK_TREND_WINDOW_S <= when <= ts]
+    if free < floor:
+        return 0.0, None
+    eta = disk_floor_eta(window, floor)
+    if eta is None:
+        return None, None
+    if gc is None or not total or eta > DISK_TREND_HORIZON_S:
+        return eta, None
+    high, target = gc
+    free_gc = float(total) * (1.0 - high)
+    free_target = float(total) * (1.0 - target)
+    # Already at or past the GC mark (nothing left to reclaim), or the GC's
+    # target itself is at/below the pause floor: the GC cannot keep the floor
+    # away, so the projection stays credible.
+    if free <= free_gc or free_target <= floor:
+        return eta, None
+    gc_eta = disk_floor_eta(window, int(free_gc))
+    if gc_eta is not None and gc_eta < eta:
+        return eta, gc_eta
+    return eta, None
+
+
+def _disk_low_water(limits: dict, total) -> tuple[float | None, float | None]:
+    """#9914: `(used_low, free_low)` — the low-water marks under which a level
+    reason that was already raised releases. `used_low` is
+    `warn_disk_used - DISK_USED_HYSTERESIS`, kept above the share
+    `warn_disk_free` represents, and always below `warn_disk_used`; `free_low`
+    is `warn_disk_free` plus a margin."""
+    warn_used, warn_free = limits.get("warn_disk_used"), limits.get("warn_disk_free")
+    used_low = None
+    if warn_used is not None:
+        used_low = float(warn_used) - DISK_USED_HYSTERESIS
+        if total and warn_free is not None:
+            # the used share that leaves exactly `warn_disk_free` free, less a
+            # hair: the free space at the low-water mark stays strictly above
+            # the free-space threshold
+            used_low = min(used_low, 1.0 - float(warn_free) / float(total) - 0.001)
+        used_low = max(0.0, min(used_low, float(warn_used) - 0.001))
+    free_low = None
+    if warn_free is not None:
+        free_low = float(warn_free) + max(DISK_FREE_HYSTERESIS_MIN,
+                                          int(float(warn_free) * DISK_FREE_HYSTERESIS))
+    return used_low, free_low
+
+
+def _disk_level_state(timeline, raw, released) -> bool | None:
+    """#9914: whether a level reason (`used`, `free`) is held by the timeline,
+    or None when it does not decide. Walk the timeline back to the last
+    decisive sample: a raw breach returns True, a sample back under the
+    low-water mark returns False; the samples in the hysteresis band change
+    nothing. A timeline that never decides (the level stayed in the band for
+    the whole history) returns None: the caller then falls back on the
+    persisted episode."""
+    for _when, free, total in reversed(timeline):
+        if raw(free, total):
+            return True
+        if released(free, total):
+            return False
+    return None
+
+
+def _disk_reason_held(raw_now, released_now, active, timeline,
+                      is_raw, is_released) -> bool:
+    """#9914: state of one level reason for this sample. A raw breach raises
+    it, a decided return under the low-water mark releases it. The timeline
+    is reconciled newest first: a release that happened while no notifier pass
+    observed it (host or notifier down) closes the episode even when the
+    persisted `active` flag is older. The persisted episode only covers a
+    timeline that stays in the band; it never overrides a decisive sample."""
+    if raw_now:
+        return True
+    if released_now:
+        return False
+    state = _disk_level_state(timeline, is_raw, is_released)
+    if state is not None:
+        return state
+    return bool(active)
+
+
+def disk_warnings(reading: dict, limits: dict, history=(), episodes=None) -> list[dict]:
     """#2022: the volumes of `reading` to warn about BEFORE `min_disk_free`
     pauses the agents, one entry per volume: `path`, `free`, `total`,
     `used` (share, None without a total), `reasons` (`used`: share at or
@@ -2444,10 +2634,21 @@ def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
     measured floor, otherwise None without a trend), `floor_crossed` and
     `critical` (floor already crossed, or reached within
     `DISK_TREND_CRITICAL_S`). A warning, never a breach: `pressure` ignores
-    it. A volume without a reading is skipped: nothing is guessed."""
+    it. A volume without a reading is skipped: nothing is guessed.
+
+    #9914: an episode does not flicker. A `used`/`free` reason raised on a
+    sample stays until the level falls under its low-water mark
+    (`_disk_low_water`); a `trend` reason stays until the projection is clear
+    for `DISK_HOLD_SAMPLES` consecutive samples. `image_gc_high`/`target` make
+    the projection step over the image GC's reclamation; `warn_disk_trend:
+    false` drops the trend reason altogether. `episodes` (optional, mutated)
+    is the durable level state per volume path, e.g. `{"/": {"used": true}}`,
+    persisted by the notifier so a band held beyond the trend history keeps
+    its episode."""
     floor = limits.get("min_disk_free") or 0
     warn_used = limits.get("warn_disk_used")
     warn_free = limits.get("warn_disk_free")
+    trend_watched = limits.get("warn_disk_trend", True) is not False
     vols = reading.get("volumes") or []
     if not vols and reading.get("disk_free_bytes") is not None:
         vols = [{"path": reading.get("disk_path"),
@@ -2457,28 +2658,102 @@ def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
         free = vol.get("disk_free_bytes") if isinstance(vol, dict) else None
         if free is None:
             continue
+        episode_key = str(vol.get("path") or "")
+        episode = None
+        if episodes is not None:
+            episode = episodes.get(episode_key)
+            if not isinstance(episode, dict):
+                episode = episodes[episode_key] = {}
         total = vol.get("disk_total_bytes")
         used = (1.0 - free / total) if total else None
-        reasons = []
-        if used is not None and warn_used is not None and used >= warn_used:
-            reasons.append("used")
-        if warn_free is not None and free < warn_free:
-            reasons.append("free")
-        series = _volume_series(history, vol.get("path"))
-        if reading.get("sampled_ts") is not None:
-            series.append((reading["sampled_ts"], free))
-        # The measured floor breach takes precedence over a smoothed trend
-        # (and does not require enough history for a fit).
+        ts = reading.get("sampled_ts")
+        samples = _disk_samples(history, vol.get("path"), ts, free, total)
+        current_ts = float(ts) if ts is not None else None
+        timeline = [sample for sample in samples
+                    if current_ts is None or sample[0] <= current_ts]
+        # the runtime's image GC reclaims the node root's images only
+        gc = image_gc_limits(limits) if _volume_node_root(vol) else None
         crossed = free < floor
-        eta = 0.0 if crossed else disk_floor_eta(series, floor)
-        if eta is not None and eta <= DISK_TREND_HORIZON_S:
-            reasons.append("trend")
+        if trend_watched and current_ts is not None:
+            eta, gc_eta = _trend_sample(samples, current_ts, float(free), total,
+                                        gc, floor)
         else:
+            eta, gc_eta = (0.0 if crossed else None), None
+        if gc_eta is not None and not crossed:
+            # the image GC reclaims before the floor: the floor deadline is
+            # not credible, so it neither raises the trend nor turns critical
             eta = None
+        if eta is not None and eta > DISK_TREND_HORIZON_S:
+            eta = None  # beyond the horizon: not a trend reason
+        raw = {
+            "used": used is not None and warn_used is not None and used >= warn_used,
+            "free": warn_free is not None and free < warn_free,
+            # the measured floor breach always warns, even with the projection
+            # switched off: `eta` is 0 there
+            "trend": eta is not None and eta <= DISK_TREND_HORIZON_S
+                     and (trend_watched or crossed),
+        }
+        if current_ts is None:
+            previous = timeline[-(DISK_HOLD_SAMPLES - 1):] if DISK_HOLD_SAMPLES > 1 else []
+        else:
+            previous = timeline[-DISK_HOLD_SAMPLES:-1] if len(timeline) > 1 else []
+        prev = {"trend": False}
+        for when, past_free, past_total in previous:
+            if trend_watched:
+                past_eta, past_gc = _trend_sample(samples, when, past_free,
+                                                  past_total, gc, floor)
+                if past_gc is None and past_eta is not None \
+                        and past_eta <= DISK_TREND_HORIZON_S:
+                    prev["trend"] = True
+        used_low, free_low = _disk_low_water(limits, total)
+        # #9914: a level reason holds until the timeline decisively shows the
+        # level back under its low-water mark. The last two samples are not
+        # enough: a level steady in the band would release after 10 min and
+        # re-raise on the next breach. The current reading is part of the
+        # timeline when it has a timestamp; without one, append it so a
+        # current release still decides.
+        walk = timeline if current_ts is not None else \
+            timeline + [(None, float(free), total)]
+        used_held = False
+        if used_low is not None and warn_used is not None:
+            used_walk = [sample for sample in walk if sample[2]]
+            used_held = _disk_reason_held(
+                raw["used"],
+                used is not None and used < used_low,
+                # without a total the share is unknown: an old episode cannot
+                # be kept, or it would stick forever
+                bool(episode and episode.get("used")) and used is not None,
+                used_walk,
+                lambda past_free, past_total:
+                    (1.0 - past_free / past_total) >= warn_used,
+                lambda past_free, past_total:
+                    (1.0 - past_free / past_total) < used_low)
+        free_held = False
+        if free_low is not None and warn_free is not None:
+            free_held = _disk_reason_held(
+                raw["free"], free > free_low,
+                bool(episode and episode.get("free")),
+                walk,
+                lambda past_free, _past_total: past_free < warn_free,
+                lambda past_free, _past_total: past_free > free_low)
+        if episode is not None:
+            episode["used"] = bool(used_held)
+            episode["free"] = bool(free_held)
+            if not any(episode.values()):
+                episodes.pop(episode_key, None)
+        reasons = []
+        if raw["used"] or used_held:
+            reasons.append("used")
+        if raw["free"] or free_held:
+            reasons.append("free")
+        if raw["trend"] or prev["trend"]:
+            reasons.append("trend")
         if not reasons:
             continue
         out.append({"path": vol.get("path"), "free": free, "total": total, "used": used,
+                    "node_root": _volume_node_root(vol),
                     "reasons": reasons, "floor_eta_s": eta, "floor_crossed": crossed,
+                    "image_gc_eta_s": round(gc_eta) if gc_eta is not None else None,
                     "critical": free < floor or (eta is not None
                                                  and eta <= DISK_TREND_CRITICAL_S)})
     out.sort(key=lambda w: (not w["critical"], w["floor_eta_s"] is None,
@@ -2683,6 +2958,8 @@ def fmt_value(key: str, value) -> str:
         return "%.2f" % float(value)
     if key in ZOMBIE_KEYS:
         return "%d" % int(value)
+    if key in BOOLEAN_KEYS:
+        return "yes" if value else "no"
     if key in FRACTION_KEYS:
         return "%d %%" % round(float(value) * 100)
     if key in POWER_KEYS:

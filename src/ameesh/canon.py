@@ -5686,6 +5686,14 @@ class _Loader:
                              **where, **subject)
                     continue
                 parsed[key] = count
+            elif key in resources_mod.BOOLEAN_KEYS:
+                # #9914: a switch, not a threshold
+                if not isinstance(value, bool):
+                    self.add("host-policy-invalid", ERROR,
+                             "`policy.resources.%s`: boolean expected (true or false)"
+                             % key, **where, **subject)
+                    continue
+                parsed[key] = value
             elif key in resources_mod.FRACTION_KEYS:
                 part = resources_mod.parse_fraction(value)
                 if part is None:
@@ -5711,6 +5719,25 @@ class _Loader:
                              % key, **where, **subject)
                     continue
                 parsed[key] = octets
+        # #9914: the image GC is a pair (high > target); a lone or inverted
+        # declaration is an error, never a silent half-configured GC.
+        gc_declared = [key for key in resources_mod.IMAGE_GC_KEYS
+                       if raw.get(key) is not None]
+        if gc_declared:
+            missing = [key for key in resources_mod.IMAGE_GC_KEYS
+                       if raw.get(key) is None]
+            if missing:
+                self.add("host-policy-invalid", ERROR,
+                         "`policy.resources.image_gc_high` and `.image_gc_target`: "
+                         "both are required for the image GC (missing %s)"
+                         % ", ".join(missing), **where, **subject)
+            else:
+                high = parsed.get("image_gc_high")
+                target = parsed.get("image_gc_target")
+                if high is not None and target is not None and not target < high:
+                    self.add("host-policy-invalid", ERROR,
+                             "`policy.resources.image_gc_target` must be below "
+                             "`image_gc_high`", **where, **subject)
         # L159c : plafonds mémoire des unités d'agent (tailles, > 0)
         for key in resources_mod.AGENT_MEMORY_KEYS:
             value = raw.get(key)

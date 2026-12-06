@@ -341,6 +341,10 @@ class LimitesPhysiquesTest(_Canons, unittest.TestCase):
             # #7675 (E3b): no default, an undeclared host keeps them unwatched
             "max_cgroup_cpu_used": None,
             "max_cgroup_throttled_periods": None,
+            # #9914: trend on by default, image GC undeclared
+            "warn_disk_trend": True,
+            "image_gc_high": None,
+            "image_gc_target": None,
         })
         self.assertEqual(got["max_agents"], 3)
         self.assertEqual(got["origin"], {
@@ -361,6 +365,9 @@ class LimitesPhysiquesTest(_Canons, unittest.TestCase):
             "max_cgroup_throttled": resources.DEFAULT_ORIGIN,
             "max_cgroup_cpu_used": resources.DEFAULT_ORIGIN,
             "max_cgroup_throttled_periods": resources.DEFAULT_ORIGIN,
+            "warn_disk_trend": resources.DEFAULT_ORIGIN,
+            "image_gc_high": resources.DEFAULT_ORIGIN,
+            "image_gc_target": resources.DEFAULT_ORIGIN,
             "max_agents": ID_T})
         self.assertEqual(got["fiches"], [ID_A, ID_T])
         # une fiche qui se tait n'impose pas le défaut à celle qui déclare
