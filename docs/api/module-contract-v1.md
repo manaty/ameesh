@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.20, 4 December 2026**. Scope: an
+Contract revision: **1.21, 6 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -92,6 +92,7 @@ Project-card notes in every summary and detail, the top-level `approval`
 reference of a bound agent date delegate in `ameesh-project-decision/1`, and
 an attachment's optional `milestone` with the Gantt `lots` and `progress` per
 phase; all additive to 1.19.
+Revision 1.21 adds `ameesh-project-decision/1` link verification by a bound agent link delegate (#9898, manaty/ameesh#7205): a top-level `approval` reference on `verify`, the `approval` and `delegated` receipt fields of a link event, and the same `delegates.links` / enrolled limited-login / L41 boundary as the date path; it is additive to 1.20.
 
 The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -995,6 +996,25 @@ stored on the attachment, inherited by `verify` and cleared by `detach`; it
 appears on each attachment path and explicit link, and in the lot's
 `milestones` list. The Gantt view adds `lots` and `progress` (`lots`,
 `started`, `closed`, counts by lot `states`) to each milestone.
+
+## Delegated link verification (#9898)
+
+A Project card's `delegates.links` may name an `agent:` principal. A `verify`
+document from that bound agent carries a top-level `approval` object with
+`human`, `at` and `ref` instead of a signed decision: the project's responsible
+human or a human link delegate, an ISO 8601 instant with a timezone, and the
+client's external reference (at most 500 characters). `ameesh portfolio apply`
+resolves the agent's active L41 session binding from the process ancestry; the
+receipt records `binding_id`, `approval` and `delegated: true`. The SQL guard
+rechecks the link delegation, the enrolled limited login (`session_user` in
+`limited_logins`), the agent's registered host, the active L41 binding and the
+exact approval shape; it does not verify the client's external confirmation.
+The card is the authority granted to that agent. The signed path is unchanged:
+the responsible human or a human link delegate still applies a `verify` with a
+top-level `signed_decision` from the storage-owner connection, an agent never
+uses `signed_decision`, and exactly one of the two authorizations verifies. An
+approval-based verification has no `roadmap-verify` scope clause. No
+`SECURITY DEFINER` function is involved.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
