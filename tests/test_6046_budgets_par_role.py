@@ -155,10 +155,12 @@ class LectureParTourTest(unittest.TestCase):
                 "window_input_reserve": "default",
                 "window_output_reserve": "default",
             })
-            self.assertEqual(lu.call_count, 1)
+            # le bloc gardé au tour, plus une lecture fraîche pour le seuil de
+            # session, dont la source suit la valeur (#9879)
+            self.assertEqual(lu.call_count, 2)
             worker._canon_session = _SESSION_UNREAD  # ce que fait `_run_turn`
             AgentWorker.turn_reread_budget(worker)
-            self.assertEqual(lu.call_count, 2)
+            self.assertEqual(lu.call_count, 3)
 
     def test_canon_illisible_lecture_d_avant(self):
         worker = SimpleNamespace(cfg=HOTE, agent={"roles": ["relecture"]})

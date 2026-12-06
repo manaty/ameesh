@@ -3261,12 +3261,18 @@ class AgentWorker(threading.Thread):
         retombe donc sur le seuil commun (#4448), jamais sur un seuil de
         harnais périmé.
         """
+        return AgentWorker.session_max_tokens_setting(self, harness)[0]
+
+    def session_max_tokens_setting(self, harness: str | None = None) -> tuple[float, str]:
+        """#9879 : le seuil de `session_max_tokens` et sa source, lus d'un
+        même bloc frais : publiés ensemble, ils ne peuvent venir de deux
+        canons différents si le canon change pendant le tour."""
         from . import mechanics
         from .exploitation import session_max_tokens_source
         harnais = self._ledger_harness() if harness is None else harness
         return session_max_tokens_source(
-            self.agent or {}, harnais or "", self.runner.session_max_tokens,
-            mechanics.session_block(self.cfg))[0]
+            getattr(self, "agent", None) or {}, harnais or "",
+            self.runner.session_max_tokens, mechanics.session_block(self.cfg))
 
     def _restore_session_counters(self) -> None:
         """#4448 : reprendre les compteurs de la session depuis le grand livre.
@@ -3360,13 +3366,17 @@ class AgentWorker(threading.Thread):
         return effective_compact_tokens(getattr(self, "agent", None),
                                         AgentWorker.canon_session(self))
 
-    def context_setting_sources(self) -> dict:
+    def context_setting_sources(self, session_max_source: str | None = None) -> dict:
         """#6046/#9852 : la source de chaque réglage de contexte publiée dans
         `turn.context.policy` (`agent`, `role:<classe>`, `canon`, `avatar`,
         `harness:<nom>`, `host`, `default`). Une réserve non déclarée (`< 0`)
-        est `default` ; une valeur positive ou nulle vient de l'hôte."""
+        est `default` ; une valeur positive ou nulle vient de l'hôte.
+
+        #9879 : `session_max_source`, la source lue avec la valeur publiée
+        (`session_max_tokens_setting`) ; sans elle, relue du bloc frais, comme
+        le seuil, jamais du bloc gardé au tour."""
         from .exploitation import (compact_tokens_source, context_max_tokens_source,
-                                   session_max_tokens_source, session_policy_source,
+                                   session_policy_source,
                                    turn_max_seconds_source,
                                    turn_reread_budget_source)
         agent, session = getattr(self, "agent", None), AgentWorker.canon_session(self)
@@ -3377,8 +3387,9 @@ class AgentWorker(threading.Thread):
             "compact_tokens": compact_tokens_source(agent, session)[1],
             "context_max_tokens": context_max_tokens_source(
                 self.cfg, agent, harnais or None)[1],
-            "session_max_tokens": session_max_tokens_source(
-                agent, harnais, self.runner.session_max_tokens, session)[1],
+            "session_max_tokens": (
+                session_max_source
+                or AgentWorker.session_max_tokens_setting(self, harnais)[1]),
             "turn_max_seconds": turn_max_seconds_source(self.cfg, agent)[1],
             "session_policy": session_policy_source(self.cfg, agent or {})[1],
             "window_input_reserve": ("host" if self.cfg.window_input_reserve >= 0
@@ -6659,6 +6670,8 @@ class AgentWorker(threading.Thread):
                 model_effective=effective_model,
                 effort_effective=effort_effective,
                 harness_version=version)
+            # #9879 : le seuil de session et sa source, d'une seule lecture
+            seuil, seuil_source = self.session_max_tokens_setting()
             legacy = {
                 "input_tokens": usage.input_tokens,
                 "cached_input_tokens": usage.cached_input_tokens,
@@ -6670,7 +6683,7 @@ class AgentWorker(threading.Thread):
                 "session_tokens": self.session_tokens,
                 "session_turns": self.session_turns + 1,
                 "context_max_tokens": self.context_max_tokens(),
-                "session_max_tokens": self.session_max_tokens(),
+                "session_max_tokens": seuil,
             }
             # #6046/#9852 : les réglages publiés et leur provenance. Les
             # opt-in restent absents quand ils sont éteints ; les réglages
@@ -6683,7 +6696,7 @@ class AgentWorker(threading.Thread):
                 "contract_revision": context_metrics.CONTRACT_REVISION,
                 "session": self.session_policy(),
                 "context_max_tokens": self.context_max_tokens(),
-                "session_max_tokens": self.session_max_tokens(),
+                "session_max_tokens": seuil,
                 "turn_max_seconds": self.turn_max_seconds(),
                 "window_input_reserve": self.cfg.window_input_reserve,
                 "window_output_reserve": self.cfg.window_output_reserve,
@@ -6704,7 +6717,8 @@ class AgentWorker(threading.Thread):
             # dans la politique reste `session` (contrat ameesh-context/1).
             publiee = {"session_policy": "session"}
             sources = {key: source
-                       for key, source in self.context_setting_sources().items()
+                       for key, source in self.context_setting_sources(
+                           session_max_source=seuil_source).items()
                        if publiee.get(key, key) in politiques}
             if sources:
                 politiques["sources"] = sources

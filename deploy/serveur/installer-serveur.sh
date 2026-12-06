@@ -162,6 +162,12 @@ if [[ ! -f $CFG ]]; then
 CONF
 fi
 runuser -l ameesh -c "ameesh migrate"
+# #9903 : contrats de rôle rejouables après chaque migration (exécutant compris
+# dès #9897, nom ROLE_EXECUTOR) : une fonction révoquée de PUBLIC par une
+# migration reste sinon inaccessible au rôle jusqu'au rejeu manuel. Première
+# installation : rôles absents, sautés ; contrat refusé : arrêt (set -e).
+printf -v role_executor '%q' "${ROLE_EXECUTOR:-ameesh_executor}"
+runuser -l ameesh -c "AMEESH_EXECUTOR_ROLE=$role_executor $VENV/bin/python -m ameesh.droits_roles --sql-dir $SRC/deploy/sql"
 
 # --- exécuteurs ----------------------------------------------------------------
 log "gabarit systemd ameesh-runner@<persona>"

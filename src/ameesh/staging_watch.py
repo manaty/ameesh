@@ -1012,6 +1012,20 @@ def _tick_fresh(tick: dict, data: dict, host: str, now: float) -> bool:
     return not isinstance(candidates, list) or host in candidates
 
 
+def _venv_ahead(reference: str, live: str, descends) -> bool:
+    """#9911: the executor's venv commit descends from `reference` (the
+    deployment it is compared with). A staging made by another path (bureau
+    window, `--sans-retour`) moves the venv past the key's last completed
+    pass: that is not a lag. Doubt (no `descends`, unknown commit) keeps the
+    alert, as `git_descends` answers False."""
+    if not live or not reference or descends is None:
+        return False
+    try:
+        return bool(descends(reference, live))
+    except Exception:  # noqa: BLE001 - doubt keeps the alert
+        return False
+
+
 def executor_version_findings(records, *, now: float, attested=(),
                               descends=None, ticks=None) -> list[dict]:
     """#7164: one alert per executor whose own venv lags staging.
@@ -1096,7 +1110,7 @@ def executor_version_findings(records, *, now: float, attested=(),
             cause = ("its version is not recorded, neither by its last "
                      "completed pass nor by a later tick (executor older than "
                      "#7164, or venv unreadable)")
-        elif not sha.startswith(live):
+        elif not sha.startswith(live) and not _venv_ahead(sha, live, descends):
             cause = ("its last completed pass deployed %s but %s runs venv-%s"
                      % (sha[:12], "it" if source == PASS_SOURCE
                         else source, live))
@@ -1115,7 +1129,8 @@ def executor_version_findings(records, *, now: float, attested=(),
                 cause += " (no venv refresh recorded)"
         elif (newest and newest[0] > int(row.get("id") or 0)
               and not newest[1].startswith(live) and descends is not None
-              and descends(sha, newest[1])):
+              and descends(sha, newest[1])
+              and not _venv_ahead(newest[1], live, descends)):
             target = newest[1]
             cause = ("staging %s was attested after its last pass, by another "
                      "path; venv-%s stays until its next completed pass"
@@ -1156,7 +1171,7 @@ def executor_version_findings(records, *, now: float, attested=(),
         if isinstance(refresh, dict) and refresh.get("state") in (
                 "installed", "current", "ahead"):
             continue
-        if live and sha.startswith(live):
+        if live and (sha.startswith(live) or _venv_ahead(sha, live, descends)):
             continue
         if not live:
             cause = ("its version is not recorded (executor older than #7164, "

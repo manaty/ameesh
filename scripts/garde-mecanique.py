@@ -116,6 +116,7 @@ SCHEMA_KEYS = (
     "file.repos_part",
     "file.repos_s",
     "file.wake_mail_s",
+    "veille.repos_epuise_s",
     "auto_take.excluded_families",
     "auto_take.expire",
     "session.max_tokens",
@@ -191,6 +192,8 @@ BINDINGS = {
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
+    # #8029 : le repos d'un hôte aux routes épuisées
+    "repos_epuise_s": "veille.repos_epuise_s",
     "production_branch": "production.branch",
     "production_workflows": "production.workflows",
     "production_mode_marked_workflows": "production.mode_marked_workflows",
@@ -265,6 +268,7 @@ DICT_BINDINGS = {
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
+    "repos_epuise_s": "veille.repos_epuise_s",
     # #4448 : une table de seuils par harnais recopiée dans un mapping
     "max_tokens_by_harness": "session.max_tokens_by_harness",
     # #6046 : une table de réglages par rôle recopiée dans un mapping
@@ -604,6 +608,9 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "file.wake_mail_s":
         # #4610 : la fenêtre du courrier récent, en secondes
         return type(value) is int and value > 0
+    if key == "veille.repos_epuise_s":
+        # #8029 : le repos d'un hôte aux routes épuisées, en secondes
+        return type(value) is int and value > 0
     if key == "auto_take.excluded_families":
         return isinstance(value, tuple) and bool(value) and all(isinstance(v, str) for v in value)
     if key == "auto_take.expire":
@@ -683,6 +690,8 @@ def _binding_key(name: str, value, train_context: bool,
         key = "file.repos_s"
     if key is None and lower.endswith("wake_mail_s"):
         key = "file.wake_mail_s"
+    if key is None and lower.endswith("repos_epuise_s"):
+        key = "veille.repos_epuise_s"
     if key is None and lower.endswith("session_max_tokens_by_harness"):
         key = "session.max_tokens_by_harness"
     if key is None and lower.endswith("session_by_role"):

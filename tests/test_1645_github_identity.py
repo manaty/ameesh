@@ -239,7 +239,9 @@ class JournalTest(Base):
                      ("api", "-H", "Authorization: Bearer " + secret, "user"),
                      ("api", "-f", "x=ZZZghp_" + "B" * 36, "graphql"),
                      ("api", "repos/o/r/pulls?access_token=" + secret),
-                     ("pr", "create", "--title", secret, "--fill"),
+                     # #9878 : `--fill` sans corps explicite est refusé sur cible
+                     # publique ; avec --body, il reste lu comme un booléen
+                     ("pr", "create", "--title", secret, "--body", "x", "--fill"),
                      # R2 cx3 : une valeur commençant par un tiret reste la valeur
                      ("secret", "set", "DEMO", "--body", "-R" + secret),
                      ("secret", "set", "DEMO", "--body", "--head=" + secret),

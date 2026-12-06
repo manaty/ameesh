@@ -57,7 +57,10 @@ organisations continuent de tourner.
 
 Même chose qu'au point 1, sur la base `ameesh` de la VM (vide jusque-là),
 avec un `pg_dump` pris **après** l'arrêt. Puis
-`runuser -l ameesh -c "ameesh migrate && ameesh doctor"`.
+`runuser -l ameesh -c "ameesh migrate && ameesh doctor"`, puis le rejeu des
+contrats de rôle (`python -m ameesh.droits_roles --sql-dir
+/opt/ameesh/src/deploy/sql`) : le vidage est pris sans privilèges, les rôles
+du serveur n'ont aucun droit avant ce rejeu (#9903).
 
 ## 4. Sessions et mémoire
 

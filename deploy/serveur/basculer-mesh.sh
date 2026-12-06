@@ -226,6 +226,13 @@ copier() {
   pg_dump -Fp --no-owner --no-privileges "$racine/ameesh_scission" -f "$TRAVAIL/mesh.sql"
   rm -f "$TRAVAIL/partage.sql"
   etape "chargement sur le serveur"
+  # #9903 : le vidage est pris sans privilèges (--no-privileges) : les rôles
+  # du serveur n'ont aucun droit sur la base restaurée tant que leurs contrats
+  # ne sont pas rejoués. `droits_roles` les rejoue après `migrate` (exécutant
+  # compris dès #9897, nom ROLE_EXECUTOR de BASCULE_ENV) ; un rôle absent est
+  # sauté, un contrat refusé arrête la copie avant le canon (code non nul).
+  local role_executor
+  printf -v role_executor '%q' "${ROLE_EXECUTOR:-ameesh_executor}"
   # #5787 : ni /tmp/mesh.sql ni journal sous un nom devinable de /tmp (un lien
   # posé là ferait écrire root ailleurs) : le vidage entre par l'entrée
   # standard, le journal reste sous /root.
@@ -237,6 +244,7 @@ copier() {
     umask 077; mkdir -p /root/.cache/ameesh
     runuser -u postgres -- psql -q -d ameesh -v ON_ERROR_STOP=1 -c 'set role ameesh' -f - > /root/.cache/ameesh/mesh-restauration.log
     runuser -l ameesh -c 'ameesh migrate && ameesh doctor' | tail -5
+    runuser -l ameesh -c 'AMEESH_EXECUTOR_ROLE='$role_executor' /opt/ameesh/venv/bin/python -m ameesh.droits_roles --sql-dir /opt/ameesh/src/deploy/sql'
     runuser -l ameesh -c 'ameesh canon sync --fetch' | tail -8" < "$TRAVAIL/mesh.sql"
   # Les sessions DeepSeek ne se déplacent pas : dsh inscrit le dossier de
   # travail d'origine dans l'en-tête et refuse de les reprendre ailleurs
