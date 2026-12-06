@@ -47,6 +47,21 @@ def _progress(project):
         milestone["progress"]["states"] = dict(sorted(milestone["progress"]["states"].items()))
 
 
+def _estimate(row):
+    """Fold the estimate columns into `estimate`, keeping `estimate_minutes`."""
+    kind = row.pop("estimate_kind", None)
+    module = {"minutes": row.pop("module_minutes", None),
+              "p80_minutes": row.pop("module_p80_minutes", None),
+              "metric": row.pop("module_metric", None)}
+    if module["minutes"] is None:
+        module = None
+    in_force = module if kind == "module" and module is not None else {}
+    row["estimate"] = {"minutes": row.get("estimate_minutes"), "kind": kind,
+                       "p80_minutes": in_force.get("p80_minutes"),
+                       "metric": in_force.get("metric"), "module": module}
+    return row
+
+
 def read(db, project_ids):
     definitions = projects.list_definitions(db, project_ids)
     # Resolve all active project memberships, so edges can identify projects
@@ -74,12 +89,25 @@ def read(db, project_ids):
                              "delivery_milestone": status["delivery_milestone"],
                              "lots": list(lots.values())}
     ids = sorted({item["id"] for project in by_project.values() for item in project["lots"]})
-    details = db.query("""SELECT id, issue_ref, planned_start::text AS planned_start,
-        planned_end::text AS planned_end, estimate_minutes,
-        started_at::text AS started_at, closed_at::text AS closed_at
-        FROM work_items WHERE id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)
-        ORDER BY id""", (json.dumps(ids),))
-    details_by_id = {row["id"]: row for row in details}
+    # #9913: the latest module row of each lot carries its p80 and metric.
+    # It is the estimate in force when `work_items` names the module as its
+    # source; a human (or agent) estimate in force has no p80.
+    details = db.query("""SELECT w.id, w.issue_ref, w.planned_start::text AS planned_start,
+        w.planned_end::text AS planned_end, w.estimate_minutes,
+        CASE WHEN w.estimate_minutes IS NULL THEN NULL
+             WHEN w.estimate_source = 'module' OR w.estimate_by = 'module' THEN 'module'
+             ELSE 'human' END AS estimate_kind,
+        m.minutes AS module_minutes, m.p80_minutes AS module_p80_minutes,
+        m.metric AS module_metric,
+        w.started_at::text AS started_at, w.closed_at::text AS closed_at
+        FROM work_items w
+        LEFT JOIN LATERAL (SELECT e.minutes, e.p80_minutes, e.metric
+                             FROM work_item_estimates e
+                            WHERE e.work_item_id = w.id AND e.kind = 'module'
+                            ORDER BY e.at DESC, e.id DESC LIMIT 1) m ON true
+        WHERE w.id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)
+        ORDER BY w.id""", (json.dumps(ids),))
+    details_by_id = {row["id"]: _estimate(dict(row)) for row in details}
     for project in by_project.values():
         for item in project["lots"]:
             item.update(details_by_id[item["id"]])
