@@ -1507,32 +1507,54 @@ class RoleExecutorTest(PgTestCase):
 
         Une migration qui crée une fonction ordinaire ne la rend pas
         exécutable par l'exécutant avant le rejeu du contrat (le rejeu la
-        repose, cf. le GRANT borné du script) ; une SECURITY DEFINER, elle,
-        n'est jamais accordée.
+        repose, cf. le GRANT borné du script) ; une SECURITY DEFINER n'est
+        jamais accordée. PostgreSQL accorde en revanche EXECUTE à PUBLIC sur
+        toute fonction neuve : une migration qui crée une telle fonction sans
+        le `REVOKE … FROM PUBLIC` d'usage (0632, 0640) la laisse exécutable par
+        tous, et le rejeu refuse alors le schéma — fail closed, jamais un
+        contrat vert avec une fonction ouverte.
         """
         q = db_mod.quote_ident
-        self.db.execute("CREATE FUNCTION executor_future_reader() RETURNS int"
-                        " LANGUAGE sql AS 'SELECT 1'")
-        self.db.execute("CREATE FUNCTION executor_future_definer() RETURNS int"
-                        " LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'")
-        self.db.execute("REVOKE ALL ON FUNCTION executor_future_reader(),"
-                        " executor_future_definer() FROM PUBLIC")
+        reader = 'executor_future_reader'
+        definer = 'executor_future_definer'
+        public_definer = 'executor_future_public'
+        self.db.execute("CREATE FUNCTION %s() RETURNS int"
+                        " LANGUAGE sql AS 'SELECT 1'" % q(reader))
+        self.db.execute("CREATE FUNCTION %s() RETURNS int"
+                        " LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'" % q(definer))
+        self.db.execute("REVOKE ALL ON FUNCTION %s(), %s() FROM PUBLIC" % (q(reader), q(definer)))
         try:
-            for name in ('executor_future_reader', 'executor_future_definer'):
+            for name in (reader, definer):
                 self.assertFalse(self.db.query(
                     "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
                     (self.login, name + "()"))[0]["p"], name)
+            # A definer function left executable by PUBLIC makes the replay
+            # refuse: the transaction rolls back, nothing is granted.
+            self.db.execute("CREATE FUNCTION %s() RETURNS int"
+                            " LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'" % q(public_definer))
+            try:
+                refused = self.run_script(self.role)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("executable SECURITY DEFINER function", refused.stderr,
+                              attendu(refused.stderr))
+                self.assertFalse(self.db.query(
+                    "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                    (self.login, reader + "()"))[0]["p"],
+                    "le rejeu refusé ne doit rien accorder")
+            finally:
+                self.db.execute("REVOKE ALL ON FUNCTION %s() FROM PUBLIC" % q(public_definer))
             result = self.run_script(self.role)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(self.db.query(
                 "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
-                (self.login, 'executor_future_reader()'))[0]["p"])
-            self.assertFalse(self.db.query(
-                "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
-                (self.login, 'executor_future_definer()'))[0]["p"])
+                (self.login, reader + "()"))[0]["p"])
+            for name in (definer, public_definer):
+                self.assertFalse(self.db.query(
+                    "SELECT has_function_privilege(%s,%s,'EXECUTE') AS p",
+                    (self.login, name + "()"))[0]["p"], name)
         finally:
-            self.db.execute("DROP FUNCTION %s(), %s()" % (
-                q('executor_future_reader'), q('executor_future_definer')))
+            self.db.execute("DROP FUNCTION IF EXISTS %s(), %s(), %s()" % (
+                q(reader), q(definer), q(public_definer)))
 
 
 class RoleExecutorUpgradeTest(PgTestCase):

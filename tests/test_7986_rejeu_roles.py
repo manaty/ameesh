@@ -50,6 +50,7 @@ ROLE_SCRIPTS = {
 }
 REPLAY_SCRIPTS = {item.role_script: item.script for item in droits_roles.REPLAYS}
 NEW_SQL = {
+    "rejeu-executor.sql",
     "rejeu-superviseur-contenus.sql",
     "rejeu-approve.sql",
     "rejeu-module-writers.sql",
@@ -437,6 +438,34 @@ class RejeuRolesTest(PgTestCase):
                          readers=self.effort_readers, runtime=self.owner)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_executor_rejoue_les_fonctions_ordinaires(self):
+        """#9897 : le rejeu automatique de l'exécutant accorde EXECUTE aux
+        fonctions ordinaires créées par les migrations et révoquées de PUBLIC
+        (le motif de 0635), sans `poste.sh role` manuel."""
+        function = 't_rejeu_executor_reader_' + uuid.uuid4().hex[:8]
+        # La fonction doit appartenir au propriétaire des migrations : c'est
+        # lui, et lui seul, que le rejeu peut accorder.
+        with self.db.transaction() as tx:
+            tx.execute('SET LOCAL ROLE "%s"' % self.owner)
+            tx.execute('CREATE FUNCTION "%s".%s() RETURNS int LANGUAGE sql'
+                       ' AS $$ SELECT 1 $$' % (self.schema, function))
+            tx.execute('REVOKE ALL ON FUNCTION "%s".%s() FROM PUBLIC'
+                       % (self.schema, function))
+        try:
+            self.assertFalse(self.function_priv(self.executor, function))
+            proc = self.replay("rejeu-executor.sql", role=self.executor)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("executor : %s rejoue, contrat tenu" % self.executor,
+                          proc.stdout)
+            self.assertTrue(self.function_priv(self.executor, function))
+            # Idempotent, comme tous les rejeux de la séquence.
+            self.assertEqual(self.replay("rejeu-executor.sql",
+                                         role=self.executor).returncode, 0)
+        finally:
+            with self.db.transaction() as tx:
+                tx.execute('SET LOCAL ROLE "%s"' % self.owner)
+                tx.execute('DROP FUNCTION "%s".%s()' % (self.schema, function))
+
     def test_pod_provisioner_rejoue_un_grant(self):
         self.db.execute('REVOKE SELECT ON "%s".pod_templates FROM ameesh_pod_provisioner'
                         % self.schema)
@@ -449,7 +478,8 @@ class RejeuRolesTest(PgTestCase):
 
     def test_roles_absents_sont_sautes_sans_creation(self):
         absent = "t_absent_" + uuid.uuid4().hex[:8]
-        for script in ("rejeu-superviseur-contenus.sql", "rejeu-approve.sql"):
+        for script in ("rejeu-executor.sql", "rejeu-superviseur-contenus.sql",
+                       "rejeu-approve.sql"):
             proc = self.replay(script, role=absent)
             self.assertEqual(proc.returncode, 0, (script, proc.stderr))
             self.assertIn("absent, rejeu saute", proc.stdout)

@@ -62,6 +62,11 @@ class Replay:
 #: le nom de son équipe (`psql -v role=<nom> -f deploy/sql/rejeu-approve.sql`)
 #: ou renomme le rôle. Le rejeu ne crée, n'altère ni ne renomme jamais un rôle.
 REPLAYS: tuple[Replay, ...] = (
+    Replay(
+        "role-executor.sql",
+        "rejeu-executor.sql",
+        ("ameesh_executor",),
+    ),
     Replay("role-roadmap-portfolio.sql", "role-roadmap-portfolio.sql"),
     Replay(
         "role-superviseur-contenus.sql",
