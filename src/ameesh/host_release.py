@@ -535,7 +535,7 @@ def _dated_manual_drain(control):
             and resources.finite_float(control.get("return_ts")) is not None)
 
 
-def startable_unassigned_lots(db, lots, *, now=None):
+def startable_unassigned_lots(db, lots, *, now=None, strict=False):
     """#8419: the unassigned lots the debit's own filter calls startable.
 
     The reads are the shared ones: `waiting_project_lots` (no assignee, no
@@ -544,7 +544,8 @@ def startable_unassigned_lots(db, lots, *, now=None):
     `split_startable` (#4699). Using the debit's chain is the point: a lot the
     debit does not call startable must not wake a VM. Unreadable evidence
     returns `[]`: a wrong wake costs a host, a missed one is decided again at
-    the next pass.
+    the next pass. `strict` (#8029) raises instead: for the shorter rest of an
+    exhausted roadmap, an empty list must be proven, not a failed read.
     """
     from . import planned_waits, sous_utilisation, work_lifecycle as lifecycle
     try:
@@ -560,6 +561,8 @@ def startable_unassigned_lots(db, lots, *, now=None):
                                                                footprint)
         return startable
     except Exception:  # noqa: BLE001 - a wake is never worth a crash or a guess
+        if strict:
+            raise
         return []
 
 
@@ -1272,7 +1275,10 @@ def _auto_drain_due(cfg, db, canons, host, *, hook, control, listing, holds,
     if since is None:
         return False
     margin = float(getattr(cfg, "host_release_settle", 60.0) or 0.0)
-    if now - since < float(cfg.idle_after_s) - margin:
+    # #8029: the footprint carries the rest it applied (shorter for an
+    # exhausted roadmap), so the take closes on the same hysteresis.
+    rest = resources.finite_float(footprint.get("idle_after_s"))
+    if now - since < (float(cfg.idle_after_s) if rest is None else rest) - margin:
         return False
     return auto_drain_blocker(dict(footprint, state="idle"), control,
                               hook=hook, held=(holds or {}).get(host)) is None

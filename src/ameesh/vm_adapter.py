@@ -1550,6 +1550,11 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
             if request.get('result') in host_release.ADAPTER_CANON:
                 q.finish(request, 'pending', 'canon available')
             quiet = fp.get('idle_since')
+            rest = fp.get('idle_after_s')
+            if target.get('kind') != 'ci' and isinstance(rest, (int, float)):
+                # #8029: an exhausted roadmap shortens the host's rest; the
+                # enrollment's own minimum and wake-delay margin still hold.
+                quiet_s = max(min(cfg.idle_after_s, rest), policy['min_on_s'], 2 * delay)
             if (quiet is None or now - quiet < quiet_s
                     or observed['on_ts'] is None or now - observed['on_ts'] < policy['min_on_s']):
                 return 'on hysteresis'

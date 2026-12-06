@@ -1997,6 +1997,24 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
     return out
 
 
+def exhausted_projects(db, projects) -> set | None:
+    """#8029 : les projets de `projects` dont la route est épuisée, par la même
+    règle que `exhausted_alerts` (lot de découpage ouvert, dernière note qui
+    nomme le projet). None si une lecture échoue : le doute n'épuise rien."""
+    out = set()
+    for project in projects:
+        try:
+            split = _open_split(db, project)
+            if split is None:
+                continue
+            notes = roadmap_notes(db, int(split["id"]))
+        except Exception:  # noqa: BLE001 - lecture en échec : aucun verdict
+            return None
+        if exhausted(notes, project):
+            out.add(project)
+    return out
+
+
 def exhausted_alerts(db, listing: list) -> list:
     """`roadmap_exhausted` : un lot de découpage ouvert dont la **dernière**
     note de feuille de route est `roadmap: épuisée <projet>` (#4623 : une
