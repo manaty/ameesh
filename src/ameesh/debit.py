@@ -881,6 +881,24 @@ def _entered_state(events: list[dict], state: str) -> float | None:
     return entered
 
 
+def _left_state(events: list[dict], state: str) -> float | None:
+    """#9885 : le dernier instant où le lot est sorti de l'état `state`.
+
+    None s'il n'y est jamais passé, ou s'il y est encore (la sortie n'a pas
+    eu lieu) ; seul le premier événement d'un autre état après `state` date
+    la sortie."""
+    left = None
+    previous = None
+    for event in events or ():
+        current = event.get("state")
+        if not current:
+            continue
+        if previous == state and current != state:
+            left = float(event.get("at_ts") or 0.0)
+        previous = current
+    return None if previous == state else left
+
+
 def _mark_int(value: Any) -> int | None:
     """Un entier de marque, ou None : une marque illisible ne devine rien."""
     if value is None or isinstance(value, bool):
@@ -2408,7 +2426,13 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # #8320 : l'attente du paquet court du dernier verdict `ok` de la
             # tête gelée (comme `packet_parallel.daily_waits`), jamais avant le
             # gel : un lot validé à 16:10 n'attend pas le paquet depuis 12:35.
-            since = max(row["frozen_ts"], row.get("verdict_ok_ts") or 0.0)
+            # #9885 : ni pendant une attente humaine : le temps passé en
+            # `waiting_human` (décision owner ouverte) n'est pas une attente du
+            # paquet ; l'âge repart de la sortie (témoin #9762, 4 h 06
+            # affichées pour 6 min après la décision signée).
+            since = max(row["frozen_ts"], row.get("verdict_ok_ts") or 0.0,
+                        _left_state(events_by_lot.get(int(row["lot"]), []),
+                                    lifecycle.WAITING_HUMAN) or 0.0)
             add_wait("qa_merge", row, since, who, merge_gesture, level=2,
                      human=(_human_wait(state)
                             or (packet is not None
