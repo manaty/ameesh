@@ -761,6 +761,305 @@ class PaquetAutoBanc(unittest.TestCase):
                       "composition conservée ; non admis, coupure suivante |",
                       manifests[0])
 
+    def test_recomposition_admet_un_p1_devenu_pret(self) -> None:
+        # #9889 : le manifeste conservé {1, 2} ne nomme pas #3, P1 devenu prêt
+        # depuis le début de la composition ; la recomposition l'admet avec
+        # les membres et le manifeste dit pourquoi.
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        manifest = ("# Paquet\n\n## Composition (2 unités, 2 lots)\n\n"
+                    "| unité | lot(s) | source | commit | note |\n"
+                    "|---|---|---|---|---|\n"
+                    "| 1 | #1 | `%s` | `1111111` | composition |\n"
+                    "| 2 | #2 | `%s` | `2222222` | composition |\n"
+                    % (first[:12], second[:12]))
+        self.write("reviews/integration-paquet-banc.md", manifest)
+        keep = self.commit("manifeste")
+        worktree = pathlib.Path(self.tmp.name) / "wt-p1"
+        self.git("worktree", "add", "--detach", str(worktree), self.base,
+                 cwd=self.repo)
+        self.addCleanup(paquet_auto.remove_worktree, self.repo, worktree)
+        (worktree / "scripts").mkdir(parents=True)
+        (worktree / "scripts" / "paquet-compose.py").write_text(
+            "", encoding="utf-8")
+        seen: dict[str, list[int]] = {}
+        manifests: list[str] = []
+
+        def fake_compose(_worktree, candidates, *_args, **_kwargs):
+            seen["candidates"] = [candidate.lot for candidate in candidates]
+            return paquet_auto.Composition(
+                units=[paquet_auto.Unit(
+                    candidate.lot, candidate.source,
+                    "%040x" % (100 + candidate.lot))
+                    for candidate in candidates],
+                discarded=[], head="e" * 40)
+
+        def capture(_worktree, _rel, text, **_kwargs):
+            manifests.append(text)
+            return "d" * 40
+
+        table = ("## Composition (3 unités, 3 lots)\n\n"
+                 "| unité | lot(s) | source | commit | note |\n"
+                 "|---|---|---|---|---|\n"
+                 "| 1 | #1 | `%s` | `%s` | composition |\n"
+                 "| 2 | #2 | `%s` | `%s` | composition |\n"
+                 "| 3 | #3 | `%s` | `%s` | composition |\n"
+                 % (first[:12], "%040x" % 101, second[:12], "%040x" % 102,
+                    late[:12], "%040x" % 103))
+        args = argparse.Namespace(
+            repo=str(self.repo), name="banc", target="main", carrier=99,
+            base=None, local=True, no_packet_record=True, keep_worktree=False,
+            keep_failed_hours=24.0, force=True, tests_timeout=10,
+            pilot="pilote", exclude=[], exclude_reason=[],
+            keep_composition=keep)
+        with mock.patch.object(paquet_auto, "fresh_base",
+                               return_value=self.base), \
+                mock.patch.object(paquet_auto, "prune_stale_worktrees",
+                                  return_value=[]), \
+                mock.patch.object(paquet_auto, "make_worktree",
+                                  return_value=worktree), \
+                mock.patch.object(paquet_auto, "reader_worktree",
+                                  return_value=worktree / "reader"), \
+                mock.patch.object(paquet_auto, "compute_candidates",
+                                  return_value=(
+                                      [paquet_auto.Candidate(1, first),
+                                       paquet_auto.Candidate(2, second),
+                                       paquet_auto.Candidate(
+                                           3, late, priority=1,
+                                           state="validated",
+                                           ready_ts=1000.0)],
+                                      {"ready": [1, 2, 3], "waiting": []})), \
+                mock.patch.object(paquet_auto, "kept_ci_started",
+                                  return_value=2000.0), \
+                mock.patch.object(paquet_auto, "compose_candidates",
+                                  side_effect=fake_compose), \
+                mock.patch.multiple(paquet_auto,
+                    note_carrier=mock.Mock(return_value="note"),
+                    contract_budget=mock.Mock(return_value=10),
+                    prepublication_contracts=mock.Mock(return_value=paquet_auto.ContractPass(
+                        "d" * 40, "e" * 40, paquet_auto.TestRun("contrats", [], 0, "", 0.0))),
+                    verify_contract_scope=mock.Mock()), \
+                mock.patch.object(paquet_auto, "run_freeze_checks",
+                                  return_value=(0, "ok", 0.1)), \
+                mock.patch.object(paquet_auto, "check_local_tests",
+                                  return_value=([], [], [])), \
+                mock.patch.object(paquet_auto, "composition_table",
+                                  return_value=table), \
+                mock.patch.object(paquet_auto, "write_composition",
+                                  side_effect=capture), \
+                mock.patch.object(paquet_auto, "run_inclusion",
+                                  return_value=(0, "inclusion ok")), \
+                mock.patch.object(paquet_auto, "remove_worktree"):
+            self.assertEqual(paquet_auto.compose_packet(args), 0)
+        self.assertEqual(seen["candidates"], [1, 2, 3])
+        self.assertEqual(len(manifests), 1)
+        self.assertIn("| #3 | `%s` |" % late[:12], manifests[0])
+        self.assertIn("## Recomposition (#9889)", manifests[0])
+        self.assertIn("P1 admis : #3.", manifests[0])
+        self.assertNotIn("| #3 | coupure suivante", manifests[0])
+
+    # -- #9889 : un P1 devenu prêt pendant la composition est admis ----------
+    def test_keep_composition_admet_un_p1_devenu_pret(self) -> None:
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=1, state="validated",
+                                   ready_ts=900.0)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=self.base, kept_at=1000.0)
+        self.assertEqual([member.lot for member in members], [1, 2, 3])
+        self.assertEqual(discarded, [])
+
+    def test_keep_composition_admet_un_p1_valide_entre_le_commit_et_le_depart_ci(self) -> None:
+        # #9889 (revue cx2) : la borne est le départ réel de la ci-full, pas la
+        # date du commit. Commit 1000, P1 validé 1060, ci-full lancée 1120 : le
+        # P1 a manqué la composition sans arriver après le départ, il est admis.
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=1, state="validated",
+                                   ready_ts=1060.0)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=self.base, kept_at=1120.0)
+        self.assertEqual([member.lot for member in members], [1, 2, 3])
+        self.assertEqual(discarded, [])
+
+    def test_keep_composition_admet_un_p1_si_la_cible_a_bouge_avant_le_depart(self) -> None:
+        # #9889 (revue cx2) : une cible déplacée entre la tête conservée et la
+        # ci-full ne change pas la borne ; le P1 validé avant ce départ reste
+        # admis si sa source fusionne proprement sur la nouvelle base.
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        self.write("cible.txt", "avance\n")
+        base = self.commit("cible avance avant le départ")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=1, state="validated",
+                                   ready_ts=1060.0)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=base, kept_at=1120.0)
+        self.assertEqual([member.lot for member in members], [1, 2, 3])
+        self.assertEqual(discarded, [])
+
+    def test_keep_composition_refuse_un_p1_valide_apres_le_depart_de_la_ci_full(self) -> None:
+        # #9889 : le P1 était encore en qa quand la ci-full du paquet conservé
+        # est partie ; sa validation, après ce départ, ne le fait pas entrer
+        # dans ce paquet rouge : il attend la coupure suivante.
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=1, state="validated",
+                                   ready_ts=1180.0)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=self.base, kept_at=1120.0)
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual([item.lot for item in discarded], [3])
+        self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
+        self.assertIn("après le départ de la ci-full", discarded[0].detail)
+
+    def test_keep_composition_refuse_un_p1_sans_jalon_date(self) -> None:
+        # Sans date de jalon, rien ne prouve que le P1 a manqué le paquet
+        # conservé avant sa ci-full : il n'est pas admis (doute → coupure
+        # suivante), jamais daté d'office.
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=1, state="validated")],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=self.base, kept_at=1120.0)
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual([item.lot for item in discarded], [3])
+        self.assertIn("sans date", discarded[0].detail)
+
+    def test_keep_composition_laisse_un_p2_a_la_coupure_suivante(self) -> None:
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=2)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=self.base)
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual([item.lot for item in discarded], [3])
+        self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
+
+    def test_keep_composition_p1_deja_considere_au_depart_n_est_pas_admis(self) -> None:
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        late = self.lot(3, "trois.txt", "3\n")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(3, late, priority=1)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded={3}, base=self.base)
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual([item.lot for item in discarded], [3])
+        self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
+        self.assertIn("déjà écarté au départ", discarded[0].detail)
+
+    def test_keep_composition_p1_en_conflit_sur_la_base_est_refuse(self) -> None:
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        # Une branche partie de la base, puis la cible avance sur le même
+        # fichier : la fusion du P1 sur la base est un conflit.
+        self.git("switch", "-q", "-c", "lot/9", self.base)
+        self.write("shared.txt", "neuf\n")
+        conflict = self.commit("#9 : conflit")
+        self.git("switch", "-q", "main")
+        self.write("shared.txt", "cible\n")
+        base = self.commit("cible avance")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(2, second),
+             paquet_auto.Candidate(9, conflict, priority=1,
+                                   ready_ts=900.0)],
+            [([1], first), ([2], second)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=base, kept_at=1000.0)
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual([item.lot for item in discarded], [9])
+        self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
+        self.assertIn("ne fusionne pas proprement", discarded[0].detail)
+
+    def test_keep_composition_p1_sans_source_dans_le_clone_est_refuse(self) -> None:
+        first = self.lot(1, "un.txt", "1\n")
+        members, discarded = paquet_auto.keep_composition(
+            [paquet_auto.Candidate(1, first),
+             paquet_auto.Candidate(8, "d" * 40, priority=1,
+                                   ready_ts=900.0)],
+            [([1], first)], worktree=self.repo,
+            already_discarded=set(),
+            prior_discarded=set(), base=self.base, kept_at=1000.0)
+        self.assertEqual([member.lot for member in members], [1])
+        self.assertEqual([item.lot for item in discarded], [8])
+        self.assertEqual(discarded[0].reason, paquet_auto.KEEP_READY_REASON)
+
+    def test_parse_discarded_lots_ne_prend_que_le_sujet_de_la_ligne(self) -> None:
+        text = (
+            "## Composition (1 unité, 1 lot)\n\n"
+            "| unité | lot(s) | source | commit | note |\n"
+            "|---|---|---|---|---|\n"
+            "| 1 | #1 | `%s` | `%s` | composition |\n\n"
+            "## Écartés\n\n| lot | motif |\n|---|---|\n"
+            "| #4 | conflit avec #5 |\n| #6 | exclu |\n\n"
+            "## En attente (lots validés, motif calculé)\n\n"
+            "| lot | motif | geste |\n|---|---|---|\n| #7 | freeze | regeler |\n"
+            % ("a" * 12, "b" * 12))
+        self.assertEqual(paquet_auto.parse_discarded_lots(text), {4, 6})
+
+    def test_composition_snapshot_lit_les_ecartes_du_manifeste(self) -> None:
+        manifest = ("# Paquet\n\n## Composition (1 unité, 1 lot)\n\n"
+                    "| unité | lot(s) | source | commit | note |\n"
+                    "|---|---|---|---|---|\n"
+                    "| 1 | #7 | `%s` | `1111111` | composition |\n\n"
+                    "## Écartés\n\n| lot | motif |\n|---|---|\n"
+                    "| #4 | conflit |\n| #6 | déjà porté |\n"
+                    % ("a" * 12))
+        self.write("reviews/integration-paquet-banc.md", manifest)
+        head = self.commit("manifeste")
+        specs, prior = paquet_auto.composition_snapshot(
+            self.repo, head, "banc")
+        self.assertEqual(specs, [([7], "a" * 12)])
+        self.assertEqual(prior, {4, 6})
+
+    def test_manifeste_nomme_les_p1_admis_a_la_recomposition(self) -> None:
+        composition = paquet_auto.Composition(
+            units=[paquet_auto.Unit(1, "a" * 40, "b" * 40),
+                   paquet_auto.Unit(3, "c" * 40, "d" * 40)],
+            discarded=[], head="e" * 40, admitted=[3])
+        manifest = paquet_auto.build_manifest(
+            name="banc", target="main", base_sha=self.base, carrier=99,
+            composition=composition, table="", tests=[], freeze_seconds=0.0)
+        self.assertIn("## Recomposition (#9889)", manifest)
+        self.assertIn("P1 admis : #3.", manifest)
+        self.assertIn("La règle « %s »" % paquet_auto.KEEP_READY_REASON,
+                      manifest)
+
     def test_manifeste_porte_le_motif_exclude_reason(self) -> None:
         # Témoin #4201 : une recomposition --exclude écrit au manifeste le vrai
         # motif du pilote, pas la phrase figée « ci-full rouge attribuée ».
@@ -1253,6 +1552,71 @@ class PaquetAutoBanc(unittest.TestCase):
             worktree, "main", self.base, ready)
         self.assertEqual([c.remise_ref for c in candidates], [ref, ""])
 
+    def test_candidat_porte_priorite_etat_et_jalons(self) -> None:
+        # #9889 : l'admission d'un P1 à la recomposition lit la liste calculée,
+        # y compris la date de ses jalons (gel effectif et dernier avis).
+        payload = {
+            "schema": "ameesh-packet-candidates/1",
+            "base_source": "option",
+            "ready": [7, 8],
+            "candidates": [
+                {"work_item": 7, "source": self.base, "priority": 1,
+                 "state": "validated",
+                 "freeze": {"declared": {"at_ts": 100.0},
+                            "verdict": {"at_ts": 200.0}}},
+                {"work_item": 8, "source": self.base, "priority": 2,
+                 "state": "qa"},
+            ],
+            "errors": [],
+        }
+        head = self._fake_candidates(payload, 0)
+        worktree = self.worktree("candidats-priorite", head)
+        ready = pathlib.Path(self.tmp.name) / "prets.txt"
+        candidates, _got = paquet_auto.compute_candidates(
+            worktree, "main", self.base, ready)
+        self.assertEqual([(c.priority, c.state, c.ready_ts) for c in candidates],
+                         [(1, "validated", 200.0), (2, "qa", 0.0)])
+
+    def test_candidate_ready_ts_sans_jalon_date_vaut_zero(self) -> None:
+        self.assertEqual(paquet_auto.candidate_ready_ts({}), 0.0)
+        self.assertEqual(paquet_auto.candidate_ready_ts({"freeze": None}), 0.0)
+        self.assertEqual(paquet_auto.candidate_ready_ts(
+            {"freeze": {"declared": {"at_ts": "illisible"}}}), 0.0)
+
+    def test_kept_ci_started_prend_le_plus_tot_des_runs_de_la_tete(self) -> None:
+        # #9889 (revue cx2) : la borne est le départ réel de la ci-full, lu au
+        # relevé du porteur ; un run d'une autre tête ne date rien, et le plus
+        # tôt des runs de cette tête est son départ.
+        head = "a" * 40
+        payload = {"runs": [
+            {"head_sha": head, "started_ts": 300.0, "created_ts": 200.0},
+            {"head_sha": head, "started_ts": 0, "created_ts": 250.0},
+            {"head_sha": "b" * 40, "started_ts": 100.0, "created_ts": 100.0},
+        ]}
+        proc = subprocess.CompletedProcess(
+            ["ameesh"], 0, json.dumps(payload).encode(), b"")
+        with mock.patch.object(paquet_auto, "run_command", return_value=proc):
+            self.assertEqual(
+                paquet_auto.kept_ci_started(self.repo, 99, head), 250.0)
+
+    def test_kept_ci_started_illisible_vaut_zero(self) -> None:
+        # #9889 : sans relevé lisible, aucune preuve du départ : 0, et aucun
+        # P1 n'est admis (il attend la coupure suivante).
+        with mock.patch.object(paquet_auto, "run_command",
+                               side_effect=paquet_auto.PaquetAutoError("ko")):
+            self.assertEqual(
+                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40), 0.0)
+        refused = subprocess.CompletedProcess(["ameesh"], 1, b"", b"refus")
+        with mock.patch.object(paquet_auto, "run_command",
+                               return_value=refused):
+            self.assertEqual(
+                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40), 0.0)
+        garbage = subprocess.CompletedProcess(["ameesh"], 0, b"pas du json", b"")
+        with mock.patch.object(paquet_auto, "run_command",
+                               return_value=garbage):
+            self.assertEqual(
+                paquet_auto.kept_ci_started(self.repo, 99, "a" * 40), 0.0)
+
     def test_erreur_globale_interrompt_la_composition(self) -> None:
         payload = {
             "schema": "ameesh-packet-candidates/1",
@@ -1303,9 +1667,13 @@ class PaquetAutoBanc(unittest.TestCase):
         # aux écartés ; le contrôle d'inclusion l'accepte comme expliqué.
         composition.discarded.append(paquet_auto.Discarded(
             4, paquet_auto.KEEP_READY_REASON, "hors composition conservée"))
+        # #9889 : la section d'admission d'un P1 composé ne trouble pas le
+        # contrôle d'inclusion (aucun tableau, ids non sujets).
+        composition.admitted = [3]
         manifest = paquet_auto.build_manifest(
             name="inclusion", target="main", base_sha=self.base, carrier=99,
             composition=composition, table=table, tests=[], freeze_seconds=0.0)
+        self.assertIn("## Recomposition (#9889)", manifest)
         rel = "reviews/integration-paquet-inclusion.md"
         self.write(rel, manifest, cwd=worktree)
         head = self.commit("manifeste", cwd=worktree)
