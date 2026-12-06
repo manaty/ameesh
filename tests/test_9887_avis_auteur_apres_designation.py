@@ -170,6 +170,13 @@ class AuthorHeadNoticeTest(_ActivationFixture, PgTestCase):
                           % (self.lot, self.frozen[:12]))
         self.assertEqual(mail.passive_reason(self._last()), "")
 
+    def test_un_connecteur_suivi_d_une_instruction_reveille(self):
+        # B cx2 #51352 : « et consulte » — le connecteur ne blanchit pas le
+        # verbe qui suit, hors du vocabulaire fermé du constat.
+        self._author_note("#%d nouvelle tête %s et consulte le rapport joint."
+                          % (self.lot, self.frozen[:12]))
+        self.assertEqual(mail.passive_reason(self._last()), "")
+
     def test_une_defense_adressee_apres_l_annonce_reveille(self):
         self._author_note("#%d nouvelle tête %s.\nNe fusionne pas avant mon "
                           "retour." % (self.lot, self.frozen[:12]))
@@ -217,6 +224,21 @@ class AuthorHeadNoticeTest(_ActivationFixture, PgTestCase):
         mail.send(self.db, "r1", "author", "branche introuvable",
                   kind="notify", work_item_id=str(self.lot))
         self.assertEqual(box.review_notice_head("author", "r1", self.lot), "")
+
+    def test_un_message_du_relecteur_sans_lot_ouvre_aussi_le_dialogue(self):
+        # B impl-12 #51353 : `agent-mail send` sans --lot ni #lot laisse
+        # work_item_id NULL ; ce courrier fait pourtant partie du dialogue.
+        mail.send(self.db, "r1", "author",
+                  "Branche lot/9887 introuvable sur origin, peux-tu pousser ?",
+                  kind="notify")
+        row = self.db.query(
+            "SELECT work_item_id FROM agent_mailbox"
+            " WHERE sender = 'r1' AND recipient = 'author'"
+            " ORDER BY id DESC LIMIT 1")[0]
+        self.assertIsNone(row["work_item_id"])
+        self._author_note("gel %s poussé sur origin, branche lisible."
+                          % self.frozen[:12])
+        self.assertEqual(mail.passive_reason(self._last()), "")
 
     def test_un_message_du_relecteur_sur_un_autre_lot_ne_ferme_pas_le_siege(self):
         other = work.add(self.db, title="Autre lot", app="ameesh",

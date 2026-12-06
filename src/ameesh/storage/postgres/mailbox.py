@@ -1003,9 +1003,11 @@ class Mailbox(interface.Mailbox):
         `info` évite le tour vide (39 avis, ≥ 48 tours en 24 h).
         B #231383 reste la frontière du dialogue : une question ou une réponse
         de l'auteur réveille (le corps doit annoncer la tête, sans « ? »).
-        #9887 (B impl-12 #51342) : un message du relecteur à l'auteur sur ce
-        lot **après** cette demande ouvre le dialogue ; l'avis de l'auteur
-        reste actif même s'il se présente comme une annonce. Un message
+        #9887 (B impl-12 #51342/#51353) : un message du relecteur à l'auteur
+        sur ce lot **après** cette demande ouvre le dialogue ; l'avis de
+        l'auteur reste actif même s'il se présente comme une annonce. Un
+        courrier sans lot (`agent-mail send` sans `--lot` ni `#lot`) compte
+        aussi : c'est la forme ordinaire d'un échange direct. Un message
         antérieur à la demande ne compte pas : il appartient au tour précédent.
         Seul l'auteur du contenu gelé (acteur du jalon `frozen` ou assigné du
         lot) est concerné : une consigne du pilote ou de mesh-design garde son
@@ -1046,7 +1048,9 @@ class Mailbox(interface.Mailbox):
                               FROM agent_mailbox d
                              WHERE d.sender = %s
                                AND d.recipient = %s
-                               AND btrim(d.work_item_id) = w.id::text
+                               AND (btrim(d.work_item_id) = w.id::text
+                                    OR nullif(btrim(coalesce(d.work_item_id, '')), '')
+                                       IS NULL)
                                AND d.id > r.id))
              LIMIT 1
             """, (int(lot), recipient, sender, sender, recipient, recipient,

@@ -302,58 +302,68 @@ _HEAD_REQUEST = re.compile(
       | \bneed(?:s|ed)?\b | \bmust\b | \bshould\b
     )""")
 
-#: #9887 : une fois l'annonce passée, chaque phrase doit ouvrir sur une forme
-#: déclarative connue (sujet, participe, nom de résultat). Un impératif
-#: inconnu (« Contrôle les droits »), une demande ou un mot hors de cette
-#: liste réveille : le défaut est actif (B cx2 #51341).
+#: #9887 (B cx2 #51352) : le texte qui suit l'annonce doit tenir **entier**
+#: dans un vocabulaire fermé d'information (constats et états). Tout mot
+#: inconnu réveille : « et consulte le rapport » échoue sur « consulte »,
+#: comme toute instruction absente de la liste. Le défaut est actif, jamais
+#: une liste ouverte de verbes à interdire.
 _HEAD_REPORT_WORDS = frozenset("""
-et puis ensuite enfin aussi également par toutefois mais or donc car cependant
-désormais maintenant ainsi après avant en dans avec sans côté concernant quant
-pour sur sous entre depuis aujourd'hui hier demain si quand lorsque pendant
-comme afin tandis alors at in on by from with
-je j' il elle on nous ce c' cela ça la le les l' un une des du de mon ma mes
-ton ta tes son sa ses notre nos votre vos leur leurs
-b b1 b2 b3 n n1 n2 test tests branche correction correctif gel delta base
-prévalidation configuration relecteur relecteurs review relecture aucun aucune
-rien personne tout tous toute toutes seul seule seuls seules chaque plusieurs
-deux trois quatre cinq six sept huit neuf dix the this these it we i no nothing
-only ci staging release after your fixed frozen re-frozen
-corrigé corrigée corrigés corrigées poussé poussée poussés poussées
-gelé gelée gelés gelées regelé regelée fixé fixée
+nouvelle tête tete gelée gelee nouveau gel freeze frozen regelé reglee
+b corrigé corrigée corrigés corrigées correction poussée poussee poussees
+correctif fixé fixée fixed base branche origin prévalidation prevalidation
+concluante module modules ci sql api ok vert verte verts vertes contrôles
+statiques relu relue relus relues levé levée levés levées traité traitée
+traités traitées ouvert ouverte ouverts ouvertes couvert couverte
+couverts couvertes dû due dus dues avis configuration
+le la les l un une des du de d et est sont sur a à au aux en dans avec pour par
+après avant depuis ce cet cette ces qui que quoi dont si quand lorsque pendant
+comme afin tandis alors
+ton ta tes votre vos mon ma mes son sa ses notre nos leur leurs
+je j ne pas non plus encore tout tous toute toutes rien aucune aucun seul seule
+seuls seules chaque plusieurs deux trois quatre cinq six sept huit neuf dix
+premier première dernier dernière
+ai as avons avez ont avait avaient sommes êtes était étaient y qu c n s
+pilote
+after your at in on by from with the this these it we i no nothing only green
+red to you is are and of for be been has have was were will would
+staging github git
 """.split())
+
+#: #9887 : phrases d'information fixes, retirées avant le contrôle du
+#: vocabulaire pour ne pas y faire entrer leurs verbes conjugués.
+_HEAD_FIXED = re.compile(
+    r"""(?ix)
+    (?:ce\s+qui\s+change(?:\s+depuis\s+ton\s+avis)?)
+  | (?:je\s+ne\s+fusionne\s+pas)
+  | (?:le\s+pilote\s+s['’]en\s+charge)
+  | (?:re-?frozen)
+  | (?:gate-preempted)
+  | (?:after\s+your\s+B\d?(?:\s*/\s*B\d?)?)
+  | (?:tests?\s*:)
+  | (?:tests?\s+ciblés?\s+\d+\s+verts?)
+  | (?:test_\w+(?:\s+et\s+test_\w+)*\s+verts?)
+  | (?:tests?\s+verts?)
+    """)
 
 #: #9887 : la tête est citée par ses 12 premiers caractères au moins.
 _HEAD_SHA = re.compile(r"(?i)\b[0-9a-f]{12,40}\b")
 
 
-def _head_sentence_is_report(sentence: str) -> bool:
-    """La phrase qui suit l'annonce est-elle une information déclarative ?
+def _head_tail_is_report(tail: str) -> bool:
+    """Le texte qui suit l'annonce tient-il dans le vocabulaire du constat ?
 
-    Une phrase vide (SHA, ponctuation, rappel de base) passe. Sinon son
-    premier mot doit appartenir à la liste fermée des ouvertures de rapport ;
-    un impératif, une demande ou un mot inconnu réveille. Le défaut est actif :
-    aucune liste d'interdits ne peut prouver qu'un texte libre n'agit pas.
+    Les SHA, nombres, ponctuation et mises en forme sont ignorés ; les
+    phrases d'information fixes (`_HEAD_FIXED`) sont retirées. Tout autre mot
+    doit appartenir au vocabulaire fermé : un impératif inconnu, un connecteur
+    suivi d'une action (« et consulte… ») ou un texte additionnel ambigu
+    réveille. Le défaut est actif (B cx2 #51352).
     """
-    text = str(sentence or "").strip()
-    if not text:
-        return True
-    text = re.sub(r"^[\s>*_`#\-–—•(\[«\"']+", "", text)
-    text = _HEAD_SHA.sub(" ", text).strip()
-    text = re.sub(r"^[\s,;:—–\-)]+", "", text)
-    if not text:
-        return True
-    if text[0].isdigit():
-        # Un numéro de liste ou un compte (« 54 tests verts ») précède la
-        # phrase ; le mot qui suit est vérifié comme les autres.
-        text = re.sub(r"^[0-9][0-9\s.,;:()\[\]/–—-]*", "", text).strip()
-        if not text:
-            return True
-    word = re.match(r"[A-Za-zÀ-ÖØ-öø-ÿ'’]+", text)
-    if not word:
-        return True
-    token = word.group(0).lower().replace("’", "'")
-    token = token.split("_", 1)[0].split("/", 1)[0]
-    return token in _HEAD_REPORT_WORDS
+    text = _HEAD_SHA.sub(" ", str(tail or ""))
+    text = _HEAD_FIXED.sub(" ", text)
+    for word in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", text):
+        if word.lower() not in _HEAD_REPORT_WORDS:
+            return False
+    return True
 
 
 def _announces_head(body: str, head: str) -> bool:
@@ -365,8 +375,9 @@ def _announces_head(body: str, head: str) -> bool:
     qui commence autrement réveille. Une question ou une exclamation
     n'annonce jamais (#231383, B1 #45616). Un arrêt, un danger, une négation,
     une instruction ou une demande — **y compris sur la ligne de l'annonce** —
-    réveillent (B cx2 #51341). Chaque phrase qui suit l'annonce doit en outre
-    ouvrir sur une forme déclarative connue : un impératif inconnu réveille.
+    réveillent (B cx2 #51341). Le texte qui suit l'annonce doit en outre tenir
+    entier dans le vocabulaire fermé du constat (`_head_tail_is_report`) : un
+    impératif inconnu, même après un connecteur, réveille (B cx2 #51352).
     Le silence ne se devine pas.
     """
     text = str(body or "")
@@ -380,9 +391,7 @@ def _announces_head(body: str, head: str) -> bool:
         return False
     if _HEAD_INSTRUCTION.search(text) or _HEAD_REQUEST.search(text):
         return False
-    tail = text[match.end():]
-    return all(_head_sentence_is_report(sentence)
-               for sentence in re.split(r"(?<=[.;])\s+|\n+|\s+[—–]\s+", tail))
+    return _head_tail_is_report(text[match.end():])
 
 
 def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
