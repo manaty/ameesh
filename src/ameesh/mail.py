@@ -197,48 +197,221 @@ def _avatar_correspondence(db, *agents) -> bool:
     return any(fil.avatar_conversation(row) for row in rows)
 
 
-#: #8118 : une annonce de gel ouvre sur le gel (français et anglais), après un
-#: éventuel rappel de lot (« #8118 : … »). Une phrase qui cite « gel » au fil
-#: d'une question n'annonce rien (B1 #45616).
-_FREEZE_ANNOUNCEMENT = re.compile(
-    r"^\s*(?:#\d+\s*[:\-—]\s*)?(?:nouveau\s+|new\s+)?(?:gel|freeze|frozen)\b",
-    re.IGNORECASE)
+#: #9887 : une annonce de tête **ouvre** sur l'annonce elle-même (après un
+#: rappel de lot éventuel) : « nouvelle tête <sha> », « gel <sha> »,
+#: « re-frozen at <sha> », « corrigé sur <sha> »… Un texte qui commence
+#: autrement (« Sur <sha>, … », « Précision … », « BLOCKED @<sha> ») n'est pas
+#: une annonce et réveille (B cx2 #51341).
+_HEAD_ANNOUNCEMENT = re.compile(
+    r"""(?ix)
+    ^\s*
+    (?:relecture\s+\#\d+\s*[,:]\s*)?          # « Relecture #9833, … »
+    (?:\#\d+\s*[:\-—]?\s*)?                   # rappel de lot
+    (?:
+        nouvelle\s+t[êe]te(?:\s+gel[ée]e)?
+      | nouveau\s+gel
+      | gel\b | freeze\b | frozen\b
+      | re-?frozen\b
+      | regel[ée]\b
+      | corrig[ée]\b
+      | correction\s+pouss[ée]e\s+et\s+gel[ée]e
+      | correctif\s+gel[ée]
+      | B\s+(?:trait[ée]|corrig[ée])
+      | your\s+B\b.*?\bfixed\s+in
+      | fixed\s+in
+    )""")
+
+#: #9887 (B cx2 #51341) : une annonce ne retient pas un arrêt ou un danger —
+#: « arrête la revue », « une faille »… réveillent.
+_HEAD_STOP = re.compile(
+    r"(?i)\b(?:arr[êe]te[rz]?|stop|annule[rz]?|suspend[rz]?|failles?|"
+    r"probl[èe]mes?|r[ée]gressions?|incidents?|dangers?|urgence|urgent|"
+    r"attention)\b")
+
+#: #9887 : une négation ou un point resté ouvert réveille (« ne sont pas
+#: vérifiés », « B non traité », « le B reste ouvert »). « je ne fusionne
+#: pas » est une information sur l'auteur, pas une consigne au relecteur.
+_HEAD_NEGATIVE = re.compile(
+    r"""(?ix)
+    (?<![Jj]e\s)
+    (?:
+        \bne\s+(?:\w+\s+){0,3}pas\b
+      | \bn['’](?:\w+\s+){0,3}pas\b
+      | \bnon\s+(?:corrig[ée]e?s?|trait[ée]e?s?|lev[ée]e?s?|v[ée]rifi[ée]e?s?|fait[e]?s?)\b
+      | \bpas\s+(?:encore\s+)?(?:corrig[ée]e?s?|trait[ée]e?s?|lev[ée]e?s?|v[ée]rifi[ée]e?s?|fait[e]?s?)\b
+      | \breste(?:nt)?\s+(?:ouvert[e]?s?|dû|due|dus|dues)\b
+    )""")
+
+#: #9887 (B cx2 #51341) : une instruction ou une demande réveille, **où
+#: qu'elle soit** — y compris sur la ligne de l'annonce : « Nouvelle tête
+#: <sha> ; vérifie les droits… » n'est pas une simple annonce. Les formes sont
+#: cherchées au début d'une proposition (début, ou après `.` `;` `,` `:` `—`
+#: et un saut de ligne) pour ne pas confondre le participe « corrigé » avec
+#: l'impératif « corrige ».
+_HEAD_INSTRUCTION = re.compile(
+    r"""(?ix)
+    (?:^|[\n.;:,!?—])\s*
+    (?:merci\s+de\s+|please\s+|pri[èe]re\s+de\s+)?
+    (?:
+        v[ée]rifie[rz]? | v[ée]rifions | relis | relisez | relisons
+      | regarde[rz]? | lis | lisez | confirme[rz]? | r[ée]ponds | r[ée]pondez
+      | dis | dites | pr[ée]cise[rz]? | corrige[rz]? | pousse[rz]?
+      | fusionne[rz]? | d[ée]ploie[rz]? | lance[rz]? | bloque[rz]?
+      | arr[êe]te[rz]? | reprends | reprenez | applique[rz]? | fais | faites
+      | pense[rz]? | oublie[rz]? | tiens | tenez | pr[ée]viens | pr[ée]venez
+      | donne[rz]? | envoie[rz]? | [ée]cris | [ée]crivez | ouvre[rz]?
+      | ferme[rz]? | mets | mettez | prends | prenez | laisse[rz]?
+      | continue[rz]? | commence[rz]? | termine[rz]? | teste[rz]?
+      | rejoue[rz]? | compare[rz]? | choisis | choisissez | propose[rz]?
+      | d[ée]cide[rz]? | tranche[rz]? | explique[rz]? | inspecte[rz]?
+      | contr[ôo]le[rz]? | valide[rz]?
+      | v[ée]rifier | relire | lire | regarder | confirmer | r[ée]pondre
+      | dire | pr[ée]ciser | corriger | pousser | fusionner | d[ée]ployer
+      | lancer | bloquer | arr[êe]ter | attendre | reprendre | appliquer
+      | faire | penser | oublier | tenir | pr[ée]venir | donner | envoyer
+      | [ée]crire | ouvrir | fermer | mettre | prendre | laisser | continuer
+      | commencer | terminer | tester | rejouer | comparer | choisir
+      | proposer | d[ée]cider | trancher | expliquer | inspecter | contr[ôo]ler
+      | valider | noter | compter
+    )\b
+    """)
+
+#: #9887 : une demande ou une adresse directe au relecteur réveille, au fil
+#: de la phrase comme sur la ligne de l'annonce.
+_HEAD_REQUEST = re.compile(
+    r"""(?ix)
+    \b(?:
+        merci | please | svp | s['’]il\s+vous\s+pla[îi]t
+      | il\s+faut | il\s+reste\s+à | reste\s+à
+      | (?:nous\s+)?(?:te|vous)\s+(?:demandons?|demande|demandez|prions?|prie|priez)
+      | (?:peux|peut|pouvez|pourrais|pourriez|veux|voulez|souhaites|souhaitez)
+        (?:[- ](?:tu|vous|on))?
+      | j['’]attends | en\s+attente | dans\s+l['’]attente
+      | attendu(?:e|s|es)? | attends? | attendez
+      | \bdemande(?:nt|r|z)?\b | \bsouhaite(?:nt)?\b
+      | \bn[ée]cessaire\b | \brequis(?:e|es)?\b | \bbesoin\b
+      | \b(?:dû|due|dus|dues)\b
+      | \btu\s+ | \bvous\s+ | \btoi\b
+      | (?:à|de|sans|avant\s+de|pour)\s+(?:v[ée]rifier|relire|lire|regarder|
+            confirmer|r[ée]pondre|dire|pr[ée]ciser|corriger|pousser|fusionner|
+            d[ée]ployer|lancer|bloquer|arr[êe]ter|attendre|reprendre|appliquer|
+            faire|penser|oublier|tenir|pr[ée]venir|donner|envoyer|[ée]crire|
+            ouvrir|fermer|mettre|prendre|laisser|continuer|commencer|terminer|
+            tester|rejouer|comparer|choisir|proposer|d[ée]cider|trancher|
+            expliquer|inspecter|contr[ôo]ler|valider|noter|compter)\b
+      | \bneed(?:s|ed)?\b | \bmust\b | \bshould\b
+    )""")
+
+#: #9887 (B cx2 #51352) : le texte qui suit l'annonce doit tenir **entier**
+#: dans un vocabulaire fermé d'information (constats et états). Tout mot
+#: inconnu réveille : « et consulte le rapport » échoue sur « consulte »,
+#: comme toute instruction absente de la liste. Le défaut est actif, jamais
+#: une liste ouverte de verbes à interdire.
+_HEAD_REPORT_WORDS = frozenset("""
+nouvelle tête tete gelée gelee nouveau gel freeze frozen regelé reglee
+b corrigé corrigée corrigés corrigées correction poussée poussee poussees
+correctif fixé fixée fixed base branche origin prévalidation prevalidation
+concluante module modules ci sql api ok vert verte verts vertes contrôles
+statiques relu relue relus relues levé levée levés levées traité traitée
+traités traitées ouvert ouverte ouverts ouvertes couvert couverte
+couverts couvertes dû due dus dues avis configuration
+le la les l un une des du de d et est sont sur a à au aux en dans avec pour par
+après avant depuis ce cet cette ces qui que quoi dont si quand lorsque pendant
+comme afin tandis alors
+ton ta tes votre vos mon ma mes son sa ses notre nos leur leurs
+je j ne pas non plus encore tout tous toute toutes rien aucune aucun seul seule
+seuls seules chaque plusieurs deux trois quatre cinq six sept huit neuf dix
+premier première dernier dernière
+ai as avons avez ont avait avaient sommes êtes était étaient y qu c n s
+pilote
+after your at in on by from with the this these it we i no nothing only green
+red to you is are and of for be been has have was were will would
+staging github git
+""".split())
+
+#: #9887 : phrases d'information fixes, retirées avant le contrôle du
+#: vocabulaire pour ne pas y faire entrer leurs verbes conjugués.
+_HEAD_FIXED = re.compile(
+    r"""(?ix)
+    (?:ce\s+qui\s+change(?:\s+depuis\s+ton\s+avis)?)
+  | (?:je\s+ne\s+fusionne\s+pas)
+  | (?:le\s+pilote\s+s['’]en\s+charge)
+  | (?:re-?frozen)
+  | (?:gate-preempted)
+  | (?:after\s+your\s+B\d?(?:\s*/\s*B\d?)?)
+  | (?:tests?\s*:)
+  | (?:tests?\s+ciblés?\s+\d+\s+verts?)
+  | (?:test_\w+(?:\s+et\s+test_\w+)*\s+verts?)
+  | (?:tests?\s+verts?)
+    """)
+
+#: #9887 : la tête est citée par ses 12 premiers caractères au moins.
+_HEAD_SHA = re.compile(r"(?i)\b[0-9a-f]{12,40}\b")
 
 
-def _announces_freeze(body: str, head: str) -> bool:
-    """#8118 : le message est-il l'annonce du gel de cette tête ?
+def _head_tail_is_report(tail: str) -> bool:
+    """Le texte qui suit l'annonce tient-il dans le vocabulaire du constat ?
 
-    B1 #45616 (ameesh-cx2) : une question qui cite le gel et le SHA n'est pas
-    une annonce. Seul un message qui **ouvre** sur l'annonce (« gel <sha> »,
-    « #8118 : nouveau gel <sha> ») et qui ne pose pas de question est reconnu ;
-    toute autre formulation réveille. Le silence ne se devine pas (#231383).
+    Les SHA, nombres, ponctuation et mises en forme sont ignorés ; les
+    phrases d'information fixes (`_HEAD_FIXED`) sont retirées. Tout autre mot
+    doit appartenir au vocabulaire fermé : un impératif inconnu, un connecteur
+    suivi d'une action (« et consulte… ») ou un texte additionnel ambigu
+    réveille. Le défaut est actif (B cx2 #51352).
+    """
+    text = _HEAD_SHA.sub(" ", str(tail or ""))
+    text = _HEAD_FIXED.sub(" ", text)
+    for word in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", text):
+        if word.lower() not in _HEAD_REPORT_WORDS:
+            return False
+    return True
+
+
+def _announces_head(body: str, head: str) -> bool:
+    """#9887 : le message n'annonce-t-il que cette tête gelée ?
+
+    L'avis doit **ouvrir** sur l'annonce de la tête (« nouvelle tête <sha> »,
+    « gel <sha> », « re-frozen at <sha> », « corrigé sur <sha> »…) et citer
+    ses 12 premiers caractères ; une réponse, une précision ou une instruction
+    qui commence autrement réveille. Une question ou une exclamation
+    n'annonce jamais (#231383, B1 #45616). Un arrêt, un danger, une négation,
+    une instruction ou une demande — **y compris sur la ligne de l'annonce** —
+    réveillent (B cx2 #51341). Le texte qui suit l'annonce doit en outre tenir
+    entier dans le vocabulaire fermé du constat (`_head_tail_is_report`) : un
+    impératif inconnu, même après un connecteur, réveille (B cx2 #51352).
+    Le silence ne se devine pas.
     """
     text = str(body or "")
     sha = str(head or "").strip().lower()
-    if "?" in text:
+    if len(sha) < 12 or "?" in text or "!" in text or sha[:12] not in text.lower():
         return False
-    if len(sha) < 12 or sha[:12] not in text.lower():
+    match = _HEAD_ANNOUNCEMENT.match(text)
+    if not match:
         return False
-    return bool(_FREEZE_ANNOUNCEMENT.match(text))
+    if _HEAD_STOP.search(text) or _HEAD_NEGATIVE.search(text):
+        return False
+    if _HEAD_INSTRUCTION.search(text) or _HEAD_REQUEST.search(text):
+        return False
+    return _head_tail_is_report(text[match.end():])
 
 
 def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
                         payload: dict | None, work_item_id: str | None,
                         body: str) -> str:
-    """#8118 : tête gelée qu'une annonce de `sender` double sans la réveiller.
+    """#8118/#9887 : tête gelée qu'une annonce de `sender` double sans réveiller.
 
-    Rend le SHA de la dernière tête gelée quand `body` annonce son gel, que
+    Rend le SHA de la dernière tête gelée quand `body` annonce cette tête, que
     `sender` est l'auteur du contenu gelé, que `recipient` est un relecteur
-    désigné au verdict encore dû sur cette tête, que le lot est en `qa` et
-    qu'une demande de relecture de cette tête lui a été déposée sans être
-    encore livrée. Rend "" sinon : l'avis reste actif.
+    désigné au verdict encore dû sur cette tête et que le lot est en `qa`.
+    La demande de relecture peut être livrée ou réservée : le siège reste dû
+    tant qu'aucun verdict n'a été rendu sur cette tête (#9887). Rend "" sinon :
+    l'avis reste actif.
 
-    La livraison de la demande peut gagner entre cette lecture et le dépôt :
-    le dépôt (`send_passive_notice`) relit sous le verrou du destinataire et
-    ne rend l'avis passif que si la demande attend encore livraison
-    (B #231419). Un humain, le système, un urgent, une réponse, une consigne
-    d'un autre agent et tout avis après un verdict rendu réveillent toujours ;
-    une erreur de lecture laisse le message actif, jamais perdu.
+    Le dépôt (`send_passive_notice`) relit sous le verrou du destinataire : un
+    verdict ou un nouveau gel qui gagne entre cette lecture et le dépôt garde
+    le réveil (B #231419, #9887). Un humain, le système, un urgent, une
+    réponse, une consigne d'un autre agent et tout avis après un verdict rendu
+    réveillent toujours ; une erreur de lecture laisse le message actif,
+    jamais perdu.
     """
     if kind != "notify":
         return ""
@@ -255,7 +428,7 @@ def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
         # la sert pas rend "", et l'avis reste actif.
         head = storage.of(db).mailbox.review_notice_head(
             sender, recipient, int(work_item_id))
-        return head if _announces_freeze(body, head) else ""
+        return head if _announces_head(body, head) else ""
     except Exception:  # noqa: BLE001 - un avis reste actif plutôt que perdu
         return ""
 
@@ -390,9 +563,10 @@ def send(
             raise ValueError("payload.idempotency_key does not match the key")
         payload["idempotency_key"] = idempotency_key
     fil.ensure_readable(body, allow_structured)
-    # #8118 : une annonce de gel ne double pas le réveil de la demande de
-    # relecture. Une réponse (`in_reply_to`) reste toujours active : c'est le
-    # dialogue, jamais l'annonce que la désignation porte déjà.
+    # #8118/#9887 : un avis de l'auteur qui n'annonce que la tête déjà
+    # désignée ne double pas le réveil du siège (livré ou réservé). Une réponse
+    # (`in_reply_to`) reste toujours active : c'est le dialogue, jamais
+    # l'annonce que la désignation porte déjà.
     passive_head = ""
     if in_reply_to is None:
         passive_head = _review_notice_head(db, sender, recipient, kind,
@@ -403,9 +577,10 @@ def send(
                 signature_key=signature_key, signed_payload=signed_payload,
                 nonce=nonce, created_us=created_us, expires_us=expires_us)
     if in_reply_to is None and passive_head:
-        # Le dépôt relit la demande sous le verrou du destinataire : la
-        # livraison ne peut pas se glisser entre la lecture et le dépôt
-        # (B #231419). Un stockage qui ne sert pas ce couplage dépose actif.
+        # Le dépôt relit le siège sous le verrou du destinataire : un verdict
+        # ou un nouveau gel gagné entre la lecture et le dépôt garde le réveil
+        # (B #231419, #9887). Un stockage qui ne sert pas ce couplage dépose
+        # actif.
         row = mailbox.send_passive_notice(sender, recipient, body,
                                           passive_head=passive_head, **args)
     elif in_reply_to is None:
