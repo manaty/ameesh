@@ -215,11 +215,13 @@ class NarrowReadsTest(PgTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(set(rows[0]),
                          {"id", "sampled_ts", "volumes", "disk_path", "disk_free_bytes"})
-        # #2879 : les champs de tendance seuls suffisent, le reste (fstype,
-        # capacité) ne traverse plus le lien à chaque tranche.
+        # #2879 : les champs de tendance seuls suffisent, le reste (fstype)
+        # ne traverse plus le lien à chaque tranche ; la capacité reste
+        # (part utilisée de l'hystérésis, #9914).
         self.assertEqual(rows[0]["volumes"][0],
                          {"path": "/", "paths": ["/"],
-                          "disk_free_bytes": 40 * 1024 ** 3})
+                          "disk_free_bytes": 40 * 1024 ** 3,
+                          "disk_total_bytes": 100 * 1024 ** 3})
 
     def test_current_ne_rend_que_le_dernier_releve(self):
         self.record(mem_available_bytes=1024)
