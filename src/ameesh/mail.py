@@ -571,38 +571,60 @@ def send(
     if in_reply_to is None:
         passive_head = _review_notice_head(db, sender, recipient, kind,
                                            payload, work_item_id, body)
-    if in_reply_to is None and not passive_head:
-        # #9886 : un verdict de blocage qui rapporte une tête déjà remplacée
-        # par un gel part en information : l'auteur n'a plus rien à en faire.
-        # La décision précède le dépôt, donc la charge utile est écrite avec
-        # le message et aucune remise concurrente n'est réécrite.
-        found = superseded_block_verdict(db, {
-            "sender": sender, "recipient": recipient, "body": body,
-            "kind": kind, "payload": payload or {},
-            "work_item_id": work_item_id})
-        if found:
-            payload = dict(payload or {})
-            payload["info"] = True
-            payload[SUPERSEDED_BY_FREEZE] = int(found["freeze"])
-    mailbox = storage.of(db).mailbox
-    args = dict(host=host, kind=kind, payload=payload,
-                work_item_id=work_item_id, signature=signature,
-                signature_key=signature_key, signed_payload=signed_payload,
-                nonce=nonce, created_us=created_us, expires_us=expires_us)
-    if in_reply_to is None and passive_head:
-        # Le dépôt relit le siège sous le verrou du destinataire : un verdict
-        # ou un nouveau gel gagné entre la lecture et le dépôt garde le réveil
-        # (B #231419, #9887). Un stockage qui ne sert pas ce couplage dépose
-        # actif.
-        row = mailbox.send_passive_notice(sender, recipient, body,
-                                          passive_head=passive_head, **args)
-    elif in_reply_to is None:
-        row = mailbox.send(sender, recipient, body, **args)
-    else:
+    # #9886 (B relecteur impl-11) : la classification d'un verdict de blocage
+    # et son dépôt forment une seule opération sous le verrou du lot. Le gel
+    # tient la ligne `work_items` `FOR NO KEY UPDATE` jusqu'à son commit ; la
+    # lecture du dernier gel et l'insertion se font donc après lui (ou avant
+    # son balayage). Sans ce couplage, un gel B pouvait balayer la boîte entre
+    # la lecture du gel A encore courant et l'insertion, laissant le courrier
+    # de A actif ; au retour B→A, un envoi lisant B insérait `info` après la
+    # restauration et le blocage actif ne réveillait plus.
+    probe = {"sender": sender, "recipient": recipient, "body": body,
+             "kind": kind, "payload": payload or {},
+             "work_item_id": work_item_id}
+    # Une demande de relecture prend déjà la ligne du lot `FOR NO KEY UPDATE`
+    # dans son propre dépôt : la classer ici inverserait l'ordre des verrous
+    # (elle attendrait le gel qui attend son `FOR SHARE`). Son corps décrit une
+    # demande, pas un verdict : elle reste active, jamais requalifiée.
+    review_request = (kind == "request" and isinstance(payload, dict)
+                      and ("review_designation" in payload
+                           or "review_request" in payload))
+    verdict_mail = bool(in_reply_to is None and not passive_head
+                        and not storage.is_remote(db)
+                        and not review_request
+                        and _block_verdict_heads(probe))
+
+    def deposit(target, payload):
+        """Dépose le message dans `target` (connexion ou transaction)."""
+        args = dict(host=host, kind=kind, payload=payload,
+                    work_item_id=work_item_id, signature=signature,
+                    signature_key=signature_key, signed_payload=signed_payload,
+                    nonce=nonce, created_us=created_us, expires_us=expires_us)
+        box = storage.of(target).mailbox
+        if in_reply_to is None and passive_head:
+            # Le dépôt relit le siège sous le verrou du destinataire : un
+            # verdict ou un nouveau gel gagné entre la lecture et le dépôt
+            # garde le réveil (B #231419, #9887). Un stockage qui ne sert pas
+            # ce couplage dépose actif.
+            return box.send_passive_notice(sender, recipient, body,
+                                           passive_head=passive_head, **args)
+        if in_reply_to is None:
+            return box.send(sender, recipient, body, **args)
         # #7672 : la corrélation a son propre dépôt, refusé à l'exécuteur
         # médié ; le chemin ordinaire ne change pas de signature.
-        row = mailbox.send_reply(sender, recipient, body,
-                                 in_reply_to=in_reply_to, **args)
+        return box.send_reply(sender, recipient, body,
+                              in_reply_to=in_reply_to, **args)
+
+    if verdict_mail:
+        with db.transaction() as tx:
+            found = superseded_block_verdict(tx, probe, lock=True)
+            if found:
+                payload = dict(payload or {})
+                payload["info"] = True
+                payload[SUPERSEDED_BY_FREEZE] = int(found["freeze"])
+            row = deposit(tx, payload)
+    else:
+        row = deposit(db, payload)
     message_id = int(row["id"])
     # #1689 (N1) : tout dépôt local réveille le chemin rapide du destinataire
     # (#1604), pas seulement `mail send` : approbations, exécuteur, veille,
@@ -1600,7 +1622,8 @@ def _block_verdict_heads(row: Any) -> list[str]:
 
 
 def superseded_block_verdict(db: Db, row: Any, *,
-                             carried: Sequence[tuple[str, str]] = ()) -> dict | None:
+                             carried: Sequence[tuple[str, str]] = (),
+                             lock: bool = False) -> dict | None:
     """#9886 : le gel courant a-t-il remplacé la tête d'un verdict bloquant ?
 
     Un courrier qui rapporte un verdict `blocked` sur une tête A ne demande
@@ -1620,6 +1643,15 @@ def superseded_block_verdict(db: Db, row: Any, *,
     courrier d'un pilote ou d'un relecteur garde son réveil, comme celui d'un
     humain. Une lecture en échec lève : l'appelant décide (le gel échoue, le
     courrier reste actif).
+
+    `lock` (B relecteur impl-11) : lire le dernier gel et réserver la ligne
+    `work_items` du lot (`FOR SHARE`) dans la **même transaction**, avant la
+    lecture. Le gel tient cette ligne `FOR NO KEY UPDATE` jusqu'à son commit :
+    la classification et le dépôt de l'appelant ne peuvent donc plus
+    s'intercaler entre le balayage d'un gel B et l'insertion d'un courrier
+    classé sur A (ni entre la restauration d'un retour B→A et une insertion
+    `info`). L'appelant doit garder sa transaction ouverte jusqu'à
+    l'insertion ; sans verdict cité, aucun verrou n'est pris.
     """
     if db is None or storage.is_remote(db):
         return None
@@ -1657,6 +1689,16 @@ def superseded_block_verdict(db: Db, row: Any, *,
               str(head or "").strip().lower()) for actor, head in carried or ()}
     if (sender.lower(), verdict_sha) in pairs:
         return None
+    item = None
+    if lock:
+        # #9886 : le verrou du lot que le gel tient jusqu'à son commit. Pris
+        # avant la lecture du dernier gel, il ordonne les deux opérations :
+        # un gel concurrent attend le commit de l'envoi (qui sera balayé
+        # ensuite), ou l'envoi attend le commit du gel et lit la nouvelle tête.
+        item = db.query(
+            "SELECT assignee FROM work_items WHERE id = %s FOR SHARE", (lot,))
+        if not item:
+            return None
     freeze = db.query(
         "SELECT id, sha, actor"
         "  FROM work_item_milestones"
@@ -1681,7 +1723,8 @@ def superseded_block_verdict(db: Db, row: Any, *,
     if carried_verdict and (carried_verdict[0].get("verdict") or "") == "blocked" \
             and str(carried_verdict[0].get("note") or "").startswith(CARRIED_VERDICT):
         return None
-    item = db.query("SELECT assignee FROM work_items WHERE id = %s", (lot,))
+    if item is None:
+        item = db.query("SELECT assignee FROM work_items WHERE id = %s", (lot,))
     if not item:
         return None
     author = str(item[0].get("assignee") or "").strip()
@@ -1710,56 +1753,69 @@ def reconcile_pending_verdict_mail(
     destinataires nommés par l'appelant (l'acteur du gel). Un courrier au
     pilote ou à un relecteur garde son réveil. Rend `{marked, restored}` : les
     ids effectivement marqués et réactivés (une remise concurrente n'est
-    jamais réécrite)."""
+    jamais réécrite).
+
+    B relecteur impl-11 : toute la passe tient le verrou du lot (`FOR SHARE`
+    sur `work_items`, la même ligne que le gel tient `FOR NO KEY UPDATE`
+    jusqu'à son commit) et ouvre sa transaction. Le balayage d'un gel ne peut
+    donc plus s'intercaler entre la lecture du dernier gel et la
+    requalification, ni la restauration d'un retour B→A précéder une
+    insertion classée sur l'ancien gel."""
     none = {"marked": [], "restored": []}
     if storage.is_remote(db):
         return none
-    item = db.query("SELECT assignee FROM work_items WHERE id = %s", (int(item_id),))
-    if not item:
-        return none
-    recipients = []
-    for name in [item[0].get("assignee"), *extra_recipients]:
-        name = str(name or "").strip()
-        if name and name not in recipients:
-            recipients.append(name)
-    if not recipients:
-        return none
-    rows = db.query(
-        "SELECT id, sender, recipient, body, payload, kind, work_item_id"
-        "  FROM agent_mailbox"
-        " WHERE recipient = ANY(%s::text[]) AND delivered_at IS NULL"
-        "   AND NOT (payload @> '{\"urgent\": true}'::jsonb)"
-        "   AND NOT (payload @> '{\"human\": true}'::jsonb)"
-        " ORDER BY id", (recipients,))
-    marked: list[int] = []
-    restored: list[int] = []
-    for row in rows:
-        found = superseded_block_verdict(db, row, carried=carried)
-        tag = _payload(row).get(SUPERSEDED_BY_FREEZE)
-        if found:
-            if tag is not None and int(tag) == int(found["freeze"]):
-                continue
-            changed = db.query(
-                "UPDATE agent_mailbox"
-                "   SET payload = coalesce(payload, '{}'::jsonb) || %s::jsonb"
-                " WHERE id = %s AND delivered_at IS NULL"
-                " RETURNING id",
-                (json.dumps({"info": True,
-                             SUPERSEDED_BY_FREEZE: int(found["freeze"])}),
-                 int(row["id"])))
-            if changed:
-                marked.append(int(row["id"]))
-        elif tag is not None:
-            changed = db.query(
-                "UPDATE agent_mailbox"
-                "   SET payload = payload - %s::text - %s::text"
-                " WHERE id = %s AND delivered_at IS NULL"
-                "   AND payload @> '{\"info\": true}'::jsonb"
-                " RETURNING id",
-                (SUPERSEDED_BY_FREEZE, "info", int(row["id"])))
-            if changed:
-                restored.append(int(row["id"]))
-    return {"marked": marked, "restored": restored}
+    with db.transaction() as tx:
+        # Le gel appellant tient déjà cette ligne : la reprise est sans effet.
+        # Une requalification après verdict, hors gel, la prend et attend un
+        # gel concurrent (ou le fait attendre) au lieu de courir avec lui.
+        item = tx.query(
+            "SELECT assignee FROM work_items WHERE id = %s FOR SHARE",
+            (int(item_id),))
+        if not item:
+            return none
+        recipients = []
+        for name in [item[0].get("assignee"), *extra_recipients]:
+            name = str(name or "").strip()
+            if name and name not in recipients:
+                recipients.append(name)
+        if not recipients:
+            return none
+        rows = tx.query(
+            "SELECT id, sender, recipient, body, payload, kind, work_item_id"
+            "  FROM agent_mailbox"
+            " WHERE recipient = ANY(%s::text[]) AND delivered_at IS NULL"
+            "   AND NOT (payload @> '{\"urgent\": true}'::jsonb)"
+            "   AND NOT (payload @> '{\"human\": true}'::jsonb)"
+            " ORDER BY id", (recipients,))
+        marked: list[int] = []
+        restored: list[int] = []
+        for row in rows:
+            found = superseded_block_verdict(tx, row, carried=carried)
+            tag = _payload(row).get(SUPERSEDED_BY_FREEZE)
+            if found:
+                if tag is not None and int(tag) == int(found["freeze"]):
+                    continue
+                changed = tx.query(
+                    "UPDATE agent_mailbox"
+                    "   SET payload = coalesce(payload, '{}'::jsonb) || %s::jsonb"
+                    " WHERE id = %s AND delivered_at IS NULL"
+                    " RETURNING id",
+                    (json.dumps({"info": True,
+                                 SUPERSEDED_BY_FREEZE: int(found["freeze"])}),
+                     int(row["id"])))
+                if changed:
+                    marked.append(int(row["id"]))
+            elif tag is not None:
+                changed = tx.query(
+                    "UPDATE agent_mailbox"
+                    "   SET payload = payload - %s::text - %s::text"
+                    " WHERE id = %s AND delivered_at IS NULL"
+                    "   AND payload @> '{\"info\": true}'::jsonb"
+                    " RETURNING id",
+                    (SUPERSEDED_BY_FREEZE, "info", int(row["id"])))
+                if changed:
+                    restored.append(int(row["id"]))
+        return {"marked": marked, "restored": restored}
 
 
 def _nature(row: Any) -> str:

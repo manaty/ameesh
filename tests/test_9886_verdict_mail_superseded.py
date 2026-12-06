@@ -17,12 +17,15 @@ courante.
 """
 from __future__ import annotations
 
+import threading
 import unittest
+from unittest import mock
 
+from ameesh import db as db_mod
 from ameesh import mail, registry, work
 from ameesh.runner import AgentWorker, Runner
 
-from .support import PgTestCase
+from .support import PgTestCase, scaled
 from .test_2447_review_designation_activation import _ActivationFixture
 
 
@@ -216,6 +219,241 @@ class SupersededVerdictMailTest(_ActivationFixture, PgTestCase):
         ]}
         self.assertEqual(_carried_verdict_pairs(plan), (("r1", head_a),))
         self.assertEqual(_carried_verdict_pairs(None), ())
+
+    # -- la course entre l'envoi et le gel (B relecteur impl-11) ----------
+    def _thread(self, name, target):
+        """Lance `target(connexion)` dans un fil ; rend fil, résultat, erreurs."""
+        result: dict = {}
+        errors: list = []
+
+        def run():
+            conn = self.connect()
+            try:
+                result["value"] = target(conn)
+            except BaseException as exc:  # noqa: BLE001 - rendu au fil principal
+                errors.append(exc)
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=run, name=name, daemon=True)
+        thread.start()
+        return thread, result, errors
+
+    def _freeze_on(self, conn, head):
+        return work.milestone(conn, self.lot, "frozen", sha=head,
+                              actor="author", on_frozen=_NoDesignation(),
+                              after_commit=[])
+
+    def _freeze_short(self, head):
+        """Gel borné : il ne doit pas passer tant qu'un envoi tient le lot."""
+        conn = self.connect()
+        try:
+            with conn.transaction() as tx:
+                tx.execute("SET LOCAL lock_timeout = '500ms'")
+                return self._freeze_on(tx, head)
+        finally:
+            conn.close()
+
+    def _body(self, head):
+        return ("#%d relecture, tête %s : verdict blocked enregistré."
+                % (self.lot, head))
+
+    def _locked_send(self, conn, body):
+        """Envoi qui échoue si le lot est tenu : prouve qu'il attend le gel."""
+        with conn.transaction() as tx:
+            tx.execute("SET LOCAL lock_timeout = '500ms'")
+            return mail.send(tx, "r1", "author", body, kind="notify",
+                             thread=False)
+
+    def test_un_envoi_commence_avant_le_gel_ne_lui_echappe_pas(self):
+        # L'envoi classifie sur A puis s'arrête avant l'insertion. Le gel B ne
+        # peut ni balayer ni committer avant lui : sans le verrou du lot, B
+        # aurait balayé une boîte vide et l'envoi aurait inséré actif après.
+        self._block()
+        head_a = self.frozen
+        self._advance("next")
+        head_b = self.frozen
+        entered, release = threading.Event(), threading.Event()
+        real = mail.superseded_block_verdict
+
+        def paused(db, row, *, carried=(), lock=False):
+            found = real(db, row, carried=carried, lock=lock)
+            if lock and threading.current_thread().name == "sender-9886":
+                entered.set()
+                self.assertTrue(release.wait(scaled(10.0)))
+            return found
+
+        def send(conn):
+            return mail.send(conn, "r1", "author", self._body(head_a),
+                             kind="notify", thread=False)
+
+        sender = None
+        with mock.patch.object(mail, "superseded_block_verdict", paused):
+            try:
+                sender, sent, errors = self._thread("sender-9886", send)
+                self.assertTrue(entered.wait(scaled(10.0)),
+                                "l'envoi n'a pas pris le verrou du lot")
+                with self.assertRaises(db_mod.DbError) as caught:
+                    self._freeze_short(head_b)
+                self.assertEqual(caught.exception.sqlstate, "55P03")
+            finally:
+                release.set()
+                if sender is not None:
+                    sender.join(scaled(10.0))
+        self.assertFalse(sender.is_alive())
+        self.assertEqual(errors, [])
+        self._freeze_on(self.db, head_b)
+        row = self._row(sent["value"])
+        self.assertEqual(mail.passive_reason(row), "info")
+        self.assertEqual(row["payload"]["verdict_superseded_by_freeze"],
+                         self._freeze_id())
+
+    def test_un_envoi_apres_le_balayage_lit_le_nouveau_gel(self):
+        # Le gel B a balayé la boîte et tient encore sa transaction ; l'envoi
+        # doit attendre son commit et classer sur B. Sans verrou, il lisait A
+        # et insérait actif après le balayage.
+        self._block()
+        head_a = self.frozen
+        self._advance("next")
+        head_b = self.frozen
+        swept, release = threading.Event(), threading.Event()
+        real = mail.reconcile_pending_verdict_mail
+
+        def paused(db, item_id, extra_recipients=(), *, carried=()):
+            result = real(db, item_id, extra_recipients, carried=carried)
+            if threading.current_thread().name == "freezer-9886":
+                swept.set()
+                self.assertTrue(release.wait(scaled(10.0)))
+            return result
+
+        def freeze(conn):
+            return self._freeze_on(conn, head_b)
+
+        def send(conn):
+            return self._locked_send(conn, self._body(head_a))
+
+        freezer = None
+        freeze_errors: list = []
+        with mock.patch.object(mail, "reconcile_pending_verdict_mail", paused):
+            try:
+                freezer, _frozen, freeze_errors = self._thread(
+                    "freezer-9886", freeze)
+                self.assertTrue(swept.wait(scaled(10.0)),
+                                "le gel n'a pas balayé la boîte")
+                sender, _sent, errors = self._thread("sender-9886", send)
+                sender.join(scaled(10.0))
+                self.assertFalse(sender.is_alive())
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIsInstance(errors[0], db_mod.DbError)
+                self.assertEqual(errors[0].sqlstate, "55P03")
+            finally:
+                release.set()
+                if freezer is not None:
+                    freezer.join(scaled(10.0))
+        self.assertEqual(freeze_errors, [])
+        message = mail.send(self.db, "r1", "author", self._body(head_a),
+                            kind="notify", thread=False)
+        row = self._row(message)
+        self.assertEqual(mail.passive_reason(row), "info")
+        self.assertEqual(row["payload"]["verdict_superseded_by_freeze"],
+                         self._freeze_id())
+
+    def test_un_envoi_au_retour_vers_la_tete_du_verdict_redevient_actif(self):
+        # B courant : l'envoi de A classifie en information. Le gel de retour
+        # A restaure les courriers dans sa transaction ; l'envoi ne doit pas
+        # insérer son `info` après cette restauration.
+        self._block()
+        head_a = self.frozen
+        self._advance("next")
+        head_b = self.frozen
+        self._freeze_on(self.db, head_b)
+        entered, release = threading.Event(), threading.Event()
+        real = mail.superseded_block_verdict
+
+        def paused(db, row, *, carried=(), lock=False):
+            found = real(db, row, carried=carried, lock=lock)
+            if lock and threading.current_thread().name == "sender-9886":
+                entered.set()
+                self.assertTrue(release.wait(scaled(10.0)))
+            return found
+
+        def send(conn):
+            return mail.send(conn, "r1", "author", self._body(head_a),
+                             kind="notify", thread=False)
+
+        sender = None
+        with mock.patch.object(mail, "superseded_block_verdict", paused):
+            try:
+                sender, sent, errors = self._thread("sender-9886", send)
+                self.assertTrue(entered.wait(scaled(10.0)),
+                                "l'envoi n'a pas pris le verrou du lot")
+                with self.assertRaises(db_mod.DbError) as caught:
+                    self._freeze_short(head_a)
+                self.assertEqual(caught.exception.sqlstate, "55P03")
+            finally:
+                release.set()
+                if sender is not None:
+                    sender.join(scaled(10.0))
+        self.assertFalse(sender.is_alive())
+        self.assertEqual(errors, [])
+        row = self._row(sent["value"])
+        self.assertEqual(mail.passive_reason(row), "info")
+        self._freeze_on(self.db, head_a)
+        row = self._row(sent["value"])
+        self.assertEqual(mail.passive_reason(row), "")
+        self.assertNotIn("info", row["payload"])
+        self.assertNotIn(mail.SUPERSEDED_BY_FREEZE, row["payload"])
+
+    def test_un_envoi_apres_le_retour_vers_la_tete_du_verdict_reste_actif(self):
+        # Le gel de retour A a balayé et restauré, mais n'a pas committé :
+        # l'envoi doit attendre et lire A. Sans verrou, il lisait B et
+        # insérait `info` après la restauration, sans réveil.
+        self._block()
+        head_a = self.frozen
+        self._advance("next")
+        head_b = self.frozen
+        self._freeze_on(self.db, head_b)
+        swept, release = threading.Event(), threading.Event()
+        real = mail.reconcile_pending_verdict_mail
+
+        def paused(db, item_id, extra_recipients=(), *, carried=()):
+            result = real(db, item_id, extra_recipients, carried=carried)
+            if threading.current_thread().name == "freezer-9886":
+                swept.set()
+                self.assertTrue(release.wait(scaled(10.0)))
+            return result
+
+        def freeze(conn):
+            return self._freeze_on(conn, head_a)
+
+        def send(conn):
+            return self._locked_send(conn, self._body(head_a))
+
+        freezer = None
+        freeze_errors: list = []
+        with mock.patch.object(mail, "reconcile_pending_verdict_mail", paused):
+            try:
+                freezer, _frozen, freeze_errors = self._thread(
+                    "freezer-9886", freeze)
+                self.assertTrue(swept.wait(scaled(10.0)),
+                                "le gel n'a pas balayé la boîte")
+                sender, _sent, errors = self._thread("sender-9886", send)
+                sender.join(scaled(10.0))
+                self.assertFalse(sender.is_alive())
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIsInstance(errors[0], db_mod.DbError)
+                self.assertEqual(errors[0].sqlstate, "55P03")
+            finally:
+                release.set()
+                if freezer is not None:
+                    freezer.join(scaled(10.0))
+        self.assertEqual(freeze_errors, [])
+        message = mail.send(self.db, "r1", "author", self._body(head_a),
+                            kind="notify", thread=False)
+        row = self._row(message)
+        self.assertEqual(mail.passive_reason(row), "")
+        self.assertNotIn("info", row["payload"])
+        self.assertNotIn(mail.SUPERSEDED_BY_FREEZE, row["payload"])
 
     # -- le tour ----------------------------------------------------------
     def _freeze_id(self):
