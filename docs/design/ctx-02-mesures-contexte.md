@@ -47,8 +47,11 @@ d'outil du bloc `counts` restent bornés et filtrés par le contrat.
 * **aucune écriture SQL par bloc de texte** : `TurnNormalizer.observe()`
   n'écrit qu'en mémoire ; l'écriture reste l'événement de fin de tour déjà
   publié par le runner ;
-* budget sur l'hôte de test : **15 000 blocs en moins de 5 s et 100 Mio de
-  pic** ; lecture et validation d'un corpus de 2 000 tours en moins de 5 s.
+* borne **structurelle** sur l'hôte de test : **100 Mio de pic pour 15 000
+  blocs**, compteurs de la borne (`calls` = `MAX_CALLS`, `dropped`) et mémoire
+  retenue constante entre deux tailles d'entrée. Aucune assertion de test ne
+  compare une durée murale (canon manaty/home#357) : les durées ci-dessous
+  sont des mesures de référence, hors porte.
 
 ## Mesure réelle du 2026-12-05 (lecture seule)
 
@@ -79,9 +82,11 @@ grand livre.
   observées 1 865 `none`, 70 `close`, 174 `rotation`. Aucun champ legacy n'est
   recalculé ni réécrit.
 
-Performance mesurée sur l'hôte de test : 15 000 blocs en **1,37 s** (pic
-**8,7 Mio**) ; lecture et validation du corpus réel (2 109 tours) en
-**0,40 s** (0,2 ms/tour). Budgets tenus.
+Mesures de référence sur l'hôte de test, hors porte : 15 000 blocs en
+**1,37 s** (pic **8,7 Mio**) ; lecture et validation du corpus réel (2 109
+tours) en **0,40 s** (0,2 ms/tour). Elles ne sont pas des seuils : sous
+charge CI, les mêmes 15 000 blocs ont pris 28,2 s (paquet h-20261206-01), et
+un seuil mural de 5 s y a rougi. La porte vérifie la borne structurelle.
 
 ## Invariance des décisions
 

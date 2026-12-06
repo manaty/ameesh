@@ -11,12 +11,13 @@ réels** sans changer une décision :
 * le corpus recopie la version de harnais, le drapeau partiel et les mesures
   des sous-agents, et le rejeu reprend les réserves observées.
 
-Les tests de performance vérifient le budget déclaré : la collecte est bornée
-par ``MAX_CALLS`` et ne fait aucune écriture SQL par bloc de texte.
+Les tests de performance vérifient la borne **structurelle** : la collecte est
+bornée par ``MAX_CALLS`` et ne fait aucune écriture SQL par bloc de texte ;
+aucune assertion ne compare une durée murale (canon manaty/home#357 : un test
+instable sous charge est un B).
 """
 from __future__ import annotations
 
-import time
 import tracemalloc
 import unittest
 from types import SimpleNamespace
@@ -94,32 +95,45 @@ class PolicySourceTest(unittest.TestCase):
 
 
 class CollectionBudgetTest(unittest.TestCase):
-    """Le budget de performance déclaré, vérifié sur un flux synthétique."""
+    """La borne de collecte, prouvée sur un flux synthétique sans mur d'horloge.
+
+    Correctif #9852 du paquet h-20261206-01 : un seuil de 5 s pour 15 000 blocs
+    a rougi sous charge en CI (28,2 s). Une durée murale n'est pas une preuve
+    reproductible ; on lit la mémoire retenue à deux tailles d'entrée et on la
+    compare avec une marge large (canon manaty/home#357).
+    """
+
+    USAGE = {"input_tokens": 10, "cache_read_input_tokens": 20,
+             "cache_creation_input_tokens": 5, "output_tokens": 1}
+    BUDGET_MEMOIRE = 100 * 1024 * 1024
+
+    def _flux(self, normalizer, start: int, stop: int) -> None:
+        for index in range(start, stop):
+            normalizer.observe({"call_usage": self.USAGE,
+                                "call_id": "appel-%d" % index})
 
     def test_collecte_bornee_et_sans_croissance_lineaire(self):
         # 15 000 blocs distincts : la borne MAX_CALLS (10 000) doit élaguer,
         # sans retenir le flux entier.
         normalizer = context_metrics.TurnNormalizer("claude", session="perf")
-        usage = {"input_tokens": 10, "cache_read_input_tokens": 20,
-                 "cache_creation_input_tokens": 5, "output_tokens": 1}
         tracemalloc.start()
-        started = time.perf_counter()
-        for index in range(15_000):
-            normalizer.observe({"call_usage": usage,
-                                "call_id": "appel-%d" % index})
-        elapsed = time.perf_counter() - started
-        _current, peak = tracemalloc.get_traced_memory()
+        self._flux(normalizer, 0, context_metrics.MAX_CALLS)
+        retenu, _peak = tracemalloc.get_traced_memory()
+        self._flux(normalizer, context_metrics.MAX_CALLS, 15_000)
+        retenu_apres, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         document = normalizer.finish()
-        # budget déclaré dans docs/design/ctx-02-mesures-contexte.md :
-        # moins de 5 s et 100 Mo pour 15 000 blocs sur l'hôte de test.
-        self.assertLess(elapsed, 5.0)
-        self.assertLess(peak, 100 * 1024 * 1024)
+        # budget déclaré dans docs/design/ctx-02-mesures-contexte.md : 100 Mo
+        # de pic pour 15 000 blocs sur l'hôte de test.
+        self.assertLess(peak, self.BUDGET_MEMOIRE)
         self.assertEqual(document["counts"]["calls"], context_metrics.MAX_CALLS)
         self.assertEqual(document["counts"]["dropped"], 5_000)
         # la borne est un minorant nommé, jamais une mesure complète
         self.assertIn(context_metrics.REASON_CALL_BOUND_REACHED,
                       document["measures"]["R_turn"]["reasons"])
+        # 50 % de blocs en plus n'ajoutent aucune mesure retenue : une collecte
+        # linéaire aurait crû d'environ 50 %, la marge de 20 % reste large.
+        self.assertLess(retenu_apres, retenu * 1.2)
 
     def test_aucune_collecte_hors_des_appels(self):
         # Un bloc de texte sans usage n'ajoute aucun appel et ne fait aucune
