@@ -2866,8 +2866,9 @@ class Guard:
         if self.private is not None:
             if self.private.findings(text, target=self.target):
                 add("private repository reference")
-            elif self.private.incomplete:
-                # titres privés illisibles : le doute retient le champ
+            if self.private.incomplete:
+                # titres privés illisibles : le doute retient le champ, même
+                # si une référence est déjà trouvée (le lot est reporté)
                 add(PRIVATE_UNVERIFIED)
         return found
 

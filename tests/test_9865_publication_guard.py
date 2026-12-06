@@ -222,6 +222,9 @@ class GuardTest(unittest.TestCase):
         guard = plan_github.make_guard(plan_github.Settings(), private=idx, target=PUBLIC)
         self.assertEqual(guard.problems("plain text", public=True),
                          ["private titles unverified"])
+        # référence trouvée ET titres illisibles : les deux raisons
+        self.assertEqual(guard.problems("see acme/secret-app#2", public=True),
+                         ["private repository reference", "private titles unverified"])
 
 
 def _fake_gh(directory):
@@ -370,6 +373,14 @@ class _DoubtfulIndex(gp.Index):
         return []
 
 
+class _DoubtfulIndexWithReference(_DoubtfulIndex):
+    """Titres illisibles, et une référence privée trouvée dans chaque champ :
+    aucun champ ne porte le doute seul, seule la double raison reporte."""
+
+    def findings(self, text, *, target=None):
+        return ["acme-private/app#3"] if (text or "").strip() else []
+
+
 class MirrorDoubtTest(PgTestCase):
     """Revue dev3 sur d57da7a8 : un doute de lecture ne vide jamais le corps."""
 
@@ -396,3 +407,24 @@ class MirrorDoubtTest(PgTestCase):
         # le doute levé, le passage suivant écrit le nouveau résumé
         plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
         self.assertIn("nouveau résumé", gh.issue(repo, "Export CSV")["body"])
+
+    def test_reference_and_unverified_titles_together_defer_the_lot(self):
+        """Revue cx2 sur 035ab02f : une référence trouvée ne masque pas le doute."""
+        repo = "acme/web"
+        gh = FakeGh()
+        gh.repo(repo)["visibility"] = "public"
+        settings = plan_github.parse_settings({"projects": {"web": repo}, "host": "atelier"})
+        lot = _work.add(self.db, title="Export CSV", app="web",
+                        body="Résumé public : l'export perd des lignes")
+        plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
+        before = gh.issue(repo, "Export CSV")
+        self.db.execute("UPDATE work_items SET body = %s WHERE id = %s",
+                        ("Résumé public : voir acme-private/app#3", lot["id"]))
+        gh.reset_calls()
+        with mock.patch.object(gp, "Index", _DoubtfulIndexWithReference):
+            report = plan_github.project_lots(self.db, gh, "web", repo, settings=settings)
+        self.assertEqual(gh.writes(), [])
+        self.assertEqual([(r["work_item"], r["action"]) for r in report["issues"]],
+                         [(lot["id"], "deferred")])
+        after = gh.issue(repo, "Export CSV")
+        self.assertEqual((after["title"], after["body"]), (before["title"], before["body"]))
