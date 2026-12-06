@@ -1163,6 +1163,10 @@ class GuestWatchdogWitnessTest(_LeaseBench):
         self.assertIsNotNone(entry, "le prêteur n'a pas arrêté le job suspendu")
         self.assertEqual(entry["outcome"], "cancelled", entry)
         self.assertIn("lease not renewed", entry["reason"])
+        # Le journal précède le nettoyage du répertoire que running_jobs lit.
+        deadline = time.monotonic() + 15.0
+        while self.box.running_jobs() and time.monotonic() < deadline:
+            time.sleep(0.1)
         self.assertEqual(self.box.running_jobs(), [])
         # le bail de la base expire après l'arrêt effectif : le drain passe.
         deadline = time.monotonic() + 15.0
