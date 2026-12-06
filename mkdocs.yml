@@ -113,6 +113,7 @@ nav:
   - Guides:
       - guides/index.md
       - Install on a workstation: guides/install.md
+      - Project management: guides/project-management.md
       - Write a canon: guides/write-a-canon.md
       - Write a Process card: guides/write-a-process.md
       - Write a module: guides/write-a-module.md
@@ -126,9 +127,13 @@ nav:
       - Operate agents: guides/operate-agents.md
       - Roadmap projects: guides/roadmap-projects.md
       - Host ameesh-approve for a team: guides/host-ameesh-approve.md
+      - Migrate from 1.x to 2.0: guides/migrate-to-2.0.md
   - Reference:
       - CLI: reference/cli.md
       - Configuration: reference/configuration.md
+  - Releases:
+      - releases/index.md
+      - 2.0.0: releases/2.0.0.md
   - Security model: security.md
   - Status and roadmap: roadmap.md
   - Design documents: design.md

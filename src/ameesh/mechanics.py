@@ -6,6 +6,12 @@ mécanique, ce que l'outillage exécute sans agent :
 
 - `cutoffs` et `timezone` : les coupures de release du train, en heure locale
   IANA ;
+- `release.trigger` et `release.debounce_seconds` (#9861, décision owner
+  #244975 a, bloc optionnel) : ce qui déclenche la release. `cutoffs` (bloc
+  absent) garde les coupures à heure fixe ; `packet-merge` publie dès qu'une
+  fusion de paquet verte arrive sur la cible, après `debounce_seconds` sans
+  nouvelle fusion. `cutoffs` devient alors facultatif (tuple vide) ; sans
+  déclencheur `packet-merge`, son absence refuse comme avant ;
 - `packets.cutoffs` : la cadence des paquets horaires (#1467, §11 bis horaire),
   distincte des coupures de release ; bloc absent = aucune cadence, tuple vide
   explicite et `last_packet`/`next_packet` refusés, jamais un repli sur
@@ -130,6 +136,9 @@ ENVIRONMENT_RED = ("does_not_block", "blocks")
 FAULTY_LOT = ("removed_without_new_review", "reviewed")
 #: sort d'un rouge découvert après la fusion (§11 bis)
 POST_MERGE_RED = ("forward_or_revert", "freeze")
+#: #9861 : déclencheurs de release (`release.trigger`) ; le premier est celui
+#: d'un document sans bloc `release`
+RELEASE_TRIGGERS = ("cutoffs", "packet-merge")
 
 _TIME = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
 _LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -138,7 +147,7 @@ _SHA = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
 _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "reviews",
                   "merge", "prevalidation", "backlog", "staging", "accounts",
                   "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours",
-                  "post_incident_bounds")
+                  "post_incident_bounds", "release")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
@@ -147,6 +156,8 @@ _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds"
 #: ni fin en `/`, `.` ou `.lock` — jamais une ref arbitraire ni un commit
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _PACKETS_KEYS = ("cutoffs",)
+#: #9861 : clés du bloc optionnel `release`
+_RELEASE_KEYS = ("trigger", "debounce_seconds")
 #: classes du plan L161f qu'un bloc `prevalidation` peut sélectionner
 PREVALIDATION_CLASSES = ("P0", "P1", "P2", "P3")
 _PREVALIDATION_KEYS = ("classes", "contracts", "hosts", "plan_script",
@@ -498,6 +509,11 @@ class Document:
     session: Session | None = None
     auto_take: AutoTake | None = None
     post_incident_bounds: object | None = None
+    #: #9861 : déclencheur de release ; `cutoffs` quand le bloc est absent
+    release_trigger: str = RELEASE_TRIGGERS[0]
+    #: #9861 : délai sans nouvelle fusion de paquet avant la release ; None =
+    #: bloc `release` absent (le document compile à l'identique)
+    release_debounce_seconds: int | None = None
     #: #6990 : délai minimal de reprise d'une famille en pause budget pour le
     #: repli de la porte ; 0 = aucun repli ouvert
     paused_family_min_hours: int = 0
@@ -586,6 +602,10 @@ class Document:
         }
         if self.prod_go_max_hours is not None:
             payload["prod_go_max_hours"] = self.prod_go_max_hours
+        if self.release_debounce_seconds is not None:
+            # #9861 : absent, la clé n'existe pas (compilation identique)
+            payload["release"] = {"trigger": self.release_trigger,
+                                  "debounce_seconds": self.release_debounce_seconds}
         if self.paused_family_min_hours:
             # #6990 : absent (0), la clé n'existe pas : le document sans clé
             # compile à l'identique, les lecteurs antérieurs ne la refusent pas.
@@ -676,11 +696,19 @@ class Mechanics:
     repair_policy: repair_policy.Policy | None = None
     #: #6990 : seuil de reprise d'une famille en pause pour le repli ; 0 = aucun
     paused_family_min_hours: int = 0
+    #: #9861 : déclencheur de release et délai sans nouvelle fusion de paquet
+    release_trigger: str = RELEASE_TRIGGERS[0]
+    release_debounce_seconds: int | None = None
 
     # -- coupures -----------------------------------------------------------
 
     def zone(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
+
+    @property
+    def on_packet_merge(self) -> bool:
+        """#9861 : la release part à la fusion d'un paquet, sans coupure."""
+        return self.release_trigger == "packet-merge"
 
     def cutoffs_on(self, day: date) -> tuple[tuple[float, str], ...]:
         """Les coupures d'un jour local, `(epoch UTC, libellé HH:MM)`."""
@@ -844,6 +872,9 @@ class Mechanics:
         if self.paused_family_min_hours:
             # #6990 : absente, la clé n'existe pas (compilation identique).
             payload["reviews"]["paused_family_min_hours"] = self.paused_family_min_hours
+        if self.release_debounce_seconds is not None:
+            payload["release"] = {"trigger": self.release_trigger,
+                                  "debounce_seconds": self.release_debounce_seconds}
         if self.prevalidation is not None:
             # absent, la clé n'existe pas : le document sans bloc compile à l'identique
             payload["prevalidation"] = self.prevalidation.to_dict()
@@ -903,6 +934,20 @@ def _packets(value, where: str) -> tuple[str, ...]:
     """
     data = _mapping(value, where, _PACKETS_KEYS)
     return _cutoffs(data.get("cutoffs"), where + ".cutoffs")
+
+
+def _release(value, where: str) -> tuple[str, int]:
+    """#9861 : le bloc `release` — déclencheur et délai, tous deux requis."""
+    data = _mapping(value, where, _RELEASE_KEYS)
+    trigger = data.get("trigger")
+    if trigger not in RELEASE_TRIGGERS:
+        raise MechanicsError("%s.trigger: one of %s expected, got %r"
+                             % (where, ", ".join(RELEASE_TRIGGERS), trigger))
+    debounce = data.get("debounce_seconds")
+    if type(debounce) is not int or debounce < 0:
+        raise MechanicsError("%s.debounce_seconds: a non-negative integer is required"
+                             % where)
+    return trigger, debounce
 
 
 def _positive_int(value, where: str) -> int:
@@ -1402,6 +1447,13 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
     # `packets` optionnel : absent = aucune cadence (tuple vide explicite), un
     # bloc présent — même vide — est validé strictement et refusé s'il est mal formé.
     packets = _packets(parsed["packets"], source + ".packets") if "packets" in parsed else ()
+    trigger, debounce = (_release(parsed["release"], source + ".release")
+                         if "release" in parsed else (RELEASE_TRIGGERS[0], None))
+    # #9861 : sans coupure, seul le déclencheur `packet-merge` est admis ;
+    # jamais un calendrier supposé.
+    cutoffs = (()
+               if trigger == "packet-merge" and parsed.get("cutoffs") is None
+               else _cutoffs(parsed.get("cutoffs"), source + ".cutoffs"))
     # `backlog` optionnel (#2584) : absent = None, la route du panier reste
     # inactive ; présent, il est validé strictement.
     lot_min_value = (_backlog(parsed["backlog"], source + ".backlog")
@@ -1415,7 +1467,9 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
                            if "prod_go_max_hours" in parsed else None),
         schema=schema,
         timezone=_timezone(parsed.get("timezone"), source + ".timezone"),
-        cutoffs=_cutoffs(parsed.get("cutoffs"), source + ".cutoffs"),
+        cutoffs=cutoffs,
+        release_trigger=trigger,
+        release_debounce_seconds=debounce,
         max_in_build=_positive_int(build.get("max_in_build"),
                                    source + ".build.max_in_build"),
         ci_packet=packet,
@@ -1819,6 +1873,8 @@ def load(repo: str, commit: str, project: str, *,
         distinct_families=document.distinct_families,
         light_reviews=document.light_reviews,
         paused_family_min_hours=document.paused_family_min_hours,
+        release_trigger=document.release_trigger,
+        release_debounce_seconds=document.release_debounce_seconds,
         merge_named_fire=document.merge_named_fire,
         merge_repeat_freeze=document.merge_repeat_freeze,
         merge_on_green_packet=document.merge_on_green_packet,

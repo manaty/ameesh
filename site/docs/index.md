@@ -11,9 +11,10 @@ ameesh is free software under **AGPL-3.0-only**. Source code:
 [github.com/manaty/ameesh](https://github.com/manaty/ameesh).
 
 !!! note "Where ameesh runs today"
-    v1.0.0 runs on a **test bench**: a local Postgres container, fake harness
-    binaries, a fake `gh` and a software passkey. The steps to put it in front
-    of real agents are described in [Switch from a v0 setup](guides/switch-from-v0.md).
+    The **test bench** — a local Postgres container, fake harness binaries, a
+    fake `gh` and a software passkey — runs the latest release, **2.0.0**. The
+    steps to put it in front of real agents are described in [Switch from a v0
+    setup](guides/switch-from-v0.md).
 
 ## What it is made of
 
@@ -30,8 +31,11 @@ ameesh is free software under **AGPL-3.0-only**. Source code:
 
 ## Where to start
 
-- New here: [Getting started](getting-started.md) runs the whole v1 scenario on
-  your machine in a few minutes.
+- New here: [Getting started](getting-started.md) runs the whole bench scenario
+  on your machine in a few minutes.
+- New in 2.0: [Project management](guides/project-management.md) — estimates,
+  the reference table, human effort, milestone forecasts and delegated roadmap
+  dates. The upgrade path is [Migrate from 1.x to 2.0](guides/migrate-to-2.0.md).
 - To understand the model: [Concepts](concepts/index.md).
 - To set up a project: [Write a canon](guides/write-a-canon.md).
 - To evaluate the risk: [Security model](security.md) states what is

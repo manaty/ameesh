@@ -101,6 +101,11 @@ def designation_at(rules, week: str) -> float:
     except ValueError as exc:
         raise StableError("week %r: %s" % (week, exc)) from exc
     slots = sorted(stamp for stamp, _ in rules.cutoffs_on(monday))
+    if not slots and getattr(rules, "on_packet_merge", False):
+        # #9861: without cutoffs, the week's designation instant is the start
+        # of its Monday in the canon's timezone.
+        return _dt.datetime(monday.year, monday.month, monday.day,
+                            tzinfo=rules.zone()).timestamp()
     if not slots:
         raise StableError("the canon declares no cutoff: no stable designation instant")
     return slots[0]
