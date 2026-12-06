@@ -879,6 +879,19 @@ def cmd_send(bk, cfg: Config, args: list[str]) -> int:
         # courrier à ce lot (fil, `work_item_id`), sans attribution.
         lot = mail.head_lot(bk.db, text)
 
+    if payload.get("info") and dest != "all" and bk.kind == "pg" \
+            and not getattr(bk, "mediated", False):
+        # #9918 : une réponse à une question du destinataire est attendue
+        # (souvent en hold) : elle le réveille, comme le confiement (#3451).
+        # Un accusé (`--ack`) n'est jamais la réponse attendue : il reste
+        # passif, sinon deux accusés croisés se réveilleraient l'un l'autre.
+        questions = mail.answered_questions(bk.db, sender, dest, text)
+        if questions:
+            del payload["info"]
+            print("warning: this message answers %s from %s: it wakes it "
+                  "(not an information)" % (", ".join("#%d" % i for i in questions),
+                                            dest), file=sys.stderr)
+
     # #6877 : deux sessions du bureau partagent l'identité `bureau` ; le fil
     # doit dire LAQUELLE a écrit. Seule une liaison de session VÉRIFIÉE (L41,
     # PID ancêtre de ce processus) est annoncée : un libellé recopié ou une

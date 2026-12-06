@@ -2045,6 +2045,10 @@ class Credentials(Domain):
 # boîte aux lettres (`agent_mailbox`)
 # --------------------------------------------------------------------------
 
+#: #9918 : fenêtre où un message cité est encore une question en attente de
+#: réponse (`Mailbox.questions_answered`) ; au-delà, une citation est un rappel.
+QUESTION_WINDOW_S = 7 * 24 * 3600
+
 class MailboxRefused(RuntimeError):
     """L976 : le renvoi d'une boîte morte est refusé par l'état du registre,
     relu SOUS VERROU dans la transaction qui copie — un destinataire relancé
@@ -2213,6 +2217,18 @@ class Mailbox(Domain):
         Lecture locale au pilote Postgres : un stockage qui ne la sert pas
         (exécuteur médié) rend "", et l'avis reste actif."""
         return ""
+
+    def questions_answered(self, sender: str, recipient: str,
+                           ids: Sequence[int]) -> list[int]:
+        """#9918 : parmi `ids` (numéros cités par le corps), les messages
+        actifs que `recipient` a adressés à `sender` depuis
+        `QUESTION_WINDOW_S` — le message de `sender` y répond.
+
+        Une réponse est attendue : elle ne part jamais `--info`, sinon l'agent
+        qui attend (hold) dort jusqu'à un autre réveil.
+        Lecture locale au pilote Postgres : un stockage qui ne la sert pas
+        rend [], et le marquage de l'expéditeur est gardé."""
+        return []
 
     @abc.abstractmethod
     def unread_human(self, recipient: str, limit: int, *,
