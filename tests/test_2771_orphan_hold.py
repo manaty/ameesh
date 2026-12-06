@@ -75,6 +75,21 @@ class OrphanLotHoldTest(PgTestCase):
         self.assertIn("hold of", alerts[0]["detail"])
         self.assertIn("past the 24h term", alerts[0]["detail"])
 
+    def test_retenue_de_l_assigne_reposee_ne_remet_pas_le_terme_a_zero(self):
+        """#9888 : les cycles hold/unhold de l'assigné ne remettent pas à zéro
+        le terme de 24 h ; la série part du premier hold de la suite."""
+        self._vieillir(30)
+        self._note("hold: le script de rejeu reste à construire", "dort",
+                   hours=26)
+        self._note("unhold: je reprends", "dort", hours=25)
+        self._note("hold: le script de rejeu reste à construire", "dort",
+                   hours=1)
+        alerts = [a for a in exploitation.alerts(self.cfg, self.db)
+                  if a["type"] == "orphan_lot"]
+        self.assertEqual([(a["lot"], a["reason"]) for a in alerts],
+                         [(self.lot["id"], "sans_tour")])
+        self.assertIn("past the 24h term", alerts[0]["detail"])
+
     def test_levee_rend_l_alerte(self):
         self._vieillir(3)
         self._note("hold: gestes owner", "human:proprio", hours=3)

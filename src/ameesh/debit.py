@@ -850,6 +850,16 @@ _HUMAN_WAIT_RE = re.compile("|".join(_HUMAN_WAIT_PATTERNS), re.I)
 #: décisions connaît. Sans identifiant retrouvé, la déclaration reste une
 #: attente humaine : rien ne prouve qu'elle est finie.
 _DECISION_REF_RE = re.compile(r"(?:#|d[ée]cision\s+)(\d+)\b", re.I)
+#: #9888 : une retenue de l'assigné qui réclame une décision de l'owner, même
+#: quand la formule n'est pas celle que `_HUMAN_WAIT_RE` reconnaît (« décision
+#: owner sur … »). Une telle note n'est humaine que si une demande `ameesh
+#: decide` du lot est encore ouverte ; sinon elle est signalée (AUDITEUR
+#: point 12.1) et le hold reste une attente d'agent.
+_OWNER_DECISION_RE = re.compile(
+    r"\b(?:d[ée]cision|decide|arbitrage|go)\b[^.;]{0,48}"
+    r"\b(?:owner|propri[ée]taire)\b"
+    r"|\b(?:owner|propri[ée]taire)\b[^.;]{0,48}\b(?:d[ée]cision|decide)\b"
+    r"|\bowner[\s-]+decision\b", re.I)
 
 
 def _human_wait(state: str | None, *texts: Any) -> bool:
@@ -1561,6 +1571,20 @@ def build(*, items: Iterable[Mapping[str, Any]],
     le doute ne réveille pas un agent pour rien ; une décision nommée encore
     ouverte la maintient.
 
+    #9888 : un hold posé par **l'assigné lui-même** (non pilote) est une
+    attente d'agent, quelle que soit sa formule : il n'est humain que s'il
+    nomme une demande de décision encore ouverte **du lot** (ou si le lot est
+    `waiting_human` avec une telle demande), et il ne compte pas comme
+    attente d'agent quand il nomme une dépendance déclarée encore ouverte
+    (`dependencies` ou branche cible). L'âge part du **premier hold de la
+    série** : reposer le hold, ou alterner `hold:`/`unhold:`, ne remet pas le
+    seuil à zéro (seuls un changement d'état ou une levée de pilote la
+    finissent). Un self-hold qui réclame une décision owner sans demande
+    ouverte est signalé (`flagged_holds`, AUDITEUR point 12.1) en plus de
+    rester une attente lente. Le hold d'un pilote garde son traitement
+    (#3498, #4235, #6089) : une déclaration externe, une fenêtre ou une
+    attente humaine explicite restent hors `--check`.
+
     #4235 : un hold de pilote qui déclare une **fenêtre d'observation** avec
     son échéance armée (`planned_waits.observation_hold`) est listé dans
     `window_waits`, hors `slow_waits`, jusqu'à cette échéance ; il redevient
@@ -2124,7 +2148,16 @@ def build(*, items: Iterable[Mapping[str, Any]],
             if terminal_ts is not None and float(hold.get("since") or 0.0) <= terminal_ts:
                 continue
             note = str(hold.get("note") or "")
-            age = _age(now, hold.get("since"))
+            by = hold.get("by")
+            assignee = item.get("assignee")
+            self_hold = bool(by and assignee and _norm(by) == _norm(assignee))
+            # #9888 : l'âge d'un hold de l'assigné part du premier hold de sa
+            # série ; reposer le hold ne remet pas le seuil à zéro.
+            series_since = (planned_waits.hold_series_since(
+                lot_events, ident, by, allowed=closure_allowed)
+                if self_hold else None)
+            since_ts = series_since if series_since is not None else hold.get("since")
+            age = _age(now, since_ts)
             # #3498 : la déclaration externe est un geste de pilote ; un hold
             # ordinaire qui la porte ne soustrait pas son lot à `--check`.
             declared = planned_waits.external_hold(note, executors=human_routes)
@@ -2169,12 +2202,44 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 "lot": ident, "title": item.get("title") or "",
                 "app": item.get("app") or None,
                 "assignee": item.get("assignee") or None,
-                "by": hold.get("by"), "since_ts": hold.get("since"),
-                "since": _iso(hold.get("since")), "age_s": age,
+                "by": hold.get("by"), "since_ts": since_ts,
+                "since": _iso(since_ts), "age_s": age,
+                "posed_ts": hold.get("since"),
                 "cause": note, "pilot": bool(hold.get("pilot")),
+                "self_hold": self_hold,
                 "device": device, "undeployed": undeployed,
                 "version": ".".join(str(p) for p in version) if version else None,
             }
+            # #9888 : un self-hold n'est humain que s'il nomme une demande de
+            # décision encore ouverte du lot (ou si le lot attend une telle
+            # demande) ; sinon il reste une attente d'agent. La note qui
+            # réclame une décision owner sans **aucune** demande ouverte du
+            # lot est signalée (une demande existante mais non nommée ne
+            # prouve pas le lien, elle n'est donc pas citée à tort « sans
+            # demande »).
+            if self_hold and not hold.get("pilot"):
+                open_here: set[int] = set()
+                for request in open_decisions.get(ident, ()):
+                    try:
+                        open_here.add(int(request.get("id")))
+                    except (TypeError, ValueError):
+                        continue
+                named = {int(match.group(1))
+                         for match in _DECISION_REF_RE.finditer(note)}
+                # Une année (« décision 2026 ») et un numéro de lot ne sont
+                # pas des identifiants de décision (même lecture que #9846).
+                named = {number for number in named
+                         if not 1900 <= number <= 2100}
+                named.discard(ident)
+                named.difference_update(by_id)
+                state = state_by_lot.get(ident)
+                entry["open_decision"] = bool(
+                    (named & open_here)
+                    or (state == lifecycle.WAITING_HUMAN and open_here))
+                entry["open_decision_ids"] = sorted(open_here)
+                entry["decision_claimed"] = bool(
+                    _human_wait(state, note)
+                    or _OWNER_DECISION_RE.search(note))
             if declared is not None:
                 entry["external"] = declared
             if window is not None:
@@ -2481,6 +2546,23 @@ def build(*, items: Iterable[Mapping[str, Any]],
         if (window is not None
                 and now < float(window["observation"]["due_ts"])):
             continue                # #4235 : fenêtre voulue et datée, à part
+        # #9888 : un self-hold qui nomme une dépendance déclarée encore
+        # ouverte ne porte pas d'attente d'agent propre — la dépendance a la
+        # sienne (même règle que #3437 et #6214). Une attente sur appareil ou
+        # sur correctif non déployé garde son signal distinct.
+        if (row.get("self_hold") and not row.get("pilot")
+                and not row.get("device") and not row.get("undeployed")):
+            dependencies_here = set(blocked_by.get(int(row["lot"]), ()))
+            parent = _target_lot(int(row["lot"]), by_id[int(row["lot"])],
+                                 open_branches)
+            if parent is not None:
+                dependencies_here.add(parent)
+            cited = {int(match.group(1)) for match in _CITED_LOT.finditer(
+                str(row.get("cause") or ""))}
+            depends = sorted(cited & dependencies_here)
+            if depends:
+                row["depends_on"] = depends
+                continue
         # #6215 : un hold posé sur le lot de découpage avant la note
         # `roadmap: épuisée` est couvert par elle. Le lot reste ouvert dans
         # l'état documenté du canon §4 (« laissez ce lot ouvert ») : ce n'est
@@ -2508,11 +2590,31 @@ def build(*, items: Iterable[Mapping[str, Any]],
             })
             continue
         state = state_by_lot.get(int(row["lot"]))
+        self_hold = bool(row.get("self_hold") and not row.get("pilot"))
+        if (self_hold and not row.get("open_decision")
+                and not row.get("open_decision_ids")
+                and row.get("decision_claimed")
+                and not row.get("device") and not row.get("undeployed")):
+            # #9888 / AUDITEUR point 12.1 : l'assigné déclare attendre une
+            # décision humaine qu'aucune demande `ameesh decide` du lot ne
+            # porte. Le hold reste une attente d'agent ; le signalement dit le
+            # geste qui manque (poser la demande, ou reprendre le travail).
+            row["flag"] = (
+                "attente humaine sans demande ouverte (AUDITEUR point 12.1) : "
+                "poser la demande (`ameesh decide ask --lot %d --question "
+                "\"…\"`) ou reprendre le travail et lever le hold (`unhold: …`)"
+                % int(row["lot"]))
         # canon §11 bis : un correctif fusionné non déployé se traite sans
         # l'owner ; même une note qui cite une règle ou un go de l'owner ne
         # rend pas cette attente humaine (revue dev1 du 24/10, B1).
-        human = False if row.get("undeployed") else _human_wait(
-            state, row.get("cause"))
+        if row.get("undeployed"):
+            human = False
+        elif self_hold:
+            # #9888 : seule une demande de décision réellement ouverte du lot
+            # rend le self-hold humain, jamais une simple formule.
+            human = bool(row.get("open_decision"))
+        else:
+            human = _human_wait(state, row.get("cause"))
         if row.get("device"):
             add_wait("hold_device", row, row["since_ts"], row.get("by") or "?",
                      GESTURES["hold_device"], level=2, device=row["device"],
@@ -2539,7 +2641,8 @@ def build(*, items: Iterable[Mapping[str, Any]],
         else:
             add_wait("hold", row, row["since_ts"], row.get("by") or "?",
                      GESTURES["hold"].format(who=row.get("by") or "?"), level=2,
-                     human=human, **dependents_of(row["lot"]))
+                     human=human, flag=row.get("flag"),
+                     **dependents_of(row["lot"]))
     # #3498 : une attente externe déclarée par un hold ne relève pas de
     # `--check` ; elle porte sa relance (échéance déclarée, sinon le seuil du
     # débit), que le rapport répète à chaque passage.
@@ -2786,6 +2889,9 @@ def build(*, items: Iterable[Mapping[str, Any]],
         "designation_waits": len([row for row in qa
                                   if row.get("designation_wait")]),
         "holds": len(holds_out),
+        #: #9888 : self-holds qui réclament une décision owner sans demande
+        #: ouverte (AUDITEUR point 12.1).
+        "flagged_holds": len([row for row in holds_out if row.get("flag")]),
         "wakes": len(wakes_out),
         "device_holds": len(device_holds),
         "undeployed_holds": len(undeployed_holds),
@@ -2836,6 +2942,11 @@ def build(*, items: Iterable[Mapping[str, Any]],
         "reviews_by_reviewer": reviews_by_reviewer,
         "holds": sorted(holds_out,
                         key=lambda row: (-float(row["age_s"] or 0.0), row["lot"])),
+        #: #9888 : signalés à part pour le point 12.1 de l'auditeur, même
+        #: quand ils n'ont pas encore atteint le seuil du débit.
+        "flagged_holds": sorted(
+            [row for row in holds_out if row.get("flag")],
+            key=lambda row: (-float(row["age_s"] or 0.0), row["lot"])),
         "wakes": sorted(wakes_out, key=lambda row: (row["due_ts"], row["lot"])),
         "device_holds": device_holds,
         "undeployed_holds": sorted(undeployed_holds,
@@ -4556,6 +4667,8 @@ def format_text(report: Mapping[str, Any]) -> str:
                             str(row.get("who") or "?")[:22],
                             str(row.get("title") or "")[:48]))
             lines.append("         → %s" % row.get("gesture"))
+            if row.get("flag"):
+                lines.append("         ! %s" % row["flag"])
     else:
         lines.append("")
         lines.append("Attentes de plus de %s hors humain : aucune."
@@ -4591,6 +4704,18 @@ def format_text(report: Mapping[str, Any]) -> str:
             lines.append(line)
     else:
         lines.append("Attentes humaines, hors --check : aucune.")
+    flagged = report.get("flagged_holds") or []
+    if flagged:
+        lines.append("")
+        lines.append("Holds signalés — décision owner réclamée sans demande "
+                     "ouverte (AUDITEUR point 12.1, %d) :" % len(flagged))
+        for row in flagged[:20]:
+            lines.append("  #%-6d %-22s %8s  %s"
+                         % (int(row.get("lot") or 0),
+                            str(row.get("by") or "?")[:22],
+                            _duration(row.get("age_s")),
+                            str(row.get("cause") or "")[:60]))
+            lines.append("         ! %s" % row["flag"])
     external = report.get("external_waits") or []
     if external:
         reminders = [row for row in external if row.get("reminder_due")]
@@ -4669,11 +4794,12 @@ def format_text(report: Mapping[str, Any]) -> str:
                    for row in reviews[:12]) or "aucun"))
     lines.append("Holds : %d · réveils : %d · fenêtres : %d · sur appareil "
                  "indisponible : %d · sur correctif non déployé : %d · relances "
-                 "externes : %d"
+                 "externes : %d · signalés : %d"
                  % (totals.get("holds", 0), totals.get("wakes", 0),
                     totals.get("window_waits", 0),
                     totals.get("device_holds", 0), totals.get("undeployed_holds", 0),
-                    totals.get("external_reminders", 0)))
+                    totals.get("external_reminders", 0),
+                    totals.get("flagged_holds", 0)))
     idle = report.get("idle_agents_with_work") or []
     if idle:
         lines.append("Agents au repos avec du travail dû : %s"
