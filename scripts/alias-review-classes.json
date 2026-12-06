@@ -194,8 +194,15 @@
       ]
     },
     "src/ameesh/modules/dev/plan_github.py": {
-      "class": "light",
-      "rule": []
+      "class": "sensitive",
+      "rule": [
+        "src/ameesh/conversation.py",
+        "src/ameesh/chat.py",
+        "src/ameesh/persona_memory.py",
+        "src/ameesh/session_backup.py",
+        "src/ameesh/github_publication.py",
+        "src/ameesh/modules/dev/plan_github.py"
+      ]
     },
     "src/ameesh/modules/dev/review.py": {
       "class": "sensitive",
@@ -659,7 +666,7 @@
       ]
     }
   },
-  "policy_ref": "a4e78c3f6086ea54e2a64b8c46470cc090db7516",
+  "policy_ref": "2da1265583aadb0b39269148d523e7cf7997fd05",
   "project": "ameesh",
   "version": 1
 }
