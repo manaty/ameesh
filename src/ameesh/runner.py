@@ -1154,6 +1154,10 @@ class AgentWorker(threading.Thread):
         #: #7825 : la mesure gardée par l'exécuteur précédent n'est relue
         #: qu'une fois, avant le premier tour de ce worker
         self._last_context_restore = True
+        #: CTX-03 (#9920) : la mesure restaurée est l'avant d'une compaction
+        #: sans après (marqueur `stale` dans l'état) ; le passage qui suit ne
+        #: tourne pas dessus, le prochain tour la remplace.
+        self._last_context_stale = False
         #: L81 (étude §6.3) : instant monotone du dernier message humain en
         #: attente — un entretien de session résidente ne le précède pas de
         #: moins de `resident_runner.QUIET_S`, sauf dépassement dur
@@ -3590,24 +3594,35 @@ class AgentWorker(threading.Thread):
         """#7825 : relit, une fois et avant tout tour de ce worker, la mesure
         de rotation gardée par l'exécuteur précédent (`LAST_CONTEXT_STATE`).
         Elle porte sa session : `context_rotation_due` l'ignore si la session
-        courante est une autre (rotation faite, oubli, remplaçant)."""
+        courante est une autre (rotation faite, oubli, remplaçant).
+
+        CTX-03 (#9920) : un troisième champ `stale` marque l'avant d'une
+        compaction sans après ; il est relu avec la mesure et empêche la
+        rotation du passage, le prochain tour la remplaçant."""
         if not self._last_context_restore:
             return
         self._last_context_restore = False
         if self.last_turn_context is not None:
             return
         champs = self._state_read(LAST_CONTEXT_STATE).split()
-        if len(champs) != 2 or not champs[0].isdigit():
+        if len(champs) not in (2, 3) or not champs[0].isdigit():
             return
         self.last_turn_context, self.last_turn_context_session = int(champs[0]), champs[1]
+        self._last_context_stale = len(champs) == 3 and champs[2] == "stale"
 
     def _keep_last_context(self) -> None:
         """#7825 : garde la mesure de rotation du tour pour un exécuteur
-        relancé ; vide quand le tour n'en a pas."""
+        relancé ; vide quand le tour n'en a pas. CTX-03 (#9920) : `stale`
+        marque l'avant d'une compaction sans après, que la rotation du
+        passage suivant ne doit pas juger."""
         self._last_context_restore = False
+        self._last_context_stale = self._context_stale_for_rotation()
         valeur = ""
         if self.last_turn_context is not None and self.last_turn_context_session:
-            valeur = "%d %s" % (self.last_turn_context, self.last_turn_context_session)
+            valeur = "%d %s%s" % (self.last_turn_context, self.last_turn_context_session,
+                                  " stale" if self._last_context_stale else "")
+        elif self._last_context_stale:
+            self._last_context_stale = False
         self._state_note(LAST_CONTEXT_STATE, valeur)
 
     def context_rotation_threshold(self) -> int:
@@ -3893,11 +3908,24 @@ class AgentWorker(threading.Thread):
         #7825 : la rotation part du seuil `context_rotation_threshold` (le
         plafond moins sa marge), pas du plafond même, et la mesure survit au
         redémarrage de l'exécuteur (`LAST_CONTEXT_STATE`).
+
+        CTX-03 (#9920) : une compaction native sans après laisse le dernier
+        appel d'avant comme mesure ; cette mesure n'est pas fraîche. Le
+        passage qui suit la compaction ne tourne pas dessus (la décision
+        résidente `maintenance_due` a déjà attendu, et un tour non résident
+        suit la même règle) ; la mesure du tour suivant, ou le tour entier
+        qui la remplace, tranche. La garde est bornée par un tour de mesure,
+        jamais par une durée.
         """
         if self.proc is not None or self.session_policy() == "jamais":
             return False
         self._restore_last_context()
         if self.last_turn_context is None and self._ledger_harness() == "codex":
+            return False
+        # Seule une mesure de contexte (`last_turn_context`) peut être l'avant
+        # périmé ; le repli sur le relu du tour reste une mesure fraîche.
+        if self.last_turn_context is not None and (
+                self._last_context_stale or self._context_stale_for_rotation()):
             return False
         seuil = self.context_rotation_threshold()
         relus, relus_session = self.last_turn_context_reread()
@@ -3907,6 +3935,32 @@ class AgentWorker(threading.Thread):
         if not session:
             return False
         return relus_session in (None, session)
+
+    def _context_stale_for_rotation(self) -> bool:
+        """CTX-03 (#9920) : la mesure de contexte à juger est-elle l'avant
+        d'une compaction native dont l'après n'a pas été publié, encore dans
+        son tour de garde ?
+
+        Résident : l'état du processus porte la compaction et son tour de
+        garde (`compact_stale_turns`, borné par `STALE_CONTEXT_GRACE_TURNS`) ;
+        il est plus précis que l'observation du tour et se remet à zéro à la
+        première mesure fraîche. Non résident : le dernier document observé
+        porte la compaction, rattachée à la session de la mesure ; le tour
+        suivant le remplace. Après le tour de garde, la mesure restante est la
+        seule disponible et le plafond dur la juge (garde bornée).
+        """
+        from . import resident_runner
+        with self.lock:
+            rp = self.resident
+        if rp is not None:
+            return (rp.compact_post_unknown
+                    and rp.compact_stale_turns
+                    < resident_runner.STALE_CONTEXT_GRACE_TURNS)
+        observation = self._context_observation or {}
+        compaction = observation.get("compaction")
+        return (isinstance(compaction, dict)
+                and compaction.get("post") is None
+                and observation.get("session") == self.last_turn_context_session)
 
     def _session_history(self, session_id: str | None, resume: str) -> None:
         """Garde l'ancien id de session et son résumé (audit, 0018) ; le
@@ -4288,11 +4342,20 @@ class AgentWorker(threading.Thread):
                 % resident_runner.COMPACT_COMMAND,
                 meta={"action": "compaction", "etat": "sans-frontiere"})
             return False
-        self._conversation_state(
-            "Session compacted: context %s → %s tokens."
-            % (courant.compact_pre, courant.compact_post),
-            meta={"action": "compaction", "pre": courant.compact_pre,
-                  "post": courant.compact_post})
+        if courant.compact_post is None:
+            # Contrat §4.2 : sans après publié, la taille d'après reste
+            # inconnue ; l'avant n'est pas présenté comme un après.
+            self._conversation_state(
+                "Session compacted: context %s → unknown tokens (the harness "
+                "did not publish the after)." % courant.compact_pre,
+                meta={"action": "compaction", "pre": courant.compact_pre,
+                      "post": None})
+        else:
+            self._conversation_state(
+                "Session compacted: context %s → %s tokens."
+                % (courant.compact_pre, courant.compact_post),
+                meta={"action": "compaction", "pre": courant.compact_pre,
+                      "post": courant.compact_post})
         return True
 
     def _rotation_allowed(self) -> bool:
@@ -12834,15 +12897,29 @@ class AgentWorker(threading.Thread):
         self.last_turn_closed = raison
         self.suite = raison
         contexte = raison.startswith("context cap")
+        # CTX-03 (#9920) : si le tour s'est compacté sans publier l'après,
+        # l'avant qui a déclenché la clôture n'est plus une mesure fraîche ;
+        # la rotation forcée attend la mesure suivante (la garde bornée la
+        # rend au plafond dur après un tour entier, jamais immédiatement).
+        # `_keep_last_context` a figé le drapeau avant `_compta_termine` ;
+        # `_publier_contexte` efface l'observation du tour dans son finally,
+        # donc la relire ici manquerait la compaction du tour non résident.
+        differe = contexte and (self._last_context_stale
+                                or self._context_stale_for_rotation())
         if contexte:
-            self.rotation_forcee = raison
+            self.rotation_forcee = None if differe else raison
         log_async("[%s] turn closed after %ds (%s): %s" % (
             self.name, int(duration), raison,
+            "session rotation deferred (compaction without after)"
+            if differe else
             "session rotation then continuation" if contexte
             else "continued in the next turn"))
         self._fil_note(
             "Turn closed by the runner at a safe point after %ds (%s). %s"
             % (int(duration), raison,
+               "The native compaction did not publish its after: the session "
+               "rotation waits for the next measure, which judges the new "
+               "context." if differe else
                "The session is rotated (resume summary) before the next turn, "
                "which resumes the work in progress." if contexte else
                "The next turn resumes the work in progress, in the same session."),
