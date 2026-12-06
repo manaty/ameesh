@@ -1057,6 +1057,23 @@ class Mailbox(interface.Mailbox):
                   recipient, sender))
         return str(rows[0]["sha"] or "") if rows else ""
 
+    def questions_answered(self, sender, recipient, ids) -> list[int]:
+        """#9918 : voir `interface.Mailbox.questions_answered`."""
+        ids = sorted({int(i) for i in ids or ()})
+        if not ids:
+            return []
+        rows = self.db.query(
+            """
+            SELECT id FROM agent_mailbox
+             WHERE id = ANY(%%s::bigint[])
+               AND sender = %%s AND recipient = %%s
+               AND created_at >= clock_timestamp() - make_interval(secs => %%s)
+               AND NOT %s
+             ORDER BY id
+            """ % PASSIVE_SQL.format(t="agent_mailbox"),
+            (ids, recipient, sender, float(interface.QUESTION_WINDOW_S)))
+        return [int(row["id"]) for row in rows]
+
     def delivered_for_lot(self, recipient, lot, limit) -> list[dict]:
         """#2539 : les derniers messages déjà remis de CE lot, filtrés dans la
         requête (destinataire + lot), sans fenêtre de temps — un verdict ancien

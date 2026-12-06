@@ -1555,6 +1555,33 @@ def head_lot(db: Db, text: str) -> str | None:
     return str(int(item["id"])) if item else None
 
 
+#: #9918 : un « #NNNN » n'importe où dans le corps, au plus `_CITED_MAX` lus
+_CITED_RE = re.compile(r"(?<![\w#])#(\d{1,18})(?![\w-])")
+_CITED_MAX = 20
+
+
+def answered_questions(db: Db, sender: str, recipient: str, text: str) -> list[int]:
+    """#9918 : les messages actifs de `recipient` à `sender` que ce corps cite.
+
+    Une réponse à une question n'est jamais passive : bureau avait répondu
+    `--info` à deux questions de codex1 (#245720, #245730), qui attendait en
+    hold ; rien ne l'a réveillé pendant 4 h. Une lecture en échec ne retire
+    rien : le marquage de l'expéditeur est gardé."""
+    ids = []
+    for match in _CITED_RE.finditer(text or ""):
+        number = int(match.group(1))
+        if number not in ids:
+            ids.append(number)
+        if len(ids) >= _CITED_MAX:
+            break
+    if not ids:
+        return []
+    try:
+        return storage.of(db).mailbox.questions_answered(sender, recipient, ids)
+    except Exception:  # noqa: BLE001 - lecture en échec : marquage gardé
+        return []
+
+
 def looks_like_ack(text: str) -> bool:
     """L125 : ce texte n'est-il QU'un accusé de réception ?
 
