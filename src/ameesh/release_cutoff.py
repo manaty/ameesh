@@ -708,20 +708,20 @@ def ci_reading(project: "ProjectRelease", sha: str) -> dict:
             if workflow and (workflow not in by_workflow
                              or int(row["id"]) > int(by_workflow[workflow]["id"])):
                 by_workflow[workflow] = row
-        # #9894 : un workflow lancé à la main seulement (carte, disque CI) sur
-        # la tête, hors des requis, est une mesure ou une maintenance : en
+        # #9894 : un workflow de mesure ou de maintenance (carte, disque CI)
+        # dont le dernier run sur la tête a été lancé à la main ou par sa
+        # planification, hors des requis et sans run `push` sur la tête : en
         # cours, il ne retient pas la release (§3, check facultatif en
         # attente) et n'ouvre aucun lot ; il reste nommé dans
-        # `manual_pending`. Un rouge garde sa classe ; un workflow qui a
-        # aussi couru sur `push` ou `pull_request` n'est pas filtré.
+        # `manual_pending`. Un rouge garde sa classe ; un workflow de la
+        # suite relancé à la main (run `push` sur la tête) attend toujours.
         required_names = {str(value if isinstance(value, str) else value[0])
                           for value in (required or ())}
-        events_of: dict = {}
-        for row in suite.get("runs", ()):
-            events_of.setdefault(row.get("workflow") or "", set()).add(row.get("event") or "")
-        manual = {workflow for workflow, events in events_of.items()
-                  if workflow and events == {"workflow_dispatch"}
-                  and workflow not in required_names}
+        pushed = {row.get("workflow") for row in suite.get("runs", ())
+                  if row.get("event") == "push"}
+        manual = {workflow for workflow, row in by_workflow.items()
+                  if row.get("event") in ("workflow_dispatch", "schedule")
+                  and workflow not in pushed and workflow not in required_names}
         manual_pending = [name for name in pending if name in manual]
         pending = [name for name in pending if name not in manual]
         for name in inconclusive:

@@ -45,6 +45,41 @@ class ManualDispatchTest(unittest.TestCase):
         self.assertEqual(reading["inconclusive"], [])
         self.assertEqual(reading["manual_pending"], ["carte", "disque CI"])
 
+    def test_a_dispatch_after_a_scheduled_or_pr_run_leaves_the_head_green(self):
+        # Avis B d'ameesh-dev3 : carte et disque CI ont aussi `schedule` (et
+        # carte `pull_request`) ; la tête d'incident a reçu le schedule
+        # disque CI 47597945610 après le dispatch 47594116901.
+        data = green_suite(
+            fixture._run(601, [fixture._job("psycopg 1/16")],
+                         workflow="carte", event="pull_request"),
+            fixture._run(603, [fixture._job("psycopg 3/16", None, "in_progress")],
+                         workflow="carte", event="workflow_dispatch", conclusion=""),
+            fixture._run(602, [fixture._job("ameesh-ci-3")],
+                         workflow="disque CI", event="schedule"),
+            fixture._run(604, [fixture._job("ameesh-ci-3", None, "queued")],
+                         workflow="disque CI", event="workflow_dispatch", conclusion=""))
+        reading = self.read(data, rollup(pending=["carte", "disque CI"]))
+        self.assertTrue(reading["green"], reading)
+        self.assertEqual(reading["manual_pending"], ["carte", "disque CI"])
+
+    def test_a_queued_scheduled_run_leaves_the_head_green(self):
+        data = green_suite(
+            fixture._run(602, [fixture._job("ameesh-ci-3")], workflow="disque CI",
+                         event="workflow_dispatch"),
+            fixture._run(604, [fixture._job("ameesh-ci-3", None, "queued")],
+                         workflow="disque CI", event="schedule", conclusion=""))
+        reading = self.read(data, rollup(pending=["disque CI"]))
+        self.assertTrue(reading["green"], reading)
+        self.assertEqual(reading["manual_pending"], ["disque CI"])
+
+    def test_a_queued_pr_run_still_waits(self):
+        data = green_suite(
+            fixture._run(604, [fixture._job("psycopg 1/16", None, "queued")],
+                         workflow="carte", event="pull_request", conclusion=""))
+        reading = self.read(data, rollup(pending=["carte"]))
+        self.assertFalse(reading["green"])
+        self.assertEqual(reading["pending"], ["carte"])
+
     def test_a_red_manual_dispatch_stays_negative(self):
         data = green_suite(fixture._run(601, [fixture._job("mesure", "failure")],
                                         workflow="carte", event="workflow_dispatch",
