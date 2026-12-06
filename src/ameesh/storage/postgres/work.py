@@ -4254,12 +4254,80 @@ class WorkItems(interface.WorkItems):
             WorkItems(tx)._estimate_row(int(item_id), minutes, source, actor)
             return rows[0]
 
+    def _clear_estimate_row(self, item_id, *, previous_minutes, previous_source,
+                            previous_by, previous_at, source, actor) -> dict:
+        """#9899 : la ligne d'historique d'un effacement (`kind = 'clear'`), avec
+        l'ancienne estimation qu'elle retire. `estimated_by` est l'acteur de
+        l'effacement ; `source` est le jeton exact qui l'a autorisé."""
+        return self.db.query(
+            "INSERT INTO work_item_estimates (work_item_id, minutes, source,"
+            " estimated_by, kind, previous_minutes, previous_source, previous_by,"
+            " previous_at)"
+            " VALUES (%s, NULL, %s, %s, 'clear', %s, %s, %s, %s)"
+            " RETURNING id, work_item_id, minutes, source, estimated_by, kind,"
+            "           p80_minutes, metric, previous_minutes, previous_source,"
+            "           previous_by,"
+            "           extract(epoch from previous_at)::float8 AS previous_at_ts,"
+            "           extract(epoch from at)::float8 AS at_ts",
+            (int(item_id), source or None, actor or "", int(previous_minutes),
+             previous_source or None, previous_by or "", previous_at))[0]
+
+    def clear_estimate(self, item_id, *, source, actor) -> dict:
+        """#9899 : efface l'estimation EN VIGUEUR d'un lot non terminé quand sa
+        source correspond EXACTEMENT à `source` et que son auteur n'est pas un
+        humain (ni vide, ni `human:*`, ni le module). Rend un dict `status` :
+
+        * `cleared` : `item` (estimation à NULL), `clear` (ligne d'historique
+          `kind = 'clear'`) et `estimates` (l'historique complet) ;
+        * `missing`, `finished`, `none` (aucune estimation en vigueur),
+          `human` (auteur humain ou vide), `module` (estimation du module) et
+          `source` (source différente) : RIEN n'est écrit.
+
+        Le verrou `FOR UPDATE` sérialise deux effacements : le second voit
+        `estimate_minutes` à NULL et rend `none`."""
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                "SELECT id, state, estimate_minutes, estimate_source, estimate_by,"
+                "       estimate_at"
+                "  FROM work_items WHERE id = %s FOR UPDATE", (int(item_id),))
+            if not rows:
+                return {"status": "missing"}
+            item = rows[0]
+            if item["state"] in _CLOSED:
+                return {"status": "finished", "state": item["state"]}
+            if item.get("estimate_minutes") is None:
+                return {"status": "none"}
+            previous_by = (item.get("estimate_by") or "").strip()
+            if not previous_by or previous_by.lower().startswith("human:"):
+                return {"status": "human", "by": previous_by}
+            previous_source = item.get("estimate_source") or ""
+            if previous_source == "module" or previous_by.lower() == "module":
+                return {"status": "module"}
+            if previous_source != source:
+                return {"status": "source", "source": previous_source or None}
+            updated = tx.query(
+                "UPDATE work_items SET estimate_minutes = NULL, estimate_source = NULL,"
+                "       estimate_by = NULL, estimate_at = NULL"
+                " WHERE id = %%s RETURNING %s" % item_columns(self.db),
+                (int(item_id),))
+            if not updated:
+                return {"status": "missing"}
+            clear = WorkItems(tx)._clear_estimate_row(
+                int(item_id), previous_minutes=int(item["estimate_minutes"]),
+                previous_source=item.get("estimate_source"), previous_by=previous_by,
+                previous_at=item.get("estimate_at"), source=source, actor=actor)
+            return {"status": "cleared", "item": updated[0], "clear": clear,
+                    "estimates": WorkItems(tx).estimates(int(item_id))}
+
     def estimates(self, item_id) -> list[dict]:
         """L'historique des estimations d'un lot, de la plus ancienne à la
-        plus récente."""
+        plus récente. Une ligne `kind = 'clear'` porte un effacement (#9899) :
+        `minutes` est NULL et `previous_*` garde l'estimation retirée."""
         return self.db.query(
             "SELECT id, work_item_id, minutes, source, estimated_by, kind,"
-            "       p80_minutes, metric,"
+            "       p80_minutes, metric, previous_minutes, previous_source,"
+            "       previous_by,"
+            "       extract(epoch from previous_at)::float8 AS previous_at_ts,"
             "       extract(epoch from at)::float8 AS at_ts"
             "  FROM work_item_estimates WHERE work_item_id = %s ORDER BY at, id",
             (int(item_id),))
@@ -4354,14 +4422,34 @@ class WorkItems(interface.WorkItems):
             # #9775 : l'estimation en vigueur au début est humaine quand il y
             # en a une ; la ligne du module, écrite à la création à côté de
             # l'humaine, ne la remplace pas dans le rapport.
+            # #9899 : la ligne d'effacement (`kind = 'clear'`) n'est jamais
+            # l'estimation en vigueur au début. L'état au début se lit APRÈS le
+            # dernier effacement : une estimation suivie d'un `clear` avant le
+            # début ne compte plus (avis B, 06/12).
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e"
             "                      WHERE e.work_item_id = w.id AND w.started_at IS NOT NULL"
             "                        AND e.at <= w.started_at"
+            "                        AND coalesce(e.kind, 'human') <> 'clear'"
+            "                        AND NOT EXISTS (SELECT 1 FROM work_item_estimates c"
+            "                                         WHERE c.work_item_id = w.id"
+            "                                           AND c.kind = 'clear'"
+            "                                           AND c.at <= w.started_at"
+            "                                           AND (c.at, c.id) > (e.at, e.id))"
             "                      ORDER BY (coalesce(e.kind, 'human') <> 'human'),"
             "                               e.at DESC, e.id DESC LIMIT 1) b ON true"
+            # #9899 (avis B) : le repli `f` saute aussi les estimations qu'un
+            # `clear` a retirées, sinon une estimation effacée avant le début
+            # reviendrait par le repli ; il ne reprend pas non plus une ligne
+            # antérieure au début.
             "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
             "                       FROM work_item_estimates e WHERE e.work_item_id = w.id"
+            "                        AND coalesce(e.kind, 'human') <> 'clear'"
+            "                        AND (w.started_at IS NULL OR e.at > w.started_at)"
+            "                        AND NOT EXISTS (SELECT 1 FROM work_item_estimates c"
+            "                                         WHERE c.work_item_id = w.id"
+            "                                           AND c.kind = 'clear'"
+            "                                           AND (c.at, c.id) > (e.at, e.id))"
             "                      ORDER BY e.at, e.id LIMIT 1) f ON true"
             # #9775 : une révision est une estimation HUMAINE ; les lignes du
             # module (création, assignation) ne comptent pas comme corrections.

@@ -402,6 +402,14 @@ WITH bounds AS (
        WHERE e.work_item_id = w.id
          AND w.started_at IS NOT NULL
          AND e.at <= w.started_at
+         -- #9899 : une ligne d'effacement n'est pas une estimation, et une
+         -- estimation effacée avant le début n'est plus celle du début
+         AND coalesce(e.kind, 'human') <> 'clear'
+         AND NOT EXISTS (SELECT 1 FROM work_item_estimates cl
+                          WHERE cl.work_item_id = w.id
+                            AND cl.kind = 'clear'
+                            AND cl.at <= w.started_at
+                            AND (cl.at, cl.id) > (e.at, e.id))
        ORDER BY e.at DESC, e.id DESC
        LIMIT 1
     ) e ON true

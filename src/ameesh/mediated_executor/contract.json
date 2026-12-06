@@ -5399,6 +5399,7 @@
     "by_unique_refs",
     "claim_external",
     "claim_review_proposal",
+    "clear_estimate",
     "close",
     "close_merged",
     "corrections",

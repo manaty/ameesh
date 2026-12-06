@@ -717,6 +717,39 @@ class DatabaseReadTest(PgTestCase):
         self.assertEqual(value["coverage"]["staging_attestations"]["lots"], 1)
         self.assertEqual(value["coverage"]["staging_attestations"]["matched"], 1)
 
+    def test_une_estimation_effacee_avant_le_debut_ne_donne_pas_de_ratio(self):
+        # #9899 avis B : le `clear` avant le début retire la 4 h ; le rapport
+        # ne doit ni la reprendre comme estimation au début ni en déduire un
+        # ratio.
+        lot = 666002
+        self.db.execute(
+            "INSERT INTO work_items (id, type, source, title, app, state, "
+            "branch, change_size) VALUES (%s, 'bug', 'test', 'M1', 'ameesh', "
+            "'qa', 'lot/666002', 's')", (lot,))
+        self.db.execute(
+            "UPDATE work_items SET started_at = to_timestamp(%s) WHERE id = %s",
+            (START + 3600, lot))
+        self.db.execute(
+            "INSERT INTO work_item_estimates (work_item_id, minutes, source, "
+            "estimated_by, at) VALUES (%s, 60, 'test', 'auditeur', "
+            "to_timestamp(%s))", (lot, START + 100))
+        self.db.execute(
+            "INSERT INTO work_item_estimates (work_item_id, minutes, source, "
+            "estimated_by, kind, previous_minutes, previous_source, "
+            "previous_by, previous_at, at) VALUES (%s, NULL, 'test', 'dev5', "
+            "'clear', 60, 'test', 'auditeur', to_timestamp(%s), "
+            "to_timestamp(%s))", (lot, START + 100, START + 200))
+        self.db.execute(
+            "INSERT INTO work_item_milestones (work_item_id, kind, at, sha, "
+            "actor) VALUES (%s, 'merged', to_timestamp(%s), %s, 'auteur')",
+            (lot, START + 7200, "a" * 40))
+        value = report.read(self.db, project="ameesh",
+                            start=report.iso_z(START),
+                            end=report.iso_z(END))
+        self.assertEqual(value["cohorts"]["integration"]["units"], 1)
+        self.assertEqual(value["cohorts"]["integration"]["ratios_known"], 0)
+        self.assertIsNone(value["cohorts"]["integration"]["median_ratio"])
+
     def test_lots_de_revue_comptent_l_union(self):
         # #6674 : deux lots disjoints, l'un OK, l'autre B, même famille
         for lot, verdict in ((666011, "ok"), (666012, "blocked")):
