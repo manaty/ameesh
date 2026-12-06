@@ -3,13 +3,16 @@
 
 Témoins du découpage #4865 (contrat ``ameesh-context/1`` §7.3) : ``modelUsage``
 avec auxiliaire en premier, alias, bascule de modèle, ``post_tokens`` absent,
-fenêtre ``null``. Observation seule : le chemin de décision legacy garde sa
-valeur, et une inconnue reste ``null`` (jamais ``0`` ni une supposition).
+fenêtre ``null``. Depuis #9920 (CTX-03), le chemin de décision legacy lit la
+**même** fenêtre que le profil — celle du modèle principal effectif — et une
+inconnue reste ``null`` (jamais ``0``, une fenêtre auxiliaire ou celle d'un
+modèle précédent).
 """
 from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 from ameesh import context_profile, resident, resident_runner
 
@@ -151,9 +154,9 @@ class CompactionTest(unittest.TestCase):
 
 
 class ResidentObservationTest(DriverCase):
-    """L'observation du driver, sans changement du chemin de décision legacy."""
+    """Le profil observé et la fenêtre de la décision legacy, même preuve."""
 
-    def test_auxiliary_first_is_observed_and_the_legacy_window_is_untouched(self):
+    def test_auxiliary_first_is_observed_and_the_legacy_window_is_the_main_one(self):
         usage = json.dumps({"fake-aux": {"contextWindow": 200_000},
                             "fake-model": {"contextWindow": 1_000_000}})
         driver = self.driver(env={"FAKE_CLAUDE_MODEL_USAGE": usage})
@@ -164,9 +167,9 @@ class ResidentObservationTest(DriverCase):
         self.assertEqual(result.profile["auxiliary_models"], ["fake-aux"])
         self.assertEqual(result.profile["window_source"],
                          context_profile.SOURCE_MODEL_USAGE)
-        # CTX-03 observe : la valeur que lit encore la décision legacy ne
-        # change pas (CTX-04 est le lot qui la basculera).
-        self.assertEqual(result.usage["context_window"], 200_000)
+        # #9920 : la décision résidente (L81, `rp.maintenance_due`) lit la
+        # fenêtre du principal, pas celle du premier `modelUsage` (R1).
+        self.assertEqual(result.usage["context_window"], 1_000_000)
 
     def test_codex_window_is_tied_to_the_announced_model(self):
         driver = self.driver(codex_doc(), model="gpt-x")
@@ -185,6 +188,94 @@ class ResidentObservationTest(DriverCase):
         self.assertEqual(result.profile["window_tokens"], 200_000)
         self.assertEqual(result.profile["window_source"],
                          context_profile.SOURCE_ACP)
+
+    def test_auxiliary_cannot_make_the_resident_decision_compact(self):
+        """R1 de bout en bout : à 180 k de contexte, l'auxiliaire à 200 k
+        déclencherait une compaction ; la fenêtre du principal (1 M) non."""
+        usage = json.dumps({"fake-aux": {"contextWindow": 200_000},
+                            "fake-model": {"contextWindow": 1_000_000}})
+        driver = self.driver(env={"FAKE_CLAUDE_CONTEXT": "180000",
+                                  "FAKE_CLAUDE_MODEL_USAGE": usage})
+        driver.start()
+        result = self.wait(driver.send("hello", input_id="in-1"))
+        rp = resident_runner.ResidentProcess(mock.Mock(), key=(), life_id="l")
+        rp.record_turn(result)
+        self.assertEqual((rp.context_window, rp.profile_window),
+                         (1_000_000, 1_000_000))
+        self.assertEqual(rp.maintenance_due(), "")
+
+    def test_resident_discards_old_window_when_new_profile_is_unknown(self):
+        rp = resident_runner.ResidentProcess(mock.Mock(), key=(), life_id="l")
+        rp.record_turn(resident.TurnResult(status=resident.COMPLETED,
+                       usage={"context_tokens": 180_000, "context_window": 200_000}))
+        self.assertEqual(rp.maintenance_due(), resident_runner.COMPACT)
+        # Ce que le driver publie après une bascule : la clé NULL, pas absente.
+        rp.record_turn(resident.TurnResult(status=resident.COMPLETED,
+                       usage={"context_tokens": 180_000, "context_window": None},
+                       profile={"window_tokens": None}))
+        self.assertIsNone(rp.context_window)
+        self.assertEqual(rp.maintenance_due(), "")
+
+    def test_a_turn_without_a_known_window_publishes_an_explicit_null(self):
+        """Le résident distingue « fenêtre invalidée » (clé NULL) de « tour
+        sans usage » (clé absente) : le driver publie toujours la clé."""
+        driver = self.driver()
+        turn = resident.Turn("in-1")
+        driver._turn = turn
+        driver._finish(resident.COMPLETED)
+        self.assertIn("context_window", turn.result.usage)
+        self.assertIsNone(turn.result.usage["context_window"])
+
+    def test_a_model_switch_invalidates_the_window_between_results(self):
+        driver = self.driver()
+        driver._announced_model = "modele-a"
+        driver._on_result({"modelUsage": {"modele-a": MAIN}})
+        self.assertEqual(driver._window, 1_000_000)
+        self.assertEqual(driver._profile.window_tokens, 1_000_000)
+        # Le harnais annonce un autre modèle : la preuve runtime de l'ancien
+        # ne survit pas (contrat §3.3), même avant le prochain `result`.
+        driver._emit({"type": "system", "subtype": "init"}, {"model": "modele-b"})
+        self.assertIsNone(driver._window)
+        self.assertIsNone(driver._profile)
+        driver._on_result({"modelUsage": {"modele-a": MAIN}})
+        self.assertIsNone(driver._window)       # jamais la fenêtre de A
+        self.assertIn(context_profile.REASON_ALIAS_UNKNOWN,
+                      driver._profile.reasons)
+        driver._on_result({"modelUsage": {"modele-b": {"contextWindow": 400_000}}})
+        self.assertEqual(driver._window, 400_000)
+        self.assertEqual(driver._profile.model_effective, "modele-b")
+
+    def test_no_announced_model_never_takes_a_model_usage_window(self):
+        driver = self.driver()
+        driver._on_result({"modelUsage": {"aux": AUX, "main": MAIN}})
+        self.assertIsNone(driver._window)
+        self.assertIn(context_profile.REASON_MODEL_AMBIGUOUS,
+                      driver._profile.reasons)
+        driver._profile = None
+        driver._on_result({"modelUsage": {"aux": AUX}})
+        self.assertIsNone(driver._window)
+        self.assertIn(context_profile.REASON_MODEL_UNKNOWN,
+                      driver._profile.reasons)
+
+    def test_an_announced_model_absent_from_model_usage_gives_no_window(self):
+        driver = self.driver()
+        driver._announced_model = "main"
+        driver._on_result({"modelUsage": {"aux": AUX}})
+        self.assertIsNone(driver._window)
+        self.assertIn(context_profile.REASON_ALIAS_UNKNOWN,
+                      driver._profile.reasons)
+        self.assertIn("aux", driver._profile.auxiliary_models)
+
+    def test_a_replayed_compaction_boundary_stays_one_compaction(self):
+        driver = self.driver()
+        boundary = {"type": "system", "subtype": "compact_boundary",
+                    "compact_metadata": {"pre_tokens": 150_000,
+                                         "post_tokens": 30_000}}
+        driver._on_compact(boundary)
+        driver._on_compact(boundary)
+        self.assertEqual(driver._compact["count"], 1)
+        self.assertEqual((driver._compact["pre"], driver._compact["post"]),
+                         (150_000, 30_000))
 
     def test_compaction_without_post_is_partial(self):
         driver = self.driver(env={"FAKE_CLAUDE_CONTEXT": "150000",

@@ -509,8 +509,9 @@ class ResidentDriver:
         #: result); never the requested `model` above.
         self._announced_model: str | None = None
         #: CTX-03: observed profile of the session, invalidated on a model
-        #: switch. Kept apart from `_window`, which decision code still reads:
-        #: CTX-03 observes, it does not change a rotation/compaction decision.
+        #: switch. `_window` (the legacy decision measure, L81) is read from
+        #: this same runtime proof, never from the first `modelUsage` entry:
+        #: an auxiliary entry or a previous model never gives the window.
         self._profile: context_profile.Window | None = None
         self._reset_turn()
 
@@ -762,7 +763,17 @@ class ResidentDriver:
         self.last_activity = time.monotonic()
         if parsed.get("model"):
             # CTX-03: the model the harness announces is the effective one.
-            self._announced_model = str(parsed["model"])
+            # A different model invalidates the runtime window/profile of the
+            # previous one (contract §3.3): a new process covers a harness,
+            # version, account, mode or context-option change (launch key),
+            # the model is the only switch this driver can see.
+            model = str(parsed["model"])
+            with self._lock:
+                if (self._announced_model is not None
+                        and model != self._announced_model):
+                    self._window = None
+                    self._profile = None
+                self._announced_model = model
         callback = self.on_event
         if callback is None:
             return
@@ -781,8 +792,10 @@ class ResidentDriver:
             usage = {k: v for k, v in self._usage.items()}
             if self._context is not None:
                 usage["context_tokens"] = self._context
-            if self._window is not None:
-                usage["context_window"] = self._window
+            # Toujours publier la clé, NULL compris : une fenêtre absente est
+            # une invalidation explicite (bascule de modèle), pas « pas de
+            # mesure ce tour » — le résident doit jeter sa copie périmée.
+            usage["context_window"] = self._window
             result = TurnResult(
                 status=status, final=self._final[-FINAL_MAX_CHARS:],
                 error=error if error is not None else self._error,
@@ -1218,23 +1231,18 @@ class ClaudeStreamJson(ResidentDriver):
                         _number(usage.get("output_tokens")))
         # L81 (étude §6.1) : la fenêtre du modèle, donnée par `modelUsage`
         # (Claude Code) ; sans elle la décision de compaction ne peut se
-        # prendre sur la part du contexte. Ce chemin de décision legacy est
-        # conservé tel quel : CTX-03 observe à côté, sans changer un seuil.
+        # prendre sur la part du contexte. CTX-03 (#9920) : cette fenêtre est
+        # celle du modèle principal **effectif**, résolue comme le profil.
+        # Une entrée auxiliaire en tête, un modèle absent ou ambigu ne la
+        # donnent jamais : la décision reste sans fenêtre (jamais la valeur
+        # d'un auxiliaire ni celle d'un modèle précédent), avec un motif
+        # publié dans `profile.reasons`.
         model_usage = event.get("modelUsage")
-        if isinstance(model_usage, dict):
-            for entry in model_usage.values():
-                window = _number((entry or {}).get("contextWindow")) \
-                    if isinstance(entry, dict) else 0
-                if window:
-                    with self._lock:
-                        self._window = window
-                    break
-        # CTX-03 : le profil observé résout le modèle principal annoncé et sa
-        # fenêtre ; une entrée auxiliaire en tête ne peut plus la fournir.
         observed = context_profile.from_model_usage(
             model_usage, announced=self._announced_model)
         with self._lock:
             self._profile = context_profile.advance(self._profile, observed)
+            self._window = self._profile.window_tokens
         with self._lock:
             total = event.get("total_cost_usd")
             if isinstance(total, (int, float)) and not isinstance(total, bool):

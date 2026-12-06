@@ -73,6 +73,13 @@ COMPACT_SHARE = 0.5
 #: avant d'en redemander une tant que le contexte mesuré n'est pas retombé —
 #: une compaction qui n'aboutit pas ne tourne pas en boucle
 COMPACT_RETRY_S = 600.0
+#: CTX-03 (#9920) : après une compaction sans après, le plafond dur ne juge
+#: plus l'avant pendant le passage qui suit la compaction (une rotation sur un
+#: contexte ancien) ; un tour complet sans remesure lève la garde, l'avant
+#: restant alors la seule mesure disponible. Cette borne est un nombre de
+#: tours, pas une durée : elle ne dépend ni de la latence ni du délai de
+#: reprise de la compaction.
+STALE_CONTEXT_GRACE_TURNS = 1
 #: study §6.3: never during a turn, and not within 2 minutes after a human
 #: message — except for a hard overrun
 QUIET_S = 120.0
@@ -157,7 +164,8 @@ def turn_reread(usage: dict | None) -> int:
 def maintenance(*, context: int | None, window: int | None, reread: int,
                 session_reread: int, cap: float = 0, reread_max: float = 0,
                 share: float = COMPACT_SHARE, since_compact: float | None = None,
-                compact_retry_s: float = 0.0) -> str:
+                compact_retry_s: float = 0.0,
+                context_stale: bool = False, stale_turns: int = 0) -> str:
     """What a finished resident session asks for (L81, study §6.2).
 
     `ROTATE`: the per-agent L60 ceiling is reached on the session's context —
@@ -170,13 +178,30 @@ def maintenance(*, context: int | None, window: int | None, reread: int,
     acted on when quiet too, and not again within `compact_retry_s` of the
     last request (`since_compact`), so that a compaction which does not land
     never loops. Rotation wins over compaction: a compaction would not bring
-    the session back under a hard bound."""
+    the session back under a hard bound.
+
+    `context_stale` (a native compaction reported no after): the before is
+    still the last measure, but it is not a fresh measure. No new compaction
+    request is based on it, and the hard cap does not rotate on it during the
+    passage that follows the compaction (`stale_turns` below the grace) — a
+    rotation on an old context would throw away the session the compaction
+    just relieved. One full turn without a fresh measure (`stale_turns` at
+    least `STALE_CONTEXT_GRACE_TURNS`) bounds the wait: the last measure is
+    then the only one available and the hard cap judges it again.
+    """
     mesure = context if context is not None else reread
     if cap and mesure >= cap:
+        # CTX-03 (#9920) : l'avant d'une compaction sans après n'est pas une
+        # mesure fraîche ; la rotation attend la mesure suivante. La garde est
+        # bornée : un tour entier sans remesure rend l'avant seul disponible.
+        if (context_stale and context is not None
+                and stale_turns < STALE_CONTEXT_GRACE_TURNS):
+            return ""
         return ROTATE
     if reread_max and session_reread >= reread_max:
         return ALERT
-    if context and window and share > 0 and context >= share * window:
+    if (not context_stale and context and window and share > 0
+            and context >= share * window):
         if (since_compact is not None and compact_retry_s > 0
                 and since_compact < compact_retry_s):
             return ""
@@ -443,6 +468,14 @@ class ResidentProcess:
         #: demandée que la projection n'a pas encore vue retomber sous le seuil
         self.profile_window: int | None = None
         self.window_compact_tried = False
+        #: CTX-03 (#9920) : la dernière compaction observée n'a pas publié son
+        #: après. `last_context` reste l'avant (contrat §4.2) mais n'est plus
+        #: une mesure fraîche : aucune nouvelle compaction ne s'appuie dessus
+        #: tant qu'un tour n'a pas remesuré le contexte. `compact_stale_turns`
+        #: compte les tours entiers écoulés sans remesure : il borne l'attente
+        #: du plafond dur (garde bornée, jamais une rotation sur l'ancien).
+        self.compact_post_unknown = False
+        self.compact_stale_turns = 0
         #: its `turn_resources` row (under `life_id`) is open
         self.resource_open = False
         #: a close is under way (`AgentWorker._close_resident`)
@@ -492,8 +525,11 @@ class ResidentProcess:
         if context is not None:
             self.last_context = int(context)
         window = usage.get("context_window")
-        if window:
-            self.context_window = int(window)
+        # Le driver publie toujours la clé, NULL compris : un NULL explicite
+        # invalide la copie (bascule de modèle) ; une clé absente est un tour
+        # sans usage, qui garde la dernière mesure (L81).
+        if "context_window" in usage:
+            self.context_window = int(window) if window else None
         profil = getattr(result, "profile", None)
         self.profile_window = (profil or {}).get("window_tokens") \
             if isinstance(profil, dict) else None
@@ -501,11 +537,30 @@ class ResidentProcess:
         self.session_reread += self.last_reread
         compact = getattr(result, "compact", None)
         if isinstance(compact, dict):
-            self.compactions += 1
+            self.compactions += max(int(compact.get("count") or 1), 1)
             self.compact_pre, self.compact_post = compact.get("pre"), compact.get("post")
             self.last_compact = time.monotonic()
             if compact.get("post") is not None:
                 self.last_context = int(compact["post"])
+                self.compact_post_unknown = False
+                self.compact_stale_turns = 0
+            else:
+                # L'après n'est pas publié : l'avant reste la dernière mesure,
+                # mais pas une mesure fraîche (contrat §4.2, §6.2). La
+                # compaction ouvre un tour de garde ; une compaction suivante
+                # sans après est un tour de plus sans remesure.
+                self.compact_stale_turns = (
+                    0 if not self.compact_post_unknown
+                    else self.compact_stale_turns + 1)
+                self.compact_post_unknown = True
+        elif context is not None:
+            # Une mesure de contexte fraîche tranche l'après inconnu.
+            self.compact_post_unknown = False
+            self.compact_stale_turns = 0
+        elif self.compact_post_unknown:
+            # Un tour entier sans remesure : la garde bornée du plafond dur
+            # peut juger l'avant au prochain passage (jamais avant).
+            self.compact_stale_turns += 1
 
     def compact_requested(self) -> None:
         """L81 (étude §6.2) : une compaction native vient d'être demandée — le
@@ -522,7 +577,9 @@ class ResidentProcess:
         return maintenance(context=self.last_context, window=self.context_window,
                            reread=self.last_reread, session_reread=self.session_reread,
                            cap=cap, reread_max=reread_max, share=share,
-                           since_compact=since, compact_retry_s=compact_retry_s)
+                           since_compact=since, compact_retry_s=compact_retry_s,
+                           context_stale=self.compact_post_unknown,
+                           stale_turns=self.compact_stale_turns)
 
     def stream(self, turn: resident.Turn, tick: float = 0.1) -> Iterator[tuple[dict, dict]]:
         """The events of `turn`, until it ends. The driver emits an event
