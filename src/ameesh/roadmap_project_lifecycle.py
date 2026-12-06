@@ -30,9 +30,10 @@ _DATE_OPERATIONS = {"propose-target", "accept-target", "revise-forecast"}
 _OBSERVATIONS = {"observe", "distribute", "propose-target"}
 #: Operations a declared date delegate may record for its responsible. A human
 #: date delegate still needs an owner-signed decision for the two date changes;
-#: a bound agent delegate records all three with an approval reference and an
-#: active L41 session binding (#9802).
-DELEGATED_OPERATIONS = {"milestone", "accept-target", "revise-forecast"}
+#: a bound agent delegate records them with an approval reference and an
+#: active L41 session binding (#9802). `designate` is reserved to the bound
+#: agent delegate and only names a milestone it created itself (#9896).
+DELEGATED_OPERATIONS = {"milestone", "designate", "accept-target", "revise-forecast"}
 _VERSION_ROLES = {"target-version": "targeted", "distribute": "distributed",
                   "deliver": "accepted"}
 
@@ -330,6 +331,14 @@ def _same_agent(db, recorded, actor):
             == agent_names.resolve(actor, db=db, operation="roadmap.project.replay"))
 
 
+def _delegate_milestone(db, history, ident, actor):
+    """True when this delegate created the milestone (alias-aware, #9896)."""
+    return any(event.get("operation") == "milestone"
+               and event.get("data", {}).get("id") == ident
+               and _same_agent(db, event["actor"], actor)
+               for event in history)
+
+
 def apply(db, project_id, *, actor, revision, expected_version, decision_id, operation, data,
           source, reason=None, signed_decision=None, approval=None, binding_id=None):
     """Append one decision, or return the original receipt on identical retry.
@@ -343,7 +352,9 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
     `revise-forecast` with an `approval` reference and its active L41
     `binding_id` (#9802). The approval names the responsible human, the
     approval instant and the client's external reference; the event is
-    journaled with `delegated: true`.
+    journaled with `delegated: true`. It may also `designate` the next and/or
+    delivery milestone, but only to a milestone it created itself and never to
+    null (#9896); a human date delegate keeps no `designate` authority.
     """
     for field, value in (("actor", actor), ("revision", revision),
                          ("decision ID", decision_id), ("operation", operation)):
@@ -410,6 +421,9 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
         if delegated and human and operation == "milestone":
             raise LifecycleError(
                 "a milestone is recorded by the responsible human or a bound agent delegate")
+        if delegated and human and operation == "designate":
+            raise LifecycleError(
+                "designate is reserved to the responsible human or a bound agent date delegate")
         if signed_decision is not None and not delegated:
             raise LifecycleError("a signed decision only makes a delegated date effective")
         if operation not in _OBSERVATIONS and actor != definition["responsible"] and not delegated:
@@ -423,5 +437,11 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
             except roadmap_signed.SignedDecisionError as exc:
                 raise LifecycleError(str(exc)) from exc
         before, after = _changes(_View(events), operation, data, revision, project["definition"], reason)
+        if agent_delegated and operation == "designate":
+            for ident in data.values():
+                if ident is None or not _delegate_milestone(tx, events, ident, actor):
+                    raise LifecycleError(
+                        "a bound agent date delegate designates a milestone it created, "
+                        "never a cleared or foreign one")
         return store.append(tx, project_id, len(events) + 1, decision_id, decision, before, after,
                             binding_id=binding_id)

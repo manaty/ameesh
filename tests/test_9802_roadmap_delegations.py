@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import secrets
+import subprocess
 import unittest
 import uuid
 
@@ -12,7 +14,8 @@ from ameesh import db as database, registry
 from ameesh import roadmap_gantt, roadmap_portfolio, roadmap_project_lifecycle as lifecycle
 from ameesh import roadmap_project_links as links, roadmap_signed, storage
 from ameesh.storage.postgres import roadmap_project_lifecycle as lifecycle_store
-from .support import PgTestCase
+from .role_acl import serialize_role_acl
+from .support import PgTestCase, REPO, TEST_DSN
 
 SOURCE = {"kind": "decision", "ref": "ima:approval:7"}
 APPROVAL = {"human": "human:jo", "at": "2026-12-04T18:30:00Z", "ref": "ima:approval:7"}
@@ -118,6 +121,85 @@ class DelegatedAgentDecisionTest(_ProjectFixture, PgTestCase):
             self.apply("milestone", {"id": "phase-2", "title": "Phase 2", "kind": "phase"},
                        actor="human:cto", approval=None, binding=False)
 
+    def test_bound_agent_designates_the_milestones_it_created(self):
+        self.apply("milestone", {"id": "field-trial", "title": "Field trial",
+                                 "kind": "delivery", "scope": "first sites"})
+        receipt = self.apply("designate", {"next_milestone": "field-trial",
+                                           "delivery_milestone": "field-trial"})
+        self.assertTrue(receipt["delegated"])
+        self.assertEqual(receipt["approval"], APPROVAL)
+        self.assertEqual(receipt["binding_id"], self.binding)
+        view = self.view()
+        self.assertEqual(view["next_milestone"], "field-trial")
+        self.assertEqual(view["delivery_milestone"], "field-trial")
+        self.apply("milestone", {"id": "ga", "title": "General availability",
+                                 "kind": "delivery"})
+        changed = self.apply("designate", {"next_milestone": "ga"}, reason="next phase")
+        self.assertTrue(changed["delegated"])
+        self.assertEqual(self.view()["next_milestone"], "ga")
+        self.assertEqual(self.view()["delivery_milestone"], "field-trial")
+
+    def test_agent_delegate_cannot_designate_a_foreign_or_cleared_milestone(self):
+        self.apply("milestone", {"id": "owner-phase", "title": "Owner phase",
+                                 "kind": "phase"},
+                   actor=self.owner, approval=None, binding=False)
+        self.apply("milestone", {"id": "agent-phase", "title": "Agent phase",
+                                 "kind": "delivery"})
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "milestone it created"):
+            self.apply("designate", {"delivery_milestone": "owner-phase"})
+        self.apply("designate", {"next_milestone": "agent-phase"})
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "cleared or foreign"):
+            self.apply("designate", {"next_milestone": None}, reason="drop the phase")
+        self.assertEqual(self.view()["next_milestone"], "agent-phase")
+        self.assertIsNone(self.view()["delivery_milestone"])
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "approval reference"):
+            self.apply("designate", {"delivery_milestone": "agent-phase"}, approval=None)
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "L41"):
+            self.apply("designate", {"delivery_milestone": "agent-phase"}, binding=False)
+
+    def test_human_date_delegate_cannot_designate(self):
+        self.db.execute(
+            "UPDATE roadmap_projects SET definition = jsonb_set(definition, "
+            "'{delegates,dates}', '[\"human:cto\"]'::jsonb) WHERE id=%s",
+            (self.project,))
+        self.apply("milestone", {"id": "phase-1", "title": "Phase 1", "kind": "phase"},
+                   actor=self.owner, approval=None, binding=False)
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "reserved"):
+            self.apply("designate", {"next_milestone": "phase-1"},
+                       actor="human:cto", approval=None, binding=False)
+        with self.assertRaisesRegex(lifecycle.LifecycleError, "reserved"):
+            self.apply("designate", {"next_milestone": "phase-1"},
+                       actor="human:cto", approval=None, binding=False,
+                       signed_decision=7)
+
+    def test_designation_ownership_follows_an_agent_rename(self):
+        from unittest import mock
+        from ameesh import agent_rename, work
+        self.apply("milestone", {"id": "field-trial", "title": "Field trial",
+                                 "kind": "delivery"})
+        with mock.patch.object(work, "corrector", return_value="human:owner"):
+            agent_rename.rename(self.cfg, self.db, "p9802", "p9802-new",
+                                reason="test #9896")
+        self.addCleanup(self.db.execute,
+                        "DELETE FROM agent_registry WHERE name = 'p9802-new'")
+        receipt = self.apply("designate", {"delivery_milestone": "field-trial"},
+                             actor="p9802-new")
+        self.assertTrue(receipt["delegated"])
+        self.assertEqual(self.view()["delivery_milestone"], "field-trial")
+
+    def test_portfolio_decision_forwards_a_delegated_designation(self):
+        self.apply("milestone", {"id": "field-trial", "title": "Field trial",
+                                 "kind": "delivery"})
+        doc = roadmap_portfolio.parse_decision(json.dumps({
+            "schema": "ameesh-project-decision/1", "operation": "designate",
+            "decision_id": "designate-field-trial", "revision": self.rev,
+            "expected_version": 1, "source": SOURCE,
+            "data": {"delivery_milestone": "field-trial"}, "approval": APPROVAL}))
+        receipt = roadmap_portfolio.apply(self.db, self.project, doc, "p9802",
+                                          binding_id=self.binding)
+        self.assertTrue(receipt["delegated"])
+        self.assertEqual(self.view()["delivery_milestone"], "field-trial")
+
     def test_previous_event_writer_leaves_the_binding_empty(self):
         decision = {"operation": "engage", "actor": self.owner, "revision": self.rev,
                     "data": {}, "source": SOURCE, "expected_version": 0, "reason": None}
@@ -131,7 +213,7 @@ class DelegatedAgentDecisionTest(_ProjectFixture, PgTestCase):
         self.assertNotIn("delegated", event)
 
     def test_agent_date_delegate_cannot_record_owner_only_operations(self):
-        for operation in ("abandon", "deliver", "designate", "target-version"):
+        for operation in ("abandon", "deliver", "target-version"):
             with self.subTest(operation=operation):
                 with self.assertRaisesRegex(lifecycle.LifecycleError,
                                             "requires the project's responsible human"):
@@ -152,40 +234,104 @@ class DelegatedAgentDecisionTest(_ProjectFixture, PgTestCase):
 
 
 class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
-    """The non-owner guard checks enrollment, delegation, approval, binding and event shape."""
+    """The reviewed limited-login contract, then the non-owner event guard."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        serialize_role_acl(cls)
+        cls.schema_quoted = database.quote_ident(cls.schema)
+        cls.db.execute(
+            "DO $m$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles"
+            " WHERE rolname = 'ameesh_login_limite') THEN"
+            " CREATE ROLE ameesh_login_limite NOLOGIN NOINHERIT NOSUPERUSER"
+            " NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; END IF; END $m$")
+        cls.roles = {}
+        for label, agent in (("limited", "p9802"), ("other", "p9802-other"),
+                             ("unenrolled", None)):
+            role = "t_9802_" + uuid.uuid4().hex[:10]
+            password = secrets.token_hex(16)
+            quoted = database.quote_ident(role)
+            cls.db.execute(
+                f"CREATE ROLE {quoted} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB"
+                f" NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'")
+            cls.db.execute(f"GRANT USAGE ON SCHEMA {cls.schema_quoted} TO {quoted}")
+            cls.db.execute(f"GRANT ameesh_login_limite TO {quoted}"
+                           " WITH INHERIT FALSE, SET FALSE")
+            cls.db.execute("INSERT INTO limited_logins(rolname, agent, host)"
+                           " VALUES (%s, %s, %s)",
+                           (role, agent or "p9802-unenrolled", cls.cfg.host))
+            # The actual staged replay: the reviewed grants then the contract
+            # audit, exactly as `droits_limites` runs them after migrate.
+            proc = cls._script("rejeu-droits-limites.sql", role=role)
+            if proc.returncode:
+                raise AssertionError(proc.stderr)
+            if agent is None:
+                cls.db.execute("DELETE FROM limited_logins WHERE rolname = %s", (role,))
+            cls.roles[label] = (role, password)
+            cls.addClassCleanup(cls._drop_role, role)
+
+    @classmethod
+    def _script(cls, name, **variables):
+        args = ["psql", "-X", "-w", TEST_DSN, "-q", "-v", "ON_ERROR_STOP=1"]
+        for key, value in variables.items():
+            args += ["-v", "%s=%s" % (key, value)]
+        # The admin bench password stays in the environment: a guest offload
+        # (prevalidation) carries it as PGPASSWORD, without ~/.pgpass (#9896).
+        env = dict(os.environ, PGOPTIONS="-c search_path=" + cls.schema)
+        return subprocess.run(args + ["-f", os.path.join(REPO, "deploy", "sql", name)],
+                              capture_output=True, text=True, timeout=120, env=env)
+
+    @classmethod
+    def _drop_role(cls, role):
+        quoted = database.quote_ident(role)
+        env = dict(os.environ)
+        env.pop("PGOPTIONS", None)
+        subprocess.run(["psql", "-X", "-w", TEST_DSN, "-q", "-c",
+                        f"DROP OWNED BY {quoted} CASCADE; DROP ROLE IF EXISTS {quoted};"],
+                       capture_output=True, text=True, timeout=30, env=env)
 
     def setUp(self):
         super().setUp()
         from .test_6881_bureau_role_limite import _dsn_for
         self._dsn_for = _dsn_for
-        self.schema_quoted = database.quote_ident(self.schema)
-        self.limited = self._login("p9802")
-        self.other = self._login("p9802-other")
-        self.unenrolled = self._login(None)
+        self.limited = self._connect("limited")
+        self.other = self._connect("other")
+        self.unenrolled = self._connect("unenrolled")
 
-    def _login(self, agent):
-        """A real limited login, enrolled for `agent` when it is not None."""
-        role = "t_9802_" + uuid.uuid4().hex[:10]
-        quoted = database.quote_ident(role)
-        password = secrets.token_hex(16)
-        self.db.execute(f"CREATE ROLE {quoted} LOGIN PASSWORD '{password}'")
-        self.addCleanup(self.db.execute, f"DROP ROLE IF EXISTS {quoted}")
-        self.addCleanup(self.db.execute, f"DROP OWNED BY {quoted} CASCADE")
-        if agent is not None:
-            self.db.execute("INSERT INTO limited_logins(rolname, agent, host) VALUES (%s,%s,%s)",
-                            (role, agent, self.cfg.host))
-            self.addCleanup(self.db.execute,
-                            "DELETE FROM limited_logins WHERE rolname=%s", (role,))
-        self.db.execute(f"GRANT USAGE ON SCHEMA {self.schema_quoted} TO {quoted}")
-        self.db.execute(f"GRANT SELECT, UPDATE(id) ON roadmap_projects TO {quoted}")
-        self.db.execute(f"GRANT SELECT ON session_bindings, agent_registry, limited_logins,"
-                        f" roadmap_project_events, schema_migrations,"
-                        f" schema_non_additive_migrations TO {quoted}")
-        self.db.execute(f"GRANT INSERT ON roadmap_project_events TO {quoted}")
+    def _connect(self, label):
+        role, password = self.roles[label]
         connection = database.connect(dataclasses.replace(
             self.cfg, dsn=self._dsn_for(role, password)))
         self.addCleanup(connection.close)
         return connection
+
+    def apply_as_limited(self, operation, data, *, decision_id=None, version=None, **kwargs):
+        version = self.view()["version"] if version is None else version
+        return lifecycle.apply(
+            self.limited, self.project, actor="p9802", revision=self.rev,
+            expected_version=version,
+            decision_id=decision_id or "limited-%d" % version,
+            operation=operation, data=data, source=SOURCE, approval=APPROVAL,
+            binding_id=self.binding, **kwargs)
+
+    def test_the_reviewed_contract_writes_a_delegated_decision(self):
+        milestone = self.apply_as_limited(
+            "milestone", {"id": "field-trial", "title": "Field trial",
+                          "kind": "delivery", "scope": "first sites"})
+        self.assertTrue(milestone["delegated"])
+        self.assertEqual(milestone["binding_id"], self.binding)
+        designated = self.apply_as_limited(
+            "designate", {"next_milestone": "field-trial",
+                          "delivery_milestone": "field-trial"})
+        self.assertTrue(designated["delegated"])
+        target = self.apply_as_limited(
+            "accept-target", {"milestone": "field-trial", "date": DATE})
+        self.assertTrue(target["delegated"])
+        view = self.view()
+        self.assertEqual(view["next_milestone"], "field-trial")
+        self.assertEqual(view["delivery_milestone"], "field-trial")
+        self.assertEqual(view["milestones"][0]["initial_target"], DATE)
 
     def raw(self, decision, before, after, *, binding=None, version=None, db=None):
         version = (lifecycle.read(self.db, self.project)["version"] + 1
@@ -195,10 +341,11 @@ class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
                 tx, self.project, version, "raw-" + uuid.uuid4().hex, decision,
                 before, after, binding_id=binding)
 
-    def decision(self, operation, data, *, version, approval=APPROVAL, delegated=True):
+    def decision(self, operation, data, *, version, approval=APPROVAL, delegated=True,
+                 reason=None):
         return {"operation": operation, "actor": "p9802", "revision": self.rev,
                 "data": data, "source": SOURCE, "expected_version": version,
-                "reason": None, "approval": approval, "delegated": delegated}
+                "reason": reason, "approval": approval, "delegated": delegated}
 
     def test_guard_accepts_a_delegated_milestone_and_refuses_forgeries(self):
         data = {"id": "phase-1", "title": "Phase 1", "kind": "phase"}
@@ -318,6 +465,59 @@ class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
             self.raw(self.decision("milestone", data, version=1),
                      {"milestone": None}, after, binding=self.binding)
         self.assertEqual(lifecycle.read(self.db, self.project)["version"], 1)
+
+    def test_guard_accepts_a_delegated_designation_of_its_own_milestone(self):
+        self.apply_as_limited(
+            "milestone", {"id": "field-trial", "title": "Field trial",
+                          "kind": "delivery", "scope": "first sites"})
+        current = self.view()["version"]
+        receipt = self.raw(
+            self.decision("designate", {"next_milestone": "field-trial"}, version=current),
+            {"next_milestone": None}, {"next_milestone": "field-trial"},
+            binding=self.binding)
+        self.assertTrue(receipt["delegated"])
+        self.assertEqual(lifecycle.read(self.db, self.project)["next_milestone"], "field-trial")
+        self.apply("milestone", {"id": "owner-phase", "title": "Owner phase",
+                                 "kind": "phase"},
+                   actor=self.owner, approval=None, binding=False)
+        current = self.view()["version"]
+        with self.assertRaisesRegex(database.DbError, "created by the delegate"):
+            self.raw(self.decision("designate", {"next_milestone": "owner-phase"},
+                                   version=current),
+                     {"next_milestone": "field-trial"}, {"next_milestone": "owner-phase"},
+                     binding=self.binding)
+        with self.assertRaisesRegex(database.DbError, "invalid delegated designation"):
+            self.raw(self.decision("designate", {"delivery_milestone": None},
+                                   version=current),
+                     {"delivery_milestone": None}, {"delivery_milestone": None},
+                     binding=self.binding)
+        with self.assertRaisesRegex(database.DbError, "invalid delegated designation"):
+            self.raw(self.decision("designate", {"next_milestone": "field-trial"},
+                                   version=current),
+                     {"next_milestone": "other"}, {"next_milestone": "field-trial"},
+                     binding=self.binding)
+        self.apply_as_limited("milestone", {"id": "agent-phase", "title": "Agent phase",
+                                            "kind": "delivery"})
+        current = self.view()["version"]
+        with self.assertRaisesRegex(database.DbError, "designation change requires a reason"):
+            self.raw(self.decision("designate", {"next_milestone": "agent-phase"},
+                                   version=current),
+                     {"next_milestone": "field-trial"}, {"next_milestone": "agent-phase"},
+                     binding=self.binding)
+        changed = self.raw(
+            self.decision("designate", {"next_milestone": "agent-phase"}, version=current,
+                          reason="next phase"),
+            {"next_milestone": "field-trial"}, {"next_milestone": "agent-phase"},
+            binding=self.binding)
+        self.assertTrue(changed["delegated"])
+        self.assertEqual(lifecycle.read(self.db, self.project)["next_milestone"], "agent-phase")
+        current = self.view()["version"]
+        with self.assertRaisesRegex(database.DbError, "invalid delegated designation"):
+            self.raw(self.decision("designate", {"next_milestone": "agent-phase",
+                                                 "extra": "state"}, version=current),
+                     {"next_milestone": "agent-phase"},
+                     {"next_milestone": "agent-phase", "extra": "state"},
+                     binding=self.binding)
 
     def test_guard_refuses_state_and_a_forged_base_in_a_delegated_date(self):
         self.apply("milestone", {"id": "phase-1", "title": "Phase 1", "kind": "phase"},

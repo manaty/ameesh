@@ -982,9 +982,13 @@ The SQL guard rechecks the delegation, the binding and the approval shape; it
 does not verify the external approval. It also proves the writer is that
 agent's enrolled limited login on the agent's registered host, never a
 connection that merely names it, and that the L41 binding belongs to that agent
-and host. A human date delegate still needs an owner-signed `signed_decision`
-for the two date operations. Other lifecycle operations remain with the
-responsible human.
+and host. Since #9896 the same delegate may `designate` `next_milestone` and/or
+`delivery_milestone` with that approval and binding, but only to a milestone it
+created itself (same identity, renamed spellings included) and never to null;
+re-pointing to a milestone created by someone else, or clearing a designation,
+remains with the responsible human. A human date delegate still needs an
+owner-signed `signed_decision` for the two date operations, and cannot
+`designate`. Other lifecycle operations remain with the responsible human.
 
 An `attach` decision may name an existing project `milestone`. The phase is
 stored on the attachment, inherited by `verify` and cleared by `detach`; it

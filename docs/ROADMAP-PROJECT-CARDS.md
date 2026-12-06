@@ -40,7 +40,10 @@ milestones and date decisions. A human date delegate still needs an
 owner-signed decision for `accept-target` and `revise-forecast`. A bound agent
 date delegate records `milestone`, `accept-target` and `revise-forecast` with a
 top-level `approval` reference and its active L41 session binding; the event is
-journaled as delegated. The approval names the responsible human, the approval
+journaled as delegated. The same delegate may `designate` `next_milestone`
+and/or `delivery_milestone` with that approval and binding, but only to a
+milestone it created itself and never to null (#9896); a human date delegate
+cannot `designate`. The approval names the responsible human, the approval
 instant and the client's external reference. The card is the authority granted
 to that agent; ameesh does not verify the client's external approval. The SQL
 guard also proves the writer is that agent's enrolled limited login on the
