@@ -110,6 +110,18 @@ conservé) est l'instantané du début : un P1 qui y figure était déjà consid
 et reste à la coupure suivante, comme les P2/P3. Le manifeste nomme les P1
 admis et garde `KEEP_READY_REASON` pour les autres.
 
+#9889 (2e revue cx2) : ce départ se lit **à la forge**, au moment de la
+composition (`gh api .../actions/runs?head_sha=…`, frais et complet), jamais
+dans la collecte asynchrone d'`ameesh ci status` : un run démarré mais pas
+encore collecté y est invisible, et la fenêtre resterait ouverte à tort. La
+borne est la plus tôt des `run_started_at` des exécutions qui portent la
+ci-full (`pull_request` de l'étiquette, `workflow_dispatch` du planificateur) ;
+un `push` du même commit n'en est pas une. Un run encore en file n'a pas de
+départ : la fenêtre reste ouverte jusqu'à l'instant du relevé, ce qui admet un
+P1 validé pendant l'attente en file (le contrat le prévoit) mais pas après ce
+relevé, le run pouvant démarrer ensuite. Un run relancé est borné par sa date
+de création, plus sûre que le départ de l'essai courant.
+
 #6566 : une tête composée n'est poussée que si le gel de chacune de ses unités
 est encore celui de la liste calculée. Juste avant la poussée, la liste est
 relue depuis un worktree à la base exacte (le code de la cible, jamais l'arbre
@@ -452,10 +464,18 @@ KEEP_NOT_READY_REASON = "coupure suivante : membre non prêt"
 #: base. Les P2/P3, les P1 déjà considérés et les P1 validés plus tard gardent
 #: `KEEP_READY_REASON` : coupure suivante.
 KEEP_ADMIT_PRIORITY = 1
-#: #9889 : runs lus au relevé de CI du porteur pour y trouver celui de la tête
-#: conservée. Une liste qui atteint cette borne peut être tronquée : sans run
-#: de la tête, elle ne prouve pas qu'il n'y en a pas (aucun P1 admis).
-KEEP_CI_RUNS_LIMIT = 100
+#: #9889 : taille de page du relevé forgeron des exécutions de la tête
+#: conservée ; `--paginate` lit les pages suivantes et `total_count` prouve que
+#: la liste est complète. Un relevé incomplet ne prouve aucun départ.
+KEEP_CI_RUNS_PER_PAGE = 100
+#: #9889 : événements qui portent une ci-full de paquet. L'étiquette
+#: `ci-full-<sha>` déclenche `pull_request` ; les dépôts sans étiquette passent
+#: par le planificateur en `workflow_dispatch`. Un `push` du même commit est un
+#: autre run (workflow de paquet), il ne date pas le départ de la ci-full.
+KEEP_CI_EVENTS = ("pull_request", "workflow_dispatch")
+#: #9889 : statuts GitHub d'une exécution qui n'a pas encore démarré (pas de
+#: `run_started_at`) : elle ne ferme pas la fenêtre d'admission.
+KEEP_CI_NOT_STARTED = ("queued", "requested", "waiting", "pending")
 #: #6567 : un moteur de conteneurs inutilisable dans l'environnement du test.
 #: Ces signes le prouvent seuls : le message du shim du ménage
 #: (`menage/bin/docker` sans `AMEESH_REAL_DOCKER`), l'exécutable introuvable,
@@ -917,11 +937,10 @@ class Candidate:
     priority: int | None = None
     state: str = ""
     #: #9889 : instant où le lot est devenu prêt selon ses jalons (gel effectif
-    #: et dernier avis applicable, le plus récent des deux). Comparé à la borne
-    #: prouvée du départ de la ci-full du paquet conservé (la création de son
-    #: run), il distingue un P1 validé pendant la composition d'un P1 validé
-    #: après ce départ. 0 : aucun jalon daté, donc aucune preuve — le lot n'est
-    #: pas admis.
+    #: et dernier avis applicable, le plus récent des deux). Comparé au départ
+    #: réel de la ci-full du paquet conservé (lu à la forge), il distingue un
+    #: P1 validé pendant la composition d'un P1 validé après ce départ. 0 :
+    #: aucun jalon daté, donc aucune preuve — le lot n'est pas admis.
     ready_ts: float = 0.0
 
 
@@ -1890,79 +1909,123 @@ DISCARDED_HEADING_RE = re.compile(
     r"écart|ecart|retrait|retir|revert|report|exclu|différ", re.IGNORECASE)
 
 
+def _ci_ts(value: object) -> float | None:
+    """#9889 : un horodatage ISO 8601 de la forge en epoch, None si illisible."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class KeptCI:
-    """#9889 : ce que le relevé de CI du porteur prouve du départ de sa ci-full.
+    """#9889 : ce que le relevé **forgeron** prouve du départ de la ci-full.
 
-    `readable` : le relevé a été lu ; sinon aucune preuve, aucun P1 n'est admis.
-    `created_ts` : la plus tôt des dates de **création** des runs de la tête
-    conservée, 0 quand aucun run de cette tête n'existe. Un run ne démarre
-    jamais avant d'exister : c'est la seule borne prouvée du départ, et elle
-    est conservatrice (un P1 validé après la création mais avant le démarrage
-    effectif reste à la coupure suivante). `started_ts` n'est **pas** le
-    départ : c'est le premier relevé qui a vu le run en cours, donc une borne
-    *haute* ; s'en servir admettrait un P1 validé après le vrai départ (revue
-    cx2). Aucun run : la ci-full n'a pas encore démarré (cible déplacée avant
-    le premier départ), la fenêtre reste ouverte.
+    `readable` : l'API a rendu une liste complète ; sinon aucune preuve, aucun
+    P1 n'est admis. `departed_ts` : la plus tôt des dates `run_started_at` des
+    exécutions de la tête qui portent la ci-full (`pull_request` de
+    l'étiquette, `workflow_dispatch` du planificateur), 0 si aucune n'a
+    démarré. C'est le départ réel du contrat, pas la création du run : un P1
+    validé pendant l'attente en file est admis. `checked_ts` : l'instant local
+    d'avant la requête ; un run encore en file au relevé n'a pas pu démarrer
+    avant lui, donc un P1 prêt au plus tard à cet instant est antérieur au
+    départ, tandis qu'un P1 plus tardif n'a aucune preuve. Un `push` du même
+    commit est un autre run (workflow de paquet), il ne date pas ce départ ;
+    un run relancé (`run_attempt > 1`) est borné par sa création, plus sûre que
+    le départ de l'essai courant.
     """
 
     readable: bool = False
-    created_ts: float = 0.0
+    departed_ts: float = 0.0
+    checked_ts: float = 0.0
     why: str = ""
 
 
 def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
-    """#9889 : la borne prouvée du départ de la ci-full de la tête conservée.
+    """#9889 : le départ réel de la ci-full de la tête conservée, lu à la forge.
 
-    Le relevé de CI du porteur (`ameesh ci status`) porte les runs de la tête.
-    Leur `created_ts` est la date de création à la forge : un run ne peut pas
-    démarrer avant elle, c'est donc une borne **basse** du départ, sûre pour
-    refuser un P1 validé après. `started_ts` est le premier relevé qui a vu le
-    run en cours (`mark_started`), postérieur au démarrage : il ne date jamais
-    le départ et n'est pas lu ici. Relevé illisible, run de la tête sans date
-    de création, ou relevé tronqué sans run de la tête : aucune borne prouvée,
-    `readable` est faux et aucun P1 n'est admis. Aucun run de la tête sur un
-    relevé complet : `created_ts` 0 — la ci-full n'a pas démarré, la fenêtre
-    d'admission reste ouverte.
+    `ameesh ci status` lit `st.ci.for_lot`, alimenté par une collecte
+    asynchrone : un run démarré mais pas encore collecté y est invisible, et
+    une absence locale ne prouve rien (revue cx2). On interroge donc l'API
+    GitHub à la composition (`--paginate --slurp`, `total_count` vérifié) :
+    la liste est fraîche et complète. Pour chaque exécution de la tête qui
+    porte la ci-full (`KEEP_CI_EVENTS`), le départ est `run_started_at` ;
+    une exécution encore en file n'en a pas et ne ferme pas la fenêtre, que
+    `checked_ts` borne alors à l'instant du relevé. Un run sans départ alors
+    qu'il n'est plus en file, un run relancé sans création, un relevé illisible
+    ou incomplet : aucune preuve, `readable` est faux et aucun P1 n'est admis.
     """
     if carrier <= 0 or not head:
-        return KeptCI(False, 0.0, "porteur ou tête absents")
+        return KeptCI(False, 0.0, 0.0, "porteur ou tête absents")
+    head = head.strip().lower()
+    endpoint = ("repos/{owner}/{repo}/actions/runs?head_sha=%s&per_page=%d"
+                % (head, KEEP_CI_RUNS_PER_PAGE))
+    # L'instant d'avant la requête : tout run encore en file au relevé n'a pas
+    # pu démarrer avant lui, et un P1 prêt avant cet instant le précède.
+    checked_ts = time.time()
     try:
-        proc = run_command(["ameesh", "ci", "status", str(carrier),
-                            "--limit", str(KEEP_CI_RUNS_LIMIT), "--json"],
-                           cwd=worktree, timeout=GIT_TIMEOUT)
+        proc = _gh(worktree, "api", endpoint, "--paginate", "--slurp",
+                   timeout=GIT_TIMEOUT)
     except PaquetAutoError:
-        return KeptCI(False, 0.0, "relevé de CI illisible")
+        return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
     if proc.returncode != 0:
-        return KeptCI(False, 0.0, "relevé de CI en échec")
+        return KeptCI(False, 0.0, 0.0,
+                      "relevé forgeron en échec : %s" % _tail(_output(proc)))
     try:
-        payload = json.loads(_decode(proc.stdout) or "{}")
+        pages = json.loads(_decode(proc.stdout) or "[]")
     except ValueError:
-        return KeptCI(False, 0.0, "relevé de CI illisible")
-    if not isinstance(payload, dict):
-        return KeptCI(False, 0.0, "relevé de CI illisible")
-    runs = [run for run in payload.get("runs") or () if isinstance(run, dict)]
-    matching = [run for run in runs
-                if str(run.get("head_sha") or "").lower() == head.lower()]
-    if not matching:
-        if len(runs) >= KEEP_CI_RUNS_LIMIT:
-            # La liste atteint sa borne : le run de la tête peut être au-delà.
-            return KeptCI(False, 0.0, "relevé de CI tronqué")
-        # Relevé complet, aucun run de cette tête : la ci-full n'a pas encore
-        # démarré (cible déplacée avant le premier départ).
-        return KeptCI(True, 0.0)
-    created: list[float] = []
-    for run in matching:
+        return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
+    if not isinstance(pages, list) or not pages:
+        return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
+    runs: list[dict] = []
+    totals: list[int] = []
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(
+                page.get("workflow_runs"), list):
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
         try:
-            moment = float(run.get("created_ts") or 0.0)
+            totals.append(int(page.get("total_count")))
         except (TypeError, ValueError):
-            moment = 0.0
-        if moment <= 0:
-            # Ce run a pu démarrer avant tous les autres : sa date manquante
-            # n'est pas une preuve de borne.
-            return KeptCI(False, 0.0, "run sans date de création")
-        created.append(moment)
-    return KeptCI(True, min(created))
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron sans total")
+        runs.extend(page["workflow_runs"])
+    if max(totals) != len(runs):
+        # Une page perdue ou une liste tronquée ne prouve aucun départ.
+        return KeptCI(False, 0.0, 0.0, "relevé forgeron incomplet")
+    starts: list[float] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron illisible")
+        if str(run.get("head_sha") or "").strip().lower() != head:
+            return KeptCI(False, 0.0, 0.0, "relevé forgeron d'une autre tête")
+        event = str(run.get("event") or "").strip().lower()
+        if not event:
+            return KeptCI(False, 0.0, 0.0, "run sans événement")
+        if event not in KEEP_CI_EVENTS:
+            # Un push du même commit est le workflow de paquet, pas la ci-full.
+            continue
+        try:
+            attempt = int(run.get("run_attempt") or 1)
+        except (TypeError, ValueError):
+            return KeptCI(False, 0.0, 0.0, "run sans numéro d'essai")
+        created = _ci_ts(run.get("created_at"))
+        if attempt > 1:
+            # `run_started_at` date l'essai courant : un premier essai a pu
+            # partir dès la création, seule borne sûre pour un rerun.
+            if created is None:
+                return KeptCI(False, 0.0, 0.0, "run relancé sans création")
+            starts.append(created)
+            continue
+        started = _ci_ts(run.get("run_started_at"))
+        if started is not None:
+            starts.append(started)
+            continue
+        if str(run.get("status") or "").strip().lower() in KEEP_CI_NOT_STARTED:
+            continue
+        return KeptCI(False, 0.0, 0.0, "run sans date de démarrage")
+    return KeptCI(True, min(starts) if starts else 0.0, checked_ts)
 
 
 def parse_discarded_lots(text: str) -> set[int]:
@@ -2074,14 +2137,14 @@ def keep_composition(candidates: list[Candidate],
     #9889 : un lot **P1** qui n'était pas au manifeste
     conservé (`prior_discarded` est la table `## Écartés` de ce manifeste, donc
     l'instantané du début de composition), qui n'a pas été écarté depuis et
-    dont les jalons (`ready_ts`) datent d'au plus la borne prouvée du départ de
-    la ci-full du paquet conservé (`kept_ci.created_ts`, la création de son
-    run) est admis avec les membres, s'il fusionne proprement sur `base`. Il
-    entre dans la même passe de contrats et de tests ciblés ; un rouge le
-    retire par le chemin ordinaire. Les P2/P3, les P1 déjà considérés au
-    départ, les P1 validés après cette borne et les conflits gardent
-    `KEEP_READY_REASON` ; un relevé sans run de la tête (fenêtre ouverte) et un
-    relevé illisible (pas de preuve) sont distingués.
+    dont les jalons (`ready_ts`) datent d'au plus le départ réel de la ci-full
+    du paquet conservé (`kept_ci.departed_ts`, lu à la forge) est admis avec
+    les membres, s'il fusionne proprement sur `base`. Il entre dans la même
+    passe de contrats et de tests ciblés ; un rouge le retire par le chemin
+    ordinaire. Les P2/P3, les P1 déjà considérés au départ, les P1 validés
+    après ce départ et les conflits gardent `KEEP_READY_REASON` ; un run encore
+    en file (fenêtre ouverte jusqu'à `kept_ci.checked_ts`) et un relevé
+    illisible (pas de preuve) sont distingués.
     """
     kept_ci = kept_ci or KeptCI()
     prior_discarded = set(prior_discarded or ())
@@ -2132,12 +2195,11 @@ def keep_composition(candidates: list[Candidate],
             continue
         seen.add(candidate.lot)
         if _is_p1(candidate) and candidate.lot not in prior_discarded:
-            # #9889 : la fenêtre est [début de la composition, départ de sa
-            # ci-full]. La seule borne prouvée est la création du run : un run
-            # ne démarre pas avant d'exister. Le premier relevé qui l'a vu en
-            # cours (`started_ts`) est postérieur au départ et ne date rien ;
-            # aucun run laisse la fenêtre ouverte (cible déplacée avant le
-            # premier départ), un relevé illisible ne prouve rien.
+            # #9889 : la fenêtre est [début de la composition, départ réel de
+            # sa ci-full], lu à la forge. Un run encore en file n'a pas de
+            # départ : la fenêtre reste ouverte jusqu'à l'instant du relevé,
+            # et un P1 prêt plus tard n'a plus de preuve (le run peut démarrer
+            # entre les deux). Un relevé illisible ne prouve rien.
             if candidate.ready_ts <= 0:
                 discarded.append(Discarded(
                     candidate.lot, KEEP_READY_REASON,
@@ -2152,14 +2214,25 @@ def keep_composition(candidates: list[Candidate],
                     "départ ; non admis, coupure suivante"
                     % (kept_ci.why or "relevé illisible")))
                 continue
-            if kept_ci.created_ts > 0 and candidate.ready_ts > kept_ci.created_ts:
+            if kept_ci.departed_ts > 0:
+                if candidate.ready_ts > kept_ci.departed_ts:
+                    discarded.append(Discarded(
+                        candidate.lot, KEEP_READY_REASON,
+                        "P1 prêt après le départ réel de la ci-full de la "
+                        "composition conservée (%s > %s) ; non admis, coupure "
+                        "suivante"
+                        % ("%.0f" % candidate.ready_ts,
+                           "%.0f" % kept_ci.departed_ts)))
+                    continue
+            elif (kept_ci.checked_ts <= 0
+                  or candidate.ready_ts > kept_ci.checked_ts):
+                # Aucun départ au relevé, mais le P1 est devenu prêt après :
+                # le run peut démarrer avant ce jalon, rien ne prouve l'ordre.
                 discarded.append(Discarded(
                     candidate.lot, KEEP_READY_REASON,
-                    "P1 prêt après la création du run de la ci-full de la "
-                    "composition conservée (%s > %s, borne sûre du départ) ; "
-                    "non admis, coupure suivante"
-                    % ("%.0f" % candidate.ready_ts,
-                       "%.0f" % kept_ci.created_ts)))
+                    "P1 prêt après le relevé forgeron, aucun départ constaté : "
+                    "le run peut démarrer avant ce jalon ; non admis, coupure "
+                    "suivante"))
                 continue
             if merges_clean(worktree, base, candidate):
                 members.append(candidate)
