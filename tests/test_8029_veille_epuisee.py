@@ -18,7 +18,7 @@ from unittest import mock
 from ameesh import file_decoupage, host_idle, host_release, mechanics
 from ameesh import vm_adapter as vm
 
-from tests.test_5925_vm_adapter import AdapterTest, TARGET, policy
+from tests import test_5925_vm_adapter as adapter_tests
 from tests.test_l1616_mechanics import MECHANICS
 
 NOW = 10000
@@ -171,12 +171,13 @@ class AutoDrainDueTest(unittest.TestCase):
         self.assertTrue(self.due(dict(fp, idle_after_s=REST)))
 
 
-class AdapterHysteresisTest(AdapterTest):
+class AdapterHysteresisTest(adapter_tests.AdapterTest):
     def tick_rest(self, fp, target=None):
         with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store):
             return vm.tick_host(self.cfg, self.db,
-                                policy(min_on_s=60, wake_delay_s=60,
-                                       targets={'burst': dict(target or TARGET)}),
+                                adapter_tests.policy(
+                                    min_on_s=60, wake_delay_s=60,
+                                    targets={'burst': dict(target or adapter_tests.TARGET)}),
                                 'burst', self.provider, probe=self.probe,
                                 evidence=lambda *a, **k: dict(fp, idle_since=k['now'] - 700))
 
@@ -185,9 +186,6 @@ class AdapterHysteresisTest(AdapterTest):
         self.observe_old()
         self.assertEqual(self.tick_rest({}), 'on hysteresis')
         self.assertEqual(self.tick_rest({'idle_after_s': REST}), 'stop prepared')
-
-
-del AdapterTest
 
 
 def load_tests(loader, tests, pattern):
