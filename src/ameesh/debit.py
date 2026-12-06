@@ -2433,6 +2433,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
             since = max(row["frozen_ts"], row.get("verdict_ok_ts") or 0.0,
                         _left_state(events_by_lot.get(int(row["lot"]), []),
                                     lifecycle.WAITING_HUMAN) or 0.0)
+            row["packet_wait_since_ts"] = since
             add_wait("qa_merge", row, since, who, merge_gesture, level=2,
                      human=(_human_wait(state)
                             or (packet is not None
@@ -3092,6 +3093,7 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
              startable: Iterable[Mapping[str, Any]] = (),
              footprint: Mapping[int, Iterable[Mapping[str, Any]]] | None = None,
              open_lots: Iterable[Mapping[str, Any]] = (),
+             packet_waits: Iterable[Mapping[str, Any]] = (),
              roadmap_notes: Iterable[Mapping[str, Any]] = (),
              roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
              window_waits: Iterable[Mapping[str, Any]] = (),
@@ -3224,6 +3226,9 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
     lots_by_id = {int(lot["id"]): dict(lot) for lot in open_lots or ()}
     footprint = {int(ident): [dict(blocker) for blocker in blockers]
                  for ident, blockers in (footprint or {}).items() if blockers}
+    short_packet_waits = {int(row["lot"]) for row in packet_waits
+                          if row.get("packet_wait_since_ts") is not None
+                          and 0 <= now - float(row["packet_wait_since_ts"]) < 7200}
     footprint_by: dict[str, list[dict]] = {}
     for ident, blockers in sorted(footprint.items()):
         lot = lots_by_id.get(ident) or {}
@@ -3245,7 +3250,9 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
                   else "overlap")
         footprint_by.setdefault(project, []).append({
             "lot": ident, "state": lot.get("state") or "",
-            "reason": reason, "blockers": delayed})
+            "reason": reason, "blockers": delayed,
+            "short_packet_wait": all(int(b["id"]) in short_packet_waits
+                                     for b in blockers)})
     startable = [dict(lot) for lot in startable or ()
                  if int(lot["id"]) not in footprint]
     startable_by: dict[str, list[int]] = {}
@@ -3424,7 +3431,11 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         # Un lot démarrable ponctuel ou un lot retenu par la
         # garde d'empreinte est du travail réel : l'alerte le nomme et porte
         # son geste (#4561).
-        pending = entry["startable_lots"] or entry["footprint_lots"]
+        active_footprint = [row for row in entry["footprint_lots"]
+                            if not row["short_packet_wait"]]
+        entry["footprint_packet_wait_lots"] = [row for row in entry["footprint_lots"]
+                                                if row["short_packet_wait"]]
+        pending = entry["startable_lots"] or active_footprint
         # #8199 : une fenêtre non échue tait le repli (quiet_s ne le voyait
         # pas), mais jamais la prise d'un lot qui attend.
         fallback_held = window is not None and not pending
@@ -3444,15 +3455,18 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         if (gating_ok and repos_part is not None and entry["wakeable"]
                 and entry["idle_share"] >= float(repos_part)
                 and (entry["roadmap_exhausted"] is None or pending)
+                and (pending or fallback or not entry["footprint_packet_wait_lots"])
                 and not fresh and not fallback_held):
             alerts.append({
                 "project": project, "idle": entry["idle"],
                 "wakeable": entry["wakeable"], "idle_share": entry["idle_share"],
                 "startable_lots": entry["startable_lots"][:20],
-                "footprint_lots": entry["footprint_lots"][:20],
+                "footprint_lots": active_footprint[:20],
                 "decoupage": entry["decoupage"],
                 "fallback": fallback,
-                "gesture": _capacity_gesture(project, entry, fallback=fallback)})
+                "gesture": _capacity_gesture(
+                    project, {**entry, "footprint_lots": active_footprint},
+                    fallback=fallback)})
     mesh = summary(awake, None)
     mesh["startable_lots"] = sum(len(v) for v in startable_by.values())
     mesh["footprint_lots"] = sum(len(v) for v in footprint_by.values())
@@ -4150,7 +4164,8 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                                        roadmap_notes=roadmap_notes,
                                        roadmap_error=roadmap_error,
                                        roadmap_exhausted=roadmap_exhausted,
-                                       window_waits=report.get("window_waits"))
+                                       window_waits=report.get("window_waits"),
+                                       packet_waits=report.get("qa"))
     report["totals"]["capacity_alerts"] = len(report["capacity"]["alerts"])
     report["unreadable"] = list(dict.fromkeys(list(report["unreadable"]) + unreadable))
     return report
@@ -4267,7 +4282,8 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
                   roadmap_notes: Iterable[Mapping[str, Any]] | None = None,
                   roadmap_error: str | None = None,
                   roadmap_exhausted: Mapping[str, Mapping[str, Any]] | None = None,
-                  window_waits: Iterable[Mapping[str, Any]] | None = None) -> dict:
+                  window_waits: Iterable[Mapping[str, Any]] | None = None,
+                  packet_waits: Iterable[Mapping[str, Any]] = ()) -> dict:
     """#3256 B : lit ce que `capacity` calcule. Chaque lecture en échec est
     nommée dans `unreadable` ; si l'une de celles dont dépend l'alerte manque
     (agents, lots ouverts, démarrables, notes, tenues de budget, historique),
@@ -4398,7 +4414,7 @@ def read_capacity(db, *, cfg=None, now: float, hours: int, turns: list,
     losses = attempt("account gauges", lambda: plan_losses(
         sous_utilisation.latest_account_gauges(db, now), now), [], gating=False)
     out = capacity(agents=listing, turns=turns, startable=startable,
-                   footprint=footprint, open_lots=lots,
+                   footprint=footprint, open_lots=lots, packet_waits=packet_waits,
                    roadmap_notes=notes, roadmap_exhausted=roadmap_exhausted,
                    window_waits=list(window_waits or ()),
                    project_holds=project_holds,
@@ -4480,6 +4496,9 @@ def _capacity_text(cap: Mapping[str, Any] | None) -> list[str]:
                     len(row.get("startable_lots") or ()))]
         if row.get("footprint_lots"):
             parts.append("%d en attente d'empreinte" % len(row["footprint_lots"]))
+        if row.get("footprint_packet_wait_lots"):
+            parts.append("%d empreinte(s) : paquet attendu depuis moins de 2 h"
+                         % len(row["footprint_packet_wait_lots"]))
         if row.get("idle_agent_hours_footprint"):
             parts.append("%.1f h-agent retenues par empreinte"
                          % float(row["idle_agent_hours_footprint"]))

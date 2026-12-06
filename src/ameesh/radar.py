@@ -2390,7 +2390,9 @@ def commit_ci(project: Project, sha: str, gh=None, *, branch: str | None = None,
     (`[{check, databaseId}]`, le run à relancer) — preuve absente, jamais
     `acceptable` (décision owner #128512). Un run ou un check hors des requis
     qui n'a pas conclu reste non concluant (§3). `required_negative` nomme les
-    requis rouges : la release ne les reclasse jamais (B3 d'impl-04)."""
+    requis rouges : la release ne les reclasse jamais (B3 d'impl-04).
+    `events` (#9894) : `{workflow: événement}` du run retenu de chaque
+    workflow."""
     from datetime import datetime
     from . import plan_github
     slug = github_slug(project)
@@ -2429,6 +2431,13 @@ def commit_ci(project: Project, sha: str, gh=None, *, branch: str | None = None,
         return run.get("workflowName") or run.get("name") or str(identity)
 
     pending = sorted(label(n, r) for n, r in latest.items() if (r.get("status") or "") != "completed")
+    #: #9894 : l'événement du run retenu ci-dessus pour chaque workflow, pour
+    #: que la porte classe le run même que le rollup ; deux workflows homonymes
+    #: d'événements différents rendent un événement inconnu ("").
+    events: dict = {}
+    for identity, run in latest.items():
+        name, event = label(identity, run), run.get("event") or ""
+        events[name] = event if events.get(name, event) == event else ""
     failed = sorted(label(n, r) for n, r in latest.items() if (r.get("status") or "") == "completed"
                     and (r.get("conclusion") or "").lower() not in CI_PASSING)
     #: #3085 : le classement négatif / non concluant / vert de chaque source,
@@ -2599,7 +2608,7 @@ def commit_ci(project: Project, sha: str, gh=None, *, branch: str | None = None,
             "acceptable": acceptable, "negative": negative, "inconclusive": inconclusive,
             "unconcluded": unconcluded, "required_negative": sorted(set(required_negative)),
             "pending": sorted(pending), "failed": sorted(failed), "missing": missing,
-            "contexts": contexts, "statuses": status_contexts}
+            "contexts": contexts, "statuses": status_contexts, "events": events}
 
 
 #: L756 (#566): les déclencheurs d'une exécution de la suite **complète** —
