@@ -2605,7 +2605,21 @@ def _disk_level_held(timeline, raw, released) -> bool:
     return False
 
 
-def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
+def _disk_reason_held(raw_now, released_now, active, timeline,
+                      is_raw, is_released) -> bool:
+    """#9914: state of one level reason for this sample. A raw breach raises
+    it, a decided return under the low-water mark releases it, a persisted
+    episode (`active`, kept by the notifier beyond the trend history) holds it
+    through the band; without either, the timeline is walked back to its last
+    decisive sample."""
+    if raw_now:
+        return True
+    if released_now:
+        return False
+    return bool(active) or _disk_level_held(timeline, is_raw, is_released)
+
+
+def disk_warnings(reading: dict, limits: dict, history=(), episodes=None) -> list[dict]:
     """#2022: the volumes of `reading` to warn about BEFORE `min_disk_free`
     pauses the agents, one entry per volume: `path`, `free`, `total`,
     `used` (share, None without a total), `reasons` (`used`: share at or
@@ -2622,7 +2636,10 @@ def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
     (`_disk_low_water`); a `trend` reason stays until the projection is clear
     for `DISK_HOLD_SAMPLES` consecutive samples. `image_gc_high`/`target` make
     the projection step over the image GC's reclamation; `warn_disk_trend:
-    false` drops the trend reason altogether."""
+    false` drops the trend reason altogether. `episodes` (optional, mutated)
+    is the durable level state per volume path, e.g. `{"/": {"used": true}}`,
+    persisted by the notifier so a band held beyond the trend history keeps
+    its episode."""
     floor = limits.get("min_disk_free") or 0
     warn_used = limits.get("warn_disk_used")
     warn_free = limits.get("warn_disk_free")
@@ -2636,6 +2653,12 @@ def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
         free = vol.get("disk_free_bytes") if isinstance(vol, dict) else None
         if free is None:
             continue
+        episode_key = str(vol.get("path") or "")
+        episode = None
+        if episodes is not None:
+            episode = episodes.get(episode_key)
+            if not isinstance(episode, dict):
+                episode = episodes[episode_key] = {}
         total = vol.get("disk_total_bytes")
         used = (1.0 - free / total) if total else None
         ts = reading.get("sampled_ts")
@@ -2688,18 +2711,31 @@ def disk_warnings(reading: dict, limits: dict, history=()) -> list[dict]:
             timeline + [(None, float(free), total)]
         used_held = False
         if used_low is not None and warn_used is not None:
-            used_held = _disk_level_held(
-                [sample for sample in walk if sample[2]],
+            used_walk = [sample for sample in walk if sample[2]]
+            used_held = _disk_reason_held(
+                raw["used"],
+                used is not None and used < used_low,
+                # without a total the share is unknown: an old episode cannot
+                # be kept, or it would stick forever
+                bool(episode and episode.get("used")) and used is not None,
+                used_walk,
                 lambda past_free, past_total:
                     (1.0 - past_free / past_total) >= warn_used,
                 lambda past_free, past_total:
                     (1.0 - past_free / past_total) < used_low)
         free_held = False
         if free_low is not None and warn_free is not None:
-            free_held = _disk_level_held(
+            free_held = _disk_reason_held(
+                raw["free"], free > free_low,
+                bool(episode and episode.get("free")),
                 walk,
                 lambda past_free, _past_total: past_free < warn_free,
                 lambda past_free, _past_total: past_free > free_low)
+        if episode is not None:
+            episode["used"] = bool(used_held)
+            episode["free"] = bool(free_held)
+            if not any(episode.values()):
+                episodes.pop(episode_key, None)
         reasons = []
         if raw["used"] or used_held:
             reasons.append("used")

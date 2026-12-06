@@ -73,7 +73,7 @@ def episode_history(ts: float) -> list[dict]:
 
 
 def alert_at(history, when, free, limits=LIMITS, cgroup=None, rid=99,
-             path="/", paths=None):
+             path="/", paths=None, episodes=None, total=TOTAL):
     """`_disk_soon_full_alert` over a mocked `disk_history`."""
     store = mock.MagicMock()
     store.hosts.disk_history.return_value = list(history)
@@ -81,8 +81,8 @@ def alert_at(history, when, free, limits=LIMITS, cgroup=None, rid=99,
     store.housekeeping.latest_by_path.return_value = []
     with mock.patch.object(storage, "of", return_value=store):
         return exploitation._disk_soon_full_alert(
-            None, reading(when, free, cgroup=cgroup, rid=rid, path=path,
-                          paths=paths), limits)
+            None, reading(when, free, total=total, cgroup=cgroup, rid=rid,
+                          path=path, paths=paths), limits, episodes=episodes)
 
 
 class ThresholdsTest(unittest.TestCase):
@@ -159,6 +159,48 @@ class LevelHysteresisTest(unittest.TestCase):
         released = resources.disk_warnings(
             reading(99 * HOUR + 2100, 17 * GIB, total), LIMITS, history)
         self.assertEqual(released, [])
+
+    def test_a_used_episode_persisted_outlives_the_history(self):
+        # six hours later the raw breach has left the history window, but the
+        # notifier still holds the episode: the band does not resolve it.
+        history = [stored(reading(99 * HOUR + 300 * index, 90 * GIB,
+                                  rid=index + 1)) for index in range(73)]
+        episodes = {"/": {"used": True}}
+        found = resources.disk_warnings(
+            reading(105 * HOUR, 90 * GIB), LIMITS, history,
+            episodes=episodes)
+        self.assertEqual(found[0]["reasons"], ["used"])
+        self.assertEqual(episodes, {"/": {"used": True, "free": False}})
+        # 78 %: under the low-water mark, the episode is released and dropped
+        released = resources.disk_warnings(
+            reading(105 * HOUR + 300, 110 * GIB), LIMITS, history,
+            episodes=episodes)
+        self.assertEqual(released, [])
+        self.assertEqual(episodes, {})
+
+    def test_a_free_episode_persisted_outlives_the_history(self):
+        total = 40 * GIB
+        history = [stored(reading(99 * HOUR + 300 * index, int(15.5 * GIB),
+                                  total, rid=index + 1)) for index in range(73)]
+        episodes = {"/": {"free": True}}
+        found = resources.disk_warnings(
+            reading(105 * HOUR, int(15.5 * GIB), total), LIMITS, history,
+            episodes=episodes)
+        self.assertEqual(found[0]["reasons"], ["free"])
+        released = resources.disk_warnings(
+            reading(105 * HOUR + 300, 17 * GIB, total), LIMITS, history,
+            episodes=episodes)
+        self.assertEqual(released, [])
+        self.assertEqual(episodes, {})
+
+    def test_a_used_episode_without_a_total_is_not_kept(self):
+        # the share cannot be read: an old episode must not stick forever
+        episodes = {"/": {"used": True}}
+        found = resources.disk_warnings(
+            reading(99 * HOUR, 90 * GIB, total=None), LIMITS, [],
+            episodes=episodes)
+        self.assertEqual(found, [])
+        self.assertEqual(episodes, {})
 
     def test_free_fires_under_15_and_releases_above_the_margin(self):
         total = 40 * GIB        # 14 GiB free is 65 % used: no `used` reason
@@ -237,6 +279,78 @@ class EpisodeTest(unittest.TestCase):
         self.assertEqual([(m.urgent, "resolved" in m.title) for m in sent],
                          [(False, False), (False, True)])
 
+    def test_a_persisted_episode_keeps_the_alert_past_the_history(self):
+        # the raw breach left the history window; the notifier state holds it
+        self.history = [stored(reading(99 * HOUR + 300 * index, 90 * GIB,
+                                       rid=index + 1)) for index in range(73)]
+        episodes = {"/": {"used": True}}
+        alert = alert_at(self.history, 105 * HOUR, 90 * GIB,
+                         episodes=episodes, rid=200)
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert["type"], "host_disk_soon_full")
+        self.assertIn("82 % used", alert["detail"])
+        self.assertEqual(episodes, {"/": {"used": True, "free": False}})
+
+    def test_a_used_band_over_six_hours_keeps_one_episode(self):
+        # a real raise at 88 %, then 7 h in the 80-85 % band: the raw breach
+        # leaves the 6 h window, the episode carried by the notifier state
+        # keeps the alert until the level returns under the low-water mark.
+        episodes = {}
+        samples = []
+        first = 100 * HOUR
+        alert = alert_at(samples, first, 60 * GIB, episodes=episodes, rid=1)
+        self.assertIsNotNone(alert)
+        self.assertEqual(episodes, {"/": {"used": True, "free": False}})
+        samples.append(stored(reading(first, 60 * GIB, rid=1)))
+        for index in range(1, 85):        # 7 h, one sample per 5 min
+            when = first + index * 300
+            window = [s for s in samples
+                      if when - resources.DISK_TREND_WINDOW_S
+                      <= s["sampled_ts"] < when]
+            alert = alert_at(window, when, 90 * GIB, episodes=episodes,
+                             rid=index + 1)
+            self.assertIsNotNone(alert, "resolved at +%d s" % (index * 300))
+            self.assertEqual(episodes, {"/": {"used": True, "free": False}})
+            samples.append(stored(reading(when, 90 * GIB, rid=index + 1)))
+        # 78 %: under the low-water mark, the carried episode releases
+        when = first + 85 * 300
+        window = [s for s in samples
+                  if when - resources.DISK_TREND_WINDOW_S
+                  <= s["sampled_ts"] < when]
+        self.assertIsNone(alert_at(window, when, 110 * GIB,
+                                   episodes=episodes, rid=999))
+        self.assertEqual(episodes, {})
+
+    def test_a_free_band_over_six_hours_keeps_one_episode(self):
+        total = 40 * GIB
+        episodes = {}
+        samples = []
+        first = 100 * HOUR
+        alert = alert_at(samples, first, 14 * GIB, episodes=episodes, rid=1,
+                         total=total)
+        self.assertIsNotNone(alert)
+        self.assertEqual(episodes, {"/": {"used": False, "free": True}})
+        samples.append(stored(reading(first, 14 * GIB, total, rid=1)))
+        for index in range(1, 85):        # 7 h, one sample per 5 min
+            when = first + index * 300
+            window = [s for s in samples
+                      if when - resources.DISK_TREND_WINDOW_S
+                      <= s["sampled_ts"] < when]
+            alert = alert_at(window, when, int(15.5 * GIB), episodes=episodes,
+                             rid=index + 1, total=total)
+            self.assertIsNotNone(alert, "resolved at +%d s" % (index * 300))
+            self.assertEqual(episodes, {"/": {"used": False, "free": True}})
+            samples.append(stored(reading(when, int(15.5 * GIB), total,
+                                          rid=index + 1)))
+        # 17 GiB: above the 16.5 GiB low-water mark, the episode releases
+        when = first + 85 * 300
+        window = [s for s in samples
+                  if when - resources.DISK_TREND_WINDOW_S
+                  <= s["sampled_ts"] < when]
+        self.assertIsNone(alert_at(window, when, 17 * GIB,
+                                   episodes=episodes, rid=999, total=total))
+        self.assertEqual(episodes, {})
+
     def test_critical_is_escalated_once_per_episode(self):
         sent = []
         notifier = notify.Notifier(
@@ -264,6 +378,29 @@ class EpisodeTest(unittest.TestCase):
                                   ["raised"]])
         self.assertEqual([m.urgent for m in sent],
                          [False, True, False, True])
+
+
+class DurableStateTest(unittest.TestCase):
+    def test_a_reader_shows_the_saved_episode_and_never_writes_it(self):
+        stored = {"pc": {"/": {"used": True}}}
+        store = mock.MagicMock()
+        store.notify_liveness.read_state.return_value = {
+            "schema": notify.STATE_SCHEMA, "disk_episodes": stored}
+        with mock.patch.object(storage, "of", return_value=store):
+            episodes = exploitation._disk_episodes_from_state(object())
+        self.assertEqual(episodes, stored)
+        self.assertIsNot(episodes, stored)
+        episodes["pc"]["/"]["used"] = False
+        self.assertEqual(stored, {"pc": {"/": {"used": True}}})
+
+    def test_an_unreadable_or_absent_state_has_no_episode(self):
+        store = mock.MagicMock()
+        store.notify_liveness.read_state.return_value = None
+        with mock.patch.object(storage, "of", return_value=store):
+            self.assertIsNone(exploitation._disk_episodes_from_state(object()))
+        store.notify_liveness.read_state.side_effect = RuntimeError("down")
+        with mock.patch.object(storage, "of", return_value=store):
+            self.assertIsNone(exploitation._disk_episodes_from_state(object()))
 
 
 class ImageGCTest(unittest.TestCase):
