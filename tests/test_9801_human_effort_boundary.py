@@ -32,6 +32,10 @@ ANNA, BOSS, BOB = "human:anna", "human:boss", "human:bob"
 DENIED = he.INSUFFICIENT_PRIVILEGE
 TABLES = ("human_effort", "human_effort_aggregates", "human_effort_state",
           "human_effort_settings", "human_effort_people", "human_effort_responsibles")
+# #9881 : traces ancrées hier 12:00 UTC, jamais avant now() : entre 00:00 et
+# 00:20Z, « now() - 20 min » et « now() - 10 min » tombaient sur deux jours
+# UTC (2 lignes au lieu d'une, #9814). Hier reste dans la fenêtre de `days=1`.
+AT = "((date_trunc('day', now() AT TIME ZONE 'UTC') - interval '12 hours') AT TIME ZONE 'UTC')"
 
 
 def install_boundary(cls, *, logins=()):
@@ -95,7 +99,7 @@ class NotInstalledTest(PgTestCase):
         for ago in ("20 minutes", "10 minutes"):
             self.db.execute(
                 "INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)"
-                " VALUES (%s, 'intake', 'note', %s, now() - %s::interval)", (acme, ANNA, ago))
+                " VALUES (%s, 'intake', 'note', %s, " + AT + " - %s::interval)", (acme, ANNA, ago))
         self.assertFalse(storage.of(self.db).human_effort.installed())
         self.assertFalse(he.collect(self.db, host_enabled=True)["enabled"])
         self.assertEqual(he.purge(self.db), {"deleted": 0, "cutoff": None, "installed": False})
@@ -184,7 +188,7 @@ class HumanEffortBoundaryTest(PgTestCase):
         for ago in ("20 minutes", "10 minutes"):
             self.db.execute(
                 "INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)"
-                " VALUES (%s, 'intake', 'note', %s, now() - %s::interval)",
+                " VALUES (%s, 'intake', 'note', %s, " + AT + " - %s::interval)",
                 (self.acme, ANNA, ago))
         store = storage.of(self.rt).human_effort
         self.assertTrue(store.collection_enabled())
