@@ -13,6 +13,10 @@ It estimates **effort**, **delay** and **cost** at p50/p80 for one lot. It
 reads only: no write, no network, no clock (`generated_ts` is omitted, so the
 same corpus and target give the same bytes).
 
+Clearing an in-force estimate is not this command: `ameesh work plan <lot>
+--estimate-clear --source <source>` (#9899) is the write surface, gated on
+the exact source and journaled. `work estimate` stays read-only.
+
 ## Target
 
 The target is the lot's project (`app`, else `workstream`), type and **declared

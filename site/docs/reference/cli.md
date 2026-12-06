@@ -700,7 +700,11 @@ and `--cc` copies are skipped, a broadcast counts once. JSON schema
 **Estimated and actual duration** (L157, migration 0052). Every lot carries an
 estimated duration from its creation: minutes with its source and author
 (`--estimate`, `--estimate-source`; `work plan <id> --estimate` sets or
-revises it, keeping the history in `work_item_estimates`). It is **mandatory
+revises it, keeping the history in `work_item_estimates`). A client that wrote
+a provisional estimate can retire it with `work plan <id> --estimate-clear
+--source S` when its source matches exactly; a human estimate (empty author
+or `human:*`) and the engine's are never cleared, and the clear is journaled
+(`kind = 'clear'`, #9899). It is **mandatory
 when an agent of the registry creates the lot** (`work add`, `mail send
 --new-lot`): refused otherwise, nothing is created; a human gets a warning.
 ameesh measures the actual duration itself: start = first move to `build`

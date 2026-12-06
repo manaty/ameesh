@@ -2869,11 +2869,22 @@ class WorkItems(Domain):
         prévue) ; None si introuvable ou terminé."""
 
     @abc.abstractmethod
+    def clear_estimate(self, item_id: int, *, source: str, actor: str) -> dict:
+        """#9899 : efface l'estimation en vigueur d'un lot non terminé quand sa
+        source correspond exactement et que son auteur n'est pas humain (ni
+        vide) ; écrit la ligne d'historique `kind = 'clear'` avec l'ancienne
+        estimation. Rend un dict `status` : `cleared`, `missing`, `finished`,
+        `none`, `human`, `module` ou `source` ; seul `cleared` écrit."""
+
+    @abc.abstractmethod
     def estimates(self, item_id: int) -> list[dict]:
         """L157 : l'historique des estimations d'un lot (`minutes`, `source`,
         `estimated_by`, `kind`, `p80_minutes`, `metric`, `at_ts`), de la plus
         ancienne à la plus récente. #9775 : `kind` distingue l'estimation
-        humaine de celle du module, qui porte en plus son p80 et sa grandeur."""
+        humaine de celle du module, qui porte en plus son p80 et sa grandeur.
+        #9899 : une ligne `kind = 'clear'` a `minutes` NULL et garde
+        `previous_minutes`, `previous_source`, `previous_by`,
+        `previous_at_ts`."""
 
     @abc.abstractmethod
     def record_module_estimate(self, item_id: int, *, minutes: int, p80: int | None,

@@ -402,6 +402,8 @@ WITH bounds AS (
        WHERE e.work_item_id = w.id
          AND w.started_at IS NOT NULL
          AND e.at <= w.started_at
+         -- #9899 : une ligne d'effacement n'est pas une estimation
+         AND coalesce(e.kind, 'human') <> 'clear'
        ORDER BY e.at DESC, e.id DESC
        LIMIT 1
     ) e ON true

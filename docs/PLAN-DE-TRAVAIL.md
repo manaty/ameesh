@@ -318,7 +318,10 @@ reality. Migration 0044.
 * **Planned dates** of a task (`ameesh work plan <id> --debut J --fin J
   --livraison J --source S`) and of a card (`ameesh work plan <fiche> …`,
   which takes precedence over the canon dates above). Rescheduling is not
-  an activity of the task.
+  an activity of the task. The same command carries the duration estimate
+  (L157) and can retire an in-force client estimate without touching the
+  dates: `ameesh work plan <id> --estimate-clear --source S` (#9899), gated
+  on the exact source and journaled; a human estimate is never cleared.
 * **Dated commitments** (`ameesh plan add "…" --pour J --projet P --source
   S [--lot N] [--depend-de REF]`) and **decision milestones** (`--decision`);
   `plan accept | done | cancel`. A commitment attached to a task is met

@@ -18,6 +18,8 @@
   ameesh work project-github --app P [--repo R] [--dry-run] [--json]   (L126)
   ameesh work plan <id|fiche> [--start J] [--end J] [--delivery J] [--source S]  (L96)
                   [--estimate 90m] [--estimate-source S]                (L157, une tâche)
+  ameesh work plan <id> --estimate-clear --source S  (#9899 : effacer l'estimation
+                  en vigueur d'une source exacte, jamais une estimation humaine)
   ameesh work estimates [--app P] [--json]   (L157 : écarts réel/estimé, pour l'auditeur)
   ameesh work estimate <lot> [--assignee X] [--explain] [--json]   (#9773 :
                   effort, délai et coût en p50/p80 depuis le moteur #9771)
@@ -225,9 +227,14 @@ def add_parsers(work_sub, func) -> None:
                         help=argparse.SUPPRESS)
     p_plan.add_argument("--source", default=None,
                         help="where the date comes from (conversation, decision, message...); "
-                             "also that of the estimate, failing --estimate-source")
+                             "also that of the estimate, failing --estimate-source; for "
+                             "--estimate-clear, the exact estimate source to match")
     p_plan.add_argument("--estimate", default=None, metavar="DURATION",
                         help="estimated duration of a task: 90m, 2h, 1h30, 1,5h, 2d (L157)")
+    p_plan.add_argument("--estimate-clear", action="store_true",
+                        help="#9899: clear the estimate in force when its source is exactly "
+                             "the one given by --source; never a human estimate (empty author "
+                             "or human:*), never the module's; the clear is journaled")
     p_plan.add_argument("--estimate-source", default=None, metavar="SOURCE",
                         help="where the estimate comes from (design, history...)")
     p_plan.add_argument("--actor", default="")
@@ -469,16 +476,18 @@ def _pin(db, args: argparse.Namespace) -> int:
 
 def _plan(db, args: argparse.Namespace, cfg=None) -> int:
     """L96 : dates prévues d'une tâche ou d'une fiche WorkPackage ; L157 :
-    durée estimée d'une tâche (`--estimate`)."""
+    durée estimée d'une tâche (`--estimate`) ; #9899 : effacer l'estimation
+    en vigueur d'une tâche quand sa source correspond (`--estimate-clear`)."""
     from . import estimates, roadmap
 
     capacity_path = getattr(args, "capacity_plan", None)
     if getattr(args, "previous_plan", None) and not capacity_path:
         raise work.WorkError("--previous-plan requires --capacity-plan")
     if capacity_path:
-        if args.target is not None or any(
-                getattr(args, k, None) is not None for k in
-                ("debut", "fin", "livraison", "estimate", "source", "estimate_source")):
+        if (args.target is not None or getattr(args, "estimate_clear", False)
+                or any(getattr(args, k, None) is not None for k in
+                       ("debut", "fin", "livraison", "estimate", "source",
+                        "estimate_source"))):
             raise work.WorkError("--capacity-plan cannot edit dates or estimates")
         from . import canon, capacity_plan
         project = getattr(args, "project", None)
@@ -493,8 +502,10 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
         return 0
     project = getattr(args, "project", None)
     if project:
-        if args.target is not None or any(getattr(args, k, None) is not None for k in
-                ("debut", "fin", "livraison", "estimate", "source", "estimate_source")):
+        if (args.target is not None or getattr(args, "estimate_clear", False)
+                or any(getattr(args, k, None) is not None for k in
+                       ("debut", "fin", "livraison", "estimate", "source",
+                        "estimate_source"))):
             raise work.WorkError("--project is read-only; use work plan <id> to edit dates")
         from . import project_plan
         out = project_plan.report(db, project, executor=getattr(args, "executor", None))
@@ -535,6 +546,43 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
 
     kwargs = {k: v for k, v in (("start", args.debut), ("end", args.fin),
                                 ("delivery", args.livraison)) if v is not None}
+    if getattr(args, "estimate_clear", False):
+        text = str(args.target).strip().lstrip("#")
+        if not text.isdigit():
+            raise estimates.EstimateError(
+                "--estimate-clear applies to a task (its number), not to the package %s"
+                % args.target)
+        if args.estimate is not None:
+            raise estimates.EstimateError(
+                "choose --estimate <duration> or --estimate-clear, not both")
+        if kwargs:
+            raise estimates.EstimateError(
+                "--estimate-clear is a single gesture: it does not change planned dates")
+        if (args.source is not None and args.estimate_source is not None
+                and estimates.normalize_source(args.source)
+                != estimates.normalize_source(args.estimate_source)):
+            raise estimates.EstimateError(
+                "--source and --estimate-source disagree; give the exact estimate source once")
+        source = args.source if args.source is not None else args.estimate_source
+        cleared = estimates.clear_estimate(db, int(text), source=source,
+                                           actor=args.actor)
+        view = estimates.view(cleared["item"], estimates=cleared["estimates"])
+        clear = cleared["clear"]
+        out = {"target": int(text), "kind": "task", "plan": None,
+               "estimate": view, "estimate_clear": clear,
+               "estimates": cleared["estimates"]}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print("task #%s: no estimate in force; old estimate %s (source: %s, by %s) "
+                  "cleared by %s" % (
+                      text, estimates.label(clear.get("previous_minutes")),
+                      clear.get("previous_source") or "none",
+                      clear.get("previous_by") or "?",
+                      clear.get("estimated_by") or "?"))
+            print("history  : %s" % " → ".join(
+                estimates.history_label(row) for row in cleared["estimates"]))
+        return 0
     if args.estimate is not None:
         text = str(args.target).strip().lstrip("#")
         if not text.isdigit():
