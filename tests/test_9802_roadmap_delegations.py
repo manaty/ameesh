@@ -276,8 +276,9 @@ class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
         args = ["psql", "-X", "-w", TEST_DSN, "-q", "-v", "ON_ERROR_STOP=1"]
         for key, value in variables.items():
             args += ["-v", "%s=%s" % (key, value)]
+        # The admin bench password stays in the environment: a guest offload
+        # (prevalidation) carries it as PGPASSWORD, without ~/.pgpass (#9896).
         env = dict(os.environ, PGOPTIONS="-c search_path=" + cls.schema)
-        env.pop("PGPASSWORD", None)
         return subprocess.run(args + ["-f", os.path.join(REPO, "deploy", "sql", name)],
                               capture_output=True, text=True, timeout=120, env=env)
 
@@ -286,7 +287,6 @@ class DelegatedAgentSqlGuardTest(_ProjectFixture, PgTestCase):
         quoted = database.quote_ident(role)
         env = dict(os.environ)
         env.pop("PGOPTIONS", None)
-        env.pop("PGPASSWORD", None)
         subprocess.run(["psql", "-X", "-w", TEST_DSN, "-q", "-c",
                         f"DROP OWNED BY {quoted} CASCADE; DROP ROLE IF EXISTS {quoted};"],
                        capture_output=True, text=True, timeout=30, env=env)
