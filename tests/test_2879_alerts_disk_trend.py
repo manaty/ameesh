@@ -86,7 +86,9 @@ class DiskHistoryReadTest(PgTestCase):
                               "disk_free_bytes"})
             self.assertTrue(row["volumes"])
             for vol in row["volumes"]:
-                self.assertEqual(set(vol), {"path", "paths", "disk_free_bytes"})
+                self.assertEqual(set(vol),
+                                 {"path", "paths", "disk_free_bytes",
+                                  "disk_total_bytes"})
 
     def test_un_releve_sans_volumes_garde_son_repli(self):
         """Un relevé d'avant 0359 n'a pas de `volumes` : `disk_path` et

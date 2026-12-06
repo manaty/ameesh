@@ -3,7 +3,8 @@
 
 `C_next` proche de `W` connue, compactage supporté : compactage natif, puis
 renouvellement si la projection reste proche. `W` ou projection inconnue : aucune
-décision, inconnue nommée. Éteint : le mode legacy ne bouge pas.
+décision, inconnue nommée. Éteint : le mode legacy garde sa politique, avec la
+fenêtre du modèle principal effectif (CTX-03, #9920).
 Postgres réel ; faux harnais résident du banc.
 """
 from __future__ import annotations
@@ -96,13 +97,16 @@ class ConfigTest(unittest.TestCase):
 
 
 class MesureDeProfilTest(unittest.TestCase):
-    def test_fenetre_du_profil_jamais_celle_de_l_auxiliaire(self):
-        """R1 : `context_window` legacy vient du premier modèle de `modelUsage`."""
+    def test_fenetre_du_profil_et_de_la_decision_jamais_celle_de_l_auxiliaire(self):
+        """R1 : le driver ne donne que la fenêtre du principal ; la décision
+        legacy et le profil lisent donc la même preuve."""
         rp = resident_runner.ResidentProcess(mock.Mock(), key=("k",), life_id="l", stderr=None)
         rp.record_turn(types.SimpleNamespace(
-            usage={"context_tokens": 10, "context_window": 200_000},
+            usage={"context_tokens": 180_000, "context_window": 1_000_000},
             profile={"window_tokens": 1_000_000}))
-        self.assertEqual((rp.context_window, rp.profile_window), (200_000, 1_000_000))
+        self.assertEqual((rp.context_window, rp.profile_window),
+                         (1_000_000, 1_000_000))
+        self.assertEqual(rp.maintenance_due(), "")   # 180 k < 50 % de 1 M
         rp.record_turn(types.SimpleNamespace(usage={}, profile={"window_tokens": None}))
         self.assertIsNone(rp.profile_window)
 
@@ -286,6 +290,17 @@ class EntretienTest(l81.ResidentBench):
             _runner, worker = self._worker(resident_reread_max="0")
             self.assertTrue(self._turn(worker, "premier"))
             self.assertEqual(worker.resident.profile_window, 1_000_000)
+            self.assertEqual(worker._resident_maintenance(), "")
+
+    def test_auxiliaire_en_premier_ne_compacte_pas_le_legacy(self):
+        """R1 : la décision legacy lit la fenêtre du principal, pas l'auxiliaire."""
+        usage = {"aux-haiku": {"contextWindow": 200_000},
+                 "fake-model": {"contextWindow": 1_000_000}}
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_CONTEXT": "180000",
+                                          "FAKE_CLAUDE_MODEL_USAGE": json.dumps(usage)}):
+            _runner, worker = self._worker(resident_reread_max="0")
+            self.assertTrue(self._turn(worker, "premier"))
+            self.assertEqual(worker.resident.context_window, 1_000_000)
             self.assertEqual(worker._resident_maintenance(), "")
 
     def test_plafond_dur_passe_avant(self):

@@ -6678,7 +6678,8 @@ class HostResources(Domain):
         first (`id`, `sampled_ts`, `volumes`, `disk_path`, `disk_free_bytes`
         only) — the disk trend does not pay for the ~50 columns of `since`,
         nor for every reading of a dense history. Each `volumes` entry is
-        reduced to its trend fields (`path`, `paths`, `disk_free_bytes`)."""
+        reduced to its trend fields (`path`, `paths`, `disk_free_bytes`,
+        `disk_total_bytes`, #9914)."""
 
     @abc.abstractmethod
     def record_harness_version(self, host: str, harness: str, *, path: str | None,

@@ -301,6 +301,12 @@ policy:
     min_disk_free: 2GiB
     min_btrfs_unallocated: 10GiB         # #246 : btrfs seulement
     min_btrfs_metadata_headroom: 1GiB
+    # #9914 : alerte disque précoce (défauts 85 % / 15 GiB) ; sur un nœud à
+    # images, déclarer le GC du runtime — les deux clés ensemble, cible <
+    # seuil haut — et/ou couper la projection :
+    # image_gc_high: 85%
+    # image_gc_target: 80%
+    # warn_disk_trend: false
   workspaces:                    # L101 : espace de travail et ménage
     dirs: {deepseek7: ~/wt/deepseek7-lot12}   # dossier par agent (L35), prioritaire
     roots: {acme-web: ~/acme/acme-web, nexlink: "~/dev/nexlink-{agent}"}   # par projet (L31)
