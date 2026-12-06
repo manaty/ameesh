@@ -3,12 +3,13 @@
 
 Témoin du lot : trois regels successifs avec les mêmes relecteurs donnent
 trois réveils par relecteur (un par tête gelée), pas six à neuf. La demande de
-désignation du siège est le réveil ; l'annonce de gel que l'auteur envoie
-devant elle devient passive (lue au tour suivant) et ne double plus ce réveil.
-Une demande déjà livrée n'est plus un réveil en attente (B #231383) : la
-réponse de l'auteur réveille, et une question qui n'annonce pas le gel aussi.
-La livraison ne peut pas se glisser entre la lecture et le dépôt (B #231419) :
-le dépôt relit sous le verrou du destinataire.
+désignation du siège est le réveil ; l'annonce que l'auteur envoie devant elle
+devient passive (lue au tour suivant) et ne double plus ce réveil. #9887 : le
+siège reste dû même quand la demande est livrée ou réservée, donc l'avis de
+l'auteur qui annonce la même tête reste passif (B #231383 ne garde actives que
+les questions et le dialogue après verdict). Le dépôt relit sous le verrou du
+destinataire : un verdict ou un nouveau gel gagné entre la lecture et le dépôt
+garde le réveil (B #231419).
 
 La porte ne change pas (#2442) : la demande exacte reste déposée sur la tête
 gelée et le verdict reste dû.
@@ -246,12 +247,12 @@ class OneWakePerRegelTest(_ActivationFixture, PgTestCase):
                   kind="notify", work_item_id=str(self.lot))
         self.assertEqual(len(self._wakes("r1")), before + 1)
 
-    def test_a_reserved_request_still_counts_as_waiting(self):
-        # B #231450 (auditeur) : le runner a réservé la demande pour un tour
+    def test_a_reserved_request_is_already_a_pending_seat(self):
+        # #9887 : le runner a réservé la demande pour un tour
         # (`meta.consigne`, sous FOR UPDATE du registre) mais ne l'a pas encore
-        # livrée : le tour déjà réservé ne contient pas l'avis déposé
-        # maintenant. L'avis reste actif ; une réservation relâchée redevient
-        # « en attente » et l'avis passif redevient permis.
+        # livrée. Le siège est déjà dû : l'avis de l'auteur n'annonce que la
+        # même tête et reste passif, réservé ou non. Avant #9887 il attendait
+        # la livraison (B #231450) ; la livraison n'est plus la frontière.
         self.freeze()
         request_id = self.db.query(
             "SELECT id FROM agent_mailbox"
@@ -262,11 +263,11 @@ class OneWakePerRegelTest(_ActivationFixture, PgTestCase):
         mailbox.reserve("r1", None, None, "token", ids=[request_id],
                         porteur="test", ttl_seconds=60)
         self._author_note("r1")
-        self.assertEqual(mail.passive_reason(self._notifies("r1")[0]), "")
+        self.assertEqual(mail.passive_reason(self._notifies("r1")[0]), "info")
         mailbox.release("r1", "token", [request_id])
         self._author_note("r1")
         self.assertEqual(len(self._notifies("r1")), 2)
-        self.assertTrue(mail.passive_reason(self._notifies("r1")[1]))
+        self.assertEqual(mail.passive_reason(self._notifies("r1")[1]), "info")
 
     def test_a_question_citing_gel_and_head_always_wakes(self):
         # B1 #45616 (ameesh-cx2) : citer « gel » et les 12 caractères de la
@@ -281,37 +282,36 @@ class OneWakePerRegelTest(_ActivationFixture, PgTestCase):
         self.assertEqual(len(self._wakes("r1")), before + 1)
         self.assertEqual(mail.passive_reason(self._notifies("r1")[-1]), "")
 
-    def test_delivery_between_the_read_and_the_deposit_keeps_the_wake(self):
-        # B #231419 : la livraison gagne entre la lecture de la demande et le
-        # dépôt. Le dépôt relit sous le verrou du destinataire : l'avis reste
-        # actif, le relecteur ne termine pas son tour sans le voir.
+    def test_a_verdict_between_the_read_and_the_deposit_keeps_the_wake(self):
+        # B #231419/#9887 : le dépôt relit le siège sous le verrou du
+        # destinataire. Un verdict rendu entre la lecture de l'appelant et le
+        # dépôt ferme le siège : l'avis devient le dialogue avec l'auteur et
+        # reste actif.
         self.freeze()
         real = _pg.Mailbox.review_notice_head
         calls = []
 
-        def deliver_between(box, sender, recipient, lot):
+        def verdict_between(box, sender, recipient, lot):
             head = real(box, sender, recipient, lot)
             calls.append(head)
             if len(calls) == 1:
-                box.db.execute(
-                    "UPDATE agent_mailbox SET delivered_at = now()"
-                    " WHERE work_item_id = %s AND kind = 'request'",
-                    (str(self.lot),))
+                self._verdict("r1", "claude", self.frozen)
             return head
 
         with mock.patch.object(_pg.Mailbox, "review_notice_head",
-                               deliver_between):
+                               verdict_between):
             mail.send(self.db, "author", "r1",
-                      "#%d : nouveau gel %s" % (self.lot, self.frozen),
+                      "#%d nouvelle tête %s, corrigé"
+                      % (self.lot, self.frozen),
                       kind="notify", work_item_id=str(self.lot))
         self.assertEqual(len(calls), 2, calls)
         self.assertEqual(mail.passive_reason(self._notifies("r1")[0]), "")
 
     def test_the_deposit_waits_for_a_delivery_in_flight(self):
         # B #231419 : une livraison en cours tient le verrou exclusif du
-        # destinataire ; le dépôt attend son COMMIT, relit la demande livrée
-        # et reste actif. Sans ce verrou, le dépôt aurait lu « non livrée »
-        # et rendu passif un message que le relecteur ne verrait pas.
+        # destinataire ; le dépôt attend son COMMIT. Depuis #9887 la livraison
+        # ne change plus la passivité (le siège reste dû), mais le verrou garde
+        # l'ordre des dépôts et la relecture du siège au même point.
         self.freeze()
         other = self.connect()
         self.addCleanup(other.close)
@@ -368,7 +368,7 @@ class OneWakePerRegelTest(_ActivationFixture, PgTestCase):
             deliver_thread.join(30)
         self.assertEqual(errors, [])
         self.assertTrue(committed.is_set())
-        self.assertEqual(mail.passive_reason(self._notifies("r1")[0]), "")
+        self.assertEqual(mail.passive_reason(self._notifies("r1")[0]), "info")
 
 
 class ContinuedSeatsCorrectorTest(unittest.TestCase):

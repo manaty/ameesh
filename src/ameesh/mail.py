@@ -198,47 +198,56 @@ def _avatar_correspondence(db, *agents) -> bool:
 
 
 #: #8118 : une annonce de gel ouvre sur le gel (français et anglais), après un
-#: éventuel rappel de lot (« #8118 : … »). Une phrase qui cite « gel » au fil
-#: d'une question n'annonce rien (B1 #45616).
+#: éventuel rappel de lot (« #8118 : … »). Conservée pour les avis dont la
+#: tête n'est pas sur la première ligne : #9887 ne rétrécit pas la règle.
 _FREEZE_ANNOUNCEMENT = re.compile(
     r"^\s*(?:#\d+\s*[:\-—]\s*)?(?:nouveau\s+|new\s+)?(?:gel|freeze|frozen)\b",
     re.IGNORECASE)
 
 
-def _announces_freeze(body: str, head: str) -> bool:
-    """#8118 : le message est-il l'annonce du gel de cette tête ?
+#: #9887 : l'avis d'un auteur annonce une tête quand il la cite dans sa
+#: **première ligne** — c'est l'objet du message — et ne pose pas de question.
+#: Le libellé est libre (« nouvelle tête <sha> », « re-frozen at <sha> »,
+#: « corrigé sur <sha> »…), contrairement à l'annonce de gel de #8118 qui
+#: ouvrait sur « gel » : les auteurs annoncent la tête autrement.
+def _announces_head(body: str, head: str) -> bool:
+    """#9887 : le message n'annonce-t-il que cette tête gelée ?
 
-    B1 #45616 (ameesh-cx2) : une question qui cite le gel et le SHA n'est pas
-    une annonce. Seul un message qui **ouvre** sur l'annonce (« gel <sha> »,
-    « #8118 : nouveau gel <sha> ») et qui ne pose pas de question est reconnu ;
-    toute autre formulation réveille. Le silence ne se devine pas (#231383).
+    La tête est reconnue par ses 12 premiers caractères dans la **première
+    ligne** du corps : un avis qui la cite au fil d'un long texte ne l'annonce
+    pas. L'annonce de gel de #8118 (« nouveau gel <sha> ») reste reconnue
+    quand le SHA est ailleurs dans le corps. Une question (« ? ») n'annonce
+    jamais : elle attend une réponse et réveille (#231383, B1 #45616). Le
+    silence ne se devine pas.
     """
     text = str(body or "")
     sha = str(head or "").strip().lower()
-    if "?" in text:
+    if len(sha) < 12 or "?" in text:
         return False
-    if len(sha) < 12 or sha[:12] not in text.lower():
-        return False
-    return bool(_FREEZE_ANNOUNCEMENT.match(text))
+    if _FREEZE_ANNOUNCEMENT.match(text) and sha[:12] in text.lower():
+        return True
+    opening = next((line for line in text.splitlines() if line.strip()), "")
+    return sha[:12] in opening.lower()
 
 
 def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
                         payload: dict | None, work_item_id: str | None,
                         body: str) -> str:
-    """#8118 : tête gelée qu'une annonce de `sender` double sans la réveiller.
+    """#8118/#9887 : tête gelée qu'une annonce de `sender` double sans réveiller.
 
-    Rend le SHA de la dernière tête gelée quand `body` annonce son gel, que
+    Rend le SHA de la dernière tête gelée quand `body` annonce cette tête, que
     `sender` est l'auteur du contenu gelé, que `recipient` est un relecteur
-    désigné au verdict encore dû sur cette tête, que le lot est en `qa` et
-    qu'une demande de relecture de cette tête lui a été déposée sans être
-    encore livrée. Rend "" sinon : l'avis reste actif.
+    désigné au verdict encore dû sur cette tête et que le lot est en `qa`.
+    La demande de relecture peut être livrée ou réservée : le siège reste dû
+    tant qu'aucun verdict n'a été rendu sur cette tête (#9887). Rend "" sinon :
+    l'avis reste actif.
 
-    La livraison de la demande peut gagner entre cette lecture et le dépôt :
-    le dépôt (`send_passive_notice`) relit sous le verrou du destinataire et
-    ne rend l'avis passif que si la demande attend encore livraison
-    (B #231419). Un humain, le système, un urgent, une réponse, une consigne
-    d'un autre agent et tout avis après un verdict rendu réveillent toujours ;
-    une erreur de lecture laisse le message actif, jamais perdu.
+    Le dépôt (`send_passive_notice`) relit sous le verrou du destinataire : un
+    verdict ou un nouveau gel qui gagne entre cette lecture et le dépôt garde
+    le réveil (B #231419, #9887). Un humain, le système, un urgent, une
+    réponse, une consigne d'un autre agent et tout avis après un verdict rendu
+    réveillent toujours ; une erreur de lecture laisse le message actif,
+    jamais perdu.
     """
     if kind != "notify":
         return ""
@@ -255,7 +264,7 @@ def _review_notice_head(db: Db, sender: str, recipient: str, kind: str,
         # la sert pas rend "", et l'avis reste actif.
         head = storage.of(db).mailbox.review_notice_head(
             sender, recipient, int(work_item_id))
-        return head if _announces_freeze(body, head) else ""
+        return head if _announces_head(body, head) else ""
     except Exception:  # noqa: BLE001 - un avis reste actif plutôt que perdu
         return ""
 
@@ -390,9 +399,10 @@ def send(
             raise ValueError("payload.idempotency_key does not match the key")
         payload["idempotency_key"] = idempotency_key
     fil.ensure_readable(body, allow_structured)
-    # #8118 : une annonce de gel ne double pas le réveil de la demande de
-    # relecture. Une réponse (`in_reply_to`) reste toujours active : c'est le
-    # dialogue, jamais l'annonce que la désignation porte déjà.
+    # #8118/#9887 : un avis de l'auteur qui n'annonce que la tête déjà
+    # désignée ne double pas le réveil du siège (livré ou réservé). Une réponse
+    # (`in_reply_to`) reste toujours active : c'est le dialogue, jamais
+    # l'annonce que la désignation porte déjà.
     passive_head = ""
     if in_reply_to is None:
         passive_head = _review_notice_head(db, sender, recipient, kind,
@@ -403,9 +413,10 @@ def send(
                 signature_key=signature_key, signed_payload=signed_payload,
                 nonce=nonce, created_us=created_us, expires_us=expires_us)
     if in_reply_to is None and passive_head:
-        # Le dépôt relit la demande sous le verrou du destinataire : la
-        # livraison ne peut pas se glisser entre la lecture et le dépôt
-        # (B #231419). Un stockage qui ne sert pas ce couplage dépose actif.
+        # Le dépôt relit le siège sous le verrou du destinataire : un verdict
+        # ou un nouveau gel gagné entre la lecture et le dépôt garde le réveil
+        # (B #231419, #9887). Un stockage qui ne sert pas ce couplage dépose
+        # actif.
         row = mailbox.send_passive_notice(sender, recipient, body,
                                           passive_head=passive_head, **args)
     elif in_reply_to is None:
