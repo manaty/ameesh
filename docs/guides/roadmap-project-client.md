@@ -38,7 +38,7 @@
     "data":{"target_kind":"lot","target_id":123,"relation":"contribution","milestone":"field-trial"}}
    ```
 
-   A Project card may name a bound agent in `delegates.dates`. That agent records `milestone`, `accept-target` or `revise-forecast` with a top-level `approval` instead of an owner signature:
+   A Project card may name a bound agent in `delegates.dates`. That agent records `milestone`, `accept-target` or `revise-forecast` with a top-level `approval` instead of an owner signature, and may `designate` the next or delivery milestone to a milestone it created itself (never to null, #9896):
 
    ```json
    {"schema":"ameesh-project-decision/1","operation":"accept-target","decision_id":"accept-124",
@@ -47,7 +47,7 @@
     "approval":{"human":"human:alice","at":"2026-12-04T18:30:00Z","ref":"ima:approval:7"}}
    ```
 
-   The approval names the responsible human (Alice), the approval instant and the client's external reference. `ameesh portfolio apply` resolves the agent's active L41 session binding from the process ancestry; the event records `binding_id` and `delegated: true`. The client keeps the external approval; ameesh checks its shape and that the card delegates that date to the agent, not the external approval itself. The SQL guard additionally requires the writer to be that agent's enrolled limited login on its registered host, with a binding on that host.
+   The approval names the responsible human (Alice), the approval instant and the client's external reference. `ameesh portfolio apply` resolves the agent's active L41 session binding from the process ancestry; the event records `binding_id` and `delegated: true`. The client keeps the external approval; ameesh checks its shape and that the card delegates that date to the agent, not the external approval itself. The SQL guard additionally requires the writer to be that agent's enrolled limited login on its registered host, with a binding on that host. A delegated `designate` names only a milestone the same agent created; the responsible human keeps the other designations and any clearing.
 
 5. Build a portfolio screen from an explicit selection, open its detail by stable ID, and follow each lot back to affected projects.
 

@@ -21,6 +21,12 @@
 --   sert au RETURNING. Depuis 0584, created_at est fixé par le serveur à
 --   statement_timestamp(), même pour une date passée ou NULL ; une date
 --   future reste refusée par la garde ameesh_events_dated.
+--   #9896 : l'écriture d'une décision de projet déléguée (#9802) ajoute
+--   l'INSERT borné sur roadmap_project_events (les colonnes de
+--   `lifecycle_store.append`) et UPDATE(id) sur roadmap_projects, qui ne sert
+--   qu'au verrou de ligne (`FOR UPDATE`) de la garde d'événement : aucun DML
+--   réel n'est admis sur les définitions (zz_ameesh_limited_login, 0648), et
+--   la garde 0642/0648 recalcule délégation, approbation et liaison L41.
 -- Aucune table de secrets, de clés privées, d'approbation ou de comptes.
 CREATE TEMP TABLE IF NOT EXISTS bureau_spec(rel text, priv text, cols text[], opt_cols text[]);
 DELETE FROM pg_temp.bureau_spec;
@@ -82,10 +88,20 @@ INSERT INTO pg_temp.bureau_spec(rel, priv, cols) VALUES
   -- #9768 : propositions de liens de projet. La garde d'insertion (0637) est
   -- invoker : elle lit la définition du projet et la délégation, puis borne
   -- l'acteur à l'agent inscrit et la liaison L41 active. La connexion limitée
-  -- n'a que SELECT sur roadmap_projects (aucun verrou de ligne, la
-  -- sérialisation passe par un verrou consultatif) et l'ajout au journal ;
+  -- n'a que SELECT sur roadmap_projects pour les liens (la sérialisation
+  -- passe par un verrou consultatif) et l'ajout au journal ;
   -- `zz_ameesh_limited_login` (0637) y rejoue la garde de connexion limitée.
+  -- #9896 : décision de projet déléguée (#9802). La lecture du journal sert au
+  -- rejeu et au calcul de version ; l'INSERT est borné aux colonnes de
+  -- `lifecycle_store.append` ; la garde d'événement (0642/0648) exige l'agent
+  -- inscrit, sa délégation `delegates.dates`, l'approbation et la liaison L41.
+  -- UPDATE(id) ne sert qu'au `FOR UPDATE` de cette garde (un verrou de ligne
+  -- exige un droit UPDATE) ; `zz_ameesh_limited_login` (0648) refuse tout DML
+  -- réel sur les définitions.
   ('roadmap_projects','SELECT',NULL),
+  ('roadmap_projects','UPDATE',ARRAY['id']),
+  ('roadmap_project_events','SELECT',NULL),
+  ('roadmap_project_events','INSERT',ARRAY['project_id','version','decision_id','decision','before_value','after_value','binding_id']),
   ('roadmap_project_link_events','SELECT',NULL),
   ('roadmap_project_link_events','INSERT',NULL),
   ('work_item_events','SELECT',NULL),

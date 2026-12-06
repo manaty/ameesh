@@ -17,7 +17,7 @@
     "signed_decision": {"type": "integer", "minimum": 1, "description": "Owner-signed ameesh decide decision approving a verify or a delegated accept-target/revise-forecast (#9747)."},
     "approval": {
       "type": "object",
-      "description": "The client's approval reference for a bound agent date delegate (#9802). The card's delegates.dates is the authority; ameesh checks the shape, not the external approval.",
+      "description": "The client's approval reference for a bound agent date delegate (#9802, #9896). The card's delegates.dates is the authority; ameesh checks the shape, not the external approval.",
       "required": ["human", "at", "ref"],
       "additionalProperties": false,
       "properties": {
@@ -33,7 +33,7 @@
   }, {
     "if": {"required": ["approval"]},
     "then": {
-      "properties": {"operation": {"enum": ["milestone", "accept-target", "revise-forecast"]}},
+      "properties": {"operation": {"enum": ["milestone", "designate", "accept-target", "revise-forecast"]}},
       "not": {"required": ["signed_decision"]}
     }
   }, {
