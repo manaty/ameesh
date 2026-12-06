@@ -30,8 +30,10 @@
 --     écriture pour un autre agent ou un autre hôte, la prise d'une autre
 --     session, toute écriture du registre (son droit UPDATE ne sert qu'au
 --     verrou de ligne), tout événement hors trigger sauf la trace staging.catchup du bureau ;
---     la garde 0637 (`ameesh_roadmap_link_limited_guard`) borne de même les
---     propositions de liens à l'agent inscrit et à `verification='proposed'` ;
+--     la garde 0637/0649 (`ameesh_roadmap_link_limited_guard`) borne de même
+--     les liens à l'agent inscrit : `verification='proposed'` pour
+--     attacher/détacher, ou `verified` pour une vérification déléguée
+--     (`delegated=true` avec approbation, #9898) ;
 --   - aucun DDL (ni CREATE sur le schéma, ni propriété), aucun SECURITY
 --     DEFINER exécutable, aucune table de secrets, de clés ni d'approbation.
 -- Limite dite : la lecture du courrier n'est pas bornée au destinataire
