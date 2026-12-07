@@ -237,6 +237,27 @@ class NativeTest(PgTestCase):
                         "WHERE name='burst-probe'")
         self.assertEqual(self.receipt()['verdict'], 'ko')
 
+    def test_turn_done_before_registry_settles_is_pending_not_ko(self):
+        # #9986 (AG2, 07/12 18:54Z): turn_resources done at 18:54:17, the
+        # registry back to idle only at 18:54:19; the receipt read between.
+        self.start()
+        self.delivered(ack=True)
+        self.db.execute("UPDATE agent_registry SET status='running',last_error=NULL "
+                        "WHERE name='burst-probe'")
+        self.end()
+        proof = self.receipt()
+        self.assertTrue(proof['turn_ended'])
+        self.assertEqual(proof['verdict'], 'pending')
+        launch = self.endpoint.store.load(NONCE)
+        self.assertEqual(cmd.receipt(json.dumps(proof).encode(), launch), 'pending')
+        self.assertEqual(self.endpoint.execute('mail', []), (75, None))
+        self.db.execute("UPDATE agent_registry SET status='idle' WHERE name='burst-probe'")
+        self.assertEqual(self.receipt()['verdict'], 'ok')
+        # Settling never hides a real failure: an error is ko at once.
+        self.db.execute("UPDATE agent_registry SET status='running',last_error='auth failure' "
+                        "WHERE name='burst-probe'")
+        self.assertEqual(self.receipt()['verdict'], 'ko')
+
     def test_readmission_and_new_epoch_invalidate_old_proof(self):
         self.start()
         self.delivered(done=True, ack=True)

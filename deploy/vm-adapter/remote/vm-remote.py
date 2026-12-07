@@ -232,7 +232,12 @@ class Native:
                 return result
             result['acknowledged'] = proof['acknowledged'] is True
             result['turn_ended'] = row['status'] == 'done' and row['ended_at'] is not None
-            if result['turn_ended']:
+            # #9986: the runner closes turn_resources before it settles the
+            # registry (cost, context, then idle: ~3 s on AG2 at 18:54Z).
+            # Not settled is not a failure: the verdict stays pending, bounded
+            # by the worker's health_deadline_s; an error or block stays ko.
+            settling = row['agent_status'] == 'running' and not row['last_error']
+            if result['turn_ended'] and not settling:
                 result['verdict'] = ('ok' if result['acknowledged'] and row['agent_status'] == 'idle'
                                      and not row['last_error'] else 'ko')
             return result
