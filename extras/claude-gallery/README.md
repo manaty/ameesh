@@ -49,11 +49,11 @@ existing Ameesh decision/signature flow. Roadmap counts distinguish
 closed work from observed milestones. The dashboard displays recorded workflow stages and CI results for the current
 recorded branch head. A passing run or a merge does not attest a deployment.
 
-## Reuse on IMA
+## Reuse on another instance
 
-The UI and data adapter are independent. Use the **same mod** with the IMA
+The UI and data adapter are independent. Use the **same mod** with the other
 instance's installed `ameesh` command on `PATH` and its usual configuration.
-Run the CLI on IMA first to check the identity and connection. The project
+Run the CLI on that instance first to check the identity and connection. The project
 filter comes from the snapshot, so the mod does not contain any project names,
 hostnames or credentials. Keep each deployment's usual CLI configuration and
 session binding.
