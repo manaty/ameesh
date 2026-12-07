@@ -33,10 +33,8 @@ def control(**extra):
     return row
 
 
-def alert_types(*, current=None, ctl=None, proof="burst idle-drained: stop done"):
-    """The alert types of one pass over a mock store."""
-    current = reading() if current is None else current
-    ctl = control() if ctl is None else ctl
+def mock_store(current, ctl):
+    """A store whose only host has a stale Docker inventory."""
     store = mock.MagicMock()
     store.hosts.current.return_value = [current]
     store.hosts.disk_history.return_value = []
@@ -50,12 +48,48 @@ def alert_types(*, current=None, ctl=None, proof="burst idle-drained: stop done"
     store.housekeeping.worktrees.return_value = []
     store.housekeeping.latest_by_path.return_value = []
     store.host_lifecycle.listing.return_value = [ctl] if ctl else []
+    store.host_lifecycle.get.return_value = ctl
+    return store
+
+
+def alert_types(*, current=None, ctl=None, proof="burst idle-drained: stop done"):
+    """The alert types of one pass over a mock store."""
+    current = reading() if current is None else current
+    ctl = control() if ctl is None else ctl
+    store = mock_store(current, ctl)
     with mock.patch.object(storage, "of", return_value=store), \
             mock.patch("ameesh.canon.load_configured", return_value=[]), \
             mock.patch("ameesh.host_release.staging_off_reason",
                        return_value=proof), \
             mock.patch.object(exploitation.time, "time", return_value=NOW):
         return [a["type"] for a in exploitation._host_alerts(None, None, now=NOW)]
+
+
+class ProofWiringTest(unittest.TestCase):
+    """#9984 : les alertes lisent la vraie preuve `staging_off_reason`."""
+
+    def alerts(self, *, status):
+        from types import SimpleNamespace as NS
+        card = NS(title=HOST, fiche=NS(data={"capacity": "burst"}, policy=NS()))
+        canon = NS(id="c", hosts=[card],
+                   host=lambda name: card if name == HOST else None)
+        store = mock_store(reading(), control())
+        queue = mock.Mock()
+        queue.status.return_value = status
+        with mock.patch.object(storage, "of", return_value=store), \
+                mock.patch("ameesh.canon.load_configured", return_value=[canon]), \
+                mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
+                           return_value=queue), \
+                mock.patch.object(exploitation.time, "time", return_value=NOW):
+            return [a["type"] for a in exploitation._host_alerts(None, None, now=NOW)]
+
+    def test_a_settled_request_is_the_proof(self):
+        self.assertEqual(self.alerts(status="done"), [])
+
+    def test_a_pending_request_is_doubt(self):
+        types = self.alerts(status="pending")
+        for kind in ("host_disk_soon_full", "docker_storage_unavailable"):
+            self.assertIn(kind, types)
 
 
 class BurstStoppedTest(unittest.TestCase):
