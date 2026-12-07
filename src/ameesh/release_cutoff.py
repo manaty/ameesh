@@ -294,6 +294,8 @@ def cutoff_slot(rules, now: float) -> tuple[float, str]:
 
 #: #9861: first-parent commits read back to find the newest packet merge
 PACKET_SCAN = 200
+#: #9969: the subject of the commit `train_git.compose` lands on the target
+TRAIN_SUBJECT = "Integration train"
 
 
 def packet_trigger(rules) -> bool:
@@ -307,18 +309,31 @@ def last_packet_merge(repo: str, ref: str, patterns=()) -> dict | None:
     `at` is the merge commit's committer time: GitHub writes the merge instant
     there. A release landing or a direct incident commit after it is not a
     packet and does not move the slot. `patterns`: the release model's own
-    packet merge subjects (group 1: the PR number), besides GitHub's.
+    packet merge subjects (group 1: the PR number), besides GitHub's. #9969:
+    a train commit (`TRAIN_SUBJECT`, promoted as is by `train_git`) is the
+    packet merge of a project whose packets land as trains: no PR, `pr` None.
     """
     listing = _out(repo, "log", "--first-parent", "-n", str(PACKET_SCAN),
                    "--format=%H %ct %s", ref)
     for line in listing.splitlines():
         sha, _, rest = line.partition(" ")
         stamp, _, subject = rest.partition(" ")
+        if not stamp.isdigit():
+            continue
+        if subject.strip() == TRAIN_SUBJECT:
+            return {"sha": sha, "at": float(stamp), "pr": None}
         for pattern in (_PACKAGE_MERGE, *patterns):
             match = pattern.match(subject)
-            if match and stamp.isdigit():
+            if match:
                 return {"sha": sha, "at": float(stamp), "pr": int(match.group(1))}
     return None
+
+
+def packet_label(merge: dict) -> str:
+    """#9969: the slot label of a packet merge: its PR, or the train commit."""
+    if merge.get("pr") is None:
+        return "train %s" % merge["sha"][:9]
+    return "paquet #%d" % merge["pr"]
 
 
 def _merge_patterns(project: "ProjectRelease") -> tuple:
@@ -341,7 +356,7 @@ def release_slot(project: "ProjectRelease", rules, now: float, *,
     merge = last_packet_merge(project.repo, ref, _merge_patterns(project))
     if merge is None:
         return 0.0, ""
-    return merge["at"], "paquet #%d" % merge["pr"]
+    return merge["at"], packet_label(merge)
 
 
 def release_in_progress(cfg) -> bool:
@@ -1479,7 +1494,7 @@ def lots_between(repo: str, since: str, target: str, *, db=None,
                "%s..%s" % (since, target))
     for record in log.split("\x1e"):
         subject, _sep, body = record.strip("\n").partition("\x1f")
-        if subject.strip() == "Integration train":
+        if subject.strip() == TRAIN_SUBJECT:
             lots.update(int(n) for n in _TRAILER.findall(body))
     return sorted(lots)
 
@@ -4151,7 +4166,7 @@ def _packet_gate(cfg, db, project: ProjectRelease, rules, *, now: float, force: 
     if merge is None:
         return {"result": "not-due", "trigger": "packet-merge",
                 "reason": "no packet merge on %s" % project.target}
-    at, label = merge["at"], "paquet #%d" % merge["pr"]
+    at, label = merge["at"], packet_label(merge)
     base = {"trigger": "packet-merge", "cutoff_at": at, "label": label,
             "packet_merge": merge["sha"]}
     slot = {"at": at, "label": label, "merge": merge["sha"],
