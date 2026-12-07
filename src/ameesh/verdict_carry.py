@@ -172,7 +172,9 @@ MAX_REFROZEN = 50
 #: ne pas refaire une récupération et deux fusions d'essai à chaque passage
 #: tant que rien n'a bougé. Une empreinte ne dit pas qu'un refus est définitif
 #: (un verdict ou un objet peuvent être momentanément illisibles) : l'essai est
-#: refait après `REFREEZE_RETRY_S`, et jamais après une erreur ou un bail pris.
+#: refait après `REFREEZE_RETRY_S`. #9949 : un refus mécanique de la porte est
+#: mémorisé comme un `not-applicable` ; seules une erreur de lecture ou un bail
+#: pris se retentent au passage suivant.
 _refreeze_seen: dict[int, tuple] = {}
 REFREEZE_RETRY_S = 1800.0
 
@@ -1150,18 +1152,29 @@ def _name_status(repo: str, old: str, new: str) -> dict | None:
     return dict(zip(fields[1::2], fields[0::2]))
 
 
-def _unproven_commits(db, repo: str, frozen: str, published: str) -> list:
+def _unproven_commits(db, repo: str, frozen: str, published: str,
+                      reviewers=()) -> tuple[list, list]:
     """#9943 : les commits de contenu `frozen..published` sans reçu de provenance.
 
     Un regel les fait entrer dans la plage gelée ; la porte sensible refuse
     alors la tête (« author provenance unknown »), le lot retombe en `qa` et
     la validation est perdue. Le regel ne se pose donc que sur des commits
     poussés avec leur preuve, comme un vrai push d'agent. Une lecture en échec
-    ne prouve rien : le commit est dit sans reçu, le regel attend."""
+    ne prouve rien : le commit est dit sans reçu, le regel attend.
+
+    #9949 : rend aussi les commits dont le reçu nomme un **relecteur désigné**
+    du lot (`reviewers`). La porte promeut un tel commit en auteur de la tête
+    (#2924/#3805) ; le verdict du relecteur n'est alors plus indépendant et le
+    lot retombe en `qa`. Le regel s'abstient, comme pour un commit sans reçu :
+    aucune validation acquise n'est échangée contre une relecture.
+
+    Rend `(sans_reçu, écrits_par_un_relecteur)`, listes de SHA."""
     from . import review_provenance
     shas = plan_git._out(repo, "rev-list", "--no-merges",
                          "%s..%s" % (frozen, published)) or ""
-    missing = []
+    wanted = {str(name or "").strip().lower() for name in reviewers or ()}
+    wanted.discard("")
+    missing, by_reviewer = [], []
     for sha in shas.splitlines():
         sha = sha.strip()
         if not sha:
@@ -1172,7 +1185,9 @@ def _unproven_commits(db, repo: str, frozen: str, published: str) -> list:
             receipt = None
         if not receipt:
             missing.append(sha)
-    return missing
+        elif str(receipt.get("actor") or "").strip().lower() in wanted:
+            by_reviewer.append(sha)
+    return missing, by_reviewer
 
 
 def _tests_only_delta(repo: str, frozen: str, published: str) -> tuple:
@@ -2120,7 +2135,8 @@ def auto_refreeze(cfg, db, lot: int, *, repo: str | None = None, clone=None,
 
     Lecture seule en `dry_run`. Rend `{result, frozen, published, target,
     carried, detail}` ; `result` : `idle`, `not-applicable`, `would-refreeze`,
-    `refrozen`, `moved`, `busy`, `no-repository`, `error`. Ne lève jamais.
+    `refrozen`, `moved`, `busy`, `no-repository`, `refused` (un refus mécanique
+    de la porte, durable à empreinte égale, #9949), `error`. Ne lève jamais.
     """
     lot = int(lot)
     out: dict = {"lot": lot, "result": "idle", "frozen": "", "published": "",
@@ -2129,6 +2145,13 @@ def auto_refreeze(cfg, db, lot: int, *, repo: str | None = None, clone=None,
         return _auto_refreeze(cfg, db, lot, out, repo=repo, clone=clone,
                               dry_run=dry_run,
                               fetched={} if fetched is None else fetched)
+    except work.WorkError as exc:
+        # #9949 : un refus de la porte (ex. `guard_ownership`) ne dépend que
+        # de l'empreinte ; le passage le mémorise au lieu de le rejouer à
+        # chaque tour.
+        out.update(result="refused",
+                   detail="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+        return out
     except Exception as exc:  # noqa: BLE001 - un passage ne casse pas l'exécuteur
         out.update(result="error",
                    detail="%s: %s" % (type(exc).__name__, str(exc)[:300]))
@@ -2204,12 +2227,26 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
     if not tests:
         out.update(result="not-applicable", detail=why)
         return out
-    unproven = _unproven_commits(db, where, frozen, tip)
+    # #9949 : un commit de test poussé par un relecteur désigné ferait de lui
+    # un auteur de la nouvelle tête ; la porte refuserait la tête (auteur =
+    # relecteur) et la validation serait perdue. Le regel s'abstient. Tous les
+    # noms désignés du journal sont lus (`None`) : la porte les reconnaît de
+    # même sur les gels antérieurs (#2638/#2924).
+    from . import review_authors
+    reviewers = review_authors.designated_reviewers(db, row, None, "")
+    unproven, by_reviewer = _unproven_commits(db, where, frozen, tip, reviewers)
     if unproven:
         out.update(result="not-applicable", detail=(
             "%d test commit(s) have no provenance receipt (%s): a freeze would "
             "leave the lot in qa (canon §2, #2928)"
             % (len(unproven), ", ".join(sha[:12] for sha in unproven[:5]))))
+        return out
+    if by_reviewer:
+        out.update(result="not-applicable", detail=(
+            "%d test commit(s) were written by a designated reviewer (%s): a "
+            "freeze would make the reviewer an author of the head and the "
+            "gate would refuse it (#9949)"
+            % (len(by_reviewer), ", ".join(sha[:12] for sha in by_reviewer[:5]))))
         return out
     plan = would_carry(cfg, db, lot, tip, repo=repo, clone=clone, fetched=fetched)
     if plan.get("result") != "would-carry":
@@ -2265,7 +2302,11 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
         outcome: dict = {}
         if activation.enabled(cfg):
             # le report est la preuve lue avant le gel : la marque écrite au
-            # gel est une provision, `carry` l'accomplira juste après (#5481).
+            # gel est une provision (`carried_mark_note` lit ce drapeau),
+            # `carry` l'accomplit juste après (#5481) — `_keep_reviewers`
+            # réécrit alors une marque finale — et, si le report refuse,
+            # `designate_deferred(force=True)` peut la remplacer par une
+            # désignation réelle.
             planned = dict(plan)
             planned["provisional"] = True
             hook = activation.hook(cfg, outcome, carried=planned)
@@ -2304,6 +2345,12 @@ def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
                 or carried_result.get("refused")):
             fallback = None
         return out
+    except work.WorkError as exc:
+        # #9949 : refus mécanique durable (ex. `guard_ownership`) : le passage
+        # suivant ne le rejoue pas tant que l'empreinte n'a pas bougé.
+        out.update(result="refused",
+                   detail="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+        return out
     except Exception as exc:  # noqa: BLE001 - la passe suivante retente
         out.update(result="error",
                    detail="%s: %s" % (type(exc).__name__, str(exc)[:300]))
@@ -2330,6 +2377,12 @@ def describe(result: dict) -> str:
         return "re-frozen on the published head %s (test-only delta, verdicts " \
                "carried, no re-review due): %s" % (
                    _norm(result.get("published"))[:12],
+                   result.get("detail") or "")
+    if kind == "refused":
+        return "re-freeze refused on the published head %s (memoized until the " \
+               "head or freeze moves, retried after %d min): %s" % (
+                   _norm(result.get("published"))[:12],
+                   int(REFREEZE_RETRY_S // 60),
                    result.get("detail") or "")
     if kind in ("carried", "would-carry"):
         return "verdicts carried (alignment on %s@%s): %s — no re-review due" % (
@@ -2534,14 +2587,19 @@ def run_pass(cfg, db, *, dry_run: bool = False, limit: int = MAX_LOTS) -> list[d
         for lot, fingerprint in refreeze:
             result = auto_refreeze(cfg, db, lot, dry_run=dry_run,
                                    fetched=shared)
-            if result.get("result") in ("refrozen", "would-refreeze", "error"):
+            if result.get("result") in ("refrozen", "would-refreeze", "error",
+                                        "refused"):
                 out.append(result)
             if not dry_run and result.get("result") in (
-                    "refrozen", "idle", "not-applicable", "no-repository"):
+                    "refrozen", "idle", "not-applicable", "no-repository",
+                    "refused"):
                 # rien à refaire tant que le gel et la tête observée n'ont pas
                 # bougé, et au plus `REFREEZE_RETRY_S` : un refus peut venir
-                # d'une lecture momentanée. Une erreur, un bail pris ou une
-                # tête déplacée se retentent au passage suivant.
+                # d'une lecture momentanée. #9949 : un refus mécanique de la
+                # porte (`refused`, ex. `guard_ownership`) est mémorisé comme
+                # les autres, sinon récupération, fusions d'essai et ligne de
+                # journal reviennent à chaque passage (~300 s). Une erreur de
+                # lecture, un bail pris ou une tête déplacée se retentent.
                 _refreeze_seen[lot] = (fingerprint, time.monotonic())
     for lot, freeze, print_ in pending_quorum:
         if lot in handled:
