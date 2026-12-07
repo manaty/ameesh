@@ -1243,6 +1243,8 @@ def _render_app(alert: dict, event: str, now: float, raised_ts=None) -> Message:
     # liste) ; chaque canal porte le corps tel quel.
     detail = app_alerts.normalize_text(alert.get("detail"))
     lines = [head]
+    if int(alert.get("app_revision") or 1) > 1:
+        lines.append("update")
     if detail:
         lines.append(detail)
     if start is not None:
@@ -2920,7 +2922,7 @@ _KEPT = ("module", "rule", "project", "declaration_id", "subject", "action",
          # lisible à la résolution (`_deliverable`)
          "human_due", "wake_ts",
          # #8344 : l'identité d'une alerte d'application et sa route
-         "app", "app_type", "app_key", "app_episode", "route",
+         "app", "app_type", "app_key", "app_episode", "app_revision", "route",
          # #9789 : ce que la levée a lu au canon (livreur sans canon)
          "route_channels", "avatar")
 
@@ -3346,12 +3348,22 @@ class Notifier:
                 and any(r["alert_key"] == a["key"] and r["severity"] != a["severity"]
                         for a in subjects)
                 for r in acknowledgements)
+            app_updated = (entry is not None and alert.get("type") == app_alerts.ALERT_TYPE
+                           and int(alert.get("app_revision") or 1) != int(entry["alert"].get("app_revision") or 1))
             if entry is not None and ((entry.get("status") == "acknowledged" and not muted)
                                       or changed_ack_level):
                 self._forget_summary(entry)
                 entry.update(status="nouvelle", channels={}, alert={
                     k: alert.get(k) for k in _KEPT if alert.get(k) is not None})
                 entry.pop("escalated", None)
+            if app_updated:
+                self._forget_summary(entry)
+                entry.update(status="nouvelle", channels={}, alert={
+                    k: alert.get(k) for k in _KEPT if alert.get(k) is not None},
+                    severity=level, human=human)
+                entry.pop("escalated", None)
+                entry.pop("occurred_at", None)
+                entry.pop("avatar_fallback", None)
             if muted:
                 if entry is None:
                     entry = active[key] = {"alert": {k: alert.get(k) for k in _KEPT
@@ -3906,8 +3918,12 @@ class Notifier:
         qui se résout puis revient ne repart pas ; une escalade de niveau a
         une autre identité et part bien."""
         key = entry.get("key") or key_of(entry["alert"])
-        return _notification_id(key, _entry_severity(entry), human,
-                                _since_of(entry["alert"]))
+        identity = _notification_id(key, _entry_severity(entry), human,
+                                    _since_of(entry["alert"]))
+        revision = entry["alert"].get("app_revision")
+        if entry["alert"].get("type") == app_alerts.ALERT_TYPE and int(revision or 1) > 1:
+            return json.dumps([identity, int(revision)], ensure_ascii=False)
+        return identity
 
     def _already_notified(self, entry: dict, human: str) -> bool:
         return self._notified_id(entry, human) in (self.state.get("notified") or {})
@@ -5349,6 +5365,8 @@ class Notifier:
             float(entry.get("raised_ts") or now), 3)
         identity = _notification_id(key_of(entry["alert"]), _entry_severity(entry),
                                     entry.get("human"), episode)
+        if entry["alert"].get("type") == app_alerts.ALERT_TYPE and int(entry["alert"].get("app_revision") or 1) > 1:
+            identity = json.dumps([identity, int(entry["alert"]["app_revision"])], ensure_ascii=False)
         occurred_at = entry.get("occurred_at") or iso_utc(now)
         entry["occurred_at"] = occurred_at
         message = replace(message, alert_id=alert_id_for(identity),
@@ -5537,6 +5555,7 @@ class Notifier:
         return {"key": entry.get("key") or key_of(alert),
                 "severity": _entry_severity(entry),
                 "type": alert.get("type"),
+                "app_revision": alert.get("app_revision"),
                 "since": since,
                 "episode": episode,
                 "human": human,
@@ -5552,8 +5571,12 @@ class Notifier:
         episode = member.get("episode")
         if episode is None:
             episode = member.get("since")
-        return _notification_id(member.get("key"), member.get("severity"),
-                                member.get("human"), episode)
+        identity = _notification_id(member.get("key"), member.get("severity"),
+                                    member.get("human"), episode)
+        revision = member.get("app_revision")
+        if member.get("type") == app_alerts.ALERT_TYPE and int(revision or 1) > 1:
+            return json.dumps([identity, int(revision)], ensure_ascii=False)
+        return identity
 
     def _owner_human(self, human) -> bool:
         owner = normalize_human(self.ncfg.default_human)
@@ -5623,6 +5646,7 @@ class Notifier:
                 normalized = {"key": member.get("key") or str(identity),
                               "severity": member.get("severity"),
                               "type": member.get("type"),
+                              "app_revision": member.get("app_revision"),
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
@@ -5658,6 +5682,7 @@ class Notifier:
                 normalized = {"key": member.get("key") or str(identity),
                               "severity": member.get("severity"),
                               "type": member.get("type"),
+                              "app_revision": member.get("app_revision"),
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
@@ -5716,7 +5741,14 @@ class Notifier:
             if not bucket.get("raised") and not bucket.get("resolved"):
                 self.state["summary"].pop(human, None)
             return
-        bucket.setdefault(event, {})[self._summary_member_id(member)] = member
+        members = bucket.setdefault(event, {})
+        if member.get("type") == app_alerts.ALERT_TYPE:
+            for old_id, old in list(members.items()):
+                if (isinstance(old, dict) and old.get("type") == member["type"]
+                        and all(old.get(k) == member.get(k)
+                                for k in ("key", "human", "episode"))):
+                    del members[old_id]
+        members[self._summary_member_id(member)] = member
         if member.get("urgent"):
             # #8345 : un résumé qui contient une urgence traverse les heures
             # calmes (l'urgence ne peut pas attendre 07:00).
