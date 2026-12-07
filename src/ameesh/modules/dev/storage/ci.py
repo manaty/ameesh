@@ -188,7 +188,7 @@ class CiResults(DevDomain, interface.CiResults):
             """ % (RUN_COLUMNS, FOLLOWS_BASE), (json.dumps(sorted(branches)),))
 
     def conclude(self, repo, run_id, status) -> bool:
-        from .... import merge_queue, train_events
+        from .... import merge_queue, train_events, packet_events, packet_automerge
         with self.db.transaction() as tx:
             rows = tx.query(
                 """
@@ -197,6 +197,8 @@ class CiResults(DevDomain, interface.CiResults):
                 RETURNING run_id, head_sha, branch
                 """, (status, repo, int(run_id)))
             if rows and status in ("success", "failure", "cancelled"):
+                if packet_automerge.carrier(rows[0]["branch"]):
+                    packet_events.emit(tx)
                 # The GitHub integration branch does not encode its target.
                 # Route only through the persisted exact source/head/branch;
                 # neither a lot recipient nor GitHub's default PR base is used.
