@@ -167,6 +167,12 @@ class Host:
 
     def act(self, verb, unit):
         subprocess.run(["systemctl", verb, unit], check=True, timeout=60)
+        if verb == "stop":
+            # #9931: the cgroup.kill of act_if_idle leaves the unit `failed`
+            # (Result=signal), and stop keeps it so. A wanted stop must read
+            # `inactive`: the transition ready_check requires it, and the
+            # periodic recovery (#7319) restarts failed units.
+            subprocess.run(["systemctl", "reset-failed", unit], check=True, timeout=60)
 
     def active_seconds(self, unit):
         """Seconds since the unit entered active state, or None if unknown."""
