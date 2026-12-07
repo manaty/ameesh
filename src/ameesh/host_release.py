@@ -1185,7 +1185,19 @@ def due_map(store, listing, host):
     return {}
 
 
-def release_check(host, listing, lots, *, controls, holds, due=None):
+#9961: the drain window `release_check` reads when the caller names none,
+# the bureau's usual `--for 2h`.
+DRAIN_WINDOW_S = 7200
+
+
+def drain_wake_until(now, duration, idle_after_s):
+    """#9961: the last instant a scheduled wake still ends the drain window:
+    the requested duration (`DRAIN_WINDOW_S` without one) plus the quiet
+    interval the host must hold before it can rest."""
+    return now + float(duration or DRAIN_WINDOW_S) + float(idle_after_s)
+
+
+def release_check(host, listing, lots, *, controls, holds, due=None, wake_until=None):
     """#7874: the R1 entry guard of deploy/vm-adapter, read before a drain.
 
     `blockers` are the open lots assigned to an agent placed on `host` (its
@@ -1197,6 +1209,10 @@ def release_check(host, listing, lots, *, controls, holds, due=None):
     packet, an external wait, a dependency) is listed in `waiting` and does
     not hold the drain, unless its agent is working now (`_author_busy`).
     Without `due`, or for an agent mapped to None, every open lot holds.
+    #9961: with `wake_until` (`drain_wake_until`), a lot whose `wake_ts`
+    falls before it holds the drain even when it waits on someone else: the
+    `host_idle.wake_holds` rule turns the host busy and `wake_due` brings it
+    back inside the window. Its entry carries `wake_ts`.
     `return_targets` names the placed agents whose pending work would wake the
     host right away, read as if `host` were already draining (the branch that
     decided the R1 return of 19/11). Read only; the adapter is unchanged."""
@@ -1209,11 +1225,14 @@ def release_check(host, listing, lots, *, controls, holds, due=None):
         if row is None or lot.get("state") in host_idle.DONE:
             continue
         owed = None if due is None else due.get(lot.get("assignee"))
-        holds_drain = (owed is None or _author_busy(row)
+        woken = wake_until is not None and host_idle.wake_holds(lot, wake_until)
+        holds_drain = (owed is None or woken or _author_busy(row)
                        or (lot.get("id") is not None and int(lot["id"]) in owed))
-        (blockers if holds_drain else waiting).append(
-            {"id": lot.get("id"), "state": lot.get("state"),
-             "assignee": lot.get("assignee"), "title": lot.get("title") or ""})
+        entry = {"id": lot.get("id"), "state": lot.get("state"),
+                 "assignee": lot.get("assignee"), "title": lot.get("title") or ""}
+        if woken:
+            entry["wake_ts"] = resources.finite_float(lot.get("wake_ts"))
+        (blockers if holds_drain else waiting).append(entry)
     order = lambda lot: (str(lot["assignee"]), lot["id"] or 0)  # noqa: E731
     blockers.sort(key=order)
     waiting.sort(key=order)
@@ -1238,6 +1257,10 @@ def release_check_text(result):
         for lot in result["blockers"]:
             lines.append("  #%s %-10s %-20s %s" % (lot["id"], lot["state"],
                                                    lot["assignee"], lot["title"][:70]))
+            if lot.get("wake_ts") is not None:
+                lines.append("    réveil programmé %s dans la fenêtre : choisir une "
+                             "fenêtre après ce réveil ou le déplacer (#9961)"
+                             % time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(lot["wake_ts"])))
     if result.get("waiting"):
         lines.append("en attente d'autrui, sans retenue (#9696) : %s"
                      % ", ".join("#%s %s" % (lot["id"], lot["state"])

@@ -13,7 +13,7 @@ d'agent) :
         relâchés, codes en attente annulés ;
   ameesh host list [--json]             exécuteurs enrôlés et codes en attente ;
   ameesh host show <hôte> [--json]      fiche, occupants, exécuteurs, baux, journal.
-  ameesh host release-check <hôte> [--json]
+  ameesh host release-check <hôte> [--for 2h] [--json]
         garde d'entrée R1 de l'adaptateur VM (#7874) : lots ouverts des agents
         placés sur l'hôte ; 0 si aucun, 1 sinon (lecture seule).
 
@@ -264,14 +264,17 @@ def cmd_minimum_version(cfg: Config, db, args) -> int:
 
 def cmd_release_check(cfg: Config, db, args) -> int:
     """#7874 : aucun lot d'agent placé sur l'hôte cible ne doit de geste à son auteur (#9696)."""
-    from . import host_release, storage
+    from . import estimates, host_release, storage
     store = storage.of(db)
     listing = store.operations.listing()
     result = host_release.release_check(
         args.host, listing, store.operations.open_lots_activity(None),
         controls={c["host"]: c for c in store.host_lifecycle.listing()},
         holds={h["host"]: h for h in store.hosts.holds()},
-        due=host_release.author_due_lots(store, listing, args.host))
+        due=host_release.author_due_lots(store, listing, args.host),
+        wake_until=host_release.drain_wake_until(
+            time.time(), estimates.parse(args.duration) * 60 if args.duration else None,
+            cfg.idle_after_s))
     if args.json:
         print(json.dumps(dict(result, schema="ameesh-host-release-check/1"),
                          ensure_ascii=False, indent=2))
@@ -546,6 +549,8 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     rc = sub.add_parser("release-check", help="garde R1 : lots ouverts des agents placés")
     rc.add_argument("host")
+    rc.add_argument("--for", dest="duration",
+                    help="fenêtre de vidange visée (défaut 2h) : un réveil programmé avant sa fin retient (#9961)")
     rc.add_argument("--json", action="store_true")
     dev = top.add_parser("device", help="l'appareil (VM) et mon poste (L93)")
     dsub = dev.add_subparsers(dest="device_command", required=True)
