@@ -616,6 +616,7 @@ notes are in [Releases](releases/2.0.0.md).
 - **v2.4.0** (2026-12-06): Migrations 0649; +3 internal lots.
 - **v2.4.1** (2026-12-06): +1 internal lots.
 - **v2.4.2** (2026-12-06): +1 internal lots.
+- **v2.5.0** (2026-12-07): Migrations 0650; +1 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
