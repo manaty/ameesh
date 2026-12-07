@@ -65,6 +65,69 @@ class CanonReadTest(unittest.TestCase):
         self.assertTrue(unknown)
 
 
+class StagingOffTest(unittest.TestCase):
+    """#9984: a burst host really stopped by the VM adapter is off for staging."""
+
+    @staticmethod
+    def canon(capacity="burst"):
+        return NS(hosts=[NS(title="ag2", fiche=NS(data={"capacity": capacity}))])
+
+    @staticmethod
+    def control(**extra):
+        row = dict(host="ag2", mode="draining", release_state="idle-drained",
+                   claims_open=False, generation=4, release_epoch=2)
+        row.update(extra)
+        return row
+
+    def reason(self, control=None, capacity="burst", status="done",
+               powering=False):
+        store = NS(host_lifecycle=NS(get=lambda host: control or self.control()))
+        queue = mock.Mock()
+        queue.status.return_value = status
+        queue.powering.return_value = powering
+        with mock.patch.object(host_release.storage, "of", return_value=store), \
+                mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
+                           return_value=queue):
+            return host_release.staging_off_reason(
+                None, object(), "ag2", canons=[self.canon(capacity)])
+
+    def test_a_settled_stop_is_off_with_the_exact_marker(self):
+        reason = self.reason()
+        self.assertIsNotNone(reason)
+        self.assertTrue(reason.startswith(host_release.STAGING_OFF_MARKER))
+        self.assertIn("generation 4", reason)
+
+    def test_any_doubt_keeps_the_host_required(self):
+        cases = {
+            "lost": dict(control=self.control(mode="lost")),
+            "wake in progress": dict(control=self.control(mode="available")),
+            "release not settled": dict(control=self.control(release_state="draining")),
+            "claims open": dict(control=self.control(claims_open=True)),
+            "wake requested": dict(control=self.control(return_requested_ts=1.0)),
+            "power-on in flight": dict(powering=True),
+            "stop request pending": dict(status="pending"),
+            "stop request obsolete": dict(status="obsolete"),
+            "baseline host": dict(capacity="baseline"),
+            "no control": dict(control=NS()),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                if "control" in kwargs and not kwargs["control"]:
+                    store = NS(host_lifecycle=NS(get=lambda host: None))
+                    with mock.patch.object(host_release.storage, "of",
+                                           return_value=store):
+                        self.assertIsNone(host_release.staging_off_reason(
+                            None, object(), "ag2", canons=[self.canon()]))
+                else:
+                    self.assertIsNone(self.reason(**kwargs))
+
+    def test_an_unreadable_canon_is_doubt(self):
+        with mock.patch.object(host_release, "_canon_read",
+                               return_value=([], True)):
+            self.assertIsNone(host_release.staging_off_reason(
+                config.Config(), object(), "ag2"))
+
+
 class DecisionTest(unittest.TestCase):
     def footprint(self, **extra):
         return dict(dict(state="idle", capacity="burst", baseline_guard=False,

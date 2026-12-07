@@ -585,7 +585,19 @@ mais omis de `--hotes` reste une séquence partielle, sans attestation. Un
 seulement) peut être reporté de la même façon avec
 `--absent manaty-mesh-1=raison` : les trois VM d’agents restent requises et
 attestées, le serveur est nommé dans `reportes` ; sans cette option, la
-séquence exige les quatre VM. Les migrations sont alors appliquées
+séquence exige les quatre VM.
+Une **VM d’agents de classe `burst`** dont l’adaptateur VM a soldé l’arrêt
+(#9984) se lit comme un poste éteint : `ameesh host staging-off <hôte>` rend
+la preuve préfixée `burst idle-drained` (contrôle `draining`, libération
+`idle-drained`, prises fermées, requête d’arrêt `done` de la vague courante),
+la séquence la déclare `absent`/`reporte`, saute ses étapes et la nomme dans
+`reportes` — sans attendre son réveil, sans bloquer ni la prise de la demande,
+ni la quiescence, ni l’attestation. Le staging suivant, après réveil, la
+déploie ; elle n’est jamais laissée en dessous du commit attesté. Toute autre
+VM d’agents (classe `baseline`, hôte `lost`, prises ouvertes, requête
+pendante, canon ou base illisible) reste requise, et une absence déclarée à
+la main pour une VM d’agents est refusée : seule la preuve de l’adaptateur
+ouvre ce report. Les migrations sont alors appliquées
 depuis une VM d’agents (`HOTE_MIGRATIONS`, par défaut `ameesh-agents-2`) :
 instantané `git archive` de `src`, `ameesh migrate --dry-run --additive-only`
 puis `--additive-only`, comme le chemin bureau-goal ; un échec arrête avant

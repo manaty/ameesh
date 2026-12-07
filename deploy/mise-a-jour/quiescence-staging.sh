@@ -309,17 +309,38 @@ collecter() {  # nom role [adresses…] → rapport ; 1 si injoignable ou incomp
 }
 
 # --- preuve -----------------------------------------------------------------
+#: #9984 : seul ce prefixe exact prouve qu'un hote burst a ete arrete par
+#: l'adaptateur VM (arret solde) ; toute autre sortie, tout echec = requis.
+MARQUEUR_BURST="burst idle-drained"
+arrete_burst() {  # nom : 0 si l'adaptateur VM a solde l'arret de cet hote
+  local nom=$1 sortie
+  [ -n "${PYTHON:-}" ] && [ -x "$PYTHON" ] || return 1
+  sortie=$(avec_dsn timeout "$DELAI" "$PYTHON" -m ameesh.host_cli \
+    staging-off "$nom" 2>/dev/null) || return 1
+  case "$sortie" in
+    "$MARQUEUR_BURST"*) return 0 ;;
+  esac
+  return 1
+}
 faits=()
 # (a), (c), et (b) : l'hote precedent est aussi une cible de la sequence
 # (vm.sh s'y deploie par ssh root vers sa propre adresse).
-# shellcheck disable=SC2086
-rapport=$(collecter "$PRECEDENT" precedent $ADRESSES) \
-  || refus "hote precedent $PRECEDENT injoignable ou rapport incomplet"
-[ -n "$rapport" ] && faits+=("$PRECEDENT: ${rapport//$'\n'/; }")
+if arrete_burst "$PRECEDENT"; then
+  echo "hote precedent $PRECEDENT : arret solde ($MARQUEUR_BURST), non verifie" >&2
+else
+  # shellcheck disable=SC2086
+  rapport=$(collecter "$PRECEDENT" precedent $ADRESSES) \
+    || refus "hote precedent $PRECEDENT injoignable ou rapport incomplet"
+  [ -n "$rapport" ] && faits+=("$PRECEDENT: ${rapport//$'\n'/; }")
+fi
 # (b) les autres cibles ; (c) le poste s'il est declare.
 for nom in "${ORDRE[@]}"; do
   [ "$nom" = "$PRECEDENT" ] && continue
   [ -n "${ABSENT[$nom]:-}" ] && { echo "$nom : declare absent, non verifie" >&2; continue; }
+  if arrete_burst "$nom"; then
+    echo "$nom : arret solde ($MARQUEUR_BURST), non verifie" >&2
+    continue
+  fi
   if [ -z "${CIBLE[$nom]}" ]; then
     echo "$nom : poste sans cible ssh, non verifie (aucune unite d'un run lance depuis une VM)" >&2
     continue

@@ -826,6 +826,24 @@ class ActifTest(unittest.TestCase):
         self.assertIn('partielle', erreur)
         self.assertEqual(self.envois, [])
 
+    def test_vm_burst_arretee_avec_preuve_est_reportee(self):
+        """#9984 : une VM d'agents `burst` dont la trace porte l'arrêt soldé est
+        reportée comme le poste éteint ; sans ce préfixe, la séquence partielle
+        est refusée."""
+        arret = 'burst idle-drained: stop request done (generation 1, release epoch 1), claims closed'
+        evenements = [e for e in journal_complet() if e['hote'] != 'ameesh-agents-2']
+        evenements.insert(-1, evenement('ameesh-agents-2', 'absent',
+                                        verdict='reporte', detail=arret))
+        actifs = {h: SHA for h in HOTES if h != 'ameesh-agents-2'}
+        preuves, reportes = self.actif.preuves(
+            evenements, SHA, actifs, absents={'ameesh-agents-2': arret})
+        self.assertIn('ameesh-agents-2', reportes)
+        self.assertNotIn('ameesh-agents-2', preuves)
+        with self.assertRaises(self.actif.PreuveManquante) as ctx:
+            self.actif.preuves(evenements, SHA, actifs,
+                               absents={'ameesh-agents-2': 'indisponible'})
+        self.assertIn('burst idle-drained', str(ctx.exception))
+
     def test_poste_absent_atteste_les_quatre_vm_et_le_mentionne(self):
         """#3848 : une sequence de VM avec poste absent atteste, le courrier
         nomme le report et sa mise a jour au retour."""

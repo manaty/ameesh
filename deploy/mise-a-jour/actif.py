@@ -101,13 +101,15 @@ EVENEMENT_PROJET = "ameesh"
 ISO_UTC = "%Y-%m-%dT%H:%M:%SZ"
 #: instant ISO UTC, tel que produit par `date -u +%Y-%m-%dT%H:%M:%SZ`
 DEPUIS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-#: VM d'agents requises, jamais reportables (canon §14).
+#: VM d'agents requises sauf arret solde de l'adaptateur (#9984, canon §14).
 HOTES_AGENTS = ("ameesh-agents-1", "ameesh-agents-2", "ameesh-agents-3")
 HOTE_SERVEUR = "manaty-mesh-1"
 HOTES_VMS = (*HOTES_AGENTS, HOTE_SERVEUR)
 HOTES_CANON = (*HOTES_VMS, "pc-smichea")
-#: Seuls le serveur sans executant et le poste peuvent etre reportes.
+#: Seuls le serveur sans executant et le poste peuvent etre reportes ; une VM
+#: d'agents seulement avec la preuve d'arret solde, prefixe exact (#9984).
 HOTES_REPORTABLES = (HOTE_SERVEUR, "pc-smichea")
+MARQUEUR_BURST = "burst idle-drained"
 #: etape de trace qui prouve l'absence declaree d'un hote
 ETAPE_ABSENCE = "absent"
 VERDICT_ABSENCE = "reporte"
@@ -365,7 +367,9 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
     poste publie un nom court (`src-<7>`), les VM un SHA complet. `modes`
     (nom -> mode, defaut `agents`) decide quelle remise prouve chaque hote.
     `absents` (nom -> raison) declare les hotes reportes : les trois VM d'agents
-    restent requises, et chaque absence doit etre prouvee par la trace.
+    restent requises, sauf celle dont la raison porte la preuve d'arret solde
+    (`burst idle-drained`, #9984), et chaque absence doit etre prouvee par la
+    trace.
     """
     modes = modes or {}
     absents = dict(absents or {})
@@ -374,18 +378,23 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
     if inconnus:
         raise PreuveManquante(
             "hote(s) absent(s) inconnu(s) : %s" % ", ".join(inconnus))
-    non_reportables = sorted(h for h in absents if h not in HOTES_REPORTABLES)
+    arretes = {h for h, raison in absents.items()
+               if h in HOTES_AGENTS
+               and str(raison or "").strip().startswith(MARQUEUR_BURST)}
+    non_reportables = sorted(h for h in absents
+                             if h not in HOTES_REPORTABLES and h not in arretes)
     if non_reportables:
         raise PreuveManquante(
-            "seuls %s peuvent etre reportes : %s"
-            % (", ".join(HOTES_REPORTABLES), ", ".join(non_reportables)))
+            "seuls %s et une VM d'agents arret solde (%s) peuvent etre reportes : %s"
+            % (", ".join(HOTES_REPORTABLES), MARQUEUR_BURST,
+               ", ".join(non_reportables)))
     contradictoires = sorted(h for h in absents if h in actifs)
     if contradictoires:
         raise PreuveManquante(
             "hote(s) a la fois actif(s) et absent(s) : %s"
             % ", ".join(contradictoires))
     requis = [h for h in HOTES_CANON if h not in absents]
-    agents_manquants = [h for h in HOTES_AGENTS if h not in requis]
+    agents_manquants = [h for h in HOTES_AGENTS if h not in requis and h not in arretes]
     if agents_manquants or sorted(actifs) != sorted(requis):
         raise PreuveManquante(
             "sequence partielle (%s) : les trois VM d'agents sont requises"

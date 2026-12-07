@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ameesh import (release_cutoff, role_run, staging_executor as executor,
-                    staging_watch)
+from ameesh import (canon, release_cutoff, role_run,
+                    staging_executor as executor, staging_watch)
 from tests import canon_staging
 
 #: #5665: kept before ExecutorTest replaces it.
@@ -859,6 +859,35 @@ class SequenceConfigTest(unittest.TestCase):
         self.assertTrue(problem.startswith(
             "quiescence access: ameesh-agents-1 unreachable"))
         self.assertIn("refused", problem)
+
+    def test_a_settled_burst_stop_is_not_an_unreachable_refusal(self):
+        """#9984 : la VM burst arrêtée soldée n'est pas joignable par
+        conception ; sans preuve, l'injoignabilité reste un refus."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bascule.env"
+            path.write_text('HOTES_STAGING="ameesh-agents-1=root@a1"\n',
+                            encoding="utf-8")
+            path.chmod(0o600)
+            done = types.SimpleNamespace(
+                returncode=255, stdout="",
+                stderr="ssh: connect to host a1: refused")
+            topology = canon.StagingTopology(hosts=("ameesh-agents-1",),
+                                             agents=("ameesh-agents-1",))
+            with mock.patch.object(executor, "_program",
+                                   return_value="ssh"), \
+                 mock.patch.object(executor, "path_problem",
+                                   return_value=None), \
+                 mock.patch.object(executor.subprocess, "run",
+                                   return_value=done) as run:
+                off = executor.quiescence_access_problem(
+                    {}, {"bascule_env": str(path)}, topology,
+                    {"ameesh-agents-1": "burst idle-drained: stop done"})
+                self.assertIsNone(off)
+                self.assertFalse(run.called)
+                on = executor.quiescence_access_problem(
+                    {}, {"bascule_env": str(path)}, topology, {})
+        self.assertTrue(on.startswith(
+            "quiescence access: ameesh-agents-1 unreachable"))
 
     def test_a_sequence_problem_includes_the_quiescence_access(self):
         resolved = types.SimpleNamespace(dsn=self.DSN, schema="public")
