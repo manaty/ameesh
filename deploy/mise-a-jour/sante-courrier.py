@@ -96,6 +96,17 @@ a probe error, is a JSON report: the staging trace and its notification keep the
 structured KO instead of a bare "health failed" (#2190). A `sans-sonde` verdict
 never proves a real delivery.
 
+#9946: when no real delivery can be observed for an EXPECTED reason — the host
+is proven closed (`draining`/`returning`, claims closed) or it has no driven
+persona at all — the report names the motif (`hote-en-drainage` or
+`sans-persona-menee`) in `sans_objet` and returns the verdict `sans-objet`
+(exit 4), with the full reason in `pourquoi`. That verdict proves no delivery
+either, but it is not an inconclusive probe to repeat and report at every
+staging: the staged host is still installed, restarted and controlled, and the
+condition is recorded once. A negative (stuck mail, failed turn, KO) stays a
+KO; a probe actually delivered but not answered stays `non-concluant`; a
+named/forced/disabled probe (`--sonde`) keeps the operator's classification.
+
 With `--serveur` (the mesh server, which has no executant: `PERSONAS_VM` empty,
 like manaty-mesh-1), no local persona exists to receive the probe: it then
 targets a DRIVEN and FREE persona of ANOTHER host, and the report names that
@@ -383,6 +394,9 @@ def hote_ferme(db, hote: str) -> dict | None:
     la sonde d'admission le peut). Leur courrier actif sans bail attend donc
     le retour de l'hote par construction : ce n'est pas une chaine de remise
     en panne, et un staging ne doit pas revenir en arriere pour ce courrier.
+    #9946 : une fermeture de release ferme les prises de la meme facon, sans
+    changer le mode de cycle de vie ; le releve courant la porte
+    (`gate_state == draining`).
     Le doute (ligne illisible, forme inattendue) ne sert
     jamais d'excuse : seule une ligne fermee prouvee est rendue ; tout le
     reste garde le KO strict.
@@ -390,14 +404,76 @@ def hote_ferme(db, hote: str) -> dict | None:
     try:
         row = storage.of(db).host_lifecycle.get(hote)
     except Exception:  # noqa: BLE001 - le doute garde le verdict strict
+        row = None
+    if (isinstance(row, dict) and row.get("host") == hote
+            and row.get("mode") in ("draining", "returning")
+            and row.get("claims_open") is False):
+        return row
+    # #9946 : une fermeture de release (`host_release_fences`) ferme les
+    # prises sans changer le mode de cycle de vie ; le releve courant la porte
+    # (`gate_state == draining`). Sans releve lisible, le doute garde le
+    # verdict strict : seule une fermeture prouvee sert de motif.
+    try:
+        releves = storage.of(db).hosts.current(hote)
+    except Exception:  # noqa: BLE001 - le doute garde le verdict strict
         return None
-    if not isinstance(row, dict) or row.get("host") != hote:
+    for releve in releves or ():
+        if not isinstance(releve, dict) or releve.get("host") != hote:
+            continue
+        if releve.get("gate_state") == "draining":
+            return {"host": hote, "mode": "draining (fermeture de release)",
+                    "generation": None, "claims_open": False}
+    return None
+
+
+#: #9946 : motifs d'une sonde sans objet. L'etat est attendu (aucun tour ne
+#: peut recevoir la sonde) : il est consigne une fois, jamais reporte au
+#: staging suivant comme une sonde non concluante.
+MOTIF_DRAINAGE = "hote-en-drainage"
+MOTIF_SANS_PERSONA = "sans-persona-menee"
+
+
+def sans_objet(ferme, menes, sans_vidange, resultat, hote: str,
+               sonde: str):
+    """#9946 : motif d'une sonde sans objet, ou None si elle doit conclure.
+
+    Un hote en drainage (`draining`/`returning`, prises fermees) n'ouvre plus
+    de tour avant son retour ; un hote ouvert sans aucune persona menee n'a
+    personne qui puisse recevoir la sonde. Dans les deux cas, aucune remise
+    reelle ne peut etre observee : le motif est explicite et la sonde est
+    classee `sans-objet` au lieu d'etre non concluante a chaque staging et
+    reportee sans fin. Une remise partie (meme sans reponse) reste une vraie
+    non-conclusion ; une sonde nommee, forcee ou desactivee garde la
+    classification demandee par l'operateur.
+    """
+    if sonde != "auto":
         return None
-    if row.get("mode") not in ("draining", "returning"):
+    remise = resultat is not None and resultat.get("delai_s") is not None
+    if remise:
         return None
-    if row.get("claims_open") is not False:
+    # Une sonde remise puis sans reponse ou sans fin de tour est une vraie
+    # non-conclusion : la chaine a ete touchee, elle n'est plus sans objet.
+    if resultat is not None and resultat.get("remise_s") is not None:
         return None
-    return row
+    if ferme is not None:
+        mode = str(ferme.get("mode") or "?")
+        if sans_vidange:
+            detail = ("%d courrier(s) actif(s) en attente du retour"
+                      % len(sans_vidange))
+        elif menes:
+            detail = "aucun tour de sonde possible"
+        else:
+            detail = "aucune persona menee (aucun bail vivant)"
+        return {"motif": MOTIF_DRAINAGE,
+                "raison": ("hote %s en %s, prises fermees : %s ; la sonde de "
+                           "remise n'a pas d'objet avant le retour et n'est "
+                           "pas reportee" % (hote, mode, detail))}
+    if menes or resultat is not None:
+        return None
+    return {"motif": MOTIF_SANS_PERSONA,
+            "raison": ("hote %s sans persona menee (aucun bail vivant) : "
+                       "aucune remise reelle a observer, la sonde n'a pas "
+                       "d'objet et n'est pas reportee" % hote)}
 
 
 def toutes_personas(db, hote: str) -> list[dict]:
@@ -981,6 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
     rapport = {"hote": args.hote, "verdict": "ko", "personas": 0,
                "sha": args.sha, "souffrance": [], "sans_executeur": [],
                "sans_executeur_vidange": [], "ferme": None,
+               "sans_objet": None,
                "sans_executeur_desactive": [],
                "boites_mortes": [], "canal_humain": [],
                "sonde": None, "pourquoi": None, "remplacement": None,
@@ -1022,7 +1099,9 @@ def main(argv: list[str] | None = None) -> int:
         # #9781 : sur un hote a prises fermees (draining/returning), le
         # courrier actif sans bail attend le retour par construction ; il ne
         # prouve pas une chaine de remise en panne. Il est nomme a part et ne
-        # fait pas un KO : sans sonde reelle, le verdict est non concluant.
+        # fait pas un KO. #9946 : sans aucune remise possible avant le retour,
+        # il classe la sonde `sans-objet` (attendue, non reportee), avec son
+        # motif explicite ; une remise reelle reste une preuve et garde `ok`.
         ferme = hote_ferme(conn, args.hote)
         sans_vidange = []
         if ferme is not None and sans:
@@ -1049,8 +1128,13 @@ def main(argv: list[str] | None = None) -> int:
         mortes = dead_letters(conn, args.hote, toutes)
         canal = canal_humain(conn, args.hote, now, toutes)
         pool = menables
+        # #9946 : un serveur sans executant n'a aucune persona locale par
+        # construction ; sa chaine se prouve par une sonde croisee vers un
+        # autre hote. L'absence de persona locale n'y est donc pas un motif
+        # « sans persona menee » : le doute y reste non concluant.
+        croise = args.serveur and not rows
         try:
-            if args.serveur and not rows:
+            if croise:
                 # le serveur sans executant n'a aucune persona locale : sa chaine
                 # se prouve par une remise a travers lui, vers une persona menee
                 # d'un autre hote (avis R2 B1 #1323).
@@ -1091,7 +1175,17 @@ def main(argv: list[str] | None = None) -> int:
             verdict = "non-concluant"
         elif resultat is None:
             verdict = "sans-sonde"
-        if sans_vidange and verdict == "non-concluant":
+        # #9946 : hote en drainage ou sans persona menee, sans remise possible :
+        # motif explicite et classement `sans-objet` (ni KO, ni report sans
+        # fin). Seul un etat attendu est ainsi classe ; le doute reste strict.
+        # La sonde croisee d'un serveur sans executant n'est jamais sans objet.
+        motif = None if croise else sans_objet(
+            ferme, [r for r in menables if driven(r, now)],
+            sans_vidange, resultat, args.hote, args.sonde)
+        if motif is not None and verdict in ("non-concluant", "sans-sonde"):
+            verdict = "sans-objet"
+            pourquoi = motif["raison"]
+        elif sans_vidange and verdict == "non-concluant":
             raison_ferme = (
                 "hote %s en %s, prises fermees : %d courrier(s) actif(s) en "
                 "attente du retour"
@@ -1102,6 +1196,10 @@ def main(argv: list[str] | None = None) -> int:
         rapport.update(verdict=verdict, souffrance=souffrance,
                        sans_executeur=sans,
                        sans_executeur_vidange=sans_vidange,
+                       # #9946 : le motif n'est publie que si le verdict est
+                       # bien `sans-objet` ; un KO ou une non-conclusion ne
+                       # porte jamais un motif d'excuse.
+                       sans_objet=(motif if verdict == "sans-objet" else None),
                        sans_executeur_desactive=sans_desactive,
                        boites_mortes=mortes,
                        canal_humain=canal, sonde=resultat, pourquoi=pourquoi,
@@ -1139,14 +1237,20 @@ def main(argv: list[str] | None = None) -> int:
                       for constat in rapport["sans_executeur_desactive"])))
         if rapport.get("sans_executeur_vidange"):
             print("courrier %s : hote %s a prises fermees, courrier en attente "
-                  "du retour (non concluant, pas un KO) : %s"
+                  "du retour (%s) : %s"
                   % (args.hote, (rapport.get("ferme") or {}).get("mode") or "?",
+                     "sans objet, pas un KO et non reporte"
+                     if rapport.get("sans_objet") else "non concluant, pas un KO",
                      ", ".join("%s (%d message(s), %ss)"
                                % (constat["destinataire"], constat["n"],
                                   constat["plus_ancien_s"])
                                for constat in rapport["sans_executeur_vidange"])))
         if rapport.get("erreur"):
             print("courrier %s : KO sonde (%s)" % (args.hote, rapport["erreur"]))
+        elif rapport.get("sans_objet"):
+            # #9946 : motif explicite, jamais un simple « non concluant ».
+            print("courrier %s : sonde sans objet, non reportee (%s)"
+                  % (args.hote, rapport["sans_objet"]["raison"]))
         elif resultat is None:
             print("courrier %s : sonde non passee (%s)"
                   % (args.hote, rapport["pourquoi"]))
@@ -1173,7 +1277,8 @@ def main(argv: list[str] | None = None) -> int:
                   % (args.hote, siege_["persona"],
                      "leve" if siege_["leve"] else "non leve",
                      siege_.get("retablissement") or siege_.get("pourquoi") or "-"))
-    return {"ko": 1, "non-concluant": 3}.get(rapport["verdict"], 0)
+    return {"ko": 1, "non-concluant": 3, "sans-objet": 4}.get(
+        rapport["verdict"], 0)
 
 
 if __name__ == "__main__":
