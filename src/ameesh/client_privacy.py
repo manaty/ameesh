@@ -97,13 +97,17 @@ class PublicText:
         Garde illisible ou incomplète : toute ligne non vide est masquée, sauf
         celles de `safe` (lignes du gabarit de l'appelant, sans texte du
         registre)."""
+        # découpe de la garde (`splitlines` : CR, U+2028… sont des fins de
+        # ligne), rendue en `\n` ; la fin de ligne finale est gardée (N #9955)
+        text = str(text)
+        lines = text.splitlines()
+        tail = "\n" if text.splitlines(keepends=True)[-1:] != lines[-1:] else ""
         if self.unreadable:
             keep = {str(line) for line in safe}
             return "\n".join(line if not line.strip() or line in keep else MASKED_LINE
-                             for line in str(text).split("\n"))
+                             for line in lines) + tail
         if self.scanner is None or not self.cites(text):
             return text
-        lines = str(text).split("\n")
         # la garde lit ligne à ligne, puis par paires (nom coupé par la fin
         # de ligne) : une paire citante perd ses deux lignes
         for _ in range(len(lines)):
@@ -115,4 +119,4 @@ class PublicText:
                 lines[number - 1] = MASKED_LINE
                 if pair and number < len(lines):
                     lines[number] = MASKED_LINE
-        return "\n".join(lines)
+        return "\n".join(lines) + tail

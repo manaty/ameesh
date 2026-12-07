@@ -79,6 +79,17 @@ class PublicTextTest(unittest.TestCase):
                          out.split("\n"))
         self.assertEqual([], _scan(self.root, out))
 
+    def test_fins_de_ligne_de_la_garde(self):
+        """N #9955 : CR, CRLF et U+2028 coupent les lignes comme la garde."""
+        public = client_privacy.PublicText(self.root)
+        for sep in ("\r", "\r\n", "\u2028", "\x85"):
+            text = sep.join(["a", "voir FakeClient", "b", "fin"]) + sep
+            out = public.lines(text)
+            self.assertEqual(["a", client_privacy.MASKED_LINE, "b", "fin"],
+                             out.splitlines(), repr(sep))
+            self.assertTrue(out.endswith("\n"))
+            self.assertEqual([], _scan(self.root, out))
+
     def test_depot_sans_garde_inchange(self):
         empty = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, empty)
@@ -187,7 +198,9 @@ class CopiesPubliquesTest(unittest.TestCase):
         notes, _, _ = release_cutoff.generate_notes(
             project=None, repo=repo, since="", target="HEAD", version="1.0.0",
             cutoff_label="09:00", cutoff_at=0.0, rules=_Rules(), previous=None,
-            floor="patch", floor_reason="", packets=[packet], direct=[], migrations=[])
+            floor="minor", floor_reason="motif FakeClient", packets=[packet], direct=[],
+            migrations=[])
+        # notes écrites par un commit [skip ci] : la CI ne les relit pas
         self.assertNotIn("fakeclient", notes.lower())
         self.assertIn(client_privacy.MASKED_LINE, notes)
 
