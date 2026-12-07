@@ -1382,23 +1382,62 @@ def vm_adapter_descends(repos):
 _RELEASE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)\Z")
 
 
-def release_tag_of(repos, sha: str) -> str | None:
+def _forge_release_tags(repo: str, sha: str) -> set:
+    """#9979: release tags naming `sha` on the repo's `origin`, read-only.
+
+    The staging executor maintains its clone with `git fetch --no-tags`
+    (#4880), so the tag of a freshly released commit is absent locally.
+    `ls-remote` reads the forge without touching the clone; the read is
+    bounded and best-effort, and an unreachable or unreadable remote proves
+    nothing.
+    """
+    from . import canon
+    try:
+        proc = canon._git(repo, "ls-remote", "--tags", "origin", timeout=30.0)
+    except (canon.GitError, canon.GitDeadline, OSError):
+        return set()
+    if proc.returncode != 0:
+        return set()
+    found = set()
+    peeled = {}
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not parts[1].startswith("refs/tags/"):
+            continue
+        name = parts[1][len("refs/tags/"):]
+        if name.endswith("^{}"):
+            peeled[name[:-3]] = parts[0]
+        elif parts[0].lower() == sha:
+            found.add(name)
+    found.update(name for name, commit in peeled.items() if commit.lower() == sha)
+    return {name for name in found if _RELEASE_TAG.fullmatch(name)}
+
+
+def release_tag_of(repos, sha: str, *, forge: bool = False) -> str | None:
     """#9941: the unique release tag naming the staging commit, if any.
 
     Read from the local clones that already prove ancestry. Same uniqueness
     rule as the staging catch-up anchor: several tags on the commit are
     ambiguous and fall back to the untagged wording, and a clone that cannot
     be read proves nothing.
+
+    #9979: with `forge`, when no local clone names the commit, the release
+    tags of `origin` are read read-only (`ls-remote`). The staging mail uses
+    it: the executor's clone is fetched with `--no-tags`, so a new release
+    tag never lands there. The alert keeps the local read, which is enough on
+    the observing host.
     """
     from . import canon
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
         return None
     sha = sha.lower()
     found = set()
+    present = False
     for repo in repos:
         try:
             if canon.git_commit(repo, sha) is None:
                 continue
+            present = True
             listing = canon._git_out(
                 repo, "for-each-ref",
                 "--format=%(refname:strip=2) %(objectname) %(*objectname)",
@@ -1411,6 +1450,9 @@ def release_tag_of(repos, sha: str) -> str | None:
                 continue
             if sha in parts[1:]:
                 found.add(parts[0])
+    if not found and forge and present:
+        for repo in repos:
+            found.update(_forge_release_tags(repo, sha))
     return found.pop() if len(found) == 1 else None
 
 
@@ -1467,7 +1509,7 @@ def vm_adapter_report(db, *, cfg, sha, now):
     return vm_adapter_status(ticks[0] if ticks else None, sha,
                              staging_executor.canon_commit(cfg), now=now,
                              descends=vm_adapter_descends(repos),
-                             tag=release_tag_of(repos, sha))
+                             tag=release_tag_of(repos, sha, forge=True))
 
 
 def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None,
