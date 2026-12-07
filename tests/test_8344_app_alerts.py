@@ -281,6 +281,33 @@ class DeliveryTest(_PgCase):
         self.pass_()
         self.assertEqual(len(self.sender.sent), 3)
 
+    def test_updates_rate_limited_are_summarized_once_per_latest_revision(self):
+        notifier = self.make_notifier(ncfg=self.notify_config(rate_per_minute=1))
+        self.raise_()
+        self.pass_(notifier)
+        self.raise_(text="six tickets", update=True)
+        self.now += 1
+        self.pass_(notifier)
+        self.assertEqual(len(self.sender.sent), 2)
+        self.assertEqual(self.sender.sent[-1][1].kind, "summary")
+        self.raise_(text="seven tickets", update=True)
+        self.now += 1
+        self.pass_(notifier)
+        self.raise_(text="eight tickets", update=True)
+        self.now += 1
+        self.pass_(notifier)
+        bucket = notifier.state["summary"][ALICE]
+        self.assertEqual(len(bucket["raised"]), 1)
+        [member] = bucket["raised"].values()
+        self.assertEqual(member["app_revision"], 4)
+        notifier = self.make_notifier(state=notifier.state, ncfg=notifier.ncfg)
+        self.now += 61
+        self.pass_(notifier)
+        self.assertEqual(len(self.sender.sent), 3)
+        self.assertEqual(self.sender.sent[-1][1].kind, "summary")
+        self.pass_(notifier)
+        self.assertEqual(len(self.sender.sent), 3)
+
     def test_poussee_une_fois_resolue_une_fois(self):
         self.raise_()
         self.pass_()

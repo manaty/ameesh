@@ -5535,6 +5535,7 @@ class Notifier:
         return {"key": entry.get("key") or key_of(alert),
                 "severity": _entry_severity(entry),
                 "type": alert.get("type"),
+                "app_revision": alert.get("app_revision"),
                 "since": since,
                 "episode": episode,
                 "human": human,
@@ -5550,8 +5551,12 @@ class Notifier:
         episode = member.get("episode")
         if episode is None:
             episode = member.get("since")
-        return _notification_id(member.get("key"), member.get("severity"),
-                                member.get("human"), episode)
+        identity = _notification_id(member.get("key"), member.get("severity"),
+                                    member.get("human"), episode)
+        revision = member.get("app_revision")
+        if member.get("type") == app_alerts.ALERT_TYPE and int(revision or 1) > 1:
+            return json.dumps([identity, int(revision)], ensure_ascii=False)
+        return identity
 
     def _owner_human(self, human) -> bool:
         owner = normalize_human(self.ncfg.default_human)
@@ -5621,6 +5626,7 @@ class Notifier:
                 normalized = {"key": member.get("key") or str(identity),
                               "severity": member.get("severity"),
                               "type": member.get("type"),
+                              "app_revision": member.get("app_revision"),
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
@@ -5656,6 +5662,7 @@ class Notifier:
                 normalized = {"key": member.get("key") or str(identity),
                               "severity": member.get("severity"),
                               "type": member.get("type"),
+                              "app_revision": member.get("app_revision"),
                               "since": member.get("since"),
                               "episode": member.get("episode"),
                               "human": human,
@@ -5714,7 +5721,14 @@ class Notifier:
             if not bucket.get("raised") and not bucket.get("resolved"):
                 self.state["summary"].pop(human, None)
             return
-        bucket.setdefault(event, {})[self._summary_member_id(member)] = member
+        members = bucket.setdefault(event, {})
+        if member.get("type") == app_alerts.ALERT_TYPE:
+            for old_id, old in list(members.items()):
+                if (isinstance(old, dict) and old.get("type") == member["type"]
+                        and all(old.get(k) == member.get(k)
+                                for k in ("key", "human", "episode"))):
+                    del members[old_id]
+        members[self._summary_member_id(member)] = member
         if member.get("urgent"):
             # #8345 : un résumé qui contient une urgence traverse les heures
             # calmes (l'urgence ne peut pas attendre 07:00).
