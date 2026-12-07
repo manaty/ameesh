@@ -240,6 +240,12 @@ relectures comme à celle du gel ; tout autre commit lève encore `TargetMoved`.
 Seul un déplacement (`behind`, `diverged`) relance aussitôt : une référence
 illisible (`absent`, `dirty`, `unknown`) sort en 1 avec sa cause. Des contrats
 rouges restent le verdict même si la cible a bougé pendant eux (rc 5).
+#9974 : ce déplacement est aussi reconnu à la **lecture initiale** des
+candidats. Une cible qui atterrit entre `fresh_base` et `paquet-candidats`
+rend une référence que le clone n'a pas encore fetchée (`absent`) : la cible
+est relue, le commit devient local, et la composition repart aussitôt (rc 6)
+sur la nouvelle tête, sans contrat ni poussée, au lieu d'un rc 1 et d'un lot
+d'empreinte §16.
 
 #7754 : après la poussée, la PR existe. La lecture `gh pr view` du corps final
 (GraphQL) peut tomber sous la limite de débit du compte partagé : elle est
@@ -2497,6 +2503,24 @@ def compute_candidates(worktree: Path, target: str, base_sha: str,
         except ValueError:
             payload = None
     if proc.returncode not in (0, 3):
+        # #9974 : la cible peut avancer entre `fresh_base` et cette lecture
+        # (l'atterrissage d'une coupure, par exemple). `paquet-candidats` lit
+        # alors une référence que ce clone n'a pas encore fetchée et refuse
+        # « référence absente du dépôt » : c'est un déplacement de la cible,
+        # pas une panne du composeur. On la relit (le fetch rend le commit
+        # local) et, si la base n'est plus sa tête, `TargetMoved` fait
+        # relancer la composition tout de suite (rc 6) au lieu d'un rc 1 et
+        # d'un lot d'empreinte §16.
+        text = _output(proc)
+        if "le code exécuté n'est pas" in text:
+            fresh = fresh_base(worktree, target)
+            if fresh != base_sha:
+                raise TargetMoved(
+                    "la cible %s a avancé entre la base %s et la lecture des "
+                    "candidats (%s) : %s ; rien n'est poussé, recomposition "
+                    "immédiate sur la nouvelle tête"
+                    % (target, base_sha[:12], fresh[:12], _tail(text)),
+                    base=base_sha, head=fresh)
         if payload and payload.get("errors"):
             raise PaquetAutoError(
                 "paquet-candidats : liste inutilisable (rc %d), on ne compose "
