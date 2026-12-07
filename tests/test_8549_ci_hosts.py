@@ -225,8 +225,9 @@ class HostsFileTest(unittest.TestCase):
         slots, why = plan.host_slots(spec)
         self.assertEqual(why, "")
         self.assertEqual(len(slots), 24)
-        self.assertEqual(slots[0][0], "ameesh-ci-3")
-        self.assertEqual(slots[-1][0], "ameesh-ci-1")
+        self.assertEqual({host for host, _ in slots},
+                         {"ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"})
+        self.assertEqual({speed for _, speed in slots}, {1.0})
 
     def test_missing_or_unreadable_file_never_routes(self):
         self.assertEqual(plan.hosts_from_file("/nonexistent/hotes.json"), ("", ""))

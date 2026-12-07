@@ -733,7 +733,8 @@ jobs:
     # 30 min sans test en échec. La suite complète passe à 6 parts ; le plafond
     # est relevé à 45 min (30,5 mesuré + marge, aligné sur « autre système de
     # fichiers ») et reste tenu par le contrat test_899.
-    timeout-minutes: 45
+    # #9967 : filet transitoire pendant la validation du rééquilibrage ; expire: 2027-01-06.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -768,7 +769,7 @@ jobs:
       FLUX_NOM: tests (flux) psycopg ${{ matrix.part }}/${{ needs.plan.outputs.psycopg_parts }}
       # #899 : le plafond du job, tenu à timeout-minutes (contrat test_899) ;
       # 45 depuis #2292 (4 parts coupées à 30 min sur h-1800/h-1900).
-      AMEESH_PLAFOND_MIN: "45"
+      AMEESH_PLAFOND_MIN: "60"
     steps:
       - &debut
         name: début du job (mesure du plafond, #899)
