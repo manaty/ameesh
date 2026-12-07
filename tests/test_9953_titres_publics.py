@@ -92,7 +92,23 @@ class PublicTextTest(unittest.TestCase):
         public = client_privacy.PublicText(self.root)
         self.assertTrue(public.unreadable)
         self.assertEqual("lot #3", public.title(3, "Garde CI"))
-        self.assertEqual("texte", public.lines("texte"))
+        # revue impl-11 sur 32fade67 : rien n'est vérifiable, toute ligne non
+        # vide est masquée, sauf les lignes sûres déclarées par l'appelant
+        self.assertEqual([client_privacy.MASKED_LINE, "", client_privacy.MASKED_LINE],
+                         public.lines("voir FakeClient\n\ntexte").split("\n"))
+        self.assertEqual(["ameesh-work: 5", client_privacy.MASKED_LINE],
+                         public.lines("ameesh-work: 5\nFakeClient",
+                                      safe=["ameesh-work: 5"]).split("\n"))
+
+    def test_garde_incomplete_n_est_pas_une_absence(self):
+        for missing in (client_privacy.GUARD, client_privacy.PRINTS):
+            root = _guarded_root(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, root)
+            os.remove(os.path.join(root, missing))
+            public = client_privacy.PublicText(root)
+            self.assertIn("incomplète", public.unreadable, missing)
+            self.assertEqual("lot #3", public.title(3, "Garde CI"))
+            self.assertEqual(client_privacy.MASKED_LINE, public.lines("voir FakeClient"))
 
     def test_garde_lue_a_la_revision(self):
         repo = tempfile.mkdtemp()
@@ -109,6 +125,10 @@ class PublicTextTest(unittest.TestCase):
         self.assertEqual("lot #1", client_privacy.PublicText.at(repo, "HEAD").title(1, FAKE))
         self.assertEqual(FAKE, client_privacy.PublicText.at(repo, bare).title(1, FAKE))
         self.assertTrue(client_privacy.PublicText.at(repo, "absente").unreadable)
+        # une révision qui ne porte qu'un des deux fichiers : incomplète
+        git("rm", "-q", client_privacy.PRINTS)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "sans")
+        self.assertIn("incomplète", client_privacy.PublicText.at(repo, "HEAD").unreadable)
 
 
 class CopiesPubliquesTest(unittest.TestCase):
@@ -133,6 +153,43 @@ class CopiesPubliquesTest(unittest.TestCase):
         self.assertIn("- #8 `%s`: Garde CI" % ("b" * 12), body)
         self.assertIn(client_privacy.MASKED_LINE, body)
         self.assertEqual([], _scan(self.root, body))
+
+    def test_corps_de_pr_de_paquet_garde_illisible(self):
+        with open(os.path.join(self.root, client_privacy.PRINTS), "w") as h:
+            h.write("illisible\n")
+        composition = paquet_auto.Composition(
+            units=[paquet_auto.Unit(7, "a" * 40, "c" * 40)],
+            discarded=[paquet_auto.Discarded(9, "conflit", "fichiers : fakeclient/x.py")],
+            head="e" * 40)
+        candidates = [paquet_auto.Candidate(7, "a" * 40, title="Retirer FakeClient")]
+        body = paquet_auto.pr_body(
+            name="h-test", target="main", base_sha="f" * 40, carrier=5,
+            composition=composition, candidates=candidates, tests=None,
+            inclusion_rc=0, freeze_seconds=1.0, root=self.root,
+            composition_text="copie : FakeClient\nautre ligne")
+        self.assertNotIn("akeclient", body.lower().replace(" ", ""))
+        self.assertTrue(body.startswith("ameesh-work: 5\n"))   # gabarit gardé
+        self.assertIn("- #7 `%s`: lot #7" % ("a" * 12), body)
+        self.assertNotIn("autre ligne", body)
+        self.assertNotIn("fichiers :", body)
+
+    def test_notes_de_release_garde_illisible(self):
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo)
+        _guarded_root(repo)
+        os.remove(os.path.join(repo, client_privacy.PRINTS))
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "g"]):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
+        packet = release_cutoff.Packet(
+            pr=1, branch="lot-fakeclient", package="h-test", units=[7],
+            manifest="", excluded=[(9, "conflit avec FakeClient")])
+        notes, _, _ = release_cutoff.generate_notes(
+            project=None, repo=repo, since="", target="HEAD", version="1.0.0",
+            cutoff_label="09:00", cutoff_at=0.0, rules=_Rules(), previous=None,
+            floor="patch", floor_reason="", packets=[packet], direct=[], migrations=[])
+        self.assertNotIn("fakeclient", notes.lower())
+        self.assertIn(client_privacy.MASKED_LINE, notes)
 
     def test_notes_de_release(self):
         repo = tempfile.mkdtemp()

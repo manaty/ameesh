@@ -8044,14 +8044,20 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         "- Unités : %s." % units,
         "- Écartés : %s." % discarded,
     ]
+    # lignes recopiées du registre : seules masquées en bloc si la garde est
+    # illisible, le gabarit (porteur, cible, têtes) reste lisible
+    registry: list[str] = []
     for item in composition.discarded:
         detail = (" — " + _one_line(item.detail)) if item.detail else ""
         lines.append("  - #%d : %s%s." % (item.lot, item.reason, detail))
+        registry.append(lines[-1])
     for unit in composition.units:
         candidate = by_lot.get(unit.lot)
         title = public.title(unit.lot, _one_line(candidate.title if candidate else "")[:160])
         lines.append("- #%d `%s`%s" % (
             unit.lot, unit.source[:12], (": " + title) if title else ""))
+        if title and title != "lot #%d" % unit.lot:
+            registry.append(lines[-1])    # « lot #N » : du gabarit, lisible
     if tests is None:
         lines.append("- Tests par unité : aucun résultat consigné dans ce "
                      "corps ; les séries directes jouent avant la poussée "
@@ -8075,7 +8081,9 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         lines += ["## Copie de la composition", "",
                   "Copie lisible ; l’instantané ameesh de cette tête fait autorité.",
                   "", composition_text]
-    return public.lines("\n".join(lines))
+        registry.append(composition_text)
+    return public.lines("\n".join(lines),
+                        safe=[line for line in lines if line not in registry])
 
 
 def mail_body(*, name: str, target: str, base_sha: str, carrier: int,

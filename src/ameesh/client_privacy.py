@@ -9,10 +9,12 @@ textes sont lus ici avec les empreintes du dépôt publié : un titre qui cite u
 client devient « lot #N », une autre ligne citante est remplacée par
 :data:`MASKED_LINE`. La composition et la release continuent.
 
-Le dépôt sans garde (aucun script ni fichier d'empreintes) n'est pas filtré,
-comme sa CI. Une garde illisible masque tous les titres (jamais de citation
-muette) sans toucher au reste du texte : la CI du dépôt la refusera de toute
-façon (code 2).
+Le dépôt sans garde (ni script ni fichier d'empreintes) n'est pas filtré,
+comme sa CI. Une garde incomplète (un seul des deux fichiers) ou illisible ne
+peut rien vérifier : tous les titres deviennent « lot #N » et toute ligne du
+texte publié est masquée, sauf celles que l'appelant déclare sûres (gabarit
+sans contenu du registre). Jamais de citation muette (revue impl-11 sur
+32fade67).
 """
 from __future__ import annotations
 
@@ -43,7 +45,12 @@ class PublicText:
         self.unreadable = ""
         guard = os.path.join(str(root), GUARD)
         prints = os.path.join(str(root), PRINTS)
-        if not (os.path.isfile(guard) and os.path.isfile(prints)):
+        present = [os.path.isfile(guard), os.path.isfile(prints)]
+        if not any(present):
+            return                        # dépôt sans garde : non filtré
+        if not all(present):
+            self.unreadable = "garde incomplète : %s absent" % (
+                GUARD if not present[0] else PRINTS)
             return
         try:
             module = _load_guard(guard)
@@ -66,7 +73,7 @@ class PublicText:
             for rel in (GUARD, PRINTS):
                 spec = "%s:%s" % (rev, rel.replace(os.sep, "/"))
                 if git("cat-file", "-e", spec).returncode:
-                    return cls(root)  # dépôt sans garde à cette révision
+                    continue          # absent : `cls(root)` dit sans garde ou incomplète
                 path = os.path.join(root, rel)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "wb") as handle:
@@ -84,8 +91,16 @@ class PublicText:
             return "lot #%d" % lot
         return title
 
-    def lines(self, text: str) -> str:
-        """Le texte, chaque ligne qui cite un client remplacée par MASKED_LINE."""
+    def lines(self, text: str, safe=()) -> str:
+        """Le texte, chaque ligne qui cite un client remplacée par MASKED_LINE.
+
+        Garde illisible ou incomplète : toute ligne non vide est masquée, sauf
+        celles de `safe` (lignes du gabarit de l'appelant, sans texte du
+        registre)."""
+        if self.unreadable:
+            keep = {str(line) for line in safe}
+            return "\n".join(line if not line.strip() or line in keep else MASKED_LINE
+                             for line in str(text).split("\n"))
         if self.scanner is None or not self.cites(text):
             return text
         lines = str(text).split("\n")
