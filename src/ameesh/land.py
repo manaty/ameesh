@@ -397,7 +397,10 @@ def gates(project, path: str, *, files=None, timeout: float = GATE_TIMEOUT_S) ->
 GH_TIMEOUT = 124
 
 
-def _gh(args: list[str], *, timeout: float = 60.0) -> subprocess.CompletedProcess:
+def _gh(args: list[str], *, timeout: float = 60.0,
+        input: str | None = None) -> subprocess.CompletedProcess:
+    # `input` (#9972) is the JSON body of `gh api … --input -`: the Git Data
+    # API writes (commit object, unforced ref update) carry it on stdin.
     # #9865 : une PR ouverte par le feu ne cite aucun contenu d'un dépôt privé
     # dans un dépôt public ; le refus nomme la référence, rien n'est publié.
     from .github_publication import refusal
@@ -405,7 +408,7 @@ def _gh(args: list[str], *, timeout: float = 60.0) -> subprocess.CompletedProces
     if refused:
         return subprocess.CompletedProcess(["gh", *args], 1, "", refused)
     try:
-        return subprocess.run(["gh", *args], capture_output=True, text=True,
+        return subprocess.run(["gh", *args], input=input, capture_output=True, text=True,
                               timeout=timeout, check=False,
                               env=dict(os.environ, AMEESH_GITHUB_PRIORITY="gate"))
     except subprocess.TimeoutExpired as exc:
