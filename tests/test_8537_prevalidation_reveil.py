@@ -597,6 +597,27 @@ class _FakeDemandDomain:
         self.rows.pop((int(lot), str(head)), None)
 
 
+class _Clock:
+    """#9960 : horloge injectée, murale et monotone, avancées ensemble.
+
+    Les deux bases restent distinctes (epoch murale, monotone) pour qu'un
+    mélange des deux horloges se voie au lieu de passer par coïncidence."""
+
+    def __init__(self, *, wall=NOW, monotonic=1_000.0):
+        self.wall = float(wall)
+        self.monotonic_now = float(monotonic)
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.monotonic_now
+
+    def advance(self, seconds):
+        self.wall += float(seconds)
+        self.monotonic_now += float(seconds)
+
+
 class AfterFreezeSkipTest(unittest.TestCase):
     """Témoins (a)/(b)/(c) : la demande naît et meurt avec l'appel du gel."""
 
@@ -716,17 +737,33 @@ class AfterFreezeSkipTest(unittest.TestCase):
         Sous l'échéance du gel (`caller_deadline(limit=freeze_deadline())`,
         comme `work milestone ... frozen`), chaque issue de transport lève la
         demande ; et un appelant tué avant sa sortie laisse une ligne qui
-        expire au plus à la borne murale du gel (`FREEZE_BUDGET_S`)."""
+        expire au plus à la borne murale du gel (`FREEZE_BUDGET_S`).
+
+        #9960 : l'horloge du témoin est injectée dans les deux lectures du
+        code (monotone pour la borne, murale pour `waiting_until`) ; la borne
+        attendue est celle du gel, jamais l'instant où le banc a monté ses
+        mocks. La latence simulée de 90 s (un runner chargé) ne la déplace
+        pas."""
         for cause in calls.TRANSPORT_OUTCOMES:
             for killed in (False, True):
                 with self.subTest(cause=cause, killed=killed):
                     self.domain = _FakeDemandDomain()
+                    clock = _Clock()
+                    freeze = calls.freeze_deadline(clock=clock.monotonic)
+                    started = clock.time()
+                    # latence simulée : contrôles statiques du gel et runner
+                    # chargé, entre la borne du gel et l'appel du gel.
+                    clock.advance(90.0)
+                    deadline = calls.caller_deadline(
+                        clock=clock.monotonic, limit=freeze)
 
                     def refused(*_args, cause=cause, **_kwargs):
                         raise calls.prevalidation.PrevalidationError(cause, "x")
 
-                    started = time.time()
                     with self._stack() as stack:
+                        stack.enter_context(mock.patch.object(
+                            calls, "time", SimpleNamespace(
+                                time=clock.time, monotonic=clock.monotonic)))
                         for name, value in (
                                 ("composer_tested", None),
                                 ("repository", "/tree"),
@@ -749,14 +786,15 @@ class AfterFreezeSkipTest(unittest.TestCase):
                             stack.enter_context(mock.patch.object(
                                 calls, "_close_demand"))
                         got = calls.after_freeze(
-                            None, object(), 8537, SHA,
-                            deadline=calls.caller_deadline(
-                                limit=calls.freeze_deadline()))
+                            None, object(), 8537, SHA, deadline=deadline)
                     self.assertEqual(got["state"], "unavailable")
                     self.assertEqual(len(self.domain.opened), 1)
                     until = self.domain.opened[0][2]
-                    self.assertLessEqual(
-                        until, started + calls.FREEZE_BUDGET_S + 1.0)
+                    # La demande expire exactement à la borne murale du gel,
+                    # ni après (l'hôte resterait éveillé) ni avant (elle
+                    # serait levée trop tôt) : les 90 s de latence simulée
+                    # sont absorbées par l'échéance, pas ajoutées au mur.
+                    self.assertEqual(until, started + calls.FREEZE_BUDGET_S)
                     if killed:
                         self.assertEqual(list(self.domain.rows.values()), [until])
                     else:
