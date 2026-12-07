@@ -4839,6 +4839,16 @@ class Notifier:
                     covered = set(still_live)
                 else:
                     covered = set(previous)
+                # #9892 (B cx2) : un destinataire servi en mode passif parce
+                # que le lot attendait son véhicule (`slo_vehicle_wait`) n'est
+                # plus couvert quand l'attente devient actionnable au même
+                # palier (CI de paquet rouge, PR immobile, sortie du véhicule) :
+                # il reçoit alors un seul courrier qui réveille. Le registre
+                # `vehicle_passive` se vide à cette remise : un retour au mode
+                # passif puis une nouvelle bascule ne refont pas de rafale.
+                for name in (entry or {}).get("vehicle_passive") or ():
+                    if name in covered and not alert_briefs.slo_vehicle_wait(alert, name):
+                        covered.discard(name)
             try:
                 titles = {}
                 for lot in _alert_lot_ids(alert)[:12]:
@@ -4988,6 +4998,7 @@ class Notifier:
             # #6642 (accepté par mesh-design, #207423) : ne pas l'ajouter pour
             # mesurer — `lot`, `step` et `level` sont dans le payload.
             delivered = []
+            vehicle_passive: set = set()
             suppressed: set = set()
             # #7625 : un compte rendu de pause budget ne se répète pas tant que
             # l'état n'a pas changé. L'identité est celle de la pause (famille
@@ -5069,6 +5080,9 @@ class Notifier:
                                                    int(mail.REPORT_REMIND_S // 3600)))
                             continue
                     delivered.append(name)
+                    if (kind == "slo_breach" and mode != "wake"
+                            and alert_briefs.slo_vehicle_wait(alert, name)):
+                        vehicle_passive.add(name)
                     self.log("[%s] %s delivered to %s [%s: %s]" % (
                         kind, "reminder" if meta["reminder"] else "mail", name,
                         mode, reason))
@@ -5102,7 +5116,13 @@ class Notifier:
                                  # #3100 : remis par ce notificateur, aux
                                  # seuls vivants ; `to` fait foi ensuite.
                                  "live_routed": True,
-                                 "to": sorted(set((entry or {}).get("to") or ()) | set(delivered))}
+                                 "to": sorted(set((entry or {}).get("to") or ()) | set(delivered)),
+                                 # #9892 : servis en mode passif d'attente de
+                                 # véhicule, à réveiller une fois si l'attente
+                                 # devient actionnable au même palier.
+                                 "vehicle_passive": sorted(
+                                     (set((entry or {}).get("vehicle_passive") or ())
+                                      - set(delivered)) | vehicle_passive)}
             elif entry is None:
                 reset_rebriefed = None
                 if kind == "budget_pause_long":
