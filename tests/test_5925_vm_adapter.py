@@ -255,7 +255,31 @@ class AdapterTest(PgTestCase):
                               "AND object='burst' ORDER BY id DESC LIMIT 1")[0]['data']
         self.assertEqual((event['role'], event['mail_id']), ('role', 17))
 
-    def test_ready_hub_candidate_does_not_wake_the_drained_vm(self):
+    def test_a_running_staging_sequence_holds_the_wake_effect(self):
+        # #9984 B (ameesh-cx2) : un reveil ne peut pas demarrer pendant une
+        # sequence de staging ; il attend le tick suivant, et aucun poweron
+        # n'est commis. Le marqueur durable `poweron_at` rend la preuve
+        # d'arret douteuse pour la sequence suivante.
+        import time
+        from ameesh import staging_watch
+        snap = lambda state: dict(run='staging-holds-wake', sha='a' * 40,
+                                  state=state, started=1,
+                                  deadline=time.time() + 600, hosts={})
+        staging_watch.record(self.db, snap('running'), exclusive=True)
+        self.addCleanup(staging_watch.record, self.db, snap('completed'))
+        self.operations.listing.return_value = [dict(
+            name='role', releve='election', lease_live=False, status='idle',
+            admitted_hosts=['burst'], vm_wake_mail_id=17)]
+        self.provider.state.return_value = 'stopped'
+        self.observe_old('stopped')
+        status = dict(holder=None, candidates=[dict(host='burst', declared=True,
+                                                    admitted=True, preference_rank=0)])
+        with mock.patch('ameesh.vm_adapter.election.status', return_value=status):
+            result = self.tick()
+        self.assertIn('staging in progress', result)
+        self.provider.action.assert_not_called()
+
+    def test_a_ready_hub_candidate_does_not_wake_the_drained_vm(self):
         # #8121: le hub (jamais une cible de l'adaptateur) est prêt et ses
         # prises sont ouvertes ; le candidat de la VM endormie n'a pas de
         # relevé frais, mais son placement déclaré ne doit pas la rallumer.

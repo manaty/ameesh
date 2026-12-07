@@ -373,6 +373,17 @@ class Queue:
                              (host, generation, epoch, state))
         return rows[0]['status'] if rows else None
 
+    def powering(self, host):
+        """#9984: a power-on effect is in flight or unconfirmed for `host`.
+
+        `started` records `poweron_at` before the provider command and
+        `healthy` clears it once the host answers; the durable marker is doubt,
+        never the proof of an off host."""
+        rows = self.db.query(
+            "SELECT 1 AS ok FROM vm_adapter_observations "
+            "WHERE host=%s AND poweron_at IS NOT NULL", (host,))
+        return bool(rows)
+
     def stop_intent(self, request):
         # Durable BEFORE the external shutdown: native loss detection already
         # recognizes an idle-drained attempt as intentionally unavailable.

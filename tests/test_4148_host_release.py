@@ -79,10 +79,12 @@ class StagingOffTest(unittest.TestCase):
         row.update(extra)
         return row
 
-    def reason(self, control=None, capacity="burst", status="done"):
+    def reason(self, control=None, capacity="burst", status="done",
+               powering=False):
         store = NS(host_lifecycle=NS(get=lambda host: control or self.control()))
         queue = mock.Mock()
         queue.status.return_value = status
+        queue.powering.return_value = powering
         with mock.patch.object(host_release.storage, "of", return_value=store), \
                 mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
                            return_value=queue):
@@ -102,6 +104,7 @@ class StagingOffTest(unittest.TestCase):
             "release not settled": dict(control=self.control(release_state="draining")),
             "claims open": dict(control=self.control(claims_open=True)),
             "wake requested": dict(control=self.control(return_requested_ts=1.0)),
+            "power-on in flight": dict(powering=True),
             "stop request pending": dict(status="pending"),
             "stop request obsolete": dict(status="obsolete"),
             "baseline host": dict(capacity="baseline"),

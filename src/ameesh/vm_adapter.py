@@ -52,7 +52,10 @@ that started after the evidence read is seen, and no start can slip between
 that read and the effect. The stop waits for the next tick once the sequence
 ends. Symmetrically, a staging start refuses while the halt command may run:
 `halt intent` is committed before the command, so a crash after the effect
-still leaves a durable blocker.
+still leaves a durable blocker. #9984: a power-on effect takes the same lock
+and refuses while a sequence runs, and `poweron_at` is committed before the
+provider command, so a staging start that follows sees an unconfirmed wake as
+doubt instead of an off host.
 """
 from __future__ import annotations
 
@@ -1699,6 +1702,12 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 if request.get('result') != POWERON_REFUSED:
                     q.finish(request, 'pending', POWERON_REFUSED)
                 return 'poweron not allowed'
+            # #9984 B (ameesh-cx2): a wake effect is serialized with a staging
+            # sequence, like the halt below. `poweron_at` stays durable until
+            # `healthy`, so a sequence that starts after this tick sees it.
+            refusal = staging_hold(tx)
+            if refusal:
+                return refusal
             q.started(host)
             provider.action(target, 'poweron')
             if request.get('result') == POWERON_REFUSED:
@@ -1707,6 +1716,9 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
         if state == 'stopped':
             if observed['off_ts'] is None or now - observed['off_ts'] < policy['min_off_s']:
                 return 'off hysteresis'
+            refusal = staging_hold(tx)
+            if refusal:
+                return refusal
             q.started(host)
             provider.action(target, 'poweron')
             return 'starting'

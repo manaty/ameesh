@@ -576,6 +576,23 @@ arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
   esac
   return 1
 }
+# #9984 B (ameesh-cx2) : la detection precede le verrou et le debut exclusif.
+# Revalide chaque VM reportee : au depart, un reveil dans l'intervalle arrete
+# la sequence avant toute mutation ; a la fin, il interdit l'attestation.
+DRAINED_PERDUE=
+revalider_reportees() {
+  local nom raison
+  DRAINED_PERDUE=
+  for nom in ${DRAINED_AGENTS[@]+"${DRAINED_AGENTS[@]}"}; do
+    if raison=$(arrete_burst "$nom"); then
+      DRAINED_RAISON[$nom]=$raison
+    else
+      DRAINED_PERDUE=$nom
+      return 1
+    fi
+  done
+  return 0
+}
 if [ "$A_BLANC" = 0 ]; then
   restauration=()
   for nom in "${HOTES[@]}"; do
@@ -1613,6 +1630,18 @@ fi
 [ "$rc_suivi" -eq 0 ] || exit "$rc_suivi"
 SUIVI_DEMARRE=1
 lancer_battement
+# #9984 B (ameesh-cx2) : la detection a eu lieu avant le verrou et le debut
+# exclusif. Une fois la sequence publiee `running`, revalide la preuve : un
+# reveil dans l'intervalle est vu, et l'adaptateur refuse tout poweron tant
+# que la sequence tient le journal partage. Rien n'a encore ete modifie.
+if ! revalider_reportees; then
+  echo "  $DRAINED_PERDUE : preuve d'arret solde perdue (reveil en cours) ; sequence arretee avant toute mutation" >&2
+  trace "$DRAINED_PERDUE" verifier ko "preuve d'arret solde perdue : reveil en cours, sequence arretee avant toute mutation"
+  arreter_battement
+  publier_suivi failed || true
+  SUIVI_DEMARRE=0
+  exit 1
+fi
 if [ "$POSTE_ABSENT" = 1 ]; then
   trace pc-smichea absent reporte "$POSTE_RAISON"
   echo "  pc-smichea : absent (reporte) — $POSTE_RAISON"
@@ -2139,6 +2168,15 @@ if [ "${#SANS_OBJET[@]}" -gt 0 ]; then
 fi
 if [ "${#NON_CONCLUANTS[@]}" -gt 0 ]; then
   echo "sonde non concluante (reportee au staging suivant) : ${NON_CONCLUANTS[*]}" >&2
+fi
+# #9984 B (ameesh-cx2) : revalide la preuve d'arret avant d'attester. Un
+# reveil survenu pendant la sequence (ou un poweron deja engage) interdit de
+# presenter cet hote comme absent : la sequence finit partielle, sans
+# attestation, et le staging suivant le prendra a son reveil.
+if ! revalider_reportees; then
+  SEQUENCE_COMPLETE=0
+  echo "  $DRAINED_PERDUE : preuve d'arret solde perdue avant l'attestation (reveil en cours) ; aucune attestation staging" >&2
+  trace "$DRAINED_PERDUE" verifier ko "preuve d'arret solde perdue avant attestation : reveil en cours, aucune attestation"
 fi
 echo "traces : $JOURNAL"
 trace sequence sequence ok

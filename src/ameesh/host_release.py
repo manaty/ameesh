@@ -151,10 +151,11 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
     reading and refuses ssh: it is a powered-off workstation, not a missing
     agent VM. The proof is the settled stop request of the current generation
     and release epoch (`idle-drained` `done`, #5932), read on a host the canon
-    classes `burst`, with claims closed, a `draining` lifecycle and no wake
-    requested: a `lost` host, a wake in progress or any unreadable evidence is
-    doubt and keeps the host required. The returned reason starts with the
-    exact `STAGING_OFF_MARKER` prefix, the only value consumers trust."""
+    classes `burst`, with claims closed, a `draining` lifecycle, no wake
+    requested and no power-on in flight (`poweron_at` unset): a `lost` host, a
+    wake in progress or any unreadable evidence is doubt and keeps the host
+    required. The returned reason starts with the exact `STAGING_OFF_MARKER`
+    prefix, the only value consumers trust."""
     try:
         if canons is None:
             canons, unknown = _canon_read(cfg)
@@ -177,7 +178,13 @@ def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
         generation = control.get("generation")
         epoch = control.get("release_epoch")
         from .storage.postgres.vm_adapter import Queue
-        if Queue(db).status(host, generation, epoch, "idle-drained") != "done":
+        queue = Queue(db)
+        # A power-on already committed is in flight: the stop request may still
+        # read `done` while the VM boots (the adapter writes `poweron_at`
+        # before its provider command and clears it once the host answers).
+        if queue.powering(host):
+            return None
+        if queue.status(host, generation, epoch, "idle-drained") != "done":
             return None
         return ("%s: stop request done (generation %s, release epoch %s), "
                 "claims closed" % (STAGING_OFF_MARKER, generation, epoch))

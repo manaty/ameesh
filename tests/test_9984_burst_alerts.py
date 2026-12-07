@@ -68,7 +68,7 @@ def alert_types(*, current=None, ctl=None, proof="burst idle-drained: stop done"
 class ProofWiringTest(unittest.TestCase):
     """#9984 : les alertes lisent la vraie preuve `staging_off_reason`."""
 
-    def alerts(self, *, status):
+    def alerts(self, *, status, powering=False):
         from types import SimpleNamespace as NS
         card = NS(title=HOST, fiche=NS(data={"capacity": "burst"}, policy=NS()))
         canon = NS(id="c", hosts=[card],
@@ -76,6 +76,7 @@ class ProofWiringTest(unittest.TestCase):
         store = mock_store(reading(), control())
         queue = mock.Mock()
         queue.status.return_value = status
+        queue.powering.return_value = powering
         with mock.patch.object(storage, "of", return_value=store), \
                 mock.patch("ameesh.canon.load_configured", return_value=[canon]), \
                 mock.patch("ameesh.storage.postgres.vm_adapter.Queue",
@@ -85,6 +86,11 @@ class ProofWiringTest(unittest.TestCase):
 
     def test_a_settled_request_is_the_proof(self):
         self.assertEqual(self.alerts(status="done"), [])
+
+    def test_a_poweron_in_flight_is_doubt(self):
+        types = self.alerts(status="done", powering=True)
+        for kind in ("host_disk_soon_full", "docker_storage_unavailable"):
+            self.assertIn(kind, types)
 
     def test_a_pending_request_is_doubt(self):
         types = self.alerts(status="pending")

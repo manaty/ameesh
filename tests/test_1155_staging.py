@@ -128,9 +128,24 @@ printf 'venv-python %s\n' "$*" >> "$state/calls.log"
 if [ "${1:-}" = "-" ]; then exit 0; fi   # notification
 # #9984 : arret solde d'une VM burst, sur scenario explicite seulement.
 if [ "${1:-}" = -m ] && [ "${2:-}" = ameesh.host_cli ]; then
-  if [ "${3:-}" = staging-off ] && grep -qx "burst=$4" "$state/scenario" 2>/dev/null; then
-    echo "burst idle-drained: stop request done (generation 1, release epoch 1), claims closed"
-    exit 0
+  if [ "${3:-}" = staging-off ]; then
+    # #9984 B (ameesh-cx2) : preuve qui ne tient que N lectures, pour eprouver
+    # la revalidation apres le verrou puis avant l'attestation.
+    limite=$(sed -n "s/^burst-\([0-9][0-9]*\)=$4\$/\1/p" "$state/scenario" 2>/dev/null | head -1)
+    if [ -n "$limite" ]; then
+      compte=$(cat "$state/burst-$4.count" 2>/dev/null || echo 0)
+      compte=$((compte + 1))
+      printf '%s\n' "$compte" > "$state/burst-$4.count"
+      if [ "$compte" -le "$limite" ]; then
+        echo "burst idle-drained: stop request done (generation 1, release epoch 1), claims closed"
+        exit 0
+      fi
+      exit 1
+    fi
+    if grep -qx "burst=$4" "$state/scenario" 2>/dev/null; then
+      echo "burst idle-drained: stop request done (generation 1, release epoch 1), claims closed"
+      exit 0
+    fi
   fi
   exit 1
 fi
@@ -1987,6 +2002,29 @@ class StagingTest(unittest.TestCase):
         self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
         self.assertIn('--hote ameesh-agents-1=', ligne)
         self.assertIn('--hote ameesh-agents-3=', ligne)
+
+    def test_burst_proof_lost_before_start_stops_the_sequence(self):
+        """#9984 B (ameesh-cx2) : la preuve lue avant le verrou est revalidee
+        une fois la sequence publiee `running`. Perdue, rien n'est mute."""
+        (self.state / 'scenario').write_text('burst-1=ameesh-agents-2\n')
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 1, p.stderr + p.stdout)
+        self.assertIn("preuve d'arret solde perdue", p.stderr)
+        self.assertEqual(self.actions(), [])
+        self.assertFalse([t for t in self.traces()
+                          if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent'])
+        self.assertFalse([l for l in self.calls() if 'actif.py' in l])
+
+    def test_burst_proof_lost_before_attestation_withholds_it(self):
+        """#9984 B (ameesh-cx2) : un reveil survenu pendant la sequence
+        n'est jamais presente comme absent dans l'attestation."""
+        (self.state / 'scenario').write_text('burst-2=ameesh-agents-2\n')
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn("preuve d'arret solde perdue avant l'attestation", p.stderr)
+        self.assertIn('aucune attestation staging', p.stderr)
+        self.assertIn(('ameesh-agents-1', 'installer'), self.actions())
+        self.assertFalse([l for l in self.calls() if 'actif.py' in l])
 
     def test_vm_backup_failure_migrates_nothing(self):
         """Dump serveur en echec : ni migration ni installation."""
