@@ -51,6 +51,29 @@ class WorkerDriftTest(unittest.TestCase):
             self.assertFalse(descends(new, old[:12]))
             self.assertFalse(descends(old, 'f' * 12))
 
+    def test_release_tag_at_staging_commit(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(['git', '-C', repo, *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            git('commit', '--allow-empty', '-m', 'release')
+            tagged = git('rev-parse', 'HEAD')
+            git('tag', 'v1.2.3')
+            self.assertEqual('v1.2.3',
+                             staging_watch.release_tag_of([repo], tagged))
+            git('commit', '--allow-empty', '-m', 'head')
+            untagged = git('rev-parse', 'HEAD')
+            self.assertIsNone(staging_watch.release_tag_of([repo], untagged))
+            git('tag', '-a', 'v1.2.4', '-m', 'release', untagged)
+            self.assertEqual('v1.2.4',
+                             staging_watch.release_tag_of([repo], untagged))
+            git('tag', 'v1.2.5', untagged)
+            self.assertIsNone(staging_watch.release_tag_of([repo], untagged))
+            self.assertIsNone(staging_watch.release_tag_of([repo], 'f' * 40))
+
     def test_runtime_and_canon_drift_are_visible(self):
         alert, = self.findings(tick(running_venv='venv-123456789abc', canon_ref='old'))
         self.assertIn('123456789abc', alert['detail'])
@@ -58,6 +81,17 @@ class WorkerDriftTest(unittest.TestCase):
 
     def test_matching_versions_are_quiet(self):
         self.assertEqual([], self.findings(tick()))
+
+    def test_tagged_staging_names_the_tag_and_the_office_gesture(self):
+        alert, = self.findings(tick(canon_ref='old'), tag='v2.5.1')
+        self.assertIn('taguée v2.5.1', alert['detail'])
+        self.assertIn('ameesh-vm-adapter-catchup', alert['detail'])
+        self.assertNotIn('attend tag', alert['detail'])
+
+    def test_untagged_staging_waits_for_a_tag(self):
+        alert, = self.findings(tick(canon_ref='old'))
+        self.assertIn('sans tag: en retard, attend tag', alert['detail'])
+        self.assertNotIn('ameesh-vm-adapter-catchup', alert['detail'])
 
     def test_symlink_update_does_not_hide_old_running_worker(self):
         self.assertTrue(self.findings(tick(running_venv='venv-' + 'b' * 12)))
@@ -159,12 +193,37 @@ class WorkerDriftTest(unittest.TestCase):
                                   return_value={'state': 'rattrape'}):
             self.assertEqual('rattrape', actif.rapport_worker(SHA)['state'])
 
+    def test_report_reads_the_tag_from_the_staging_commit(self):
+        store = mock.Mock()
+        store.events.recent_type.return_value = [tick()]
+        with mock.patch.object(staging_watch.storage, 'of', return_value=store), \
+                mock.patch.object(staging_watch, 'ancestry_repos',
+                                  return_value=['repo']), \
+                mock.patch.object(staging_watch, 'release_tag_of',
+                                  return_value='v2.5.1') as tag_of, \
+                mock.patch.object(staging_watch, 'vm_adapter_descends',
+                                  return_value=lambda a, b: False), \
+                mock.patch('ameesh.staging_executor.canon_commit',
+                           return_value='same'):
+            report = staging_watch.vm_adapter_report(
+                mock.Mock(), cfg=mock.Mock(), sha=SHA, now=NOW)
+        self.assertEqual('v2.5.1', report['tag'])
+        tag_of.assert_called_once_with(['repo'], SHA)
+
     def test_report_is_shared_and_appears_in_staging_mail(self):
         actif = charger_actif()
-        report = staging_watch.vm_adapter_status(tick(), SHA, 'same', now=NOW)
+        report = staging_watch.vm_adapter_status(
+            tick(), SHA, 'same', now=NOW, tag='')
         attestation = dict(sha=SHA, hotes={}, reportes={}, lots=[], journal='journal',
                            vm_adapter=report)
         self.assertEqual(report, actif.attestation_partagee(attestation)['vm_adapter'])
         self.assertIn('RATTRAPE', actif.corps_courrier(attestation, 'proof'))
         report['state'] = 'reporte'
-        self.assertIn('en retard, attend tag', actif.corps_courrier(attestation, 'proof'))
+        corps = actif.corps_courrier(attestation, 'proof')
+        self.assertIn('en retard, attend tag', corps)
+        self.assertNotIn('ameesh-vm-adapter-catchup', corps)
+        report['tag'] = 'v2.5.1'
+        corps = actif.corps_courrier(attestation, 'proof')
+        self.assertIn('taguée v2.5.1', corps)
+        self.assertIn('ameesh-vm-adapter-catchup', corps)
+        self.assertNotIn('attend tag', corps)

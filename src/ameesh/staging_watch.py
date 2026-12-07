@@ -1377,12 +1377,53 @@ def vm_adapter_descends(repos):
     return descends
 
 
-def vm_adapter_status(tick, sha, canon_ref, *, now, descends=None):
+#: #9941: same grammar as the staging catch-up anchor (`etiquette_release` in
+#: staging.sh), so the alert names only a tag the root helper would accept.
+_RELEASE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)\Z")
+
+
+def release_tag_of(repos, sha: str) -> str | None:
+    """#9941: the unique release tag naming the staging commit, if any.
+
+    Read from the local clones that already prove ancestry. Same uniqueness
+    rule as the staging catch-up anchor: several tags on the commit are
+    ambiguous and fall back to the untagged wording, and a clone that cannot
+    be read proves nothing.
+    """
+    from . import canon
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return None
+    sha = sha.lower()
+    found = set()
+    for repo in repos:
+        try:
+            if canon.git_commit(repo, sha) is None:
+                continue
+            listing = canon._git_out(
+                repo, "for-each-ref",
+                "--format=%(refname:strip=2) %(objectname) %(*objectname)",
+                "refs/tags")
+        except canon.GitError:
+            continue
+        for line in (listing or "").splitlines():
+            parts = line.split()
+            if len(parts) < 2 or not _RELEASE_TAG.fullmatch(parts[0]):
+                continue
+            if sha in parts[1:]:
+                found.add(parts[0])
+    return found.pop() if len(found) == 1 else None
+
+
+def vm_adapter_status(tick, sha, canon_ref, *, now, descends=None, tag=None):
     """#8547: worker evidence, shared by the alert and every staging report.
 
     Compare the running interpreter, not just the installation symlink. A
     worker ahead of staging is accepted only with proven git ancestry.
     Missing or stale evidence never claims a successful catch-up.
+
+    #9941: `tag` is the unique release tag of the staged commit, when the
+    caller could read one; the alert and the staging mail name it instead of
+    claiming the version is untagged.
     """
     data = (tick or {}).get('data') or {}
     live = str(data.get('running_venv') or '').removeprefix('venv-')
@@ -1410,24 +1451,38 @@ def vm_adapter_status(tick, sha, canon_ref, *, now, descends=None):
     return dict(state='reporte' if reasons else 'rattrape', sha=sha,
                 running=live, installed=installed, version=data.get('version'),
                 canon_ref=data.get('canon_ref'), tick_id=(tick or {}).get('id'),
-                tick_ts=(tick or {}).get('ts'), detail=detail)
+                tick_ts=(tick or {}).get('ts'), tag=tag, detail=detail)
+
+
+def _newest_staging_sha(attested) -> str:
+    newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
+    return str((newest.get('data') or {}).get('sha') or '')
 
 
 def vm_adapter_report(db, *, cfg, sha, now):
     from . import staging_executor, vm_adapter
     ticks = storage.of(db).events.recent_type(
         vm_adapter.WORKER_TICK_EVENT, 60, 1, object='vm-adapter:worker')
+    repos = ancestry_repos(cfg)
     return vm_adapter_status(ticks[0] if ticks else None, sha,
                              staging_executor.canon_commit(cfg), now=now,
-                             descends=vm_adapter_descends(ancestry_repos(cfg)))
+                             descends=vm_adapter_descends(repos),
+                             tag=release_tag_of(repos, sha))
 
 
-def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None):
-    newest = max(attested, key=lambda row: int(row.get('id') or 0), default={})
-    sha = str((newest.get('data') or {}).get('sha') or '')
+def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None,
+                        tag=None):
+    sha = _newest_staging_sha(attested)
     status = vm_adapter_status(tick, sha, canon_ref, now=now, descends=descends)
     if status['state'] == 'rattrape':
         return []
+    if tag:
+        # #9941/#7660 : le cœur ne nomme pas le rôle qui porte le geste root ;
+        # le courrier de staging (deploy/mise-a-jour/actif.py) le nomme.
+        following = ('taguée %s : rattrapage dû au geste root, '
+                     'ameesh-vm-adapter-catchup. Jamais en dessous.' % tag)
+    else:
+        following = 'sans tag: en retard, attend tag. Jamais en dessous.'
     return [dict(schema='ameesh-alert/1', type='vm_adapter_drift', agent=None,
                  since=(tick or {}).get('ts'), value=None, threshold=None,
                  host=((tick or {}).get('data') or {}).get('host'),
@@ -1436,7 +1491,7 @@ def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None):
                          '. Pilote: suivre le rattrapage a chaque staging. '
                          'Verifier le venv actif et sa version, puis '
                          'rattraper runtime et canon par le mecanisme autorise; '
-                         'sans tag: en retard, attend tag. Jamais en dessous.'))]
+                         + following))]
 
 
 def vm_adapter_alerts(db, *, cfg, now):
@@ -1448,9 +1503,12 @@ def vm_adapter_alerts(db, *, cfg, now):
     if not ticks and not vm_adapter.Queue(db).observations():
         return []
     attested = events.latest_type(release_cutoff.STAGING_EVENT, 60, LIMIT)
+    repos = ancestry_repos(cfg)
     return vm_adapter_findings(ticks[0] if ticks else None, attested,
                                staging_executor.canon_commit(cfg), now=now,
-                               descends=vm_adapter_descends(ancestry_repos(cfg)))
+                               descends=vm_adapter_descends(repos),
+                               tag=release_tag_of(repos,
+                                                  _newest_staging_sha(attested)))
 
 
 def vm_checks_findings(attested, rereads=()) -> list[dict]:
