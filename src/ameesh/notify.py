@@ -112,8 +112,10 @@ watcher re-reads the file at most every second; a freeze seen there stops new
 deliveries and application writes at the next effect boundary, then the
 service releases its lease and publishes `held` with `quiescent: false` until
 settlement, `quiescent: true` after it. A failed release (database unreachable)
-keeps `quiescent: false` and is retried; the lease's local expiry then proves
-the release. The probe exposes `quiescent`. A valid thaw resumes delivery on
+keeps `quiescent: false` and is retried until the server answers that the lease
+is released or already gone; the local expiry proves nothing (it is anchored
+before the server call, and a renewal whose answer was lost can outlive it).
+The probe exposes `quiescent`. A valid thaw resumes delivery on
 the next pass. The historical deletion-to-release contract remains the
 default.
 
@@ -2810,12 +2812,19 @@ def reclaim_dead_local_state(db, cfg: Config, *, log=None) -> dict | None:
 
 def release_shared_state(db, lease, *, cfg: Config | None = None,
                          log=None) -> bool:
-    """Rend le bail, au mieux, même si la connexion de la passe est morte.
+    """Rend le bail ; True seulement quand le serveur a répondu (#9994 B2).
 
     #3913 : le rendu de la boucle `main` passait par la connexion qui venait
     de tomber (redémarrage de la base) ; l'échec était avalé et le bail restait
     orphelin jusqu'à son expiration. Une connexion NEUVE, ouverte seulement
     pour ce geste, rend le bail tout de suite quand la base est revenue.
+
+    #9994 B1 : le booléen est une **preuve serveur**, pas le succès de cette
+    tentative. `release_state` rend `False` quand le bail n'est plus le nôtre
+    (déjà rendu, ou perdu au profit d'un autre epoch) : le serveur a répondu,
+    on ne le tient plus, donc la libération est acquise. `False` est réservé à
+    l'absence de réponse — exception sur la connexion de la passe ET sur la
+    connexion neuve — où rien ne prouve la libération.
     """
     if lease is None:
         return True
@@ -2823,10 +2832,17 @@ def release_shared_state(db, lease, *, cfg: Config | None = None,
     if stop is not None:
         stop()
     owner, epoch = lease
+
+    def answered(conn) -> bool:
+        # Un `False` de `release_state` est une réponse, pas un échec : le
+        # serveur ne connaît plus ce bail à cet epoch (déjà rendu, ou
+        # remplacé). Seule une exception laisse la libération non prouvée.
+        storage.of(conn).notify_liveness.release_state(STATE_SCOPE, owner, epoch)
+        return True
+
     first: Exception | None = None
     try:
-        return storage.of(db).notify_liveness.release_state(
-            STATE_SCOPE, owner, epoch)
+        return answered(db)
     except Exception as exc:  # noqa: BLE001 — la connexion de la passe est morte
         first = exc
     if cfg is None:
@@ -2834,8 +2850,7 @@ def release_shared_state(db, lease, *, cfg: Config | None = None,
     fresh = None
     try:
         fresh = db_mod.connect(cfg)
-        released = storage.of(fresh).notify_liveness.release_state(
-            STATE_SCOPE, owner, epoch)
+        answered(fresh)
     except Exception:  # noqa: BLE001 — la base peut être encore en redémarrage
         return False
     finally:
@@ -2844,28 +2859,27 @@ def release_shared_state(db, lease, *, cfg: Config | None = None,
                 fresh.close()
             except Exception:
                 pass
-    if released and log:
-        log("shared delivery state lease released on a new connection (%s)"
-            % first)
-    return released
+    if log:
+        log("shared delivery state lease released or already gone on a new "
+            "connection (%s)" % first)
+    return True
 
 
 def release_for_hold(db, lease, *, cfg: Config | None = None, log=None):
     """#9994 B2 : rend le bail avant d'annoncer la quiescence.
 
-    `release_shared_state` peut échouer sur la connexion de la passe et sur
-    une connexion neuve (base injoignable) : la libération n'est alors pas
-    prouvée et la quiescence ne doit pas être publiée. Le bail est rendu à
-    l'appelant pour un nouvel essai, jusqu'à un rendu réussi ou son expiration
-    locale. `None` signifie réglé (bail absent, rendu, ou expiré).
+    `None` seulement sur preuve serveur : `release_shared_state` a obtenu une
+    réponse (bail rendu, ou bail déjà absent à cet epoch). Une base
+    injoignable ne prouve rien : le bail est rendu à l'appelant pour un nouvel
+    essai, sans limite. L'échéance locale n'est **pas** une preuve : elle est
+    ancrée avant l'appel d'acquisition/renouvellement, donc elle précède
+    l'expiration serveur, et un renouvellement appliqué côté serveur dont la
+    réponse s'est perdue peut prolonger le bail sans avancer cette échéance
+    (#3913, relecture cx2 #9994 B1).
     """
     if lease is None:
         return None
     if release_shared_state(db, lease, cfg=cfg, log=log):
-        return None
-    if lease.expired():
-        # Le rendu a arrêté le renouvellement : l'échéance locale est passée,
-        # le bail serveur ne couvre plus la passe.
         return None
     return lease
 

@@ -276,26 +276,85 @@ class ReleaseForHoldTest(unittest.TestCase):
     class Lease:
         def __init__(self, expired=False):
             self._expired = expired
+            self.expired_calls = 0
 
         def expired(self):
+            self.expired_calls += 1
             return self._expired
 
-    def test_a_failed_release_is_retried_until_expiry(self):
-        lease = self.Lease()
+    def test_an_unanswered_release_is_retried_even_past_local_expiry(self):
+        # Deux cas que l'échéance locale ne couvre pas (B1 cx2) : une
+        # acquisition retardée (le bail serveur expire après la borne locale)
+        # et un renouvellement appliqué côté serveur dont la réponse s'est
+        # perdue (il prolonge le bail sans avancer la borne locale). Dans les
+        # deux cas, seule une réponse du serveur prouve la libération.
+        lease = self.Lease(expired=True)
         with mock.patch.object(notify, "release_shared_state",
-                               return_value=False):
-            # Base injoignable : le bail reste à rendre, la quiescence attend.
+                               side_effect=[False, False, True]):
             self.assertIs(notify.release_for_hold(None, lease), lease)
             self.assertIs(notify.release_for_hold(None, lease), lease)
-            # L'échéance locale est passée : la libération est acquise.
-            lease._expired = True
             self.assertIsNone(notify.release_for_hold(None, lease))
+        # La borne locale n'est jamais consultée : elle ne prouve rien.
+        self.assertEqual(lease.expired_calls, 0)
 
     def test_a_released_or_absent_lease_settles(self):
         with mock.patch.object(notify, "release_shared_state",
                                return_value=True):
             self.assertIsNone(notify.release_for_hold(None, self.Lease()))
         self.assertIsNone(notify.release_for_hold(None, None))
+
+
+class ReleaseSharedStateProofTest(unittest.TestCase):
+    """#9994 B1 : le booléen du rendu est une preuve serveur, pas un essai."""
+
+    class Lease:
+        def __iter__(self):
+            return iter(("agents-strict:1:run", 7))
+
+        def stop(self):
+            pass
+
+    @staticmethod
+    def _liveness(*, released=None, error=None):
+        live = mock.Mock()
+        if error is not None:
+            live.release_state.side_effect = error
+        else:
+            live.release_state.return_value = released
+        return mock.Mock(notify_liveness=live)
+
+    def test_a_server_refusal_proves_the_lease_is_gone(self):
+        # Le serveur répond que ce n'est plus notre bail (déjà rendu, ou
+        # remplacé) : on ne le tient plus, la preuve est acquise.
+        with mock.patch.object(notify.storage, "of",
+                               return_value=self._liveness(released=False)):
+            self.assertTrue(notify.release_shared_state(object(), self.Lease()))
+
+    def test_a_server_release_proves_it(self):
+        with mock.patch.object(notify.storage, "of",
+                               return_value=self._liveness(released=True)):
+            self.assertTrue(notify.release_shared_state(object(), self.Lease()))
+
+    def test_no_answer_is_not_a_proof(self):
+        with mock.patch.object(notify.storage, "of",
+                               side_effect=RuntimeError("connection lost")):
+            self.assertFalse(notify.release_shared_state(object(), self.Lease()))
+
+    def test_a_fresh_connection_that_answers_proves_it(self):
+        answers = [RuntimeError("dead pass connection"),
+                   self._liveness(released=False)]
+
+        def of(_conn):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(notify.storage, "of", side_effect=of), \
+                mock.patch.object(notify.db_mod, "connect",
+                                  return_value=mock.Mock(close=mock.Mock())):
+            self.assertTrue(notify.release_shared_state(
+                object(), self.Lease(), cfg=mock.Mock()))
 
 
 class CmdNotifyStrictHoldTest(PgTestCase):
