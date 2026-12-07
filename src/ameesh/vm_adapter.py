@@ -44,6 +44,13 @@ host (B de revue #8557): `sortir --pour <nom>` confirms only that replica, and
 a successful exit clears only its debt — the other replica's mark and debt
 stay until its own confirmed exit. `standby_timeout_s` stays strictly under
 the tick transaction's 120 s idle timeout.
+
+#9921: a halt effect is serialized with the exclusive staging start. Before
+committing a stop intent or running `halt_argv`, the tick takes the shared
+`staging.sequence` advisory lock and re-reads the log under it; a sequence
+that started after the evidence read is seen, and no start can slip between
+that read and the effect. The stop waits for the next tick once the sequence
+ends.
 """
 from __future__ import annotations
 
@@ -811,6 +818,32 @@ def stalled_role_wakes(queue, targets, controls, *, now):
     return stalled
 
 
+def staging_refusal(tx):
+    """#9921: a read-only staging verdict, to pause a prepared stop's aging.
+
+    Deliberately no lock: this only decides whether to keep the durable stop
+    intent fresh while a sequence holds the mesh. The authoritative check
+    remains `staging_hold`, taken under the start's lock just before the
+    effect.
+    """
+    from . import staging_watch
+    return staging_watch.refusal_text(staging_watch.active_run(tx))
+
+
+def staging_hold(tx):
+    """#9921: serialize a halt effect with the exclusive staging start.
+
+    The start takes the same transaction-scoped advisory lock for its
+    check-and-write. Taking it here and re-reading the shared log under it
+    closes the window between `stop_evidence` and the effect: the lock is
+    held until this transaction commits, so either the start commits a
+    `running` snapshot first (seen here) or it waits until the intent or the
+    halt command is committed. Returns the refusal text, or None.
+    """
+    from . import staging_watch
+    return staging_watch.hold_guard(tx)
+
+
 def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     """Revalidate native release proof and elected leader/reserve at effect time.
 
@@ -1511,6 +1544,14 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 q.complete(request, 'compute stopped')
                 return 'stopped'
             result = request.get('result')
+            if result in (STOP_PREPARED, HALT_INTENT):
+                # #9921: a staging sequence is a deliberate wait, not a halt
+                # deadline overrun. Keep the intent fresh and defer the
+                # effect; the guarded check below re-reads under the lock.
+                paused = staging_refusal(tx)
+                if paused:
+                    q.touch(request)
+                    return paused
             if result in HALTING:
                 q.refresh_stop_intent(host)
             if result in (HALT_INTENT, HALT_SENT):
@@ -1565,6 +1606,9 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                     or observed['on_ts'] is None or now - observed['on_ts'] < policy['min_on_s']):
                 return 'on hysteresis'
             if result not in (STOP_PREPARED, HALT_INTENT):
+                refusal = staging_hold(tx)
+                if refusal:
+                    return refusal
                 q.stop_intent(request)
                 # #8459 B1 (cx2): the standby debt is committed with the stop
                 # intent, a tick before `entrer`; a worker killed while the
@@ -1592,11 +1636,17 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 if not probe(target['standby_enter_argv'], policy['standby_timeout_s']):
                     return 'standby enter refused'
             if result == STOP_PREPARED:
+                refusal = staging_hold(tx)
+                if refusal:
+                    return refusal
                 q.finish(request, 'pending', HALT_INTENT)
                 return 'halt prepared'
             # The halt intent was committed by an earlier tick and the idle,
             # election and quiesce proofs hold again now. The command cannot
             # attest its own end: only the provider state proves the halt.
+            refusal = staging_hold(tx)
+            if refusal:
+                return refusal
             probe(target['halt_argv'], policy['io_timeout_s'])
             q.finish(request, 'pending', HALT_SENT)
             return 'halt sent'

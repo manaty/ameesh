@@ -76,6 +76,32 @@ class ActiveRunTest(unittest.TestCase):
         self.assertEqual(out["reason"], "RuntimeError")
 
 
+class HoldGuardTest(unittest.TestCase):
+    def test_an_active_sequence_refuses_under_the_shared_lock(self):
+        active = {"state": "active", "run": "run-1", "sha": SHA}
+        with mock.patch.object(staging_watch, "hold_lock") as lock, \
+                mock.patch.object(staging_watch, "active_run",
+                                  return_value=active):
+            reason = staging_watch.hold_guard(object())
+        self.assertIn("staging in progress", reason)
+        self.assertIn("run-1", reason)
+        lock.assert_called_once()
+
+    def test_an_unreadable_sequence_is_doubt_and_refuses(self):
+        unknown = {"state": "unknown", "reason": "db down"}
+        with mock.patch.object(staging_watch, "hold_lock"), \
+                mock.patch.object(staging_watch, "active_run",
+                                  return_value=unknown):
+            reason = staging_watch.hold_guard(object())
+        self.assertIn("staging state unreadable", reason)
+
+    def test_an_idle_sequence_allows_the_effect(self):
+        with mock.patch.object(staging_watch, "hold_lock"), \
+                mock.patch.object(staging_watch, "active_run",
+                                  return_value={"state": "idle"}):
+            self.assertIsNone(staging_watch.hold_guard(object()))
+
+
 class ReleaseBlockerStagingTest(unittest.TestCase):
     def setUp(self):
         self.cfg = config.Config(resource_interval=60, host_release_settle=1,

@@ -11,7 +11,7 @@ from unittest import mock
 
 from tests.support import PgTestCase
 from tests.test_5925_vm_adapter import TARGET, policy
-from ameesh import host_release, storage, vm_adapter as vm
+from ameesh import host_release, staging_watch, storage, vm_adapter as vm
 from ameesh.storage.postgres.vm_adapter import Queue
 
 FRESH = mock.patch('ameesh.vm_adapter.host_release._fresh_reading', return_value={'sampled_ts': 1})
@@ -35,6 +35,9 @@ class EnrollmentTest(unittest.TestCase):
 
     def test_markers_match_the_alert_reader(self):
         self.assertEqual(set(host_release.ADAPTER_HALTING), set(vm.HALTING))
+        self.assertEqual(
+            staging_watch.HALT_SENT,
+            frozenset((set(vm.HALTING) - {vm.HALT_INTENT}) | {vm.POWEROFF_SENT}))
         self.assertLessEqual(set(host_release.ADAPTER_AGING), set(vm.PHASES))
         self.assertLessEqual(set(host_release.ADAPTER_IMMEDIATE), set(vm.HALTING))
         self.assertEqual(host_release.ADAPTER_POWERON_REFUSED, vm.POWERON_REFUSED)
@@ -78,7 +81,10 @@ class HaltTest(PgTestCase):
         hosts = mock.Mock()
         hosts.holds.return_value = []
         self.store = SimpleNamespace(host_lifecycle=storage.of(self.db).host_lifecycle,
-                                     operations=operations, hosts=hosts)
+                                     operations=operations, hosts=hosts,
+                                     # #9921: the halt guard re-reads the
+                                     # shared staging log under its lock.
+                                     events=storage.of(self.db).events)
         self.probe = mock.Mock(return_value=True)
         control = self.q.control('burst')
         self.q.request('burst', control['generation'], control['release_epoch'], 'idle-drained')
@@ -116,6 +122,39 @@ class HaltTest(PgTestCase):
     def native(self):
         control = self.q.control('burst')
         return control['mode'], control['claims_open'], control['hook_attempt_state']
+
+    def test_staging_started_after_the_evidence_defers_every_stop_effect(self):
+        """#9921: the in-lock re-read closes the evidence-to-effect window."""
+        active = {"state": "active", "run": "run-1", "sha": "a" * 40}
+        refusal = "staging in progress (run-1, aaaaaaaaaaaa)"
+        idle = {"state": "idle"}
+        # The evidence read (the tick's `evidence`) saw no sequence; staging
+        # starts before the stop intent is committed.
+        with mock.patch("ameesh.staging_watch.active_run", return_value=active):
+            self.assertEqual(self.tick(), refusal)
+        self.assertIsNone(self.stop()['result'])
+        self.assertEqual(self.argvs(), [])
+        with mock.patch("ameesh.staging_watch.active_run", return_value=idle):
+            self.assertEqual(self.tick(), 'stop prepared')
+        self.assertEqual(self.stop()['result'], 'poweroff intent')
+        # Staging starts again before the halt intent is committed.
+        with mock.patch("ameesh.staging_watch.active_run", return_value=active):
+            self.assertEqual(self.tick(), refusal)
+        self.assertEqual(self.stop()['result'], 'poweroff intent')
+        self.assertNotIn(['/halt'], self.argvs())
+        with mock.patch("ameesh.staging_watch.active_run", return_value=idle):
+            self.assertEqual(self.tick(), 'halt prepared')
+        self.assertEqual(self.stop()['result'], 'halt intent')
+        # A long staging is a deliberate wait, not a halt deadline overrun:
+        # the intent is refreshed instead of aging into `halt deadline passed`.
+        self.age(400)
+        with mock.patch("ameesh.staging_watch.active_run", return_value=active):
+            self.assertEqual(self.tick(), refusal)
+        self.assertEqual(self.stop()['result'], 'halt intent')
+        # And once more before the command itself: never halt under it.
+        with mock.patch("ameesh.staging_watch.active_run", return_value=idle):
+            self.assertEqual(self.tick(), 'halt sent')
+        self.assertEqual(self.argvs().count(['/halt']), 1)
 
     def test_two_phases_halt_then_proof_then_archive(self):
         self.halt_sent()

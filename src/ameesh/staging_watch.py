@@ -22,6 +22,10 @@ are one alert, carried by the most recent failed or running run, with the union
 of the hosts still to repair: a retry that fails before installing proves
 nothing about the earlier hosts, so it neither hides nor duplicates that alert.
 No command, environment, arbitrary log output or credential is journaled.
+#9921: the exclusive start also serializes with a VM halt effect: the adapter
+takes the same advisory lock before committing a stop intent or running the
+halt command, and refuses while a sequence is in flight; a start refuses while
+a halt command was already sent (the OS may go down under the release).
 """
 from __future__ import annotations
 
@@ -43,6 +47,11 @@ LIMIT = 1000
 HISTORY_LIMIT = 200
 HISTORY_MAX = 10000
 TERMINAL = frozenset(("completed", "partial", "failed", "unattested"))
+#: #9921: durable stop markers after which the halt command may already have
+#: run. A staging start refuses while one is current (the OS can go down mid
+#: release); earlier markers are still contestable by the adapter's re-read.
+HALT_SENT = frozenset(("halt sent", "halt deadline passed", "archive intent",
+                       "archive refused", "poweroff sent"))
 #: #5425: liveness fields of a snapshot, all absent from an older launcher's
 _LIVENESS = ("beat", "progress", "silence_s", "stall_s")
 #: #5558: last step of a host proved healthy by its run (installer, restart,
@@ -271,6 +280,61 @@ def active_run(db) -> dict:
             "hosts": dict(data.get("hosts") or {})}
 
 
+def hold_lock(tx) -> None:
+    """#9921: the shared staging lock, also held by a VM halt effect.
+
+    `record(exclusive=True)` takes it for its check-and-write transaction; the
+    adapter takes the same lock before committing a stop intent or running the
+    halt command, so a start and a halt can never interleave. Transaction
+    scoped: released at commit, also on rollback or a lost connection.
+    """
+    tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (EVENT,))
+
+
+def refusal_text(state) -> str | None:
+    """#9921: why a staging state forbids a halt, or None when it is idle."""
+    if state.get("state") == "active":
+        return "staging in progress (%s, %s)" % (
+            state.get("run") or "run inconnu",
+            str(state.get("sha") or "?")[:12])
+    if state.get("state") == "unknown":
+        return "staging state unreadable: %s" % (
+            state.get("reason") or "no measurement")
+    return None
+
+
+def hold_guard(db):
+    """#9921: re-read the staging log under the shared lock, before an effect.
+
+    The halt path already read `active_run` as one input of its evidence; that
+    read can be stale by the time the command runs. Called inside the tick's
+    transaction, this takes the start's lock and re-reads the log under it: a
+    sequence that won the race is seen, and a start cannot slip between this
+    read and the effect (the lock is held until commit). Returns the refusal
+    text, or None when no sequence is in flight.
+    """
+    hold_lock(db)
+    return refusal_text(active_run(db))
+
+
+def _halting_hosts(tx) -> list[str]:
+    """#9921: hosts whose halt command may already have run.
+
+    The durable stop journal is the authority, not the latest event: a start
+    that only checks the log could miss a halt committed a moment earlier.
+    A stale generation/epoch is not current and does not block.
+    """
+    rows = tx.query(
+        "select distinct v.host from vm_adapter_requests v "
+        "join host_lifecycle h on h.host=v.host "
+        " and h.generation=v.generation and h.release_epoch=v.release_epoch "
+        "where v.state='idle-drained' and v.status='pending' "
+        "and v.result in ('halt sent','halt deadline passed','archive intent',"
+        "'archive refused','poweroff sent') "
+        "and h.mode in ('draining','returning') order by v.host limit 8")
+    return [str(row.get("host")) for row in rows if row.get("host")]
+
+
 def record(db, snapshot: dict, *, exclusive: bool = False,
            supersede=()) -> int:
     """Write only the public, bounded progress fields, using the shared log.
@@ -313,7 +377,7 @@ def record(db, snapshot: dict, *, exclusive: bool = False,
     if not exclusive:
         return storage.of(db).events.record(EVENT, "staging-run:" + run, None, data)
     with db.transaction() as tx:
-        tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (EVENT,))
+        hold_lock(tx)
         st = storage.of(tx)
         # Plain SQL, not `events.latest_type`: from bureau-goal this module
         # runs from stdin against the package installed on HOTE_OUTILS, which
@@ -338,6 +402,12 @@ def record(db, snapshot: dict, *, exclusive: bool = False,
         others = {run: data for run, data in active.items() if run not in supersede}
         if others:
             raise Busy("staging sequence already running: " + ", ".join(others))
+        # #9921: a halt whose command may already have run means the OS can go
+        # down under the release. Refused (75, retried) until the host is
+        # stopped and returns, or the stop request is settled.
+        halting = _halting_hosts(tx)
+        if halting:
+            raise Busy("host halt in progress: " + ", ".join(halting))
         # A superseded run was proved stopped: close it as failed, in the
         # same transaction, so it blocks no later start. The alerts pass
         # keeps reporting it until a successful run settles it.

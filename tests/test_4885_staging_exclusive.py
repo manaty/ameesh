@@ -50,14 +50,17 @@ class SharedLog:
         self.rows = []
         self.locks = []
         self.attested = []
+        self.halting = []
 
     def transaction(self):
         return nullcontext(self)
 
-    def query(self, sql, params):
+    def query(self, sql, params=()):
         if "pg_advisory_xact_lock" in sql:
             self.locks.append(params)
             return [{}]
+        if "vm_adapter_requests" in sql:
+            return [dict(host=host) for host in self.halting]
         if params[0] == "staging.attested":
             return self.attested
         self.assertion(sql, params)
@@ -148,6 +151,19 @@ class ExclusiveRecordTest(unittest.TestCase):
         states = {r["data"]["run"]: r["data"]["state"] for r in self.log.latest_type()}
         self.assertEqual(states, {"stalled": "failed", "takeover": "running"})
 
+    def test_a_sent_halt_refuses_the_start_before_any_write(self):
+        # #9921: the OS may already be going down under the release.
+        self.log.halting = ["ameesh-agents-2"]
+        with self.assertRaisesRegex(staging_watch.Busy, "host halt in progress"):
+            self.start("mine")
+        self.assertEqual(self.log.rows, [])
+
+    def test_a_prepared_halt_does_not_refuse_the_start(self):
+        # Up to `halt intent` the adapter re-reads the log under the same lock
+        # before the effect; staging wins and the halt waits for a later tick.
+        self.start("mine")
+        self.assertEqual([r["data"]["run"] for r in self.log.rows], ["mine"])
+
     def test_truncated_history_is_refused_as_busy(self):
         self.log.rows = [dict(id=i, object="staging-run:%d" % i, data=row(0, str(i), state="completed")["data"])
                          for i in range(staging_watch.LIMIT)]
@@ -192,6 +208,40 @@ class ExclusiveStartPgTest(PgTestCase):
         latest = {r["data"]["run"]: r["data"]["state"] for r in
                   storage.of(self.db).events.latest_type(staging_watch.EVENT, 1, 10)}
         self.assertEqual(latest, {"host-a": "failed", "host-b": "running"})
+
+
+class HaltingStartPgTest(PgTestCase):
+    """#9921: the durable stop journal, not a stale event read."""
+    def setUp(self):
+        super().setUp()
+        self.db.execute("DELETE FROM vm_adapter_requests")
+        self.db.execute("DELETE FROM host_lifecycle")
+        # Events are append-only: close any sequence an earlier test left
+        # running instead of deleting the shared log.
+        for row in storage.of(self.db).events.latest_type(
+                staging_watch.EVENT, 1, 100):
+            data = row.get("data") or {}
+            if data.get("state") == "running":
+                staging_watch.record(self.db, dict(data, state="completed"))
+        self.db.execute(
+            "INSERT INTO host_lifecycle(host,mode,actor,claims_open) "
+            "VALUES ('vm','draining','tester',false)")
+        self.db.execute(
+            "INSERT INTO vm_adapter_requests(host,generation,release_epoch,state,result) "
+            "VALUES ('vm',1,1,'idle-drained','halt sent')")
+
+    def start(self, run):
+        snapshot = dict(run=run, sha="a" * 40, state="running", started=1,
+                        deadline=2, hosts={})
+        staging_watch.record(self.db, snapshot, exclusive=True)
+
+    def test_a_sent_halt_refuses_the_start(self):
+        with self.assertRaisesRegex(staging_watch.Busy, "host halt in progress: vm"):
+            self.start("halt-sent")
+
+    def test_a_halt_intent_still_lets_the_start_win(self):
+        self.db.execute("UPDATE vm_adapter_requests SET result='halt intent'")
+        self.start("halt-intent")
 
 
 class InheritedRunIdTest(unittest.TestCase):
