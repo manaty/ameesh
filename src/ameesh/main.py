@@ -106,6 +106,7 @@
   ameesh export-v0            export to the v0 file mailbox;
   ameesh fil list | show <project> [<lot>] [--last N] | tail <project> [<lot>]
         readable threads: every message that went through ameesh, in clear (R12);
+  ameesh gallery               read-only snapshot for the Claude Code mod (JSON)
   ameesh gate act --lot ID --kind kms|key|prod [--target T] [--wait-until ISO] -- COMMAND
         the imposed credential path: the gate checks the lot, then runs the command (#7767);
   ameesh gate audit --since ISO [--stale-seconds N] [--json]
@@ -210,7 +211,6 @@
         child-pod provisioner: heartbeat the frozen template, start one
         requested child, delete expired pods and hosts (#7697, system actor;
         requires the Kubernetes ServiceAccount of deploy/k8s/pod-provisioner);
-  ameesh gallery               read-only snapshot for the Claude Code mod (JSON)
   ameesh portfolio list|get|affected|apply|create|order|move-before    roadmap projects and shared portfolios (JSON);
   ameesh prices [--json]      #8338 : barème effectif (défauts ou fichier local),
         par modèle et majorant d'un modèle inconnu par harnais (lecture seule) ;
