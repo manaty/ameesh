@@ -106,6 +106,7 @@
   ameesh export-v0            export to the v0 file mailbox;
   ameesh fil list | show <project> [<lot>] [--last N] | tail <project> [<lot>]
         readable threads: every message that went through ameesh, in clear (R12);
+  ameesh gallery               read-only snapshot for the Claude Code mod (JSON)
   ameesh gate act --lot ID --kind kms|key|prod [--target T] [--wait-until ISO] -- COMMAND
         the imposed credential path: the gate checks the lot, then runs the command (#7767);
   ameesh gate audit --since ISO [--stale-seconds N] [--json]
@@ -636,6 +637,9 @@ def _dispatch(argv: list[str] | None) -> int:
         # EP7 P3 (#3433) : `role canary`, le geste sans effet de l'exercice
         from . import role
         return role.main(rest)
+    if command == "gallery":
+        from . import gallery
+        return gallery.main(rest)
     if command == "portfolio":
         from . import roadmap_portfolio
         return roadmap_portfolio.main(rest)

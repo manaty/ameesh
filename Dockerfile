@@ -49,6 +49,7 @@ COPY src ./src
 COPY deploy/mise-a-jour ./deploy/mise-a-jour
 COPY deploy/postgres ./deploy/postgres
 COPY deploy/sql ./deploy/sql
+COPY extras/claude-gallery ./extras/claude-gallery
 RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
 # --- image d'exécution -------------------------------------------------------
