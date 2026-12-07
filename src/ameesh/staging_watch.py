@@ -1523,10 +1523,12 @@ def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None,
         # le courrier de staging (deploy/mise-a-jour/actif.py) le nomme.
         # #9987 : nommer le geste réellement posé (R3), pas l'outil de
         # rattrapage, absent tant que sa pose root n'est pas faite.
-        following = ('taguée %s : rattrapage dû au geste root R3, '
-                     'sudo -n /usr/local/sbin/ameesh-vm-adapter-reinstall %s '
-                     '(deploy/vm-adapter/remote/R3.md). Jamais en dessous.'
-                     % (tag, tag))
+        # #10000 : R3 expire le 12/12/2026 ; après, le repli est le feu root
+        # de l'owner en séance, jamais un geste expiré.
+        from . import vm_adapter
+        following = ('taguée %s : rattrapage dû au geste root, %s. '
+                     'Jamais en dessous.'
+                     % (tag, vm_adapter.r3_reinstall_guidance(tag, now=now)))
     else:
         following = 'sans tag: en retard, attend tag. Jamais en dessous.'
     return [dict(schema='ameesh-alert/1', type='vm_adapter_drift', agent=None,

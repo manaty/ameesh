@@ -74,6 +74,7 @@ import subprocess
 import time
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from . import config, db as db_mod, election, host_idle, host_lifecycle, host_release, storage
@@ -87,6 +88,34 @@ class Refused(ValueError):
 WORKER_TICK_EVENT = 'vmadapter.worker'
 # Snapshot before an installation link can move while this tick is running.
 RUNNING_VENV = os.path.basename(os.path.realpath(sys.prefix))
+
+#: #10000 : R3 (décision owner #221906 b) est bornée à la fin du 12/12/2026
+#: UTC ; le helper root refuse dès le 13/12 00:00 UTC
+#: (deploy/vm-adapter/remote/adapter-reinstall.py). L'alerte et le courrier
+#: de staging partagent cette échéance pour ne jamais prescrire un geste
+#: root expiré.
+R3_EXPIRES = datetime(2026, 12, 13, tzinfo=timezone.utc)
+
+
+def r3_reinstall_guidance(tag, *, now=None):
+    """#9987/#10000 : nommer le geste de rattrapage réellement praticable.
+
+    Avant l'échéance, le helper R3 préparé par le bureau est le geste. Après,
+    le helper refuse et la règle root n'existe plus : prescrire encore R3
+    enverrait le bureau sur un geste expiré. Le repli est la réinstallation
+    root par l'owner en séance (la part root de l'hôte reste à l'owner,
+    décision #221906), sur commandes préparées et vérifiées.
+
+    `now` est un temps epoch, comme dans `staging_watch` ; None = maintenant.
+    """
+    moment = (datetime.fromtimestamp(float(now), timezone.utc)
+              if now is not None else datetime.now(timezone.utc))
+    if moment < R3_EXPIRES:
+        return ('R3 : sudo -n /usr/local/sbin/ameesh-vm-adapter-reinstall %s '
+                '(deploy/vm-adapter/remote/R3.md)' % tag)
+    return ("R3 a expiré à la fin du 12/12/2026 : ne plus jouer le helper ; "
+            "repli : réinstallation root par l'owner en séance (décision "
+            "#221906), sur commandes préparées et vérifiées avant la séance")
 
 
 def publish_worker_tick(cfg, db, results, *, failure=None):
