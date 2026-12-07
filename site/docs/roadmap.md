@@ -620,6 +620,7 @@ notes are in [Releases](releases/2.0.0.md).
 - **v2.5.1** (2026-12-07): +2 internal lots.
 - **v2.5.2** (2026-12-07): +6 internal lots.
 - **v2.6.0** (2026-12-07): Migrations 0651; Commands set-title; +6 internal lots.
+- **v2.6.1** (2026-12-07): +9 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
