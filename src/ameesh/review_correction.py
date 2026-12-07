@@ -172,7 +172,7 @@ def check(cfg, db, lot: int, reviewer: str, *, fetch: bool = True) -> dict:
                   authors=inputs.authors, candidates=inputs.candidates,
                   families=inputs.policy.families, seats=inputs.manual_seats,
                   earlier=inputs.correctors,
-                  excluded_families=inputs.excluded_families)
+                  excluded_families=getattr(inputs, "excluded_families", ()))
     out.update(lot=int(lot))
     return out
 
