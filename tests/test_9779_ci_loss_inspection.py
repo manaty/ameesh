@@ -325,6 +325,22 @@ class MissingReservationEvidenceTest(unittest.TestCase):
         tick.assert_not_called()
         self.queue.return_intent.assert_not_called()
 
+    def test_a_halted_host_is_not_woken_on_doubt(self):
+        # A completed halt leaves the control drained, the slot free and no
+        # pending stop: only a real reservation wakes it.
+        self.queue.pending.return_value = []
+        observed, tick = self.tick()
+        self.assertEqual(observed, 'CI reservation evidence unavailable')
+        tick.assert_not_called()
+        self.queue.return_intent.assert_not_called()
+
+    def test_a_sent_halt_keeps_the_strict_gate(self):
+        self.queue.pending.return_value[0]['result'] = self.vm.HALT_SENT
+        observed, tick = self.tick()
+        self.assertEqual(observed, 'CI reservation evidence unavailable')
+        tick.assert_not_called()
+        self.queue.return_intent.assert_not_called()
+
     def test_an_already_requested_return_is_not_reissued(self):
         self.control.update(return_requested_ts=123)
         observed, tick = self.tick()

@@ -1146,7 +1146,7 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
     return result
 
 
-def ci_draining_without_evidence(host, control, slot):
+def ci_draining_without_evidence(queue, host, control, slot):
     """#9989: a closed CI host outside an active transition must return when
     the reservation read is unavailable.
 
@@ -1155,12 +1155,18 @@ def ci_draining_without_evidence(host, control, slot):
     durable stop intent is settled as a return. An open host stays open (a stop
     never starts on doubt), a manual drain keeps its operator intent, and a
     held slot keeps the strict gate (a halt may still be in flight and is
-    reconciled, not overridden).
+    reconciled, not overridden). A halted VM keeps its drained control with
+    no pending stop: it is not a stop intent and waits for a real reservation.
     """
-    return (bool(control) and control.get('automatic')
+    if not (bool(control) and control.get('automatic')
             and not control['claims_open']
             and control['mode'] in ('draining', 'returning')
-            and slot.get('host') != host)
+            and slot.get('host') != host):
+        return False
+    pending = queue.pending(host)
+    return bool(pending and pending[0]['state'] == 'idle-drained'
+                and pending[0].get('result') in (None, STOP_PREPARED)
+                and current(control, pending[0]))
 
 
 def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
@@ -1194,7 +1200,7 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
                 db, cfg, host, ci_read, now=queue.now(), ttl_s=settings['reservation_ttl_s'])
         except Exception:
             if not control or control.get('return_requested_ts') is None:
-                if not ci_draining_without_evidence(host, control, slot):
+                if not ci_draining_without_evidence(queue, host, control, slot):
                     return 'CI reservation evidence unavailable'
                 queue.return_intent(host, reason='CI reservation evidence unavailable')
                 control = queue.control(host)
