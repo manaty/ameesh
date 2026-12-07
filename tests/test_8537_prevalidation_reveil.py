@@ -726,6 +726,11 @@ class AfterFreezeSkipTest(unittest.TestCase):
                         raise calls.prevalidation.PrevalidationError(cause, "x")
 
                     started = time.time()
+                    # #9739/#4073 : la borne murale est celle du geste de gel,
+                    # ouverte avant ses contrôles statiques (comme `work
+                    # milestone ... frozen`) ; la demande ne la dépasse pas,
+                    # même si l'installation du test consomme du temps.
+                    freeze_wall = calls.freeze_deadline()
                     with self._stack() as stack:
                         for name, value in (
                                 ("composer_tested", None),
@@ -750,8 +755,7 @@ class AfterFreezeSkipTest(unittest.TestCase):
                                 calls, "_close_demand"))
                         got = calls.after_freeze(
                             None, object(), 8537, SHA,
-                            deadline=calls.caller_deadline(
-                                limit=calls.freeze_deadline()))
+                            deadline=calls.caller_deadline(limit=freeze_wall))
                     self.assertEqual(got["state"], "unavailable")
                     self.assertEqual(len(self.domain.opened), 1)
                     until = self.domain.opened[0][2]

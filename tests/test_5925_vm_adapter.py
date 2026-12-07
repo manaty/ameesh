@@ -361,7 +361,13 @@ class AdapterTest(PgTestCase):
                 rows = rows[:10] + rows[15:]
             return rows
 
-        self.hosts.latest.side_effect = lambda host: reading(self.q.now() - 1)
+        # A tick captures its own `now` before reading the last sample: a stamp
+        # taken at call time can land after that `now` on a loaded host and the
+        # projection then reads the sample as unreadable (future-dated). Fix
+        # the sample once, before the first tick, so the mock stays fresh but
+        # never ahead of the tick that reads it.
+        sampled = self.q.now() - 1
+        self.hosts.latest.side_effect = lambda host: reading(sampled)
         self.hosts.since.side_effect = history
         with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store), \
                 mock.patch('ameesh.vm_adapter.host_release._canon_read',
