@@ -56,6 +56,17 @@ TERMINAL = frozenset(("completed", "partial", "failed", "unattested"))
 #: adapter's in-lock re-read.
 HALT_MAY_RUN = frozenset(("halt intent", "halt sent", "halt deadline passed",
                           "archive intent", "archive refused", "poweroff sent"))
+#: #9921: marker kept when a return supersedes a stop request whose halt may
+#: run. The request is obsolete (no worker will run another effect) but the
+#: OS halt can still be in flight, so the reservation must outlive the
+#: request: `_halting_hosts` matches it until the host control leaves
+#: `draining`/`returning` (a proved resume) or a new wave replaces its
+#: generation/epoch.
+HALT_SUPERSEDED = "halt may still run; request superseded"
+#: #9921: journal states that can still reserve a host against a staging start.
+HALT_STATUSES = ("pending", "obsolete")
+#: #9921: every durable marker that reserves the host, pending or superseded.
+HALT_MARKERS = HALT_MAY_RUN | {HALT_SUPERSEDED}
 #: #5425: liveness fields of a snapshot, all absent from an older launcher's
 _LIVENESS = ("beat", "progress", "silence_s", "stall_s")
 #: #5558: last step of a host proved healthy by its run (installer, restart,
@@ -327,17 +338,22 @@ def _halting_hosts(tx) -> list[str]:
     The durable stop journal is the authority, not the latest event: a start
     that only checks the log could miss a halt committed a moment earlier, and
     a crash after `halt_argv` loses nothing durable because `halt intent` was
-    committed before the command. A stale generation/epoch is not current and
-    does not block.
+    committed before the command. A return can close the request as obsolete
+    (`HALT_SUPERSEDED`) while the command is still in flight: an obsolete row
+    whose marker says the halt may run keeps reserving the host until the live
+    control leaves `draining`/`returning` (a completed return proves the host
+    back) or a new generation/epoch replaces the wave. A stale
+    generation/epoch is not current and does not block.
     """
     rows = tx.query(
         "select distinct v.host from vm_adapter_requests v "
         "join host_lifecycle h on h.host=v.host "
         " and h.generation=v.generation and h.release_epoch=v.release_epoch "
-        "where v.state='idle-drained' and v.status='pending' "
+        "where v.state='idle-drained' and v.status = any(%s) "
         "and v.result = any(%s) "
         "and h.mode in ('draining','returning') order by v.host limit 8",
-        (sorted(HALT_MAY_RUN),))
+        (list(HALT_STATUSES),
+         sorted(HALT_MARKERS)))
     return [str(row.get("host")) for row in rows if row.get("host")]
 
 

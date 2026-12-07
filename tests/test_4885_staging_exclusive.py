@@ -253,6 +253,33 @@ class HaltingStartPgTest(PgTestCase):
         self.db.execute("UPDATE vm_adapter_requests SET result='poweroff intent'")
         self.start("poweroff-intent")
 
+    def test_a_superseded_halt_request_still_refuses_the_start(self):
+        # #9921: a return obsoletes the stop request while the OS halt may
+        # still be in flight; the reservation is the durable marker, not the
+        # pending status.
+        self.db.execute(
+            "UPDATE vm_adapter_requests SET status='obsolete',result=%s",
+            (staging_watch.HALT_SUPERSEDED,))
+        with self.assertRaisesRegex(staging_watch.Busy, "host halt in progress: vm"):
+            self.start("halt-superseded")
+
+    def test_an_obsolete_request_without_a_halt_marker_does_not_block(self):
+        # The obsolete status alone is not a reservation: only a marker after
+        # which the halt command may run keeps the host.
+        self.db.execute(
+            "UPDATE vm_adapter_requests SET status='obsolete',"
+            "result='superseded before the worker read it'")
+        self.start("plain-obsolete")
+
+    def test_the_reservation_lifts_when_the_host_is_proved_back(self):
+        # The same generation/epoch leaves the closed wave: a completed return
+        # proves the host back, so the stale marker no longer blocks a start.
+        self.db.execute(
+            "UPDATE vm_adapter_requests SET status='obsolete',result=%s",
+            (staging_watch.HALT_SUPERSEDED,))
+        self.db.execute("UPDATE host_lifecycle SET mode='available' WHERE host='vm'")
+        self.start("halt-superseded-resume")
+
 
 class InheritedRunIdTest(unittest.TestCase):
     def test_synchronous_release_never_reuses_an_inherited_run_id(self):

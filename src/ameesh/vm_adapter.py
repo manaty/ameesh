@@ -998,6 +998,24 @@ def current(control, request):
                 and control['release_epoch'] == request['release_epoch'])
 
 
+def halt_superseded(request):
+    """#9921: the result to keep when a return supersedes a stop request.
+
+    `halt intent` is committed before `halt_argv` and `halt sent` after it, so
+    either marker means the OS halt may still be in flight (or may have run
+    from a worker that died before its commit). The return closes the request:
+    no later tick will run another effect. But a plain obsoletion would erase
+    the only durable evidence and let a staging start while the VM goes down;
+    `HALT_SUPERSEDED` keeps the reservation in `staging_watch` until the live
+    control leaves `draining`/`returning` (a completed return) or a new
+    generation/epoch replaces the wave. None when no halt may run.
+    """
+    from . import staging_watch
+    if request.get('result') in staging_watch.HALT_MAY_RUN:
+        return staging_watch.HALT_SUPERSEDED
+    return None
+
+
 def settle_obsolete(db, host):
     """Settle the queued requests the live control no longer owns (#5932).
 
@@ -1006,16 +1024,24 @@ def settle_obsolete(db, host):
     forever while the VM serves again (auditeur B1). The single UPDATE is
     fenced on the request's own generation/epoch and on the live control:
     a request of the current closed wave is never touched, and a concurrent
-    new drain cannot be caught (its request carries the newer epoch)."""
+    new drain cannot be caught (its request carries the newer epoch).
+
+    #9921: an obsolete stop request is not proof the halt ended. When its
+    durable marker says the command may run, keep the reservation marker
+    instead of the generic reason: the staging guard reads it until the
+    control leaves `draining`/`returning` or the wave changes."""
+    from . import staging_watch
     db.execute(
         "UPDATE vm_adapter_requests v SET status='obsolete',"
-        "result='superseded before the worker read it',"
+        "result=CASE WHEN v.result = any(%s) THEN %s"
+        " ELSE 'superseded before the worker read it' END,"
         "updated_at=clock_timestamp() "
         "WHERE v.host=%s AND v.status='pending' AND NOT EXISTS ("
         " SELECT 1 FROM host_lifecycle c WHERE c.host=v.host"
         " AND c.generation=v.generation AND c.release_epoch=v.release_epoch"
         " AND c.mode IN ('draining','returning') AND NOT c.claims_open)",
-        (host,))
+        (sorted(staging_watch.HALT_MAY_RUN),
+         staging_watch.HALT_SUPERSEDED, host))
 
 
 def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *, release_roles=()):
@@ -1498,7 +1524,9 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
             if deadline_only:
                 for row in q.pending_all(host):
                     if row['state'] == 'idle-drained' and current(control, row):
-                        q.finish(row, 'obsolete', 'return deadline within wake horizon')
+                        q.finish(row, 'obsolete',
+                                 halt_superseded(row)
+                                 or 'return deadline within wake horizon')
             if due:
                 reason = 'work due on the drained host'
             elif control.get('return_requested_ts') is not None:
@@ -1540,7 +1568,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
         if verb == 'idle-drained':
             if (due or control.get('return_requested_ts') is not None
                     or control['mode'] != 'draining' or control['hook_state'] != 'draining'):
-                q.finish(request, 'obsolete', 'return supersedes stop')
+                q.finish(request, 'obsolete',
+                         halt_superseded(request) or 'return supersedes stop')
                 return 'return requested'
             if state == 'stopped':
                 q.complete(request, 'compute stopped')

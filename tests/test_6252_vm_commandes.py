@@ -316,7 +316,10 @@ class CloudCycleTest(Files, PgTestCase):
         hosts = mock.Mock()
         hosts.holds.return_value = []
         self.store = SimpleNamespace(host_lifecycle=storage.of(self.db).host_lifecycle,
-                                     operations=operations, hosts=hosts)
+                                     operations=operations, hosts=hosts,
+                                     # #9921: the halt guard reads the shared
+                                     # staging log under its lock.
+                                     events=storage.of(self.db).events)
         self.policy = policy()
         for verb in cmd.VERBS:
             self.policy['targets']['burst'][verb + '_argv'] = [

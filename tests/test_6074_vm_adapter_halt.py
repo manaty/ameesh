@@ -38,6 +38,12 @@ class EnrollmentTest(unittest.TestCase):
         self.assertEqual(
             staging_watch.HALT_MAY_RUN,
             frozenset(set(vm.HALTING) | {vm.POWEROFF_SENT}))
+        # #9921: a superseded request keeps a separate reservation marker.
+        self.assertNotIn(staging_watch.HALT_SUPERSEDED,
+                         staging_watch.HALT_MAY_RUN)
+        self.assertIn(staging_watch.HALT_SUPERSEDED,
+                      staging_watch.HALT_MARKERS)
+        self.assertEqual(staging_watch.HALT_STATUSES, ("pending", "obsolete"))
         self.assertLessEqual(set(host_release.ADAPTER_AGING), set(vm.PHASES))
         self.assertLessEqual(set(host_release.ADAPTER_IMMEDIATE), set(vm.HALTING))
         self.assertEqual(host_release.ADAPTER_POWERON_REFUSED, vm.POWERON_REFUSED)
@@ -301,6 +307,52 @@ class HaltTest(PgTestCase):
         with FRESH:
             self.assertEqual(self.tick(), 'probe admitted')
         self.assertFalse(self.q.control('burst')['claims_open'])
+
+    def test_return_supersedes_the_stop_but_keeps_the_halt_reservation(self):
+        # #9921 (B de cx2, 00:57): after `halt sent`, a return deadline makes
+        # the stop request obsolete while the OS halt may still be in flight.
+        # The plain obsoletion would erase the durable marker and let a
+        # staging start on a host that is going down.
+        self.halt_sent()
+        self.db.execute(
+            "UPDATE host_lifecycle SET return_at=clock_timestamp()+interval '2 minutes' "
+            "WHERE host='burst'")
+        self.store.operations.listing.return_value = [
+            dict(name='worker', admitted_hosts=['burst'], releve=None,
+                 mode='execute', status='idle')]
+        with mock.patch('ameesh.vm_adapter.host_release._fresh_reading',
+                        return_value=None):
+            self.assertEqual(self.tick(), 'fresh reading pending')
+        row = self.stop()
+        self.assertEqual(row['status'], 'obsolete')
+        self.assertEqual(row['result'], staging_watch.HALT_SUPERSEDED)
+        # The reservation outlives the request: no staging start until the
+        # control proves the host back.
+        self.assertEqual(staging_watch._halting_hosts(self.db), ['burst'])
+        with self.assertRaisesRegex(staging_watch.Busy,
+                                    'host halt in progress: burst'):
+            staging_watch.record(
+                self.db, dict(run='late-staging', sha='a' * 40,
+                              state='running', started=1, deadline=2,
+                              hosts={}), exclusive=True)
+        # A completed return (the control leaves the closed wave) is that
+        # proof: the stale reservation no longer blocks.
+        self.db.execute("UPDATE host_lifecycle SET mode='available' "
+                        "WHERE host='burst'")
+        self.assertEqual(staging_watch._halting_hosts(self.db), [])
+
+    def test_settle_obsolete_keeps_the_halt_reservation(self):
+        # #9921: the gate reopens before the worker read the stop request.
+        # `settle_obsolete` closes the request; it must not erase the marker
+        # while the halt command may still be running.
+        self.halt_sent()
+        self.db.execute("UPDATE host_lifecycle SET claims_open=true "
+                        "WHERE host='burst'")
+        self.assertEqual(self.tick(), 'inactive')
+        row = self.stop()
+        self.assertEqual(row['status'], 'obsolete')
+        self.assertEqual(row['result'], staging_watch.HALT_SUPERSEDED)
+        self.assertEqual(staging_watch._halting_hosts(self.db), ['burst'])
 
     def test_return_during_archive_is_no_stall(self):
         # #6079: the busy request goes ahead of the archiving row; while the
