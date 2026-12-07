@@ -2797,6 +2797,16 @@ class WorkItems(Domain):
         correction)."""
 
     @abc.abstractmethod
+    def set_title(self, item_id: int, title: str, *, current: str, reason: str,
+                  actor: str, assignee: str | None = None) -> dict | None:
+        """#9954: journaled title correction, if the lot still carries
+        `current` (compare-and-set). The journal note never names a title;
+        the previous one is kept in the event's `evidence`
+        (`title-correction/1`), which the journal readers do not return.
+        `assignee`: the write also requires the lot to be still open and
+        assigned to it (the assignee's right, re-read under the row lock)."""
+
+    @abc.abstractmethod
     def without_project(self) -> list[dict]:
         """L118c: open lots with empty app, once per id, including waiting_human."""
 
