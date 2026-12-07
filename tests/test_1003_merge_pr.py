@@ -39,7 +39,7 @@ class FakeGh:
     def __init__(self, first: dict, fresh=None, later=None):
         self.first, self.fresh, self.later, self.calls = first, fresh, later, []
 
-    def __call__(self, args, *, timeout=60.0):
+    def __call__(self, args, *, timeout=60.0, input=None):
         self.calls.append(list(args))
         rank = len(self.calls)
         if rank == 1:
@@ -65,44 +65,105 @@ def view(**over):
 
 
 class ApiGh(FakeGh):
-    """#9972 : le `gh` de la voie API. `pr view` ouvre la PR ; `pr merge`
-    fabrique réellement le commit de fusion dans l'origin (arbre gelé), puis
-    les lectures rendent `MERGED` avec ce commit. `move_target=False` simule
-    une fusion annoncée que la cible n'a pas reçue."""
+    """#9972 : le `gh` de la voie API atomique. `pr view` ouvre la PR ; l'API
+    crée le commit de fusion à deux parents dans l'origin (`git/commits`),
+    puis la mise à jour non forcée de la réf (`git/refs`) le fait atterrir :
+    seule cette seconde écriture rend `pr view` `MERGED`.
+
+    `move_before_patch` avance `main` entre la garde fraîche (dernière lecture
+    de la cible) et la mise à jour de la réf — le cas du B cx2 : l'API doit
+    refuser la mise à jour non forcée. `move_after_patch` la déplace après
+    l'atterrissage (relecture non concluante). `merge_error` / `patch_error`
+    simulent un refus de l'API à l'une ou l'autre écriture."""
 
     def __init__(self, origin, tip, head, *, first=None, fresh=None, later=None,
-                 move_target=True, merge_error=""):
+                 merge_error="", patch_error="", move_before_patch=False,
+                 move_after_patch=False):
         super().__init__(first or view(headRefOid=head), fresh=fresh, later=later)
         self.origin, self.tip_sha, self.head = origin, tip, head
-        self.move_target = move_target
-        self.merge_error = merge_error
-        self.merge_sha = ""
-        self.merge_calls: list[list[str]] = []
+        self.merge_error, self.patch_error = merge_error, patch_error
+        self.move_before_patch = move_before_patch
+        self.move_after_patch = move_after_patch
+        self.commit_sha = ""
+        self.landed = False
+        self.moved_tip = ""
+        self.api_calls: list[dict] = []
         self.view_calls = 0
 
-    def __call__(self, args, *, timeout=60.0):
-        if args[:2] == ["pr", "merge"]:
+    def _advance(self, message):
+        """Un commit de plus sur `main`, hors du gel (même arbre)."""
+        current = _git(self.origin, "rev-parse", "refs/heads/main")
+        tree = _git(self.origin, "rev-parse", "%s^{tree}" % current)
+        sha = subprocess.run(
+            ["git", "-C", self.origin, "commit-tree", tree, "-p", current, "-m", message],
+            check=True, capture_output=True, text=True, env=git_env()).stdout.strip()
+        _git(self.origin, "update-ref", "refs/heads/main", sha)
+        self.moved_tip = sha
+        return sha
+
+    def __call__(self, args, *, timeout=60.0, input=None):
+        if args[:2] == ["api", "-X"]:
             self.calls.append(list(args))
-            self.merge_calls.append(list(args))
-            if self.merge_error:
-                return subprocess.CompletedProcess(["gh", *args], 1, "", self.merge_error)
-            if not self.merge_sha:
-                tree = _git(self.origin, "rev-parse", "%s^{tree}" % self.head)
-                self.merge_sha = subprocess.run(
-                    ["git", "-C", self.origin, "commit-tree", tree,
-                     "-p", self.tip_sha, "-p", self.head, "-m", "api merge"],
-                    check=True, capture_output=True, text=True,
+            method, path, payload = args[2].upper(), args[3], json.loads(input or "{}")
+            self.api_calls.append({"method": method, "path": path, "payload": payload})
+            if path.endswith("/git/commits") and method == "POST":
+                if self.merge_error:
+                    return subprocess.CompletedProcess(["gh", *args], 1, "",
+                                                       self.merge_error)
+                tree, parents = payload["tree"], payload["parents"]
+                exists = subprocess.run(
+                    ["git", "-C", self.origin, "cat-file", "-e", tree],
+                    capture_output=True, env=git_env())
+                if exists.returncode != 0:
+                    return subprocess.CompletedProcess(
+                        ["gh", *args], 1, "", "tree %s not found (HTTP 422)" % tree)
+                command = ["git", "-C", self.origin, "commit-tree", tree]
+                for parent in parents:
+                    command += ["-p", parent]
+                command += ["-m", payload["message"]]
+                self.commit_sha = subprocess.run(
+                    command, check=True, capture_output=True, text=True,
                     env=git_env()).stdout.strip()
-                if self.move_target:
-                    _git(self.origin, "update-ref", "refs/heads/main", self.merge_sha)
-            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0,
+                    json.dumps({"sha": self.commit_sha, "tree": {"sha": tree},
+                                "parents": [{"sha": parent} for parent in parents]}), "")
+            if "/git/refs/heads/" in path and method == "PATCH":
+                if self.patch_error:
+                    return subprocess.CompletedProcess(["gh", *args], 1, "",
+                                                       self.patch_error)
+                if self.move_before_patch:
+                    self.move_before_patch = False
+                    self._advance("moved before the ref update %f" % time.time())
+                sha = payload["sha"]
+                current = _git(self.origin, "rev-parse", "refs/heads/main")
+                if not payload.get("force"):
+                    ff = subprocess.run(
+                        ["git", "-C", self.origin, "merge-base", "--is-ancestor",
+                         current, sha], capture_output=True, env=git_env())
+                    if ff.returncode != 0:
+                        return subprocess.CompletedProcess(
+                            ["gh", *args], 1, "",
+                            "gh: Update is not a fast forward (HTTP 422)")
+                _git(self.origin, "update-ref", "refs/heads/main", sha)
+                self.landed = True
+                if self.move_after_patch:
+                    self.move_after_patch = False
+                    self._advance("moved after the ref update %f" % time.time())
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0,
+                    json.dumps({"ref": "refs/heads/main",
+                                "object": {"sha": sha, "type": "commit"}}), "")
+            return subprocess.CompletedProcess(["gh", *args], 1, "",
+                                               "unexpected api call")
         if args[:2] == ["pr", "view"]:
             self.calls.append(list(args))
             self.view_calls += 1
             data = dict(self.first if self.view_calls == 1 or self.fresh is None
                         else self.fresh)
-            if self.merge_sha:
-                data.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
+            if self.landed:
+                data.update(state="MERGED", headRefOid=self.head,
+                            mergeCommit={"oid": self.commit_sha})
             return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(data), "")
         return super().__call__(args, timeout=timeout)
 
@@ -731,9 +792,9 @@ class MergeTest(_Base):
 
 
 class ApiMergeTest(_Base):
-    """#9972 : `--via-api` fusionne par l'API (`gh pr merge
-    --match-head-commit`, `merge_method` du projet) — mêmes gardes, aucun push,
-    relecture du commit de fusion GitHub et de son arbre."""
+    """#9972 : `--via-api` fusionne par l'API atomique (commit à deux parents
+    créé par `git/commits`, puis mise à jour non forcée de `git/refs`) —
+    mêmes gardes, aucun push, cible liée au moment de l'écriture."""
 
     def api_gh(self, **kw):
         return ApiGh(self.origin, self.base, self.head, **kw)
@@ -742,7 +803,7 @@ class ApiMergeTest(_Base):
         kw.setdefault("push_url", None)
         return self.merge(gh, via_api=True, **kw)
 
-    def test_the_api_merge_writes_githubs_commit_and_pushes_nothing(self):
+    def test_the_api_merge_lands_a_two_parent_commit_without_a_push(self):
         gh = self.api_gh()
         out = self.merge_api(gh)
         self.assertEqual(out["state"], "merged", out)
@@ -750,30 +811,35 @@ class ApiMergeTest(_Base):
         self.assertEqual(out["mode"], "api")
         self.assertEqual(out["method"], "merge")
         self.assertFalse(out["pushed"])
-        self.assertEqual(out["merge"], gh.merge_sha)
-        self.assertNotEqual(out["merge"], out["local_merge"])
+        self.assertEqual(out["api_commit"], gh.commit_sha)
+        self.assertEqual(out["merge"], gh.commit_sha)
         self.assertEqual(out["merged_tree"], out["frozen_tree"])
-        self.assertEqual(self.tip(), gh.merge_sha)
+        self.assertEqual(self.tip(), gh.commit_sha)
         self.assertEqual(_git(self.origin, "rev-parse", "main^{tree}").lower(),
                          out["frozen_tree"])
         # the local merge commit built for the tree proof was never pushed
         proc = subprocess.run(["git", "-C", self.origin, "cat-file", "-e",
                                out["local_merge"]], capture_output=True, env=git_env())
         self.assertNotEqual(proc.returncode, 0, "the local merge commit reached the origin")
-        self.assertEqual(gh.merge_calls, [[
-            "pr", "merge", "7", "--repo", self.slug, "--merge",
-            "--match-head-commit", self.head]])
+        commit_call, ref_call = gh.api_calls
+        self.assertEqual(commit_call["method"], "POST")
+        self.assertTrue(commit_call["path"].endswith("/git/commits"))
+        self.assertEqual(commit_call["payload"]["tree"], out["frozen_tree"])
+        self.assertEqual(commit_call["payload"]["parents"], [self.base, self.head])
+        self.assertEqual(ref_call["method"], "PATCH")
+        self.assertTrue(ref_call["path"].endswith("/git/refs/heads/main"))
+        # the single visible write is unforced: GitHub's fast-forward check is
+        # the compare-and-swap (#9972, B cx2)
+        self.assertEqual(ref_call["payload"], {"sha": gh.commit_sha, "force": False})
 
-    def test_the_api_path_uses_the_projects_merge_method(self):
+    def test_the_api_path_refuses_a_merge_method_it_cannot_reproduce(self):
         project = radar.Project(name="p", repo=self.repo, github="o/r",
                                 merge_method="squash")
         gh = self.api_gh()
-        out = self.merge_api(gh, project=project)
-        self.assertEqual(out["state"], "merged", out)
-        self.assertEqual(out["method"], "squash")
-        self.assertEqual(gh.merge_calls[0][5], "--squash")
-        self.assertEqual(_git(self.origin, "rev-parse", "main^{tree}").lower(),
-                         out["frozen_tree"])
+        with self.assertRaisesRegex(merge_pr.MergePrError, "two-parent|squash"):
+            self.merge_api(gh, project=project)
+        self.assertEqual(gh.api_calls, [])
+        self.assertEqual(self.tip(), self.base)
 
     def test_a_dry_run_never_calls_the_api(self):
         gh = self.api_gh()
@@ -781,14 +847,14 @@ class ApiMergeTest(_Base):
         self.assertEqual(out["state"], "dry-run", out)
         self.assertEqual(out["mode"], "api")
         self.assertIn("not called", out["api_merge"])
-        self.assertEqual(gh.merge_calls, [])
+        self.assertEqual(gh.api_calls, [])
         self.assertEqual(self.tip(), self.base)
 
     def test_the_api_path_replays_the_fresh_guard_before_the_call(self):
         gh = self.api_gh(fresh=view(headRefOid="b" * 40))
         with self.assertRaisesRegex(merge_pr.MergePrError, "head moved"):
             self.merge_api(gh)
-        self.assertEqual(gh.merge_calls, [])
+        self.assertEqual(gh.api_calls, [])
         self.assertEqual(self.tip(), self.base)
 
     def test_the_api_path_replays_the_admission(self):
@@ -796,7 +862,7 @@ class ApiMergeTest(_Base):
         gh = self.api_gh()
         with self.assertRaisesRegex(merge_pr.MergePrError, "no review verdict ok"):
             self.merge_api(gh)
-        self.assertEqual(gh.merge_calls, [])
+        self.assertEqual(gh.api_calls, [])
         self.assertEqual(self.tip(), self.base)
 
     def test_a_token_without_the_workflow_scope_refuses_and_writes_nothing(self):
@@ -806,14 +872,38 @@ class ApiMergeTest(_Base):
         with self.assertRaisesRegex(merge_pr.MergePrError, "workflow.*scope"):
             self.merge_api(gh)
         self.assertEqual(self.tip(), self.base)
-        self.assertEqual(len(gh.merge_calls), 1)
+        self.assertEqual(len(gh.api_calls), 1)
+        self.assertEqual(gh.api_calls[0]["method"], "POST")
 
-    def test_a_merge_github_reports_but_the_target_does_not_have_is_unverified(self):
-        gh = self.api_gh(move_target=False)
+    def test_a_ref_update_refusal_writes_nothing_and_names_the_scope(self):
+        gh = self.api_gh(
+            patch_error="refusing to allow a Personal Access Token to create or update "
+                        "workflow files (HTTP 422)")
+        with self.assertRaisesRegex(merge_pr.MergePrError, "workflow.*scope"):
+            self.merge_api(gh)
+        self.assertFalse(gh.landed)
+        self.assertEqual(self.tip(), self.base)
+        self.assertEqual(len(gh.api_calls), 2)
+
+    def test_a_target_moving_before_the_ref_update_is_refused_atomically(self):
+        """Le B de cx2 (#9972) : la cible avance entre la dernière lecture et
+        l'écriture ; la mise à jour non forcée de la réf est refusée par l'API
+        au moment même de l'écriture, aucun arbre hors gel n'atterrit."""
+        gh = self.api_gh(move_before_patch=True)
+        with self.assertRaisesRegex(merge_pr.MergePrError, "not a fast-forward|moved"):
+            self.merge_api(gh)
+        self.assertFalse(gh.landed)
+        self.assertNotEqual(gh.moved_tip, self.base, "the target did not move")
+        self.assertEqual(self.tip(), gh.moved_tip, "the merge commit reached the target")
+        self.assertEqual(gh.api_calls[-1]["method"], "PATCH")
+        self.assertFalse(gh.api_calls[-1]["payload"]["force"])
+
+    def test_a_target_moved_right_after_the_landing_is_unverified(self):
+        gh = self.api_gh(move_after_patch=True)
         out = self.merge_api(gh)
         self.assertEqual(out["state"], "merged-unverified", out)
         self.assertIn("did not take this merge", out["why"])
-        self.assertEqual(self.tip(), self.base)
+        self.assertNotEqual(self.tip(), gh.commit_sha)
 
     def test_the_api_path_refuses_a_push_url(self):
         with self.assertRaisesRegex(merge_pr.MergePrError, "pushes nothing"):
@@ -834,7 +924,7 @@ class ApiMergeTest(_Base):
         gh = self.api_gh(first=view(headRefName="lot/7-code", headRefOid=head))
         with self.assertRaisesRegex(merge_pr.MergePrError, "does not touch"):
             self.merge_api(gh)
-        self.assertEqual(gh.merge_calls, [])
+        self.assertEqual(gh.api_calls, [])
         self.assertEqual(self.tip(), self.base)
 
 
