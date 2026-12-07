@@ -5,11 +5,30 @@ import types
 import unittest
 from unittest import mock
 
-from ameesh import packet_events, packet_watch, release
+from ameesh import packet_events, packet_watch, release, runner
 from .test_2601_packet_watch import Hourly, at, cfg_with
 
 
 class PacketCIWakeTest(unittest.TestCase):
+    def test_service_starts_only_in_active_runner(self):
+        instance = runner.Runner.__new__(runner.Runner)
+        instance.cfg = types.SimpleNamespace(packet_watch={"projects": ["p"], "role": "release"})
+        instance.stop = threading.Event()
+        instance.once = instance.dry_run = instance.mediated = False
+        with mock.patch.object(packet_events, "Service") as service:
+            for mode in ("once", "dry_run", "mediated"):
+                setattr(instance, mode, True)
+                instance.start_packet_ci_service()
+                setattr(instance, mode, False)
+            instance.stop.set()
+            instance.start_packet_ci_service()
+            service.assert_not_called()
+            instance.stop.clear()
+            instance.start_packet_ci_service()
+            instance.start_packet_ci_service()
+            service.assert_called_once_with(instance.cfg, instance.stop)
+            service.return_value.start.assert_called_once()
+
     def test_namespace_filter(self):
         cfg = types.SimpleNamespace(schema="mesh")
         item = {"channel": packet_events.CHANNEL,
