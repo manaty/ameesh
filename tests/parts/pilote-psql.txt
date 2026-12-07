@@ -26,6 +26,7 @@ test_1060_alert_types  # stockage : alerts() lit la base (tri d'un type d'alerte
 test_1425_stop_sweep_suites  # stockage : suites N de #753 — CLI stop, gardes de la passe, espacement des canons (#1425)
 test_1677_prise_empilee  # stockage : blocage par dépendances lu sous verrou (verdict favorable en qa), lots actionnables du listing (#1677)
 test_2076_multiple_reviewers  # stockage : désignations concurrentes, retrait et compatibilité des anciens runners (#2076)
+test_2879_alerts_disk_trend  # storage: per-reporter disk history buckets and projected JSON fields
 test_3250_freeze_target_refresh  # stockage : cible rafraîchie hors transaction et gel conservé sur échec du fetch (#3250)
 test_3503_jit  # driver : jit=off dans le paquet de démarrage et le chemin DSN `options=`, session persistante, doctor (#3503)
 test_3556_auto_take_holds  # stockage : holds pilote ciblés, levée et réveil avant prise automatique (#3556)
