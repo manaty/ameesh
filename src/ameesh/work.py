@@ -120,8 +120,10 @@ RETURN_NOTE = interface.RETURNED_NOTE
 #: revue (`qa`), en attente d'un humain ou bloqué n'est pas de l'en-cours d'un
 #: agent : il ne se rend pas par ce geste.
 RETURN_STATES = ACTIVE
-#: acteur d'un geste dont l'auteur n'est pas connu : jamais un acteur vide
-UNKNOWN_ACTOR = "inconnu"
+#: acteur d'un geste dont l'auteur n'est pas connu : jamais un acteur vide.
+#: Défini dans l'interface : la projection d'activité (#9968) distingue le
+#: même auteur pour ne jamais conclure au repos sur une ligne inconnue.
+UNKNOWN_ACTOR = interface.UNKNOWN_ACTOR
 #: un commit de fusion déclaré (`merged --sha`)
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 #: priorités d'un lot (L130, comme la file d'amélioration L119) : 1 haute,

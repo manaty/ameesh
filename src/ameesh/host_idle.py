@@ -12,6 +12,7 @@ import time
 
 from . import resources, storage
 from .host_lifecycle import staleness_s
+from .storage import interface
 
 DONE = frozenset(lifecycle.COMPLETED)
 #: #5905: the run interfaces a host may declare. `none`: nothing runs on the
@@ -145,6 +146,39 @@ def _turn_open(agent):
     return not (agent.get('status') == 'stopped' and agent.get('lease_live') is False)
 
 
+def _lot_activity(lot):
+    """#9968: the instant a lot update proves work by the host's agent.
+
+    `activity_ts`, computed by `work.activity` (see
+    `storage.interface.WorkItems.lot_activity_ts`), is the last update that
+    counts as work here: any update of a lot in an active state (`intake`,
+    `build`), or of a waiting lot by its holder or by an unknown author. It
+    keeps the last qualifying update even after a later note by another actor,
+    so a third party's note on a `validated` lot neither bounds nor moves the
+    quiet interval back.
+
+    A full lot row without `activity_ts` (per-agent `items`, closed lots of
+    the legacy projection) falls back to the pre-#9968 materials: an active
+    state always counts; on a waiting lot only the holder's update counts
+    (`updated_by`); an empty or `inconnu` author counts, since doubt never
+    proves idle.
+    """
+    if 'activity_ts' in lot:
+        return resources.finite_float(lot.get('activity_ts'))
+    updated = resources.finite_float(lot.get('updated_ts'))
+    if updated is None:
+        return None
+    if lot.get('state') in lifecycle.ACTIVE:
+        return updated
+    author = str(lot.get('updated_by') or '').strip()
+    if not author or author == interface.UNKNOWN_ACTOR:
+        return updated
+    assignee = lot.get('assignee')
+    if assignee is not None and author == str(assignee).strip():
+        return updated
+    return None
+
+
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             fresh_within=180, capacity='burst', cost_eur_h=None, holds=None,
             runs_declared=None, cost=None, latest_ts=None, rest_after_s=None,
@@ -158,11 +192,14 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     it replaces `cost_eur_h`, the cost of the running host.
 
     `lots` may be the reduced open-lot projection of `work.activity` (#7327);
-    `latest_ts` then carries the latest `updated_at` over every lot, closed
-    ones included, so the quiet interval is bounded exactly as with the full
-    per-agent lists. `session_lots` (#9921) names the lots a host agent only
-    holds as its session: their `updated_ts` does not bound the quiet
-    interval, since another agent's bookkeeping on them is not work here.
+    `latest_ts` then carries the latest activity instant of that projection
+    over every lot, closed ones included, so the quiet interval is bounded
+    exactly as with the full per-agent lists. #9968: an update counts only
+    when it is work for its holder (see `_lot_activity`); a note by another
+    actor on a lot waiting on that actor does not reset the interval.
+    `session_lots` (#9921) names the lots a host agent only holds as its
+    session: their `updated_ts` does not bound the quiet interval, since
+    another agent's bookkeeping on them is not work here.
 
     `rest_after_s` (#8029): the shorter rest of `exhausted_rest`; it replaces
     `idle_after_s` for the idle verdict only, scheduled wakes keep the
@@ -282,7 +319,9 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
         except (TypeError, ValueError):
             continue
     for lot in lots:
-        updated = resources.finite_float(lot.get('updated_ts'))
+        # #9968: only an update that is work for the lot's holder bounds the
+        # interval; a third actor's note on a waiting lot does not.
+        updated = _lot_activity(lot)
         try:
             only_session = lot.get('id') is not None and int(lot['id']) in session_only
         except (TypeError, ValueError):
@@ -629,9 +668,11 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
         # One aggregate read for every agent whose host can still prove idle
         # (#7327): the per-agent `items` read cost seconds per agent on the
         # live mesh, and the workstation timed out on a one-host view. The
-        # aggregate still includes closed lots through `latest_updated_ts`:
-        # closing work resets the quiet interval, and a truncated list cannot
-        # prove an idle host.
+        # Aggregate still includes closed lots through `latest_updated_ts`:
+        # a close that is the holder's work resets the quiet interval, and a
+        # truncated list cannot prove an idle host. #9968: the projection
+        # already drops a third actor's update on a lot waiting on that actor,
+        # for both `latest_updated_ts` and the per-lot `activity_ts` below.
         # A host whose own reading already excludes rest only needs the
         # session lot, for the lease count and the hold filter: its full
         # per-agent lists cost seconds per view and cannot change the verdict
