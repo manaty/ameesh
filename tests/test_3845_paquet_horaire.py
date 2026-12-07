@@ -108,6 +108,8 @@ class FakeShell:
         #: #8247 : le porteur est clos par un autre acteur pendant la
         #: composition (avant la fin de `paquet-auto`).
         self.close_on_auto = False
+        #: #9971 : réponse de `ci run` (rc, sortie, erreur) ; None = acceptée
+        self.ci_run: tuple[int, str, str] | None = None
 
     def run(self, cmd, *, cwd=None, input_text=None, timeout=0):
         self.argvs.append(list(cmd))
@@ -148,6 +150,8 @@ class FakeShell:
                                      % args[args.index("--actor") + 1])
                 if self.waiver_rc:
                     return ph.Result(self.waiver_rc[0], "", self.waiver_rc[1])
+            if args[:2] == ["ci", "run"] and self.ci_run is not None:
+                return ph.Result(*self.ci_run)
             if args[:2] == ["ci", "status"]:
                 return ph.Result(0, json.dumps(self.ci.get(int(args[2]), {"runs": []})))
             if args[:2] == ["work", "note"]:
@@ -486,6 +490,24 @@ class ComposeTest(Base):
         self.assertEqual(ci[ci.index("--sha") + 1], HEAD)
         self.assertIn(ph.MARK_CI + HEAD, ph.marks(self.shell.items[4000]))
         self.assertEqual(self.shell.mails[-1][0], "mesh-design")
+
+    def test_ci_full_reportee_par_quota_github_non_concluante(self):
+        # #9971 : la garde #6649 refuse la lecture (exit 75) ; le tic ne
+        # pose pas `ci demandée`, n'échoue pas, et le suivant redemande.
+        self.shell.items[4000] = carrier()
+        self.shell.ci_run = (1, "", (
+            "ameesh ci run: gh api repos/manaty/ameesh/branches/x: exit code 75: "
+            "GitHub core rate limit exhausted: polling deferred until 13:15:09Z "
+            "(non-conclusive)"))
+        self.assertIn("reportée, quota GitHub", ph.tick(self.ctx))
+        self.assertTrue(self.shell.ran("ci", "run", "4000", "--full"))
+        self.assertNotIn(ph.MARK_CI + HEAD, ph.marks(self.shell.items[4000]))
+
+    def test_ci_full_refusee_hors_quota_reste_une_panne(self):
+        self.shell.items[4000] = carrier()
+        self.shell.ci_run = (1, "", "ameesh ci run: refus inattendu")
+        with self.assertRaisesRegex(ph.HoraireError, "ci-full #4000 : rc 1"):
+            ph.tick(self.ctx)
 
     def test_verdict_deja_pose_n_est_pas_redemande(self):
         # #6933 : la pose automatique du véhicule (#4109) a déjà mis « verdict

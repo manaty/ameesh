@@ -2235,9 +2235,16 @@ def publish(ctx: Context, item: dict) -> str:
         lines.append(waiver)
         needs_action = "laissé au pilote" in waiver
     if not ctx.dry_run:
-        ctx.must("ci", "run", str(carrier), "--full", "--sha", sha, "--avis", "0",
-                 "--reason", "paquet horaire automatique (#3845)",
-                 what="ci-full #%d" % carrier)
+        result = ctx.ameesh("ci", "run", str(carrier), "--full", "--sha", sha, "--avis", "0",
+                            "--reason", "paquet horaire automatique (#3845)")
+        if result.returncode != 0:
+            if auto._gh_quota_refused(result.text):
+                # #9971 : quota GitHub épuisé (garde #6649, exit 75) : §3 non
+                # concluant, sans marque `ci demandée` ; le tic suivant redemande.
+                return "#%d : ci-full sur %s reportée, quota GitHub (non concluant) : %s" % (
+                    carrier, sha[:12], auto._tail(result.text, 3))
+            raise HoraireError("ci-full #%d : rc %d : %s"
+                               % (carrier, result.returncode, auto._tail(result.text, 20)))
     ctx.note(carrier, MARK_CI + sha)
     lines.append("ci-full demandée sur %s ; fusion automatique à la CI verte." % sha[:12])
     ctx.mail(ctx.pilot, carrier, "\n".join(lines), info=not needs_action)

@@ -121,6 +121,9 @@
         a GitHub REST read for the agents' watch scripts, through the host's
         shared reads cache (#848, #860): a conditional request costs no quota,
         and exit code 3 says the quota is exhausted with nothing cached.
+  ameesh github usage [--hours 3] [--local] [--json]
+        GitHub quota spent per host and hour, shared client and direct gh of
+        turns, against the lowest remaining quota seen (#9964);
   ameesh guard check|run|drain          capacity guard of a lending VM (L159e);
   ameesh handoff plan AGENT --repository R [--dry-run] | show OPERATION
         reserved host move at a {work} boundary, durable journal (L232a);
@@ -531,6 +534,10 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "activity":
         from . import activity
         return activity.main(rest)
+    if command == "github" and rest[:1] == ["usage"]:
+        # #9964 : consommation GitHub attribuée par hôte (client partagé, gh directs)
+        from . import github_usage
+        return github_usage.main(rest[1:])
     if command == "github" and rest[:1] in (["gestes"], ["identity"], ["quota"]):
         # #1645 : journal des gestes gh des agents, identité GitHub par rôle ;
         # `ameesh github read` (#860) et l'aide restent à github_cli
