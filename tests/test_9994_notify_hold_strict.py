@@ -258,6 +258,45 @@ class HoldWatchTest(unittest.TestCase):
         time.sleep(0.1)
         self.assertFalse(watch.tripped())
 
+    def test_pending_keeps_the_unsettled_proof_until_release(self):
+        # B2 (relecture cx2) : un rendu de bail en échec ne publie pas la
+        # quiescence ; `settle()` ne la publie qu'une fois le règlement établi.
+        self.watch.pending("database unavailable")
+        doc = self.liveness_doc()
+        self.assertEqual(doc["state"], "held")
+        self.assertIs(doc["quiescent"], False)
+        self.assertIn("database unavailable", doc["hold_reason"])
+        self.watch.settle()
+        self.assertIs(self.liveness_doc()["quiescent"], True)
+
+
+class ReleaseForHoldTest(unittest.TestCase):
+    """#9994 B2 : le rendu du bail conditionne la quiescence."""
+
+    class Lease:
+        def __init__(self, expired=False):
+            self._expired = expired
+
+        def expired(self):
+            return self._expired
+
+    def test_a_failed_release_is_retried_until_expiry(self):
+        lease = self.Lease()
+        with mock.patch.object(notify, "release_shared_state",
+                               return_value=False):
+            # Base injoignable : le bail reste à rendre, la quiescence attend.
+            self.assertIs(notify.release_for_hold(None, lease), lease)
+            self.assertIs(notify.release_for_hold(None, lease), lease)
+            # L'échéance locale est passée : la libération est acquise.
+            lease._expired = True
+            self.assertIsNone(notify.release_for_hold(None, lease))
+
+    def test_a_released_or_absent_lease_settles(self):
+        with mock.patch.object(notify, "release_shared_state",
+                               return_value=True):
+            self.assertIsNone(notify.release_for_hold(None, self.Lease()))
+        self.assertIsNone(notify.release_for_hold(None, None))
+
 
 class CmdNotifyStrictHoldTest(PgTestCase):
     """La boucle : un gel en cours de passe, le règlement, le thaw, la reprise."""
@@ -451,6 +490,80 @@ class CmdNotifyStrictHoldTest(PgTestCase):
         self.assertIs(snapshots[0]["quiescent"], True)
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.liveness_doc()["state"], "running")
+
+    def test_an_unavailable_database_keeps_the_proof_unsettled(self):
+        # B2 (relecture cx2) : un rendu de bail qui échoue (base indisponible)
+        # laisse la preuve en `quiescent: false` et ne reprend pas la
+        # livraison ; le rendu est retenté et la quiescence n'est publiée
+        # qu'une fois la libération établie (ou le bail expiré).
+        write_json(self.hold, thaw_payload())
+        real_connect = notify.db_mod.connect
+        attempts = []
+        passes = []
+
+        def flaky_release(db, lease, *, cfg=None, log=None):
+            attempts.append(1)
+            if len(attempts) == 1:
+                # La base tombe : le renouvellement s'arrête, le bail reste
+                # actif côté serveur et rien ne prouve sa libération.
+                lease.stop()
+                return False
+            # Base revenue : le rendu aboutit sur une connexion neuve, comme
+            # le fait `release_shared_state`.
+            fresh = real_connect(dataclasses.replace(
+                self.cfg, schema=self.schema))
+            try:
+                return notify.storage.of(fresh).notify_liveness.release_state(
+                    notify.STATE_SCOPE, lease[0], lease[1])
+            finally:
+                fresh.close()
+
+        def shared_pass(notifier, db, current=None, thresholds=None, only=None):
+            passes.append(1)
+            if not attempts:
+                write_json(self.hold, freeze_payload())
+                self.assertTrue(wait_until(notifier.hold_watch.tripped))
+                self.assertTrue(wait_until(
+                    lambda: (self.liveness_doc() or {}).get("state") == "held"))
+            return []
+
+        snapshots = []
+        real_sleep = time.sleep
+
+        def sleep(seconds):
+            if seconds not in (LOOP_INTERVAL, notify.HOLD_POLL_S):
+                return real_sleep(seconds)
+            snapshots.append({
+                "liveness": self.liveness_doc(),
+                "attempts": len(attempts),
+                "run_pass": len(passes),
+            })
+            if len(snapshots) >= 2:
+                raise KeyboardInterrupt
+
+        with self.patched(run_pass=shared_pass), \
+                mock.patch.object(notify, "release_shared_state",
+                                  side_effect=flaky_release), \
+                mock.patch.object(notify, "HOLD_POLL_S", 0.01), \
+                mock.patch.object(notify.time, "sleep", sleep):
+            rc = notify.cmd_notify(self.cfg, ncfg(), parser_args(
+                "--interval", str(LOOP_INTERVAL), "--hold-file", self.hold,
+                "--hold-strict"))
+        self.assertEqual(rc, 0)
+        # Premier réveil : le rendu a échoué, la preuve reste non réglée et
+        # aucune nouvelle passe n'a été lancée.
+        first = snapshots[0]
+        self.assertEqual(first["attempts"], 1)
+        self.assertEqual(first["liveness"]["state"], "held")
+        self.assertIs(first["liveness"]["quiescent"], False)
+        self.assertEqual(first["run_pass"], 1)
+        # Le rendu est retenté : une fois la base revenue, la quiescence est
+        # publiée et la livraison n'a pas repris entre-temps.
+        second = snapshots[1]
+        self.assertEqual(second["attempts"], 2)
+        self.assertEqual(second["liveness"]["state"], "held")
+        self.assertIs(second["liveness"]["quiescent"], True)
+        self.assertEqual(second["run_pass"], 1)
 
     def test_strict_without_a_path_is_refused_before_any_pass(self):
         err = io.StringIO()

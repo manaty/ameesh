@@ -111,9 +111,11 @@ freeze still holds without them (a freeze fails closed). While a pass runs, a
 watcher re-reads the file at most every second; a freeze seen there stops new
 deliveries and application writes at the next effect boundary, then the
 service releases its lease and publishes `held` with `quiescent: false` until
-settlement, `quiescent: true` after it. The probe exposes `quiescent`. A valid
-thaw resumes delivery on the next pass. The historical deletion-to-release
-contract remains the default.
+settlement, `quiescent: true` after it. A failed release (database unreachable)
+keeps `quiescent: false` and is retried; the lease's local expiry then proves
+the release. The probe exposes `quiescent`. A valid thaw resumes delivery on
+the next pass. The historical deletion-to-release contract remains the
+default.
 
 Channels: `desktop`, `ntfy`, `slack`, `app`, and the kinds a built-in module
 declares (the `nexlink` module provides `nexlink`; #7793). L66 — the `desktop`
@@ -2204,6 +2206,19 @@ class HoldWatch:
                 self.publish("held", quiescent=False)
             self._hit.set()
 
+    def pending(self, detail: str = "") -> None:
+        """Le gel tient, mais le bail/verrou n'est pas encore rendu.
+
+        #9994 B2 : publie `held` / `quiescent: false` sans marquer le
+        règlement. `settle()` ne viendra qu'une fois la libération prouvée
+        (rendu réussi) ou le bail expiré ; d'ici là, la preuve ne doit pas
+        annoncer une quiescence qui n'est pas établie.
+        """
+        with self._lock:
+            if detail:
+                self._detail = detail
+            self.publish("held", quiescent=False)
+
     def settle(self, detail: str | None = None) -> None:
         """Le bail/verrou est rendu : la quiescence peut être annoncée.
 
@@ -2833,6 +2848,26 @@ def release_shared_state(db, lease, *, cfg: Config | None = None,
         log("shared delivery state lease released on a new connection (%s)"
             % first)
     return released
+
+
+def release_for_hold(db, lease, *, cfg: Config | None = None, log=None):
+    """#9994 B2 : rend le bail avant d'annoncer la quiescence.
+
+    `release_shared_state` peut échouer sur la connexion de la passe et sur
+    une connexion neuve (base injoignable) : la libération n'est alors pas
+    prouvée et la quiescence ne doit pas être publiée. Le bail est rendu à
+    l'appelant pour un nouvel essai, jusqu'à un rendu réussi ou son expiration
+    locale. `None` signifie réglé (bail absent, rendu, ou expiré).
+    """
+    if lease is None:
+        return None
+    if release_shared_state(db, lease, cfg=cfg, log=log):
+        return None
+    if lease.expired():
+        # Le rendu a arrêté le renouvellement : l'échéance locale est passée,
+        # le bail serveur ne couvre plus la passe.
+        return None
+    return lease
 
 
 def enter_shared_state(db, notifier, cfg: Config, *, dry_run: bool = False,
@@ -6782,15 +6817,23 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
     notifier.hold_watch = watch
 
     def enter_hold(detail=""):
-        """Pose l'état tenu APRÈS le règlement du bail et de la connexion."""
+        """Pose l'état tenu APRÈS le règlement du bail et de la connexion.
+
+        #9994 B2 : un rendu de bail qui échoue (base indisponible) n'autorise
+        # pas la quiescence. Le bail est conservé et retenté au tour suivant ;
+        `quiescent: false` reste publié jusqu'à un rendu réussi ou l'expiration
+        locale du bail. Rend `True` quand le règlement est établi.
+        """
         nonlocal holding, db, lease
         if not holding:
             _stderr_log(hold_log("set", hold_file or "", detail))
             holding = True
         if lease is not None:
             notifier.lease = None
-            release_shared_state(db, lease, cfg=cfg, log=_stderr_log)
-            lease = None
+            lease = release_for_hold(db, lease, cfg=cfg, log=_stderr_log)
+            if lease is not None:
+                _stderr_log("maintenance hold: shared lease not released yet "
+                            "(database unavailable); quiescent stays false")
         if db is not None:
             # Rien ne sera lu ni écrit avant la levée : rendre la connexion,
             # le premier passage après la levée en rouvrira une. Une base
@@ -6801,9 +6844,15 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
             except Exception:  # noqa: BLE001 — fermer ne fait pas le hold
                 pass
             db = None
-        # #9994 : la quiescence n'est annoncée qu'ici, une fois le bail rendu ;
-        # le guetteur ne peut plus republier un « non réglé » après.
+        if lease is not None:
+            # #9994 B2 : la preuve annonce le règlement en cours, jamais une
+            # quiescence non prouvée ; le prochain tour retente le rendu.
+            watch.pending(detail)
+            return False
+        # #9994 : la quiescence n'est annoncée qu'ici, une fois le bail rendu
+        # (ou expiré) ; le guetteur ne peut plus republier un « non réglé ».
         watch.settle(detail)
+        return True
 
     try:
         # #9994 : le guetteur tourne aussi pour `--once` (il peut couper une
@@ -6826,11 +6875,22 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                 # #9994 : un gel vu pendant un passage et déjà levé (thaw
                 # valide) : régler ce qui restait, puis reprendre sans
                 # attendre le tour suivant.
-                enter_hold(watch.detail())
+                if not enter_hold(watch.detail()):
+                    # #9994 B2 : rendu du bail non prouvé — rester tenu et
+                    # retenter, ne pas reprendre la livraison.
+                    if args.once:
+                        return 0
+                    time.sleep(min(interval, HOLD_POLL_S))
+                    continue
                 _stderr_log(hold_log("lifted", hold_file or ""))
                 holding = False
                 watch.reset()
             elif holding:
+                if not enter_hold(""):
+                    if args.once:
+                        return 0
+                    time.sleep(min(interval, HOLD_POLL_S))
+                    continue
                 _stderr_log(hold_log("lifted", hold_file or ""))
                 holding = False
                 watch.reset()
@@ -6890,18 +6950,13 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                         continue
                 if not watch.tripped():
                     notifier.run_pass(db, thresholds=seuils)
-                if watch.tripped():
-                    # #9994 : la passe s'est arrêtée avant ses dernières
-                    # écritures. Rendre le bail (règlement) mais ne PAS écrire
-                    # le document : le gel strict n'admet aucune écriture
-                    # applicative. La passe suivante réobservera.
-                    if lease is not None:
-                        notifier.lease = None
-                        release_shared_state(db, lease, cfg=cfg, log=_stderr_log)
-                        lease = None
-                elif alerts_pass and not args.dry_run:
+                if not watch.tripped() and alerts_pass and not args.dry_run:
                     # #3576 : le document partagé d'abord (le bail peut
                     # expirer), le miroir local ensuite quoi qu'il arrive.
+                    # #9994 : une passe coupée par un gel n'écrit pas le
+                    # document ; son bail est réglé par `enter_hold` plus bas,
+                    # qui ne publie pas la quiescence avant un rendu prouvé
+                    # (B2).
                     try:
                         leave_shared_state(db, notifier, lease, cfg=cfg)
                     finally:
@@ -6914,8 +6969,14 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                     # #3913 : la connexion de la passe vient de tomber ; le
                     # rendu tente une connexion neuve au lieu d'avaler l'échec.
                     notifier.lease = None
-                    release_shared_state(db, lease, cfg=cfg, log=_stderr_log)
-                    lease = None
+                    lease = release_for_hold(db, lease, cfg=cfg,
+                                             log=_stderr_log)
+                    if lease is not None and not watch.tripped():
+                        # Hors gel, un bail non rendu expirera ; la boucle
+                        # reprend un passage et réacquiert. Sous gel, il est
+                        # conservé pour `enter_hold` ci-dessous, qui retentera
+                        # avant d'annoncer la quiescence (B2).
+                        lease = None
                 if args.once:
                     raise
                 _stderr_log("database unavailable (%s): retrying in %ds" % (exc, interval))
