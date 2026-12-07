@@ -1998,6 +1998,71 @@ def set_priority(db: Db, item_id: int, priority: int, *, reason: str = "",
     return updated
 
 
+def set_title(db: Db, item_id: int, title: str, *, reason: str = "",
+              actor: str = "", cfg=None) -> dict:
+    """#9954 : corrige le titre d'un lot, avec une ligne de journal.
+
+    Un titre qui expose ce qu'il ne doit pas (cas #9934, confidentialité) ou
+    qui décrit mal le lot se corrige sans écriture SQL directe : `work
+    set-title <lot> "<titre>" --reason "<motif>"` (`-` lit le titre sur
+    l'entrée standard). Le geste est ouvert aux correcteurs (humain,
+    orchestrateur ou agent de conception, comme `set-priority`), quel que soit
+    l'état du lot, et à l'assigné d'un lot **ouvert**, en son nom ; une
+    session liée ne peut pas usurper un autre acteur. Le motif est
+    obligatoire.
+
+    Compare-and-set sur le titre lu : deux corrections concurrentes ne
+    s'écrasent pas, et le droit de l'assigné est relu sous le verrou de ligne.
+    Répéter le même titre n'écrit rien. La ligne de journal (`title corrected
+    — <motif>`) ne cite ni l'ancien ni le nouveau titre ; l'ancien est gardé
+    dans `evidence` (`title-correction/1`) de cette ligne, que ni `work show`
+    ni les projections ne lisent.
+
+    Le ticket miroir (projection GitHub, L126) lit le titre du lot : il suit
+    au passage suivant, le lot changé remontant dans son flux (`updated_at`).
+    GitHub garde toutefois l'ancien titre dans l'historique de renommage de
+    l'issue : une fuite déjà publiée se traite aussi côté GitHub.
+    """
+    from . import identity
+
+    item = get(db, item_id)
+    if item is None:
+        raise WorkError("lot %s not found" % item_id)
+    title = " ".join((title or "").split())
+    if not title:
+        raise WorkError("title required")
+    reason = " ".join((reason or "").split())
+    if not reason:
+        raise WorkError("a title change needs a reason (--reason)")
+    assignee = None
+    try:
+        actor = corrector(cfg, db, actor, what="title correction")
+    except WorkError:
+        # #9954 : l'assigné d'un lot ouvert corrige aussi son titre, en son
+        # nom seulement (session liée, sans `--actor` étranger)
+        binding = identity.resolve_binding(cfg, db)
+        explicit = (actor or "").strip()
+        if not (binding.ok and binding.name and binding.name == item.get("assignee")
+                and item["state"] in OPEN_STATES
+                and (not explicit or explicit == binding.name)):
+            raise
+        actor = assignee = binding.name
+    current = item.get("title") or ""
+    if current == title:
+        return item
+    updated = storage.of(db).work.set_title(
+        item_id, title, current=current, reason=reason, actor=actor,
+        assignee=assignee)
+    if updated is None:
+        if assignee is not None:
+            again = get(db, item_id)
+            if again is not None and (again.get("title") or "") == current:
+                raise WorkError("lot %s: no longer open and assigned to %s, "
+                                "title correction refused" % (item_id, assignee))
+        raise WorkError("lot %s: title changed meanwhile, retry" % item_id)
+    return updated
+
+
 def open_lots(db: Db, assignee: str) -> list[dict]:
     """L118 : les lots ouverts d'un assigné (ni livrés, ni fermés)."""
     from .agent_names import resolve as resolve_agent_name

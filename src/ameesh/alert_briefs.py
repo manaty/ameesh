@@ -1356,13 +1356,18 @@ def slo_vehicle_wait(alert: dict, name: str | None = None) -> bool:
 OPERATOR_GESTURE_TYPES = ("mail_undeliverable",)
 
 
-def quiet_modes(alert: dict, names, by_name: dict) -> dict:
+def quiet_modes(alert: dict, names, by_name: dict, *,
+                avatar_names=(), desk_names=()) -> dict:
     """#7443 : par destinataire, le mode de son courrier et la raison du choix.
 
     Rend `{nom: {"payload": {...}, "reason": "..."}}`. Le mode se lit dans le
     payload (`mail.passive_reason`) : `info`/`cc` sont passifs, son absence
     réveille. Le journal du notifieur nomme ainsi le mode et la raison
     (#7443), au lieu de laisser le lecteur deviner.
+
+    `avatar_names`/`desk_names` (#9942) désignent la route humaine résolue par
+    l'appelant, comme pour `briefs` : le seul destinataire qui garde le réveil
+    d'une dérive de l'adaptateur VM est le bureau qui porte le geste root.
 
     #5044/#7308 : le sommeil automatique, les constats de capacité et un lot
     validé qui attend son véhicule de fusion n'attendent aucun geste. Une
@@ -1405,6 +1410,18 @@ def quiet_modes(alert: dict, names, by_name: dict) -> dict:
                                  "no red CI: no action due"} for name in vehicles}
     if alert.get("urgent"):
         return {}
+    if kind == "vm_adapter_drift" and not alert.get("critical"):
+        # #9942 : le rattrapage de l'adaptateur VM est le geste root du bureau
+        # (aucun staging ne le fait, le worker tourne hors des VM d'agents).
+        # Les pilotes et l'auditeur suivent la dérive en `info`, sans tour ;
+        # sans route humaine résolue, on ne tait pas l'alerte : le repli
+        # ci-dessous la réveille comme avant.
+        woken = set(_desk_names(alert, by_name, avatar_names, desk_names))
+        if woken:
+            return {name: {"payload": {"info": True, "urgent": False},
+                           "reason": "VM adapter catch-up is the desk's root "
+                                     "gesture: no action due"}
+                    for name in names if name not in woken}
     if kind in CAPACITY_WAKE_TYPES and not alert.get("critical") and len(names) > 1:
         # #9760 : un seul pilote a le geste de libération de la capacité
         # facturée ; les autres destinataires lisent en copie, sans réveil.

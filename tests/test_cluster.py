@@ -147,7 +147,7 @@ FERMEES = {
     "app_alerts": {"app", "type", "key", "recipient", "route", "urgent", "episode",
                    "text", "raised_by", "raised_at", "resolved_at", "resolved_by",
                    # #9789 (0639) : canaux de route et avatar lus à la levée
-                   "route_channels", "avatar", "snapshot_episode"},
+                   "route_channels", "avatar", "snapshot_episode", "revision"},
     # #9928 (0650) : avis one-shot d'une application, lus par la passe alerts
     # du notificateur ; aucune lecture superviseur, aucun GRANT modifié.
     "app_notices": {"id", "app", "type", "key", "recipient", "route", "urgent",

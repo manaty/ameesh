@@ -30,7 +30,12 @@ class AckRefused(ValueError):
 def key_of(alert: dict) -> str:
     """URL-safe representation of the existing alert/dedupe identity."""
     from . import notify
-    return hashlib.sha256(notify.key_of(alert).encode("utf-8")).hexdigest()
+    identity = notify.key_of(alert)
+    # An acknowledgement covers the content seen by the human, not a later
+    # revision; the notifier's active alert key remains stable.
+    if alert.get("type") == "app_alert" and int(alert.get("app_revision") or 1) > 1:
+        identity = json.dumps([identity, int(alert["app_revision"])], ensure_ascii=False)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def severity(alert: dict) -> str:

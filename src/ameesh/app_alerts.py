@@ -307,7 +307,8 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
                 to: str | None = None, route: str | None = None,
                 urgent: bool | None = None, actor: str | None = None,
                 policy: AlertPolicy | None = None, require_live: bool = False,
-                avatar: str | None = None, now: float | None = None) -> dict:
+                avatar: str | None = None, now: float | None = None,
+                update: bool = False) -> dict:
     """Raise (or keep) the alert `(app, type, key)`; return its row.
 
     `state` is `raised` for a new episode, `open` when the same alert was
@@ -351,7 +352,8 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
             raise AppAlertRefused("unknown_route",
                                   "route %s is not declared by application %s "
                                   "(`alerts.routes` of its card)" % (route, app))
-    urgent = declared.urgent if urgent is None else bool(urgent)
+    requested_urgent = None if urgent is None else bool(urgent)
+    urgent = declared.urgent if requested_urgent is None else requested_urgent
     _native(db)
     channels = list(policy.routes[route]) if route is not None else None
     live = deliverer(db, to, channels=channels, now=now)
@@ -366,26 +368,33 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
     if to is not None and avatar is None:
         avatar = _canon_avatar(cfg, to)
     avatar = (str(avatar).strip() or None) if to is not None and avatar else None
-    # One statement, atomic: a resolved row is reopened as a new episode; an
-    # open row is left as is (no update), so a repeated raise neither
-    # re-pushes nor moves `raised_at`, the episode identity of the notifier.
     rows = db.query(
         "insert into app_alerts (app, type, key, recipient, route, urgent, text,"
         " raised_by, route_channels, avatar, snapshot_episode)"
         " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)"
         " on conflict (app, type, key) do update set"
         " recipient = excluded.recipient, route = excluded.route,"
-        " urgent = excluded.urgent, text = excluded.text,"
-        " raised_by = excluded.raised_by, raised_at = clock_timestamp(),"
-        " route_channels = excluded.route_channels, avatar = excluded.avatar,"
-        " snapshot_episode = app_alerts.episode + 1,"
-        " episode = app_alerts.episode + 1,"
+        " urgent = case when app_alerts.resolved_at is not null then excluded.urgent else coalesce(%s, app_alerts.urgent) end, text = excluded.text,"
+        " raised_by = case when app_alerts.resolved_at is not null then excluded.raised_by else app_alerts.raised_by end,"
+        " raised_at = case when app_alerts.resolved_at is not null then clock_timestamp() else app_alerts.raised_at end,"
+        " route_channels = case when app_alerts.resolved_at is not null then excluded.route_channels else app_alerts.route_channels end,"
+        " avatar = case when app_alerts.resolved_at is not null then excluded.avatar else app_alerts.avatar end,"
+        " snapshot_episode = case when app_alerts.resolved_at is not null then app_alerts.episode + 1 else app_alerts.snapshot_episode end,"
+        " episode = case when app_alerts.resolved_at is not null then app_alerts.episode + 1 else app_alerts.episode end,"
+        " revision = case when app_alerts.resolved_at is not null then 1 else app_alerts.revision + 1 end,"
         " resolved_at = null, resolved_by = null"
-        " where app_alerts.resolved_at is not null"
-        " returning app",
-        (app, kind, key, to, route, urgent, body, actor, channels, avatar))
+        " where app_alerts.resolved_at is not null or (%s"
+        " and app_alerts.recipient is not distinct from excluded.recipient"
+        " and app_alerts.route is not distinct from excluded.route"
+        " and (app_alerts.text is distinct from excluded.text or app_alerts.urgent is distinct from coalesce(%s, app_alerts.urgent)))"
+        " returning revision",
+        (app, kind, key, to, route, urgent, body, actor, channels, avatar,
+         requested_urgent, update, requested_urgent))
     row = get(db, app, kind, key) or {"app": app, "type": kind, "key": key}
-    row["state"] = "raised" if rows else "open"
+    if not rows and update and (row.get("recipient") != to or row.get("route") != route):
+        raise AppAlertRefused("recipient_changed", "update cannot change the recipient or route")
+    row["state"] = ("updated" if rows and int(rows[0]["revision"]) > 1
+                    else "raised" if rows else "open")
     row["deliverer"] = live
     return row
 
@@ -421,7 +430,7 @@ def resolve_alert(db, *, app: str, type: str, key: str,
 
 
 _COLUMNS = ("select app, type, key, recipient, route, urgent, episode, text, raised_by,"
-            " route_channels, avatar, snapshot_episode,"
+            " route_channels, avatar, snapshot_episode, revision,"
             " extract(epoch from raised_at)::float8 as raised_ts,"
             " extract(epoch from resolved_at)::float8 as resolved_ts, resolved_by"
             " from app_alerts")
@@ -483,7 +492,7 @@ def alerts(db) -> list:
             "since": round(float(row["raised_ts"]), 3), "value": None,
             "threshold": None, "detail": row["text"], "app": row["app"],
             "app_type": row["type"], "app_key": row["key"],
-            "app_episode": int(row["episode"]),
+            "app_episode": int(row["episode"]), "app_revision": int(row.get("revision") or 1),
             "responsible": row.get("recipient"), "route": row.get("route"),
             "urgent": bool(row.get("urgent")),
             # #9789 : ce que la levée a lu au canon, pour un livreur sans canon
@@ -532,6 +541,7 @@ def build_parser():
     p.add_argument("--text", required=True,
                    help="what the human reads, line breaks kept; `-` reads "
                         "standard input")
+    p.add_argument("--update", action="store_true", help="update text or severity of an open alert; recipient must match")
     p.add_argument("--require-live", action="store_true",
                    help="refuse (exit 2, nothing written) when no live "
                         "`ameesh notify` covers the recipient")
@@ -592,7 +602,7 @@ def main(argv: list) -> int:
             row = raise_alert(db, cfg, app=args.app, type=args.kind, key=args.key,
                               text=text, to=args.to, route=args.route,
                               urgent=urgent, actor=actor,
-                              require_live=args.require_live)
+                              require_live=args.require_live, update=args.update)
         else:
             row = resolve_alert(db, app=args.app, type=args.kind, key=args.key,
                                 actor=actor)
@@ -610,7 +620,7 @@ def main(argv: list) -> int:
     if args.json:
         print(json.dumps(row, ensure_ascii=False))
     else:
-        verb = {"raised": "raised", "open": "already open: nothing changes",
+        verb = {"raised": "raised", "updated": "updated", "open": "already open: nothing changes",
                 "resolved": "resolved", "not_open": "not open: nothing changes"}
         print("%s/%s %s: %s" % (args.app, args.kind, args.key, verb[row["state"]]))
     live = row.get("deliverer") or {}

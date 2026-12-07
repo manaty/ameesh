@@ -663,6 +663,36 @@ class WorkItems(interface.WorkItems):
             WorkItems(tx)._event(int(item_id), rows[0]["state"], note, actor)
             return rows[0]
 
+    @_retry_deadlock
+    def set_title(self, item_id, title, *, current, reason, actor,
+                  assignee=None) -> dict | None:
+        """#9954 : titre journalé, conditionné au titre lu (compare-and-set) ;
+        le droit de l'assigné (`assignee`) est relu sous le verrou de ligne.
+        Le journal ne cite aucun titre : l'ancien va dans `evidence`."""
+        with self.db.transaction() as tx:
+            rows = tx.query("SELECT %s FROM work_items WHERE id = %%s FOR NO KEY UPDATE"
+                            % item_columns(self.db), (int(item_id),))
+            if not rows or rows[0].get("title") != current:
+                return None
+            if assignee is not None and (rows[0].get("assignee") != assignee
+                                         or rows[0].get("state") in _CLOSED_PRIORITY):
+                return None
+            if current == title:
+                return rows[0]
+            rows = tx.query("UPDATE work_items SET title = %%s, updated_at = now()"
+                            " WHERE id = %%s AND title = %%s RETURNING %s"
+                            % item_columns(self.db),
+                            (title, int(item_id), current))
+            if not rows:
+                return None
+            note = "title corrected"
+            if reason:
+                note += " — %s" % reason
+            WorkItems(tx)._event(int(item_id), rows[0]["state"], note, actor,
+                                 evidence={"type": "title-correction/1",
+                                           "previous_title": current})
+            return rows[0]
+
     def without_project(self) -> list[dict]:
         return self.db.query("SELECT %s FROM work_items WHERE btrim(coalesce(app, '')) = ''"
                              " AND state NOT IN %s ORDER BY id" % (item_columns(self.db), _CLOSED))
