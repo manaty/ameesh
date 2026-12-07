@@ -58,7 +58,7 @@ class VmAdapterDriftQuietTest(unittest.TestCase):
         for name in quiet:
             self.assertEqual(quiet[name]['payload'],
                              {'info': True, 'urgent': False})
-        self.assertIn('bureau', quiet['mesh-design']['reason'])
+        self.assertIn('desk', quiet['mesh-design']['reason'])
 
     def test_a_bureau_in_the_registry_is_not_quiet(self):
         listing = [dict(row) for row in LISTING]

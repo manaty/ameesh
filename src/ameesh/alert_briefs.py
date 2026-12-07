@@ -1399,7 +1399,7 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
         woken = set(_desk_names(alert, by_name, avatar_names, desk_names))
         if woken:
             return {name: {"payload": {"info": True, "urgent": False},
-                           "reason": "VM adapter catch-up is the bureau's root "
+                           "reason": "VM adapter catch-up is the desk's root "
                                      "gesture: no action due"}
                     for name in names if name not in woken}
     if kind in CAPACITY_WAKE_TYPES and not alert.get("critical") and len(names) > 1:
