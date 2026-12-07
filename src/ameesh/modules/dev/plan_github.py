@@ -2029,11 +2029,20 @@ class _Repo:
 
     def _get_list(self, path: str, *, timeout: float | None = None,
                   ttl: float | None = None) -> list[dict]:
-        """Une page d'objets, par le cache partagé (#8546) ou `gh` direct."""
+        """Une page d'objets, par le cache partagé (#8546) ou `gh` direct.
+
+        #9963 : une page périmée n'est servie que sous une limite de quota
+        (réserve comprise) ; elle ne peut pas établir l'identité des issues,
+        mais ce n'est pas une panne : la limite remonte, le passage attend le
+        reset sans compter d'échec ni alerter « projection arrêtée »."""
         if self.reader is not None:
             value = self.reader.get(path, ttl=ttl, timeout=timeout)
             if ttl == 0 and self.reader.last_read and self.reader.last_read.stale:
-                raise GithubError("gh api %s: stale listing cannot establish issue identity" % path)
+                reads = self.reader.reads
+                now = float(reads.clock())
+                resource = resource_of(path)
+                raise GithubRateLimited(path, reads.blocked(now, resource),
+                                        reserve=reads.reserve_only(now, resource))
             if value is None:
                 return []
             if not isinstance(value, list):
