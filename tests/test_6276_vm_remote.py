@@ -253,8 +253,13 @@ class NativeTest(PgTestCase):
         self.assertEqual(self.endpoint.execute('mail', []), (75, None))
         self.db.execute("UPDATE agent_registry SET status='idle' WHERE name='burst-probe'")
         self.assertEqual(self.receipt()['verdict'], 'ok')
-        # Settling never hides a real failure: an error is ko at once.
+        # A previous turn's error still on the row while running is not this
+        # turn's verdict (begin_turn keeps last_error): still pending.
         self.db.execute("UPDATE agent_registry SET status='running',last_error='auth failure' "
+                        "WHERE name='burst-probe'")
+        self.assertEqual(self.receipt()['verdict'], 'pending')
+        # The runner closes a failed turn as blocked + last_error together: ko.
+        self.db.execute("UPDATE agent_registry SET status='blocked',last_error='auth failure' "
                         "WHERE name='burst-probe'")
         self.assertEqual(self.receipt()['verdict'], 'ko')
 

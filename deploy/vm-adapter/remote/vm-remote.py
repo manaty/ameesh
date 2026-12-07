@@ -235,8 +235,10 @@ class Native:
             # #9986: the runner closes turn_resources before it settles the
             # registry (cost, context, then idle: ~3 s on AG2 at 18:54Z).
             # Not settled is not a failure: the verdict stays pending, bounded
-            # by the worker's health_deadline_s; an error or block stays ko.
-            settling = row['agent_status'] == 'running' and not row['last_error']
+            # by the worker's health_deadline_s. A last_error seen while still
+            # running is the previous turn's (begin_turn keeps it; the close
+            # writes blocked/idle and last_error together): blocked stays ko.
+            settling = row['agent_status'] == 'running'
             if result['turn_ended'] and not settling:
                 result['verdict'] = ('ok' if result['acknowledged'] and row['agent_status'] == 'idle'
                                      and not row['last_error'] else 'ko')
