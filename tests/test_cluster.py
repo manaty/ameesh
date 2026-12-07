@@ -148,6 +148,11 @@ FERMEES = {
                    "text", "raised_by", "raised_at", "resolved_at", "resolved_by",
                    # #9789 (0639) : canaux de route et avatar lus à la levée
                    "route_channels", "avatar", "snapshot_episode"},
+    # #9928 (0650) : avis one-shot d'une application, lus par la passe alerts
+    # du notificateur ; aucune lecture superviseur, aucun GRANT modifié.
+    "app_notices": {"id", "app", "type", "key", "recipient", "route", "urgent",
+                    "text", "sent_by", "created_at", "state", "delivered_at",
+                    "failed_at", "route_channels", "avatar"},
     # #8193 (0608) : sujets de lots (et `work_items.subject_id`), lus par
     # `ameesh work subject`/`work list --subject` ; aucun lecteur superviseur
     # pour l'instant, aucun GRANT modifié.

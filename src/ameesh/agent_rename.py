@@ -126,6 +126,13 @@ KEPT = (
     # spelling matches no row and the alert takes the direct route (fails
     # closed); the next raise episode records the new spelling.
     "app_alerts.avatar",
+    # #9928 (0650): a notice's `recipient` is a `human:<id>`, `sent_by` the
+    # dated attribution of who sent it; nothing looks a row up by these
+    # spellings (the identity is the row id). `avatar` is the spelling read at
+    # send time, used only when the registry row under that exact name is
+    # admitted and responsible for the recipient (fails closed after a
+    # rename). A rename leaves all three as written.
+    "app_notices.recipient", "app_notices.sent_by", "app_notices.avatar",
     # #8553 (0619): the pending drain's `actor` is the dated attribution of
     # the deferred drain (the row lives 10 min, refreshed by each retry and
     # deleted when the drain proceeds). Nothing looks it up by this spelling
