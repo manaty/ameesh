@@ -138,6 +138,14 @@ class PauseDateeTest(PgTestCase):
         return self.db.query(
             "SELECT recipient, body, payload FROM agent_mailbox ORDER BY id")
 
+    def test_a_blanc_aucun_avis_depose(self):
+        # Relecture #9994 : la garde `db`/bail/`--dry-run` doit rester.
+        self.pause("worker", until=time.time() + 4 * 3600)
+        notifier = self.notifier()
+        notifier.dry_run = True
+        notifier._pause_pose_notices(self.db, time.time())
+        self.assertEqual(self.messages(), [])
+
     def test_un_avis_unique_par_hote_a_la_pose_sans_reveil(self):
         for name in ("worker", "other"):
             self.pause(name, until=time.time() + 4 * 3600)

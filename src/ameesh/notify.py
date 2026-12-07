@@ -4773,6 +4773,8 @@ class Notifier:
         # #9994 : un gel vu avant cette passe mécanique la coupe.
         if self._hold_tripped():
             return
+        if db is None or not self._effects_open() or self.dry_run:
+            return
         try:
             listing = storage.of(db).operations.listing()
         except Exception as exc:  # noqa: BLE001 - un avis ne fait pas tomber la passe
