@@ -6,9 +6,10 @@
 # produite par `scripts/garde-confidentialite-clients.py --fingerprint NOM`,
 # sans écrire le nom ici, dans un commit, une PR ou un ticket.
 #
-# exempt <sha256 du fichier> <chemin> <expire AAAA-MM-JJ> : fichier toléré
-# tel quel jusqu'à la date. Migrations déjà appliquées : leur texte est figé
-# par le checksum enregistré en base ; leur réécriture attend un lot de suite.
+# exempt <sha256 du fichier> <chemin> [AAAA-MM-JJ] : fichier toléré tel quel,
+# tant qu'il ne change pas (et jusqu'à la date si elle est donnée).
+# Migrations déjà appliquées : leur texte est figé par le checksum enregistré
+# en base ; exception sans date (arbitrage mesh-design du 07/12/2026).
 
 # client pilote (décision owner du 06/12/2026)
 fingerprint ccef4bf574a4221a9196b7dc8937b57bbe20e3b26eb2431fce5d0e2c20e0e9b2 3
@@ -22,10 +23,10 @@ fingerprint cfedcb546d11c26a339db992dec46d2ae309278920abbff7332286700846d574 19
 fingerprint f56ef653489d9332e438a7faa5b0054f7430ad424beda476a90b86363eb61ad2 17
 
 # migrations appliquées (lot de suite de #9934)
-exempt 9a82077e448d028e84848fd49f8aab4f7f6e41003229a503456940c190193992 src/ameesh/migrations/0443_account_daily_budget.sql 2027-01-06
-exempt 4e47fc15f7f4bf5fc43cde082eea0bbf063a6a3a4309e15bb68d7efd8696774f src/ameesh/migrations/0499_operator_pause_until.sql 2027-01-06
-exempt d7c57ce73228f7ff3689e9b1400b69955cfededd9d5031b948ad4ca3ac1a5ea0 src/ameesh/migrations/0500_provider_account_credits.sql 2027-01-06
-exempt a9451de348450c3b857e1be270079c327b24407bc3efd58578703042ee06a85d src/ameesh/migrations/0551_turn_attribution.sql 2027-01-06
-exempt c047255db52c829be3cafe745809787a4571c2c679387f3c692e8c3ed9589c5d src/ameesh/migrations/0553_seuil_de_compaction.sql 2027-01-06
-exempt e2773cfc06576483c184de950c77f66bc75294ca91bcbaf16f40199ddce07eb1 src/ameesh/migrations/0555_work_add_unique_ref.sql 2027-01-06
-exempt f1853f4d8c4b81fc9527c9b4bc390449fa4159dfcf65649b88ed88f71d67cf14 src/ameesh/migrations/0636_work_subjects_position.sql 2027-01-06
+exempt 9a82077e448d028e84848fd49f8aab4f7f6e41003229a503456940c190193992 src/ameesh/migrations/0443_account_daily_budget.sql
+exempt 4e47fc15f7f4bf5fc43cde082eea0bbf063a6a3a4309e15bb68d7efd8696774f src/ameesh/migrations/0499_operator_pause_until.sql
+exempt d7c57ce73228f7ff3689e9b1400b69955cfededd9d5031b948ad4ca3ac1a5ea0 src/ameesh/migrations/0500_provider_account_credits.sql
+exempt a9451de348450c3b857e1be270079c327b24407bc3efd58578703042ee06a85d src/ameesh/migrations/0551_turn_attribution.sql
+exempt c047255db52c829be3cafe745809787a4571c2c679387f3c692e8c3ed9589c5d src/ameesh/migrations/0553_seuil_de_compaction.sql
+exempt e2773cfc06576483c184de950c77f66bc75294ca91bcbaf16f40199ddce07eb1 src/ameesh/migrations/0555_work_add_unique_ref.sql
+exempt f1853f4d8c4b81fc9527c9b4bc390449fa4159dfcf65649b88ed88f71d67cf14 src/ameesh/migrations/0636_work_subjects_position.sql

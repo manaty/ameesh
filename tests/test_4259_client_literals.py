@@ -122,9 +122,21 @@ class ClientFingerprintsMechanism(unittest.TestCase):
             expired = today + datetime.timedelta(days=1)
             self.assertEqual(garde.scan_tree(repo, pinned, expired),
                              ["old.sql:1"])
+            # sans date (migration appliquée, arbitrage mesh-design 07/12) :
+            # tolérée tant que le fichier ne change pas
+            forever = fake_prints({"old.sql": (digest, None)})
+            self.assertEqual(garde.scan_tree(
+                repo, forever, today + datetime.timedelta(days=3650)), [])
+            with open(os.path.join(repo, "p.txt"), "w", encoding="utf-8") as h:
+                h.write("fingerprint %s %d\nexempt %s old.sql\n"
+                        % (garde.fingerprint(FAKE), len(FAKE), digest))
+            self.assertEqual(garde.Fingerprints.load(
+                os.path.join(repo, "p.txt")).exempt, {"old.sql": (digest, None)})
             with open(path, "a", encoding="utf-8") as handle:
                 handle.write("-- edited\n")
             self.assertEqual(garde.scan_tree(repo, pinned, today),
+                             ["old.sql:1"])
+            self.assertEqual(garde.scan_tree(repo, forever, today),
                              ["old.sql:1"])
 
     def test_chemin_et_messages_de_commit(self):
@@ -191,6 +203,34 @@ class ClientFingerprintsMechanism(unittest.TestCase):
                 self.assertEqual(garde.main(["--root", repo, "--fingerprints", prints,
                                              "--ci-event", "workflow_call",
                                              "--ci-base", "HEAD^1"]), 2)
+
+    def test_base_deja_a_la_tete_lit_la_tete(self):
+        """Revues cx2 et dev3 sur d26e9658 : origin/main == HEAD (lancement à
+        la main sur main, poussée à `before` illisible) ne rend pas un
+        intervalle vide, donc un vert muet : la tête au moins est lue."""
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "config", "user.email", "t@example.invalid")
+            git(repo, "config", "user.name", "t")
+            prints = os.path.join(repo, "prints.txt")
+            with open(prints, "w", encoding="utf-8") as h:
+                h.write("fingerprint %s %d\n" % (garde.fingerprint(FAKE), len(FAKE)))
+            git(repo, "add", "prints.txt")
+            git(repo, "commit", "-q", "-m", "socle")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "tête\n\npour FakeClient")
+            head = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "update-ref", "refs/remotes/origin/main", head)
+            for event, ci_base in (("workflow_dispatch", "HEAD^1"), ("push", ""),
+                                   ("workflow_call", ""), ("push", head)):
+                self.assertEqual(garde.ci_range(repo, event, ci_base)[0],
+                                 garde.HEAD_ONLY, (event, ci_base))
+                with redirect_stdout(io.StringIO()), mock_stderr():
+                    code = garde.main(["--root", repo, "--fingerprints", prints,
+                                       "--ci-event", event, "--ci-base", ci_base])
+                self.assertEqual(code, 1, (event, ci_base))
+            findings = garde.scan_commits(repo, garde.HEAD_ONLY,
+                                          garde.Fingerprints.load(prints))
+            self.assertEqual(findings, ["commit %s:3" % head[:12]])
 
     def test_fichier_illisible_refuse(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt") as handle:

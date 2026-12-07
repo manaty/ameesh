@@ -24,10 +24,11 @@ secret.
 Ajouter un client : ``--fingerprint NOM`` imprime la ligne à ajouter au
 fichier, sans que le nom passe par le dépôt.
 
-Exceptions : une ligne ``exempt <sha256 du fichier> <chemin> <expire AAAA-MM-JJ>``
-tolère un fichier tel quel (migration SQL déjà appliquée, dont le contenu
-est figé par son checksum en base). Le fichier modifié ou la date passée, la
-garde le relit et refuse.
+Exceptions : une ligne ``exempt <sha256 du fichier> <chemin> [AAAA-MM-JJ]``
+tolère un fichier tel quel. Sans date, l'exception vit autant que le fichier
+(migration SQL déjà appliquée, figée par son checksum en base : arbitrage
+mesh-design du 07/12/2026) ; une date l'éteint après ce jour. Le fichier
+modifié, ou la date passée, la garde le relit et refuse.
 
 En CI, ``--ci-event EVENT --ci-base BASE`` choisit les messages de commit à
 lire sur tous les parcours : une PR ou une poussée lit ``BASE..HEAD`` (une PR
@@ -65,7 +66,8 @@ def fingerprint(name: str) -> str:
 
 
 class Fingerprints:
-    def __init__(self, hashes: set[str], exempt: dict[str, tuple[str, datetime.date]],
+    def __init__(self, hashes: set[str],
+                 exempt: dict[str, tuple[str, datetime.date | None]],
                  lengths: set[int] | None = None):
         self.hashes = hashes
         self.exempt = exempt
@@ -77,7 +79,7 @@ class Fingerprints:
     def load(cls, path: str) -> "Fingerprints":
         hashes: set[str] = set()
         lengths: set[int] = set()
-        exempt: dict[str, tuple[str, datetime.date]] = {}
+        exempt: dict[str, tuple[str, datetime.date | None]] = {}
         with open(path, encoding="utf-8") as handle:
             for number, line in enumerate(handle, 1):
                 text = line.split("#", 1)[0].strip()
@@ -89,9 +91,10 @@ class Fingerprints:
                         and parts[2].isdigit():
                     hashes.add(parts[1])
                     lengths.add(int(parts[2]))
-                elif parts[0] == "exempt" and len(parts) == 4 \
+                elif parts[0] == "exempt" and len(parts) in (3, 4) \
                         and re.fullmatch(r"[0-9a-f]{64}", parts[1]):
-                    exempt[parts[2]] = (parts[1], datetime.date.fromisoformat(parts[3]))
+                    exempt[parts[2]] = (parts[1], datetime.date.fromisoformat(parts[3])
+                                        if len(parts) == 4 else None)
                 else:
                     raise ValueError("%s:%d: ligne illisible" % (path, number))
         if not hashes:
@@ -195,7 +198,8 @@ def scan_tree(root: str, prints: Fingerprints, today: datetime.date | None = Non
             continue
         if rel in prints.exempt:
             digest, expires = prints.exempt[rel]
-            if hashlib.sha256(raw).hexdigest() == digest and today <= expires:
+            if hashlib.sha256(raw).hexdigest() == digest \
+                    and (expires is None or today <= expires):
                 continue
         for number in scanner.scan_text(raw.decode("utf-8", "replace")):
             findings.append("%s:%d" % (rel, number))
@@ -215,21 +219,35 @@ def _commit(root: str, rev: str) -> bool:
 FALLBACK_BASE = "origin/main"
 
 
+#: au moins la tête : un intervalle vide ne laisse jamais un vert muet
+HEAD_ONLY = "-1 HEAD"
+
+
+def _not_empty(root: str, base: str) -> str:
+    """``base..HEAD``, ou la tête seule quand la base la contient déjà
+    (lancement à la main sur main, poussée dont la réf distante est à HEAD :
+    revues cx2 et dev3 sur d26e9658)."""
+    count = subprocess.run(["git", "-C", root, "rev-list", "--count", "%s..HEAD" % base],
+                           check=True, capture_output=True, text=True).stdout.strip()
+    return "%s..HEAD" % base if count != "0" else HEAD_ONLY
+
+
 def ci_range(root: str, event: str, base: str) -> tuple[str, str | None]:
     """(intervalle de commits, base des fichiers changés ou None : arbre entier).
 
     PR et poussée lisent depuis leur base ; tout autre parcours, et une base
     illisible, depuis ``origin/main``. Rien de lisible : ValueError (code 2)."""
     if event in ("pull_request", "push") and _commit(root, base):
-        return "%s..HEAD" % base, base if event == "pull_request" else None
+        return _not_empty(root, base), base if event == "pull_request" else None
     if _commit(root, FALLBACK_BASE):
-        return "%s..HEAD" % FALLBACK_BASE, None
+        return _not_empty(root, FALLBACK_BASE), None
     raise ValueError("aucune base de commits lisible (événement %r, base %r, ni %s)"
                      % (event, base, FALLBACK_BASE))
 
 
 def scan_commits(root: str, rev_range: str, prints: Fingerprints) -> list[str]:
-    out = subprocess.run(["git", "-C", root, "log", "--format=%H%x00%B%x01", rev_range],
+    out = subprocess.run(["git", "-C", root, "log", "--format=%H%x00%B%x01",
+                          *rev_range.split()],
                          check=True, capture_output=True, text=True).stdout
     scanner = Scanner(prints)
     findings = []
