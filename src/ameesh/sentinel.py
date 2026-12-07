@@ -49,7 +49,9 @@ above.
 A CLI probe (gcloud, gh, scw) that exits non-zero is `failing` only when its
 output says the credential is refused; a network error (DNS, timeout, 5xx)
 or anything unrecognized is `unknown` (#210 r4): an `unknown` is never a
-verdict, so it neither becomes a failure nor clears one.
+verdict, so it neither becomes a failure nor clears one. An exhausted quota
+is `unknown` too (#9966), and a refused `gh auth status` is confirmed by
+`gh api rate_limit`, outside the quota, before it is `failing`.
 
 The `reason` of a failing credential carries the exact command that fixes it:
 the owner's alert (`credential_failing`, pushed by `ameesh notify`) shows it.
@@ -155,13 +157,19 @@ CLI_REFUSED = re.compile(
     r"token in \S+ is invalid|not logged in|no active account"
     r"|do not currently have an active account|authentication is denied"
     r"|invalid (access|secret) key|unauthori[sz]ed", re.IGNORECASE)
+#: #9966: an exhausted API quota — never a verdict on the credential, even
+#: when the CLI words it as a refusal (`gh auth status` says « The token in
+#: … is invalid » whenever its /user call fails, a 403 of quota included)
+RATE_LIMITED = re.compile(
+    r"rate limit|rate-limit|x-ratelimit-remaining:? ?0\b"
+    r"|too many requests|http 429\b", re.IGNORECASE)
 
 
 def refused(output: str) -> str | None:
     """Why a failed CLI probe's `output` says its credential is refused; None
     when it says something else (network error, unrecognized): `unknown`."""
     from . import auth_failure
-    if not output or NETWORK_ERROR.search(output):
+    if not output or NETWORK_ERROR.search(output) or RATE_LIMITED.search(output):
         return None
     reason = auth_failure.classify(output)
     if reason:
@@ -540,13 +548,15 @@ _NO_CREDENTIAL = object()
 
 def probe_cli(harness: str, argv: list, fix: str, run=_run,
               store: str | None = None, override: str | None = None,
-              credential=_NO_CREDENTIAL) -> Verdict | None:
+              credential=_NO_CREDENTIAL, confirm: list | None = None) -> Verdict | None:
     """`override`: the fingerprint of a variable that overrides `store`
     (`env_override`); without one, the store is the credential in effect,
     fingerprinted once, before the probe (#313 r1). `credential` (#2178 B2):
     the fingerprint of the credential actually presented (e.g. the `gh` token,
     from `hosts.yml` or the keyring); when supplied it wins, even at None, and
-    the store-file replacement check does not apply."""
+    the store-file replacement check does not apply. `confirm` (#9966): a
+    command run before a `failing` verdict, outside any quota; if it
+    succeeds, the credential was accepted and the refusal is `unknown`."""
     if not shutil.which(argv[0]):
         return None
     known = credential is not _NO_CREDENTIAL
@@ -561,6 +571,11 @@ def probe_cli(harness: str, argv: list, fix: str, run=_run,
         if why is None:
             return Verdict(harness, "", "unknown", "probe failed (exit %s): %s"
                            % (code, _last_line(out) or "no output"))
+        if confirm and run(confirm, output=True)[0] == 0:
+            # gh's own wording (« run: gh auth login ») is not quoted: no
+            # human gesture is owed
+            return Verdict(harness, "", "unknown", "probe refused (exit %s) but `%s` "
+                           "accepted the credential (quota?)" % (code, " ".join(confirm)))
         return Verdict(harness, "", "failing", "%s: %s" % (why, _last_line(out)), fix=fix,
                        fingerprint=held)
     return Verdict(harness, "", "healthy", "authenticated", fix=fix, fingerprint=held)
@@ -587,7 +602,11 @@ def probe_all(cfg, now: float | None = None, run=_run, environ=None) -> list[Ver
                                         "--hostname", "github.com"],
                                  "gh auth login -h github.com",
                                  run, gh_store(environ),
-                                 env_override(environ, GH_TOKEN_VARS)))
+                                 env_override(environ, GH_TOKEN_VARS),
+                                 # #9966: /rate_limit does not count in the
+                                 # quota and answers 401 to a bad token
+                                 confirm=["gh", "api", "--hostname", "github.com",
+                                          "rate_limit"]))
         elif harness == "scw":
             out.append(probe_cli("scw", ["scw", "account", "project", "list", "-o", "json"],
                                  "scw init", run, scw_store(environ),
