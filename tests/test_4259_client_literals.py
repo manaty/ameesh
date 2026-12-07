@@ -186,8 +186,7 @@ class ClientFingerprintsMechanism(unittest.TestCase):
                              ("%s..HEAD" % base, base))
             self.assertEqual(garde.ci_range(repo, "push", base), ("%s..HEAD" % base, None))
             for event, bad in (("workflow_call", "HEAD^1"), ("workflow_dispatch", ""),
-                               ("push", "0" * 40), ("push", "f" * 40),
-                               ("pull_request", "")):
+                               ("push", "0" * 40), ("pull_request", "")):
                 self.assertEqual(garde.ci_range(repo, event, bad),
                                  ("origin/main..HEAD", None), (event, bad))
             for event, ci_base in (("push", base), ("workflow_call", "HEAD^1"),
@@ -220,7 +219,7 @@ class ClientFingerprintsMechanism(unittest.TestCase):
             git(repo, "commit", "-q", "--allow-empty", "-m", "tête\n\npour FakeClient")
             head = git(repo, "rev-parse", "HEAD").strip()
             git(repo, "update-ref", "refs/remotes/origin/main", head)
-            for event, ci_base in (("workflow_dispatch", "HEAD^1"), ("push", ""),
+            for event, ci_base in (("workflow_dispatch", "HEAD^1"), ("push", "0" * 40),
                                    ("workflow_call", ""), ("push", head)):
                 self.assertEqual(garde.ci_range(repo, event, ci_base)[0],
                                  garde.HEAD_ONLY, (event, ci_base))
@@ -231,6 +230,38 @@ class ClientFingerprintsMechanism(unittest.TestCase):
             findings = garde.scan_commits(repo, garde.HEAD_ONLY,
                                           garde.Fingerprints.load(prints))
             self.assertEqual(findings, ["commit %s:3" % head[:12]])
+
+    def test_poussee_a_base_illisible_refusee(self):
+        """Revues cx2 et dev3 sur 901ca200 : poussée de deux commits, nom dans
+        le premier, `before` illisible et origin/main déjà à HEAD. La tête
+        seule laisserait passer le premier : la poussée est refusée (code 2)."""
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "config", "user.email", "t@example.invalid")
+            git(repo, "config", "user.name", "t")
+            prints = os.path.join(repo, "prints.txt")
+            with open(prints, "w", encoding="utf-8") as h:
+                h.write("fingerprint %s %d\n" % (garde.fingerprint(FAKE), len(FAKE)))
+            git(repo, "add", "prints.txt")
+            git(repo, "commit", "-q", "-m", "socle")
+            before = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "commit", "-q", "--allow-empty", "-m", "un\n\npour FakeClient")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "deux, propre")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            for unreadable in ("f" * 40, ""):
+                with self.assertRaises(ValueError):
+                    garde.ci_range(repo, "push", unreadable)
+                with redirect_stdout(io.StringIO()), mock_stderr():
+                    self.assertEqual(garde.main(
+                        ["--root", repo, "--fingerprints", prints,
+                         "--ci-event", "push", "--ci-base", unreadable]), 2)
+            # la vraie base lit les deux commits poussés
+            self.assertEqual(garde.ci_range(repo, "push", before)[0],
+                             "%s..HEAD" % before)
+            with redirect_stdout(io.StringIO()), mock_stderr():
+                self.assertEqual(garde.main(
+                    ["--root", repo, "--fingerprints", prints,
+                     "--ci-event", "push", "--ci-base", before]), 1)
 
     def test_fichier_illisible_refuse(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt") as handle:

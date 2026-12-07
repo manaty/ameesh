@@ -33,9 +33,10 @@ modifié, ou la date passée, la garde le relit et refuse.
 En CI, ``--ci-event EVENT --ci-base BASE`` choisit les messages de commit à
 lire sur tous les parcours : une PR ou une poussée lit ``BASE..HEAD`` (une PR
 ne lit en outre que ses fichiers changés) ; un rappel (``workflow_call`` du
-portier de paquet), un lancement à la main ou une base illisible (poussée
-d'une branche neuve, base absente du clone) lisent ``origin/main..HEAD``, et
-l'arbre entier. Sans base ni ``origin/main`` : code 2, jamais de vert muet.
+portier de paquet), un lancement à la main, la poussée d'une branche neuve
+(``before`` nul) ou une PR à base illisible lisent ``origin/main..HEAD`` (la
+tête au moins), et l'arbre entier. Une poussée à ``before`` illisible, ou
+sans base ni ``origin/main`` : code 2, jamais de vert muet.
 
 Usage : scripts/garde-confidentialite-clients.py [--root REPO]
         [--fingerprints FILE] [--changed-since REV] [--commits RANGE]
@@ -232,13 +233,24 @@ def _not_empty(root: str, base: str) -> str:
     return "%s..HEAD" % base if count != "0" else HEAD_ONLY
 
 
+NULL_SHA = "0" * 40
+
+
 def ci_range(root: str, event: str, base: str) -> tuple[str, str | None]:
     """(intervalle de commits, base des fichiers changés ou None : arbre entier).
 
-    PR et poussée lisent depuis leur base ; tout autre parcours, et une base
-    illisible, depuis ``origin/main``. Rien de lisible : ValueError (code 2)."""
+    PR et poussée lisent depuis leur base. Une poussée de branche neuve
+    (``before`` nul) lit depuis ``origin/main`` ; une poussée dont ``before``
+    est absent ou illisible (force-push, ancienne pointe hors du clone) est
+    refusée : ``origin/main`` peut déjà être à HEAD et masquer les commits
+    poussés (revues cx2 et dev3 sur 901ca200). Les autres parcours (rappel du
+    portier, lancement à la main) et une PR à base illisible lisent depuis
+    ``origin/main``, la tête au moins. Rien de lisible : ValueError (code 2)."""
     if event in ("pull_request", "push") and _commit(root, base):
         return _not_empty(root, base), base if event == "pull_request" else None
+    if event == "push" and base != NULL_SHA:
+        raise ValueError("poussée sans base fiable (before %r illisible) : les "
+                         "messages poussés ne peuvent pas être bornés" % base)
     if _commit(root, FALLBACK_BASE):
         return _not_empty(root, FALLBACK_BASE), None
     raise ValueError("aucune base de commits lisible (événement %r, base %r, ni %s)"

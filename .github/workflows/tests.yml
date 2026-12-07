@@ -634,10 +634,11 @@ jobs:
       # (tests/client_fingerprints.txt). Une PR lit ses fichiers changés
       # depuis la base composée (la cible est gardée), ses messages de commit,
       # son titre et son corps ; une poussée lit l'arbre entier (~1 min) et
-      # ses messages depuis `before`. Rappel du portier (workflow_call),
-      # lancement à la main ou base illisible : messages depuis origin/main
-      # (revue cx2 sur 13aaada4). Fichier d'empreintes ou base illisible :
-      # code 2, jamais de vert muet.
+      # ses messages depuis `before` (branche neuve : depuis origin/main ;
+      # `before` illisible : refus). Rappel du portier (workflow_call) ou
+      # lancement à la main : depuis origin/main, la tête au moins (revues
+      # cx2 et dev3). Fichier d'empreintes ou base illisible : code 2, jamais
+      # de vert muet.
       - name: garde confidentialité clients (#9934)
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
