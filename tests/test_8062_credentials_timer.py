@@ -304,9 +304,12 @@ class QuietHostsTest(unittest.TestCase):
     OFF = {"host": HOST, "sampled_ts": NOW - 4 * 86400}
     ON = {"host": HOST, "sampled_ts": NOW - 30}
 
-    def _quiet(self, policy, readings):
-        store = SimpleNamespace(hosts=SimpleNamespace(
-            current=mock.Mock(return_value=list(readings))))
+    def _quiet(self, policy, readings, controls=()):
+        store = SimpleNamespace(
+            hosts=SimpleNamespace(
+                current=mock.Mock(return_value=list(readings))),
+            host_lifecycle=SimpleNamespace(
+                listing=mock.Mock(return_value=list(controls))))
         with mock.patch("ameesh.canon.load_configured",
                         return_value=[_canon(**policy)]), \
                 mock.patch.object(exploitation, "host_unsampled_after_s",
@@ -342,14 +345,70 @@ class QuietHostsTest(unittest.TestCase):
         self.assertEqual(self._quiet({"intermittent": False, "max_agents": 0},
                                      [reading]), set())
 
-    def _alerts(self, rows, policy, readings):
+    def _control(self, **kw):
+        control = {"host": self.HOST, "mode": "draining", "generation": 10,
+                   "release_epoch": 14, "release_state": "idle-drained",
+                   "hook_state": "idle-drained", "claims_open": False,
+                   "hook_attempt_state": None, "hook_attempt_generation": None,
+                   "hook_attempt_epoch": None, "hook_wait_state": None,
+                   "hook_wait_generation": None, "hook_wait_epoch": None}
+        control.update(kw)
+        return control
+
+    def test_a_host_released_by_the_adapter_is_quiet(self):
+        # #9981 : l'adaptateur VM a drainé puis arrêté l'hôte burst ; sa
+        # sonde d'identifiants s'est arrêtée avec lui, sans relevé frais.
+        self.assertEqual(
+            self._quiet({"intermittent": False, "max_agents": 20},
+                        [self.OFF], [self._control()]), {self.HOST})
+
+    def test_a_released_host_speaks_again_once_it_has_a_fresh_reading(self):
+        # Même règle qu'un poste intermittent : rallumé, un relevé frais
+        # rend la parole même si la release n'est pas encore refermée.
+        self.assertEqual(
+            self._quiet({"intermittent": False, "max_agents": 20},
+                        [self.ON], [self._control()]), set())
+
+    def test_a_lost_host_is_not_quieted_by_a_previous_release(self):
+        # `lost` n'est jamais une libération voulue : la panne doit parler.
+        self.assertEqual(
+            self._quiet({"intermittent": False, "max_agents": 20},
+                        [self.OFF], [self._control(mode="lost")]), set())
+
+    def test_a_settled_adapter_stop_is_quiet_before_the_release_state(self):
+        # #5932 : la requête d'arrêt `idle-drained` est soldée pour la vague
+        # courante, même si la release n'a pas encore été acquittée.
+        control = self._control(release_state="draining",
+                                hook_state="draining")
+        with mock.patch("ameesh.storage.postgres.vm_adapter.Queue.status",
+                        return_value="done"):
+            self.assertEqual(
+                self._quiet({"intermittent": False, "max_agents": 20},
+                            [self.OFF], [control]), {self.HOST})
+
+    def test_an_old_adapter_wave_does_not_silence_the_probe(self):
+        # Une intention d'arrêt d'une vague révolue ne prouve rien de la
+        # vague courante.
+        control = self._control(
+            release_state="draining", hook_state="draining",
+            hook_attempt_state="idle-drained",
+            hook_attempt_generation=9, hook_attempt_epoch=13)
+        with mock.patch("ameesh.storage.postgres.vm_adapter.Queue.status",
+                        return_value=None):
+            self.assertEqual(
+                self._quiet({"intermittent": False, "max_agents": 20},
+                            [self.OFF], [control]), set())
+
+    def _alerts(self, rows, policy, readings, controls=()):
         creds = mock.Mock()
         creds.listing.return_value = rows
         creds.probe_transition.return_value = (
             NOW - exploitation.PROBE_N1_TRANSITION_S - 1)
         store = SimpleNamespace(
             credentials=creds,
-            hosts=SimpleNamespace(current=mock.Mock(return_value=list(readings))))
+            hosts=SimpleNamespace(current=mock.Mock(return_value=list(readings))),
+            host_lifecycle=SimpleNamespace(
+                listing=mock.Mock(return_value=list(controls))))
         with mock.patch("ameesh.canon.load_configured",
                         return_value=[_canon(**policy)]), \
                 mock.patch.object(exploitation, "host_unsampled_after_s",
@@ -357,6 +416,27 @@ class QuietHostsTest(unittest.TestCase):
                 mock.patch.object(exploitation.storage, "of", return_value=store):
             return exploitation._credential_probe_alerts(
                 SimpleNamespace(), NOW, SimpleNamespace())
+
+    def _stale_row(self):
+        return {"host": self.HOST, "harness": "claude", "account": "a",
+                "state": "healthy", "reason": "", "source": "sentinel",
+                "checked_ts": NOW - LIMIT - 5, "failing_since_ts": None,
+                "expires_ts": None}
+
+    def test_a_released_host_does_not_raise_the_probe_alert(self):
+        # #9981 : le silence de la sonde d'un hôte idle-drained ne dit rien.
+        self.assertEqual(
+            self._alerts([self._stale_row()],
+                         {"intermittent": False, "max_agents": 20},
+                         [self.OFF], [self._control()]), [])
+
+    def test_the_same_released_host_alerts_once_it_is_back_on(self):
+        # Rallumé, un relevé frais rend la parole : une panne de minuterie
+        # alors que l'hôte tourne alerte de nouveau.
+        [alert] = self._alerts(
+            [self._stale_row()], {"intermittent": False, "max_agents": 20},
+            [self.ON], [self._control()])
+        self.assertEqual(alert["type"], "credential_probe_stale")
 
     def test_the_alert_itself_is_silent_while_the_poste_is_off(self):
         row = {"host": self.HOST, "harness": "claude", "account": "a",
