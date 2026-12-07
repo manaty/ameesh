@@ -29,6 +29,7 @@ class HaltMailTest(unittest.TestCase):
             return {'vm': fp}
 
         with mock.patch.object(vm.storage, 'of', return_value=store), \
+             mock.patch('ameesh.staging_watch.active_run', return_value={'state': 'idle'}), \
              mock.patch.object(vm.host_release, '_canon_read', return_value=([object()], False)), \
              mock.patch.object(vm.host_release, 'ci_wake_evidence', return_value={'state': 'inert'}), \
              mock.patch.object(vm.host_release, 'prevalidation_wake_evidence', return_value={'state': 'inert'}), \

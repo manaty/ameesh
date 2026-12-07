@@ -240,6 +240,37 @@ def in_flight(rows: list[dict], *, exempt=(), attested=()) -> dict:
             and proofs.get(data.get("sha"), 0) <= ids[run]}
 
 
+def active_run(db) -> dict:
+    """#9921: the staging sequence in flight, as the halt guard reads it.
+
+    The snapshot is the same shared `staging.sequence` log the exclusivity
+    lock and the alerts use: a `running` latest snapshot with no newer
+    attestation of its commit. It names the hosts and their current step, so
+    the adapter can refuse a stop while a sequence holds the mesh. Truncated
+    or unreadable history is doubt and never authorizes a halt.
+    """
+    from . import release_cutoff
+    try:
+        events = storage.of(db).events
+        rows = events.latest_type(EVENT, 60, LIMIT)
+        if len(rows) >= LIMIT:
+            return {"state": "unknown", "reason": "staging history truncated"}
+        attested = events.latest_type(release_cutoff.STAGING_EVENT, 60, LIMIT)
+        if len(attested) >= LIMIT:
+            return {"state": "unknown",
+                    "reason": "staging attestations truncated"}
+        active = in_flight(rows, attested=attested)
+    except Exception as exc:  # noqa: BLE001 - unreadable staging forbids the halt
+        return {"state": "unknown", "reason": type(exc).__name__}
+    if not active:
+        return {"state": "idle"}
+    run, data = max(active.items(),
+                    key=lambda item: float(item[1].get("started") or 0))
+    return {"state": "active", "run": run, "sha": data.get("sha"),
+            "started": data.get("started"),
+            "hosts": dict(data.get("hosts") or {})}
+
+
 def record(db, snapshot: dict, *, exclusive: bool = False,
            supersede=()) -> int:
     """Write only the public, bounded progress fields, using the shared log.

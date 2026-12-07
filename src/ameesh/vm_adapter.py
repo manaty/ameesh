@@ -868,6 +868,11 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     # canon/read is doubt and refuses the halt, never a wake.
     prevalidation = host_release.prevalidation_wake_evidence(
         cfg, db, host, now=now, canons=canons)
+    # #9921: a running staging sequence holds the mesh (the same shared log
+    # that carries its exclusivity lock); no halt and no halt intent until it
+    # ends, then the next tick applies the stop if the rest still holds.
+    from . import staging_watch
+    staging = staging_watch.active_run(db)
     from . import release_progress
     try:
         release_roles, _ = release_progress.due_roles(
@@ -878,7 +883,8 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
                                           footprint=fp, cfg=cfg, now=now,
                                           adapter_wait=True, ci=ci,
                                           prevalidation=prevalidation,
-                                          release_roles=release_roles)
+                                          release_roles=release_roles,
+                                          staging=staging)
     if reason:
         # #7799: the R1 entry guard. `release_blocker` names the placed agents
         # whose lease is still live ("a lease is still held: <agents>"), so the
