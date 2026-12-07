@@ -301,6 +301,9 @@ class PacketGuardTest(_Base):
         l'écrire au journal du lot."""
         from ameesh import packet_guard
         db = mock.Mock()
+        # #9939 : la porte relit le journal du lot (exclusion de famille) ;
+        # ce faux DB n'a aucune ligne, comme un journal vide.
+        db.query.return_value = []
         with mock.patch.object(work, "note") as note, \
                 mock.patch.object(work, "events", return_value=[]):
             out = self.merge(self.gh(), db=db, dry_run=True, exception="incident",

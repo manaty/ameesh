@@ -98,7 +98,7 @@ from . import db as db_mod
 from . import lot_class, mechanics, plan_git, registry, review
 from . import review_designation as rd
 from . import review_designation_pg as pg
-from . import review_authors, review_floor, review_target, storage, work
+from . import review_authors, review_exclusion, review_floor, review_target, storage, work
 from . import slo as slo_mod
 
 #: the sender of the journal notes and automatic mails
@@ -257,6 +257,10 @@ class Inputs:
     #: famille n'exclut un relecteur que du delta qu'elle a écrit, pas des
     #: autres commits de la tête.
     commit_families: dict = field(default_factory=dict)
+    #: #9939 : familles que le lot exclut lui-même de sa relecture
+    #: (confidentialité). Jamais désignées, leurs sièges ne couvrent aucun
+    #: avis ; le compte requis n'est pas abaissé pour autant.
+    excluded_families: frozenset = frozenset()
     #: #7745 : familles qu'aucun commit de la tête ne porte (commit réattribué
     #: #7324 sans reçu exact, auteur reporté dont le contenu subsiste #2924) ;
     #: exclues de tous les deltas, elles ne se lavent pas par un découpage de
@@ -1794,7 +1798,8 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
                   correctors: Sequence[Mapping] = (),
                   closed_hosts: Sequence[str] = (),
                   answered: Sequence[str] = (),
-                  commit_families=None, global_families=()) -> list:
+                  commit_families=None, global_families=(),
+                  excluded_families=()) -> list:
     """The manual reviewers that cover a required seat (#2627).
 
     A manual reviewer is always kept in the column; this only says which ones
@@ -1847,7 +1852,9 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     answered_names = {str(name or "").strip().casefold()
                       for name in answered or () if str(name or "").strip()}
     closed = {str(host).strip() for host in closed_hosts or () if str(host).strip()}
-    covered = set(forbidden_families)
+    excluded = {str(value or "").strip().lower()
+                for value in excluded_families or () if str(value or "").strip()}
+    covered = set(forbidden_families) | excluded
     seats = []
     for name in manual or ():
         name = str(name or "").strip()
@@ -2126,6 +2133,14 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     policy = dataclasses.replace(policy, floor=int(floor.get("reviews_floor") or 0))
     if int(floor.get("reviews_floor") or 0) > policy.required:
         policy = dataclasses.replace(policy, required=int(floor["reviews_floor"]))
+    # #9939 : l'exclusion de familles du lot est lue avec le plancher ; un
+    # journal illisible n'est pas une absence d'exclusion — la désignation
+    # attend au lieu de désigner une famille que le lot interdit.
+    try:
+        excluded = review_exclusion.families(db, int(lot), cfg=cfg)
+    except Exception as exc:  # noqa: BLE001 - lecture stricte, jamais 0 supposé
+        return Unavailable("review family exclusion unreadable: %s: %s"
+                           % (type(exc).__name__, str(exc)[:200]))
     listing = registry.overview(db)
     notify = _notify(cfg, db, project, listing)
     families = policy.families
@@ -2184,7 +2199,9 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                                              closed_hosts=closed_hosts,
                                              answered=answered,
                                              commit_families=commit_families,
-                                             global_families=global_families),
+                                             global_families=global_families,
+                                             excluded_families=excluded),
+                  excluded_families=frozenset(excluded),
                   advances=_advances(db), author_commits=author_commits,
                   commit_families=commit_families,
                   global_families=global_families,
@@ -2386,6 +2403,14 @@ def _floor_of(db, lot: int, cfg) -> int:
     return int(floor.get("reviews_floor") or 0)
 
 
+def _exclusions_of(db, lot: int, cfg) -> frozenset:
+    """Les familles que le lot exclut de sa relecture (#9939).
+
+    Lève quand le journal est illisible : l'appelant rend `unavailable` ou
+    refuse le raccourci, jamais une exclusion de zéro supposée."""
+    return frozenset(review_exclusion.families(db, int(lot), cfg=cfg))
+
+
 def _with_live_families(db, seats, *, families) -> list:
     """Seats whose family the mark left empty, read from the registry (#7822).
 
@@ -2409,7 +2434,8 @@ def _with_live_families(db, seats, *, families) -> list:
     return out
 
 
-def _mark_covers(mark: Mapping, floor: int, *, column=None) -> bool:
+def _mark_covers(mark: Mapping, floor: int, *, column=None,
+                 excluded=()) -> bool:
     """True when a recorded designation already covers `floor` opinions.
 
     Both the recorded required count and the **distinct families** of its
@@ -2418,9 +2444,16 @@ def _mark_covers(mark: Mapping, floor: int, *, column=None) -> bool:
     `column` (the live reviewer names) excludes a seat the pilot removed: the
     mark alone would otherwise pretend the seat is still designated — and
     that holds even when no floor is set (#3685), otherwise `--apply` echoed
-    a removed seat as the designation of the freeze."""
+    a removed seat as the designation of the freeze. `excluded` (#9939) names
+    the families the lot excludes: a mark that seats one does not cover, so a
+    recovery retires that seat and provides the missing opinion."""
     mark = dict(mark or {})
     rows = [row for row in mark.get("reviewers") or ()]
+    excluded = {str(value or "").strip().lower()
+                for value in excluded or () if str(value or "").strip()}
+    if excluded and any(str((row or {}).get("family") or "").strip().lower()
+                        in excluded for row in rows):
+        return False
     if column is not None:
         kept = [row for row in rows
                 if str((row or {}).get("name") or "").strip() in column]
@@ -2490,6 +2523,10 @@ def acquired_on_head(db, cfg, lot: int, freeze: Mapping) -> bool:
     except Exception:  # noqa: BLE001 - plancher illisible : pas de raccourci
         return False
     try:
+        excluded = _exclusions_of(db, int(lot), cfg)
+    except Exception:  # noqa: BLE001 - exclusion illisible : pas de raccourci
+        return False
+    try:
         item = work.get(db, int(lot))
     except Exception:  # noqa: BLE001 - colonne illisible : la marque seule
         item = None
@@ -2505,13 +2542,15 @@ def acquired_on_head(db, cfg, lot: int, freeze: Mapping) -> bool:
                 return False
         families = {str((row or {}).get("family") or "").strip().lower()
                     for row in rows}
+        if excluded & families:
+            return False
         if floor > 0 and "" not in families and len(families) < floor:
             # Les acteurs reportés n'ont pas de famille écrite ; le contrôle
             # ne s'applique que si la marque les porte toutes, sinon il
             # refuserait toute marque carried (B2).
             return False
         return len(rows) >= floor
-    return _mark_covers(payload, floor, column=live)
+    return _mark_covers(payload, floor, column=live, excluded=excluded)
 
 
 def same_head_settled(db, cfg, lot: int, sha: str,
@@ -2566,20 +2605,28 @@ def same_head_settled(db, cfg, lot: int, sha: str,
     return freeze
 
 
-def _removed_seats(db, lot: int, freeze: Mapping, live) -> set:
+def _removed_seats(db, lot: int, freeze: Mapping, live, *,
+                   released=()) -> set:
     """The automatic seats of THIS freeze absent from the live column (#3617).
 
     Every mark of the freeze is read, not only the effective one: a floor
     completion that could only wait partially writes a `waiting` mark naming
     the live seats, so a seat the pilot removed before it appears only in an
-    older mark of the same freeze. An unreadable journal removes nobody."""
+    older mark of the same freeze. An unreadable journal removes nobody.
+
+    `released` (#9939) names the families whose exclusion was just lifted: a
+    seat absent because an exclusion retired it is not a manual removal, so a
+    clear gesture lets its family be designated again."""
+    freed = {str(value or "").strip().lower() for value in released or ()
+             if str(value or "").strip()}
     names = set()
     for _row_id, _kind, noted, _ts in _marks(
             db, int(lot), freeze_id=int((freeze or {}).get("id") or 0),
             since_ts=float((freeze or {}).get("at_ts") or 0.0)) or ():
         for row in (noted or {}).get("reviewers") or ():
             name = str((row or {}).get("name") or "").strip()
-            if name:
+            family = str((row or {}).get("family") or "").strip().lower()
+            if name and not (family and family in freed):
                 names.add(name)
     return names - {str(name or "").strip() for name in live or ()}
 
@@ -3211,10 +3258,22 @@ class _FloorPort(_ForcedPort):
     tous les sièges (`_sync_reviewers` suit la marque effective). L'avis de
     capacité n'est pas envoyé : le plancher vient du pilote, l'attente est
     journalisée, et la reprise du même gel complète les sièges manquants.
+
+    #9939 : la complétion peut aussi venir de l'exclusion d'une famille du
+    lot, sans plancher ; `cause` nomme alors le vrai motif dans la marque et
+    le journal, au lieu d'un « review floor 0 » trompeur. Le préfixe
+    d'idempotence garde `floor`, qui reste la clé du geste.
     """
 
-    def __init__(self, port, *, kept, examined=(), mark_id: int, floor: int) -> None:
+    def __init__(self, port, *, kept, examined=(), mark_id: int, floor: int,
+                 cause: str = "", retire: bool = False) -> None:
         super().__init__(port)
+        self.cause = str(cause or "").strip() or ("review floor %d" % int(floor))
+        #: #9939 : une famille exclue du lot retire son siège de la marque
+        #: effective. Même sans nouveau siège, une marque `waiting` est alors
+        #: réécrite pour que la colonne et la relecture suivante ne portent
+        #: plus le siège exclu.
+        self.retire = bool(retire)
         self.kept = [{"name": str((seat or {}).get("name") or "").strip(),
                       "family": str((seat or {}).get("family") or "").strip()}
                      for seat in kept or ()
@@ -3257,9 +3316,11 @@ class _FloorPort(_ForcedPort):
         names = {seat["name"] for seat in self.kept}
         new = [dict(row) for row in kwargs.get("reviewers") or ()
                if str((row or {}).get("name") or "").strip() not in names]
-        if kwargs.get("state") == rd.WAITING and new:
+        if kwargs.get("state") == rd.WAITING and (new or self.retire):
             # #3617 : attente partielle, les familles disponibles sont pourvues
-            # sans attendre le retour de la capacité manquante.
+            # sans attendre le retour de la capacité manquante. #9939 : une
+            # exclusion sans nouveau siège réécrit quand même la marque, pour
+            # en retirer le siège de la famille exclue.
             kwargs["reviewers"] = self.kept + new
             kwargs["messages"] = [message for message in kwargs.get("messages") or ()
                                   if not (message or {}).get("capacity")]
@@ -3270,9 +3331,9 @@ class _FloorPort(_ForcedPort):
             if not storage.of(db).work.events_noted(prefix, since, ids=[int(lot)]):
                 storage.of(db).work.note(
                     int(lot), state,
-                    "%s review floor %d partially completed the freeze #%s"
+                    "%s %s partially completed the freeze #%s"
                     " designation: added %s; kept %s; %d missing: %s"
-                    % (prefix, self.floor, freeze_id, ", ".join(self.added),
+                    % (prefix, self.cause, freeze_id, ", ".join(self.added),
                        ", ".join(seat["name"] for seat in self.kept) or "none",
                        int(kwargs.get("missing") or 0),
                        str(kwargs.get("why") or "waiting")),
@@ -3282,8 +3343,8 @@ class _FloorPort(_ForcedPort):
             if not storage.of(db).work.events_noted(prefix, since, ids=[int(lot)]):
                 storage.of(db).work.note(
                     int(lot), state,
-                    "%s review floor %d not covered at freeze #%s: %s; kept: %s"
-                    % (prefix, self.floor, freeze_id,
+                    "%s %s not covered at freeze #%s: %s; kept: %s"
+                    % (prefix, self.cause, freeze_id,
                        str(kwargs.get("why") or "waiting"),
                        ", ".join(seat["name"] for seat in self.kept) or "none"),
                     SENDER)
@@ -3293,10 +3354,10 @@ class _FloorPort(_ForcedPort):
                     "why": str(kwargs.get("why") or ""), "freeze": freeze}
         kwargs["reviewers"] = self.kept + new
         why = str(kwargs.get("why") or "")
-        kwargs["why"] = ("%s; review floor %d completed at freeze #%s"
-                         % (why, self.floor, freeze_id) if why
-                         else "review floor %d completed at freeze #%s"
-                              % (self.floor, freeze_id))
+        kwargs["why"] = ("%s; %s completed at freeze #%s"
+                         % (why, self.cause, freeze_id) if why
+                         else "%s completed at freeze #%s"
+                              % (self.cause, freeze_id))
         out = super().commit(lot, **kwargs)
         self.added = [str((row or {}).get("name") or "").strip() for row in new]
         out["completed"] = True
@@ -3304,9 +3365,9 @@ class _FloorPort(_ForcedPort):
         if not storage.of(db).work.events_noted(prefix, since, ids=[int(lot)]):
             storage.of(db).work.note(
                 int(lot), state,
-                "%s review floor %d completed the freeze #%s designation:"
+                "%s %s completed the freeze #%s designation:"
                 " added %s; kept %s"
-                % (prefix, self.floor, freeze_id,
+                % (prefix, self.cause, freeze_id,
                    ", ".join(self.added) or "none",
                    ", ".join(seat["name"] for seat in self.kept) or "none"),
                 SENDER)
@@ -3363,6 +3424,9 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
     project = str((item or {}).get("app") or "").strip()
     families = {str(value or "").strip().lower()
                 for value in (policy.families or ()) if str(value or "").strip()}
+    excluded_families = {str(value or "").strip().lower()
+                         for value in (getattr(inputs, "excluded_families", ()) or ())
+                         if str(value or "").strip()}
     if not lot or not project or not families:
         return inputs
     # Les sièges déjà acquis de CE gel (une attente partielle les garde).
@@ -3423,7 +3487,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
             already=list(inputs.manual_seats), fixers=inputs.correctors,
             advances=inputs.advances, automatic=previous,
             deltas=_input_deltas(inputs),
-            global_families=getattr(inputs, "global_families", ()))
+            global_families=getattr(inputs, "global_families", ()),
+            excluded_families=excluded_families)
         # La même sélection sur le vivier réveillé : elle nomme les sièges que
         # le sommeil retient, sans en réveiller plus que nécessaire. Le vivier
         # de base est celui du gel (retraits compris) ; on n'y remplace que
@@ -3442,7 +3507,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
                            | {str((seat or {}).get("name") or "").strip()
                               for seat in inputs.manual_seats or ()})
         forbidden_families = (rd.families_of(inputs.authors)[1]
-                              | rd.families_of(inputs.correctors)[1])
+                              | rd.families_of(inputs.correctors)[1]
+                              | excluded_families)
         available_families = {
             str(candidate.family or "").strip().lower()
             for candidate in inputs.candidates or ()
@@ -3467,7 +3533,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
             fixers=inputs.correctors, advances=inputs.advances,
             automatic=list(current.get("reviewers") or ()),
             deltas=_input_deltas(inputs),
-            global_families=getattr(inputs, "global_families", ()))
+            global_families=getattr(inputs, "global_families", ()),
+            excluded_families=excluded_families)
     except Exception:  # noqa: BLE001 - pas de prévision : comportement d'avant
         return inputs
     if current.get("state") != rd.WAITING:
@@ -3579,7 +3646,8 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
         required=inputs.policy.required, advances=inputs.advances,
         deltas=_input_deltas(inputs),
         global_families=getattr(inputs, "global_families", ()),
-        production_floor=inputs.policy.production_floor)
+        production_floor=inputs.policy.production_floor,
+        excluded_families=getattr(inputs, "excluded_families", ()))
 
 
 def carried_plan(cfg, db, lot: int, sha: str, *,
@@ -3730,6 +3798,9 @@ def _continued_seats(db, item: Mapping, inputs: "Inputs",
     current = {str(getattr(row, "name", "") or "").strip(): row
                for row in inputs.candidates or ()
                if getattr(row, "available", True)}
+    excluded = {str(value or "").strip().lower()
+                for value in getattr(inputs, "excluded_families", ()) or ()
+                if str(value or "").strip()}
     families = set()
     for name in column:
         row = current.get(name)
@@ -3737,6 +3808,10 @@ def _continued_seats(db, item: Mapping, inputs: "Inputs",
             return []
         family = str(getattr(row, "family", "") or "").strip()
         if family.lower() != str(prior[name].get("family") or "").strip().lower():
+            return []
+        if family.lower() in excluded:
+            # #9939 : l'ensemble des sièges change (une famille est exclue) :
+            # la continuation ne garde pas un siège que le lot interdit.
             return []
         if family:
             families.add(family)
@@ -3993,6 +4068,27 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
                 "required); the designation is left to the recovery path"
                 % (int(inputs.policy.required),
                    int(floor.get("reviews_floor") or 0)))
+        # #9939 : une exclusion ajoutée pendant la lecture préalable retire une
+        # famille du vivier ; la sélection préparée pourrait l'avoir choisie.
+        # Une exclusion **levée** ne retire rien à la sélection préparée
+        # (elle peut seulement laisser une famille éligible de côté).
+        try:
+            excluded = frozenset(review_exclusion.families(tx, lot, cfg=cfg))
+        except Exception as exc:  # noqa: BLE001 - lecture stricte sous verrou
+            return Unavailable(
+                "the reading cannot be validated: the review family exclusion "
+                "is unreadable under the lock (%s: %s); the designation is left "
+                "to the recovery path"
+                % (type(exc).__name__, str(exc)[:200]))
+        prepared_exclusions = frozenset(
+            getattr(inputs, "excluded_families", ()) or ())
+        if excluded - prepared_exclusions:
+            return Unavailable(
+                "the reading is stale: the lot's review family exclusion was "
+                "extended during the pre-transaction reading; the designation "
+                "is left to the recovery path")
+        if excluded != prepared_exclusions:
+            inputs = dataclasses.replace(inputs, excluded_families=excluded)
     manual = _manual(tx, item)
     waiver = _effective_waiver(tx, item)
     # #4582 : un verdict a pu être rendu pendant la lecture préalable ; sous le
@@ -4596,7 +4692,7 @@ def _stale(freeze: Mapping, why: str = "") -> dict:
 
 def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
               force: bool = False, refresh_policy: bool = False,
-              expected_mark: Optional[int] = None) -> dict:
+              expected_mark: Optional[int] = None, released=()) -> dict:
     """Replays the latest freeze outside the hook (recovery, CLI).
 
     The selection's mark, its mails and the reviewer column are written in ONE
@@ -4616,6 +4712,10 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     relecteurs reportés sans courrier. `expected_mark` (#8008) borne `force`
     à la marque que l'appelant a lue : si une autre marque est devenue
     effective (report accompli sur un autre hôte), le rejeu redevient simple.
+
+    `released` (#9939) : les familles dont l'exclusion vient d'être levée par
+    le pilote. Leurs sièges absents de la colonne ne sont pas lus comme des
+    retraits manuels : la reprise peut les redésigner si le gel en manque.
 
     #3557 : quand le plancher d'avis du lot dépasse le compte enregistré pour
     le dernier gel, la désignation de ce gel est **complétée** — les sièges
@@ -4672,6 +4772,16 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                 "why": ("review floor unreadable: %s; the designation of "
                         "freeze #%s is left untouched"
                         % (floor_error, freeze.get("id")))}
+    # #9939 : la déclaration du lot retire des familles du vivier. Elle est
+    # lue ici pour que `_mark_covers` refuse un siège devenu exclu et que la
+    # complétion le retire ; une lecture impossible ne désigne personne.
+    try:
+        excluded = _exclusions_of(db, int(lot), cfg)
+    except Exception as exc:  # noqa: BLE001 - lecture stricte, jamais 0 supposé
+        return {"state": "unavailable", "reviewers": [], "freeze": freeze,
+                "why": ("review family exclusion unreadable: %s: %s; the "
+                        "designation of freeze #%s is left untouched"
+                        % (type(exc).__name__, str(exc)[:200], freeze.get("id")))}
     # the live reviewer column, the same reading `_kept_seats` and the port
     # use: a seat the pilot removed is not part of the designation any more
     live = _live_column(item)
@@ -4697,12 +4807,14 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                 completion = {"mark_id": int(effective[0]), "shape": shape}
             elif effective[1] == "carried":
                 carried = _carried_shape(effective[2])
-                if not refresh_policy and _mark_covers(carried, floor, column=live):
+                if not refresh_policy and _mark_covers(carried, floor, column=live,
+                                                       excluded=excluded):
                     return carried
                 completion = {"mark_id": int(effective[0]), "shape": carried}
             elif effective[2].get("state") == rd.DESIGNATED:
                 existing = dict(effective[2])
-                if not refresh_policy and _mark_covers(existing, floor, column=live):
+                if not refresh_policy and _mark_covers(existing, floor, column=live,
+                                                       excluded=excluded):
                     return existing
                 # #3557 : le plancher dépasse le compte enregistré. Les sièges
                 # de la marque sont gardés ; seuls les manquants seront choisis
@@ -4810,9 +4922,14 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
             # nouveau comme candidat (sinon la complétion réinscrit le retrait
             # sans courrier, B/P1 dev4) : il est exclu, et l'attente est
             # journalisée si la couverture manque.
-            live_seats = _with_live_families(
+            excluded_now = {str(value or "").strip().lower()
+                            for value in getattr(inputs, "excluded_families", ()) or ()
+                            if str(value or "").strip()}
+            live_seats = [seat for seat in _with_live_families(
                 db, _kept_seats(completion["shape"], item),
                 families=inputs.policy.families)
+                if str(seat.get("family") or "").strip().lower()
+                not in excluded_now]
             live_names = {seat["name"] for seat in live_seats}
             mark_names = {str((row or {}).get("name") or "").strip()
                           for row in (completion["shape"] or {}).get("reviewers") or ()}
@@ -4823,11 +4940,17 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
             seats = rd.manual_seats(
                 list(inputs.manual_seats) + live_seats,
                 authors=inputs.authors, fixers=inputs.correctors,
-                families=inputs.policy.families)
+                families=inputs.policy.families,
+                excluded_families=excluded_now)
             kept = [seat for seat in seats if seat["name"] in live_names]
-            if len(seats) >= int(inputs.policy.required):
+            retired_families = {
+                str((row or {}).get("family") or "").strip().lower()
+                for row in (completion["shape"] or {}).get("reviewers") or ()}
+            if len(seats) >= int(inputs.policy.required) \
+                    and not (retired_families & excluded_now):
                 # the live seats already cover the raised floor: nothing to
-                # designate, no mail, no new mark
+                # designate, no mail, no new mark. #9939: a mark that still
+                # seats an excluded family is never returned as covering.
                 return dict(completion["shape"])
             if removed:
                 inputs = dataclasses.replace(
@@ -4836,10 +4959,21 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                                 if str(getattr(candidate, "name", "") or "").strip()
                                 not in removed])
             with db.transaction() as tx:
+                # #9939 : dire le vrai motif de la complétion. Un plancher 0
+                # déclenché par une exclusion ne doit pas journaliser un
+                # « review floor 0 » trompeur.
+                causes = []
+                retired = bool(retired_families & excluded_now)
+                if floor > 0:
+                    causes.append("review floor %d" % floor)
+                if retired:
+                    causes.append("review family exclusion")
                 port = _FloorPort(
                     pg.PgPort(tx, after_commit=threads, at_freeze=False),
                     kept=kept, examined=live_names,
-                    mark_id=int(completion["mark_id"]), floor=floor)
+                    mark_id=int(completion["mark_id"]), floor=floor,
+                    cause=" and ".join(causes) or "review completion",
+                    retire=retired)
                 out = _selection(inputs, port, kept=port.kept)
                 if out.get("state") == rd.DESIGNATED or out.get("completed"):
                     _sync_reviewers(tx, item, freeze,
@@ -4855,7 +4989,8 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
             # ni comme candidat, ni comme siège acquis de la marque `waiting`
             # (le port la lit sans eux, `retired`) ; `_sync_reviewers` ne le
             # réécrit sur aucun chemin.
-            removed = _removed_seats(db, int(lot), freeze, live)
+            removed = _removed_seats(db, int(lot), freeze, live,
+                                     released=released)
             if removed:
                 inputs = dataclasses.replace(
                     inputs,

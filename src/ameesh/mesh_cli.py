@@ -3403,6 +3403,17 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 print("ameesh work reviewer: --floor goes alone or with AGENT, not with "
                       "--remove or --no-verdict", file=sys.stderr)
                 return 2
+            if ((args.exclude_family or args.clear_exclusions)
+                    and (args.agent or args.remove or args.no_verdict
+                         or args.floor is not None)):
+                print("ameesh work reviewer: --exclude-family and --clear-exclusions "
+                      "go alone, not with AGENT, --remove, --no-verdict or --floor",
+                      file=sys.stderr)
+                return 2
+            if args.exclude_family and args.clear_exclusions:
+                print("ameesh work reviewer: --exclude-family and --clear-exclusions "
+                      "are mutually exclusive", file=sys.stderr)
+                return 2
             if args.floor is not None:
                 # #3183 : le plancher d'avis du pilote, posé avant la désignation
                 # (il vaut dans tout état ouvert, la désignation exige qa).
@@ -3435,8 +3446,49 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                         print("designation: %s" % state)
                 if not args.agent:
                     return 0
+            if args.exclude_family or args.clear_exclusions:
+                # #9939 : le lot interdit certaines familles de modèle à sa
+                # relecture (confidentialité). Même autorité que le plancher ;
+                # la déclaration est journalisée avec sa preuve, et la
+                # désignation du dernier gel est rejouée pour retirer un siège
+                # devenu exclu.
+                from . import review_exclusion
+                exclusion = review_exclusion.set_families(
+                    cfg, db, args.id,
+                    () if args.clear_exclusions else args.exclude_family,
+                    reason=args.reason, actor=args.actor, complete=True)
+                if exclusion["changed"]:
+                    print(('%s #%d: model families excluded from review: %s '
+                           '(was: %s, by %s)')
+                          % (v.noun, exclusion["lot"],
+                             ", ".join(exclusion["families"]) or "none",
+                             ", ".join(exclusion["previous"]) or "none",
+                             exclusion["actor"]))
+                else:
+                    print(('%s #%d: model families excluded from review already '
+                           '%s: nothing written')
+                          % (v.noun, exclusion["lot"],
+                             ", ".join(exclusion["families"]) or "none"))
+                completion = exclusion.get("designation")
+                if completion:
+                    state = completion.get("state")
+                    if state == "designated":
+                        names = ", ".join(
+                            "%s (%s)" % (r.get("name"), r.get("family"))
+                            for r in completion.get("reviewers") or ())
+                        print("designation: %s%s" % (
+                            "completed — " if completion.get("completed") else "",
+                            names))
+                    elif state in ("unavailable", "waiting", "stale", "unfrozen",
+                                   "none", "manual"):
+                        print("designation: %s — %s" % (
+                            state, completion.get("why") or ""))
+                    else:
+                        print("designation: %s" % state)
+                return 0
             if not args.agent and not (args.remove or args.no_verdict):
-                print("ameesh work reviewer: give AGENT, --remove, --no-verdict or --floor",
+                print("ameesh work reviewer: give AGENT, --remove, --no-verdict, "
+                      "--floor, --exclude-family or --clear-exclusions",
                       file=sys.stderr)
                 return 2
             if args.remove and args.agent:
@@ -5211,8 +5263,21 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                                   "AGENT, the floor alone — --apply completes); journaled, "
                                   "kept across refreezes; 0 withdraws it (a human's floor: "
                                   "by a human)")
+    pw_reviewer.add_argument("--exclude-family", dest="exclude_family",
+                             action="append", default=None, metavar="FAMILY",
+                             help="#9939: a model family (canon, repeatable) the lot "
+                                  "excludes from its review (confidentiality); never "
+                                  "designated, an ok verdict from it does not count, "
+                                  "the required count is unchanged; journaled with its "
+                                  "evidence and the freeze designation is replayed "
+                                  "(same authority as --floor; goes alone)")
+    pw_reviewer.add_argument("--clear-exclusions", dest="clear_exclusions",
+                             action="store_true",
+                             help="#9939: withdraw every model-family exclusion of the "
+                                  "lot (journaled); goes alone")
     pw_reviewer.add_argument("--reason", default="",
-                             help="#3183: why the floor (journaled with it)")
+                             help="#3183/#9939: why the floor or the family exclusion "
+                                  "(journaled with it)")
     pw_reviewer.set_defaults(func=cmd_work)
     pw_pending = work_sub.add_parser(
         "pending-reviews",

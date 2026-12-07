@@ -6007,6 +6007,15 @@ def note(db: Db, item_id: int, text: str, *, actor: str = "", once: bool = False
         # commande du pilote l'écrit, après contrôle de son autorité.
         raise WorkError("note refused: `%s` is reserved to the review floor; use "
                         "ameesh work reviewer %s --floor N" % (review_floor.PREFIX, item_id))
+    from . import review_exclusion
+    if review_exclusion.is_note(text):
+        # #9939 : la ligne d'exclusion de familles est lue par la désignation
+        # et la porte ; seule la commande du pilote l'écrit, avec sa preuve
+        # structurée. Une note libre du même préfixe ne compte jamais.
+        raise WorkError("note refused: `%s` is reserved to the lot's review "
+                        "family exclusion; use ameesh work reviewer %s "
+                        "--exclude-family FAMILY [--reason R] (or "
+                        "--clear-exclusions)" % (review_exclusion.PREFIX, item_id))
     if text.startswith(_module_registry.release_reserved_prefixes()):
         # #6020 : l'attestation de staging remis et le passage du pilote sont
         # lus avec l'auteur du journal ; seule `ameesh release attest` les
