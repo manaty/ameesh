@@ -13,6 +13,9 @@ import unittest
 
 from ameesh import alert_briefs
 
+from .support import PgTestCase
+from .test_3036_alert_liveness import LivenessFixture, _slo
+
 PASSIVE = {"info": True, "urgent": False}
 
 
@@ -87,6 +90,56 @@ class OrdinaryStalePacketPrTest(unittest.TestCase):
                      step="verdict_merge", agent="dev1", waiting={"what": "merge"},
                      packet_pr_stale="its CI is red")
         self.assertFalse(alert_briefs.slo_vehicle_wait(alert, "pilot"))
+
+
+class VehicleRearmTest(LivenessFixture, PgTestCase):
+    """#9892 (B cx2) : de bout en bout par `notify`, un P1 servi en passif
+    pendant l'attente du véhicule réveille une fois quand l'attente devient
+    actionnable au même palier ; un retour au passif puis une nouvelle bascule
+    ne refont pas de rafale."""
+
+    def _p1(self, **waiting):
+        return _slo(level=1, targets=("assignee",), lot_state="validated",
+                    step="verdict_merge", step_label="review GO -> merge",
+                    critical=True, urgent=True,
+                    waiting=dict({"what": "packet", "ci": {"state": "running"}},
+                                 **waiting))
+
+    def _pass(self, notifier, alert):
+        self.now += 60.0
+        notifier.run_pass(self.db, current=[alert])
+        return self.mails("dev1")
+
+    def test_passif_puis_ci_rouge_reveille_une_seule_fois(self):
+        notifier = self.notifier()
+        passive, red = self._p1(), self._p1(ci={"state": "red"})
+        [first] = self._pass(notifier, passive)
+        self.assertTrue(first["payload"].get("info"))
+        self.assertFalse(first["payload"].get("urgent"))
+        self.assertEqual(len(self._pass(notifier, passive)), 1)   # même palier
+        mails = self._pass(notifier, red)
+        self.assertEqual(len(mails), 2)                            # réarmé
+        self.assertFalse(mails[1]["payload"].get("info"))
+        self.assertTrue(mails[1]["payload"].get("urgent"))
+        [entry] = notifier.state["briefs"].values()
+        self.assertEqual(entry["vehicle_passive"], [])
+        # bascules suivantes : ni courrier passif ni second réveil
+        self.assertEqual(len(self._pass(notifier, passive)), 2)
+        self.assertEqual(len(self._pass(notifier, red)), 2)
+
+    def test_pr_de_paquet_immobile_reveille_aussi(self):
+        notifier = self.notifier()
+        self._pass(notifier, self._p1())
+        stale = dict(self._p1(), packet_pr_stale="open packet PR #7: its CI is red")
+        mails = self._pass(notifier, stale)
+        self.assertEqual(len(mails), 2)
+        self.assertTrue(mails[1]["payload"].get("urgent"))
+
+    def test_attente_toujours_passive_ne_redouble_rien(self):
+        notifier = self.notifier()
+        for _ in range(3):
+            mails = self._pass(notifier, self._p1())
+        self.assertEqual(len(mails), 1)
 
 
 if __name__ == "__main__":
