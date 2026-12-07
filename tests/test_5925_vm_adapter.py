@@ -353,7 +353,7 @@ class AdapterTest(PgTestCase):
                         app_cpu=0.25, cgroup={'container': False, 'limits_readable': True})
 
         def history(host, seconds):
-            now = self.q.now()
+            now = tick_now[0]
             rows = [reading(now - offset) for offset in range(0, int(min(seconds, age[0])) + 1, 60)]
             if busy[0]:
                 rows[10]['turns_in_progress'] = 1
@@ -361,29 +361,43 @@ class AdapterTest(PgTestCase):
                 rows = rows[:10] + rows[15:]
             return rows
 
-        self.hosts.latest.side_effect = lambda host: reading(self.q.now() - 1)
+        # #9959: samples are dated from the tick's own `now`, never from a
+        # later clock read: on a loaded runner that read drifts past `now`
+        # and the sample, dated in the future, reads as stale.
+        tick_now = [None]
+
+        def evidence(*args, now, **kwargs):
+            tick_now[0] = now
+            return vm.stop_evidence(*args, now=now, **kwargs)
+
+        self.hosts.latest.side_effect = lambda host: reading(tick_now[0] - 1)
         self.hosts.since.side_effect = history
         with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store), \
                 mock.patch('ameesh.vm_adapter.host_release._canon_read',
                            return_value=([SimpleNamespace(hosts=[])], False)), \
                 mock.patch('ameesh.host_lifecycle.critical_names', return_value=[]):
             self.assertEqual(vm.tick_host(self.cfg, self.db, policy(), 'burst',
-                                          self.provider, probe=self.probe), 'on hysteresis')
+                                          self.provider, probe=self.probe,
+                                          evidence=evidence), 'on hysteresis')
             self.hosts.since.assert_called_with('burst', 3780)
             self.provider.action.assert_not_called()
             age[0] = 4200
             for flag in (busy, gap):
                 flag[0] = True
                 with self.assertRaisesRegex(vm.Refused, 'host no longer idle'):
-                    vm.tick_host(self.cfg, self.db, policy(), 'burst', self.provider, probe=self.probe)
+                    vm.tick_host(self.cfg, self.db, policy(), 'burst', self.provider,
+                                 probe=self.probe, evidence=evidence)
                 self.provider.action.assert_not_called()
                 flag[0] = False
             self.assertEqual(vm.tick_host(self.cfg, self.db, policy(), 'burst',
-                                          self.provider, probe=self.probe), 'stop prepared')
+                                          self.provider, probe=self.probe,
+                                          evidence=evidence), 'stop prepared')
             self.assertEqual(vm.tick_host(self.cfg, self.db, policy(), 'burst',
-                                          self.provider, probe=self.probe), 'halt prepared')
+                                          self.provider, probe=self.probe,
+                                          evidence=evidence), 'halt prepared')
             self.assertEqual(vm.tick_host(self.cfg, self.db, policy(), 'burst',
-                                          self.provider, probe=self.probe), 'halt sent')
+                                          self.provider, probe=self.probe,
+                                          evidence=evidence), 'halt sent')
             self.provider.action.assert_not_called()
 
     def test_off_hysteresis_and_running_requires_fresh_reading_health_reconciliation(self):
