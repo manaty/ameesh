@@ -11,7 +11,7 @@ from unittest import mock
 
 from tests.support import PgTestCase
 from tests.test_5925_vm_adapter import TARGET, policy
-from ameesh import host_release, storage, vm_adapter as vm
+from ameesh import host_release, staging_watch, storage, vm_adapter as vm
 from ameesh.storage.postgres.vm_adapter import Queue
 
 FRESH = mock.patch('ameesh.vm_adapter.host_release._fresh_reading', return_value={'sampled_ts': 1})
@@ -35,6 +35,15 @@ class EnrollmentTest(unittest.TestCase):
 
     def test_markers_match_the_alert_reader(self):
         self.assertEqual(set(host_release.ADAPTER_HALTING), set(vm.HALTING))
+        self.assertEqual(
+            staging_watch.HALT_MAY_RUN,
+            frozenset(set(vm.HALTING) | {vm.POWEROFF_SENT}))
+        # #9921: a superseded request keeps a separate reservation marker.
+        self.assertNotIn(staging_watch.HALT_SUPERSEDED,
+                         staging_watch.HALT_MAY_RUN)
+        self.assertIn(staging_watch.HALT_SUPERSEDED,
+                      staging_watch.HALT_MARKERS)
+        self.assertEqual(staging_watch.HALT_STATUSES, ("pending", "obsolete"))
         self.assertLessEqual(set(host_release.ADAPTER_AGING), set(vm.PHASES))
         self.assertLessEqual(set(host_release.ADAPTER_IMMEDIATE), set(vm.HALTING))
         self.assertEqual(host_release.ADAPTER_POWERON_REFUSED, vm.POWERON_REFUSED)
@@ -78,7 +87,10 @@ class HaltTest(PgTestCase):
         hosts = mock.Mock()
         hosts.holds.return_value = []
         self.store = SimpleNamespace(host_lifecycle=storage.of(self.db).host_lifecycle,
-                                     operations=operations, hosts=hosts)
+                                     operations=operations, hosts=hosts,
+                                     # #9921: the halt guard re-reads the
+                                     # shared staging log under its lock.
+                                     events=storage.of(self.db).events)
         self.probe = mock.Mock(return_value=True)
         control = self.q.control('burst')
         self.q.request('burst', control['generation'], control['release_epoch'], 'idle-drained')
@@ -116,6 +128,42 @@ class HaltTest(PgTestCase):
     def native(self):
         control = self.q.control('burst')
         return control['mode'], control['claims_open'], control['hook_attempt_state']
+
+    def test_staging_started_after_the_evidence_defers_every_stop_effect(self):
+        """#9921: the in-lock re-read closes the evidence-to-effect window."""
+        active = {"state": "active", "run": "run-1", "sha": "a" * 40}
+        refusal = "staging in progress (run-1, aaaaaaaaaaaa)"
+        idle = {"state": "idle"}
+        # The evidence read (the tick's `evidence`) saw no sequence; staging
+        # starts before the stop intent is committed.
+        with mock.patch("ameesh.staging_watch.active_run", return_value=active):
+            self.assertEqual(self.tick(), refusal)
+        self.assertIsNone(self.stop()['result'])
+        self.assertEqual(self.argvs(), [])
+        with mock.patch("ameesh.staging_watch.active_run", return_value=idle):
+            self.assertEqual(self.tick(), 'stop prepared')
+        self.assertEqual(self.stop()['result'], 'poweroff intent')
+        # Staging starts again before the halt intent is committed.
+        with mock.patch("ameesh.staging_watch.active_run", return_value=active):
+            self.assertEqual(self.tick(), refusal)
+        self.assertEqual(self.stop()['result'], 'poweroff intent')
+        self.assertNotIn(['/halt'], self.argvs())
+        with mock.patch("ameesh.staging_watch.active_run", return_value=idle):
+            self.assertEqual(self.tick(), 'halt prepared')
+        self.assertEqual(self.stop()['result'], 'halt intent')
+        # A sequence already in flight when the intent was committed (or an
+        # unreadable log) is a deliberate wait, not a halt deadline overrun:
+        # the intent is refreshed instead of aging into `halt deadline
+        # passed`. New starts are refused from `halt intent` on (durable
+        # blocker), so this path is defensive.
+        self.age(400)
+        with mock.patch("ameesh.staging_watch.active_run", return_value=active):
+            self.assertEqual(self.tick(), refusal)
+        self.assertEqual(self.stop()['result'], 'halt intent')
+        # And once more before the command itself: never halt under it.
+        with mock.patch("ameesh.staging_watch.active_run", return_value=idle):
+            self.assertEqual(self.tick(), 'halt sent')
+        self.assertEqual(self.argvs().count(['/halt']), 1)
 
     def test_two_phases_halt_then_proof_then_archive(self):
         self.halt_sent()
@@ -259,6 +307,52 @@ class HaltTest(PgTestCase):
         with FRESH:
             self.assertEqual(self.tick(), 'probe admitted')
         self.assertFalse(self.q.control('burst')['claims_open'])
+
+    def test_return_supersedes_the_stop_but_keeps_the_halt_reservation(self):
+        # #9921 (B de cx2, 00:57): after `halt sent`, a return deadline makes
+        # the stop request obsolete while the OS halt may still be in flight.
+        # The plain obsoletion would erase the durable marker and let a
+        # staging start on a host that is going down.
+        self.halt_sent()
+        self.db.execute(
+            "UPDATE host_lifecycle SET return_at=clock_timestamp()+interval '2 minutes' "
+            "WHERE host='burst'")
+        self.store.operations.listing.return_value = [
+            dict(name='worker', admitted_hosts=['burst'], releve=None,
+                 mode='execute', status='idle')]
+        with mock.patch('ameesh.vm_adapter.host_release._fresh_reading',
+                        return_value=None):
+            self.assertEqual(self.tick(), 'fresh reading pending')
+        row = self.stop()
+        self.assertEqual(row['status'], 'obsolete')
+        self.assertEqual(row['result'], staging_watch.HALT_SUPERSEDED)
+        # The reservation outlives the request: no staging start until the
+        # control proves the host back.
+        self.assertEqual(staging_watch._halting_hosts(self.db), ['burst'])
+        with self.assertRaisesRegex(staging_watch.Busy,
+                                    'host halt in progress: burst'):
+            staging_watch.record(
+                self.db, dict(run='late-staging', sha='a' * 40,
+                              state='running', started=1, deadline=2,
+                              hosts={}), exclusive=True)
+        # A completed return (the control leaves the closed wave) is that
+        # proof: the stale reservation no longer blocks.
+        self.db.execute("UPDATE host_lifecycle SET mode='available' "
+                        "WHERE host='burst'")
+        self.assertEqual(staging_watch._halting_hosts(self.db), [])
+
+    def test_settle_obsolete_keeps_the_halt_reservation(self):
+        # #9921: the gate reopens before the worker read the stop request.
+        # `settle_obsolete` closes the request; it must not erase the marker
+        # while the halt command may still be running.
+        self.halt_sent()
+        self.db.execute("UPDATE host_lifecycle SET claims_open=true "
+                        "WHERE host='burst'")
+        self.assertEqual(self.tick(), 'inactive')
+        row = self.stop()
+        self.assertEqual(row['status'], 'obsolete')
+        self.assertEqual(row['result'], staging_watch.HALT_SUPERSEDED)
+        self.assertEqual(staging_watch._halting_hosts(self.db), ['burst'])
 
     def test_return_during_archive_is_no_stall(self):
         # #6079: the busy request goes ahead of the archiving row; while the

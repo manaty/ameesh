@@ -115,7 +115,10 @@ class Base(PgTestCase):
         hosts = mock.Mock()
         hosts.holds.return_value = []
         self.store = SimpleNamespace(host_lifecycle=storage.of(self.db).host_lifecycle,
-                                     operations=operations, hosts=hosts)
+                                     operations=operations, hosts=hosts,
+                                     # #9921: the halt guard reads the shared
+                                     # staging log under its lock.
+                                     events=storage.of(self.db).events)
         self.probe = mock.Mock(return_value=True)
         control = self.q.control('burst')
         self.q.request('burst', control['generation'], control['release_epoch'], self.request_state)

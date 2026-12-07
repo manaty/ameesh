@@ -219,7 +219,10 @@ class AdapterTest(PgTestCase):
         self.hosts.holds.return_value = []
         real = storage.of(self.db)
         self.store = SimpleNamespace(host_lifecycle=real.host_lifecycle,
-                                     operations=self.operations, hosts=self.hosts)
+                                     operations=self.operations, hosts=self.hosts,
+                                     # #9921: the halt guard reads the shared
+                                     # staging log.
+                                     events=real.events)
         self.probe = mock.Mock(return_value=True)
 
     def request(self, state='idle-drained'):

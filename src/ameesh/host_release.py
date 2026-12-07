@@ -446,7 +446,7 @@ def auto_drain_blocker(footprint, control, *, hook, held=None):
 
 def release_blocker(control, listing, reading, *, footprint, cfg, now,
                     adapter_wait=False, ci=None, prevalidation=None,
-                    release_roles=()):
+                    release_roles=(), staging=None):
     """Why a draining host cannot yet be declared `idle-drained`, or None.
 
     `adapter_wait` (#5925) is only for the operator's already-queued release:
@@ -461,6 +461,10 @@ def release_blocker(control, listing, reading, *, footprint, cfg, now,
     `prevalidation` (#8537) is the same evidence for a freeze waiting for the
     host's prevalidation: a due freeze keeps it up, and an unreadable reading
     forbids the halt (doubt) without ever waking it.
+
+    `staging` (#9921) is `staging_watch.active_run`: a running sequence holds
+    the mesh, so no halt (nor halt intent) until it ends; an unreadable
+    sequence is doubt and forbids the halt too.
     """
     if listing is None:
         return "agent activity unreadable"
@@ -514,6 +518,15 @@ def release_blocker(control, listing, reading, *, footprint, cfg, now,
     if prevalidation and prevalidation.get("state") == "unknown":
         return "prevalidation due unreadable: %s" % (
             prevalidation.get("reason") or "no measurement")
+    if staging:
+        state = staging.get("state")
+        if state == "active":
+            return "staging in progress (%s, %s)" % (
+                staging.get("run") or "run inconnu",
+                str(staging.get("sha") or "?")[:12])
+        if state == "unknown":
+            return "staging state unreadable: %s" % (
+                staging.get("reason") or "no measurement")
     return None
 
 
@@ -1563,10 +1576,16 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
                 cfg, db, now=now, horizon=max(float(cfg.idle_after_s), 600.0))
         except Exception:
             release_roles = ()
+        # #9921: do not declare `idle-drained` while a staging sequence is
+        # running; the adapter would refuse the halt at effect time anyway,
+        # and the next pass declares it once the sequence is over.
+        from . import staging_watch
+        staging = staging_watch.active_run(db)
         blocker = release_blocker(row, listing, reading,
                                   footprint=footprint, cfg=cfg, now=now, ci=ci,
                                   prevalidation=prevalidation,
-                                  release_roles=release_roles)
+                                  release_roles=release_roles,
+                                  staging=staging)
         if blocker is not None:
             return blocker
         _run_transition(cfg, api, canons, row, "idle-drained", actor=actor,

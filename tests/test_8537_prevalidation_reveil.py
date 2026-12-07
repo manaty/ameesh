@@ -345,6 +345,8 @@ class AdvanceTest(unittest.TestCase):
         with mock.patch.object(host_release, "hook_for", return_value="true"), \
                 mock.patch.object(host_release, "ci_wake_evidence",
                                   return_value={"state": "idle"}), \
+                mock.patch("ameesh.staging_watch.active_run",
+                           return_value={"state": "idle"}), \
                 mock.patch.object(host_release, "prevalidation_wake_evidence",
                                   return_value=evidence), \
                 mock.patch.object(host_release, "_fresh_reading",
