@@ -17460,6 +17460,12 @@ class Runner:
                 gate=gate.snapshot() if gate is not None else None,
                 runtime=getattr(self, "_host_runtime", None))
             Runner.host_lifecycle_once(self, db)
+            # #9964 : le relevé GitHub de l'heure close, une fois par hôte
+            try:
+                from . import github_usage
+                github_usage.publish(self.cfg, db)
+            except Exception as exc:  # jamais fatal pour l'exécuteur
+                log_async("github usage: not published (%s)" % type(exc).__name__)
             return reading
         except Exception as exc:  # jamais fatal pour l'exécuteur
             log_async("resources: reading failed (%s)" % type(exc).__name__)
