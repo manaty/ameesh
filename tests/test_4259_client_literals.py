@@ -41,6 +41,11 @@ def fake_prints(exempt=None):
                               dict(exempt or {}))
 
 
+def mock_stderr():
+    from contextlib import redirect_stderr
+    return redirect_stderr(io.StringIO())
+
+
 def git(repo, *args):
     return subprocess.run(["git", "-C", repo, *args], check=True,
                           capture_output=True, text=True).stdout
@@ -145,6 +150,47 @@ class ClientFingerprintsMechanism(unittest.TestCase):
             findings = garde.scan_commits(repo, "HEAD~1..HEAD", prints)
             self.assertEqual(len(findings), 1)
             self.assertTrue(findings[0].endswith(":3"))
+
+    def test_messages_de_commit_sur_tous_les_parcours_ci(self):
+        """Revue cx2 sur 13aaada4 : poussée, rappel du portier et base
+        illisible lisent aussi les messages de commit."""
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "config", "user.email", "t@example.invalid")
+            git(repo, "config", "user.name", "t")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+            base = git(repo, "rev-parse", "HEAD").strip()
+            # sans origin/main : seule une base lisible ouvre la lecture
+            with self.assertRaises(ValueError):
+                garde.ci_range(repo, "workflow_call", "HEAD^1")
+            git(repo, "update-ref", "refs/remotes/origin/main", base)
+            git(repo, "commit", "-q", "--allow-empty", "-m", "paquet\n\npour FakeClient")
+            prints = os.path.join(repo, "prints.txt")
+            with open(prints, "w", encoding="utf-8") as h:
+                h.write("fingerprint %s %d\n" % (garde.fingerprint(FAKE), len(FAKE)))
+            git(repo, "add", "prints.txt")
+            git(repo, "commit", "-qm", "empreintes")
+            self.assertEqual(garde.ci_range(repo, "pull_request", base),
+                             ("%s..HEAD" % base, base))
+            self.assertEqual(garde.ci_range(repo, "push", base), ("%s..HEAD" % base, None))
+            for event, bad in (("workflow_call", "HEAD^1"), ("workflow_dispatch", ""),
+                               ("push", "0" * 40), ("push", "f" * 40),
+                               ("pull_request", "")):
+                self.assertEqual(garde.ci_range(repo, event, bad),
+                                 ("origin/main..HEAD", None), (event, bad))
+            for event, ci_base in (("push", base), ("workflow_call", "HEAD^1"),
+                                   ("pull_request", "0" * 40)):
+                out = io.StringIO()
+                with redirect_stdout(out), mock_stderr():
+                    code = garde.main(["--root", repo, "--fingerprints", prints,
+                                       "--ci-event", event, "--ci-base", ci_base])
+                self.assertEqual(code, 1, (event, ci_base))
+            # le repli sans origin/main refuse (code 2), jamais de vert muet
+            git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+            with mock_stderr():
+                self.assertEqual(garde.main(["--root", repo, "--fingerprints", prints,
+                                             "--ci-event", "workflow_call",
+                                             "--ci-base", "HEAD^1"]), 2)
 
     def test_fichier_illisible_refuse(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt") as handle:

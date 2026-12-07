@@ -29,9 +29,17 @@ tolère un fichier tel quel (migration SQL déjà appliquée, dont le contenu
 est figé par son checksum en base). Le fichier modifié ou la date passée, la
 garde le relit et refuse.
 
+En CI, ``--ci-event EVENT --ci-base BASE`` choisit les messages de commit à
+lire sur tous les parcours : une PR ou une poussée lit ``BASE..HEAD`` (une PR
+ne lit en outre que ses fichiers changés) ; un rappel (``workflow_call`` du
+portier de paquet), un lancement à la main ou une base illisible (poussée
+d'une branche neuve, base absente du clone) lisent ``origin/main..HEAD``, et
+l'arbre entier. Sans base ni ``origin/main`` : code 2, jamais de vert muet.
+
 Usage : scripts/garde-confidentialite-clients.py [--root REPO]
         [--fingerprints FILE] [--changed-since REV] [--commits RANGE]
-        [--text-env VAR ...] [--fingerprint NOM]
+        [--ci-event EVENT --ci-base BASE] [--text-env VAR ...]
+        [--fingerprint NOM]
 Sortie : 0 rien de cité, 1 au moins une citation (chemin:ligne, sans le
 mot), 2 lecture impossible (fichier d'empreintes absent ou vide, git).
 """
@@ -196,6 +204,30 @@ def scan_tree(root: str, prints: Fingerprints, today: datetime.date | None = Non
     return findings
 
 
+def _commit(root: str, rev: str) -> bool:
+    if not rev or set(rev) == {"0"}:
+        return False
+    return subprocess.run(["git", "-C", root, "rev-parse", "-q", "--verify",
+                           "%s^{commit}" % rev], capture_output=True).returncode == 0
+
+
+#: le repli quand la base d'un parcours est absente ou illisible
+FALLBACK_BASE = "origin/main"
+
+
+def ci_range(root: str, event: str, base: str) -> tuple[str, str | None]:
+    """(intervalle de commits, base des fichiers changés ou None : arbre entier).
+
+    PR et poussée lisent depuis leur base ; tout autre parcours, et une base
+    illisible, depuis ``origin/main``. Rien de lisible : ValueError (code 2)."""
+    if event in ("pull_request", "push") and _commit(root, base):
+        return "%s..HEAD" % base, base if event == "pull_request" else None
+    if _commit(root, FALLBACK_BASE):
+        return "%s..HEAD" % FALLBACK_BASE, None
+    raise ValueError("aucune base de commits lisible (événement %r, base %r, ni %s)"
+                     % (event, base, FALLBACK_BASE))
+
+
 def scan_commits(root: str, rev_range: str, prints: Fingerprints) -> list[str]:
     out = subprocess.run(["git", "-C", root, "log", "--format=%H%x00%B%x01", rev_range],
                          check=True, capture_output=True, text=True).stdout
@@ -217,6 +249,9 @@ def main(argv=None) -> int:
     parser.add_argument("--commits", help="intervalle git dont lire les messages")
     parser.add_argument("--changed-since", metavar="REV",
                         help="ne lire que les fichiers changés depuis REV (PR de lot)")
+    parser.add_argument("--ci-event", help="événement GitHub (CI) : choisit l'intervalle")
+    parser.add_argument("--ci-base", default="",
+                        help="base du parcours CI (PR : base composée ; poussée : before)")
     parser.add_argument("--fingerprint", metavar="NOM",
                         help="imprime la ligne d'empreinte d'un nom et sort")
     args = parser.parse_args(argv)
@@ -227,6 +262,12 @@ def main(argv=None) -> int:
     path = args.fingerprints or os.path.join(args.root, DEFAULT_FILE)
     try:
         prints = Fingerprints.load(path)
+        if args.ci_event:
+            args.commits, args.changed_since = ci_range(args.root, args.ci_event,
+                                                        args.ci_base)
+            print("garde-confidentialite-clients: messages %s, fichiers %s"
+                  % (args.commits, "changés depuis %s" % args.changed_since
+                     if args.changed_since else "de tout l'arbre"))
         paths = changed_files(args.root, args.changed_since) \
             if args.changed_since else None
         findings = scan_tree(args.root, prints, paths=paths)
