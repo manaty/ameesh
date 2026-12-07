@@ -829,6 +829,30 @@ def mechanics_canon(root: str) -> str:
     return root
 
 
+def patch_adapter_lock(testcase, schema):
+    """#9937 : le verrou de worker de l'adaptateur VM, cloisonné par schéma.
+
+    `Queue.worker_lock` prend `pg_try_advisory_xact_lock` sur la clé
+    `vm-adapter:<hôte>`, valable pour toute la BASE ; chaque classe a son
+    schéma, pas sa base. Les séries parallèles du composeur (paquet-auto,
+    schéma par série, base commune), ou tout autre processus du banc, qui
+    jouent l'hôte `burst` en même temps se refusaient le verrou : « worker
+    busy » au lieu de l'état attendu (paquet h-20261207-02). #6803 ne
+    cloisonnait que les processus d'un `test-parts.py run --parallel`. La clé
+    reçoit ici le schéma de la classe : deux connexions du même test se
+    disputent toujours le même verrou ; la production est inchangée.
+    """
+    from ameesh.storage.postgres.vm_adapter import Queue
+    original = Queue.worker_lock
+
+    def worker_lock(queue, host):
+        return original(queue, "%s:%s" % (schema, host))
+
+    patcher = mock.patch.object(Queue, "worker_lock", worker_lock)
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 def patch_mechanics(testcase):
     """#5005 : document mécanique explicite des bancs PG sans canon Git.
 
@@ -1657,6 +1681,7 @@ class PgTestCase(SensitiveGlobalsMixin, unittest.TestCase):
         # d'échec fermé défait ce patch localement.
         patch_families(self)
         patch_mechanics(self)
+        patch_adapter_lock(self, self.schema)
 
 
     @classmethod

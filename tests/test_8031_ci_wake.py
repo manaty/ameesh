@@ -261,6 +261,8 @@ class CiWakeScannerTest(unittest.TestCase):
         with mock.patch.object(host_release, "hook_for", return_value="true"), \
                 mock.patch.object(host_release, "ci_wake_evidence",
                                   return_value=evidence), \
+                mock.patch("ameesh.staging_watch.active_run",
+                           return_value={"state": "idle"}), \
                 mock.patch.object(host_release, "prevalidation_wake_evidence",
                                   return_value={"state": "idle"}), \
                 mock.patch.object(host_release, "_fresh_reading",
@@ -592,6 +594,8 @@ class CiWakeAdapterTest(PgTestCase):
         footprint = {"capacity": "burst", "unknown": [], "state": "idle",
                      "runs": 0, "runs_source": "host measure"}
         with mock.patch.object(vm.storage, "of", return_value=store), \
+                mock.patch("ameesh.staging_watch.active_run",
+                           return_value={"state": "idle"}), \
                 mock.patch.object(vm.host_release, "ci_wake_evidence",
                                   return_value={"state": "inert"}), \
                 mock.patch.object(vm.host_release, "prevalidation_wake_evidence",

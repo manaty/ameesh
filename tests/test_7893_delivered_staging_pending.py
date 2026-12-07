@@ -94,7 +94,7 @@ class DeliveredWaitingTest(ReleaseFixtureMixin, unittest.TestCase):
         for text in (
                 "livré : PR #7873 pas déployée",
                 "écarté de h-03 : conflit sémantique avec #7873, pas déployé",
-                "ticket IMA #7873, pas déployé",
+                "ticket Contoso #7873, pas déployé",
                 "gel #7873, pas déployé",
                 "relu par #7873, pas déployé",
                 "paquet #7873 pas déployé"):

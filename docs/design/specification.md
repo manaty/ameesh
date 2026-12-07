@@ -397,7 +397,7 @@ seulement ignoré, et un hôte sans dossier déclaré donne `host-work-dir-missi
 qu'après que `canon check` ne rapporte plus aucun `admission-cwd-inherited`
 sur les canons connus.
 
-**Blocs `sandbox`** (TPK #2202, tranche S2) — un tour en bac à sable externe se
+**Blocs `sandbox`** (Contoso #2202, tranche S2) — un tour en bac à sable externe se
 déclare sur les cartes existantes, jamais sur une nouvelle autorité : le
 **profil** sur l'`Agent`, le **placement de Job** sur l'`Host`. Le bureau relit
 le canon PR ; `admitted_ref` en est la preuve et `status: revoked` révoque sans
@@ -408,10 +408,10 @@ reprises ou un modèle hors relais ne sont jamais admis.
 ```yaml
 # Agent — profil d'un relecteur borné
 sandbox:
-  profile: tpk-reviewer-2026-10      # minuscules, 64 caractères au plus
-  admitted_ref: "thepackengers/home#239"   # PR/décision relue par le bureau
+  profile: contoso-reviewer-2026-10      # minuscules, 64 caractères au plus
+  admitted_ref: "contoso/home#239"   # PR/décision relue par le bureau
   status: admitted                   # admitted | revoked
-  tranche: tpk-migration-2026-10     # enveloppe de tranche (ligne humaine)
+  tranche: contoso-migration-2026-10     # enveloppe de tranche (ligne humaine)
   credential: relay                  # seul chemin admis : aucune clé au Job
   session: none                      # relecteur borné : aucune session gardée
   capabilities: {merge: false, fix: false, deploy: false, publish: false}
@@ -430,12 +430,12 @@ sandbox:
 max_agents: 3
 sandbox:
   provider: kubernetes
-  kubeconfig: /etc/ameesh/kubeconfig.d/tpk-stg   # chemin privé (0600)
+  kubeconfig: /etc/ameesh/kubeconfig.d/contoso-stg   # chemin privé (0600)
   namespace: reviewers
   image: ghcr.io/acme/reviewer@sha256:<64 hex>   # image épinglée, jamais un tag
-  allowed_profiles: [tpk-reviewer-2026-10]
+  allowed_profiles: [contoso-reviewer-2026-10]
   max_concurrent_jobs: 3             # <= max_agents
-  admitted_ref: "thepackengers/home#239"
+  admitted_ref: "contoso/home#239"
   job:
     activeDeadlineSeconds: 1200      # >= job_seconds du profil
     backoffLimit: 0                  # Job à usage unique

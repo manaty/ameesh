@@ -105,13 +105,13 @@ class ReservedActorTest(PublicMailBase):
         # The same submission under a non-reserved service identity is admitted
         # once its payload is in the module namespace: the refusal is the actor.
         receipt = public_mail.submit(
-            self.db, "ima-service",
+            self.db, "contoso-service",
             self.submission(kind="event",
                             payload={"module": {"deep_analysis": "bug_p1",
                                                 "lot": 7706}}))
         self.assertGreater(receipt.id, 0)
         [row] = self.rows("beta")
-        self.assertEqual(row["sender"], "ima-service")
+        self.assertEqual(row["sender"], "contoso-service")
         self.assertNotIn("deep_analysis", row["payload"])
 
     def test_case_variants_and_core_prefixes_are_refused(self):
@@ -165,10 +165,10 @@ class ReservedActorTest(PublicMailBase):
 
     def test_a_service_identity_outside_the_reserved_names_still_submits(self):
         receipt = public_mail.submit(
-            self.db, "ima-service", self.submission(body="from the module"))
-        self.assertEqual(receipt.actor, "ima-service")
+            self.db, "contoso-service", self.submission(body="from the module"))
+        self.assertEqual(receipt.actor, "contoso-service")
         [row] = self.rows("beta")
-        self.assertEqual(row["sender"], "ima-service")
+        self.assertEqual(row["sender"], "contoso-service")
         self.assertEqual(row["body"], "from the module")
 
     def test_the_public_refusal_does_not_disable_the_core_system_sender(self):
@@ -225,7 +225,7 @@ class ReservedActorTest(PublicMailBase):
         self.assertIn("pilote-nexlink", names)
         # A card without a role is not a governance identity.
         self.assertNotIn("agent-sans-role", names)
-        self.assertNotIn("ima-service", names)
+        self.assertNotIn("contoso-service", names)
 
     def test_a_canon_card_without_roles_still_submits(self):
         with canon_configured(("agent-sans-role", [])):
@@ -320,13 +320,13 @@ class ModulePayloadNamespaceTest(PublicMailBase):
                 kind="request", work_item_id=7706,
                 payload={"module": {"document": {"id": 7},
                                     "memoria": [1, 2]},
-                         "attribution": {"source": " ima ", "run_id": "r-1"}}))
+                         "attribution": {"source": " contoso ", "run_id": "r-1"}}))
         self.assertGreater(receipt.id, 0)
         [row] = self.rows("beta")
         self.assertEqual(row["payload"]["module"],
                          {"document": {"id": 7}, "memoria": [1, 2]})
         self.assertEqual(row["payload"]["attribution"],
-                         {"source": "ima", "run_id": "r-1"})
+                         {"source": "contoso", "run_id": "r-1"})
         [entry] = public_mail.history(self.db, "alpha").entries
         self.assertEqual(entry.payload["module"], row["payload"]["module"])
         self.assertEqual(entry.payload["attribution"],

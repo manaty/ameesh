@@ -1,15 +1,15 @@
 ---
 type: Study
-title: "Contexte minimal par type de tâche — mesure, profil et contrat proposé (TPK #5549, lot #7355)"
-description: "Étude du lot #7355 (ticket manaty/ameesh#5549) : mesure du contexte par rôle et par type de tâche sur 10 623 tours de la mesh (7 jours) et sur les traces IMA du demandeur ; décomposition de ce qui est réellement renvoyé à chaque appel ; profil chiffré pour verifier/bug_staging, fixer/qa_pr_merge_conflict, builder/implementation et concierge/chat ; proposition du contrat `ameesh-task-context/1` (fourni d'emblée / à la demande, plafonds de sortie d'outil avec débordement fichier, budget d'étapes, sous-tours, budgets de relecture) ; instrumentation et rétention opt-in caviardée ; découpage des lots pilotes. Aucun code d'exécution, aucune valeur activée, aucune action de production."
+title: "Contexte minimal par type de tâche — mesure, profil et contrat proposé (Contoso #5549, lot #7355)"
+description: "Étude du lot #7355 (ticket manaty/ameesh#5549) : mesure du contexte par rôle et par type de tâche sur 10 623 tours de la mesh (7 jours) et sur les traces Contoso du demandeur ; décomposition de ce qui est réellement renvoyé à chaque appel ; profil chiffré pour verifier/bug_staging, fixer/qa_pr_merge_conflict, builder/implementation et concierge/chat ; proposition du contrat `ameesh-task-context/1` (fourni d'emblée / à la demande, plafonds de sortie d'outil avec débordement fichier, budget d'étapes, sous-tours, budgets de relecture) ; instrumentation et rétention opt-in caviardée ; découpage des lots pilotes. Aucun code d'exécution, aucune valeur activée, aucune action de production."
 status: draft
-tags: [contexte, budget, tache, ima, tpk, mesure, contrat, etapes, vie-privee]
+tags: [contexte, budget, tache, contoso, contoso, mesure, contrat, etapes, vie-privee]
 generated: { by: "mty-amh-impl-03/deepseek", at: "2026-11-14T10:36:00Z" }
 stale_after: 2027-02-14
 sources:
-  - { resource: "https://github.com/manaty/ameesh/issues/5549", title: "TPK: le contexte minimal par type de tâche (Seb, 14/11/2026), ses deux commentaires de traces (08:29Z et 10:18Z) et l'acceptation du 09:58Z" }
-  - { resource: "https://github.com/thepackengers/issue-manager-agent/issues/1792", title: "budget de vérification staging bloqué sans rejeu ; les 40 vérifications bloquées" }
-  - { resource: "https://github.com/thepackengers/issue-manager-agent/pull/1793", title: "hausse du budget verifier 2,5 M → 5 M, en attente de cette analyse" }
+  - { resource: "https://github.com/manaty/ameesh/issues/5549", title: "Contoso: le contexte minimal par type de tâche (Seb, 14/11/2026), ses deux commentaires de traces (08:29Z et 10:18Z) et l'acceptation du 09:58Z" }
+  - { resource: "contoso/contoso-agent#1792", title: "budget de vérification staging bloqué sans rejeu ; les 40 vérifications bloquées" }
+  - { resource: "contoso/contoso-agent#1793", title: "hausse du budget verifier 2,5 M → 5 M, en attente de cette analyse" }
   - { resource: "../ctx-01-compteurs-contexte.md", title: "contrat `ameesh-context/1` : compteurs, profils, décisions, corpus et rejeu" }
   - { resource: "../etudes/l2894-turn-context-api.md", title: "`ameesh-turn-context/1` : le document de tour remis au harnais et son API" }
   - { resource: "../../../src/ameesh/context_metrics.py", title: "normalisation des mesures de contexte par appel et par tour" }
@@ -30,7 +30,7 @@ sources:
 prouver par la mesure.** Le contexte est renvoyé à chaque appel du modèle :
 son coût total est le produit du nombre d'appels par la taille moyenne du
 contexte, et il croît quadratiquement quand le contexte croît à chaque étape.
-Les chiffres du demandeur (IMA sur `tpk-stg`) et ceux de notre mesh disent la
+Les chiffres du demandeur (Contoso sur `contoso-stg`) et ceux de notre mesh disent la
 même chose : le levier principal n'est ni le prompt système ni la fenêtre du
 modèle, mais **le nombre d'appels et les sorties d'outil accumulées**.
 
@@ -46,7 +46,7 @@ Ce que cette étude établit :
 2. **Le préambule fixe n'est pas le coût dominant, mais il pèse sur les
    tâches courtes.** Au premier tour d'une session, le contexte d'entrée est
    de **11,8–16,9 k jetons** pour DeepSeek, **25,4–37,0 k** pour Claude, et
-   d'environ **19 k** pour le vérificateur Codex d'IMA. Sur une vérification
+   d'environ **19 k** pour le vérificateur Codex de Contoso. Sur une vérification
    de 25 appels, ce préambule est présent dans chaque appel : il compte, mais
    les 24 autres appels et leurs sorties d'outil comptent davantage.
 3. **La croissance dans le tour vient surtout des outils et du raisonnement
@@ -57,12 +57,12 @@ Ce que cette étude établit :
    DeepSeek et à 60–67 % pour Claude (le reste est la sortie du modèle, lue au
    grand livre). Les plus gros pas observés atteignent 34 k jetons (`dC_max`),
    et le demandeur a mesuré des dumps uniques de 51 k à 178 k caractères chez
-   IMA. Mais à croissance par pas constante, ce sont les tours de 200–370
+   Contoso. Mais à croissance par pas constante, ce sont les tours de 200–370
    appels qui font les centaines de millions de jetons relus (#6427, §4.3) :
    le plafond d'outil seul ne les ferme pas.
 4. **Le cache masque le coût, pas la latence ni le budget.** 97 à 99 % des
    jetons relus sont des lectures de cache ; c'est précisément pour cela que
-   les budgets IMA comptent 96–98 % de cache et coupent quand même. Un jeton
+   les budgets Contoso comptent 96–98 % de cache et coupent quand même. Un jeton
    de cache reste un jeton relu, facturé à un tarif réduit, et surtout un
    jeton qui traverse le réseau et le harnais à chaque appel.
 5. **Le mécanisme de budget existe déjà, mais il est éteint par défaut.**
@@ -72,7 +72,7 @@ Ce que cette étude établit :
    Le levier n'est donc pas à inventer, il est à configurer par type de tâche
    et à compléter par les plafonds d'outil et le budget d'étapes qui manquent.
 6. **Le contrat proposé s'appelle `ameesh-task-context/1`.** Le demandeur
-   (IMA, puis tout intégrateur) déclare un **type de tâche opaque** et un
+   (Contoso, puis tout intégrateur) déclare un **type de tâche opaque** et un
    **profil** dans le message qui ouvre le tour ; ameesh valide, applique ce
    qu'il sait appliquer (budgets de relecture, budget d'étapes, politique de
    session, seuil de compaction, options de préambule), publie le profil
@@ -175,10 +175,10 @@ Ce que cette étude établit :
 |---|---|---|---|
 | `ameesh context corpus export` | une ligne par tour : mesures `ameesh-context/1`, profil, décision observée, politique, série d'appels ; **aucun prompt, aucune sortie d'outil, aucun secret** | 2026-11-07T10:29Z → 2026-11-14T10:29Z | 10 623 tours, 2 330 sessions, 6 233 tours avec série d'appels |
 | `ameesh cost turns --json` | grand livre : `input_tokens`, `cached_input_tokens`, `output_tokens`, modèle, session, lot, nature du tour | même fenêtre | 10 623 lignes |
-| `ameesh cost turns --over 2500000` | tours au-dessus du seuil IMA, avec `R_turn`, `C_last`, `C_peak`, politique et motif | même fenêtre | 2 041 tours |
-| traces IMA #5549 | agrégats 7 jours par rôle/type et 8 sessions de vérification détaillées | 2026-11-07 → 2026-11-14 | 1 396 tours, 8 sessions |
+| `ameesh cost turns --over 2500000` | tours au-dessus du seuil Contoso, avec `R_turn`, `C_last`, `C_peak`, politique et motif | même fenêtre | 2 041 tours |
+| traces Contoso #5549 | agrégats 7 jours par rôle/type et 8 sessions de vérification détaillées | 2026-11-07 → 2026-11-14 | 1 396 tours, 8 sessions |
 
-Les chiffres IMA sont ceux du demandeur ; ils ne sont pas re-mesurés ici. Les
+Les chiffres Contoso sont ceux du demandeur ; ils ne sont pas re-mesurés ici. Les
 chiffres de notre mesh sont mesurés sur la base d'ameesh. La transposition est
 explicite : mêmes harnais (Claude, Codex, DeepSeek), même runner, rôles
 comparables, mais **ce ne sont pas les mêmes tâches** ; c'est une validation
@@ -238,7 +238,7 @@ Lecture :
 - **`build`/DeepSeek est le centre de coût** : 13,35 G sur 24,6 G, 22 appels
   par tour, 131 k jetons de contexte moyen par appel, 2,1 M médians par tour,
   17,3 M au p90. C'est le transposé le plus proche du `builder/implementation`
-  d'IMA (7,1 M de moyenne, 14,8 M au p90) : **notre moyenne de 5,79 M est du
+  de Contoso (7,1 M de moyenne, 14,8 M au p90) : **notre moyenne de 5,79 M est du
   même ordre**.
 - **`review`/DeepSeek** (24 appels, 118 k par appel, 2,55 M médians) est le
   transposé le plus proche du `fixer/qa_pr_merge_conflict` (3,1 M de moyenne) :
@@ -291,10 +291,10 @@ turn_reread_budget=…`, #5250, et les valeurs par rôle de #6046) ; il n'est pa
 configuré ici, ni par rôle ni par type de tâche. C'est le premier levier du contrat, et le moins coûteux à mettre en
 œuvre.
 
-### 3.5 IMA, les cinq types de tâche du demandeur
+### 3.5 Contoso, les cinq types de tâche du demandeur
 
 Chiffres du commentaire #5549 du 2026-11-14, `issue_manager.ameesh_role_turns`,
-7 jours, `tpk-stg`. « Entrée » = jetons d'entrée moyens par tour, cache
+7 jours, `contoso-stg`. « Entrée » = jetons d'entrée moyens par tour, cache
 compris.
 
 | rôle / type | tours | entrée moyenne | p90 | cache | sortie moyenne | total entrée |
@@ -349,12 +349,12 @@ reprise comme **cible de pilote**, pas comme résultat.
   fenêtre diffèrent (contrat §2.2). Un jeton Claude et un jeton Codex ne sont
   pas la même grandeur.
 - **Pas de succès par tour** : le grand livre ne porte pas le résultat de la
-  tâche. Les taux de succès des pilotes viennent des reçus d'IMA et de ses
+  tâche. Les taux de succès des pilotes viennent des reçus de Contoso et de ses
   propres compteurs, pas de `turn_costs`.
 - **Pas de mesure Codex par appel** : `codex exec --json` ne publie qu'un
   cumul de fin de tour ; `R_turn`, `C_first` et les pas restent inconnus pour
   ce harnais. `C_last` est lu au journal de session (`last_token_usage`), seul,
-  sans cumul. La mesure IMA, elle, lit son propre journal de session ; c'est
+  sans cumul. La mesure Contoso, elle, lit son propre journal de session ; c'est
   une source différente, à ne pas confondre.
 - **Fenêtre courte** : 7 jours, une mesh, une période de paquets et de
   releases. Les chiffres sont datés et reproductibles, pas un catalogue.
@@ -383,10 +383,10 @@ reprise comme **cible de pilote**, pas comme résultat.
 |---|---:|---|---|
 | DeepSeek/dsh | 11,8–16,9 k jetons | p10–p90 des `C_first` au premier tour d'une session, tous rôles | mesuré, consigne courte incluse |
 | Claude | 25,4–37,0 k jetons | idem | mesuré, consigne courte incluse |
-| Codex (IMA) | ~19,3 k jetons au premier appel | traces #5549 | mesuré par le demandeur |
+| Codex (Contoso) | ~19,3 k jetons au premier appel | traces #5549 | mesuré par le demandeur |
 | Codex (notre mesh) | inconnu | pas d'usage par appel | — |
 
-La décomposition IMA du préambule (en caractères, convertie à 4 car./jeton) :
+La décomposition Contoso du préambule (en caractères, convertie à 4 car./jeton) :
 
 | partie | caractères | ≈ jetons | part du premier appel (19,3 k) |
 |---|---:|---:|---:|
@@ -511,7 +511,7 @@ connaît aucun client (§7).
 
 | champ | proposition | justification |
 |---|---|---|
-| fourni d'emblée | brief de reproduction + résultat attendu + critères d'acceptation + origine de staging + règles de capacité, **≤ 3 k jetons** | le vérificateur n'a pas besoin du fil complet ni du dépôt ; le premier appel IMA part à 19,3 k |
+| fourni d'emblée | brief de reproduction + résultat attendu + critères d'acceptation + origine de staging + règles de capacité, **≤ 3 k jetons** | le vérificateur n'a pas besoin du fil complet ni du dépôt ; le premier appel Contoso part à 19,3 k |
 | à la demande | fil de l'issue, diff de PR, logs de staging, fichiers du dépôt, capture de courrier | seulement si la vérification en a besoin ; chaque récupération est plafonnée |
 | outils | `exec`, `write_stdin`, lecture/grep de fichiers ; **pas de spawn, pas de multi-agent** | le spawn est déjà désactivé ; le préambule multi-agent est du poids mort |
 | skills / repo | aucun skill, aucun `AGENTS.md`, pas de découverte de dépôt | le vérificateur ne modifie pas le dépôt |
@@ -557,7 +557,7 @@ Effet attendu : 20 appels × ~20–40 k = **0,4–0,8 M**, contre 3,1 M.
 | session | **une session par lot**, rotation à la fusion | décision 0025 |
 | compaction | Codex : `compact_tokens` à 250 k si le harnais le supporte ; sinon sous-tour | — |
 | sous-tours | `understand` (≤8), `implement` (≤12), `test` (≤10), avec note de passage | isole les phases |
-| cible de pilote | après les deux premiers pilotes ; viser **≤ 50 % des jetons par lot livré** | 7,1 M de moyenne IMA, 5,8 M chez nous |
+| cible de pilote | après les deux premiers pilotes ; viser **≤ 50 % des jetons par lot livré** | 7,1 M de moyenne Contoso, 5,8 M chez nous |
 
 Effet attendu, à titre indicatif seulement : 30 appels × ~40–60 k =
 **1,2–1,8 M**, contre 7,1 M. Le builder est le plus difficile : il peut avoir
@@ -568,7 +568,7 @@ besoin de plus d'étapes et de plus de contexte ; le pilote décidera.
 | type | fourni | plafond | étapes | budget | remarque |
 |---|---|---|---|---|---|
 | `fixer/qa_pr_fix_worker` | 5 k | 4 k/40 k | 15 | 600 k | proche du fixer, périmètre plus étroit |
-| `concierge/chat` | 2 k | 2 k/8 k | 5 | 200 k | 201 k de moyenne IMA ; le gain est surtout le préambule et l'absence d'outils |
+| `concierge/chat` | 2 k | 2 k/8 k | 5 | 200 k | 201 k de moyenne Contoso ; le gain est surtout le préambule et l'absence d'outils |
 | rôles `audit` / `pilot` | selon la mission | 4 k/80 k | 20 | 2 M | ce sont des rôles, pas des types de tâche ; sessions longues : la rotation et le sous-tour comptent plus que le plafond d'outil |
 
 ### 5.5 Ce qui est commun, ce qui varie
@@ -620,12 +620,12 @@ Le message qui ouvre le tour peut porter :
 
 ```json
 {
-  "ima": {"...": "..."},
+  "contoso": {"...": "..."},
   "task": {
     "kind": "verifier/bug_staging",
     "schema": "ameesh-task-context/1",
     "version": 3,
-    "source": {"by": "ima", "at": "2026-11-14", "ticket": "#1792"},
+    "source": {"by": "contoso", "at": "2026-11-14", "ticket": "#1792"},
     "up_front": {"max_tokens": 3000, "parts": ["brief", "staging_origin", "capabilities"]},
     "on_demand": {"parts": ["issue_thread", "pr_diff", "staging_logs", "repo_files"], "max_tokens_per_fetch": 4000},
     "output": {"chars_per_call": 4000, "chars_per_turn": 40000, "spill": "file", "marker": true},
@@ -677,7 +677,7 @@ descripteur du harnais, sinon il les publie et l'intégrateur les applique.
 
 ### 6.4 Matrice d'application
 
-| champ | ameesh (runner) | intégrateur (IMA) | harnais |
+| champ | ameesh (runner) | intégrateur (Contoso) | harnais |
 |---|---|---|---|
 | `up_front` | valide la taille, publie | compose la consigne distillée | — |
 | `on_demand` | publie | fournit l'outil de récupération et son plafond | — |
@@ -778,7 +778,7 @@ section `task` est donc **additive**, jamais un remplacement.
   privée** : seulement des classes, des nombres et une provenance.
 - Il n'est **pas** une autorisation : le bail, le budget de compte, les
   gardes de sécurité et les permissions d'outil restent la seule autorité.
-- Les valeurs proposées ici pour IMA sont des **exemples** dans une étude,
+- Les valeurs proposées ici pour Contoso sont des **exemples** dans une étude,
   pas des valeurs du cœur ; le lot d'implémentation doit refuser tout nom de
   client en dur (garde de mécanique, §7 du canon).
 - La rétention de contenu (§7) est **opt-in**, caviardée et à durée bornée ;
@@ -866,8 +866,8 @@ Sur les tours échantillonnés, deux mesures :
 | A | compteurs de sections et d'outils dans `turn.context` | — | légère (compteurs, aucun contenu) | mesure continue |
 | B | schéma `ameesh-task-context/1`, validation, publication | A | légère | contrat exposé |
 | C | application par l'exécuteur : étapes, budgets de tâche, sessions, préambule | B | sensible (runner, budgets) | contrat appliqué |
-| D | pilote `verifier/bug_staging` (IMA) | C | sensible (staging réel) | avant/après |
-| E | pilote `fixer/qa_pr_merge_conflict` (IMA) | C, D | sensible | avant/après |
+| D | pilote `verifier/bug_staging` (Contoso) | C | sensible (staging réel) | avant/après |
+| E | pilote `fixer/qa_pr_merge_conflict` (Contoso) | C, D | sensible | avant/après |
 | F | pilote `builder/implementation` | D, E | sensible | avant/après |
 | G | rétention opt-in caviardée | B | **sensible** (vie privée) | mesure de contenu |
 
@@ -933,7 +933,7 @@ Chaque pilote :
 2. **applique** le profil à un sous-ensemble tiré au sort, l'autre moitié
    restant en legacy (ou une fenêtre avant/après, si le tirage n'est pas
    possible) ;
-3. **mesure** avec les compteurs de A et les reçus d'IMA ;
+3. **mesure** avec les compteurs de A et les reçus de Contoso ;
 4. **décide** : garder, corriger ou revenir en arrière (#5250 fournit le
    mécanisme réversible) ;
 5. **publie** un commentaire sur #5549 et un bilan dans le lot.
@@ -956,7 +956,7 @@ le dénominateur (intention de traiter), sinon le gain est illusoire.
 - **Aucune baisse de succès** n'est acceptable pour un gain de jetons.
 - **Le même mélange de tâches** avant/après ; pas de tri des cas faciles.
 - **Le retour arrière** est prévu dès le départ (#5250) et testé.
-- **Les valeurs IMA** restent dans IMA ; le cœur d'ameesh ne les connaît pas.
+- **Les valeurs Contoso** restent dans Contoso ; le cœur d'ameesh ne les connaît pas.
 - **La rétention** (G) est opt-in, caviardée, sensible, et n'est pas un
   prérequis des pilotes D–F.
 
@@ -983,7 +983,7 @@ le dénominateur (intention de traiter), sinon le gain est illusoire.
    contrat propose les appels (c'est ce qui coûte), mais le runner doit les
    compter pour Codex, qui ne publie pas d'usage par appel ; les
    `item.completed` donnent une approximation. À trancher au lot C.
-2. **Qui possède les profils** : IMA les écrit dans son dépôt et les envoie
+2. **Qui possède les profils** : Contoso les écrit dans son dépôt et les envoie
    dans le payload, ou ameesh les lit dans un fichier de canon ? Le contrat
    propose le payload (propriétaire = intégrateur), avec un registre
    optionnel plus tard.
@@ -1014,7 +1014,7 @@ ameesh context corpus export --out "$TMPDIR/corpus7d.jsonl" --days 7
 # 2. Grand livre des tours
 ameesh cost turns --since 7d --limit 30000 --json > "$TMPDIR/costs7d.json"
 
-# 3. Tours au-dessus du seuil IMA, avec politique et motif
+# 3. Tours au-dessus du seuil Contoso, avec politique et motif
 ameesh cost turns --since 7d --over 2500000 --limit 3000 --json \
   > "$TMPDIR/over25.json"
 

@@ -6,7 +6,7 @@
 # sur un checkout propre : `.dockerignore` excluait le template du pourvoyeur
 # copié par l'étage d'exécution, et l'étage roue ne recevait pas les sources de
 # `[tool.setuptools.data-files]`. Aucune CI ne construisait cette image, donc
-# les deux défauts n'ont été vus qu'en production, par l'opérateur IMA.
+# les deux défauts n'ont été vus qu'en production, par l'opérateur Contoso.
 #
 # Ce workflow est la construction de référence du `Dockerfile` racine :
 #   - déclenché par la publication d'une release (`release: published`, le

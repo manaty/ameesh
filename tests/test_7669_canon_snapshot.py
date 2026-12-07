@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""E1a public CLI contract; real disposable Git, no database or IMA code."""
+"""E1a public CLI contract; real disposable Git, no database or Contoso code."""
 from __future__ import annotations
 
 import hashlib

@@ -798,7 +798,7 @@ a hardware loss or a network partition:
   host may be stopped instead only when every governance role they serve has
   a live standby on another host; otherwise the others would lose their
   holder for nothing. The report names the scope. The host stays up; the
-  lease follows its TTL, exactly as in A. Never the `ameesh-runner-ima`/TPK
+  lease follows its TTL, exactly as in A. Never the `ameesh-runner-contoso`/Contoso
   units.
 - **B′ — process freeze.** `SIGSTOP` the role's runners and hold them
   frozen until a **new holder with a higher epoch is observed**, not for a

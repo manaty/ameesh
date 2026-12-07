@@ -26,7 +26,7 @@ from ameesh.db import DbError
 
 from .test_l119_backlog import _Base
 
-KEY = "ima:thepackengers/issue-manager-agent#1132:1"
+KEY = "contoso:contoso/contoso-agent#1132:1"
 
 
 class UniqueRefStoreTest(_Base):
@@ -162,7 +162,7 @@ class UniqueRefStoreTest(_Base):
 
 
 class UniqueRefCliTest(_Base):
-    def mesh_add(self, *extra, key=KEY, title="geste ima"):
+    def mesh_add(self, *extra, key=KEY, title="geste contoso"):
         return self.mesh("work", "add", "--title", title, "--app", "t6090",
                          "--new-project", "--actor", "human:proprio",
                          "--unique-ref", key, "--json", *extra)
@@ -185,7 +185,7 @@ class UniqueRefCliTest(_Base):
         replay = json.loads(second.stdout)
         self.assertFalse(replay["created"])
         self.assertEqual(replay["lot"]["id"], out["lot"]["id"])
-        self.assertEqual(replay["lot"]["title"], "geste ima")
+        self.assertEqual(replay["lot"]["title"], "geste contoso")
         self.assertIn("already exists", second.stderr)
         self.assertNotIn("created in", second.stderr)
         self.assertEqual(self.count(), 1)

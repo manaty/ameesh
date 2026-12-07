@@ -388,7 +388,7 @@ check_canon() {
 # référence APPLIQUÉ est accepté par l'API et que ses gardes mordent (quota,
 # PDB), que l'image est épinglée, que le préStop et les labels sont présents.
 # L'application de la NetworkPolicy dépend du CNI : kind ne la prouve pas, la
-# qualification réelle est Q-TPK (runbook docs/ops/qualification-hote-pod.md).
+# qualification réelle est Q-Contoso (runbook docs/ops/qualification-hote-pod.md).
 reference_pod() {
     # Un pod conforme à PSA restricted, dans la quota du chart (1 pod).
     cat <<EOF
@@ -500,7 +500,7 @@ check_reference() {
         || { cat "$out" >&2; rm -f "$out"; fail "reference: refus de quota inattendu"; }
     rm -f "$out"
     pass "reference: 5 NetworkPolicy (default-deny + DNS + sorties), quota mord (2e pod refusé), PDB 1 pod / 0 interruption, image@digest, preStop, label de version"
-    echo "trace: reference: NetworkPolicy acceptée ; son application par le CNI kind n'est pas prouvée, Q-TPK la qualifie"
+    echo "trace: reference: NetworkPolicy acceptée ; son application par le CNI kind n'est pas prouvée, Q-Contoso la qualifie"
 }
 
 # --- contrôle 5 : base réelle — réclamation et isolation d'un hôte pod ------

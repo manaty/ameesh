@@ -220,7 +220,7 @@ class WaitingTest(ReleaseFixtureMixin, unittest.TestCase):
                 "hold: paquet #3111 pas déployé",
                 "hold: gel #3111 pas déployé",
                 "hold: relu par #3111, pas déployé",
-                "hold: ticket IMA #3111, pas déployé",
+                "hold: ticket Contoso #3111, pas déployé",
                 "hold: pas le lot ameesh #3111, pas déployé"), start=1):
             self.hold(ident, note)
         self.assertEqual(self.scan()["lots"], [])

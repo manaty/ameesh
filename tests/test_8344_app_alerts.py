@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8344 : une application lève et résout ses propres alertes.
 
-Constat (manaty/ameesh#6584, IMA#1804) : `ameesh notify` ne suivait que les
+Constat (manaty/ameesh#6584, Contoso#1804) : `ameesh notify` ne suivait que les
 alertes dérivées du mesh ; une application ne pouvait ni lever ni résoudre la
 sienne, et passait à côté des routes, de l'avatar (#7634), de la limite par
 humain, des reprises et du registre `notified`. Ces témoins couvrent la fiche
@@ -27,7 +27,7 @@ from ameesh import app_alerts, canon as canon_mod, config, exploitation, notify,
 from .support import PgTestCase
 
 ALICE = "human:alice"
-APP = "ima"
+APP = "contoso"
 
 
 def _write(path: str, text: str) -> None:
@@ -100,7 +100,7 @@ class CanonTest(unittest.TestCase):
         policy = app_alerts.policies(self.cfg)[APP]
         self.assertEqual(sorted(policy.types), ["intake_down", "triage_stalled"])
         self.assertEqual(app_alerts.route_channels(self.cfg),
-                         {"route:ima/triage-team": ("team",)})
+                         {"route:contoso/triage-team": ("team",)})
 
     def test_un_bloc_fautif_rend_la_fiche_invalide_et_ne_declare_rien(self):
         _canon(self.root, "alerts:\n  types:\n    Bad: {}\n")
@@ -147,11 +147,11 @@ class _PgCase(PgTestCase):
             kwargs.setdefault("to", ALICE)
         kwargs.setdefault("text", "triage queue stalled for 2 h")
         return app_alerts.raise_alert(self.db, self.cfg, app=APP, type=kind,
-                                      key=key, actor="ima-agent", **kwargs)
+                                      key=key, actor="contoso-agent", **kwargs)
 
     def resolve(self, key="q1", kind="triage_stalled"):
         return app_alerts.resolve_alert(self.db, app=APP, type=kind, key=key,
-                                        actor="ima-agent")
+                                        actor="contoso-agent")
 
     def pass_(self, notifier=None):
         notifier = notifier or self.notifier
@@ -235,7 +235,7 @@ class DeliveryTest(_PgCase):
         self.raise_()
         self.pass_()
         self.assertEqual(self.sent(),
-                         [("app", "ima: triage stalled (q1)")])
+                         [("app", "contoso: triage stalled (q1)")])
         self.assertIn("triage queue stalled", self.sender.sent[0][1].body)
         # la même condition durable, deux passes de plus : rien ne repart
         self.raise_()
@@ -250,7 +250,7 @@ class DeliveryTest(_PgCase):
         self.now += 60
         self.pass_()
         self.pass_()
-        self.assertEqual(self.sent()[1:], [("app", "ima: resolved — triage stalled (q1)")])
+        self.assertEqual(self.sent()[1:], [("app", "contoso: resolved — triage stalled (q1)")])
         self.assertEqual(self.notifier.state["active"], {})
 
     def test_un_redemarrage_ne_renvoie_pas(self):
@@ -269,9 +269,9 @@ class DeliveryTest(_PgCase):
         self.now += 60
         self.pass_()
         self.assertEqual([title for _, title in self.sent()],
-                         ["ima: triage stalled (q1)",
-                          "ima: resolved — triage stalled (q1)",
-                          "ima: triage stalled (q1)"])
+                         ["contoso: triage stalled (q1)",
+                          "contoso: resolved — triage stalled (q1)",
+                          "contoso: triage stalled (q1)"])
         self.assertEqual(len(self.notifier.state["notified"]), 2)
 
     def test_nouvel_episode_dans_la_meme_seconde_avec_passe_intermediaire(self):
@@ -282,9 +282,9 @@ class DeliveryTest(_PgCase):
         self.raise_()
         self.pass_()
         self.assertEqual([title for _, title in self.sent()],
-                         ["ima: triage stalled (q1)",
-                          "ima: resolved — triage stalled (q1)",
-                          "ima: triage stalled (q1)"])
+                         ["contoso: triage stalled (q1)",
+                          "contoso: resolved — triage stalled (q1)",
+                          "contoso: triage stalled (q1)"])
 
     def test_plus_de_500_alertes_ouvertes_toutes_collectees(self):
         """B2 (cx2) : aucune page ne cache les alertes les plus récentes."""
@@ -297,7 +297,7 @@ class DeliveryTest(_PgCase):
         self.assertEqual(len(collected), 521)
         notifier = self.make_notifier(ncfg=self.notify_config(rate_per_minute=0))
         self.pass_(notifier)
-        self.assertIn("ima: intake down (last)",
+        self.assertIn("contoso: intake down (last)",
                       [title for _, title in self.sent()])
         self.db.execute("UPDATE app_alerts SET resolved_at = clock_timestamp()"
                         " WHERE key LIKE 'k%%'")
@@ -311,19 +311,19 @@ class DeliveryTest(_PgCase):
         self.raise_(key="u", kind="intake_down")
         self.pass_()
         urgent = {message.title: message.urgent for _, message in self.sender.sent}
-        self.assertEqual(urgent, {"ima: triage stalled (n)": False,
-                                  "ima: intake down (u)": True})
+        self.assertEqual(urgent, {"contoso: triage stalled (n)": False,
+                                  "contoso: intake down (u)": True})
 
     def test_route_d_equipe(self):
         self.raise_(route="triage-team")
         self.pass_()
-        self.assertEqual(self.sent(), [("team", "ima: triage stalled (q1)")])
+        self.assertEqual(self.sent(), [("team", "contoso: triage stalled (q1)")])
         [entry] = self.notifier.state["active"].values()
         self.assertEqual((entry["human"], entry["source"]),
-                         ("route:ima/triage-team", "route"))
+                         ("route:contoso/triage-team", "route"))
         self.resolve()
         self.pass_()
-        self.assertEqual(self.sent()[-1], ("team", "ima: resolved — triage stalled (q1)"))
+        self.assertEqual(self.sent()[-1], ("team", "contoso: resolved — triage stalled (q1)"))
 
     def test_route_app_sans_declaration_livre_et_resout(self):
         """B3 (mty-amh-docs-01) : `app`, `slack`, `desktop` n'ont pas besoin
@@ -332,13 +332,13 @@ class DeliveryTest(_PgCase):
         notifier = self.make_notifier(ncfg=notify.parse_config({}))
         self.raise_(route="triage-team")
         self.pass_(notifier)
-        self.assertEqual(self.sent(), [("app", "ima: triage stalled (q1)")])
+        self.assertEqual(self.sent(), [("app", "contoso: triage stalled (q1)")])
         [entry] = notifier.state["active"].values()
         self.assertEqual(entry["channels"]["app"]["ok"], True)
         self.resolve()
         self.now += 60
         self.pass_(notifier)
-        self.assertEqual(self.sent()[-1], ("app", "ima: resolved — triage stalled (q1)"))
+        self.assertEqual(self.sent()[-1], ("app", "contoso: resolved — triage stalled (q1)"))
 
     def test_route_sans_canal_sur_l_hote_attend(self):
         notifier = self.make_notifier(ncfg=notify.parse_config({
@@ -360,7 +360,7 @@ class DeliveryTest(_PgCase):
                         for name, message in self.sender.sent)
         self.assertEqual([name for name, _ in titles], ["app", "app", "team"])
         self.assertEqual(sum(1 for name, message in self.sender.sent
-                             if name == "app" and message.title.startswith("ima:")), 1)
+                             if name == "app" and message.title.startswith("contoso:")), 1)
         statuses = sorted(e["status"] for e in notifier.state["active"].values())
         self.assertEqual(statuses, ["envoi", "envoi", "resumee", "resumee"])
 
@@ -444,7 +444,7 @@ class CliTest(_PgCase):
     def test_lever_resoudre_lister(self):
         base = ("--app", APP, "--type", "triage_stalled", "--key", "q1")
         code, out, _ = self.run_cli("raise", *base, "--to", ALICE, "--text", "stalled")
-        self.assertEqual((code, out.strip()), (0, "ima/triage_stalled q1: raised"))
+        self.assertEqual((code, out.strip()), (0, "contoso/triage_stalled q1: raised"))
         code, out, _ = self.run_cli("raise", *base, "--to", ALICE, "--text", "stalled")
         self.assertIn("already open", out)
         code, out, _ = self.run_cli("list", "--json")

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""E3b (#7675): the native qualification witness, without IMA's code.
+"""E3b (#7675): the native qualification witness, without Contoso's code.
 
 Two qualifications, both deterministic and independent of a running host:
 
-* **Pressure (`own_cgroup`).** The thresholds IMA's private
+* **Pressure (`own_cgroup`).** The thresholds Contoso's private
   `document-container-pressure.py` applies (0.90 CPU, 0.85 memory, 0.25
   throttled periods) are replayed on a synthetic cgroup v2 tree. The native
-  measures and verdicts are compared with IMA's formulas. The CPU and
+  measures and verdicts are compared with Contoso's formulas. The CPU and
   throttled-period gates are *gaps*: no existing native key catches them, so
   the tranche adds `max_cgroup_cpu_used` and `max_cgroup_throttled_periods`
   (no default; absent means unwatched). Memory already has
   `max_cgroup_memory_used`. Unknown readings never become a breach, and the
   request/limit split changes no threshold.
-* **Admission.** IMA's `PriorityAdmission` gives a permanent document class
+* **Admission.** Contoso's `PriorityAdmission` gives a permanent document class
   priority over roles/background. The native `admission_lock.PriorityRLock`
   has no permanent class: awakened/control work goes first, FIFO within a
   class, with aging and a bounded control burst. The scenarios below label a
@@ -21,7 +21,7 @@ Two qualifications, both deterministic and independent of a running host:
   of `BOOST_BURST` grants. This lot adds no document class and no lock
   replacement.
 
-The IMA source is the frozen inventory SHA `23e0a944` (mapping #7664); the
+The Contoso source is the frozen inventory SHA `23e0a944` (mapping #7664); the
 thresholds are the chart values (cpu 0.90, memory 0.85, throttled 0.25,
 requests 500m/1Gi, limits 4/4Gi).
 """
@@ -37,10 +37,10 @@ from unittest import mock
 from ameesh import admission_lock, resources
 
 GIB = 1024 ** 3
-#: IMA chart values, pinned by the mapping (#7664) at 23e0a944.
-IMA_CPU = 0.90
-IMA_MEMORY = 0.85
-IMA_THROTTLED = 0.25
+#: Contoso chart values, pinned by the mapping (#7664) at 23e0a944.
+CONTOSO_CPU = 0.90
+CONTOSO_MEMORY = 0.85
+CONTOSO_THROTTLED = 0.25
 
 
 def write_cgroup(root: str, *, usage_usec: int = 0,
@@ -87,13 +87,13 @@ class PressureTest(unittest.TestCase):
         write_cgroup(self.root, **second)
         return meter.read(self.root, now=end)
 
-    def ima(self, cgroup: dict) -> dict:
-        """IMA's `ContainerPressure.sample/verdict` formulas on the reading."""
+    def contoso(self, cgroup: dict) -> dict:
+        """Contoso's `ContainerPressure.sample/verdict` formulas on the reading."""
         quota = cgroup.get("cpu_quota")
         cpu = cgroup.get("cpu_used")
         memory = cgroup.get("mem_used")
         return {
-            # IMA divides the usage rate by min(cpu_limit, quota/period); the
+            # Contoso divides the usage rate by min(cpu_limit, quota/period); the
             # downward-API limit is the cgroup quota here.
             "cpu": None if quota in (None, 0) or cpu is None else cpu / quota,
             "memory": memory,
@@ -107,7 +107,7 @@ class PressureTest(unittest.TestCase):
     def breach_keys(self, reading: dict, limits: dict) -> list[str]:
         return [b["key"] for b in resources.breaches(reading, limits)]
 
-    def test_cpu_used_is_the_ima_cpu_gate_and_needs_the_new_key(self):
+    def test_cpu_used_is_the_contoso_cpu_gate_and_needs_the_new_key(self):
         cgroup = self.sample(
             {"usage_usec": 0, "nr_periods": 100, "nr_throttled": 0,
              "current": 3 * GIB},
@@ -116,25 +116,25 @@ class PressureTest(unittest.TestCase):
         self.assertEqual(cgroup["cpu_used"], 3.7)
         self.assertEqual(cgroup["cpu_quota"], 4.0)
         self.assertEqual(cgroup["cpu_used_ratio"], 0.925)
-        self.assertEqual(self.ima(cgroup)["cpu"], cgroup["cpu_used_ratio"])
+        self.assertEqual(self.contoso(cgroup)["cpu"], cgroup["cpu_used_ratio"])
         reading = {"cgroup": cgroup}
 
-        # gap: IMA's CPU gate (0.90) is crossed, no existing native key sees it
-        old = self.limits(max_cgroup_throttled=IMA_THROTTLED,
+        # gap: Contoso's CPU gate (0.90) is crossed, no existing native key sees it
+        old = self.limits(max_cgroup_throttled=CONTOSO_THROTTLED,
                           max_cpu_pressure=20.0)
         keys = self.breach_keys(reading, old)
         self.assertNotIn("max_cgroup_cpu_used", keys)
         self.assertEqual([k for k in keys if k.startswith("max_cgroup")], [])
 
-        # the new declarative key carries the same verdict as IMA
+        # the new declarative key carries the same verdict as Contoso
         new = self.limits(max_cgroup_cpu_used="90%")
         keys = self.breach_keys(reading, new)
         self.assertIn("max_cgroup_cpu_used", keys)
-        self.assertEqual(new["max_cgroup_cpu_used"], IMA_CPU)
+        self.assertEqual(new["max_cgroup_cpu_used"], CONTOSO_CPU)
         self.assertEqual(
             next(b for b in resources.breaches(reading, new)
                  if b["key"] == "max_cgroup_cpu_used")["value"],
-            self.ima(cgroup)["cpu"])
+            self.contoso(cgroup)["cpu"])
 
         # at or under the threshold there is no breach; above it is critical
         # halfway to 1.0, like the other cgroup ceilings.
@@ -142,11 +142,11 @@ class PressureTest(unittest.TestCase):
         self.assertNotIn("max_cgroup_cpu_used", self.breach_keys(reading, under))
         self.assertEqual(self.limits()["max_cgroup_cpu_used"], None)
 
-    def test_memory_matches_ima_and_keeps_its_default(self):
+    def test_memory_matches_contoso_and_keeps_its_default(self):
         cgroup = self.sample(
             {"current": 2 * GIB}, {"current": 4 * GIB * 85 // 100})
-        self.assertEqual(cgroup["mem_used"], IMA_MEMORY)
-        self.assertEqual(self.ima(cgroup)["memory"], IMA_MEMORY)
+        self.assertEqual(cgroup["mem_used"], CONTOSO_MEMORY)
+        self.assertEqual(self.contoso(cgroup)["memory"], CONTOSO_MEMORY)
         at_threshold = self.limits(max_cgroup_memory_used="85%")
         self.assertNotIn("max_cgroup_memory_used",
                          self.breach_keys({"cgroup": cgroup}, at_threshold))
@@ -156,7 +156,7 @@ class PressureTest(unittest.TestCase):
                       self.breach_keys({"cgroup": cgroup}, over))
 
     def test_throttled_periods_and_wall_time_are_distinct_and_both_kept(self):
-        # 30 % of periods throttled, but only 10 % of wall time: IMA's gate
+        # 30 % of periods throttled, but only 10 % of wall time: Contoso's gate
         # (periods) is crossed while the existing wall-time key is not.
         cgroup = self.sample(
             {"usage_usec": 1_000_000, "nr_periods": 100, "nr_throttled": 5,
@@ -165,7 +165,7 @@ class PressureTest(unittest.TestCase):
              "throttled_usec": 200_000})
         self.assertEqual(cgroup["throttled_periods"], 0.3)
         self.assertEqual(cgroup["throttled"], 0.1)
-        self.assertEqual(self.ima(cgroup)["throttled"], 0.3)
+        self.assertEqual(self.contoso(cgroup)["throttled"], 0.3)
         reading = {"cgroup": cgroup}
 
         old = self.limits(max_cgroup_throttled="50%")
@@ -178,7 +178,7 @@ class PressureTest(unittest.TestCase):
         keys = self.breach_keys(reading, new)
         self.assertIn("max_cgroup_throttled_periods", keys)
         self.assertNotIn("max_cgroup_throttled", keys)
-        self.assertEqual(new["max_cgroup_throttled_periods"], IMA_THROTTLED)
+        self.assertEqual(new["max_cgroup_throttled_periods"], CONTOSO_THROTTLED)
         self.assertEqual(new["max_cgroup_throttled"], 0.5)
 
     def test_unknown_readings_are_never_a_breach_and_requests_are_not_limits(self):
@@ -208,7 +208,7 @@ class PressureTest(unittest.TestCase):
         self.assertIn("scope_fallback", verdict)
         self.assertFalse(verdict["blocked"])
 
-        # requests are visible in IMA's reading but are not thresholds: the
+        # requests are visible in Contoso's reading but are not thresholds: the
         # native policy only names limits, and a request-only change moves no
         # verdict. `thresholds` has no request key.
         self.assertNotIn("cpu_request", self.limits())

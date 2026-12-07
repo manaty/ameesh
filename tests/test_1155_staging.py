@@ -150,11 +150,21 @@ if [ -n "$code" ]; then
   [ "$code" = 3 ] && printf '{"verdict": "non-concluant", "erreur": "base injoignable"}\n'
   exit "$code"
 fi
-hote=""; precedent=""
+hote=""; sha=""; precedent=""
 for arg in "$@"; do
   [ "$precedent" = --hote ] && hote=$arg
+  [ "$precedent" = --sha ] && sha=$arg
   precedent=$arg
 done
+# #9946 : sonde sans objet (hote en drainage ou sans persona menee). Le vrai
+# sante-courrier.py sort son rapport JSON et le code 4 ; le banc le reproduit.
+if grep -qx "sans-objet=$hote" "$state/scenario" 2>/dev/null; then
+  grep -vx "sans-objet=$hote" "$state/scenario" > "$state/scenario.tmp" || true
+  mv "$state/scenario.tmp" "$state/scenario"
+  printf '{"hote": "%s", "verdict": "sans-objet", "personas": 0, "sha": "%s", "souffrance": [], "sans_executeur": [], "sans_executeur_vidange": [], "sans_objet": {"motif": "hote-en-drainage", "raison": "hote %s en drainage, prises fermees : aucune remise possible avant le retour et non reportee"}, "sonde": null, "pourquoi": "hote %s en drainage, prises fermees"}\n' "$hote" "$sha" "$hote" "$hote"
+  echo "courrier $hote : sonde sans objet, non reportee" >&2
+  exit 4
+fi
 if grep -qx "ko=sante:$hote" "$state/scenario" 2>/dev/null; then
   grep -vx "ko=sante:$hote" "$state/scenario" > "$state/scenario.tmp" || true
   mv "$state/scenario.tmp" "$state/scenario"
@@ -2211,6 +2221,33 @@ class StagingTest(unittest.TestCase):
                 self.assertTrue(any(l.startswith('venv-python - ') for l in self.calls()),
                                 'notification attendue')
                 self.assertIn('actif.py', ' '.join(self.calls()))
+
+    def test_9946_sonde_sans_objet_non_reportee_et_sequence_poursuivie(self):
+        """#9946 : hote en drainage, aucune remise possible = etat attendu :
+        trace `sans-objet`, aucun retour ni notification de sante, la sequence
+        continue et la fin dit « non reportee » (pas « staging suivant »)."""
+        (self.state / 'scenario').write_text('sans-objet=ameesh-agents-1\n')
+        p = self.run_staging()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([a for a in self.actions() if a[1] == 'retour'])
+        trace = [t for t in self.traces() if t['etape'] == 'sante']
+        self.assertEqual(trace[0]['hote'], 'ameesh-agents-1')
+        self.assertEqual(trace[0]['verdict'], 'sans-objet')
+        self.assertEqual(trace[0]['rapport']['sans_objet']['motif'],
+                         'hote-en-drainage')
+        self.assertIn('prises fermees',
+                      trace[0]['rapport']['sans_objet']['raison'])
+        self.assertIn(('ameesh-agents-2', 'installer'), self.actions())
+        self.assertIn(('sequence', 'ok'), [(t['etape'], t['verdict'])
+                                           for t in self.traces()])
+        self.assertIn('sonde sans objet', p.stderr)
+        self.assertIn('non reportee', p.stderr)
+        self.assertNotIn('reportee au staging suivant', p.stderr)
+        self.assertNotIn('non concluante', p.stderr)
+        # Aucune notification de sante pour cet hote : le motif part une fois
+        # dans l'attestation et le courrier « staging actif ».
+        self.assertFalse([l for l in self.calls()
+                          if l.startswith('venv-python - ')])
 
     def test_4126_attente_cible_transmise_a_la_sonde(self):
         """#4126 : ATTENTE_CIBLE (BASCULE_ENV, 300 s par defaut) borne

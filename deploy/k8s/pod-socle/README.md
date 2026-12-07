@@ -158,7 +158,7 @@ n'est pas le chart d'exploitation.
   [`docs/ops/deplacement-hote-pod.md`](../../../docs/ops/deplacement-hote-pod.md) ;
 - **P6** : chart de référence complet (`../pod-shared/` : NetworkPolicy,
   quota, PDB, `snapshot.py`, digest d'image, `preStop` et grâce, labels) et
-  runbook de qualification/passation TPK-IMA
+  runbook de qualification/passation Contoso
   [`docs/ops/qualification-hote-pod.md`](../../../docs/ops/qualification-hote-pod.md).
 
 Le témoin `kind` de la tranche P1 (identité, montage, permissions) est dans

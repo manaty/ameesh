@@ -144,7 +144,7 @@ class VerificationTest(AccordBase):
         self.assertRefused(self.verify(receipt, operation=None), receipts.UNBOUND)
 
     def test_canon_sans_politique_rien_ne_change(self):
-        """TPK : aucun `accord_operations` → la clé fichier ne vaut jamais."""
+        """Contoso : aucun `accord_operations` → la clé fichier ne vaut jamais."""
         receipt, _ = self.receipt_with_go()
         self.assertEqual(self.sync(None)["errors"], [])
         self.assertRefused(self.verify(receipt), receipts.ACCORD_OPERATION)

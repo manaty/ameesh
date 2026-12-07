@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Qualification du pont d'approbation sur les vrais enregistrements IMA #704.
+"""Qualification du pont d'approbation sur les vrais enregistrements Contoso #704.
 
 Ce test ne tourne que sur bureau-goal, apres le geste #4005 (jeton GitHub
 existant consigne au lot, nom et portees seulement). Il est **saute** sans la
@@ -8,17 +8,17 @@ dependent pas de #4005, la qualification reelle si.
 
 Capturer la fixture depuis bureau-goal (lecture seule, jamais dans Git) ::
 
-    gh api repos/thepackengers/issue-manager-agent/issues/704 > /tmp/ima-704-issue.json
-    gh api 'repos/thepackengers/issue-manager-agent/issues/704/comments?per_page=100' \
-        > /tmp/ima-704-comments.json
+    gh api repos/contoso/contoso-agent/issues/704 > /tmp/contoso-704-issue.json
+    gh api 'repos/contoso/contoso-agent/issues/704/comments?per_page=100' \
+        > /tmp/contoso-704-comments.json
     python3 - <<'PY'
     import json
-    issue = json.load(open('/tmp/ima-704-issue.json'))
-    comments = json.load(open('/tmp/ima-704-comments.json'))
+    issue = json.load(open('/tmp/contoso-704-issue.json'))
+    comments = json.load(open('/tmp/contoso-704-comments.json'))
     json.dump({'issue': issue, 'comments': comments},
-              open('/tmp/ima-704-fixture.json', 'w'))
+              open('/tmp/contoso-704-fixture.json', 'w'))
     PY
-    AMEESH_APPROVALS_704_FIXTURE=/tmp/ima-704-fixture.json \
+    AMEESH_APPROVALS_704_FIXTURE=/tmp/contoso-704-fixture.json \
         python3 -m unittest tests.test_process_approvals_704 -v
 
 Le fichier de fixture contient les commentaires reels : il reste dans le
@@ -37,12 +37,12 @@ UTC = dt.timezone.utc
 #: Horloge fixe : la qualification lit des enregistrements datés, elle ne
 #: dépend pas du jour où la fixture a été capturée.
 QUALIFICATION_NOW = dt.datetime(2026, 10, 27, 12, 0, 0, tzinfo=UTC)
-REPO = "thepackengers/issue-manager-agent"
+REPO = "contoso/contoso-agent"
 ISSUE = 704
 FULL_A = "d918149d9d301f0ba7a2aff80e196e8e3b1e30ac"
 FULL_B = "6c771e2e16bc04e8ce3b04a55df67ad4aca77cb8"
-PATH_A = "knowledge/architecture/ima-ameesh-work-contract.md"
-PATH_B = "knowledge/architecture/ima-ameesh-process-contract.md"
+PATH_A = "knowledge/architecture/contoso-ameesh-work-contract.md"
+PATH_B = "knowledge/architecture/contoso-ameesh-process-contract.md"
 APPROVAL_A = 6206271894
 APPROVAL_B = 6206927953
 
@@ -60,7 +60,7 @@ class Real704Qualification(unittest.TestCase):
         self.issue = fixture.get("issue") or {}
         self.comments = fixture["comments"]
         self.source = pa.Source(
-            repo=REPO, issue=ISSUE, approvers=("smichea",), authority="ima",
+            repo=REPO, issue=ISSUE, approvers=("smichea",), authority="contoso",
             token_file=os.environ.get("AMEESH_APPROVALS_704_TOKEN_FILE",
                                       "/nonexistent/read-only-qualification"),
             projection="/nonexistent/read-only-projection.json")

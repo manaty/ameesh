@@ -8,7 +8,7 @@ generated: { by: "mty-amh-impl-01/deepseek", at: "2026-11-17T03:05:00Z" }
 stale_after: 2027-02-17
 sources:
   - { resource: "https://github.com/manaty/ameesh/issues/5829", title: "issue miroir du lot #7638 (ameesh)" }
-  - { resource: "#7627", title: "spec validée par l'owner le 17/11/2026, §5 (répartition IMA / ameesh)" }
+  - { resource: "#7627", title: "spec validée par l'owner le 17/11/2026, §5 (répartition Contoso / ameesh)" }
   - { resource: "base du mesh (AMEESH_DSN), tables turn_costs, ameesh_events, agent_mailbox, work_items, 2026-11-10 02:25Z → 2026-11-17 02:25Z", title: "population, courrier, gestes, étiquettes et échantillon" }
   - { resource: "7638-annexe-echantillon.md", title: "annexe reproductible : requête de tirage, 60 identifiants, classes, coûts et facteurs" }
   - { resource: "../../../src/ameesh/pilot_gesture.py", title: "journal et porte des gestes pilote (`pilot.gesture`)" }
@@ -23,7 +23,7 @@ sources:
 
 ## 1. Question et périmètre
 
-La spec owner du 17/11/2026 (#7627) retient que la répartition IMA / ameesh ne
+La spec owner du 17/11/2026 (#7627) retient que la répartition Contoso / ameesh ne
 doit pas laisser au jugement d'un agent ce que le code peut faire. Le lot
 #7638 demande une étude chiffrée, sans changement de comportement :
 
@@ -37,7 +37,7 @@ doit pas laisser au jugement d'un agent ce que le code peut faire. Le lot
 
 Périmètre : les trois agents `claude-opus-5-5` qui portent la gouvernance du
 mesh Manaty. Hors périmètre : le canon lui-même, les fiches d'agent, la
-répartition IMA / ameesh (§5 de la spec), et toute modification de code ou de
+répartition Contoso / ameesh (§5 de la spec), et toute modification de code ou de
 réglage. Les coûts Claude sont ceux du grand livre (`turn_costs.usd`), estimés
 pour des sièges en forfait : le gain est d'abord un gain de **quota** et de
 latence, pas une facture payée au token.

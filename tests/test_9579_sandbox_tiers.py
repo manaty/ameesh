@@ -39,17 +39,17 @@ from tests import test_sandbox_canon as fixture
 
 class SandboxTiersCanonTest(fixture.SandboxCase):
     def test_cards_parse_and_validate_restriction(self):
-        self.write('agents/tpk-reviewer.md', fixture.agent_card().replace(
+        self.write('agents/contoso-reviewer.md', fixture.agent_card().replace(
             '  limits:\n', '  relay_tiers: [plan, deepseek, api]\n  limits:\n'))
-        self.write('hotes/tpk-stg-reviewers.md', fixture.host_card().replace(
+        self.write('hotes/contoso-stg-reviewers.md', fixture.host_card().replace(
             '    job:\n', '    relay_tiers: [plan, api]\n    job:\n'))
         loaded, findings = self.load()
         self.assertNoError(findings)
-        self.assertEqual(sandbox_tiers(loaded.agent('tpk-reviewer').sandbox,
-                         loaded.host('tpk-stg-reviewers').policy.sandbox), ('plan', 'api'))
+        self.assertEqual(sandbox_tiers(loaded.agent('contoso-reviewer').sandbox,
+                         loaded.host('contoso-stg-reviewers').policy.sandbox), ('plan', 'api'))
 
     def test_invalid_card_is_canon_error(self):
-        self.write('agents/tpk-reviewer.md', fixture.agent_card().replace(
+        self.write('agents/contoso-reviewer.md', fixture.agent_card().replace(
             '  limits:\n', '  relay_tiers: [plan, plan]\n  limits:\n'))
         _, findings = self.load()
         self.assertError(findings, 'agent-sandbox-invalid')

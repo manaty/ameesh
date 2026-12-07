@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#6043 (manaty/ameesh#4642) : l'API d'un exécutant externe (adaptateur IMA).
+"""#6043 (manaty/ameesh#4642) : l'API d'un exécutant externe (adaptateur Contoso).
 
 Écart 1 : `work plan --project P --executor X` rend prêts pour X ses lots
 réservés, sans que L165 les prenne. Écart 2 (volet sortie) : `work add --json`
@@ -50,15 +50,15 @@ class ExecutantExterneApiTest(_Base):
 
     def test_cli_add_json_rend_le_lot_cree(self):
         self.external_agent()
-        proc = self.mesh("work", "add", "--title", "geste ima", "--app", "agence-x",
+        proc = self.mesh("work", "add", "--title", "geste contoso", "--app", "agence-x",
                          "--new-project", "--external-executor", "bureau",
                          "--actor", "human:proprio", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
         self.assertEqual(out["schema"], "ameesh.work.add/1")
-        self.assertEqual(out["lot"]["title"], "geste ima")
+        self.assertEqual(out["lot"]["title"], "geste contoso")
         self.assertEqual(out["lot"]["external_executor"], "bureau")
-        self.assertEqual(work.get(self.db, out["lot"]["id"])["title"], "geste ima")
+        self.assertEqual(work.get(self.db, out["lot"]["id"])["title"], "geste contoso")
         # le texte habituel reste lisible, sur stderr
         self.assertIn("#%d created" % out["lot"]["id"], proc.stderr)
 

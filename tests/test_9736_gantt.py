@@ -102,10 +102,10 @@ class DelegationCanonTest(unittest.TestCase):
             def resolve_human(self, name):
                 return name if name in {"human:jo", "human:cto"} else None
             def agent(self, name):
-                return SimpleNamespace(title="ima") if name == "ima" else None
+                return SimpleNamespace(title="contoso") if name == "contoso" else None
         data = {"id": "a", "title": "A", "outcome": "done", "acceptance_criterion": "done",
                 "beneficiaries": ["team"], "responsible": "human:jo",
-                "delegates": {"links": ["human:cto", "agent:ima"], "dates": ["human:cto"]}}
+                "delegates": {"links": ["human:cto", "agent:contoso"], "dates": ["human:cto"]}}
         result = roadmap_projects._definition(Canon(), SimpleNamespace(data=data), Counter({"a": 1}))
         self.assertEqual(result["delegates"], data["delegates"])
         data["delegates"] = {"links": ["agent:unknown"]}

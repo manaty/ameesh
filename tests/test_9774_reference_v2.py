@@ -102,7 +102,7 @@ class BuildV2Test(unittest.TestCase):
         self.assertEqual(found["delay"]["level"], "project,type")
         self.assertEqual(found["delay"]["samples"], 12)
         # projet inconnu de la table : la table par type
-        found = estimates.lookup_v2(b, project="tpk", type="fix")
+        found = estimates.lookup_v2(b, project="contoso", type="fix")
         self.assertEqual((found["effort"]["level"], found["effort"]["group"]),
                          ("type", {"type": "fix"}))
         self.assertIsNone(estimates.lookup_v2(b, type="docs"))

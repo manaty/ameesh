@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""TPK #2167 / lot #4874 (B2) — `ameesh turn observe` and the quiescent allowlist.
+"""Contoso #2167 / lot #4874 (B2) — `ameesh turn observe` and the quiescent allowlist.
 
 The states themselves are covered at the shared builder (`TurnObservationTest`
 in `test_l84_serve.py`, lot #4831). These tests hold what B2 adds: the command

@@ -34,6 +34,13 @@ le signal que si l'ACTIVATION est prouvee, hote par hote :
   (`non_concluants`). Seul un negatif (tour en echec, courrier non remis, ko)
   la retient ; sans AUCUNE remise reelle, rien n'est prouve (comme
   `--sans-sonde`) ;
+* #9946 : une trace `sans-objet` (hote en drainage, prises fermees, ou sans
+  persona menee) porte un etat attendu, pas un non-concluant a repeter. Elle
+  est verifiee comme les autres (hote, commit, rapport structure `sans_objet`
+  avec sa raison), l'hote reste exige avec installer/redemarrer/controler
+  verts, et l'attestation la range dans `sans_objet`, jamais dans
+  `non_concluants` ni dans un report « staging suivant » ; elle ne prouve
+  aucune remise, donc au moins une vraie sonde reste exigee ;
 * un hote en mode `serveur` sans executant (0 persona locale, comme
   manaty-mesh-1) ne peut pas etre prouve par une remise locale : sa preuve est
   une sonde CROISEE remise a une persona d'un autre hote canonique, dont la
@@ -114,6 +121,9 @@ ETAPES_REQUISES = ("installer", "redemarrer", "controler", "sante")
 #: #4126 : verdicts de sante qui ne concluent pas (ni preuve ni negatif)
 NON_CONCLUANT = "non-concluant"
 VERDICTS_NON_CONCLUANTS = ("sans-sonde", NON_CONCLUANT)
+#: #9946 : verdict d'une sonde sans objet (hote en drainage ou sans persona
+#: menee) : etat attendu, ni preuve de remise ni report au staging suivant.
+SANS_OBJET = "sans-objet"
 #: report d'une sonde non concluante, dans l'attestation et le courrier
 REPORT_NON_CONCLUANT = "staging suivant"
 #: #4616 : mention de l'attestation d'une sequence lancee avec --sans-retour
@@ -265,6 +275,43 @@ def mention_non_concluante(hote: str, evenement: dict, sha: str) -> str | None:
     return "sonde non concluante : %s" % ((raison.strip() or "raison non dite")[:300])
 
 
+def mention_sans_objet(hote: str, evenement: dict, sha: str) -> str | None:
+    """« sonde sans objet : <raison> » pour un etat attendu, None sinon (#9946).
+
+    Seule la trace `sans-objet` de staging.sh declenche cette lecture : elle
+    porte obligatoirement le rapport JSON de `sante-courrier.py`, qui nomme le
+    motif (`hote-en-drainage` ou `sans-persona-menee`) et sa raison. Un
+    rapport absent, d'un autre hote ou d'un autre commit est une preuve
+    etrangere : il ne devient jamais une simple mention.
+    """
+    if evenement.get("verdict") != SANS_OBJET:
+        return None
+    rapport = evenement.get("rapport")
+    if not isinstance(rapport, dict):
+        try:
+            rapport = json.loads(evenement.get("detail") or "")
+        except (TypeError, ValueError):
+            rapport = None
+    if not isinstance(rapport, dict):
+        raise PreuveManquante(
+            "%s : sonde sans objet sans rapport structure" % hote)
+    if rapport.get("hote") != hote:
+        raise PreuveManquante("%s : rapport de sonde d'un autre hote (%r)"
+                              % (hote, rapport.get("hote")))
+    if not prefixe_du_commit(sha, str(rapport.get("sha") or "")):
+        raise PreuveManquante("%s : rapport de sonde d'un autre commit" % hote)
+    if rapport.get("verdict") != SANS_OBJET:
+        raise PreuveManquante(
+            "%s : trace sans objet, rapport %s" % (hote, rapport.get("verdict")))
+    motif = rapport.get("sans_objet")
+    if not isinstance(motif, dict):
+        raise PreuveManquante("%s : sonde sans objet sans motif" % hote)
+    raison = str(motif.get("raison") or "").strip()
+    if not raison:
+        raise PreuveManquante("%s : sonde sans objet sans raison" % hote)
+    return "sonde sans objet : %s" % raison[:300]
+
+
 def horodatage(ts: object) -> float | None:
     """Instant ISO UTC du journal en epoch, ou None s'il est illisible."""
     if not isinstance(ts, str):
@@ -391,12 +438,24 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
             if evenement.get("etape") in ETAPES_REQUISES:
                 etapes[evenement["etape"]] = evenement.get("verdict")
         manquantes = [etape for etape in ETAPES_REQUISES if etapes.get(etape) != "ok"
-                      and not (etape == "sante" and etapes.get(etape) == NON_CONCLUANT)]
+                      and not (etape == "sante" and etapes.get(etape) in (
+                          NON_CONCLUANT, SANS_OBJET))]
         if manquantes:
             raise PreuveManquante("%s : preuve(s) manquante(s) ou en echec : %s"
                                   % (hote, ", ".join(manquantes)))
         sante = next(e for e in reversed(apres) if e.get("etape") == "sante")
         detail = sante.get("detail")
+        sans_objet = mention_sans_objet(hote, sante, sha)
+        if sans_objet is not None:
+            # #9946 : etat attendu (drainage, aucune persona menee) : l'hote
+            # reste atteste par installer/redemarrer/controler, la sonde n'a
+            # pas d'objet et n'est pas reportee au staging suivant.
+            resultat[hote] = {"actif": actif,
+                              "etapes": {e: etapes[e] for e in ETAPES_REQUISES},
+                              "sante": detail, "sonde": None,
+                              "sans_objet": sans_objet,
+                              "redemarrage_ts": None}
+            continue
         mention = mention_non_concluante(hote, sante, sha)
         if mention is not None:
             # #4126 : ni preuve ni negatif ; l'hote est atteste avec la
@@ -420,12 +479,16 @@ def preuves(evenements: list[dict], sha: str, actifs: dict[str, str],
                           "sante": detail, "sonde": sonde,
                           "redemarrage_ts": redemarrage_ts}
     # #4126 : une mention ne remplace la preuve que pour un hote ; sans aucune
-    # remise reelle, rien ne prouve la chaine (comme --sans-sonde).
+    # remise reelle, rien ne prouve la chaine (comme --sans-sonde). #9946 : un
+    # `sans-objet` est un etat attendu, mais ne prouve pas davantage une remise.
     if all(p.get("sonde") is None for p in resultat.values()):
+        raisons = []
+        for h, p in sorted(resultat.items()):
+            raisons.append("%s : %s" % (
+                h, p.get("non_concluant") or p.get("sans_objet") or "sans sonde"))
         raise PreuveManquante(
             "aucune sonde concluante (%s) : activation non prouvee"
-            % "; ".join("%s : %s" % (h, p["non_concluant"])
-                        for h, p in sorted(resultat.items())))
+            % "; ".join(raisons))
     return resultat, reportes
 
 
@@ -639,6 +702,9 @@ def attestation_partagee(attestation: dict) -> dict:
     partage ne porte que ce que `release_cutoff` et `staging_pending` relisent
     d'un autre hote : commit, date, hotes actifs, reportes, lots. Le detail de
     sante (rapport de sonde, journal) et les marques d'emission restent locaux.
+    #9946 : la mention compacte `sans_objet` (motif explique) est partagee avec
+    l'hote, et la carte de premier niveau la reprend pour que la lecture d'un
+    autre hote distingue un etat attendu d'un non-concluant a reprendre.
     """
     hotes = {}
     for hote, preuve in (attestation.get("hotes") or {}).items():
@@ -649,6 +715,8 @@ def attestation_partagee(attestation: dict) -> dict:
             compacte["etapes"] = preuve["etapes"]
         if preuve.get("non_concluant"):
             compacte["non_concluant"] = preuve["non_concluant"]
+        if preuve.get("sans_objet"):
+            compacte["sans_objet"] = preuve["sans_objet"]
         hotes[hote] = compacte
     partage = {
         "schema": attestation.get("schema"),
@@ -659,6 +727,7 @@ def attestation_partagee(attestation: dict) -> dict:
         "hotes": hotes,
         "reportes": attestation.get("reportes") or {},
         "non_concluants": attestation.get("non_concluants") or {},
+        "sans_objet": attestation.get("sans_objet") or {},
         "lots": attestation.get("lots") or [],
         #: #9623 : la preuve par lot se lit avec son exclusion.  Un lot absent
         #: de `lots` n'est pas actif (copie root ancienne) ; `lots_demandes`
@@ -752,6 +821,9 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
         if preuve.get("non_concluant"):
             detail = " — %s ; reportee au %s" % (
                 preuve["non_concluant"], preuve.get("report") or REPORT_NON_CONCLUANT)
+        elif preuve.get("sans_objet"):
+            # #9946 : etat attendu, rien a reprendre au staging suivant.
+            detail = " — %s ; sans objet, non reportee" % preuve["sans_objet"]
         lignes.append("- %s : actif %s (%s)%s"
                       % (hote, preuve["actif"][:9],
                          ", ".join("%s %s" % (e, (preuve.get("etapes") or {}).get(e, "ok"))
@@ -944,6 +1016,10 @@ def main(argv: list[str] | None = None) -> int:
         #: #4126 : hotes attestes sans preuve de remise, sonde a reprendre
         "non_concluants": {h: p["non_concluant"] for h, p in sorted(preuve.items())
                            if p.get("non_concluant")},
+        #: #9946 : hotes sans sonde pour un motif attendu (drainage, aucune
+        #: persona menee) : consigne une fois, jamais reporte au staging suivant.
+        "sans_objet": {h: p["sans_objet"] for h, p in sorted(preuve.items())
+                       if p.get("sans_objet")},
         "lots": lots_actifs,
         #: #9623 : la demande et l'exclusion restent lisibles separement ; un
         #: consommateur qui exige une preuve par lot ne voit que `lots`.

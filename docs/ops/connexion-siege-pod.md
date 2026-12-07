@@ -130,6 +130,6 @@ le runner, ni un `attach`, ni un autre runner ne prennent un bail.
   borné à `get pods` + `create pods/exec`, `SubjectAccessReview` autorisé sur
   ce seul pod et refusé sur le pod partagé et celui d'un pair) ; sans cluster
   il rend `77` (non-concluant, jamais vert).
-- L'effet réel sur le cluster TPK, le stockage et la connexion des sièges sont
-  qualifiés par **Q-TPK**, hors série (`docs/ops/qualification-hote-pod.md`).
+- L'effet réel sur le cluster Contoso, le stockage et la connexion des sièges sont
+  qualifiés par **Q-Contoso**, hors série (`docs/ops/qualification-hote-pod.md`).
 - L'admin du cluster peut monter le PVC : limite D4 assumée par l'owner.

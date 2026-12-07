@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8339 : `ameesh migrate --dry-run --json`, un objet stable, pas du texte.
 
-IMA#1803 retire ses appels privés à `cli.cmd_migrate`, `migrations.check` et
+Contoso#1803 retire ses appels privés à `cli.cmd_migrate`, `migrations.check` et
 `migrations.non_additive` : le dry-run doit rendre les migrations en attente
 (version, libellé, empreinte, raisons non additives), les migrations
 appliquées puis modifiées (les deux empreintes) et les versions inconnues,

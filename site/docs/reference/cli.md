@@ -81,12 +81,12 @@ refused. An argument body containing the confirmation of an ameesh command
 standard error: it probably came from command substitution.
 
 **Caller attribution (#6005).** A caller that starts role turns outside any
-ameesh lot (an IMA run, for instance) can attach a small attribution to the
+ameesh lot (an Contoso run, for instance) can attach a small attribution to the
 message that opens the turn:
 
 ```sh
 agent-mail send builder - --attribution \
-  '{"source":"ima","environment":"staging","run_type":"builder","run_id":"r-42","repo":"thepackengers/issue-manager-agent","issue_number":1679,"run_kind":"fix"}' <<'EOF'
+  '{"source":"contoso","environment":"staging","run_type":"builder","run_id":"r-42","repo":"contoso/contoso-agent","issue_number":1679,"run_kind":"fix"}' <<'EOF'
 Build the fix for the reported issue.
 EOF
 ```
@@ -1226,12 +1226,12 @@ unreachable. Nothing is written.
 ## Approval bridge: `ameesh process-approvals`
 
 ```
-ameesh process-approvals refresh [--config F] [--dry-run] [--json]  # read the IMA issue, write the local projection
+ameesh process-approvals refresh [--config F] [--dry-run] [--json]  # read the Contoso issue, write the local projection
 ameesh process-approvals check [--config F] [--json]                # freshness, counts, digests
 ameesh process-approvals show --repo R --revision SHA --path P [--source github] [--config F] [--json]
 ```
 
-The IMA/GitHub approval bridge (#4006) reads the IMA approval issue (#704)
+The Contoso/GitHub approval bridge (#4006) reads the Contoso approval issue (#704)
 with the bureau's GitHub token and writes a read-only local projection that
 the Process workflow gate consumes. A projection that is missing, stale,
 unreadable, writable by the group or others, or of an unknown schema is
@@ -1258,7 +1258,7 @@ ameesh process-observations show [--config F] [--id ID] [--lot N] [--app A] \
 ameesh process-observations revoke --id ID --reason R [--actor A] [--config F] [--json]
 ```
 
-The IMA observations journal (#4425) is the native path for deployments, QA
+The Contoso observations journal (#4425) is the native path for deployments, QA
 results and human acceptances. The bureau (`bureau-goal`) is the only
 collector: it appends to a JSONL journal (0600, directory 0700), whose entries
 are chained by JCS+SHA-256 digests, and derives the read-only
@@ -1271,7 +1271,7 @@ superseded, expired or future record is never collected.
 
 `refresh` collects the native staging attestations
 (`ameesh-staging-actif/1`, release cut-off reports) and the human acceptances
-of the #4006 approval projection; the QA envelope waits for the external IMA
+of the #4006 approval projection; the QA envelope waits for the external Contoso
 #796 contract and a configured `qa` key is refused, no envelope being
 invented. `deployed` never expires by age: the next deployment of the same
 environment supersedes it; QA `pass`/`fail` expire after 7 days; acceptances

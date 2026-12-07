@@ -17,7 +17,7 @@ from .fake_github import FakeGh
 from .support import PgTestCase
 
 PUBLIC = "acme/web"
-REF = "canon@%s:workflows/tpk.json" % ("a" * 40)
+REF = "canon@%s:workflows/contoso.json" % ("a" * 40)
 VERSION = 1
 
 STAGES = (
@@ -55,7 +55,7 @@ def document(**changes):
         "stages": [{"status": status, "core": core} for status, core in STAGES],
         "transitions": [{"from": source, "to": target, "guard": guard}
                         for source, target, guard in TRANSITIONS],
-        "projection": {"project": "TPK", "status_field": "Stage",
+        "projection": {"project": "Contoso", "status_field": "Stage",
                        "product_field": "Product",
                        "issue_open": ["intake", "build", "qa", "merged"],
                        "issue_completed": ["promoted"],

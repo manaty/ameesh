@@ -128,6 +128,8 @@ class PersistenceTest(unittest.TestCase):
     def test_notification_is_sent_only_for_a_new_record(self):
         removal = paquet_auto.Removal(1, tests=['tests.test_bug'], attributed=True)
         with mock.patch.object(paquet_auto, 'remember_unit_red', side_effect=[True, False]) as remember, \
+                mock.patch.object(paquet_auto, 'return_unit_red_to_build',
+                                  return_value=(True, '')) as move, \
                 mock.patch.object(paquet_auto, 'lot_author', return_value='author'), \
                 mock.patch.object(paquet_auto, 'send_mail') as mail:
             for packet in ('h-28', 'h-29'):
@@ -135,11 +137,67 @@ class PersistenceTest(unittest.TestCase):
                     sender='pilot', sources={1:X}, target='main', base=X, log=lambda _: None), [])
         self.assertEqual(remember.call_count, 2)
         self.assertEqual(remember.call_args.kwargs["base"], X)
+        # #9944 : le retour en build est tenté même quand la note existait
+        # déjà (le lot a pu être revalidé depuis).
+        self.assertEqual(move.call_count, 2)
+        self.assertEqual(move.call_args.kwargs['tests'], ['tests.test_bug'])
+        self.assertEqual(move.call_args.kwargs['source'], X)
         mail.assert_called_once()
         self.assertIn('tests.test_bug', mail.call_args.args[2])
         # #5989 : le courrier lit la borne à sa source, jamais « une heure ».
         self.assertIn(paquet_auto.unit_red_bound_label(), mail.call_args.args[2])
         self.assertNotIn('une heure', mail.call_args.args[2])
+        # #9944 : le courrier dit que le lot est repassé en build.
+        self.assertIn("Ton lot est en build", mail.call_args.args[2])
+
+    def test_removal_notice_says_when_the_automatic_return_failed(self):
+        removal = paquet_auto.Removal(1, tests=['tests.test_bug'], attributed=True)
+        with mock.patch.object(paquet_auto, 'remember_unit_red', return_value=True), \
+                mock.patch.object(paquet_auto, 'return_unit_red_to_build',
+                                  return_value=(False, 'lot en blocked, pas en revue')), \
+                mock.patch.object(paquet_auto, 'lot_author', return_value='author'), \
+                mock.patch.object(paquet_auto, 'send_mail') as mail:
+            paquet_auto.notify_removals(pathlib.Path('.'), 'h-28', [removal],
+                sender='pilot', sources={1:X}, target='main', base=X, log=lambda _: None)
+        body = mail.call_args.args[2]
+        self.assertIn("Le retour automatique en build n'a pas eu lieu", body)
+        self.assertIn('lot en blocked', body)
+
+    def test_uncertain_fallback_never_returns_the_lot_to_build(self):
+        # #9944 (verdict bloqué sur faee8d36c) : le repli du rouge propre,
+        # construit sans attribution #3801 sûre, retire l'unité pour
+        # recomposer mais ne déplace pas le lot : le rouge peut venir d'une
+        # autre unité du préfixe.
+        removal = paquet_auto.Removal(1, tests=['tests.test_bug'],
+                                      attributed=False, proof='')
+        with mock.patch.object(paquet_auto, 'remember_unit_red', return_value=True), \
+                mock.patch.object(paquet_auto, 'return_unit_red_to_build') as move, \
+                mock.patch.object(paquet_auto, 'lot_author', return_value='author'), \
+                mock.patch.object(paquet_auto, 'send_mail') as mail:
+            paquet_auto.notify_removals(pathlib.Path('.'), 'h-28', [removal],
+                sender='pilot', sources={1:X}, target='main', base=X, log=lambda _: None)
+        move.assert_not_called()
+        body = mail.call_args.args[2]
+        self.assertNotIn("Ton lot est en build", body)
+        self.assertIn("Le retour automatique en build n'a pas eu lieu", body)
+        self.assertIn('le pilote doit déplacer ton lot', body)
+        self.assertIn('attribution #3801 sûre', body)
+
+    def test_prefix_attribution_does_return_the_lot_to_build(self):
+        # #9944 : le rouge situé sur les préfixes est bien attribué à l'unité ;
+        # son retrait déplace le lot, comme la preuve #3801.
+        removal = paquet_auto.Removal(1, tests=['tests.test_bug'],
+                                      attributed=True, proof='prefixes',
+                                      evidence=['préfixe base+u1 (premier rouge à #1)'])
+        with mock.patch.object(paquet_auto, 'remember_unit_red', return_value=True), \
+                mock.patch.object(paquet_auto, 'return_unit_red_to_build',
+                                  return_value=(True, '')) as move, \
+                mock.patch.object(paquet_auto, 'lot_author', return_value='author'), \
+                mock.patch.object(paquet_auto, 'send_mail') as mail:
+            paquet_auto.notify_removals(pathlib.Path('.'), 'h-28', [removal],
+                sender='pilot', sources={1:X}, target='main', base=X, log=lambda _: None)
+        move.assert_called_once()
+        self.assertIn("Ton lot est en build", mail.call_args.args[2])
 
 
 from .support import PgTestCase
@@ -199,3 +257,88 @@ class DurableMemoryTest(PgTestCase):
         memory.apply([entry], rows, now=marks[0]['created_ts'] + 60)
         self.assertFalse(entry['ready'])
         self.assertTrue(memory.remember(self.db, lot, Y, 'main', ['tests.test_other'], actor='composer'))
+
+
+class ReturnToBuildTest(PgTestCase):
+    """#9944 : le rouge d'unité attribué au lot seul le renvoie en build."""
+
+    def _lot(self, state: str) -> int:
+        return self.db.query(
+            "INSERT INTO work_items (title, state) VALUES (%s, %s) RETURNING id",
+            ('unité rouge', state))[0]['id']
+
+    def _return(self, lot: int, **kwargs):
+        return memory.return_to_build(
+            self.db, lot, tests=['tests.test_bug'], source=X, target='origin/main',
+            base=Y, package='h-20261207-01',
+            reason="la lecture #3801 désigne l'unité", **kwargs)
+
+    def test_validated_lot_returns_to_build_with_its_cause(self):
+        from ameesh import work
+        lot = self._lot('validated')
+        ok, why = self._return(lot)
+        self.assertTrue(ok, why)
+        item = work.get(self.db, lot)
+        self.assertEqual(item['state'], 'build')
+        self.assertEqual(int(item['loops']), 0)
+        event = work.events(self.db, lot)[0]
+        self.assertTrue(event['note'].startswith(memory.RETURN_PREFIX))
+        for fragment in ('tests.test_bug', 'source ' + X,
+                         'cible main@' + Y[:12], 'paquet h-20261207-01',
+                         "la lecture #3801 désigne l'unité",
+                         'retour en build automatique', 'corrige puis regèle'):
+            self.assertIn(fragment, event['note'])
+        self.assertEqual(event['actor'], 'ameesh')
+
+    def test_qa_lot_returns_to_build_without_consuming_a_loop(self):
+        from ameesh import work
+        lot = self._lot('qa')
+        self.assertTrue(self._return(lot)[0])
+        item = work.get(self.db, lot)
+        self.assertEqual((item['state'], int(item['loops'])), ('build', 0))
+
+    def test_repeated_return_is_a_noop(self):
+        from ameesh import work
+        lot = self._lot('validated')
+        self.assertTrue(self._return(lot)[0])
+        count = len(work.events(self.db, lot))
+        self.assertEqual(self._return(lot), (True, ''))
+        self.assertEqual(len(work.events(self.db, lot)), count)
+
+    def test_lot_outside_review_is_left_intact(self):
+        from ameesh import work
+        lot = self._lot('blocked')
+        self.assertEqual(self._return(lot), (False, 'lot en blocked, pas en revue'))
+        self.assertEqual(work.get(self.db, lot)['state'], 'blocked')
+
+    def test_unknown_lot_is_reported(self):
+        self.assertEqual(memory.return_to_build(self.db, 999999),
+                         (False, 'lot introuvable'))
+
+    def test_refused_move_is_reported_and_never_raised(self):
+        from ameesh import work
+        lot = self._lot('validated')
+        with mock.patch.object(work, 'move',
+                               side_effect=work.WorkError('transition refusée')):
+            self.assertEqual(self._return(lot), (False, 'transition refusée'))
+        self.assertEqual(work.get(self.db, lot)['state'], 'validated')
+
+    def test_composer_wrapper_passes_the_cause_to_the_library(self):
+        # Le wrapper du composeur ouvre sa connexion et transmet la cause, les
+        # tests et la cible au geste de la bibliothèque.
+        with mock.patch('ameesh.db.connect', return_value=mock.MagicMock()), \
+                mock.patch('ameesh.packet_unit_red.return_to_build',
+                           return_value=(True, '')) as moved:
+            self.assertEqual(
+                paquet_auto.return_unit_red_to_build(
+                    pathlib.Path('.'), 123, tests=['tests.test_bug'], source=X,
+                    target='main', base=Y, name='h-20261207-01',
+                    reason='cause'),
+                (True, ''))
+        self.assertEqual(moved.call_args.args[1], 123)
+        self.assertEqual(moved.call_args.kwargs['tests'], ['tests.test_bug'])
+        self.assertEqual(moved.call_args.kwargs['source'], X)
+        self.assertEqual(moved.call_args.kwargs['target'], 'main')
+        self.assertEqual(moved.call_args.kwargs['base'], Y)
+        self.assertEqual(moved.call_args.kwargs['package'], 'h-20261207-01')
+        self.assertEqual(moved.call_args.kwargs['reason'], 'cause')

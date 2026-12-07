@@ -94,12 +94,12 @@
       "policy": "keep"
     },
     {
-      "name": "tpk-browser-extension_pgdata",
+      "name": "contoso-browser-extension_pgdata",
       "referenced_at_snapshot": true,
       "policy": "keep"
     },
     {
-      "name": "tpk-dbg-bundle",
+      "name": "contoso-dbg-bundle",
       "referenced_at_snapshot": false,
       "policy": "keep"
     }

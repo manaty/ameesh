@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#4006 — pont d'approbation IMA/GitHub, projection locale fail-closed.
+"""#4006 — pont d'approbation Contoso/GitHub, projection locale fail-closed.
 
 Aucune base, aucun reseau dans le coeur : les commentaires #704 sont des
 fixtures, le transport GitHub est injecte. Les preuves couvrent les temoins de
@@ -34,14 +34,14 @@ from ameesh import process_verifiers as pv
 
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 10, 27, 12, 0, 0, tzinfo=UTC)
-REPO = "thepackengers/issue-manager-agent"
+REPO = "contoso/contoso-agent"
 ISSUE = 704
 APPROVER = "smichea"
 AUTHORITY = "example-authority"
 FULL_A = "d918149d9d301f0ba7a2aff80e196e8e3b1e30ac"
 FULL_B = "6c771e2e16bc04e8ce3b04a55df67ad4aca77cb8"
-PATH_A = "knowledge/architecture/ima-ameesh-work-contract.md"
-PATH_B = "knowledge/architecture/ima-ameesh-process-contract.md"
+PATH_A = "knowledge/architecture/contoso-ameesh-work-contract.md"
+PATH_B = "knowledge/architecture/contoso-ameesh-process-contract.md"
 TOKEN = "approval-test-" + "x" * 32
 
 
@@ -231,7 +231,7 @@ class ApprovalCase(unittest.TestCase):
 
     def test_bot_and_non_approver_are_witnessed_not_accepted(self):
         projection = self.build([
-            _comment(1009, _body(FULL_A, PATH_A), login="ima-bot", kind="Bot"),
+            _comment(1009, _body(FULL_A, PATH_A), login="contoso-bot", kind="Bot"),
             _comment(1010, _body(FULL_B, PATH_B), login="someone"),
         ])
         self.assertEqual(projection.approvals, ())

@@ -44,7 +44,7 @@
    {"schema":"ameesh-project-decision/1","operation":"accept-target","decision_id":"accept-124",
     "revision":"<definition.revision>","expected_version":1,"source":{"kind":"decision","ref":"plan-2027"},
     "data":{"milestone":"field-trial","date":{"precision":"day","value":"2027-01-02"}},
-    "approval":{"human":"human:alice","at":"2026-12-04T18:30:00Z","ref":"ima:approval:7"}}
+    "approval":{"human":"human:alice","at":"2026-12-04T18:30:00Z","ref":"contoso:approval:7"}}
    ```
 
    The approval names the responsible human (Alice), the approval instant and the client's external reference. `ameesh portfolio apply` resolves the agent's active L41 session binding from the process ancestry; the event records `binding_id` and `delegated: true`. The client keeps the external approval; ameesh checks its shape and that the card delegates that date to the agent, not the external approval itself. The SQL guard additionally requires the writer to be that agent's enrolled limited login on its registered host, with a binding on that host. A delegated `designate` names only a milestone the same agent created; the responsible human keeps the other designations and any clearing.

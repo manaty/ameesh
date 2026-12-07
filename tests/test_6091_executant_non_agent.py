@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#6091 (manaty/ameesh#4642, écart 4) : un exécutant externe non-agent (le
-serveur IMA) se déclare avec un responsable humain, se réserve comme un agent
+serveur Contoso) se déclare avec un responsable humain, se réserve comme un agent
 externe, et n'est jamais confondu avec un agent réveillable."""
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ from .test_l119_backlog import HEURE, _Base
 
 
 class ExecutantNonAgentTest(_Base):
-    def declare(self, name="system:ima", responsible="human:proprio", **kw):
+    def declare(self, name="system:contoso", responsible="human:proprio", **kw):
         kw.setdefault("actor", "human:proprio")
         return work.declare_external_executor(
             self.db, name, responsible, cfg=self.cfg, **kw)
 
-    def reserve(self, title="geste ima", executor="system:ima", **kw):
+    def reserve(self, title="geste contoso", executor="system:contoso", **kw):
         item = work.add(self.db, title=title, app="nexlink",
                         external_executor=executor, actor="human:proprio",
                         cfg=self.cfg, **kw)
@@ -31,26 +31,26 @@ class ExecutantNonAgentTest(_Base):
 
     # -- déclaration ---------------------------------------------------------
     def test_un_systeme_declare_se_reserve_et_n_est_pas_un_agent(self):
-        row = self.declare(note="adaptateur IMA du backlog")
-        self.assertEqual(row["name"], "system:ima")
+        row = self.declare(note="adaptateur Contoso du backlog")
+        self.assertEqual(row["name"], "system:contoso")
         self.assertEqual(row["responsible"], "human:proprio")
-        self.assertEqual(row["note"], "adaptateur IMA du backlog")
+        self.assertEqual(row["note"], "adaptateur Contoso du backlog")
         self.assertIsNone(row.get("retired_at"))
         # Jamais un agent : rien dans le registre, rien de réveillable.
-        self.assertIsNone(registry.get(self.db, "system:ima"))
-        self.assertFalse(registry.wakeable(self.db, self.cfg, "system:ima")[0])
+        self.assertIsNone(registry.get(self.db, "system:contoso"))
+        self.assertFalse(registry.wakeable(self.db, self.cfg, "system:contoso")[0])
         # Le système est réservable, pas attribuable.
         lot = self.reserve()
-        self.assertEqual(lot["external_executor"], "system:ima")
+        self.assertEqual(lot["external_executor"], "system:contoso")
         self.assertIsNone(lot["assignee"])
         with self.assertRaises(work.WorkError) as raised:
-            work.assign(self.db, lot["id"], "system:ima")
-        self.assertIn("reserved to system:ima", str(raised.exception))
+            work.assign(self.db, lot["id"], "system:contoso")
+        self.assertIn("reserved to system:contoso", str(raised.exception))
         self.assertIn("not assignable", str(raised.exception))
         with self.assertRaises(work.WorkError) as raised:
-            work.delegate(self.db, lot["id"], "system:ima", within="30m",
+            work.delegate(self.db, lot["id"], "system:contoso", within="30m",
                           actor="human:proprio", cfg=self.cfg)
-        self.assertIn("reserved to system:ima", str(raised.exception))
+        self.assertIn("reserved to system:contoso", str(raised.exception))
         # L165 ne le prend pas ; la levée ne le rend pas prenable dans la
         # minute (#8375) : elle est un passage de main, pas une nouvelle
         # demande. Sans preuve de livraison, il revient à la file après la
@@ -70,15 +70,15 @@ class ExecutantNonAgentTest(_Base):
 
     def test_un_systeme_non_declare_est_refuse_et_dit_comment_faire(self):
         with self.assertRaises(work.WorkError) as raised:
-            work.add(self.db, title="geste ima", app="nexlink",
-                     external_executor="system:ima", actor="human:proprio",
+            work.add(self.db, title="geste contoso", app="nexlink",
+                     external_executor="system:contoso", actor="human:proprio",
                      cfg=self.cfg)
         self.assertIn("not declared", str(raised.exception))
-        self.assertIn("--declare system:ima", str(raised.exception))
+        self.assertIn("--declare system:contoso", str(raised.exception))
         self.assertIn("--responsible human:<id>", str(raised.exception))
         lot = work.add(self.db, title="lot", app="nexlink")
         with self.assertRaises(work.WorkError) as raised:
-            work.set_external_executor(self.db, lot["id"], "system:ima",
+            work.set_external_executor(self.db, lot["id"], "system:contoso",
                                        actor="human:proprio", cfg=self.cfg)
         self.assertIn("not declared", str(raised.exception))
 
@@ -96,7 +96,7 @@ class ExecutantNonAgentTest(_Base):
                          "human:proprio")
 
     def test_noms_et_responsables_invalides(self):
-        for bad in ("ima", "system:", "system:deux mots", "system:-x",
+        for bad in ("contoso", "system:", "system:deux mots", "system:-x",
                     "system:" + "a" * 65):
             with self.subTest(name=bad):
                 with self.assertRaises(work.WorkError):
@@ -113,10 +113,10 @@ class ExecutantNonAgentTest(_Base):
         self.declare()
         lot = self.reserve()
         retired = work.retire_external_executor(
-            self.db, "system:ima", actor="human:proprio", cfg=self.cfg)
+            self.db, "system:contoso", actor="human:proprio", cfg=self.cfg)
         self.assertIsNotNone(retired.get("retired_at"))
         self.assertEqual(work.get(self.db, lot["id"])["external_executor"],
-                         "system:ima")
+                         "system:contoso")
         # Plus de nouvelle réservation, ni déclaration ressuscitée.
         with self.assertRaises(work.WorkError) as raised:
             self.reserve(title="second geste")
@@ -130,14 +130,14 @@ class ExecutantNonAgentTest(_Base):
         self.assertIsNone(work.get(self.db, lot["id"])["external_executor"])
         # Le retrait est idempotent ; un nom inconnu est refusé.
         again = work.retire_external_executor(
-            self.db, "system:ima", actor="human:proprio", cfg=self.cfg)
-        self.assertEqual(again["name"], "system:ima")
+            self.db, "system:contoso", actor="human:proprio", cfg=self.cfg)
+        self.assertEqual(again["name"], "system:contoso")
         with self.assertRaises(work.WorkError):
             work.retire_external_executor(self.db, "system:autre",
                                           actor="human:proprio", cfg=self.cfg)
         # La déclaration retirée reste lisible pour la trace.
         self.assertEqual([r["name"] for r in work.external_executors(
-            self.db, include_retired=True)], ["system:ima"])
+            self.db, include_retired=True)], ["system:contoso"])
         self.assertEqual(work.external_executors(self.db), [])
 
     def _course_retrait(self, action):
@@ -171,7 +171,7 @@ class ExecutantNonAgentTest(_Base):
                     resultat["retrait"] = "lecture non atteinte"
                     return
                 resultat["retrait"] = work.retire_external_executor(
-                    db2, "system:ima", actor="human:proprio", cfg=self.cfg)
+                    db2, "system:contoso", actor="human:proprio", cfg=self.cfg)
             except Exception as exc:  # noqa: BLE001 - rendu au test
                 resultat["retrait"] = exc
             finally:
@@ -197,17 +197,17 @@ class ExecutantNonAgentTest(_Base):
 
     def test_course_retrait_pendant_la_creation_refusee_sans_lot(self):
         self._course_retrait(lambda db: work.add(
-            db, title="geste ima", app="nexlink",
-            external_executor="system:ima", actor="human:proprio", cfg=self.cfg))
+            db, title="geste contoso", app="nexlink",
+            external_executor="system:contoso", actor="human:proprio", cfg=self.cfg))
         rows = self.db.query("SELECT count(*) AS n FROM work_items"
-                             " WHERE title = %s", ("geste ima",))
+                             " WHERE title = %s", ("geste contoso",))
         self.assertEqual(int(rows[0]["n"]), 0)
 
     def test_course_retrait_pendant_la_reservation_refusee(self):
         lot = work.add(self.db, title="lot à réserver", app="nexlink",
                        actor="human:proprio", cfg=self.cfg)
         self._course_retrait(lambda db: work.set_external_executor(
-            db, lot["id"], "system:ima", actor="human:proprio", cfg=self.cfg))
+            db, lot["id"], "system:contoso", actor="human:proprio", cfg=self.cfg))
         self.assertIsNone(work.get(self.db, lot["id"])["external_executor"])
 
     def test_les_agents_externes_existants_ne_changent_pas(self):
@@ -230,23 +230,23 @@ class ExecutantNonAgentTest(_Base):
 
     # -- CLI -----------------------------------------------------------------
     def test_cli_declare_liste_et_retire(self):
-        proc = self.mesh("work", "external-executor", "--declare", "system:ima",
-                         "--responsible", "human:proprio", "--note", "IMA",
+        proc = self.mesh("work", "external-executor", "--declare", "system:contoso",
+                         "--responsible", "human:proprio", "--note", "Contoso",
                          "--actor", "human:proprio", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
-        self.assertEqual(out["name"], "system:ima")
+        self.assertEqual(out["name"], "system:contoso")
         self.assertEqual(out["responsible"], "human:proprio")
-        self.assertEqual(out["note"], "IMA")
+        self.assertEqual(out["note"], "Contoso")
         proc = self.mesh("work", "external-executor", "--list")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("system:ima", proc.stdout)
+        self.assertIn("system:contoso", proc.stdout)
         self.assertIn("human:proprio", proc.stdout)
         proc = self.mesh("work", "external-executor", "--list", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([r["name"] for r in json.loads(proc.stdout)],
-                         ["system:ima"])
-        proc = self.mesh("work", "external-executor", "--retire", "system:ima",
+                         ["system:contoso"])
+        proc = self.mesh("work", "external-executor", "--retire", "system:contoso",
                          "--actor", "human:proprio")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("retired", proc.stdout)
@@ -257,19 +257,19 @@ class ExecutantNonAgentTest(_Base):
                          "--include-retired", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([r["name"] for r in json.loads(proc.stdout)],
-                         ["system:ima"])
+                         ["system:contoso"])
 
     def test_cli_reserve_et_clear_un_systeme(self):
         self.declare()
-        proc = self.mesh("work", "add", "--title", "geste ima", "--app", "agence-x",
-                         "--new-project", "--external-executor", "system:ima",
+        proc = self.mesh("work", "add", "--title", "geste contoso", "--app", "agence-x",
+                         "--new-project", "--external-executor", "system:contoso",
                          "--actor", "human:proprio")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("executor : system:ima (external, reserved; not assigned",
+        self.assertIn("executor : system:contoso (external, reserved; not assigned",
                       proc.stdout)
         lot_id = int(proc.stdout.split("#")[1].split()[0])
         item = work.get(self.db, lot_id)
-        self.assertEqual(item["external_executor"], "system:ima")
+        self.assertEqual(item["external_executor"], "system:contoso")
         self.assertIsNone(item["assignee"])
         proc = self.mesh("work", "show", str(lot_id))
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -281,12 +281,12 @@ class ExecutantNonAgentTest(_Base):
         self.assertIsNone(work.get(self.db, lot_id)["external_executor"])
 
     def test_cli_garde_les_gestes_separes(self):
-        proc = self.mesh("work", "external-executor", "--declare", "system:ima")
+        proc = self.mesh("work", "external-executor", "--declare", "system:contoso")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("--responsible", proc.stderr)
-        proc = self.mesh("work", "external-executor", "--declare", "system:ima",
+        proc = self.mesh("work", "external-executor", "--declare", "system:contoso",
                          "--responsible", "human:proprio",
-                         "--retire", "system:ima")
+                         "--retire", "system:contoso")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("two different gestures", proc.stderr)
         proc = self.mesh("work", "external-executor", "--list", "12")

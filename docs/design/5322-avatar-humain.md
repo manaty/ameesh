@@ -78,7 +78,7 @@ quatre lots porteurs existants (#7032 à #7035) attendent cette note.
    un attach distant et l'exposition du relais ; unicité de l'avatar par
    humain ; coût et placement des enfants ; rétention du cache natif de la
    source après un déplacement. Les pouvoirs de l'avatar (Q4) sont tranchés
-   le 17/11/2026 : porte d'actions, contrôle par le code à TPK, journal à
+   le 17/11/2026 : porte d'actions, contrôle par le code à Contoso, journal à
    Manaty (`avatars-charte-porte.md`). Voir §7.
 
 ## 1. Ce qui existe déjà, et ce qui manque
@@ -98,7 +98,7 @@ quatre lots porteurs existants (#7032 à #7035) attendent cette note.
 
 L'avatar est une **persona** au sens de 0029 §4 (le jumeau numérique d'un
 humain), pas un nouveau type d'autorité. Il agit au nom de son humain par la
-porte d'actions, dans sa charte (Q4, tranchée le 17/11/2026) : à TPK le code
+porte d'actions, dans sa charte (Q4, tranchée le 17/11/2026) : à Contoso le code
 refuse ce que la charte ne couvre pas, à Manaty la porte journalise les
 quatre gestes réservés ; il ne reçoit aucun droit propre (0012, 0006). Ses
 capacités restent celles de sa carte. La proposition est un bloc
@@ -1085,7 +1085,7 @@ droits. Recommandation entre parenthèses.
    l'appareil ; relais réservé au réseau du mesh (voir §5.2).
 4. **Q4 — Pouvoirs de l'avatar (tranché le 17/11/2026).** L'avatar agit au
    nom de son humain par la porte d'actions, dans sa charte (décisions 6 à 8
-   de la spec du 17/11). À TPK, le code refuse ce que la charte ne couvre pas
+   de la spec du 17/11). À Contoso, le code refuse ce que la charte ne couvre pas
    (`extensions.ameesh.action_gate.mode: enforce`) ; à Manaty, la porte
    journalise les quatre gestes réservés — production, dépense, publication
    store ou publique, signature de décision — et l'owner garde sa clé
@@ -1157,7 +1157,7 @@ droits. Recommandation entre parenthèses.
 - **Pas de transfert de fichiers** dans l'attach distant ; le copier-coller
   est du texte.
 - **Pouvoirs de l'avatar tranchés (Q4)** : porte d'actions, contrôle par le
-  code à TPK, journal à Manaty ; la note de référence est
+  code à Contoso, journal à Manaty ; la note de référence est
   `avatars-charte-porte.md`.
 
 ## 10. État

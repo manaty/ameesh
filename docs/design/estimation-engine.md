@@ -296,7 +296,7 @@ body, `matches` is 0.
 
 `ameesh work estimates --publish [--mesh NAME]` (the auditor's nightly pass,
 docs/AUDITEUR.md) now publishes a v2 table in the mesh's own database: each
-mesh (Manaty, TPK) has its base, so its table. The body keeps every v1 field
+mesh (Manaty, Contoso) has its base, so its table. The body keeps every v1 field
 unchanged (`groups`, `estimators`, `bias`, `min_lots`, `bias_range`,
 `delivered`, `measured`): `work schedule`, the v1 proposal and the
 `estimate_bias` alert read it as before. It adds:

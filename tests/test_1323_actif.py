@@ -80,6 +80,19 @@ def detail_sonde(hote, sha=SHA, verdict='ok', message=MESSAGE,
                        'sonde': sonde, 'pourquoi': pourquoi})
 
 
+def detail_sans_objet(hote, sha=SHA, motif='hote-en-drainage',
+                      raison=None, verdict='sans-objet'):
+    """Rapport JSON de sante-courrier.py pour une sonde `sans-objet` (#9946)."""
+    if raison is None:
+        raison = ('hote %s en drainage, prises fermees : aucune remise '
+                  'possible avant le retour' % hote)
+    return json.dumps({'hote': hote, 'verdict': verdict, 'personas': 0,
+                       'sha': sha, 'souffrance': [], 'boites_mortes': [],
+                       'sans_executeur': [], 'sans_executeur_vidange': [],
+                       'sans_objet': {'motif': motif, 'raison': raison},
+                       'sonde': None, 'pourquoi': raison})
+
+
 def evenement(hote, etape, verdict='ok', detail=None, ts=TS, sha=SHA,
               rapport=None):
     ligne = {'ts': ts, 'hote': hote, 'etape': etape, 'verdict': verdict,
@@ -1054,6 +1067,113 @@ class ActifTest(unittest.TestCase):
         self.assertEqual(code, 3, erreur)
         self.assertEqual(self.attestations(), [])
         self.assertEqual(self.envois, [])
+
+    # --- #9946 : une sonde sans objet est un etat attendu, pas un report ---
+
+    def _sans_objet(self, evenements, hote='ameesh-agents-1', **over):
+        detail = detail_sans_objet(hote, **over)
+        for e in evenements:
+            if e.get('etape') == 'sante' and e.get('hote') == hote:
+                e.update(verdict='sans-objet', detail=detail,
+                         rapport=json.loads(detail))
+        return evenements
+
+    def test_9946_sans_objet_atteste_sans_report(self):
+        """#9946 : une sonde sans objet (drainage, aucune persona menee) est un
+        etat attendu : l'hote reste atteste, l'attestation la range dans
+        `sans_objet` et le courrier la dit sans la reporter."""
+        evenements = self._sans_objet(
+            journal_complet(), motif='sans-persona-menee',
+            raison='hote ameesh-agents-1 sans persona menee : aucune remise '
+                   'reelle a observer, la sonde n\'a pas d\'objet')
+        self.ecrire(evenements)
+        code, _, erreur = self.lancer(*self.hotes(), '--rapporteur', 'docs01')
+        self.assertEqual(code, 0, erreur)
+        attestation = json.loads(self.attestations()[0].read_text())
+        self.assertEqual(attestation['non_concluants'], {})
+        self.assertIn('sans persona menee',
+                      attestation['sans_objet']['ameesh-agents-1'])
+        preuve = attestation['hotes']['ameesh-agents-1']
+        self.assertIsNone(preuve['sonde'])
+        self.assertNotIn('non_concluant', preuve)
+        self.assertNotIn('report', preuve)
+        self.assertIsNotNone(attestation['hotes']['ameesh-agents-2']['sonde'])
+        self.assertEqual(len(self.envois), 1)
+        self.assertIn('sonde sans objet', self.envois[0]['corps'])
+        self.assertIn('non reportee', self.envois[0]['corps'])
+        self.assertNotIn('reportee au staging suivant', self.envois[0]['corps'])
+        partage = self.enregistre.call_args[0][0]
+        self.assertIn('ameesh-agents-1', partage['sans_objet'])
+        self.assertEqual(partage['hotes']['ameesh-agents-1']['sans_objet'],
+                         preuve['sans_objet'])
+        self.assertEqual(partage['non_concluants'], {})
+
+    def test_9946_sans_objet_sans_rapport_structure_refuse(self):
+        """Une trace `sans-objet` sans rapport verifie (hote, commit, raison)
+        ne devient jamais une simple mention : c'est une preuve manquante."""
+        for detail, rapport, attendu in (
+                ('sonde sans objet (motif absent)', None, 'rapport structure'),
+                (None, {'hote': 'ameesh-agents-1', 'verdict': 'sans-objet',
+                        'sha': SHA, 'sans_objet': {}}, 'sans raison')):
+            with self.subTest(attendu=attendu):
+                evenements = journal_complet()
+                for e in evenements:
+                    if e['etape'] == 'sante' and e['hote'] == 'ameesh-agents-1':
+                        e.update(verdict='sans-objet', detail=detail,
+                                 **({'rapport': rapport} if rapport else {}))
+                self.ecrire(evenements)
+                code, _, erreur = self.lancer(*self.hotes(), '--rapporteur',
+                                              'docs01')
+                self.assertEqual(code, 3, erreur)
+                self.assertIn(attendu, erreur)
+                self.assertEqual(self.attestations(), [])
+                self.assertEqual(self.envois, [])
+
+    def test_9946_sans_objet_rapport_etranger_refuse(self):
+        """Un rapport sans objet d'un autre hote ou d'un autre commit ne
+        s'applique pas a cet hote : preuve etrangere, jamais une mention."""
+        for detail, attendu in (
+                (detail_sans_objet('ameesh-agents-2'), 'autre hote'),
+                (detail_sans_objet('ameesh-agents-1', sha=AUTRE_SHA),
+                 'autre commit')):
+            with self.subTest(attendu=attendu):
+                evenements = journal_complet()
+                for e in evenements:
+                    if e['etape'] == 'sante' and e['hote'] == 'ameesh-agents-1':
+                        e.update(verdict='sans-objet', detail=detail,
+                                 rapport=json.loads(detail))
+                self.ecrire(evenements)
+                code, _, erreur = self.lancer(*self.hotes(), '--rapporteur',
+                                              'docs01')
+                self.assertEqual(code, 3, erreur)
+                self.assertIn(attendu, erreur)
+                self.assertEqual(self.attestations(), [])
+
+    def test_9946_tous_sans_objet_refuse_l_attestation(self):
+        """#4126 garde : un etat attendu ne prouve pas la chaine de remise ;
+        sans aucune sonde concluante, l'activation n'est pas attestee."""
+        evenements = journal_complet()
+        for hote in HOTES:
+            evenements = self._sans_objet(evenements, hote)
+        self.ecrire(evenements)
+        code, _, erreur = self.lancer(*self.hotes(), '--rapporteur', 'docs01')
+        self.assertEqual(code, 3, erreur)
+        self.assertIn('aucune sonde concluante', erreur)
+        self.assertEqual(self.attestations(), [])
+        self.assertEqual(self.envois, [])
+
+    def test_9946_sans_objet_n_affranchit_pas_install_control(self):
+        """L'etat attendu ne remplace pas installer/redemarrer/controler : un
+        controler en echec retient toujours l'attestation."""
+        evenements = self._sans_objet(journal_complet())
+        for e in evenements:
+            if e['etape'] == 'controler' and e['hote'] == 'ameesh-agents-1':
+                e['verdict'] = 'ko'
+        self.ecrire(evenements)
+        code, _, erreur = self.lancer(*self.hotes(), '--rapporteur', 'docs01')
+        self.assertEqual(code, 3, erreur)
+        self.assertIn('controler', erreur)
+        self.assertEqual(self.attestations(), [])
 
     def test_4126_rapport_non_concluant_d_un_autre_hote_refuse(self):
         """Un rapport `sans-sonde` d'un autre hote reste une preuve etrangere."""

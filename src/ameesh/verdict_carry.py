@@ -159,10 +159,22 @@ CARRIED_MARK_PREFIX = "review-designation-carried:"
 NOT_OK_ADAPTATION = "a blocking verdict is not carried across an adaptation"
 #: #6720 : un refus sur une tête que le gel précédent avait déjà remplacée
 SUPERSEDED = "superseded by the previous freeze"
+#: #9943 : préfixe de la ligne de journal du regel automatique
+AUTO_REGEL = "auto-regel:"
 #: résultats qu'un passage de l'exécuteur dit dans son journal
-LOUD = ("carried", "not-carried", "error", "validated")
+LOUD = ("carried", "not-carried", "error", "validated",
+        "refrozen", "would-refreeze")
 #: lots examinés par passage
 MAX_LOTS = 1000
+#: #9943 : lots examinés au plus pour un regel par passage
+MAX_REFROZEN = 50
+#: #9943 : (empreinte, instant monotone) d'un lot déjà examiné sans suite, pour
+#: ne pas refaire une récupération et deux fusions d'essai à chaque passage
+#: tant que rien n'a bougé. Une empreinte ne dit pas qu'un refus est définitif
+#: (un verdict ou un objet peuvent être momentanément illisibles) : l'essai est
+#: refait après `REFREEZE_RETRY_S`, et jamais après une erreur ou un bail pris.
+_refreeze_seen: dict[int, tuple] = {}
+REFREEZE_RETRY_S = 1800.0
 
 
 def carried_mark_prefix(lot: int) -> str:
@@ -1138,6 +1150,52 @@ def _name_status(repo: str, old: str, new: str) -> dict | None:
     return dict(zip(fields[1::2], fields[0::2]))
 
 
+def _unproven_commits(db, repo: str, frozen: str, published: str) -> list:
+    """#9943 : les commits de contenu `frozen..published` sans reçu de provenance.
+
+    Un regel les fait entrer dans la plage gelée ; la porte sensible refuse
+    alors la tête (« author provenance unknown »), le lot retombe en `qa` et
+    la validation est perdue. Le regel ne se pose donc que sur des commits
+    poussés avec leur preuve, comme un vrai push d'agent. Une lecture en échec
+    ne prouve rien : le commit est dit sans reçu, le regel attend."""
+    from . import review_provenance
+    shas = plan_git._out(repo, "rev-list", "--no-merges",
+                         "%s..%s" % (frozen, published)) or ""
+    missing = []
+    for sha in shas.splitlines():
+        sha = sha.strip()
+        if not sha:
+            continue
+        try:
+            receipt = review_provenance.receipt_for_commit(db, sha)
+        except Exception:  # noqa: BLE001 - preuve illisible : rien de prouvé
+            receipt = None
+        if not receipt:
+            missing.append(sha)
+    return missing
+
+
+def _tests_only_delta(repo: str, frozen: str, published: str) -> tuple:
+    """#9943 : le delta `frozen..published` ne touche-t-il que des tests ?
+
+    C'est le critère du lot : un commit d'adaptation de test poussé après le
+    gel (constat #9909/#9914 du 06/12) peut être regelé sans avis (canon §2),
+    à condition que **rien d'autre** ne change. Les renommages sont dépliés
+    (`--no-renames`) : un test renommé reste deux chemins de test. Rend
+    `(oui, raison)` ; un delta illisible ou vide n'est jamais un oui."""
+    changes = _name_status(repo, frozen, published)
+    if changes is None:
+        return False, "the published delta cannot be read"
+    if not changes:
+        return False, "the published head is the frozen head"
+    outside = sorted(path for path in changes if not _adaptable_test(path))
+    if outside:
+        shown = ", ".join(outside[:5]) + (" …" if len(outside) > 5 else "")
+        return False, ("the published delta touches %d path(s) outside tests: %s"
+                       % (len(outside), shown))
+    return True, "%d test file(s)" % len(changes)
+
+
 def adapted(repo: str, reviewed: str, frozen: str, tip: str, *,
             renumber: Renumbering | None = None) -> tuple:
     """#5042 : `frozen` n'est-elle qu'une adaptation de `reviewed` au sens du
@@ -2040,9 +2098,239 @@ def _keep_reviewers(tx, lot: int, row: dict, freeze: dict, plan: list, out: dict
              % (freeze_id, ", ".join(wanted_names)))
 
 
+def auto_refreeze(cfg, db, lot: int, *, repo: str | None = None, clone=None,
+                  dry_run: bool = False, fetched: dict | None = None) -> dict:
+    """#9943 : regeler un lot validé sur sa tête publiée quand seul un test a
+    bougé depuis le gel et que le report couvrirait tous les avis.
+
+    Le constat #9909/#9914 du 06/12 a perdu ~3 h 40 : le pilote adapte un test
+    sur une branche validée, la CI tourne sur la nouvelle tête, mais le gel
+    reste l'ancienne ; `verdict_carry` sait reporter les avis (canon §2), à
+    condition qu'un gel nomme la tête publiée. Ce geste est mécanique : les
+    preuves sont celles de `carry` (`would_carry`), et le delta brut
+    `gel → tête publiée` ne touche que des tests adaptables (`_tests_only_delta`).
+    Aucun contenu du lot ne change, aucun avis n'est dû.
+
+    Le gel et le report sont écrits sous le bail `fire:<lot>` : le gel passe
+    par la porte ordinaire (`work.milestone`, `defer` implicite par le hook
+    `carried`), puis `carry` recopie les verdicts et applique le quorum. Une
+    ligne de journal stable `auto-regel:` porte la preuve. Si le report refuse
+    finalement, la désignation réelle est rejouée comme après un gel différé
+    (#5481) : un échec ne laisse jamais un gel sans siège.
+
+    Lecture seule en `dry_run`. Rend `{result, frozen, published, target,
+    carried, detail}` ; `result` : `idle`, `not-applicable`, `would-refreeze`,
+    `refrozen`, `moved`, `busy`, `no-repository`, `error`. Ne lève jamais.
+    """
+    lot = int(lot)
+    out: dict = {"lot": lot, "result": "idle", "frozen": "", "published": "",
+                 "target": "", "carried": [], "detail": ""}
+    try:
+        return _auto_refreeze(cfg, db, lot, out, repo=repo, clone=clone,
+                              dry_run=dry_run,
+                              fetched={} if fetched is None else fetched)
+    except Exception as exc:  # noqa: BLE001 - un passage ne casse pas l'exécuteur
+        out.update(result="error",
+                   detail="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+        return out
+
+
+def _auto_refreeze(cfg, db, lot: int, out: dict, *, repo, clone, dry_run: bool,
+                   fetched: dict) -> dict:
+    from . import fire, lot_class
+    from . import review_designation_activation as activation
+    row = work.get(db, lot)
+    if row is None or str(row.get("state") or "") != "validated":
+        out.update(result="not-applicable", detail="lot not validated")
+        return out
+    if str(row.get("workflow_ref") or "").strip():
+        out.update(result="not-applicable", detail="pinned lot")
+        return out
+    marks = work.milestones(db, lot, None)
+    freeze = plan_git.latest_freeze(marks)
+    declared = _norm((freeze or {}).get("sha"))
+    if not declared:
+        out.update(result="not-applicable", detail="not frozen")
+        return out
+    branch = str(row.get("branch") or "").strip()
+    if not branch:
+        out.update(result="not-applicable", detail="no branch")
+        return out
+    out["frozen"] = declared
+    repo = _repo_path(repo or lot_class.repository(cfg, row))
+    if not repo:
+        out.update(result="no-repository",
+                   detail="no repository known for the lot on this host")
+        return out
+    target = lot_class.default_base(cfg, row, repo)
+    if not target:
+        out.update(result="error", detail="no target branch known for the lot")
+        return out
+    out["target"] = merge_queue._remote_branch(target)
+    clone = clone or _clone(cfg, row, repo)
+    try:
+        tip, where = merge_queue.branch_tip(repo, branch, clone)
+    except merge_queue.QueueError as exc:
+        out.update(result="error", detail=str(exc)[:300])
+        return out
+    if not tip:
+        out.update(result="error",
+                   detail="the published head of %s cannot be read" % branch)
+        return out
+    out["published"] = tip
+    if _same(tip, declared):
+        out.update(result="not-applicable",
+                   detail="the published head is the freeze")
+        return out
+    if merge_queue.pinned(where, declared) is None:
+        try:
+            merge_queue.fetch_fresh(repo, [branch], clone,
+                                    base=merge_queue._remote_branch(target))
+        except merge_queue.QueueError as exc:
+            out.update(result="error", detail=str(exc)[:300])
+            return out
+    frozen = merge_queue.pinned(where, declared)
+    if not frozen:
+        out.update(result="error",
+                   detail="the freeze %s is not a commit of %s"
+                   % (declared[:12], where))
+        return out
+    out["frozen"] = frozen
+    if not plan_git._is_ancestor(where, frozen, tip):
+        out.update(result="not-applicable",
+                   detail="the published head is not a fast-forward of the freeze")
+        return out
+    tests, why = _tests_only_delta(where, frozen, tip)
+    if not tests:
+        out.update(result="not-applicable", detail=why)
+        return out
+    unproven = _unproven_commits(db, where, frozen, tip)
+    if unproven:
+        out.update(result="not-applicable", detail=(
+            "%d test commit(s) have no provenance receipt (%s): a freeze would "
+            "leave the lot in qa (canon §2, #2928)"
+            % (len(unproven), ", ".join(sha[:12] for sha in unproven[:5]))))
+        return out
+    plan = would_carry(cfg, db, lot, tip, repo=repo, clone=clone, fetched=fetched)
+    if plan.get("result") != "would-carry":
+        out["detail"] = plan.get("detail") or (
+            "verdicts would not be carried (%s)" % plan.get("result"))
+        return out
+    if not _same(plan.get("frozen"), tip):
+        out["detail"] = "the carry plan does not name the published head"
+        return out
+    refused = plan.get("refused") or ()
+    carried = plan.get("carried") or []
+    if refused:
+        out["detail"] = ("the carry would refuse %d verdict(s): %s"
+                         % (len(refused), "; ".join(
+                             str(entry.get("why") or "") for entry in refused[:3])))
+        return out
+    if not carried:
+        out["detail"] = "no verdict to carry"
+        return out
+    if any(not _same(entry.get("from"), frozen) for entry in carried):
+        out["detail"] = "a carried verdict does not come from the frozen head"
+        return out
+    out["carried"] = [dict(entry) for entry in carried]
+    out["detail"] = "published delta is tests only (%s): %s" % (
+        why, plan.get("detail") or "")
+    if dry_run:
+        out["result"] = "would-refreeze"
+        return out
+    handle = fire._lock(db, lot)
+    if handle is None:
+        out.update(result="busy",
+                   detail="another host holds the lot's fire lease")
+        return out
+    fallback = None
+    try:
+        fresh = work.get(db, lot)
+        latest = plan_git.latest_freeze(work.milestones(db, lot, None))
+        if (fresh is None or str(fresh.get("state") or "") != "validated"
+                or not latest or not _same(latest.get("sha"), frozen)):
+            out.update(result="moved",
+                       detail="the lot or its freeze changed meanwhile")
+            return out
+        try:
+            tip2, _where = merge_queue.branch_tip(repo, branch, clone)
+        except merge_queue.QueueError as exc:
+            out.update(result="error", detail=str(exc)[:300])
+            return out
+        if not _same(tip2, tip):
+            out.update(result="moved",
+                       detail="the published head moved meanwhile")
+            return out
+        hook = None
+        outcome: dict = {}
+        if activation.enabled(cfg):
+            # le report est la preuve lue avant le gel : la marque écrite au
+            # gel est une provision, `carry` l'accomplira juste après (#5481).
+            planned = dict(plan)
+            planned["provisional"] = True
+            hook = activation.hook(cfg, outcome, carried=planned)
+        note = ("%s freeze %s → %s on %s: the delta since the freeze touches "
+                "only tests (%s, canon §2); verdicts carried, no re-review due "
+                "(#9943)" % (AUTO_REGEL, frozen[:12], tip[:12],
+                             out["target"], why))
+        milestone = work.milestone(
+            db, lot, "frozen", sha=tip, actor=work.SYSTEM_SENDER, note=note,
+            repo=where, on_frozen=hook, outcome=outcome)
+        # le gel est écrit : si la suite échoue, les sièges manquants seront
+        # désignés comme après un gel différé (#5481), jamais laissés à vide.
+        fallback = dict(milestone or {})
+        carried_result = carry(cfg, db, lot, repo=repo, clone=clone,
+                               lock=False, fetched=fetched)
+        out["carry"] = carried_result
+        state = str((work.get(db, lot) or {}).get("state") or "")
+        if carried_result.get("result") == "carried":
+            detail = "verdicts carried: %s" % ", ".join(
+                "%s %s from %s" % (entry.get("verdict"), entry.get("actor"),
+                                   str(entry.get("from"))[:12])
+                for entry in carried_result.get("carried") or ())
+        else:
+            detail = "carry %s: %s" % (
+                carried_result.get("result"),
+                carried_result.get("detail") or "")
+        storage.of(db).work.note(
+            lot, state,
+            "%s %s → %s on %s: published delta tests only (%s); %s (#9943)"
+            % (AUTO_REGEL, frozen[:12], tip[:12], out["target"], why, detail),
+            work.SYSTEM_SENDER, once=True)
+        out.update(result="refrozen", state=state,
+                   freeze=dict(milestone or {}), detail=detail)
+        failures = ("not-carried", "no-repository", "error", "idle")
+        if not (carried_result.get("result") in failures
+                or carried_result.get("refused")):
+            fallback = None
+        return out
+    except Exception as exc:  # noqa: BLE001 - la passe suivante retente
+        out.update(result="error",
+                   detail="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+        return out
+    finally:
+        fire._unlock(handle)
+        if fallback is not None:
+            # Même reprise que la CLI après un gel différé (#5481) : le report
+            # a refusé, les sièges manquants sont désignés réellement.
+            try:
+                plan_after = activation.carried_plan(cfg, db, lot, tip,
+                                                     repo=where)
+                force = bool(plan_after and not plan_after.get("refused"))
+                activation.designate_deferred(cfg, db, lot, fallback,
+                                              force=force)
+            except Exception:  # noqa: BLE001 - la reprise de l'exécuteur retente
+                pass
+
+
 def describe(result: dict) -> str:
     """Une ligne lisible du résultat de `carry` (CLI, journal de l'exécuteur)."""
     kind = result.get("result")
+    if kind in ("refrozen", "would-refreeze"):
+        return "re-frozen on the published head %s (test-only delta, verdicts " \
+               "carried, no re-review due): %s" % (
+                   _norm(result.get("published"))[:12],
+                   result.get("detail") or "")
     if kind in ("carried", "would-carry"):
         return "verdicts carried (alignment on %s@%s): %s — no re-review due" % (
             result.get("target"), _norm(result.get("tip"))[:12],
@@ -2123,7 +2411,13 @@ def run_pass(cfg, db, *, dry_run: bool = False, limit: int = MAX_LOTS) -> list[d
     reporté sur leur dernière tête gelée coûtent une lecture de porte.
     #4849 : une porte lue fermée (`closed`) n'est pas relue à chaque passage :
     ce processus s'en souvient, sans essai ni note, tant que le lot ne bouge
-    pas et au plus `CLOSED_RECHECK_S`. Ne lève jamais pour un lot."""
+    pas et au plus `CLOSED_RECHECK_S`.
+
+    #9943 : le même passage **regèle** un lot validé quand la tête publiée
+    n'est que le gel plus des tests (`auto_refreeze`) et que le report
+    couvrirait tous ses avis : la CI verte de cette tête n'est plus écartée
+    par un `freeze-not-head` à la composition (#9909/#9914). Ne lève jamais
+    pour un lot."""
     st = storage.of(db)
     rows = [r for r in st.work.open_for_sweep(limit)
             if r.get("state") not in tuple(work.MERGED_STATES) + ("closed",)]
@@ -2132,6 +2426,38 @@ def run_pass(cfg, db, *, dry_run: bool = False, limit: int = MAX_LOTS) -> list[d
     marks: dict = {}
     for mark in st.progress.lot_milestones([int(r["id"]) for r in rows]):
         marks.setdefault(int(mark["work_item_id"]), []).append(mark)
+    # #9943 : un lot validé dont la tête observée a dépassé le gel peut être
+    # regelé sans avis quand seul un test a bougé (canon §2) et que le report
+    # couvrirait tous les verdicts. Le tri est sans git (branche observée) :
+    # seuls ces lots coûtent une récupération et deux fusions d'essai. Une
+    # empreinte évite de les relire à chaque passage tant que rien n'a bougé.
+    refreeze = []
+    refreeze_lots: set = set()
+    for row in rows:
+        lot = int(row["id"])
+        if str(row.get("state") or "") != "validated":
+            continue
+        freeze = plan_git.latest_freeze(marks.get(lot, []))
+        if not freeze:
+            continue
+        head = str(row.get("branch_head") or "").strip()
+        if not head or plan_git.same_commit(head, freeze.get("sha")):
+            continue
+        head_ts = float(row.get("branch_head_ts") or 0.0)
+        freeze_ts = float(freeze.get("at_ts") or 0.0)
+        if head_ts and freeze_ts and head_ts <= freeze_ts:
+            continue
+        fingerprint = (int(freeze.get("id") or 0), _norm(freeze.get("sha")),
+                       head.lower(), head_ts)
+        refreeze_lots.add(lot)
+        seen = _refreeze_seen.get(lot)
+        if (seen and seen[0] == fingerprint
+                and time.monotonic() - float(seen[1]) < REFREEZE_RETRY_S):
+            continue
+        refreeze.append((lot, fingerprint))
+    for lot in set(_refreeze_seen) - refreeze_lots:
+        _refreeze_seen.pop(lot, None)
+    refreeze = refreeze[:MAX_REFROZEN]
     # #4834 : un lot en `qa` qui porte un `ok` reporté sur son gel est repris,
     # même sans essai écrit. Une panne de lecture (`carried quorum pending:`)
     # se retente dans la limite d'essais de **son** gel et de cet hôte, puis
@@ -2168,7 +2494,7 @@ def run_pass(cfg, db, *, dry_run: bool = False, limit: int = MAX_LOTS) -> list[d
                 pending_quorum.append((lot, freeze, print_))
     for lot in set(_closed_gates) - eligible:
         _closed_gates.pop(lot, None)
-    if not wanted and not pending_quorum:
+    if not wanted and not pending_quorum and not refreeze:
         return []
     out = []
     handled: set = set()
@@ -2203,6 +2529,20 @@ def run_pass(cfg, db, *, dry_run: bool = False, limit: int = MAX_LOTS) -> list[d
                 result["designation"] = str((fixed or {}).get("state") or "")
             except Exception as exc:  # noqa: BLE001 - la passe suivante retente
                 result["designation"] = "error: %s" % (type(exc).__name__,)
+    if refreeze:
+        shared: dict = {}
+        for lot, fingerprint in refreeze:
+            result = auto_refreeze(cfg, db, lot, dry_run=dry_run,
+                                   fetched=shared)
+            if result.get("result") in ("refrozen", "would-refreeze", "error"):
+                out.append(result)
+            if not dry_run and result.get("result") in (
+                    "refrozen", "idle", "not-applicable", "no-repository"):
+                # rien à refaire tant que le gel et la tête observée n'ont pas
+                # bougé, et au plus `REFREEZE_RETRY_S` : un refus peut venir
+                # d'une lecture momentanée. Une erreur, un bail pris ou une
+                # tête déplacée se retentent au passage suivant.
+                _refreeze_seen[lot] = (fingerprint, time.monotonic())
     for lot, freeze, print_ in pending_quorum:
         if lot in handled:
             continue

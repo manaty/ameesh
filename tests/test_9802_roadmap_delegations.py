@@ -17,8 +17,8 @@ from ameesh.storage.postgres import roadmap_project_lifecycle as lifecycle_store
 from .role_acl import serialize_role_acl
 from .support import PgTestCase, REPO, TEST_DSN
 
-SOURCE = {"kind": "decision", "ref": "ima:approval:7"}
-APPROVAL = {"human": "human:jo", "at": "2026-12-04T18:30:00Z", "ref": "ima:approval:7"}
+SOURCE = {"kind": "decision", "ref": "contoso:approval:7"}
+APPROVAL = {"human": "human:jo", "at": "2026-12-04T18:30:00Z", "ref": "contoso:approval:7"}
 DATE = {"precision": "day", "value": "2027-01-02"}
 
 
@@ -229,7 +229,7 @@ class DelegatedAgentDecisionTest(_ProjectFixture, PgTestCase):
         self.assertEqual(self.apply("milestone", data, decision_id="same", version=0), first)
         with self.assertRaisesRegex(lifecycle.LifecycleError, "already used"):
             self.apply("milestone", data,
-                       approval=dict(APPROVAL, ref="ima:approval:other"),
+                       approval=dict(APPROVAL, ref="contoso:approval:other"),
                        decision_id="same", version=0)
 
 
