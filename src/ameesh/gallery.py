@@ -51,16 +51,7 @@ def _lots(db, scope):
 
 
 def _ci_by_lot(db, ids):
-    if not ids:
-        return {}
-    rows = db.query(
-        """SELECT DISTINCT ON (c.work_item_id, c.repo, c.workflow)
-                  c.work_item_id, c.workflow, c.status
-             FROM ci_runs c JOIN work_items w ON w.id = c.work_item_id
-            WHERE c.work_item_id = ANY(%s::bigint[]) AND c.head_sha = w.branch_head
-              AND c.superseded_by IS NULL
-            ORDER BY c.work_item_id, c.repo, c.workflow, c.run_id DESC""",
-        (ids,))
+    rows = storage.of(db).ci.at_heads(ids) if ids else []
     by_lot = {}
     for row in rows:
         by_lot.setdefault(row["work_item_id"], []).append(

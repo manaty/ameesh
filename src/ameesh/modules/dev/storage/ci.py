@@ -341,6 +341,19 @@ class CiResults(DevDomain, interface.CiResults):
             " ORDER BY first_seen_at DESC, run_id DESC LIMIT %%s" % RUN_COLUMNS,
             (int(work_item_id), int(limit)))
 
+    def at_heads(self, work_item_ids) -> list[dict]:
+        if not work_item_ids:
+            return []
+        return self.db.query(
+            """
+            SELECT DISTINCT ON (c.work_item_id, c.repo, c.workflow)
+                   c.work_item_id, c.workflow, c.status
+              FROM ci_runs c JOIN work_items w ON w.id = c.work_item_id
+             WHERE c.work_item_id = ANY(%s::bigint[]) AND c.head_sha = w.branch_head
+               AND c.superseded_by IS NULL
+             ORDER BY c.work_item_id, c.repo, c.workflow, c.run_id DESC
+            """, ([int(ident) for ident in work_item_ids],))
+
     def head_replaced(self, repo, branch, head_sha, run_id) -> bool:
         rows = self.db.query(
             """

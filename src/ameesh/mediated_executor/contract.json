@@ -5084,6 +5084,7 @@
     "observe_disk",
     "prune_disks",
     "add_failure",
+    "at_heads",
     "base_failures",
     "claim_guard_scan",
     "conclude",
