@@ -44,10 +44,12 @@ class HostUsageTest(unittest.TestCase):
                 ("2026-12-07T06:02:00+0000", "impl-1", ["run", "list", "--repo", "x"]),
                 ("2026-12-07T06:03:00+0000", "impl-2", ["pr", "view", "1"]),
                 ("2026-12-07T06:04:00+0000", "impl-2", ["pr", "merge", "1"]),
+                ("2026-12-07T06:05:00+0000", "", ["api", "--paginate", "repos/o/r/issues"]),
                 ("2026-12-07T07:00:00+0000", "impl-2", ["run", "list"])])
             direct = github_usage.direct_usage(d, HOUR)
-        self.assertEqual(direct["invocations"], 4)
-        self.assertEqual(direct["by_resource"], {"core": 2, "graphql": 1, "write": 1})
+        self.assertEqual(direct["invocations"], 5)
+        self.assertEqual(direct["by_resource"], {"core": 3, "graphql": 1, "write": 1})
+        self.assertEqual(direct["paginated"], 1)
         self.assertEqual(direct["top"][0],
                          {"agent": "impl-1", "command": "run list", "resource": "core",
                           "requests": 2})

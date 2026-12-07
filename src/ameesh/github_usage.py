@@ -92,6 +92,8 @@ def direct_usage(state_dir: str, hour: int) -> dict:
     prefix = time.strftime("%Y-%m-%dT%H:", time.gmtime(start))
     by = collections.Counter()
     resources = collections.Counter()
+    # `--paginate` : une invocation, autant d'appels que de pages (inconnu)
+    paginated = 0
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
@@ -108,10 +110,11 @@ def direct_usage(state_dir: str, hour: int) -> dict:
                 command = " ".join(a for a in argv[:2] if not a.startswith("-"))
                 by[(geste.get("agent") or "", command, bucket)] += 1
                 resources[bucket] += 1
+                paginated += int("--paginate" in argv)
     except OSError:
         pass
     return {"invocations": sum(by.values()), "by_resource": dict(resources),
-            "top": _top(by, ("agent", "command", "resource"))}
+            "paginated": paginated, "top": _top(by, ("agent", "command", "resource"))}
 
 
 def host_usage(state_dir: str, hour: int, *, host: str = "") -> dict:
@@ -186,6 +189,7 @@ def aggregate(usages: list[dict]) -> list[dict]:
             "shared_not_modified": int(shared.get("not_modified") or 0),
             "direct": int(direct.get("invocations") or 0),
             "direct_by_resource": direct.get("by_resource") or {},
+            "direct_paginated": int(direct.get("paginated") or 0),
             "top_shared": (shared.get("top") or [])[:5],
             "top_direct": (direct.get("top") or [])[:5]}
         for window, remaining in (usage.get("observed") or {}).items():
@@ -210,9 +214,11 @@ def render(rows: list[dict], *, limit: int = 5000) -> list[str]:
                      % (entry["label"], entry["attributed"], seen))
         for host, h in sorted(entry["hosts"].items(),
                               key=lambda kv: -(kv[1]["shared_cost"] + kv[1]["direct"])):
-            lines.append("  %-18s partagé %5d (+%d en 304)  gh directs %5d %s"
+            lines.append("  %-18s partagé %5d (+%d en 304)  gh directs %5d %s%s"
                          % (host, h["shared_cost"], h["shared_not_modified"], h["direct"],
-                            json.dumps(h["direct_by_resource"], sort_keys=True)))
+                            json.dumps(h["direct_by_resource"], sort_keys=True),
+                            " dont %d --paginate (pages non comptées)" % h["direct_paginated"]
+                            if h["direct_paginated"] else ""))
             for row in h["top_shared"][:3]:
                 lines.append("      partagé %5d  %s %s [%s]" % (
                     row["requests"], row.get("agent") or "-", row.get("caller") or "-",
