@@ -8083,9 +8083,17 @@ def notify_base_red(name: str, carrier: int, tests: list[str], *,
 def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
             composition: Composition, candidates: list[Candidate],
             tests: list[TestRun] | None, inclusion_rc: int,
-            freeze_seconds: float, composition_text: str = "", head: str = "") -> str:
+            freeze_seconds: float, composition_text: str = "", head: str = "",
+            root: Path | str | None = None) -> str:
     """Le corps de la PR ; `tests=None` seulement quand aucune série n'a été
-    consignée (#7740 : la poussée vient après elles)."""
+    consignée (#7740 : la poussée vient après elles).
+
+    #9953 : titres et lignes recopiés du registre passent par la garde
+    confidentialité de l'arbre composé `root` (par défaut celui de ce
+    script) : un titre qui cite un client devient « lot #N »."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from ameesh import client_privacy
+    public = client_privacy.PublicText(str(root or Path(__file__).resolve().parents[1]))
     by_lot = {candidate.lot: candidate for candidate in candidates}
     units = ", ".join("#%d" % unit.lot for unit in composition.units) or "aucun"
     discarded = ", ".join("#%d" % item.lot for item in composition.discarded) or "aucun"
@@ -8098,24 +8106,31 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         "- Unités : %s." % units,
         "- Écartés : %s." % discarded,
     ]
+    # garde illisible : seul le gabarit, déclaré ligne par ligne (porteur,
+    # cible, têtes, numéros, « lot #N »), reste lisible ; motifs, titres,
+    # lignes de tests et copie de composition sont masqués (revue dev3)
+    safe = list(lines)
     for item in composition.discarded:
         detail = (" — " + _one_line(item.detail)) if item.detail else ""
         lines.append("  - #%d : %s%s." % (item.lot, item.reason, detail))
     for unit in composition.units:
         candidate = by_lot.get(unit.lot)
-        title = _one_line(candidate.title if candidate else "")[:160]
+        title = public.title(unit.lot, _one_line(candidate.title if candidate else "")[:160])
         lines.append("- #%d `%s`%s" % (
             unit.lot, unit.source[:12], (": " + title) if title else ""))
+        if not title or title == "lot #%d" % unit.lot:
+            safe.append(lines[-1])        # « lot #N » : du gabarit, lisible
     if tests is None:
         lines.append("- Tests par unité : aucun résultat consigné dans ce "
                      "corps ; les séries directes jouent avant la poussée "
                      "(#7740).")
+        safe.append(lines[-1])
     else:
         lines.append("- Tests locaux : %s." % _tests_summary(tests))
         lines += ["  " + line for line in _inconclusive_lines(tests)]
         lines += ["  " + line for line in _unattributed_lines(tests)]
         lines += _direct_lines(composition, tests)
-    lines += [
+    footer = [
         "- Contrôle d'inclusion : %s." % ("vert" if inclusion_rc == 0 else "à lire"),
         "- Freeze-checks : vert (%.1f s)." % freeze_seconds,
         "- Enregistrement ameesh : porteur #%d, cible `%s`, tête `%s`."
@@ -8125,11 +8140,14 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         "« verdict non requis » reste au pilote." % carrier,
         "",
     ]
+    lines += footer
+    safe += footer
     if composition_text:
-        lines += ["## Copie de la composition", "",
-                  "Copie lisible ; l’instantané ameesh de cette tête fait autorité.",
-                  "", composition_text]
-    return "\n".join(lines)
+        header = ["## Copie de la composition", "",
+                  "Copie lisible ; l’instantané ameesh de cette tête fait autorité.", ""]
+        lines += header + [composition_text]
+        safe += header
+    return public.lines("\n".join(lines), safe=safe)
 
 
 def mail_body(*, name: str, target: str, base_sha: str, carrier: int,
@@ -8893,7 +8911,8 @@ def compose_packet(args: argparse.Namespace) -> int:
                            candidates=candidates, tests=tests,
                            inclusion_rc=inclusion_rc,
                            freeze_seconds=freeze_seconds,
-                           composition_text=manifest_text, head=head)
+                           composition_text=manifest_text, head=head,
+                           root=worktree)
 
         def freeze_changes() -> list[Discarded]:
             """#6566 : relit le gel des unités sur la base, juste avant la poussée.
