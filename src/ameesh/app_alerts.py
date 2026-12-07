@@ -352,7 +352,8 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
             raise AppAlertRefused("unknown_route",
                                   "route %s is not declared by application %s "
                                   "(`alerts.routes` of its card)" % (route, app))
-    urgent = declared.urgent if urgent is None else bool(urgent)
+    requested_urgent = None if urgent is None else bool(urgent)
+    urgent = declared.urgent if requested_urgent is None else requested_urgent
     _native(db)
     channels = list(policy.routes[route]) if route is not None else None
     live = deliverer(db, to, channels=channels, now=now)
@@ -372,7 +373,8 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
         " raised_by, route_channels, avatar, snapshot_episode)"
         " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)"
         " on conflict (app, type, key) do update set"
-        " recipient = excluded.recipient, route = excluded.route, urgent = excluded.urgent, text = excluded.text,"
+        " recipient = excluded.recipient, route = excluded.route,"
+        " urgent = case when app_alerts.resolved_at is not null then excluded.urgent else coalesce(%s, app_alerts.urgent) end, text = excluded.text,"
         " raised_by = case when app_alerts.resolved_at is not null then excluded.raised_by else app_alerts.raised_by end,"
         " raised_at = case when app_alerts.resolved_at is not null then clock_timestamp() else app_alerts.raised_at end,"
         " route_channels = case when app_alerts.resolved_at is not null then excluded.route_channels else app_alerts.route_channels end,"
@@ -384,9 +386,10 @@ def raise_alert(db, cfg, *, app: str, type: str, key: str, text: str,
         " where app_alerts.resolved_at is not null or (%s"
         " and app_alerts.recipient is not distinct from excluded.recipient"
         " and app_alerts.route is not distinct from excluded.route"
-        " and (app_alerts.text is distinct from excluded.text or app_alerts.urgent is distinct from excluded.urgent))"
+        " and (app_alerts.text is distinct from excluded.text or app_alerts.urgent is distinct from coalesce(%s, app_alerts.urgent)))"
         " returning revision",
-        (app, kind, key, to, route, urgent, body, actor, channels, avatar, update))
+        (app, kind, key, to, route, urgent, body, actor, channels, avatar,
+         requested_urgent, update, requested_urgent))
     row = get(db, app, kind, key) or {"app": app, "type": kind, "key": key}
     if not rows and update and (row.get("recipient") != to or row.get("route") != route):
         raise AppAlertRefused("recipient_changed", "update cannot change the recipient or route")

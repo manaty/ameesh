@@ -162,6 +162,17 @@ class _PgCase(PgTestCase):
 
 
 class RaiseResolveTest(_PgCase):
+    def test_update_without_severity_preserves_urgent(self):
+        self.raise_(urgent=True)
+        updated = self.raise_(text="six tickets", update=True)
+        self.assertTrue(updated["urgent"])
+        self.assertEqual((updated["state"], updated["revision"]), ("updated", 2))
+        same = self.raise_(text="six tickets", update=True)
+        self.assertTrue(same["urgent"])
+        self.assertEqual((same["state"], same["revision"]), ("open", 2))
+        self.resolve()
+        self.assertFalse(self.raise_(update=True)["urgent"])
+
     def test_update_revision_and_recipient(self):
         first = self.raise_()
         updated = self.raise_(text="six tickets", update=True)
