@@ -189,19 +189,21 @@ class ConsigneTest(unittest.TestCase):
         self.assertIn("$TMPDIR", orchestrateur)
         self.assertIn("500 Mo", orchestrateur)
 
-    def test_la_consigne_dit_que_tmpdir_est_vide_a_la_rotation(self):
-        """#9995 : $TMPDIR est vidé à la rotation de session (codex3 a perdu
-        un inventaire non commité, #9983) ; le texte injecté doit le dire et
-        renvoyer vers le dossier work/ pour ce qui doit survivre."""
-        phrase = ("Emptied at session rotation: commit, or keep under your "
-                  "work/ directory, what must survive.")
+    def test_la_consigne_dit_que_tmpdir_peut_etre_vide(self):
+        """#9995 : $TMPDIR peut être vidé à l'ouverture d'une session neuve
+        (codex3 a perdu un inventaire non commité, #9983 ; une rotation qui
+        reprend un travail en cours le garde, #2610) ; le texte injecté doit
+        le dire et renvoyer vers le dossier work/ pour ce qui doit survivre."""
+        phrase = ("May be emptied when a new session opens: commit, or keep "
+                  "under your work/ directory, what must survive.")
         self.assertIn(phrase, adapters.TMP_NOTE)
         texte = mail._assemble("mail", ["— message n°1 de a :\n> x"], 0)
         self.assertIn(phrase, texte)
         racine = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(racine, "docs", "ORCHESTRATEUR.md"), encoding="utf-8") as fh:
             orchestrateur = fh.read()
-        self.assertIn("vidé au premier tour d'une session neuve", orchestrateur)
+        self.assertIn("peut être vidé au premier tour d'une session neuve", orchestrateur)
+        self.assertIn("#2610", orchestrateur)
         self.assertIn("dossier `work/`", orchestrateur)
 
 
