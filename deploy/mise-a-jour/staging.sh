@@ -124,8 +124,14 @@
 # manaty-mesh-1) est specifique : son `controler` vert et une sonde croisee
 # remise a une persona menee d'un AUTRE hote canonique, posterieure a son
 # redemarrage — la remise traverse alors sa base (actif.py ; avis R2 B1 #1323).
-# Un hote a executants garde la regle locale : une sante `sans-sonde` (aucune
-# persona menee) n'atteste rien, et une remise croisee n'y est pas acceptee.
+# Un hote a executants garde la regle locale : une sante `sans-sonde` (personas
+# menees toutes occupees ou en pause) n'atteste rien, et une remise croisee n'y
+# est pas acceptee ; `auto` sans aucune persona menee rend `sans-objet` (#9946).
+# #9946 : quand l'hote est prouve en drainage (draining/returning, prises
+# fermees) ou n'a aucune persona menee, aucune remise n'est observable : la
+# sonde est `sans-objet` (code 4), tracee `sans-objet`, ni retour ni report au
+# staging suivant ; installer/redemarrer/controler restent exiges et prouves,
+# et l'attestation porte le motif une fois (`sans_objet`).
 #
 # Etapes : verifier chaque hote (lecture seule) ; sauvegarder puis migrer REF
 # (additif seulement, base partagee) — la sauvegarde est celle du poste ; quand
@@ -159,7 +165,9 @@
 # verdict, message de sonde remis, destinataire, delai) : c'est la preuve
 # structuree que actif.py exige (#1323) ; un verdict `sans-sonde` n'en est pas
 # une : l'attestation le dit pour cet hote (« sonde non concluante »), sans
-# le compter comme prouve (#4126).
+# le compter comme prouve (#4126). Un verdict `sans-objet` (#9946) ne prouve
+# pas non plus la remise, mais il nomme un etat attendu (drainage, aucune
+# persona menee) et n'est pas reporte : actif.py le porte comme tel.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -207,6 +215,9 @@ ATTENTE_COURRIER=${ATTENTE_COURRIER:-300}
 ATTENTE_CIBLE=${ATTENTE_CIBLE:-300}
 #: hotes dont la sonde n'a pas conclu (#4126) : nommes en fin de sequence
 NON_CONCLUANTS=()
+#: #9946 : hotes dont la sonde est sans objet (en drainage ou sans persona
+#: menee) : classement attendu, ni retour ni report au staging suivant
+SANS_OBJET=()
 SOUFFRANCE_COURRIER=${SOUFFRANCE_COURRIER:-900}
 NOTIF_STAGING=${NOTIF_STAGING:-mesh-design}
 #: #9623 : les fichiers root de l'adaptateur VM (/opt/ameesh-vm-adapter) ne
@@ -938,9 +949,12 @@ copier_journal_outils() {  # source locale distant
 }
 # Verdict d'une sonde de courrier (#3976, canon §3) : « ok » (code 0), « ko »
 # (code 1 ET rapport JSON de sante-courrier.py au verdict ko : la sonde a
-# tourne et constate un defaut de l'hote), sinon « non-concluant » : outil
-# absent (126, 127), ssh en echec (255), base injoignable (verdict
-# non-concluant, code 3), sortie sans rapport. Seul « ko » rend l'hote malsain.
+# tourne et constate un defaut de l'hote), « sans-objet » (code 4 ET rapport
+# au verdict sans-objet : hote en drainage ou sans persona menee, aucune
+# remise possible ; #9946, classement attendu et non reporte), sinon
+# « non-concluant » : outil absent (126, 127), ssh en echec (255), base
+# injoignable (verdict non-concluant, code 3), sortie sans rapport. Seul
+# « ko » rend l'hote malsain.
 verdict_sonde() {  # code sortie
   [ "$1" = 0 ] && { echo ok; return; }
   if [ "$1" = 1 ] && printf '%s\n' "$2" | python3 -c 'import json, sys
@@ -951,9 +965,23 @@ except (IndexError, ValueError):
     raise SystemExit(1)
 raise SystemExit(0 if isinstance(rapport, dict) and rapport.get("verdict") == "ko" else 1)'; then
     echo ko
-  else
-    echo non-concluant
+    return
   fi
+  if [ "$1" = 4 ] && printf '%s\n' "$2" | python3 -c 'import json, sys
+lignes = [l for l in sys.stdin.read().splitlines() if l.strip()]
+try:
+    rapport = json.loads(lignes[-1])
+except (IndexError, ValueError):
+    raise SystemExit(1)
+sans = rapport.get("sans_objet") if isinstance(rapport, dict) else None
+raise SystemExit(0 if (isinstance(rapport, dict)
+                       and rapport.get("verdict") == "sans-objet"
+                       and isinstance(sans, dict)
+                       and str(sans.get("raison") or "").strip()) else 1)'; then
+    echo sans-objet
+    return
+  fi
+  echo non-concluant
 }
 # #7785 : les personas dont l'unité runner est désactivée ou masquée sur
 # l'hôte, lues par le script de déploiement de cet hôte (vm.sh agents /
@@ -1012,12 +1040,19 @@ sante_hote() {  # nom [jamais] : la preuve (rapport JSON) va dans SANTE_DETAIL
   printf '%s\n' "$sortie"
   SANTE_DETAIL=$sortie
   # 3 : la sonde n'a pas pu tourner ou conclure (non concluant), jamais un hote malsain
+  # 4 : #9946, sonde sans objet (hote en drainage ou sans persona menee) :
+  # attendue, ni echec ni report au staging suivant ; install/control prouves.
   case "$(verdict_sonde "$rc" "$sortie")" in
     ok) if [ "$rc_venv" != 0 ]; then
       SANTE_RC=3
       SANTE_DETAIL=$(python3 -c 'import json,sys; print(json.dumps({"hote":sys.argv[1], "sha":sys.argv[2], "verdict":"non-concluant", "pourquoi":"venv vivant illisible"}))' "$nom" "$SHA")
       return 3
     fi; return 0 ;;
+    sans-objet) if [ "$rc_venv" != 0 ]; then
+      SANTE_RC=3
+      SANTE_DETAIL=$(python3 -c 'import json,sys; print(json.dumps({"hote":sys.argv[1], "sha":sys.argv[2], "verdict":"non-concluant", "pourquoi":"venv vivant illisible"}))' "$nom" "$SHA")
+      return 3
+    fi; return 4 ;;
     ko) return 1 ;;
     *) SANTE_RC=$rc; return 3 ;;
   esac
@@ -1201,6 +1236,19 @@ sonde_non_concluante() {  # nom
   echo "!! $nom : $detail ; $nom reste sur $SHA_TRAVE, la sequence continue (mention dans l'attestation)" >&2
   notifier "staging : sante de $nom non concluante, sequence poursuivie sans retour" \
     "Le staging $SHA_TRAVE a installe, redemarre et controle $nom, mais sa sante n'a pas conclu ($detail). Non concluant (canon §3) : $nom n'est PAS remis en arriere et la sequence continue ; l'attestation portera « sonde non concluante » pour $nom, a reprendre au staging suivant. Sortie de la sonde : ${SANTE_DETAIL:-vide}. Trace : $JOURNAL"
+}
+
+# #9946 : sonde sans objet (hote en drainage ou sans persona menee). Aucun tour
+# ne peut la recevoir, donc aucune remise reelle n'est observable : c'est un
+# etat ATTENDU, pas un non-concluant a repeter. Aucun retour, aucune
+# notification de sante (le courrier « staging actif » porte le motif une
+# fois) ; l'hote reste prouve par installer/redemarrer/controler.
+sonde_sans_objet() {  # nom
+  local nom=$1 detail
+  detail="sonde sans objet (hote en drainage ou sans persona menee), install/control prouves"
+  trace "$nom" sante sans-objet "${SANTE_DETAIL:-$detail}" "$SANTE_DETAIL"
+  SANS_OBJET+=("$nom")
+  echo ".. $nom : sonde sans objet (hote en drainage ou sans persona menee, non reportee) ; installation et controles verts, sequence continue" >&2
 }
 
 # --- plan -----------------------------------------------------------------
@@ -1967,6 +2015,7 @@ print("%s\t%s\t%s" % (data.get("verdict") or "non-concluant",
   case $rc in
     0) ;;
     3) sonde_non_concluante "$nom"; continue ;;
+    4) sonde_sans_objet "$nom"; continue ;;
     *) echec_hote "$nom" sante "sante en echec" ;;
   esac
   # `detail` reste le rapport JSON (lu par actif.py) ; le meme contenu part en
@@ -2020,6 +2069,9 @@ if [ "${#CONTROLES_VM_RETARD[@]}" -gt 0 ] \
 fi
 
 etape "sequence staging terminee : ${HOTES[*]} sur $SHA_TRAVE"
+if [ "${#SANS_OBJET[@]}" -gt 0 ]; then
+  echo "sonde sans objet (hote en drainage ou sans persona menee, non reportee) : ${SANS_OBJET[*]}" >&2
+fi
 if [ "${#NON_CONCLUANTS[@]}" -gt 0 ]; then
   echo "sonde non concluante (reportee au staging suivant) : ${NON_CONCLUANTS[*]}" >&2
 fi

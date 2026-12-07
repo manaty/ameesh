@@ -341,9 +341,28 @@ humaines sans exécuteur, porte-clé compris, non bloquant). L’événement por
 aussi ce rapport comme objet
 `rapport`, et une notification d’échec le reprend en clair : un KO de sonde
 garde son message, son destinataire et son motif, jamais un simple « santé en
-échec » (#2190). Un verdict `sans-sonde` — `SONDE_<HOTE>=jamais`, `auto` sans
-persona menée, ou toutes les personas menées occupées ou en pause opérateur —
-ne prouve aucune remise.
+échec » (#2190). Un verdict `sans-sonde` — `SONDE_<HOTE>=jamais`, ou toutes
+les personas menées occupées ou en pause opérateur — ne prouve aucune remise ;
+`auto` sans aucune persona menée rend désormais `sans-objet` (#9946,
+ci-dessous).
+
+Depuis #9946, une sonde **sans objet** ne se confond plus avec un
+non-concluant à répéter : quand aucune remise réelle n’est possible pour un
+motif attendu — hôte prouvé `draining`/`returning` aux prises fermées, fermé
+par une release (`gate_state`), ou aucune persona menée (aucun bail vivant)
+sur un hôte ouvert — le rapport rend `verdict: sans-objet` (code 4) et nomme
+le motif dans `sans_objet` (`hote-en-drainage` ou `sans-persona-menee`) avec
+sa `raison` en clair. La séquence trace `sante`/`sans-objet`, ne notifie pas
+d’échec et poursuit : l’hôte reste prouvé par
+`installer`/`redemarrer`/`controler`, et l’attestation le range dans
+`sans_objet` (jamais dans `non_concluants`, sans report « staging suivant »).
+Le motif ne s’applique qu’à `--sonde auto` : une sonde nommée, forcée ou
+désactivée garde la classification de l’opérateur ; une remise réellement
+partie, même sans réponse, reste `non-concluant` ; un négatif reste `ko`. La
+sonde croisée d’un serveur sans exécutant n’est jamais sans objet : l’absence
+de persona locale y est la règle, pas un motif. Un état sans objet ne prouve
+pas la chaîne pour autant : sans au moins une sonde réellement remise sur
+l’ensemble des hôtes, aucun signal de réussite n’est émis (#4126).
 
 La sonde ne vise qu’une persona **menée et libre** (bail vivant, pas en tour,
 pas en pause opérateur) : une persona occupée ne reçoit le courrier qu’à la fin
@@ -709,10 +728,12 @@ la séquence, les preuves `installer`/`redemarrer`/`controler`/`sante`, les lots
 concernés et, s’il y a lieu, le poste reporté avec sa raison. Un échec, un
 retour automatique, une séquence partielle de VM (`--hotes`), un journal d’une
 autre exécution ou une santé sans sonde de remise réelle (`--sans-sonde`,
-`SONDE_<HOTE>=jamais`, `auto` sans persona menée, ou toutes occupées ou en
-pause) n’émettent **aucun signal de réussite** :
-chaque événement de la fenêtre doit porter le commit visé, et le message de sonde est
-relu en base
+`SONDE_<HOTE>=jamais`, ou toutes les personas menées occupées ou en pause)
+n’émettent **aucun signal de réussite** ; un hôte `sans-objet` (#9946 :
+drainage, aucune persona menée) est nommé avec son motif et ne compte pas
+comme preuve, donc le signal n’est émis que si un autre hôte prouve une remise
+réelle. Chaque événement de la fenêtre doit porter le commit visé, et le
+message de sonde est relu en base
 (expéditeur système, destinataire, hôte, commit, remise effective). Aucune
 clôture de lot n’est automatique : le rapporteur reprend lui-même sa
 vérification après déploiement.
