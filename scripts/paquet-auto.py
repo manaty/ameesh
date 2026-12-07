@@ -8044,30 +8044,31 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         "- Unités : %s." % units,
         "- Écartés : %s." % discarded,
     ]
-    # lignes recopiées du registre : seules masquées en bloc si la garde est
-    # illisible, le gabarit (porteur, cible, têtes) reste lisible
-    registry: list[str] = []
+    # garde illisible : seul le gabarit, déclaré ligne par ligne (porteur,
+    # cible, têtes, numéros, « lot #N »), reste lisible ; motifs, titres,
+    # lignes de tests et copie de composition sont masqués (revue dev3)
+    safe = list(lines)
     for item in composition.discarded:
         detail = (" — " + _one_line(item.detail)) if item.detail else ""
         lines.append("  - #%d : %s%s." % (item.lot, item.reason, detail))
-        registry.append(lines[-1])
     for unit in composition.units:
         candidate = by_lot.get(unit.lot)
         title = public.title(unit.lot, _one_line(candidate.title if candidate else "")[:160])
         lines.append("- #%d `%s`%s" % (
             unit.lot, unit.source[:12], (": " + title) if title else ""))
-        if title and title != "lot #%d" % unit.lot:
-            registry.append(lines[-1])    # « lot #N » : du gabarit, lisible
+        if not title or title == "lot #%d" % unit.lot:
+            safe.append(lines[-1])        # « lot #N » : du gabarit, lisible
     if tests is None:
         lines.append("- Tests par unité : aucun résultat consigné dans ce "
                      "corps ; les séries directes jouent avant la poussée "
                      "(#7740).")
+        safe.append(lines[-1])
     else:
         lines.append("- Tests locaux : %s." % _tests_summary(tests))
         lines += ["  " + line for line in _inconclusive_lines(tests)]
         lines += ["  " + line for line in _unattributed_lines(tests)]
         lines += _direct_lines(composition, tests)
-    lines += [
+    footer = [
         "- Contrôle d'inclusion : %s." % ("vert" if inclusion_rc == 0 else "à lire"),
         "- Freeze-checks : vert (%.1f s)." % freeze_seconds,
         "- Enregistrement ameesh : porteur #%d, cible `%s`, tête `%s`."
@@ -8077,13 +8078,14 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         "« verdict non requis » reste au pilote." % carrier,
         "",
     ]
+    lines += footer
+    safe += footer
     if composition_text:
-        lines += ["## Copie de la composition", "",
-                  "Copie lisible ; l’instantané ameesh de cette tête fait autorité.",
-                  "", composition_text]
-        registry.append(composition_text)
-    return public.lines("\n".join(lines),
-                        safe=[line for line in lines if line not in registry])
+        header = ["## Copie de la composition", "",
+                  "Copie lisible ; l’instantané ameesh de cette tête fait autorité.", ""]
+        lines += header + [composition_text]
+        safe += header
+    return public.lines("\n".join(lines), safe=safe)
 
 
 def mail_body(*, name: str, target: str, base_sha: str, carrier: int,

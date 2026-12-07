@@ -2410,6 +2410,23 @@ def tree_proof_text(head: str, proof: dict) -> str:
             + ("; non concluants: " + "; ".join(caveats) if caveats else ""))
 
 
+def finish_notes(repo: str, base: str, notes: str, *, go, version: str,
+                 floor_reason: str, checked) -> str:
+    """Les ajouts du plan aux notes (go d'une majeure, checks non concluants),
+    puis la garde #9953 de `base` sur le texte entier (revue dev3 : le motif
+    d'une majeure et les noms de checks ne passaient pas par la garde)."""
+    if go is not None:
+        notes += ("\n\n## Version majeure\n\n%s : go signé de l'owner, décision #%d "
+                  "(%s).\n" % (version, go, _clean(floor_reason, 300)))
+    for checked_sha, checked_reading in checked:
+        if checked_reading.get("inconclusive"):
+            notes += ("\n\n## Checks non concluants (non bloquants, règle owner du 23/10)\n\n"
+                      "Sur le commit %s : %s. Aucun n'est un rouge prouvé ; ils sont "
+                      "consignés pour correction.\n"
+                      % (checked_sha[:12], ", ".join(checked_reading["inconclusive"])))
+    return client_privacy.PublicText.at(repo, base).lines(notes)
+
+
 def build_plan(cfg, project: ProjectRelease, *, now: float,
                version: str | None = None, db=None, state=None,
                ask: bool = True, slot: tuple[float, str] | None = None) -> Plan:
@@ -2535,20 +2552,13 @@ def build_plan(cfg, project: ProjectRelease, *, now: float,
         migrations=migrations,
         runs=[tree_proof_text(head, tree_proof)] if tree_proof else None,
         version_bump=project.version_bump)
-    if go is not None:
-        notes += ("\n\n## Version majeure\n\n%s : go signé de l'owner, décision #%d "
-                  "(%s).\n" % (version, go, _clean(floor_reason, 300)))
     # #3085 : un résultat non concluant ne retient pas la release ; il est
     # cité dans les notes et un lot de correction s'ouvre (règle owner 23/10).
     checked = [(head, reading)]
     if base != head:
         checked.append((base, base_reading))
-    for checked_sha, checked_reading in checked:
-        if checked_reading.get("inconclusive"):
-            notes += ("\n\n## Checks non concluants (non bloquants, règle owner du 23/10)\n\n"
-                      "Sur le commit %s : %s. Aucun n'est un rouge prouvé ; ils sont "
-                      "consignés pour correction.\n"
-                      % (checked_sha[:12], ", ".join(checked_reading["inconclusive"])))
+    notes = finish_notes(project.repo, base, notes, go=go, version=version,
+                         floor_reason=floor_reason, checked=checked)
     return Plan(project=project, rules=rules, canon_commit=source.commit,
                 cutoff_at=cutoff_at, cutoff_label=cutoff_label, head=head, ci=reading,
                 green=green, last_green=green_commit, base=base, current_version=current,

@@ -184,6 +184,47 @@ class CopiesPubliquesTest(unittest.TestCase):
         self.assertNotIn("autre ligne", body)
         self.assertNotIn("fichiers :", body)
 
+    def test_corps_de_pr_lignes_de_tests_garde_illisible(self):
+        """Revue dev3 sur 12caed2e : sous garde illisible, seul le gabarit
+        déclaré reste lisible ; les lignes de tests sont masquées."""
+        with open(os.path.join(self.root, client_privacy.PRINTS), "w") as h:
+            h.write("illisible\n")
+        composition = paquet_auto.Composition(
+            units=[paquet_auto.Unit(7, "a" * 40, "c" * 40)], discarded=[], head="e" * 40)
+        run = paquet_auto.TestRun(label="unité #7", modules=["tests.test_x"],
+                                  returncode=None, output="", seconds=0.0,
+                                  not_started="FakeClient")
+        body = paquet_auto.pr_body(
+            name="h-test", target="main", base_sha="f" * 40, carrier=5,
+            composition=composition, candidates=[], tests=[run],
+            inclusion_rc=0, freeze_seconds=1.0, root=self.root)
+        self.assertNotIn("fakeclient", body.lower())
+        self.assertTrue(body.startswith("ameesh-work: 5\n"))
+        self.assertIn("porteur #5", body)
+
+    def test_ajouts_du_plan_de_release_sous_la_garde(self):
+        """Revue dev3 sur 12caed2e : motif d'une majeure et noms de checks
+        non concluants, ajoutés après generate_notes, passent par la garde."""
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo)
+        _guarded_root(repo)
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "g"]):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
+        checked = [("a" * 40, {"inconclusive": ["check-fakeclient"]})]
+        notes = release_cutoff.finish_notes(
+            repo, "HEAD", "Notes.\n", go=12, version="3.0.0",
+            floor_reason="motif FakeClient", checked=checked)
+        self.assertNotIn("fakeclient", notes.lower())
+        self.assertIn("Notes.", notes)
+        self.assertIn("## Version majeure", notes)
+        self.assertEqual([], _scan(repo, notes))
+        clean = release_cutoff.finish_notes(
+            repo, "HEAD", "Notes.\n", go=12, version="3.0.0",
+            floor_reason="sujet public", checked=[("a" * 40, {"inconclusive": ["lint"]})])
+        self.assertIn("sujet public", clean)
+        self.assertIn("lint", clean)
+
     def test_notes_de_release_garde_illisible(self):
         repo = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, repo)
