@@ -2,7 +2,7 @@
 # #7699 (P6 de #7633) : forme d'une VolumeSnapshotClass de référence.
 #
 # Ce fichier n'est PAS dans kustomization.yaml : un VolumeSnapshotClass est
-# cluster-scoped, fourni par le CSI du cluster (TPK/IMA), et son `driver`
+# cluster-scoped, fourni par le CSI du cluster (Contoso), et son `driver`
 # dépend du stockage réel. Le créer est un geste d'opérateur, pas un objet du
 # pod. `deletionPolicy: Retain` garde le snapshot après suppression de l'objet
 # (une sauvegarde ne disparaît pas avec son manifeste).

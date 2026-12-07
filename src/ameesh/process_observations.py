@@ -396,7 +396,7 @@ def _record_observation(value: Any) -> dict:
         if provenance["kind"] not in (PROVENANCE_STAGING, PROVENANCE_RELEASE):
             raise ValueError("deployed observation without a native staging proof")
     else:
-        # #4425 : le contrat QA IMA (#796) n'existe pas ; aucun pass/fail QA
+        # #4425 : le contrat QA Contoso (#796) n'existe pas ; aucun pass/fail QA
         # n'entre dans le journal avant lui. Sans cette garde, l'API
         # d'ecriture contournerait le refus de configuration et une preuve QA
         # inventee satisferait staging_pass/staging_failure/repair_started.
@@ -766,7 +766,7 @@ def source_from_config(section: Any) -> Source:
                           "a token value is never read from the configuration")
     qa = section.get("qa", raw.get("qa"))
     if qa:
-        # #4425 : le contrat du format QA est le ticket externe IMA #796.
+        # #4425 : le contrat du format QA est le ticket externe Contoso #796.
         raise ReaderError(
             "reader-config",
             "QA observation contract is not installed: no envelope is invented")

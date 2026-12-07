@@ -1092,7 +1092,7 @@ class ContractRevisionTreeTest(unittest.TestCase):
         if self.fragments():
             self.skipTest("lot tree: revision fragments are not folded yet")
         text = CONTRACT.read_text(encoding="utf-8")
-        block = text.split("\nThe [IMA mapping]", 1)[0]
+        block = text.split("\nThe [Contoso mapping]", 1)[0]
         numbers = [int(major) * 1000 + int(minor) for major, minor in re.findall(
             r"(?m)^Revision (\d+)\.(\d+) adds\b", block)]
         self.assertTrue(numbers, "no revision line in the contract")

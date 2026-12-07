@@ -9,6 +9,6 @@ directory into a real distribution for `importlib.metadata`: adding this
 directory to `sys.path` lets the tests exercise the actual
 `ameesh.modules` entry-point discovery, not only a mocked one.
 
-A production descriptor (for example ThePackengers' private one) is built and
+A production descriptor (for example Contoso' private one) is built and
 installed from its own private repository the same way; its name and types are
 chosen by its owner, and ameesh only provides the generic loading mechanism.

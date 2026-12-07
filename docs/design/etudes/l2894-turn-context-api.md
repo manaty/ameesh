@@ -1,16 +1,16 @@
 ---
 type: Study
 title: "Study — a supported turn-context and turn-observation API for integrations"
-description: "TPK #2167 (lot #2894): the runner hands every turn a versioned, lease-fenced context (delivered requests, turn identity, accounting marker and reservation); `ameesh turn current --json` reads it inside the turn; `ameesh turn observe` and the read API expose execution, delivery and accounting state to supervisors; versioning guarantees and implementation lots. Owner decision #120568 (2026-10-21, option a) approved it as written."
+description: "Contoso #2167 (lot #2894): the runner hands every turn a versioned, lease-fenced context (delivered requests, turn identity, accounting marker and reservation); `ameesh turn current --json` reads it inside the turn; `ameesh turn observe` and the read API expose execution, delivery and accounting state to supervisors; versioning guarantees and implementation lots. Owner decision #120568 (2026-10-21, option a) approved it as written."
 status: stable
 tags: [api, tour, bail, comptabilite, integrations, versioning]
 generated: { by: "mty-amh-impl-08/deepseek", at: "2026-10-20T21:45:00+00:00" }
 sources:
-  - { resource: "https://github.com/manaty/ameesh/issues/2167", title: "TPK request: supported turn-context and turn-observation API (current request, lease, accounting)" }
+  - { resource: "https://github.com/manaty/ameesh/issues/2167", title: "Contoso request: supported turn-context and turn-observation API (current request, lease, accounting)" }
   - { resource: "https://github.com/manaty/ameesh/issues/2166", title: "PendingSpend.clear_if precision; lot #2893, target v1.17.0" }
-  - { resource: "https://github.com/thepackengers/issue-manager-agent/issues/819", title: "IMA document edits: 3–7 s target, per-call bridge spawns, one authorization per turn" }
-  - { resource: "https://github.com/thepackengers/issue-manager-agent/issues/811", title: "IMA document agents: failing tool calls and a turn left running" }
-  - { resource: "https://github.com/thepackengers/issue-manager-agent/issues/704", title: "IMA-on-ameesh migration, staged" }
+  - { resource: "contoso/contoso-agent#819", title: "Contoso document edits: 3–7 s target, per-call bridge spawns, one authorization per turn" }
+  - { resource: "contoso/contoso-agent#811", title: "Contoso document agents: failing tool calls and a turn left running" }
+  - { resource: "contoso/contoso-agent#704", title: "Contoso-on-ameesh migration, staged" }
   - { resource: "../../../src/ameesh/runner.py", title: "turn launch: identity env, mail reservation/delivery, accounting marker and account reservation" }
   - { resource: "../../../src/ameesh/identity.py", title: "lease-bound session identity" }
   - { resource: "../../../src/ameesh/resident_runner.py", title: "per-turn file of a resident process (AMEESH_TURN_ID_FILE)" }
@@ -32,20 +32,20 @@ answer to two questions:
   integration correlates its own reply), and the state of the agent and of the
   turn's accounting.
 
-TPK's IMA document runtime is the first consumer. Its private facade,
+Contoso's document runtime is the first consumer. Its private facade,
 `scripts/ameesh-mailbox-bridge.py`, currently serves four operations by reading
 `agent_mailbox`, `agent_registry`, `spend_pending` and `account_reservations`
 directly:
 
 | Operation | What it reads today | Why it hurts |
 |---|---|---|
-| `pending` | live lease; an undelivered `request` from a fixed sender with an `ima` payload | one Python spawn and one DB connection per tool call (1–3 s, #819); re-implements the lease fence |
+| `pending` | live lease; an undelivered `request` from a fixed sender with an `contoso` payload | one Python spawn and one DB connection per tool call (1–3 s, #819); re-implements the lease fence |
 | `reply` | live lease under lock; the request row | same latency; the mailbox protocol is reimplemented |
 | `observe` | agent row, `spend_pending`, `turn_in_progress`, `agent_mailbox.delivered_at` | re-derives "quiescent" and "accounting pending" from internal state |
 | `lookup` / `submit` | `agent_mailbox` by a payload key, under an advisory lock | dedup protocol of the integration, on internal columns |
 
 Two recent incidents make the cost concrete. A turn stayed `running` for hours
-because IMA's observation waited for "no pending accounting" while
+because Contoso's observation waited for "no pending accounting" while
 `PendingSpend.clear_if` left the marker after settlement (#2166, lot #2893). And
 a tool call re-authorised the request on every call, so a stale or other-epoch
 turn was not fenced by the protocol itself (#819).
@@ -111,14 +111,14 @@ like the other `*_ts` fields of the CLI):
   "requests": [
     {
       "id": 123456,
-      "sender": "doc-ima-…",
+      "sender": "doc-contoso-…",
       "kind": "request",
       "created_ts": 1792531300.000,
       "delivered_ts": null,
       "work_item_id": null,
       "redelivered": false,
       "body": "…",
-      "payload": {"ima": {"…": "…"}}
+      "payload": {"contoso": {"…": "…"}}
     }
   ],
   "agent": {
@@ -330,7 +330,7 @@ consumer's re-derivation:
   pending accounting: a stale marker after settlement must read as `settled`,
   which is exactly what #2166 broke. #2893 still fixes the marker; the
   observation contract remains correct either way.
-- `quiescent` is the exact conjunction IMA needs, over an **explicit
+- `quiescent` is the exact conjunction Contoso needs, over an **explicit
   allowlist** of accounting states:
 
   ```
@@ -401,7 +401,7 @@ proposed: the context is per turn regardless of the process lifetime.
 - **Performance**: a tool call reads the file, target under 2 ms; `ameesh turn
   current --local` target under 150 ms (Python startup); the verified command
   is two indexed reads. These are acceptance targets, measured in the
-  implementation lot on the IMA document path (#819: non-model overhead ≤ 3 s
+  implementation lot on the Contoso document path (#819: non-model overhead ≤ 3 s
   per turn).
 - **Tests**: contract tests for both schemas, a fake-harness end-to-end
   (mail → turn → context → observation), lease loss → not current, a resident
@@ -414,7 +414,7 @@ proposed: the context is per turn regardless of the process lifetime.
 
 # What this note does not cover
 
-- **Dispatch idempotency** (`lookup`/`submit` in IMA's bridge). Request
+- **Dispatch idempotency** (`lookup`/`submit` in Contoso's bridge). Request
   submission stays on the existing `mail.send` / `ameesh mail send` path; the
   remaining direct read is a payload-key lookup. A companion lot can add a
   generic `idempotency_key` to `ameesh mail send` (same key + same content →
@@ -440,7 +440,7 @@ proposed: the context is per turn regardless of the process lifetime.
 |---|---|---|
 | A | Turn id allocated first; `turn-context.json` + `AMEESH_TURN_CONTEXT`; `ameesh turn current` with the `--expect-turn` reuse fence; `meta.consigne.turn`; contract tests including resident A→B same-lease | runner/accounting: sensitive, another family's review and green CI (§2). ~2 days |
 | B | `ameesh turn observe`; `/api/v1/turns` and `/api/v1/requests`; OpenAPI; docs and contract tests | ~1.5 days |
-| C | IMA bridge migration (TPK): read the context file, use `turn observe`; drop the direct reads it can drop | outside ameesh; acceptance on the document path (#819) |
+| C | Contoso bridge migration (Contoso): read the context file, use `turn observe`; drop the direct reads it can drop | outside ameesh; acceptance on the document path (#819) |
 | D (optional) | generic `mail send --idempotency-key`; `mail show` | companion, separate sensitive review |
 
 # Decision taken
@@ -448,7 +448,7 @@ proposed: the context is per turn regardless of the process lifetime.
 Owner decision #120568 (2026-10-21, option a): the shape above is **approved
 as written** — the file + `ameesh turn current` + observation CLI/read API,
 with the two versioned schemas and the guarantees; implementation lots A and
-B, then the IMA migration C. The alternatives (b: CLI/read API only; c:
+B, then the Contoso migration C. The alternatives (b: CLI/read API only; c:
 document only; d: amend) were not retained.
 
 Post-sign-off review (blocked verdict on `38731676`, 2026-10-21) tightened the

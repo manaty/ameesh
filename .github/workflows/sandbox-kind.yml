@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# #8246 (TPK #2202 S6a) — qualification de bout en bout du chemin sandbox sur
+# #8246 (Contoso #2202 S6a) — qualification de bout en bout du chemin sandbox sur
 # un cluster kind JETABLE.
 #
 # Ce workflow ne se déclenche QUE manuellement (`workflow_dispatch`) : un lot

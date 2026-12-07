@@ -20,9 +20,9 @@ The runner reads it again whenever its stamp changes (mtime, size, inode),
 on every pass of the main loop, right after the configuration reload.
 
 ```
-# IMA document agents
-ima-doc-1042
-ima-doc-1043, ima-role-triage
+# Contoso document agents
+contoso-doc-1042
+contoso-doc-1043, contoso-role-triage
 ```
 
 The format:
@@ -80,7 +80,7 @@ Some cases are not retirement:
 
 ## Out of scope
 
-- IMA's per-member provisioning.
+- Contoso's per-member provisioning.
 - A governed non-Git registry for per-member agents (item 4 of the ticket).
 
 Both are left for a decision on the ticket.

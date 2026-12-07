@@ -527,9 +527,9 @@ class MediatedCompatTest(unittest.TestCase):
         with mock.patch.object(cost.storage, "of", return_value=fake):
             self._book()._insert_turn_cost(
                 agent="a1", spend_key="k", service_tier="fast",
-                attribution={"source": "ima"}, inputs=("m1",))
+                attribution={"source": "contoso"}, inputs=("m1",))
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1]["attribution"], {"source": "ima"})
+        self.assertEqual(calls[1]["attribution"], {"source": "contoso"})
         self.assertEqual(calls[1]["inputs"], ("m1",))
         self.assertNotIn("service_tier", calls[1])
 

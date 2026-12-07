@@ -22,7 +22,7 @@ doc-links de mty-amh-docs-01 14:03Z (#836, #1406).
 |---|---|---|---|---|
 | 1 | #836 | `c2104bedc2af` (tête gelée) | `9d263f78e70c` | DOC-LINKS-TEST-TMP : nettoyer les arbres temporaires du vérificateur ; léger, relecture après fusion (avis cx1 en trace) ; 1 f. +3/−1 |
 | 2 | #1406 | `79f876afbf7a` (tête gelée, rebasée sur `b50b2be2b`) | `7c38e8ed2c70` | liens de documentation : mieux analyser les blocs et les ancres ; léger, 0 avis requis, relecture après fusion ; 2 f. +176/−56 |
-| 3 | #2326 | `fb7261817334` (tête gelée) | `ec19311fa96e` | ménage tmp : l'exécuteur ima supprime les worktrees manaty créés à la racine partagée ; léger, avis dev2 ; 3 f. +81/−4 |
+| 3 | #2326 | `fb7261817334` (tête gelée) | `ec19311fa96e` | ménage tmp : l'exécuteur contoso supprime les worktrees manaty créés à la racine partagée ; léger, avis dev2 ; 3 f. +81/−4 |
 | 4 | #2384 | `e5571517ec89` (tête gelée) | `0d771a616e7f` | relecture après fusion : expliquer le cas auteur sans famille tracée ; sensible (porte de fusion), avis dev1+cx1 ; 3 f. +79/−7 |
 | 5 | #2444 | `ea1233741e1a` (tête gelée) | `da2a83b399d9` | sync-merges, gel d'origine verdict : trois gardes ; sensible (SQL/stockage), avis cx2+impl-05 ; 5 f. +84/−15 |
 | 6 | #2447 | `eb04aa8a9d50` (tête gelée) | `586ecae3d916` | désignation automatique des relecteurs au jalon frozen ; sensible (porte de fusion), avis dev7+cx2 ; 6 f. +1674/−31 |

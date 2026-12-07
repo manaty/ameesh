@@ -19,7 +19,7 @@ sources:
   - { resource: "docs/profils/cluster.md", title: "Profil cluster : volume, sauvegardes, identifiants et abonnements" }
   - { resource: "docs/COMPTES.md", title: "Dossiers de comptes de harnais, 0700/0600, profils de compte" }
   - { resource: "docs/design/etudes/2202-external-sandbox-turns.md", title: "Job Kubernetes borné, relais de modèle, aucune clé au Job" }
-  - { resource: "docs/design/3167-placement-liberation.md", title: "Hôtes burst TPK ; ameesh ne programme pas de pods" }
+  - { resource: "docs/design/3167-placement-liberation.md", title: "Hôtes burst Contoso ; ameesh ne programme pas de pods" }
   - { resource: "src/ameesh/tenancy.py", title: "useradd, enable-linger, unité de tenant, register, battement" }
   - { resource: "src/ameesh/avatar_children.py", title: "children: own-host|none|pod, spawn-pod-unsupported" }
   - { resource: "src/ameesh/relocation.py", title: "agent move : préflight, tenant, compte, conversation" }
@@ -66,7 +66,7 @@ le pilote à sa fusion.
    fournisseur. Sans cette décision, la carte reste en `api-key` et la partie
    « abonnement » du lot n'est pas livrée.
 5. **Découpage** : six tranches d'au plus une journée, environ **5,5 j** au
-   total, plus une qualification TPK d'environ 1 j hors série. L'estimation
+   total, plus une qualification Contoso d'environ 1 j hors série. L'estimation
    actuelle de #7633 (3 j) est trop basse : le pod ajoute le chart, le
    pourvoyeur, le témoin et la connexion du siège.
 
@@ -91,8 +91,8 @@ le pilote à sa fusion.
 ### 1.2 Hors périmètre
 
 - Le code, les migrations, les tests (ils appartiennent aux tranches 2 à 6).
-- Le déploiement sur le cluster TPK et les sièges TPK : le chart est livré,
-  le déploiement et la qualification réelle sont un lot TPK/IMA distinct.
+- Le déploiement sur le cluster Contoso et les sièges Contoso : le chart est livré,
+  le déploiement et la qualification réelle sont un lot Contoso distinct.
 - L'isolation SQL par tenant (L155, 0033) : la note reprend la limite honnête
   de #7106, elle ne la revendique pas.
 - La mémoire de persona, Memoria, la porte d'actions, les connecteurs : autres
@@ -101,12 +101,12 @@ le pilote à sa fusion.
 ### 1.3 Ce qui est su, et ce qui reste à vérifier
 
 Le lot #7633 donne un constat daté du 17/11 ; il est la seule source des faits
-TPK ci-dessous. **Aucune autre hypothèse sur `tpk-stg` n'est utilisée.**
+Contoso ci-dessous. **Aucune autre hypothèse sur `contoso-stg` n'est utilisée.**
 
 | Fait | Source | Usage dans cette note |
 |---|---|---|
-| Cluster `tpk-stg`, namespace `issue-manager` | constat #7633, 17/11 | exemple de carte Host ; à confirmer sur le cluster |
-| Aucun hôte n'y admet `claude` en `subscription` ; `ima-documents-tpk-staging` est codex/deepseek en clé d'API | constat #7633, 17/11 | la marche à couvrir par la tranche 5 |
+| Cluster `contoso-stg`, namespace `issue-manager` | constat #7633, 17/11 | exemple de carte Host ; à confirmer sur le cluster |
+| Aucun hôte n'y admet `claude` en `subscription` ; `contoso-documents-contoso-staging` est codex/deepseek en clé d'API | constat #7633, 17/11 | la marche à couvrir par la tranche 5 |
 | 0 ligne dans `host_tenants` des deux bases | constat #7633, 17/11 | l'hôte partagé VM n'a jamais servi ; rien à migrer |
 | Pools `baseline` 2 × DEV1-L, `burst` DEV1-L max 8, Terraform | `3167` §4, décision owner du 28/10 (contexte plus ancien) | capacité probable, **à revérifier** ; non utilisée comme garantie |
 | Le profil cluster existant est un pod par agent, `fsGroup: 10001`, PVC 20 Gi | `deploy/k8s/statefulset.yaml`, `docs/profils/cluster.md` | point de départ du chart, pas la cible multi-tenant |
@@ -495,7 +495,7 @@ elles ne sont pas « compensées » par le témoin.
 **Où le témoin tourne** :
 
 - en CI sur un cluster `kind` (mécanisme : namespaces, UID, modes, PVC) ;
-- sur `tpk-stg` à la qualification (stockage, PSA, RBAC réels), lot TPK/IMA
+- sur `contoso-stg` à la qualification (stockage, PSA, RBAC réels), lot Contoso
   hors série. Tant que le second n'est pas vert, la carte Host pod n'est pas
   « faite » au sens de #7633.
 
@@ -712,7 +712,7 @@ Règles de `canon check` proposées (tranche 2, complétées en 5) :
 - `0033` §3 : « les personas serveur utilisent les clés d'API de
   l'organisation ; les abonnements humains restent sur leurs appareils ».
 - Le lot #7633 demande pourtant une carte Host de pod admettant `claude` et
-  `codex` en `subscription` (sièges TPK). C'est une **nouvelle décision**, pas
+  `codex` en `subscription` (sièges Contoso). C'est une **nouvelle décision**, pas
   une conséquence de la décision 11.
 
 **Exception proposée (Q2 bis), étroite :**
@@ -1002,8 +1002,8 @@ jamais sur l'UID ou le PVC du parent (la règle de 5322 §3.6 reste).
 - Un test `kind` pour la présence du pod (superviseur + battement) et le
   ré-attachement PVC si le stockage de test le permet ; sinon, documenter le
   repli « compte re-login ».
-- La qualification TPK réelle est hors série ; elle rejoue le même scénario
-  sur `tpk-stg`.
+- La qualification Contoso réelle est hors série ; elle rejoue le même scénario
+  sur `contoso-stg`.
 
 ## 10. Découpage des étapes 2 à 6 de #7633
 
@@ -1020,10 +1020,10 @@ touchent les comptes/ secrets : **deux familles** de relecture ; les tranches
 | **P3 — carte Host pod + siège** | 5 | exception Q2 bis et validation `subscription` + `isolation_ref` ; `claude`/`codex` en `subscription` dans la carte ; procédure de connexion du siège par pod dédié d'un conteneur (`resourceNames`, jamais `pods/exec` sur le pod partagé) + état `login` du tenant ; témoin A↛B sur le compte et contrôle 6 ; vérification des conditions du fournisseur (décision owner) | P2 | 0,5–1 j | sensible (comptes, secrets) — 2 familles |
 | **P4 — clone en pod** | 3 | pourvoyeur `system:ameesh-pod-provisioner` + `ServiceAccount`/RBAC/`ValidatingAdmissionPolicy`/quotas ; `pod_requests`, `pod_hosts`, `host_tenancy`/`host_tenants` enfant ; `children: pod` dans `avatar_children` ; template d'image/harnais ; relais ou clé d'API enfant (pas de siège) ; `spawn_profiles`/rapport ; TTL/nettoyage ; tests `kind` | P1, P2 | 1 j | sensible (droits, comptes, infra) — 2 familles |
 | **P5 — déplacement** | 4 | présence pod dans `candidate_state` ; préflight `agent move` pod ; shared ↔ dedicated (PVC ré-attaché ou re-login) ; poste ↔ pod ; runbook ; tests base + `kind` | P2, P4 | 0,75–1 j | sensible (concurrence, comptes) — 2 familles |
-| **P6 — chart de référence** | 6 | chart complet : NetworkPolicy, quotas, PDB, sauvegardes/snapshots, upgrade/rollback, `preStop`/grâce, labels, digest d'image, runbook de qualification ; témoin et documentation ; passation TPK/IMA — **livrée #7699** | P2–P5 | 1 j | sensible (infra) — 1 famille + revue infra |
-| **Q-TPK — qualification** | — | déploiement sur `tpk-stg`, RBAC, stockage, PSA, conditions des fournisseurs, témoin réel, connexion des sièges ; **hors série** (TPK/IMA) | P6 | ~1 j | TPK |
+| **P6 — chart de référence** | 6 | chart complet : NetworkPolicy, quotas, PDB, sauvegardes/snapshots, upgrade/rollback, `preStop`/grâce, labels, digest d'image, runbook de qualification ; témoin et documentation ; passation Contoso — **livrée #7699** | P2–P5 | 1 j | sensible (infra) — 1 famille + revue infra |
+| **Q-Contoso — qualification** | — | déploiement sur `contoso-stg`, RBAC, stockage, PSA, conditions des fournisseurs, témoin réel, connexion des sièges ; **hors série** (Contoso) | P6 | ~1 j | Contoso |
 
-**Total série** : 5,25 à 6 j (P1–P6), plus ~1 j de qualification TPK. L'écart
+**Total série** : 5,25 à 6 j (P1–P6), plus ~1 j de qualification Contoso. L'écart
 avec les 3 j de #7633 vient du chart, du pourvoyeur, du témoin et de la
 connexion du siège ; c'est le même type d'écart que 5322 §6 avait constaté
 pour l'hôte partagé VM. Le pilote peut réduire le périmètre (par exemple
@@ -1031,7 +1031,7 @@ P3 sans abonnement, P5 sans pod dédié) s'il veut tenir 3 j ; il ne peut pas
 tenir 3 j en gardant tout.
 
 **Ordre recommandé** : P1 → P2 → P3 (peut être bloquée par la décision
-d'abonnement) → P4 → P5 → P6 → Q-TPK. P3 et P4 peuvent se chevaucher sur des
+d'abonnement) → P4 → P5 → P6 → Q-Contoso. P3 et P4 peuvent se chevaucher sur des
 agents différents ; P5 dépend des deux.
 
 **Livraison de P6 (#7699)** : le chart de référence est
@@ -1044,11 +1044,11 @@ Service/Ingress) et le `PodDisruptionBudget` (`minAvailable: 1`). Les
 sauvegardes passent par [`snapshot.py`](../../deploy/k8s/pod-shared/snapshot.py)
 et une `VolumeSnapshotClass` du CSI (hors kustomization). Le runbook de
 qualification, les sections mise à jour/retour arrière, sauvegarde et la
-passation TPK/IMA sont dans
+passation Contoso sont dans
 [`docs/ops/qualification-hote-pod.md`](../ops/qualification-hote-pod.md) ; le
 témoin `kind` gagne le contrôle de référence (quota qui mord, PDB, digest,
-`preStop`). Q-TPK reste **hors série** : le chart ne déploie rien sur
-`tpk-stg`.
+`preStop`). Q-Contoso reste **hors série** : le chart ne déploie rien sur
+`contoso-stg`.
 
 **Décisions à la livraison de P6** : D3 (namespace réseau/IPC partagé) et D5
 (visibilité mémoire par tenant) sont tranchées ; D1 (Q2 bis), D2 (conditions
@@ -1080,7 +1080,7 @@ D6 garde le repli clé d'API (P4), D7 le repli re-login et D8 l'UID par hôte
   `fsGroup`, la tranche 2 est bloquée ; il faut une classe de stockage qui
   pose l'UID au montage.
 - **Stockage** : pas de `ReadWriteOnce`/snapshot/ré-attachement, ou pas de
-  `fsGroup` ; le chart doit être testé sur `kind` et sur la classe TPK.
+  `fsGroup` ; le chart doit être testé sur `kind` et sur la classe Contoso.
 - **UID imposé par le namespace** (OpenShift, PSP) : les UID du chart doivent
   être dans la plage autorisée ; le `passwd` projeté doit suivre.
 - **Un seul superviseur** : sans garde en base, un rollout qui chevauche peut
@@ -1135,7 +1135,7 @@ D6 garde le repli clé d'API (P4), D7 le repli re-login et D8 l'UID par hôte
 ## 12. Ce que la note ne fait pas
 
 - Elle n'écrit aucun code, aucune migration, aucun manifeste appliqué.
-- Elle ne déploie rien sur `tpk-stg` ; elle ne lit aucun secret.
+- Elle ne déploie rien sur `contoso-stg` ; elle ne lit aucun secret.
 - Elle ne tranche pas Q2/0033, les conditions du fournisseur, la visibilité
   mémoire ni le coût d'un pod par avatar : elle les nomme (D1–D8).
 - Elle ne remplace pas les notes de #7106 (hôte partagé VM), #7107 (enfants
@@ -1153,7 +1153,7 @@ D6 garde le repli clé d'API (P4), D7 le repli re-login et D8 l'UID par hôte
 - `docs/COMPTES.md` §2 (dossiers de comptes, 0700/0600, profils).
 - `docs/design/etudes/2202-external-sandbox-turns.md` (Job borné, relais,
   aucune clé au Job).
-- `docs/design/3167-placement-liberation.md` §4 (TPK) et §5 (ameesh ne
+- `docs/design/3167-placement-liberation.md` §4 (Contoso) et §5 (ameesh ne
   programme pas de pods).
 - `src/ameesh/tenancy.py`, `src/ameesh/avatar_children.py`,
   `src/ameesh/relocation.py`, `src/ameesh/election.py`,

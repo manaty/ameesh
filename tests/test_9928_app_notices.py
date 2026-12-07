@@ -33,7 +33,7 @@ class _NoticeCase(_PgCase):
         kwargs.setdefault("text", "3 deadlines due this week")
         return app_notices.send_notice(
             self.db, self.cfg, app=APP, type=kwargs.pop("kind", "triage_stalled"),
-            actor="ima-agent", now=self.now, **kwargs)
+            actor="contoso-agent", now=self.now, **kwargs)
 
     def pending_(self):
         return app_notices.pending(self.db)
@@ -54,7 +54,7 @@ class SendTest(_NoticeCase):
         self.assertEqual(app_alerts.listing(self.db, open_only=False), [])
         self.assertEqual(app_alerts.alerts(self.db), [])
         self.pass_()
-        self.assertEqual(self.titles(), ["ima: notice — triage stalled (digest)"])
+        self.assertEqual(self.titles(), ["contoso: notice — triage stalled (digest)"])
         self.assertNotIn("resolved", " ".join(self.titles()))
         self.assertEqual(app_alerts.listing(self.db, open_only=False), [])
         self.assertEqual(self.notifier.state["active"], {})
@@ -72,8 +72,8 @@ class SendTest(_NoticeCase):
         self.send_(key="b")
         self.pass_()
         self.assertEqual(sorted(self.titles()),
-                         ["ima: notice — triage stalled (a)",
-                          "ima: notice — triage stalled (b)"])
+                         ["contoso: notice — triage stalled (a)",
+                          "contoso: notice — triage stalled (b)"])
         self.assertEqual([row["state"] for row in self.notices_()],
                          ["delivered", "delivered"])
 
@@ -109,8 +109,8 @@ class SendTest(_NoticeCase):
         self.send_(key="u", kind="intake_down")
         self.pass_()
         urgent = {message.title: message.urgent for _name, message in self.sender.sent}
-        self.assertEqual(urgent, {"ima: notice — triage stalled (n)": False,
-                                  "ima: notice — intake down (u)": True})
+        self.assertEqual(urgent, {"contoso: notice — triage stalled (n)": False,
+                                  "contoso: notice — intake down (u)": True})
 
     def test_route_d_equipe(self):
         row = self.send_(route="triage-team", key=None)
@@ -293,7 +293,7 @@ class QuietTest(_NoticeCase):
     def test_urgent_traverse_la_fenetre(self):
         self.send_(key="u", kind="intake_down")
         self.pass_()
-        self.assertEqual(self.titles(), ["ima: notice — intake down (u)"])
+        self.assertEqual(self.titles(), ["contoso: notice — intake down (u)"])
         self.assertEqual(self.notices_()[0]["state"], "delivered")
 
 
@@ -304,7 +304,7 @@ class RateTest(_NoticeCase):
         self.send_(key="b")
         self.pass_(notifier)
         self.assertEqual(len([title for title in self.titles()
-                              if title.startswith("ima: notice")]), 1)
+                              if title.startswith("contoso: notice")]), 1)
         self.assertIn("app_notice", " ".join(
             message.body for _name, message in self.sender.sent))
         self.assertEqual([row["state"] for row in self.notices_()],

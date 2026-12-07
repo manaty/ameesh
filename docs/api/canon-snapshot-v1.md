@@ -3,7 +3,7 @@
 E1a, [lot #7669 / issue #5862](https://github.com/manaty/ameesh/issues/5862),
 under [the external-module contract](module-contract-v1.md).
 Consumer adoption/removal remains in
-[IMA#1803](https://github.com/thepackengers/issue-manager-agent/issues/1803).
+Contoso#1803.
 The additive host/placement blocks come from
 [lot #8336 / issue #6576](https://github.com/manaty/ameesh/issues/6576).
 
@@ -64,7 +64,7 @@ commit objects, never from working-file edits.
 
 Trust means **Git content pinned to the caller's expectation and selected
 canon refs**, not an owner signature, a live lease, synchronization to a host,
-or approval to execute. This interface does not replace `canon sync` in IMA's
+or approval to execute. This interface does not replace `canon sync` in Contoso's
 admission/apply path.
 
 ## Wire document: `ameesh-canon-snapshot/1`

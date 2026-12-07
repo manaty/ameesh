@@ -19,7 +19,7 @@ import unittest
 from ameesh import canon, placement
 
 DIGEST = "a" * 64
-IMAGE = "ghcr.io/thepackengers/ima-reviewer@sha256:" + DIGEST
+IMAGE = "ghcr.io/contoso/contoso-reviewer@sha256:" + DIGEST
 
 MEMBER = """---
 type: Member
@@ -28,10 +28,10 @@ authenticators: []
 ---
 """
 
-#: limites du profil de la qualification IMA #837 (exemples, pas constantes)
+#: limites du profil de la qualification Contoso #837 (exemples, pas constantes)
 AGENT_TEMPLATE = """---
 type: Agent
-title: tpk-reviewer
+title: contoso-reviewer
 responsible: human:smichea
 team: ameesh
 {roles_line}capabilities: [read, propose]
@@ -61,7 +61,7 @@ sandbox:
 
 HOST_TEMPLATE = """---
 type: Host
-title: tpk-stg-reviewers
+title: contoso-stg-reviewers
 responsible: human:smichea
 policy:
   harnesses: [codex, deepseek]
@@ -87,24 +87,24 @@ policy:
 
 PLACEMENT = """---
 type: Placement
-title: tpk-reviewer-tpk-stg-reviewers
-agent: tpk-reviewer
-hosts: [tpk-stg-reviewers]
+title: contoso-reviewer-contoso-stg-reviewers
+agent: contoso-reviewer
+hosts: [contoso-stg-reviewers]
 credential_mode: api-key
 ---
 """
 
 AGENT_DEFAULTS = dict(
-    profile="tpk-reviewer-2026-10", admitted_ref="thepackengers/home#239",
-    status="admitted", tranche="tpk-migration-2026-10", credential="relay",
+    profile="contoso-reviewer-2026-10", admitted_ref="contoso/home#239",
+    status="admitted", tranche="contoso-migration-2026-10", credential="relay",
     session="none", merge="false", fix="false", deploy="false", publish="false",
     turns=1, max_attempts=2, tool_calls=200, turn_seconds=900, job_seconds=1200,
     context_tokens=131072, usd_per_turn=2, roles_line="", sandbox_extra="")
 
 HOST_DEFAULTS = dict(
-    provider="kubernetes", kubeconfig="/etc/ameesh/kubeconfig.d/tpk-stg",
-    namespace="reviewers", image=IMAGE, allowed_profiles="tpk-reviewer-2026-10",
-    max_concurrent_jobs=3, host_admitted_ref="thepackengers/home#239",
+    provider="kubernetes", kubeconfig="/etc/ameesh/kubeconfig.d/contoso-stg",
+    namespace="reviewers", image=IMAGE, allowed_profiles="contoso-reviewer-2026-10",
+    max_concurrent_jobs=3, host_admitted_ref="contoso/home#239",
     max_agents=3, active_deadline=1200, backoff=0, ttl=3600, automount="false",
     sandbox_extra="")
 
@@ -133,11 +133,11 @@ def builder_host_card(**overrides) -> str:
     """#9724 : a Host with the workspace and result PVCs of a builder."""
     volumes = (
         "    workspace:\n"
-        "      claim: tpk-workspace\n"
+        "      claim: contoso-workspace\n"
         "      mount_path: /workspace\n"
         "      sub_path: turns/{turn_id}/workspace\n"
         "    result:\n"
-        "      claim: tpk-result\n"
+        "      claim: contoso-result\n"
         "      mount_path: /run/ameesh/result\n"
         "      sub_path: turns/{turn_id}/result\n")
     values = dict(HOST_DEFAULTS, sandbox_extra=volumes)
@@ -175,9 +175,9 @@ class SandboxCase(unittest.TestCase):
         self.root = tempfile.mkdtemp(prefix="ameesh-sbx-")
         self.addCleanup(shutil.rmtree, self.root, True)
         self.write("membres/smichea.md", MEMBER)
-        self.write("agents/tpk-reviewer.md", agent_card())
-        self.write("hotes/tpk-stg-reviewers.md", host_card())
-        self.write("placements/tpk.md", PLACEMENT)
+        self.write("agents/contoso-reviewer.md", agent_card())
+        self.write("hotes/contoso-stg-reviewers.md", host_card())
+        self.write("placements/contoso.md", PLACEMENT)
 
     def write(self, relpath: str, text: str | None) -> None:
         path = os.path.join(self.root, relpath)
@@ -222,12 +222,12 @@ class SandboxParsingTest(SandboxCase):
     def test_blocs_valides_lus_sans_erreur(self):
         loaded, findings = self.load()
         self.assertNoError(findings)
-        agent = loaded.agent("tpk-reviewer")
+        agent = loaded.agent("contoso-reviewer")
         self.assertIsNotNone(agent.sandbox)
-        self.assertEqual(agent.sandbox.profile, "tpk-reviewer-2026-10")
-        self.assertEqual(agent.sandbox.admitted_ref, "thepackengers/home#239")
+        self.assertEqual(agent.sandbox.profile, "contoso-reviewer-2026-10")
+        self.assertEqual(agent.sandbox.admitted_ref, "contoso/home#239")
         self.assertEqual(agent.sandbox.status, "admitted")
-        self.assertEqual(agent.sandbox.tranche, "tpk-migration-2026-10")
+        self.assertEqual(agent.sandbox.tranche, "contoso-migration-2026-10")
         self.assertEqual(agent.sandbox.credential, "relay")
         self.assertEqual(agent.sandbox.session, "none")
         self.assertEqual(agent.sandbox.role, "reviewer")
@@ -237,13 +237,13 @@ class SandboxParsingTest(SandboxCase):
         self.assertEqual(agent.sandbox.limits.turn_seconds, 900.0)
         self.assertEqual(agent.sandbox.limits.job_seconds, 1200)
         self.assertEqual(agent.sandbox.limits.usd_per_turn, 2.0)
-        host = loaded.host("tpk-stg-reviewers")
+        host = loaded.host("contoso-stg-reviewers")
         self.assertEqual(host.policy.sandbox.provider, "kubernetes")
         self.assertEqual(host.policy.sandbox.namespace, "reviewers")
         self.assertEqual(host.policy.sandbox.image, IMAGE)
         self.assertEqual(host.policy.sandbox.image_digest, "sha256:" + DIGEST)
         self.assertEqual(host.policy.sandbox.allowed_profiles,
-                         ["tpk-reviewer-2026-10"])
+                         ["contoso-reviewer-2026-10"])
         self.assertEqual(host.policy.sandbox.max_concurrent_jobs, 3)
         self.assertEqual(host.policy.sandbox.job.active_deadline_seconds, 1200)
         self.assertEqual(host.policy.sandbox.job.backoff_limit, 0)
@@ -252,34 +252,34 @@ class SandboxParsingTest(SandboxCase):
     def test_builder_blocs_lus(self):
         # #9724 : role builder, la capacité fix, l'ordre des paliers et les
         # deux PVC de l'hôte sont lus depuis les cartes.
-        self.write("agents/tpk-reviewer.md", builder_agent_card())
-        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        self.write("agents/contoso-reviewer.md", builder_agent_card())
+        self.write("hotes/contoso-stg-reviewers.md", builder_host_card())
         loaded, findings = self.load()
         self.assertNoError(findings)
-        profile = loaded.agent("tpk-reviewer").sandbox
+        profile = loaded.agent("contoso-reviewer").sandbox
         self.assertEqual(profile.role, "builder")
         self.assertEqual(profile.capabilities,
                          {"merge": False, "fix": True, "deploy": False, "publish": False})
         self.assertEqual(profile.relay_tiers, ["plan", "api"])
-        host = loaded.host("tpk-stg-reviewers").policy.sandbox
-        self.assertEqual(host.workspace.claim, "tpk-workspace")
+        host = loaded.host("contoso-stg-reviewers").policy.sandbox
+        self.assertEqual(host.workspace.claim, "contoso-workspace")
         self.assertEqual(host.workspace.mount_path, "/workspace")
         self.assertEqual(host.workspace.sub_path, "turns/{turn_id}/workspace")
-        self.assertEqual(host.result.claim, "tpk-result")
+        self.assertEqual(host.result.claim, "contoso-result")
         self.assertEqual(host.result.mount_path, "/run/ameesh/result")
         self.assertEqual(host.result.sub_path, "turns/{turn_id}/result")
         payload = json.dumps(loaded.to_dict())
-        self.assertIn("tpk-workspace", payload)
+        self.assertIn("contoso-workspace", payload)
 
     def test_volume_shorthand_and_defaults(self):
         # A Host may name the claim only; the mount point and the per-turn
         # subPath take the documented defaults.
-        self.write("hotes/tpk-stg-reviewers.md", host_card(
-            sandbox_extra="    workspace: tpk-workspace\n"
-                          "    result: tpk-result\n"))
+        self.write("hotes/contoso-stg-reviewers.md", host_card(
+            sandbox_extra="    workspace: contoso-workspace\n"
+                          "    result: contoso-result\n"))
         loaded, findings = self.load()
         self.assertNoError(findings)
-        host = loaded.host("tpk-stg-reviewers").policy.sandbox
+        host = loaded.host("contoso-stg-reviewers").policy.sandbox
         self.assertEqual(host.workspace.mount_path, "/workspace")
         self.assertEqual(host.workspace.sub_path, "turns/{turn_id}/workspace")
         self.assertEqual(host.result.mount_path, "/run/ameesh/result")
@@ -289,10 +289,10 @@ class SandboxParsingTest(SandboxCase):
         loaded, _ = self.load()
         payload = loaded.to_dict()
         text = json.dumps(payload)          # aucun objet dataclass ne fuit
-        self.assertIn("tpk-reviewer-2026-10", text)
-        host = next(h for h in payload["hosts"] if h["title"] == "tpk-stg-reviewers")
+        self.assertIn("contoso-reviewer-2026-10", text)
+        host = next(h for h in payload["hosts"] if h["title"] == "contoso-stg-reviewers")
         self.assertEqual(host["policy"]["sandbox"]["image"], IMAGE)
-        agent = next(a for a in payload["agents"] if a["title"] == "tpk-reviewer")
+        agent = next(a for a in payload["agents"] if a["title"] == "contoso-reviewer")
         self.assertEqual(agent["sandbox"]["limits"]["job_seconds"], 1200)
 
     def test_les_deux_lecteurs_concordent(self):
@@ -300,31 +300,31 @@ class SandboxParsingTest(SandboxCase):
             self.skipTest("PyYAML absent")
         mini, _ = self.load(use_pyyaml=False)
         full, _ = self.load(use_pyyaml=True)
-        self.assertEqual(mini.agent("tpk-reviewer").sandbox.to_dict(),
-                         full.agent("tpk-reviewer").sandbox.to_dict())
-        self.assertEqual(mini.host("tpk-stg-reviewers").policy.sandbox.to_dict(),
-                         full.host("tpk-stg-reviewers").policy.sandbox.to_dict())
+        self.assertEqual(mini.agent("contoso-reviewer").sandbox.to_dict(),
+                         full.agent("contoso-reviewer").sandbox.to_dict())
+        self.assertEqual(mini.host("contoso-stg-reviewers").policy.sandbox.to_dict(),
+                         full.host("contoso-stg-reviewers").policy.sandbox.to_dict())
 
     def test_bloc_absent(self):
         text = agent_card()
         start = text.index("sandbox:")
         end = text.index("---", start)
-        self.write("agents/tpk-reviewer.md", text[:start] + text[end:])
+        self.write("agents/contoso-reviewer.md", text[:start] + text[end:])
         loaded, findings = self.load()
-        self.assertIsNone(loaded.agent("tpk-reviewer").sandbox)
+        self.assertIsNone(loaded.agent("contoso-reviewer").sandbox)
         self.assertNoError(findings)
 
     def test_bloc_non_mapping(self):
-        self.write("agents/tpk-reviewer.md",
-                   "---\ntype: Agent\ntitle: tpk-reviewer\nresponsible: human:smichea\n"
+        self.write("agents/contoso-reviewer.md",
+                   "---\ntype: Agent\ntitle: contoso-reviewer\nresponsible: human:smichea\n"
                    "sandbox: oui\n---\n")
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_cle_inconnue_avertissement(self):
-        text = agent_card().replace("  tranche: tpk-migration-2026-10\n",
-                                    "  tranche: tpk-migration-2026-10\n  couleur: bleu\n")
-        self.write("agents/tpk-reviewer.md", text)
+        text = agent_card().replace("  tranche: contoso-migration-2026-10\n",
+                                    "  tranche: contoso-migration-2026-10\n  couleur: bleu\n")
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertIn("agent-sandbox-unknown", codes(findings, canon.WARNING))
         self.assertNoError(findings)
@@ -332,85 +332,85 @@ class SandboxParsingTest(SandboxCase):
 
 class SandboxProfileCheckTest(SandboxCase):
     def test_statut_revoque_est_valide(self):
-        self.write("agents/tpk-reviewer.md", agent_card(status="revoked"))
+        self.write("agents/contoso-reviewer.md", agent_card(status="revoked"))
         _, findings = self.load()
         self.assertNoError(findings)
 
     def test_statut_inconnu(self):
-        self.write("agents/tpk-reviewer.md", agent_card(status="suspendu"))
+        self.write("agents/contoso-reviewer.md", agent_card(status="suspendu"))
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_statut_absent(self):
         text = agent_card().replace("  status: admitted\n", "")
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_preuve_admission_absente(self):
-        text = agent_card().replace('  admitted_ref: "thepackengers/home#239"\n', "")
-        self.write("agents/tpk-reviewer.md", text)
+        text = agent_card().replace('  admitted_ref: "contoso/home#239"\n', "")
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_preuve_admission_faible_avertissement(self):
-        self.write("agents/tpk-reviewer.md", agent_card(admitted_ref="le bureau a dit"))
+        self.write("agents/contoso-reviewer.md", agent_card(admitted_ref="le bureau a dit"))
         _, findings = self.load()
         self.assertIn("agent-sandbox-ref-weak", codes(findings, canon.WARNING))
         self.assertNoError(findings)
 
     def test_relais_seulement(self):
-        self.write("agents/tpk-reviewer.md", agent_card(credential="api-key"))
+        self.write("agents/contoso-reviewer.md", agent_card(credential="api-key"))
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_session_none(self):
-        self.write("agents/tpk-reviewer.md", agent_card(session="resume"))
+        self.write("agents/contoso-reviewer.md", agent_card(session="resume"))
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_les_quatre_capacites_fausses(self):
         for name in canon.SANDBOX_CAPABILITIES:
             with self.subTest(capability=name):
-                self.write("agents/tpk-reviewer.md", agent_card(**{name: "true"}))
+                self.write("agents/contoso-reviewer.md", agent_card(**{name: "true"}))
                 _, findings = self.load()
                 self.assertError(findings, "agent-sandbox-invalid")
 
     def test_builder_exige_la_capacite_fix(self):
-        self.write("agents/tpk-reviewer.md", builder_agent_card(fix="false"))
+        self.write("agents/contoso-reviewer.md", builder_agent_card(fix="false"))
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_builder_ne_peut_pas_merge_deploy_publish(self):
         for name in ("merge", "deploy", "publish"):
             with self.subTest(capability=name):
-                self.write("agents/tpk-reviewer.md",
+                self.write("agents/contoso-reviewer.md",
                            builder_agent_card(**{name: "true"}))
                 _, findings = self.load()
                 self.assertError(findings, "agent-sandbox-invalid")
 
     def test_builder_exige_des_paliers(self):
         text = builder_agent_card().replace("  relay_tiers: [plan, api]\n", "")
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_role_inconnu_refuse(self):
         text = builder_agent_card().replace("  role: builder\n", "  role: fixer\n")
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_capacite_inconnue_avertissement(self):
         text = agent_card().replace("publish: false}",
                                     "publish: false, approve: false}")
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertIn("agent-sandbox-unknown", codes(findings, canon.WARNING))
 
     def test_capacite_non_booleenne(self):
         text = agent_card().replace("merge: false", "merge: non")
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
@@ -419,18 +419,18 @@ class SandboxProfileCheckTest(SandboxCase):
                  "turn_seconds": 0, "context_tokens": 0, "usd_per_turn": 0}
         for key, value in cases.items():
             with self.subTest(limit=key):
-                self.write("agents/tpk-reviewer.md", agent_card(**{key: value}))
+                self.write("agents/contoso-reviewer.md", agent_card(**{key: value}))
                 _, findings = self.load()
                 self.assertError(findings, "agent-sandbox-invalid")
 
     def test_job_seconds_apres_turn_seconds(self):
-        self.write("agents/tpk-reviewer.md", agent_card(job_seconds=900))
+        self.write("agents/contoso-reviewer.md", agent_card(job_seconds=900))
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_limite_absente(self):
         text = agent_card().replace("    job_seconds: 1200\n", "")
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
@@ -438,36 +438,36 @@ class SandboxProfileCheckTest(SandboxCase):
         text = agent_card()
         start = text.index("  limits:")
         end = text.index("---", start)
-        self.write("agents/tpk-reviewer.md", text[:start] + "  limits: 3\n" + text[end:])
+        self.write("agents/contoso-reviewer.md", text[:start] + "  limits: 3\n" + text[end:])
         _, findings = self.load()
         self.assertError(findings, "agent-sandbox-invalid")
 
     def test_limite_inconnue_avertissement(self):
         text = agent_card().replace("    usd_per_turn: 2\n",
                                     "    usd_per_turn: 2\n    usd_per_attempt: 1\n")
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         _, findings = self.load()
         self.assertIn("agent-sandbox-unknown", codes(findings, canon.WARNING))
 
 
 class SandboxPlacementCheckTest(SandboxCase):
     def test_provider_inconnu(self):
-        self.write("hotes/tpk-stg-reviewers.md", host_card(provider="docker"))
+        self.write("hotes/contoso-stg-reviewers.md", host_card(provider="docker"))
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
     def test_image_doit_porter_une_empreinte(self):
-        for image in ("ghcr.io/thepackengers/ima-reviewer:latest",
-                      "ghcr.io/thepackengers/ima-reviewer@sha256:abc"):
+        for image in ("ghcr.io/contoso/contoso-reviewer:latest",
+                      "ghcr.io/contoso/contoso-reviewer@sha256:abc"):
             with self.subTest(image=image):
-                self.write("hotes/tpk-stg-reviewers.md", host_card(image=image))
+                self.write("hotes/contoso-stg-reviewers.md", host_card(image=image))
                 _, findings = self.load()
                 self.assertError(findings, "host-sandbox-invalid")
 
     def test_kubeconfig_absolu_et_prive(self):
         for path in ("relatif/kubeconfig", "~/.kube/config", "/tmp/kubeconfig"):
             with self.subTest(path=path):
-                self.write("hotes/tpk-stg-reviewers.md", host_card(kubeconfig=path))
+                self.write("hotes/contoso-stg-reviewers.md", host_card(kubeconfig=path))
                 _, findings = self.load()
                 self.assertError(findings, "host-sandbox-invalid")
 
@@ -479,7 +479,7 @@ class SandboxPlacementCheckTest(SandboxCase):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("apiVersion: v1\n")
         os.chmod(path, 0o644)
-        self.write("hotes/tpk-stg-reviewers.md", host_card(kubeconfig=path))
+        self.write("hotes/contoso-stg-reviewers.md", host_card(kubeconfig=path))
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
         os.chmod(path, 0o600)
@@ -487,19 +487,19 @@ class SandboxPlacementCheckTest(SandboxCase):
         self.assertNoError(findings)
 
     def test_namespace_dns(self):
-        self.write("hotes/tpk-stg-reviewers.md", host_card(namespace="Reviewers_1"))
+        self.write("hotes/contoso-stg-reviewers.md", host_card(namespace="Reviewers_1"))
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
     def test_max_concurrent_jobs_dans_max_agents(self):
-        self.write("hotes/tpk-stg-reviewers.md",
+        self.write("hotes/contoso-stg-reviewers.md",
                    host_card(max_concurrent_jobs=4, max_agents=3))
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
     def test_max_agents_requis(self):
         text = host_card().replace("  max_agents: 3\n", "")
-        self.write("hotes/tpk-stg-reviewers.md", text)
+        self.write("hotes/contoso-stg-reviewers.md", text)
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
@@ -507,7 +507,7 @@ class SandboxPlacementCheckTest(SandboxCase):
         cases = {"backoff": 6, "automount": "true", "ttl": 0, "active_deadline": 0}
         for key, value in cases.items():
             with self.subTest(field=key):
-                self.write("hotes/tpk-stg-reviewers.md", host_card(**{key: value}))
+                self.write("hotes/contoso-stg-reviewers.md", host_card(**{key: value}))
                 _, findings = self.load()
                 self.assertError(findings, "host-sandbox-invalid")
 
@@ -515,21 +515,21 @@ class SandboxPlacementCheckTest(SandboxCase):
         text = host_card()
         start = text.index("    job:")
         end = text.index("---", start)
-        self.write("hotes/tpk-stg-reviewers.md", text[:start] + text[end:])
+        self.write("hotes/contoso-stg-reviewers.md", text[:start] + text[end:])
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
     def test_cle_inconnue_avertissement(self):
         text = host_card().replace("    max_concurrent_jobs: 3\n",
                                    "    max_concurrent_jobs: 3\n    pull_secret: x\n")
-        self.write("hotes/tpk-stg-reviewers.md", text)
+        self.write("hotes/contoso-stg-reviewers.md", text)
         _, findings = self.load()
         self.assertIn("host-sandbox-unknown", codes(findings, canon.WARNING))
 
 
     def test_pvc_sans_claim_refuse(self):
-        text = builder_host_card().replace("      claim: tpk-workspace\n", "", 1)
-        self.write("hotes/tpk-stg-reviewers.md", text)
+        text = builder_host_card().replace("      claim: contoso-workspace\n", "", 1)
+        self.write("hotes/contoso-stg-reviewers.md", text)
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
@@ -539,7 +539,7 @@ class SandboxPlacementCheckTest(SandboxCase):
                 text = builder_host_card().replace(
                     "      mount_path: /workspace\n",
                     "      mount_path: %s\n" % mount, 1)
-                self.write("hotes/tpk-stg-reviewers.md", text)
+                self.write("hotes/contoso-stg-reviewers.md", text)
                 _, findings = self.load()
                 self.assertError(findings, "host-sandbox-invalid")
 
@@ -550,7 +550,7 @@ class SandboxPlacementCheckTest(SandboxCase):
                 text = builder_host_card().replace(
                     "      sub_path: turns/{turn_id}/workspace\n",
                     "      sub_path: %s\n" % sub, 1)
-                self.write("hotes/tpk-stg-reviewers.md", text)
+                self.write("hotes/contoso-stg-reviewers.md", text)
                 _, findings = self.load()
                 self.assertError(findings, "host-sandbox-invalid")
 
@@ -558,7 +558,7 @@ class SandboxPlacementCheckTest(SandboxCase):
         text = builder_host_card().replace(
             "      mount_path: /run/ameesh/result\n",
             "      mount_path: /workspace/result\n", 1)
-        self.write("hotes/tpk-stg-reviewers.md", text)
+        self.write("hotes/contoso-stg-reviewers.md", text)
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
@@ -566,34 +566,34 @@ class SandboxPlacementCheckTest(SandboxCase):
         text = builder_host_card().replace(
             "      sub_path: turns/{turn_id}/result\n",
             "      sub_path: turns/{turn_id}/workspace\n", 1)
-        self.write("hotes/tpk-stg-reviewers.md", text)
+        self.write("hotes/contoso-stg-reviewers.md", text)
         _, findings = self.load()
         self.assertError(findings, "host-sandbox-invalid")
 
     def test_pvc_cle_inconnue_avertissement(self):
         text = builder_host_card().replace(
-            "      claim: tpk-workspace\n",
-            "      claim: tpk-workspace\n      read_only: true\n", 1)
-        self.write("hotes/tpk-stg-reviewers.md", text)
+            "      claim: contoso-workspace\n",
+            "      claim: contoso-workspace\n      read_only: true\n", 1)
+        self.write("hotes/contoso-stg-reviewers.md", text)
         _, findings = self.load()
         self.assertIn("host-sandbox-unknown", codes(findings, canon.WARNING))
 
 
 class SandboxAgreementTest(SandboxCase):
     def test_profil_non_admis_par_l_hote(self):
-        self.write("hotes/tpk-stg-reviewers.md",
+        self.write("hotes/contoso-stg-reviewers.md",
                    host_card(allowed_profiles="autre-profil"))
         _, findings = self.load()
         self.assertError(findings, "placement-sandbox-profile-not-allowed")
 
     def test_allowed_profiles_vide_avertissement(self):
-        self.write("hotes/tpk-stg-reviewers.md", host_card(allowed_profiles=""))
+        self.write("hotes/contoso-stg-reviewers.md", host_card(allowed_profiles=""))
         _, findings = self.load()
         self.assertIn("host-sandbox-empty", codes(findings, canon.WARNING))
         self.assertError(findings, "placement-sandbox-profile-not-allowed")
 
     def test_deadline_job_trop_courte(self):
-        self.write("hotes/tpk-stg-reviewers.md", host_card(active_deadline=600))
+        self.write("hotes/contoso-stg-reviewers.md", host_card(active_deadline=600))
         _, findings = self.load()
         self.assertError(findings, "placement-sandbox-job-too-short")
 
@@ -601,7 +601,7 @@ class SandboxAgreementTest(SandboxCase):
         text = host_card()
         start = text.index("  sandbox:")
         end = text.index("---", start)
-        self.write("hotes/tpk-stg-reviewers.md", text[:start] + text[end:])
+        self.write("hotes/contoso-stg-reviewers.md", text[:start] + text[end:])
         _, findings = self.load()
         self.assertIn("placement-sandbox-missing", codes(findings, canon.WARNING))
         self.assertNoError(findings)
@@ -609,13 +609,13 @@ class SandboxAgreementTest(SandboxCase):
     def test_erreur_bloque_l_agent_et_l_hote(self):
         # un constat d'agent ferme sa réclamation ; un constat d'hôte ferme
         # les agents qui y sont placés (canon.blocking)
-        self.write("agents/tpk-reviewer.md", agent_card(turns=0))
+        self.write("agents/contoso-reviewer.md", agent_card(turns=0))
         _, findings = self.load()
-        self.assertTrue(canon.blocking(findings).by_agent.get("tpk-reviewer"))
-        self.write("agents/tpk-reviewer.md", agent_card())
-        self.write("hotes/tpk-stg-reviewers.md", host_card(image="ghcr.io/x:tag"))
+        self.assertTrue(canon.blocking(findings).by_agent.get("contoso-reviewer"))
+        self.write("agents/contoso-reviewer.md", agent_card())
+        self.write("hotes/contoso-stg-reviewers.md", host_card(image="ghcr.io/x:tag"))
         _, findings = self.load()
-        self.assertTrue(canon.blocking(findings).by_host.get("tpk-stg-reviewers"))
+        self.assertTrue(canon.blocking(findings).by_host.get("contoso-stg-reviewers"))
 
 
 # ==========================================================================
@@ -626,32 +626,32 @@ class SandboxDigestTest(SandboxCase):
     def test_empreinte_independante_du_commit(self):
         self.commit("initial")
         first, _ = self.load(trusted=True)
-        before = canon.card_digest(first.agent("tpk-reviewer").fiche)
+        before = canon.card_digest(first.agent("contoso-reviewer").fiche)
         # une autre carte change, pas celle du profil
         self.write("membres/autre.md",
                    "---\ntype: Member\ntitle: autre\nauthenticators: []\n---\n")
         self.commit("unrelated")
         second, _ = self.load(trusted=True)
         self.assertNotEqual(first.sources[0].commit, second.sources[0].commit)
-        self.assertEqual(before, canon.card_digest(second.agent("tpk-reviewer").fiche))
+        self.assertEqual(before, canon.card_digest(second.agent("contoso-reviewer").fiche))
 
     def test_empreinte_suit_la_carte(self):
         self.commit("initial")
         first, _ = self.load(trusted=True)
-        before = canon.card_digest(first.agent("tpk-reviewer").fiche)
-        self.write("agents/tpk-reviewer.md",
+        before = canon.card_digest(first.agent("contoso-reviewer").fiche)
+        self.write("agents/contoso-reviewer.md",
                    agent_card(turns=2))
         self.commit("profile changed")
         second, _ = self.load(trusted=True)
-        self.assertNotEqual(before, canon.card_digest(second.agent("tpk-reviewer").fiche))
+        self.assertNotEqual(before, canon.card_digest(second.agent("contoso-reviewer").fiche))
 
     def test_empreinte_json_safe(self):
-        self.write("hotes/tpk-stg-reviewers.md",
+        self.write("hotes/contoso-stg-reviewers.md",
                    host_card().replace("responsible: human:smichea\n",
                                        "responsible: human:smichea\n"
                                        "indisponible_jusqu_au: 2026-11-01\n"))
         loaded, _ = self.load()
-        self.assertTrue(canon.card_digest(loaded.host("tpk-stg-reviewers").fiche)
+        self.assertTrue(canon.card_digest(loaded.host("contoso-stg-reviewers").fiche)
                         .startswith("sha256:"))
 
 
@@ -665,15 +665,15 @@ class SandboxAdmissionTest(SandboxCase):
         loaded, findings = self.load(trusted=True)
         self.assertNoError(findings)
         return loaded, placement.sandbox_admission(
-            loaded, "tpk-reviewer", "tpk-stg-reviewers", **kwargs)
+            loaded, "contoso-reviewer", "contoso-stg-reviewers", **kwargs)
 
     def test_instantane_complet(self):
         loaded, admission = self.admitted()
         self.assertTrue(admission.ok, admission.diagnostic)
-        agent = loaded.agent("tpk-reviewer")
-        host = loaded.host("tpk-stg-reviewers")
+        agent = loaded.agent("contoso-reviewer")
+        host = loaded.host("contoso-stg-reviewers")
         self.assertEqual(admission.refusal, "")
-        self.assertEqual(admission.profile, "tpk-reviewer-2026-10")
+        self.assertEqual(admission.profile, "contoso-reviewer-2026-10")
         self.assertEqual(admission.profile_ref, agent.fiche.ref)
         self.assertEqual(admission.placement_ref, host.fiche.ref)
         self.assertEqual(admission.canon_ref, loaded.sources[0].commit)
@@ -682,9 +682,9 @@ class SandboxAdmissionTest(SandboxCase):
                          {'profile_ref': agent.fiche.ref, 'canon_ref': admission.canon_ref})
         self.assertEqual(admission.profile_digest, canon.card_digest(agent.fiche))
         self.assertEqual(admission.placement_digest, canon.card_digest(host.fiche))
-        self.assertEqual(admission.admitted_ref, "thepackengers/home#239")
-        self.assertEqual(admission.host_admitted_ref, "thepackengers/home#239")
-        self.assertEqual(admission.tranche, "tpk-migration-2026-10")
+        self.assertEqual(admission.admitted_ref, "contoso/home#239")
+        self.assertEqual(admission.host_admitted_ref, "contoso/home#239")
+        self.assertEqual(admission.tranche, "contoso-migration-2026-10")
         self.assertEqual(admission.image_digest, "sha256:" + DIGEST)
         self.assertEqual(admission.image, IMAGE)
         self.assertEqual(admission.provider, "kubernetes")
@@ -707,8 +707,8 @@ class SandboxAdmissionTest(SandboxCase):
     def test_builder_admission_ok(self):
         # #9724 : le profil builder n'est admis qu'avec le rôle `builder` de
         # la carte Agent, le profil dans allowed_profiles et les deux PVC.
-        self.write("agents/tpk-reviewer.md", builder_agent_card())
-        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        self.write("agents/contoso-reviewer.md", builder_agent_card())
+        self.write("hotes/contoso-stg-reviewers.md", builder_host_card())
         _, admission = self.admitted()
         self.assertTrue(admission.ok, admission.diagnostic)
         self.assertEqual(admission.role, "builder")
@@ -717,44 +717,44 @@ class SandboxAdmissionTest(SandboxCase):
         self.assertEqual(admission.to_dict()["role"], "builder")
 
     def test_builder_refuse_sans_role_agent(self):
-        self.write("agents/tpk-reviewer.md", builder_agent_card().replace(
+        self.write("agents/contoso-reviewer.md", builder_agent_card().replace(
             "roles: [builder]\n", "roles: [implementation]\n"))
-        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        self.write("hotes/contoso-stg-reviewers.md", builder_host_card())
         _, admission = self.admitted()
         self.assertFalse(admission.ok)
         self.assertIn("does not declare the `builder` role", admission.diagnostic)
 
     def test_builder_refuse_sans_pvc_hote(self):
-        self.write("agents/tpk-reviewer.md", builder_agent_card())
-        self.write("hotes/tpk-stg-reviewers.md", host_card())
+        self.write("agents/contoso-reviewer.md", builder_agent_card())
+        self.write("hotes/contoso-stg-reviewers.md", host_card())
         _, admission = self.admitted()
         self.assertFalse(admission.ok)
         self.assertIn("workspace", admission.diagnostic)
         self.assertIn("result", admission.diagnostic)
 
     def test_builder_refuse_hors_allowed_profiles(self):
-        self.write("agents/tpk-reviewer.md", builder_agent_card())
-        self.write("hotes/tpk-stg-reviewers.md",
+        self.write("agents/contoso-reviewer.md", builder_agent_card())
+        self.write("hotes/contoso-stg-reviewers.md",
                    builder_host_card(allowed_profiles="autre-profil"))
         self.commit("builder hors politique")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("allowed_profiles", admission.diagnostic)
 
     def test_modele_absent_refuse(self):
-        self.write("agents/tpk-reviewer.md", agent_card().replace("model: gpt-6.1-sol\n", ""))
+        self.write("agents/contoso-reviewer.md", agent_card().replace("model: gpt-6.1-sol\n", ""))
         self.commit("model missing")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer", "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer", "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("sandbox model", admission.diagnostic)
 
     def test_canon_non_approuve_refuse(self):
         loaded, _ = self.load()
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertEqual(admission.refusal, "profile-refused")
         self.assertIn("approved", admission.diagnostic)
@@ -763,17 +763,17 @@ class SandboxAdmissionTest(SandboxCase):
         self.commit("initial")
         loaded, _ = self.load(trusted=True)
         wrong = "0" * 40
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers", canon_ref=wrong)
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers", canon_ref=wrong)
         self.assertFalse(admission.ok)
         self.assertIn("pinned revision", admission.diagnostic)
 
     def test_profil_revoque_refuse(self):
-        self.write("agents/tpk-reviewer.md", agent_card(status="revoked"))
+        self.write("agents/contoso-reviewer.md", agent_card(status="revoked"))
         self.commit("revocation")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("revoked", admission.diagnostic)
 
@@ -792,32 +792,32 @@ class SandboxAdmissionTest(SandboxCase):
                 self.assertIn("reserve_usd", admission.diagnostic)
 
     def test_profil_hors_allowed_profiles(self):
-        self.write("hotes/tpk-stg-reviewers.md",
+        self.write("hotes/contoso-stg-reviewers.md",
                    host_card(allowed_profiles="autre-profil"))
         self.commit("placement")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("allowed_profiles", admission.diagnostic)
 
     def test_placement_ordinaire_requis(self):
-        self.write("placements/tpk.md", None)
+        self.write("placements/contoso.md", None)
         self.commit("sans placement")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("placement refused", admission.diagnostic)
 
     def test_politique_de_l_hote_appliquee(self):
         text = host_card().replace("harnesses: [codex, deepseek]",
                                    "harnesses: [deepseek]")
-        self.write("hotes/tpk-stg-reviewers.md", text)
+        self.write("hotes/contoso-stg-reviewers.md", text)
         self.commit("politique")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("harness codex", admission.diagnostic)
 
@@ -825,21 +825,21 @@ class SandboxAdmissionTest(SandboxCase):
         text = host_card()
         start = text.index("  sandbox:")
         end = text.index("---", start)
-        self.write("hotes/tpk-stg-reviewers.md", text[:start] + text[end:])
+        self.write("hotes/contoso-stg-reviewers.md", text[:start] + text[end:])
         self.commit("sans sandbox")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("policy.sandbox", admission.diagnostic)
 
     def test_bloc_invalide_refuse_meme_sans_canon_check(self):
         # défense en profondeur : l'admission rejoue les contrôles du bloc
-        self.write("agents/tpk-reviewer.md", agent_card(turns=0))
+        self.write("agents/contoso-reviewer.md", agent_card(turns=0))
         self.commit("limite nulle")
         loaded, _ = self.load(trusted=True)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertFalse(admission.ok)
         self.assertIn("sandbox.limits.turns", admission.diagnostic)
 
@@ -887,8 +887,8 @@ class SandboxRecheckTest(SandboxCase):
         self.commit("initial")
         loaded, findings = self.load(trusted=True)
         self.assertNoError(findings)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertTrue(admission.ok, admission.diagnostic)
         return loaded, admission
 
@@ -899,7 +899,7 @@ class SandboxRecheckTest(SandboxCase):
     def test_changement_cosmetique(self):
         _, admission = self.admitted()
         text = agent_card().replace("---\n", "---\ndescription: un relecteur borné\n", 1)
-        self.write("agents/tpk-reviewer.md", text)
+        self.write("agents/contoso-reviewer.md", text)
         self.commit("description")
         loaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(loaded, admission)
@@ -907,7 +907,7 @@ class SandboxRecheckTest(SandboxCase):
 
     def test_borne_modifiee(self):
         _, admission = self.admitted()
-        self.write("agents/tpk-reviewer.md", agent_card(tool_calls=300))
+        self.write("agents/contoso-reviewer.md", agent_card(tool_calls=300))
         self.commit("limite")
         loaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(loaded, admission)
@@ -917,18 +917,18 @@ class SandboxRecheckTest(SandboxCase):
     def test_changement_de_pvc_builder_est_une_borne(self):
         # #9725 (N #9724) : un claim de workspace/result change est un
         # changement de borne, pas un changement cosmétique.
-        self.write("agents/tpk-reviewer.md", builder_agent_card())
-        self.write("hotes/tpk-stg-reviewers.md", builder_host_card())
+        self.write("agents/contoso-reviewer.md", builder_agent_card())
+        self.write("hotes/contoso-stg-reviewers.md", builder_host_card())
         self.commit("builder")
         loaded, findings = self.load(trusted=True)
         self.assertNoError(findings)
-        admission = placement.sandbox_admission(loaded, "tpk-reviewer",
-                                                "tpk-stg-reviewers")
+        admission = placement.sandbox_admission(loaded, "contoso-reviewer",
+                                                "contoso-stg-reviewers")
         self.assertTrue(admission.ok, admission.diagnostic)
-        self.assertEqual(admission.workspace["claim"], "tpk-workspace")
-        self.assertEqual(admission.result["claim"], "tpk-result")
-        self.write("hotes/tpk-stg-reviewers.md",
-                   builder_host_card().replace("claim: tpk-result", "claim: other-result"))
+        self.assertEqual(admission.workspace["claim"], "contoso-workspace")
+        self.assertEqual(admission.result["claim"], "contoso-result")
+        self.write("hotes/contoso-stg-reviewers.md",
+                   builder_host_card().replace("claim: contoso-result", "claim: other-result"))
         self.commit("pvc result")
         loaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(loaded, admission)
@@ -937,7 +937,7 @@ class SandboxRecheckTest(SandboxCase):
 
     def test_revocation(self):
         _, admission = self.admitted()
-        self.write("agents/tpk-reviewer.md", agent_card(status="revoked"))
+        self.write("agents/contoso-reviewer.md", agent_card(status="revoked"))
         self.commit("revocation")
         loaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(loaded, admission)
@@ -946,7 +946,7 @@ class SandboxRecheckTest(SandboxCase):
 
     def test_job_modifie(self):
         _, admission = self.admitted()
-        self.write("hotes/tpk-stg-reviewers.md", host_card(ttl=600))
+        self.write("hotes/contoso-stg-reviewers.md", host_card(ttl=600))
         self.commit("ttl")
         loaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(loaded, admission)
@@ -958,7 +958,7 @@ class SandboxRecheckTest(SandboxCase):
         text = host_card()
         start = text.index("  sandbox:")
         end = text.index("---", start)
-        self.write("hotes/tpk-stg-reviewers.md", text[:start] + text[end:])
+        self.write("hotes/contoso-stg-reviewers.md", text[:start] + text[end:])
         self.commit("host sans placement")
         loaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(loaded, admission)

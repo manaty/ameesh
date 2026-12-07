@@ -14,7 +14,7 @@ fusion de h-0800.
 
 | lot | source | classe | P | avis (familles) | auteur | objet |
 |---|---|---|---|---|---|---|
-| #2892 | `81e203002aad` (gel #14831) | sensitive | 1 | mty-amh-qa-01 (deepseek, #14832, 20/10 21:26) + ameesh-dev1 (claude, #15222, 20/10 23:23, re-OK 21/10 04:48) | mesh-design (codex) | TPK #1997 : psycopg>=3.2 requis (`Connection.notifies(timeout=)`) |
+| #2892 | `81e203002aad` (gel #14831) | sensitive | 1 | mty-amh-qa-01 (deepseek, #14832, 20/10 21:26) + ameesh-dev1 (claude, #15222, 20/10 23:23, re-OK 21/10 04:48) | mesh-design (codex) | Contoso #1997 : psycopg>=3.2 requis (`Connection.notifies(timeout=)`) |
 | #2942 | `0fdbb3b84166` (gel #15226) | sensitive | 2 | ameesh-cx2 (codex, 05:00) + mty-amh-impl-02 (deepseek, 05:05) | ameesh-dev1 (claude) | Panier provenance-resolutions : `work resolve --done` écrit le reçu exact de provenance |
 | #2963 | `b36fd4da44c0` (gel #15262) | sensitive | 2 | ameesh-cx2 (codex, 06:04) + ameesh-dev2 (claude, 06:08) | mty-amh-impl-06 (deepseek) | Train ombre : composition tentée dans le plan, lot en conflit différé (#2916) |
 | #2903 | `75fb3826a775` (gel #15298) | sensitive | 3 | ameesh-dev2 (claude, 06:40) + ameesh-cx2 (codex, 06:40) | mty-amh-impl-08 (deepseek) | Panier #2899 : santé courrier, canal humain nominatif et sans double compte |

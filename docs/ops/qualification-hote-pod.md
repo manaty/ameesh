@@ -1,17 +1,17 @@
-# Qualification d'un hôte pod sur TPK et passation TPK/IMA (#7699)
+# Qualification d'un hôte pod sur Contoso et passation Contoso (#7699)
 
 Runbook de la tranche **P6** de #7633 (design
 [`7633-hote-avatars-pod.md`](../design/7633-hote-avatars-pod.md) §10) : ce
 qu'il faut obtenir de la plateforme, comment déployer le chart de référence,
 comment qualifier, sauvegarder, mettre à jour et rendre la main. Il ne
-déploie **rien** : la qualification réelle sur `tpk-stg` (Q-TPK) est un lot
-TPK/IMA **hors série**, et l'application du chart reste un geste d'opérateur.
+déploie **rien** : la qualification réelle sur `contoso-stg` (Q-Contoso) est un lot
+Contoso **hors série**, et l'application du chart reste un geste d'opérateur.
 
 Sources et limites :
 
-- le constat daté du 17/11 dans #7633 (cluster `tpk-stg`, namespace
-  `issue-manager`, `ima-documents-tpk-staging` en codex/deepseek par clé
-  d'API, 0 ligne `host_tenants`) est la **seule** source TPK utilisée ; tout
+- le constat daté du 17/11 dans #7633 (cluster `contoso-stg`, namespace
+  `issue-manager`, `contoso-documents-contoso-staging` en codex/deepseek par clé
+  d'API, 0 ligne `host_tenants`) est la **seule** source Contoso utilisée ; tout
   le reste est à confirmer sur le cluster, sans hypothèse dans le chart ;
 - le chart et le témoin `kind` sont livrés par #7694–#7699 ; le témoin
   `kind` prouve le mécanisme, pas la plateforme ;
@@ -20,10 +20,10 @@ Sources et limites :
 
 ## 1. Périmètre
 
-| Fait par #7699 | Fait par Q-TPK (hors série) |
+| Fait par #7699 | Fait par Q-Contoso (hors série) |
 |---|---|
 | chart de référence (`deploy/k8s/pod-shared/`) : NetworkPolicy, quota, PDB, snapshots, digest, `preStop`/grâce, labels, mise à jour/retour arrière | choix du namespace et du StorageClass, RBAC réel, PSA, CNI, registre, base, canon, secrets |
-| témoin `kind` (contrôle de référence inclus) et tests sans cluster | témoin rejoué sur `tpk-stg`, déplacement réel, connexion du siège |
+| témoin `kind` (contrôle de référence inclus) et tests sans cluster | témoin rejoué sur `contoso-stg`, déplacement réel, connexion du siège |
 | ce runbook de qualification et la passation | exécution du runbook, décisions D2/D4 (owner), recette |
 
 **Depuis #7911** (décision owner #233251, option a, 27/11 00:18Z) : Q2 bis
@@ -52,8 +52,8 @@ tenant) ont été tranchées le 20/11.
 | D8 | UID stable par personne ou par hôte | repli UID par hôte | `pod_plan()` dérive un UID stable ; le battement vérifie `host_tenants.uid` |
 
 Le chart ne suppose **aucune** de ces décisions au-delà de son repli. La
-connexion du siège est un lot distinct (#7911) ; Q-TPK qualifie le RBAC réel
-et la connexion d'une personne sur `tpk-stg`.
+connexion du siège est un lot distinct (#7911) ; Q-Contoso qualifie le RBAC réel
+et la connexion d'une personne sur `contoso-stg`.
 
 ## 3. Ce que le chart livre
 
@@ -75,14 +75,14 @@ Le témoin `kind` et le workflow manuel sont dans
 `deploy/k8s/pod-witness/` ; les tests sans cluster sont
 `tests/test_7699_chart_reference.py` (et `test_7695_pod_partage.py`).
 
-## 4. Prérequis à obtenir de TPK/IMA (avant tout geste)
+## 4. Prérequis à obtenir de Contoso (avant tout geste)
 
-Chaque ligne est **à confirmer et à consigner** dans le lot Q-TPK ; une
+Chaque ligne est **à confirmer et à consigner** dans le lot Q-Contoso ; une
 réponse absente n'est pas une hypothèse du chart.
 
 | Élément | Question précise | Pourquoi |
 |---|---|---|
-| Cluster et namespace | `tpk-stg` et `issue-manager` sont-ils toujours les bons ? Un namespace par pod partagé est-il admis ? | les ConfigMap `ameesh-pod-*` ont des noms fixes : **un namespace par pod** |
+| Cluster et namespace | `contoso-stg` et `issue-manager` sont-ils toujours les bons ? Un namespace par pod partagé est-il admis ? | les ConfigMap `ameesh-pod-*` ont des noms fixes : **un namespace par pod** |
 | Version Kubernetes | version exacte, `policy/v1` PDB, `networking.k8s.io/v1` NetworkPolicy, `snapshot.storage.k8s.io/v1` | le chart n'émet que ces API |
 | PSA | niveau `restricted` ou `baseline` ? le mode A (non-root, `fsGroup` 10000, aucun init root) est-il admis ? | le chart est en mode A ; `restricted` doit passer |
 | Stockage | StorageClass `ReadWriteOnce`, `fsGroup` appliqué, `WaitForFirstConsumer`, ré-attachement d'un PVC | le modèle un PVC par tenant ; le témoin 1 juge les modes |
@@ -96,7 +96,7 @@ réponse absente n'est pas une hypothèse du chart.
 | Observabilité | journaux, événements, alertes de redémarrage, accès `kubectl logs` | incident et drainage |
 | RBAC | qui applique le chart, qui crée les Secrets, qui lit les journaux | le chart ne donne aucun droit Kubernetes au pod |
 
-## 5. Déploiement de qualification (Q-TPK)
+## 5. Déploiement de qualification (Q-Contoso)
 
 Séquence d'opérateur ; les commandes sont des **modèles**, à adapter au
 namespace et au cluster. Aucun agent ne les exécute.
@@ -105,7 +105,7 @@ namespace et au cluster. Aucun agent ne les exécute.
    `kubectl version`. Le chart est rendu depuis ce commit.
 2. **Créer le namespace** et y poser la PSA retenue :
    `kubectl create namespace <ns>` puis les labels
-   `pod-security.kubernetes.io/enforce=restricted` (si TPK l'admet).
+   `pod-security.kubernetes.io/enforce=restricted` (si Contoso l'admet).
 3. **Créer les Secrets hors dépôt** (0600) : `ameesh-db` (`password`),
    `ameesh-canon-deploy-key` (`ssh-privatekey`, `known_hosts`), un Secret
    `ameesh-harness-<slug>` par tenant si une clé d'API est utilisée. Vérifier
@@ -128,7 +128,7 @@ namespace et au cluster. Aucun agent ne les exécute.
 9. **Rejouer le témoin** sur la plateforme réelle : identité, modes,
    montage, superviseur, base, canon, contrôle de référence (section 6).
 10. **Consigner** : versions, digest, sorties de `kubectl get`, trace du
-    témoin et écarts dans le lot Q-TPK. Aucun journal de processus dans le
+    témoin et écarts dans le lot Q-Contoso. Aucun journal de processus dans le
     dépôt produit.
 
 ## 6. Contrôles de qualification
@@ -144,7 +144,7 @@ namespace et au cluster. Aucun agent ne les exécute.
 | preStop/grâce | supprimer le pod pendant un tour (`kubectl delete pod`) | le runner draine, rend son bail, aucun tour perdu ; `terminationGracePeriodSeconds: 120` |
 | Labels | `kubectl get sts -o yaml` | `version`/`instance`/`host` présents ; sélecteur sans version |
 | Témoin comptes | `deploy/k8s/pod-witness/preuve-isolation-comptes.sh` sur un banc `kind` | sortie 0 (ou 77 si DSN absent : non-concluant, jamais vert) |
-| Témoin réel | mêmes contrôles sur `tpk-stg` | identité, montage, permissions, base, canon, déplacement |
+| Témoin réel | mêmes contrôles sur `contoso-stg` | identité, montage, permissions, base, canon, déplacement |
 | Déplacement | runbook [`deplacement-hote-pod.md`](deplacement-hote-pod.md) | `pod.pvc: reattach` ou repli re-login décidé, conversation continue |
 | Sauvegarde/restauration | section 7 | PVC restauré, même UID, témoin de compte relu |
 | Mise à jour/retour arrière | section 8 | rollout vert, `rollout undo` revient au digest précédent |
@@ -158,7 +158,7 @@ transforme jamais en « vert ».
 
 Prérequis : `VolumeSnapshotClass` du CSI (voir
 `deploy/k8s/pod-shared/snapshotclass.exemple.yaml`), `deletionPolicy:
-Retain`, rétention décidée par TPK.
+Retain`, rétention décidée par Contoso.
 
 ```sh
 # 1. snapshot daté, un par PVC de tenant
@@ -207,12 +207,12 @@ c'est le manifeste `restore-pvcs` qui le recrée.
 Conserver l'image précédente dans le registre au moins jusqu'au prochain
 palier ; le digest est la seule référence qui rend le retour arrière exact.
 
-## 9. Passation TPK/IMA
+## 9. Passation Contoso
 
 | Qui | Ce qu'il reçoit / fait | Preuve de passation |
 |---|---|---|
-| **TPK** (plateforme) | namespace, RBAC, PSA, StorageClass et snapshots, CNI/NetworkPolicy, registre et digest, DNS, accès journaux | réponses de la section 4 consignées ; `VolumeSnapshotClass` créée ; test NetworkPolicy réel |
-| **IMA** (ticket et application) | ticket de déploiement, Secrets créés hors dépôt, valeurs de `host.exemple.yaml` (CIDR, DSN, canon, tenants), fenêtre de maintenance | chart appliqué, `kubectl get quota,pdb,netpol`, témoin réel, trace |
+| **Contoso** (plateforme) | namespace, RBAC, PSA, StorageClass et snapshots, CNI/NetworkPolicy, registre et digest, DNS, accès journaux | réponses de la section 4 consignées ; `VolumeSnapshotClass` créée ; test NetworkPolicy réel |
+| **Contoso** (ticket et application) | ticket de déploiement, Secrets créés hors dépôt, valeurs de `host.exemple.yaml` (CIDR, DSN, canon, tenants), fenêtre de maintenance | chart appliqué, `kubectl get quota,pdb,netpol`, témoin réel, trace |
 | **ameesh** (équipe du code) | chart, `render.py`, `snapshot.py`, témoin, ce runbook, tests ; support pendant la qualification | version du commit, digest, `render.py --check`, CI du lot |
 | **Owner** | D2 et D4 (et D1 si elle revient), décisions de publication | décision signée ; sans elle, `api-key` seulement |
 
@@ -220,9 +220,9 @@ palier ; le digest est la seule référence qui rend le retour arrière exact.
 `snapshot.py`, `snapshotclass.exemple.yaml`) ; `deploy/k8s/pod-witness/` ;
 `tests/test_7699_chart_reference.py` ; le digest de l'image et le commit.
 
-**Critères de sortie de Q-TPK** (tous, ou écart signé) :
+**Critères de sortie de Q-Contoso** (tous, ou écart signé) :
 
-- [ ] chart appliqué sur `tpk-stg`, namespace confirmé, rollout `Ready` ;
+- [ ] chart appliqué sur `contoso-stg`, namespace confirmé, rollout `Ready` ;
 - [ ] quota refuse un second pod ; PDB `1/0` ;
 - [ ] NetworkPolicy appliquée par le CNI : DNS/base/canon/fournisseurs
       joignables, cible non autorisée refusée, métadonnées refusées ;
@@ -241,16 +241,16 @@ palier ; le digest est la seule référence qui rend le retour arrière exact.
       [`connexion-siege-pod.md`](connexion-siege-pod.md) (D1/Q2 bis : carte
       Host pod avec `isolation_ref` et `subscription`).
 
-La passation est **faite** quand TPK/IMA peut rejouer seuls la séquence 5–8
+La passation est **faite** quand Contoso peut rejouer seuls la séquence 5–8
 sur un namespace neuf et que les critères ci-dessus sont consignés. Un
 déploiement non qualifié n'est pas « fait » (canon §5) : le lot ameesh de la
-série s'arrête au chart et à la preuve `kind` ; Q-TPK porte la plateforme.
+série s'arrête au chart et à la preuve `kind` ; Q-Contoso porte la plateforme.
 
 ## 10. Risques et limites
 
 - **PSA** : si `restricted` refuse `fsGroup` ou l'UID du chart, le mode A est
   bloqué ; ne pas introduire d'init root sans décision (mode B du design
-  §6.2). Consigner et revenir à TPK.
+  §6.2). Consigner et revenir à Contoso.
 - **Stockage** : sans `ReadWriteOnce` + `fsGroup` + snapshot, le modèle un
   PVC par tenant ne tient pas ; le pod dédié est le repli, pas un
   contournement.

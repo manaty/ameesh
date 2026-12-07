@@ -171,7 +171,7 @@ Un descripteur d'hôte qui configure une commande `stream = "text"` n'est
 preuve d'une commande non qualifiée est ignorée. Les trois descripteurs livrés
 (`claude`, `codex`, `deepseek`) déclarent le contrat ; un wrapper de la
 famille l'implémente quand il sait refuser avant tout appel (c'est le cas du
-document-agent d'IMA, qui refuse un tour sans courrier documentaire).
+document-agent de Contoso, qui refuse un tour sans courrier documentaire).
 
 ### Protocole `acp`
 

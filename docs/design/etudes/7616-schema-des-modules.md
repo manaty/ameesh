@@ -64,7 +64,7 @@ reste un lot de politique distinct (§6, §7).
 
 - Lot #7616, corps de la demande de Sébastien (16/11/2026) : inventaire
   exhaustif, déclaration et migration des tables par module, plan de bascule
-  sans perte pour Manaty et IMA/TPK ; « évolution de fond : spécification à
+  sans perte pour Manaty et Contoso ; « évolution de fond : spécification à
   écrire avec Sébastien avant tout code. Pas d'urgence. »
 - Consigne #222966 (`ameesh`, 16/11/2026 23:01) : prise du lot, interdictions
   du lot, renvoi à `mesh-design` si le lot n'est pas pour l'agent.
@@ -744,7 +744,7 @@ La recommandation est de **garder la séquence dans le schéma noyau** pour
 cette bascule (Q7). Elle est petite, sans données propres, et le code la
 nomme déjà sans qualification.
 
-### 5.7 Manaty, IMA/TPK
+### 5.7 Manaty, Contoso
 
 La migration est la même pour toutes les bases ; le déroulé est par base :
 
@@ -764,7 +764,7 @@ La migration est la même pour toutes les bases ; le déroulé est par base :
 6. **Redémarrage** et smoke réel : un lot, une revue, une CI, un paquet.
 7. **Observation** 24 h ; puis P3 à la release suivante.
 
-Ordre proposé : **Manaty d'abord** (pilote), puis **IMA/TPK** après une
+Ordre proposé : **Manaty d'abord** (pilote), puis **Contoso** après une
 période d'observation d'au moins une release. Aucune de ces actions n'est
 faite dans ce lot ; le plan est une proposition à valider par l'owner et le
 bureau.
@@ -842,7 +842,7 @@ en lots.
 |---|---|---|---|
 | P1a | #7649 | Mécanisme de schéma et de migrations de module : registres, interface, runner, `doctor`, `non_additive` `SET SCHEMA`, tests. Aucune table déplacée. SQL sensible. | additif ; après #7616 |
 | P1b | #7650 | Code générique : ports et SQL qualifié. Stockage `dev` dans `modules/dev`, ports, consommateurs noyau, test de frontière, `REWRITTEN`. | additif ; après #7616 et #7649 |
-| P2 | #7651 | Bascule des tables : migration `dev/0001`, vues, triggers, rollback, Manaty puis IMA/TPK. SQL sensible. | non additif, **retenu jusqu'au go owner** ; après #7616 et #7649 |
+| P2 | #7651 | Bascule des tables : migration `dev/0001`, vues, triggers, rollback, Manaty puis Contoso. SQL sensible. | non additif, **retenu jusqu'au go owner** ; après #7616 et #7649 |
 | P3 | #7652 | Retrait des vues : `DROP VIEW`, tests, exceptions, migration `dev/0002`. SQL sensible. | non additif, **retenu jusqu'au go owner** ; après #7650 et #7651 |
 
 Restent de simples propositions, non ouvertes :

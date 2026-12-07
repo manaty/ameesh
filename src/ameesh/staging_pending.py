@@ -81,7 +81,7 @@ _REVIEW_WAIT = re.compile(
     r"\b(?:review|verdict)\s+(?:pending|awaited)\b",
     re.I)
 #: What makes a `#N` something else than a lot to deploy. Read in a short
-#: window before the reference (the form "ticket IMA #796" is also caught
+#: window before the reference (the form "ticket Contoso #796" is also caught
 #: after it by `_NOT_A_LOT_AFTER`).
 _NOT_A_LOT = re.compile(
     r"\b(?:conflit|écart[ée]e?s?|exclu[es]?|remplac[ée]e?s?|pas\s+le\s+lot|"

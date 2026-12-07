@@ -141,18 +141,18 @@ class AgentRenameTest(PgTestCase):
         # authority (an agent, or human:<id>); an agent spelling follows the
         # renamed identity, while `name` stays the system identity.
         with mock.patch.object(work, 'corrector', return_value='worker'):
-            work.declare_external_executor(self.db, 'system:ima', 'human:owner',
+            work.declare_external_executor(self.db, 'system:contoso', 'human:owner',
                                            cfg=self.cfg)
-            work.retire_external_executor(self.db, 'system:ima', cfg=self.cfg)
+            work.retire_external_executor(self.db, 'system:contoso', cfg=self.cfg)
 
         result = self.rename('worker', 'new-worker')
 
         self.assertEqual(result['rewritten']['external_executors.declared_by'], 1)
         self.assertEqual(result['rewritten']['external_executors.retired_by'], 1)
         row = self.db.query("SELECT name, declared_by, retired_by FROM external_executors"
-                            " WHERE name = 'system:ima'")[0]
+                            " WHERE name = 'system:contoso'")[0]
         self.assertEqual((row['name'], row['declared_by'], row['retired_by']),
-                         ('system:ima', 'new-worker', 'new-worker'))
+                         ('system:contoso', 'new-worker', 'new-worker'))
 
     def test_rename_moves_the_same_identity_and_keeps_old_as_alias(self):
         claimed = registry.claim(self.db, 'worker', 'runner-test', 120)

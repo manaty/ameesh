@@ -13,7 +13,7 @@ from .support import PgTestCase
 
 class RouteTierTest(TestCase):
     def test_unmatched_responsible_never_consults_plan_login(self):
-        principal = SimpleNamespace(agent='builder', mesh='ima', executor_id='exec', epoch=1)
+        principal = SimpleNamespace(agent='builder', mesh='contoso', executor_id='exec', epoch=1)
         tx = mock.Mock()
         tx.query.return_value = []
         @contextmanager
@@ -26,7 +26,7 @@ class RouteTierTest(TestCase):
              mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
             with self.assertRaises(AuthError):
                 grants.finalize(db, session_token='session', run_ref='turn',
-                    policies={'ima': policy}, base_urls={'plan': 'https://relay.example/plan/v1'},
+                    policies={'contoso': policy}, base_urls={'plan': 'https://relay.example/plan/v1'},
                     tier='plan', account_name=None, responsible='human:bob',
                     policy_ref=policy.fingerprint(), has_deepseek_harness=False,
                     plan_selector=available)
@@ -71,7 +71,7 @@ class GrantsTest(PgTestCase):
         super().setUp()
         self.db.execute("TRUNCATE executors CASCADE")
         self.db.execute("INSERT INTO executors (id,mesh,host,public_key,thumbprint,enrolled_by) "
-                        "VALUES ('0123456789abcdef','ima','host','{}','thumb','human:test')")
+                        "VALUES ('0123456789abcdef','contoso','host','{}','thumb','human:test')")
         self.db.execute("INSERT INTO agent_registry (name,host,status,lease_owner,lease_epoch,lease_expires_at) "
                         "VALUES ('builder','host','running','exec:0123456789abcdef:host:1',7, "
                         "clock_timestamp() + interval '10 minutes')")
@@ -82,7 +82,7 @@ class GrantsTest(PgTestCase):
 
     def grant(self, **kw):
         args = dict(session_token=self.session, role='builder', run_ref='run-1',
-                    policies={'ima': Policy('sha256:example', ('plan', 'deepseek', 'api_key'), True)},
+                    policies={'contoso': Policy('sha256:example', ('plan', 'deepseek', 'api_key'), True)},
                     base_urls={'api_key': 'https://relay.example'},
                     has_deepseek_harness=False, available=lambda tier: True)
         args.update(kw)
@@ -92,20 +92,20 @@ class GrantsTest(PgTestCase):
         self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
         policy = Policy('server', ('plan', 'deepseek'))
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
-            admission = grants.admit(self.db, session_token=self.session, policies={'ima': policy})
+            admission = grants.admit(self.db, session_token=self.session, policies={'contoso': policy})
             self.assertEqual(admission.responsible, 'human:alice')
             self.assertEqual(admission.policy, policy)
             self.db.execute("UPDATE agent_registry SET responsible = NULL WHERE name = 'builder'")
             with self.assertRaises(AuthError):
-                grants.admit(self.db, session_token=self.session, policies={'ima': policy})
+                grants.admit(self.db, session_token=self.session, policies={'contoso': policy})
             self.db.execute("UPDATE agent_registry SET responsible = 'human:alice', lease_epoch = 8 WHERE name = 'builder'")
             with self.assertRaises(AuthError):
-                grants.admit(self.db, session_token=self.session, policies={'ima': policy})
+                grants.admit(self.db, session_token=self.session, policies={'contoso': policy})
 
     def test_finalize_records_plan_and_rechecks_responsible_and_policy(self):
         self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
         policy = Policy('server', ('plan', 'deepseek'))
-        args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
+        args = dict(session_token=self.session, run_ref='turn', policies={'contoso': policy},
                     base_urls={'plan': 'https://relay.example/codex/v1'}, tier='plan', account_name=None,
                     responsible='human:alice', policy_ref=policy.fingerprint(),
                     has_deepseek_harness=False,
@@ -145,7 +145,7 @@ class GrantsTest(PgTestCase):
         cfg = SimpleNamespace(host='host', state_dir='unused')
         def select(tx, holder, agent):
             return mediated_plan_auth.select_account(tx, cfg, holder, agent, probed=[profile])
-        args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
+        args = dict(session_token=self.session, run_ref='turn', policies={'contoso': policy},
                     base_urls={'plan': 'https://relay.example/v1'}, tier='plan', account_name=None,
                     responsible='human:alice', policy_ref=policy.fingerprint(),
                     has_deepseek_harness=False, plan_selector=select)
@@ -191,14 +191,14 @@ class GrantsTest(PgTestCase):
     def test_plan_is_disabled(self):
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
             with self.assertRaises(AuthError):
-                self.grant(policies={'ima': Policy('plan-only', ('plan',))})
+                self.grant(policies={'contoso': Policy('plan-only', ('plan',))})
             with self.assertRaises(AuthError):
                 self.grant(policies={'other': Policy('other')})
 
     def test_expired_plan_seat_reacquired_and_stale_generation_cannot_renew(self):
         self.db.execute("UPDATE agent_registry SET responsible = 'human:alice' WHERE name = 'builder'")
         policy = Policy('server', ('plan',))
-        args = dict(session_token=self.session, run_ref='turn', policies={'ima': policy},
+        args = dict(session_token=self.session, run_ref='turn', policies={'contoso': policy},
                     base_urls={'plan': 'https://relay.example/v1'}, tier='plan', account_name=None,
                     responsible='human:alice', policy_ref=policy.fingerprint(),
                     has_deepseek_harness=False, plan_selector=lambda *args: 'seat')
@@ -223,7 +223,7 @@ class GrantsTest(PgTestCase):
         policy = Policy('server', ('plan',))
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
             grant = grants.finalize(self.db, session_token=self.session, run_ref='turn',
-                policies={'ima': policy}, base_urls={'plan': 'https://relay.example/v1'},
+                policies={'contoso': policy}, base_urls={'plan': 'https://relay.example/v1'},
                 tier='plan', account_name=None, responsible='human:alice',
                 policy_ref=policy.fingerprint(), has_deepseek_harness=False,
                 plan_selector=lambda *args: 'seat')
@@ -239,7 +239,7 @@ class GrantsTest(PgTestCase):
         policy = Policy('server', ('plan', 'api_key'), True)
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
             grant = grants.finalize(self.db, session_token=self.session, run_ref='turn',
-                policies={'ima': policy}, base_urls={'plan': 'https://relay.example/v1'},
+                policies={'contoso': policy}, base_urls={'plan': 'https://relay.example/v1'},
                 tier='plan', account_name=None, responsible='human:alice',
                 policy_ref=policy.fingerprint(), has_deepseek_harness=False,
                 plan_selector=lambda *args: 'seat')
@@ -257,7 +257,7 @@ class GrantsTest(PgTestCase):
         policy = Policy('server', ('plan', 'api_key'), True)
         with mock.patch.object(grants.scope.HostScopeRules, 'admitted_agents', return_value={'builder'}):
             issued = [grants.finalize(self.db, session_token=self.session, run_ref=str(i),
-                policies={'ima': policy}, base_urls={'plan': 'https://relay.example/v1'},
+                policies={'contoso': policy}, base_urls={'plan': 'https://relay.example/v1'},
                 tier='plan', account_name=None, responsible='human:alice',
                 policy_ref=policy.fingerprint(), has_deepseek_harness=False,
                 plan_selector=lambda *args: 'seat') for i in range(2)]

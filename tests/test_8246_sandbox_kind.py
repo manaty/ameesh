@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#8246 TPK #2202 S6a — qualification de bout en bout du chemin sandbox sur kind.
+"""#8246 Contoso #2202 S6a — qualification de bout en bout du chemin sandbox sur kind.
 
 Le module ne s'exécute sur un cluster que si `AMEESH_SANDBOX_KIND=1` (voir
 `deploy/k8s/sandbox-witness/preuve-sandbox-kind.sh`). Sans ce drapeau, seuls
@@ -82,8 +82,8 @@ WITNESS_PATH = _KIND_ENV["AMEESH_KIND_TURN_WITNESS"] or os.path.join(
     ROOT, "deploy", "k8s", "sandbox-witness", "turn-witness.py")
 
 AGENT = "kind-reviewer"
-HOST = "tpk-stg-reviewers"
-TRANCHE = "tpk-migration-2026-10"
+HOST = "contoso-stg-reviewers"
+TRANCHE = "contoso-migration-2026-10"
 OWNER = "kind-owner"
 EPOCH = 7
 REQUEST_ID = 21
@@ -188,13 +188,13 @@ class CanonResyncTest(cards.SandboxCase):
         loaded, findings = self.load(trusted=True)
         self.assertNoError(findings)
         verdict = placement.sandbox_admission(
-            loaded, "tpk-reviewer", HOST, canon_ref=commit, reserve_usd=2)
+            loaded, "contoso-reviewer", HOST, canon_ref=commit, reserve_usd=2)
         self.assertTrue(verdict.ok, verdict.diagnostic)
         return loaded, verdict
 
     def test_revoked_profile_refuses_new_and_fences_admitted_turn(self):
         _, admitted = self.admitted()
-        self.write("agents/tpk-reviewer.md", cards.agent_card(status="revoked"))
+        self.write("agents/contoso-reviewer.md", cards.agent_card(status="revoked"))
         commit = self.commit()
         reloaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(reloaded, admitted, canon_ref=commit)
@@ -202,7 +202,7 @@ class CanonResyncTest(cards.SandboxCase):
 
     def test_changed_grant_requests_cancellation_not_a_silent_rewrite(self):
         _, admitted = self.admitted()
-        self.write("hotes/tpk-stg-reviewers.md",
+        self.write("hotes/contoso-stg-reviewers.md",
                    cards.host_card(active_deadline=2400))
         commit = self.commit()
         reloaded, _ = self.load(trusted=True)
@@ -215,10 +215,10 @@ class CanonResyncTest(cards.SandboxCase):
         # A comment outside the card digest is not a grant change; the card's
         # digest is what admission records, so a pure description edit below
         # must keep profile_digest/placement_digest equal.
-        with open(os.path.join(self.root, "agents/tpk-reviewer.md"),
+        with open(os.path.join(self.root, "agents/contoso-reviewer.md"),
                   encoding="utf-8") as stream:
             text = stream.read()
-        self.write("agents/tpk-reviewer.md", text + "\n<!-- note -->\n")
+        self.write("agents/contoso-reviewer.md", text + "\n<!-- note -->\n")
         commit = self.commit()
         reloaded, _ = self.load(trusted=True)
         drift = placement.sandbox_recheck(reloaded, admitted, canon_ref=commit)
@@ -342,12 +342,12 @@ class KindSandboxTest(PgTestCase):
     def write_canon(self):
         self.write_card("membres/smichea.md", cards.MEMBER)
         self.write_card("agents/kind-reviewer.md", cards.agent_card().replace(
-            "title: tpk-reviewer", "title: kind-reviewer", 1))
-        self.write_card("hotes/tpk-stg-reviewers.md", cards.host_card(
+            "title: contoso-reviewer", "title: kind-reviewer", 1))
+        self.write_card("hotes/contoso-stg-reviewers.md", cards.host_card(
             kubeconfig=KUBECONFIG, namespace=NAMESPACE, image=IMAGE))
         self.write_card("placements/kind-reviewer.md", cards.PLACEMENT.replace(
-            "tpk-reviewer-tpk-stg-reviewers", "kind-reviewer-tpk-stg-reviewers").replace(
-            "agent: tpk-reviewer", "agent: %s" % AGENT))
+            "contoso-reviewer-contoso-stg-reviewers", "kind-reviewer-contoso-stg-reviewers").replace(
+            "agent: contoso-reviewer", "agent: %s" % AGENT))
         cards.git(self.canon_root, "init", "-q")
         cards.git(self.canon_root, "add", "-A")
         cards.git(self.canon_root, "commit", "-q", "--allow-empty", "-m", "canon kind")

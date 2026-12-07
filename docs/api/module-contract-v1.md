@@ -100,7 +100,7 @@ of the estimate in force, and the latest module estimate in `module`. The
 field is additive to 1.21, and a read-only application now needs SELECT
 on `work_item_estimates`.
 
-The [IMA mapping](../design/ima-public-contract-mapping.md) records the concrete
+The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
 it does not claim that the remaining adapters have already been implemented.
 
@@ -183,7 +183,7 @@ release's `--help`. These entry points cover the module integration:
 | `ameesh reservations [--json] [--limit N] [--account A] [--agent A] [--state S]` | Read-only `ameesh-reservations/1` (revision 1.11, #8343): the fleet's account reservations still counted against a billing envelope — `open` (a turn is in flight, returned whatever its period) and `kept` (a turn never settled; still counted until a human release or the end of its calendar day, so only a `kept` whose period is the envelope's current calendar day is returned, with the same timezone and instant as the envelope usage) — oldest first, at most `--limit` rows (default 100, maximum 500; `truncated` says older ones were not returned). Each row carries `id`, `agent`, `agent_known` (`false` when the agent no longer exists; the row is still listed because it occupies the envelope), `account_profile` (the profile name recorded for the agent, or `null`; never a key), `billing_account`, `usd`, `state`, `period`, `created_ts`, `age_s`, `account_envelope` and `period_reset_ts` (the end of the envelope's calendar day, `null` without an envelope). `observed_ts` is one instant and every age derives from it. The read opens one `REPEATABLE READ, READ ONLY` transaction and never opens, settles or releases a reservation. A row that cannot be rendered faithfully (non-finite amount, unreadable timestamp, unknown state or period) is listed under `unreadable` with `id`, `agent`, `billing_account`, `state` and a closed `reason` (`invalid_id`, `invalid_identity`, `invalid_state`, `invalid_amount`, `invalid_timestamp`, `invalid_period`); it never hides the other rows and never becomes a zero reservation. No `spend_key`, credential, path or DSN is selected. `--state` is `all` (default), `open` or `kept`; `--account` and `--agent` are exact filters. The same document is `GET /api/v1/reservations`. |
 | `ameesh prices [--json]` | Read-only `ameesh-prices/1` (revision 1.13, #8338): the price schedule the accounting reads now, in USD per million tokens. `source` says where it comes from: `path` and `path_origin` (`AMEESH_PRICES` or `default`, i.e. `~/.config/ameesh/prices.json`), `status` (`absent`, `loaded`, `unreadable`, `malformed`), `kind` (`file` when at least one local entry is in force, else `defaults`), `entries` and `rejected_entries` (counts only: an invalid entry's key and value are never copied), and `sha256`/`mtime` of the content read — the schedule is re-read on every turn, so these date the version observed at `observed_ts`. `models[]`, sorted by `model`: `input`, `cached_input`, `output`, `harness` (the price family, or `null`), `origin` (`default` or `file`), `overrides_default`, and `prompt_tier`/`off_peak` (`null` unless that model is billed by prompt length or by hour at the official price). `harnesses[]`: `max_price` (component-wise maximum of the family's known prices, the reservation and accounting ceiling of a model absent from the schedule, `null` if the family has none), `unknown_model_price` with `unknown_model_basis` (`family_max`, or `schedule_max` with `fallback: true` when the family has no price — never a zero price), `default_entry` and, for `codex`, `service_tier_multipliers`. `schedule_max` is the whole schedule's maximum. An unreadable or malformed file is reported, never fatal: the defaults stay in force. No database read, no credential; exit 0 whenever the document is printed. |
 | `ameesh list --json`, `ameesh show --json` | `ameesh-agents/1`: the same bounded `deferral` block (revision 1.2, #7675), closed reasons; its absence or `null` is not permission to run. |
-| `agent-mail send`, `agent-mail show` | Ordinary governed mail. The help documents flags and stdin. These commands alone do not provide IMA's atomic request/reply/deduplication protocol (E2). |
+| `agent-mail send`, `agent-mail show` | Ordinary governed mail. The help documents flags and stdin. These commands alone do not provide Contoso's atomic request/reply/deduplication protocol (E2). |
 | `ameesh migrate --dry-run [--additive-only] [--json]` | Core and module migration classification; `--json` returns the read-only `ameesh-migrate-dry-run/1` report, the text forms stay diagnostic. The module does not import or invoke the migration implementation; actual application retains its operator and staging gates. |
 | `ameesh action propose\|approve\|execute\|reconcile` | Governed action lifecycle. From revision 1.8 an installed module supplies external action connectors through `ACTION_CONNECTORS` and `ameesh.public.connectors`, below. |
 
@@ -380,7 +380,7 @@ remains the protocol rationale, not a second surface.
 ## Action connectors declared by an installed module (1.8, #8342)
 
 Revision 1.8 adds `ameesh.public.connectors`, the supported Python surface for
-a module that supplies action connectors (#7628 / #5818, consumer IMA#1803,
+a module that supplies action connectors (#7628 / #5818, consumer Contoso#1803,
 manaty/ameesh#6582). It is additive: the connector protocol, the governed gate
 (`ameesh.actions`), the canon `action_classes` policy and the database schema
 do not change.
@@ -504,11 +504,11 @@ core's responsibility. The optional `harness` argument of the internal
 `context_max_tokens()` helper is not frozen by this contract: a declared cap
 applies to every harness.
 
-IMA's per-document fresh-session policy is covered by this declarative
+Contoso's per-document fresh-session policy is covered by this declarative
 surface. The lease-bound replay requirement (tranche E2c) is a core behavior,
 not a runner hook: see [interrupted requests](#requests-of-an-interrupted-turn-e2c-7673)
-(revision 1.4). IMA's removal of its shutdown subclass stays tracked by its
-[#1803](https://github.com/thepackengers/issue-manager-agent/issues/1803),
+(revision 1.4). Contoso's removal of its shutdown subclass stays tracked by its
+#1803,
 rather than acquiring compatibility guarantees for private methods.
 
 ### Bounded deferral observation and native qualification (E3b, #7675)
@@ -758,7 +758,7 @@ the reported `ameesh_fixture_*` database is gone afterwards.
 
 Revision 1.7 raises `ameesh.public.fixture.CONTRACT_VERSION` to `"1.7"` and
 adds the states a module test needs an agent in (manaty/ameesh#6581,
-IMA#1803): an expired or foreign lease, a stale canon, a refused placement, an
+Contoso#1803): an expired or foreign lease, a stale canon, a refused placement, an
 ambiguous spend marker, an open or settled reservation, a cost row. A consumer
 asks the fixture for the state instead of writing `agent_registry`,
 `canon_state`, `spend_pending`, `account_reservations` or `turn_costs`; the
@@ -1057,6 +1057,6 @@ fixture replaces that dependency.
 
 Validate the same consumer unchanged against two consecutive stable versions.
 A contract failure belongs in upstream CI before release. Delivery of an
-extension is complete for the external request only when IMA removes its
+extension is complete for the external request only when Contoso removes its
 temporary implementation and records that removal in #1803. This document
 alone does not close the umbrella request.

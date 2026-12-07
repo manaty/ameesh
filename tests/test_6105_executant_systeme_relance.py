@@ -13,12 +13,12 @@ from .test_l119_backlog import HEURE, _Base, _seuils
 
 
 class ExecutantSystemeRelanceTest(_Base):
-    def declare(self, name="system:ima", responsible="human:proprio", **kw):
+    def declare(self, name="system:contoso", responsible="human:proprio", **kw):
         kw.setdefault("actor", "human:proprio")
         return work.declare_external_executor(
             self.db, name, responsible, cfg=self.cfg, **kw)
 
-    def reserve(self, title="geste ima", executor="system:ima", **kw):
+    def reserve(self, title="geste contoso", executor="system:contoso", **kw):
         item = work.add(self.db, title=title, app="nexlink",
                         external_executor=executor, actor="human:proprio",
                         cfg=self.cfg, **kw)
@@ -48,7 +48,7 @@ class ExecutantSystemeRelanceTest(_Base):
         self.declare()
         lot = self.reserve()
         report, row = self.external_wait(lot)
-        self.assertEqual(row["who"], "system:ima")
+        self.assertEqual(row["who"], "system:contoso")
         self.assertEqual(row["responsible"], "human:proprio")
         self.assertFalse(row["retired"])
         self.assertIn("non-agent system", row["gesture"])
@@ -66,8 +66,8 @@ class ExecutantSystemeRelanceTest(_Base):
         alert = {"type": "stale_lot", "agent": None, "lot": lot["id"],
                  "title": lot["title"], "lot_state": lot["state"],
                  "value": 7 * HEURE, "waiting_for": "start",
-                 "waiting": {"what": "start", "who": "system:ima"},
-                 "external_executor": "system:ima",
+                 "waiting": {"what": "start", "who": "system:contoso"},
+                 "external_executor": "system:contoso",
                  "external_responsible": "human:proprio",
                  "external_retired": False}
         brief = alert_briefs._stale_lot(alert)
@@ -79,7 +79,7 @@ class ExecutantSystemeRelanceTest(_Base):
                  step_label="start", level=1, threshold=HEURE))
         self.assertIn("declared responsible human:proprio", slo)
         self.assertIn("human:proprio (declared responsible for the non-agent "
-                      "system system:ima)", slo)
+                      "system system:contoso)", slo)
         # L'alerte SLO réelle porte la déclaration, pas seulement le brief.
         stale = self.stale_alert(lot)
         self.assertEqual(stale.get("external_responsible"), "human:proprio")
@@ -92,7 +92,7 @@ class ExecutantSystemeRelanceTest(_Base):
         self.declare()
         lot = self.reserve()
         retired = work.retire_external_executor(
-            self.db, "system:ima", actor="human:proprio", cfg=self.cfg)
+            self.db, "system:contoso", actor="human:proprio", cfg=self.cfg)
         # Le geste de retrait nomme tout de suite les lots encore réservés.
         self.assertEqual(retired["open_lots"], [lot["id"]])
         report, row = self.external_wait(lot)
@@ -137,7 +137,7 @@ class ExecutantSystemeRelanceTest(_Base):
         # Déclaration retirée (#6105) : le système n'existe plus, le pilote
         # doit lever la réservation ; l'alerte revient et nomme le retrait.
         work.retire_external_executor(
-            self.db, "system:ima", actor="human:proprio", cfg=self.cfg)
+            self.db, "system:contoso", actor="human:proprio", cfg=self.cfg)
         alerts = exploitation.alerts(self.cfg, self.db, now=now + 60, **seuils)
         slo = next(alert for alert in alerts
                    if alert.get("type") == "slo_breach"
@@ -149,7 +149,7 @@ class ExecutantSystemeRelanceTest(_Base):
     def test_le_retrait_nomme_les_lots_et_work_show_dit_retire(self):
         self.declare()
         lot = self.reserve()
-        proc = self.mesh("work", "external-executor", "--retire", "system:ima",
+        proc = self.mesh("work", "external-executor", "--retire", "system:contoso",
                          "--actor", "human:proprio")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("1 open lot(s) still reserved", proc.stdout)

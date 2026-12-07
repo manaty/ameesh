@@ -35,7 +35,7 @@ Porteur : **#4943**. Composeur : `scripts/paquet-auto.py` (sans agent).
 | #4880 | recouvre #4353 (exploitation.py, notify.py) : après la passe 0518 (bureau #170135) — --exclude, recomposition sans lui |
 | #4901 | recouvre #4353 (lot_sessions.py) : après la passe 0518 (bureau #170135) — --exclude, recomposition sans lui |
 | #4791 | conflit avec #4913 (review_authors.py) : #4913 passe d abord (release Nexlink 11ag) — --exclude, recomposition sans lui |
-| #4868 | rouge test_4259 au paquet #4925 : littéral client IMA dans canon.py, regelé depuis — --exclude, recomposition sans lui |
+| #4868 | rouge test_4259 au paquet #4925 : littéral client Contoso dans canon.py, regelé depuis — --exclude, recomposition sans lui |
 | #4870 | rouge test_l107_executor_contract au paquet #4943 : turn_costs.session_reread non classée dans le contrat de l exécuteur — --exclude, recomposition sans lui |
 | #4353 | coupure suivante : recomposition — hors de la composition conservée ; non admis, coupure suivante |
 

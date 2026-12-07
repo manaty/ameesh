@@ -14,13 +14,13 @@ from threading import Barrier
 from ameesh import sandbox_provider as provider
 
 TURN = "0123456789abcdef0123456789abcdef"
-IMAGE = "ghcr.io/thepackengers/ima-reviewer@sha256:" + "a" * 64
+IMAGE = "ghcr.io/contoso/contoso-reviewer@sha256:" + "a" * 64
 
 
 def identity(**overrides):
     values = dict(turn_id=TURN, agent="mty-amh-impl-03", epoch=7,
-                  placement="tpk-stg-reviewers",
-                  profile="tpk-reviewer-2026-10", namespace="reviewers")
+                  placement="contoso-stg-reviewers",
+                  profile="contoso-reviewer-2026-10", namespace="reviewers")
     values.update(overrides)
     return provider.JobIdentity(**values)
 
@@ -62,8 +62,8 @@ class IdentityTest(unittest.TestCase):
             "ameesh.dev/turn-id": TURN,
             "ameesh.dev/agent": "mty-amh-impl-03",
             "ameesh.dev/epoch": "7",
-            "ameesh.dev/placement": "tpk-stg-reviewers",
-            "ameesh.dev/profile": "tpk-reviewer-2026-10",
+            "ameesh.dev/placement": "contoso-stg-reviewers",
+            "ameesh.dev/profile": "contoso-reviewer-2026-10",
         })
         self.assertEqual(set(value.labels), {
             provider.LABEL_TURN_ID, provider.LABEL_AGENT,

@@ -1610,9 +1610,9 @@ class PaquetAutoBanc(unittest.TestCase):
         text = text.replace("Contract revision: **%s," % base,
                             "Contract revision: **%s," % first)
         text = text.replace(
-            "\n\nThe [IMA mapping]",
+            "\n\nThe [Contoso mapping]",
             "\nRevision %s adds `ameesh ancien` (#4); it is additive to %s."
-            "\n\nThe [IMA mapping]" % (first, base), 1)
+            "\n\nThe [Contoso mapping]" % (first, base), 1)
         self.write("docs/api/module-contract-v1.md", text)
         old_style = self.commit("#4 : révision écrite")
         self.git("switch", "-q", "main", cwd=self.repo)

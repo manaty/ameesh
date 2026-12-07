@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# #8246 (TPK #2202 S6a) — qualification de bout en bout du chemin sandbox sur
+# #8246 (Contoso #2202 S6a) — qualification de bout en bout du chemin sandbox sur
 # un cluster kind JETABLE. Ce n'est pas un geste de production ni de staging :
 # le canon, la base, le relais, l'image et le cluster sont jetables.
 #

@@ -3,7 +3,7 @@
 
 Contrat `revision-transfer/1` : la révision visée est un pin exact
 `owner/dépôt@<sha>:<chemin>`, la projection `approvals` porte une approbation
-IMA **courante** de cet artefact exact, la commande la cite et nomme le lot et
+Contoso **courante** de cet artefact exact, la commande la cite et nomme le lot et
 le projet de la ligne verrouillée, l'approbateur est indépendant de l'acteur
 et de l'assigné. Seuls des codes de refus Process déjà publiés sortent ; le
 code du pont reste dans `facts["detail"]`.

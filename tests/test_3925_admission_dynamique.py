@@ -22,7 +22,7 @@ from .support import PgTestCase
 class ParseTest(unittest.TestCase):
     def test_comments_commas_duplicates_and_invalid_entries(self):
         parsed = admission.parse(
-            "# agents IMA\nalpha\nbeta, gamma  # rôle\n\nalpha\nall\nbad name\n-x\n")
+            "# agents Contoso\nalpha\nbeta, gamma  # rôle\n\nalpha\nall\nbad name\n-x\n")
         self.assertEqual(parsed.names, ["alpha", "beta", "gamma"])
         self.assertEqual([(n, e) for n, e, _ in parsed.problems],
                          [(6, "all"), (7, "bad name"), (8, "-x")])

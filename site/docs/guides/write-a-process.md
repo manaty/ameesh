@@ -159,7 +159,7 @@ never removes an edge or invents a stage to make a card compile.
 | `from: [a, b]` | one edge per source, `from: a`, `from: b` |
 | `types: [governance, …]` | `types: [governance-tracking, …]` |
 | `projection.issue_*` lists stages | lists of the cores those stages project |
-| `schema: <project schema>` (e.g. `tpk-workflow/v1`) | `schema: process-workflow/1` |
+| `schema: <project schema>` (e.g. `contoso-workflow/v1`) | `schema: process-workflow/1` |
 
 The artifact keeps the exact `ref` and `version` it was compiled with. The same
 document compiled under another ref or version is a different artifact; there
@@ -172,7 +172,7 @@ representations. Display labels then have no source in the page and must be
 supplied with the admitted revision.
 
 The example below uses the native schema label. A project that owns an approved
-schema label keeps it in the card — TPK publishes `tpk-workflow/v1` — and the
+schema label keeps it in the card — Contoso publishes `contoso-workflow/v1` — and the
 encoder still emits the native `process-workflow/1` document.
 
 ## 4. Admission: the exact page, commit and version

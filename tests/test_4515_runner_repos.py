@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#4515 — un exécuteur au repos ne brûle plus un cœur (manaty/ameesh#3447).
 
-Constat IMA (1.16.0) : 1,1–1,4 vCPU hors tour, ~190 fils réveillés toutes les
+Constat Contoso (1.16.0) : 1,1–1,4 vCPU hors tour, ~190 fils réveillés toutes les
 5–20 ms. Banc local (psycopg, 20 agents au repos, 60 s) : 16 907 requêtes/min
 en 1.16.0, 7 442 sur `main` d'avant ce lot, chaque worker réveillé ~200 fois/s.
 Trois causes, trois témoins déterministes (aucune attente murale non bornée) :

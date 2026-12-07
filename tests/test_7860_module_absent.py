@@ -26,7 +26,7 @@ from .test_canon import write
 from .test_l98_modules_activation import (FakeEntryPoint, canon_with, external_points,
                                           federation, rows_of, sample)
 
-TPK = federation(projects={"thepackengers": {"modules": ["it", "tpk"]},
+Contoso = federation(projects={"contoso": {"modules": ["it", "contoso"]},
                            "acme": {"modules": ["it"]}})
 
 
@@ -41,47 +41,47 @@ class ResolveTest(unittest.TestCase):
         self.addCleanup(discover.stop)
 
     def test_a_missing_project_module_is_a_structured_warning(self):
-        resolution = modules.resolve(TPK, canon_with(packages=("acme", "thepackengers")))
+        resolution = modules.resolve(Contoso, canon_with(packages=("acme", "contoso")))
         # the present modules still compile, for the project concerned too
         self.assertEqual(rows_of(resolution.rows),
-                         [("acme", "it"), ("thepackengers", "it")])
+                         [("acme", "it"), ("contoso", "it")])
         [warning] = resolution.warnings
         self.assertEqual(
             {key: warning[key] for key in ("code", "name", "scope", "project", "projects")},
-            {"code": "project-module-missing", "name": "tpk", "scope": "project",
-             "project": "thepackengers", "projects": ["thepackengers"]})
+            {"code": "project-module-missing", "name": "contoso", "scope": "project",
+             "project": "contoso", "projects": ["contoso"]})
         self.assertIn("ameesh.modules", warning["install"])
         self.assertIn("ameesh canon sync", warning["install"])
 
     def test_a_missing_team_module_names_the_team_projects(self):
-        c = canon_with(packages=("tpk",), agents=[("tpk", ["tpk", "thepackengers"])],
-                       federation_=federation(teams={"tpk": {"modules": ["tpk"]}}))
+        c = canon_with(packages=("contoso",), agents=[("contoso", ["contoso", "fabrikam"])],
+                       federation_=federation(teams={"contoso": {"modules": ["contoso"]}}))
         [warning] = modules.resolve(c.federation, c).warnings
         self.assertEqual((warning["scope"], warning["team"], warning["projects"]),
-                         ("team", "tpk", ["thepackengers", "tpk"]))
+                         ("team", "contoso", ["contoso", "fabrikam"]))
 
     def test_a_missing_federation_module_still_refuses_the_canon(self):
-        with self.assertRaisesRegex(ValueError, "unknown installed module: tpk"):
-            modules.resolve(federation(modules_=["tpk"]), canon_with())
+        with self.assertRaisesRegex(ValueError, "unknown installed module: contoso"):
+            modules.resolve(federation(modules_=["contoso"]), canon_with())
 
     def test_an_activated_refused_entry_point_still_refuses_the_canon(self):
-        with external_points(FakeEntryPoint(ImportError("boom"), name="tpk")):
+        with external_points(FakeEntryPoint(ImportError("boom"), name="contoso")):
             with self.assertRaisesRegex(ValueError, "activated but refused"):
-                modules.resolve(TPK, canon_with())
+                modules.resolve(Contoso, canon_with())
 
     def test_only_the_agents_of_the_projects_concerned_are_refused(self):
-        absent = list(modules.resolve(TPK, canon_with()).warnings)
+        absent = list(modules.resolve(Contoso, canon_with()).warnings)
         self.assertEqual(modules.agent_needs(absent, ["acme"]), [])
-        self.assertEqual(modules.agent_needs(absent, ["acme", "thepackengers"]),
-                         [("tpk", "thepackengers")])
+        self.assertEqual(modules.agent_needs(absent, ["acme", "contoso"]),
+                         [("contoso", "contoso")])
         admitted = placement.Verdict("other", "mac", True, "", profile="p")
         modules.refuse_missing(admitted, agent("acme"), absent)
         self.assertEqual((admitted.ok, admitted.diagnostic), (True, ""))
         refused = placement.Verdict("ellie", "mac", True, "", profile="p")
-        modules.refuse_missing(refused, agent("thepackengers"), absent)
+        modules.refuse_missing(refused, agent("contoso"), absent)
         self.assertIs(refused.ok, False)
         self.assertEqual(refused.diagnostic, "module missing on this host: "
-                                             "tpk (project thepackengers)")
+                                             "contoso (project contoso)")
 
 
 class CanonCheckTest(unittest.TestCase):
@@ -91,16 +91,16 @@ class CanonCheckTest(unittest.TestCase):
         self.addCleanup(discover.stop)
 
     def test_canon_check_warns_without_any_blocking_error(self):
-        c = canon.Canon(root=".", readable=True, federation=TPK)
+        c = canon.Canon(root=".", readable=True, federation=Contoso)
         findings = canon.validate(c)
         warning = next(f for f in findings if f.code == "project-module-missing")
         self.assertEqual(warning.severity, canon.WARNING)
-        self.assertIn("tpk", warning.message)
+        self.assertIn("contoso", warning.message)
         self.assertNotIn("project-modules-invalid", {f.code for f in findings})
         self.assertEqual(canon.blocking(findings).global_errors, [])
 
     def test_canon_check_keeps_a_missing_federation_module_as_an_error(self):
-        c = canon.Canon(root=".", readable=True, federation=federation(modules_=["tpk"]))
+        c = canon.Canon(root=".", readable=True, federation=federation(modules_=["contoso"]))
         error = next(f for f in canon.validate(c) if f.code == "project-modules-invalid")
         self.assertEqual(error.severity, canon.ERROR)
 
@@ -119,9 +119,9 @@ class ObservationTest(unittest.TestCase):
 
     def test_a_missing_module_has_its_own_stable_reason(self):
         self.assertIn("module_missing", agent_observation.REASONS)
-        self.assertEqual(self.reasons("module missing on this host: tpk (project t)"),
+        self.assertEqual(self.reasons("module missing on this host: contoso (project t)"),
                          ["module_missing"])
-        self.assertEqual(self.reasons("module missing on this host: tpk (project t); "
+        self.assertEqual(self.reasons("module missing on this host: contoso (project t); "
                                       "harness codex not allowed"),
                          ["module_missing", "placement_refused"])
         self.assertEqual(self.reasons("harness codex not allowed"), ["placement_refused"])
@@ -173,7 +173,7 @@ class CheckHostTest(unittest.TestCase):
 
 
 class SyncTest(test_canon._CanonDbCase):
-    """The reduced canon of the ticket: `tpk` absent, selected by one project."""
+    """The reduced canon of the ticket: `contoso` absent, selected by one project."""
 
     def setUp(self):
         super().setUp()
@@ -184,10 +184,10 @@ class SyncTest(test_canon._CanonDbCase):
         with open(path, encoding="utf-8") as source:
             card = source.read()
         write(self.root, "agents/relecteur.md",
-              card.replace("team: acme-web", "team: thepackengers"))
+              card.replace("team: acme-web", "team: contoso"))
         write(self.root, "federation.yaml",
               'federation: "0.1"\nmembers: []\nextensions:\n  ameesh:\n    projects:\n'
-              "      thepackengers:\n        modules: [tpk]\n")
+              "      contoso:\n        modules: [contoso]\n")
 
     def test_the_canon_stays_ok_and_only_the_agent_concerned_is_refused(self):
         report = self.sync()
@@ -200,7 +200,7 @@ class SyncTest(test_canon._CanonDbCase):
                             "WHERE name = 'relecteur'")[0]
         self.assertIs(row["placement_ok"], False)
         self.assertTrue(row["placement_diagnostic"].startswith(
-            "module missing on this host: tpk (project thepackengers)"),
+            "module missing on this host: contoso (project contoso)"),
             row["placement_diagnostic"])
 
 
@@ -210,27 +210,27 @@ class StorageTest(test_canon._CanonDbCase):
         self.db.execute("DELETE FROM project_modules")
 
     def test_a_host_without_the_module_keeps_the_applied_rows(self):
-        c = canon_with(packages=("acme", "thepackengers"), federation_=TPK)
-        with external_points(FakeEntryPoint(sample(name="tpk"), name="tpk")):
+        c = canon_with(packages=("acme", "contoso"), federation_=Contoso)
+        with external_points(FakeEntryPoint(sample(name="contoso"), name="contoso")):
             modules.sync(self.db, c)
         with external_points():
             modules.sync(self.db, c)
             ok, lines = modules.doctor_lines(self.db, [c])
-        self.assertIn(("thepackengers", "tpk"),
+        self.assertIn(("contoso", "contoso"),
                       [(row["project"], row["module"])
                        for row in ModuleStore(self.db).stored()])
         text = "\n".join(lines)
         self.assertTrue(ok, text)
-        self.assertIn("module tpk (project thepackengers) is not installed on this host",
+        self.assertIn("module contoso (project contoso) is not installed on this host",
                       text)
         self.assertIn("pip install", text)
         self.assertNotIn("KO", text)
         # a declaration removed from the canon is no longer kept
-        gone = canon_with(packages=("acme", "thepackengers"), federation_=federation(
-            projects={"thepackengers": {"modules": ["it"]}, "acme": {"modules": ["it"]}}))
+        gone = canon_with(packages=("acme", "contoso"), federation_=federation(
+            projects={"contoso": {"modules": ["it"]}, "acme": {"modules": ["it"]}}))
         with external_points():
             modules.sync(self.db, gone)
-        self.assertNotIn("tpk", [row["module"] for row in ModuleStore(self.db).stored()])
+        self.assertNotIn("contoso", [row["module"] for row in ModuleStore(self.db).stored()])
 
 
 if __name__ == "__main__":

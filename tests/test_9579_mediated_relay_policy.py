@@ -13,7 +13,7 @@ class MediatedRelayPolicyTests(unittest.TestCase):
         self.assertEqual(seen, ["plan", "deepseek"])
 
     def test_explicit_paid_fallback_respects_order_and_harness(self):
-        policy = Policy("ima", ("plan", "deepseek", "api_key"), True)
+        policy = Policy("contoso", ("plan", "deepseek", "api_key"), True)
         for harness, expected in ((True, "deepseek"), (False, "api_key")):
             self.assertEqual(select(policy, has_deepseek_harness=harness,
                                     available=lambda tier: tier != "plan"), expected)
@@ -23,7 +23,7 @@ class MediatedRelayPolicyTests(unittest.TestCase):
     def test_paid_tier_requires_explicit_boolean_authorization(self):
         for value in (False, "yes", 1):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                Policy("ima", ("api_key",), value)
+                Policy("contoso", ("api_key",), value)
 
     def test_unavailable_or_non_boolean_result_fails_closed(self):
         self.assertIsNone(select(Policy("default"), has_deepseek_harness=True,
@@ -35,12 +35,12 @@ class MediatedRelayPolicyTests(unittest.TestCase):
     def test_invalid_configuration_rejected(self):
         for order in ((), ("plan", "plan"), ("other",)):
             with self.subTest(order=order), self.assertRaises(ValueError):
-                Policy("ima", order)
+                Policy("contoso", order)
 
     def test_policy_reference_tracks_configuration(self):
-        first = Policy('ima', ('plan', 'deepseek', 'api_key'), True)
-        self.assertEqual(first.fingerprint(), Policy('ima', first.order, True).fingerprint())
-        self.assertNotEqual(first.fingerprint(), Policy('ima', ('plan', 'deepseek')).fingerprint())
+        first = Policy('contoso', ('plan', 'deepseek', 'api_key'), True)
+        self.assertEqual(first.fingerprint(), Policy('contoso', first.order, True).fingerprint())
+        self.assertNotEqual(first.fingerprint(), Policy('contoso', ('plan', 'deepseek')).fingerprint())
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#9677 : un hold de maintenance arrête toute écriture de schéma.
 
-IMA (thepackengers/issue-manager-agent#1804) gelait ses écritures en arrêtant
+Contoso (contoso/contoso-agent#1804) gelait ses écritures en arrêtant
 `ameesh notify` (SIGINT) puis en le relançant : le bail et le battement
 étaient perdus à chaque fenêtre de maintenance. Le hold est un fichier lu
 avant chaque passage, la console locale comprise : tant qu'il est posé, aucune
@@ -11,7 +11,7 @@ une à la levée.
 
 Témoins :
 * fichier absent = pas de hold ; vide, texte ou `frozen: true` = tenu ;
-  `frozen: false` (format IMA) = levé ; illisible, invalide ou trop gros =
+  `frozen: false` (format Contoso) = levé ; illisible, invalide ou trop gros =
   tenu (échec fermé) ;
 * pendant le hold, aucune source du passage local (console du pool, bases
   secondaires, santé) n'est lue et aucune connexion n'est ouverte ;
@@ -57,7 +57,7 @@ def parser_args(*extra):
 
 
 class HoldFileTest(unittest.TestCase):
-    """Le fichier de hold : présent, vide, JSON d'IMA, invalide."""
+    """Le fichier de hold : présent, vide, JSON de Contoso, invalide."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="9677-hold-")
@@ -72,7 +72,7 @@ class HoldFileTest(unittest.TestCase):
             pass
         self.assertEqual(notify.read_hold(self.path), (True, ""))
 
-    def test_ima_json_flag_holds_and_lifts(self):
+    def test_contoso_json_flag_holds_and_lifts(self):
         with open(self.path, "w", encoding="utf-8") as fh:
             json.dump({"frozen": True, "reason": "cut-over", "actor": "seb"}, fh)
         held, detail = notify.read_hold(self.path)

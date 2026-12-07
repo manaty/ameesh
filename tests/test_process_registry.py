@@ -1671,7 +1671,7 @@ class RegistryTest(PgTestCase):
             source = observations_mod.Source(
                 journal=os.path.join(directory, "journal.jsonl"),
                 projection=os.path.join(directory, "projection.json"),
-                authority="ima", journal_id="ima", repos=(), issues=(),
+                authority="contoso", journal_id="contoso", repos=(), issues=(),
                 staging_app=str(row.get("app") or ""))
             projection = observations_mod.build_projection(
                 source, journal, now=moment,

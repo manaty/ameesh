@@ -743,7 +743,7 @@ def _dispatch(argv: list[str] | None) -> int:
         from . import process_approvals_cli
         return process_approvals_cli.main(rest)
     if command == "process-observations":
-        # #4425 : journal d'observations IMA (journal append-only, projection
+        # #4425 : journal d'observations Contoso (journal append-only, projection
         # locale fail-closed)
         from . import process_observations_cli
         return process_observations_cli.main(rest)

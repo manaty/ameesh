@@ -72,7 +72,7 @@ shutdown. The constraints of the lot:
 - low average CPU or an idle alert alone is not enough;
 - keep a governance and recovery base, avoid oscillation, explain every VM
   that stays on;
-- no cloud rights for agents, no new VM, no budget increase, nothing on IMA,
+- no cloud rights for agents, no new VM, no budget increase, nothing on Contoso,
   Memoria or a personal session;
 - one track, with no automatic sub-lots. A gesture outside the rule of
   28/10 (a resize, a new expense) goes to the owner. The lots that apply

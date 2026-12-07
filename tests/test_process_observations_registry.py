@@ -40,7 +40,7 @@ class Bench(unittest.TestCase):
         self.projection_path = os.path.join(self.directory, "projection.json")
         self.source = po.Source(
             journal=self.journal_path, projection=self.projection_path,
-            authority="ima", journal_id="ima",
+            authority="contoso", journal_id="contoso",
             repos=("manaty/ameesh",), issues=(), staging_app="ameesh")
         self.ident = "staging-deployed-7"
         self.pass_ident = "staging-pass-7"

@@ -713,7 +713,7 @@ plus de 24 h sont élaguées toutes les 10 minutes, l'audit après 90 jours.
 ### Fin effective d'un tour médié (#9674)
 
 Un grant plan (`amrg1.`) réserve un siège jusqu'à son échéance. Le
-consommateur qui détient le grant — par exemple un rôle médié d'IMA — signale
+consommateur qui détient le grant — par exemple un rôle médié de Contoso — signale
 la fin effective du run pour libérer le siège sans attendre le TTL :
 
 ```text

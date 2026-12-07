@@ -7,10 +7,10 @@ ameesh.
 ## Problem
 
 The validation deadlines of #4256/#3246 escalate **one** step and require the
-validator to answer inside ameesh under a mesh identity. TPK's validation
+validator to answer inside ameesh under a mesh identity. Contoso's validation
 asks escalate in three steps (TPM → PO → owner, PO → ops lead → owner), and
 their validators answer on GitHub with a `ready` label or an approval comment.
-IMA therefore keeps these deadlines in its own state instead of migrating them
+Contoso therefore keeps these deadlines in its own state instead of migrating them
 onto ameesh.
 
 Two capabilities are missing: an ordered route of N steps, each with its own
@@ -180,6 +180,6 @@ mapped, and only on a domain whose route is configured.
 
 ## Out of scope
 
-The TPK adapter (`thepackengers/issue-manager-agent`) migrates on its side
+The Contoso adapter (`contoso/contoso-agent`) migrates on its side
 once these two capabilities are delivered. No webhook, no arbitrary connector
 code, no new secret store, no change to the signed-answer authority.
