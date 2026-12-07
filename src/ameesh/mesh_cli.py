@@ -2130,6 +2130,12 @@ def _work_actor(cfg: Config, db, args: argparse.Namespace) -> None:
         print("warning: %s" % warning, file=sys.stderr)
 
 
+def _warn_unassigned_wake(item: dict | None) -> None:
+    if item and item.get("wake_ts") is not None and not item.get("assignee"):
+        print("warning: lot #%d has no assignee. Its scheduled wake cannot be "
+              "delivered until the lot is assigned." % item["id"], file=sys.stderr)
+
+
 def _wake_deadline(args: argparse.Namespace) -> float | None:
     """#2466 : l'échéance d'un `work wake` / `work note --wake-at`."""
     at = getattr(args, "wake_at", None)
@@ -3135,6 +3141,7 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             if item.get("wake_ts"):
                 print("wake     : %s (scheduled wake)"
                       % _fmt_moment(float(item["wake_ts"])))
+                _warn_unassigned_wake(item)
             if item["type"] != "follow-up":
                 est = item["estimate"]
                 clears = [e for e in item["estimates"]
@@ -3578,8 +3585,10 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             where = owner_presence.station(cfg, db)
             if args.actor == work.UNKNOWN_ACTOR:
                 text = owner_presence.mark(text, where)
-            work.note(db, args.id, text, actor=args.actor,
-                      wake_ts=_wake_deadline(args))
+            deadline = _wake_deadline(args)
+            work.note(db, args.id, text, actor=args.actor, wake_ts=deadline)
+            if deadline is not None or work._note_wake_at(text) is not None:
+                _warn_unassigned_wake(work.get(db, args.id))
             print(('note added to %s #%d') % (v.noun, args.id))
             for name in owner_presence.relay(cfg, db, where, source="note", text=text,
                                              lot=args.id):
@@ -3610,6 +3619,7 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 return 0
             item = work_follow_ups.wait(db, args.id, args.on, actor=args.actor,
                                         wake_ts=_wake_deadline(args))
+            _warn_unassigned_wake(item)
             print("follow-up #%d waiting on %s%s" % (
                 item["id"], " ".join(args.on.split()),
                 ", next check %s" % time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(
@@ -3630,6 +3640,7 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     "or --cancel")
             item = work.schedule_wake(db, args.id, deadline, text=args.why,
                                       actor=args.actor)
+            _warn_unassigned_wake(item)
             print(('%s #%d: wake scheduled for %s') % (v.noun, item["id"], time.strftime("%Y-%m-%d %H:%M %Z",
                                                time.localtime(deadline))))
             return 0
