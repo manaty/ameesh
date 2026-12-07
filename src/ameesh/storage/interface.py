@@ -192,6 +192,11 @@ from typing import Any, Callable, Protocol, Sequence, TypedDict
 #: ne lisent pas la réservation gardent le CAS d'origine.
 UNCHECKED = object()
 
+#: Acteur d'un geste dont l'auteur n'est pas connu : `work.UNKNOWN_ACTOR`
+#: l'écrit au journal quand aucune identité n'est liée à la session. #9968 :
+#: un auteur vide ou « inconnu » ne prouve pas que la ligne n'est pas celle du
+#: titulaire ; le doute ne permet jamais de conclure au repos.
+UNKNOWN_ACTOR = "inconnu"
 #: §4 (owner 14/10/2026) : début de la note de journal d'un lot RENDU à la file
 #: d'équipe (`work.return_to_queue`, balayage `ameesh work wip`). Un lot
 #: `build` sans assigné n'est prenable QUE s'il a été rendu ainsi : un lot en
@@ -3469,11 +3474,13 @@ class WorkItems(Domain):
         en a pas. Une mise à jour en ``intake`` ou ``build`` demande du
         travail au titulaire et compte toujours ; sur un lot qui attend un
         autre acteur (``qa``, ``validated``, ``blocked``, ``waiting_human``),
-        seules comptent une ligne de journal dont l'auteur est le titulaire ou
-        une mise à jour faite dans un état actif. Une note tierce plus récente
-        ne fait donc pas disparaître la dernière activité qualifiante : le
-        repos ne recule jamais. ``latest_updated_ts`` est le maximum de ces
-        instants sur tous les lots, fermés compris.
+        seules comptent une ligne de journal dont l'auteur est le titulaire,
+        une ligne d'auteur vide ou inconnu (elle peut être la sienne : le
+        doute ne prouve jamais le repos), ou une mise à jour faite dans un
+        état actif. Une note tierce plus récente ne fait donc pas disparaître
+        la dernière activité qualifiante : le repos ne recule jamais.
+        ``latest_updated_ts`` est le maximum de ces instants sur tous les
+        lots, fermés compris.
 
         Un assigné sans lot a une entrée à zéro (``open`` vide, pas None).
         Le corps par défaut lit ``items`` une fois par assigné (même résultat,
@@ -3516,12 +3523,13 @@ class WorkItems(Domain):
         ``rows`` porte au moins ``id``, ``state``, ``assignee`` et
         ``updated_ts``. Un lot en ``intake``/``build`` demande du travail à
         son titulaire : sa dernière mise à jour compte. Sur un lot qui attend
-        un autre acteur, seule une ligne de journal dont l'auteur est le
-        titulaire, ou écrite dans un état ``intake``/``build``, compte ; la
-        plus récente de ces lignes est gardée même si une note tierce lui
-        succède (le repos ne recule pas). Un lot sans aucune ligne de journal
-        garde ``updated_ts`` : auteur inconnu, le doute ne prouve jamais le
-        repos. Rend ``{id: epoch ou None}``, une entrée par lot.
+        un autre acteur, compte une ligne de journal dont l'auteur est le
+        titulaire, une ligne d'auteur vide ou ``UNKNOWN_ACTOR`` (elle peut
+        être celle du titulaire : le doute ne prouve jamais le repos), ou
+        écrite dans un état ``intake``/``build`` ; la plus récente de ces
+        lignes est gardée même si une note tierce lui succède (le repos ne
+        recule pas). Un lot sans aucune ligne de journal garde ``updated_ts``.
+        Rend ``{id: epoch ou None}``, une entrée par lot.
 
         Lecture DÉRIVÉE (pas une opération du contrat médié) : le repli lit
         ``events`` une fois par lot ; un pilote peut l'agréger sans changer le
@@ -3548,7 +3556,11 @@ class WorkItems(Domain):
                 if stamp is None:
                     continue
                 author = str(event.get("actor") or "").strip()
-                if (author and author == assignee) \
+                # Un auteur vide ou `inconnu` peut être le titulaire : la
+                # ligne compte, sinon son activité récente disparaîtrait et
+                # l'hôte pourrait s'arrêter à tort.
+                if (not author or author == UNKNOWN_ACTOR
+                        or author == assignee) \
                         or str(event.get("state") or "") in lifecycle.ACTIVE:
                     qualifying.append(float(stamp))
             out[ident] = max(qualifying, default=None)

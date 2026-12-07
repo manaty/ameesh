@@ -13,6 +13,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from ameesh import config, host_idle, storage, work_lifecycle as lifecycle
+from ameesh.storage import interface
 
 from . import test_4150_host_idle
 
@@ -30,7 +31,8 @@ def reduce_activity(rows, *, limit=1000):
         if row.get('state') in lifecycle.ACTIVE:
             return row.get('updated_ts')
         author = str(row.get('updated_by') or '').strip()
-        if not author or author == str(row.get('assignee') or ''):
+        if not author or author == interface.UNKNOWN_ACTOR \
+                or author == str(row.get('assignee') or ''):
             return row.get('updated_ts')
         return None
 
@@ -132,6 +134,13 @@ class SnapshotEquivalenceTest(unittest.TestCase):
         rows = [self.open_lot(42, 'validated', updated_ts=NOW - 60,
                               updated_by='worker')]
         self.assertEqual(self.assert_same(rows)['state'], 'busy')
+        # Un auteur vide ou `inconnu` peut être le titulaire : il compte des
+        # deux côtés, et le repos ne recule pas.
+        for unknown in ('', interface.UNKNOWN_ACTOR):
+            with self.subTest(updated_by=unknown):
+                rows = [self.open_lot(42, 'validated', updated_ts=NOW - 60,
+                                      updated_by=unknown)]
+                self.assertEqual(self.assert_same(rows)['state'], 'busy')
         # Une fermeture par un tiers ne compte pas non plus ; par le
         # titulaire, si.
         rows = [self.open_lot(43, 'closed', updated_ts=NOW - 60,

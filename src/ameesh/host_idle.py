@@ -12,6 +12,7 @@ import time
 
 from . import resources, storage
 from .host_lifecycle import staleness_s
+from .storage import interface
 
 DONE = frozenset(lifecycle.COMPLETED)
 #: #5905: the run interfaces a host may declare. `none`: nothing runs on the
@@ -151,14 +152,16 @@ def _lot_activity(lot):
     `activity_ts`, computed by `work.activity` (see
     `storage.interface.WorkItems.lot_activity_ts`), is the last update that
     counts as work here: any update of a lot in an active state (`intake`,
-    `build`), or of a waiting lot by its holder. It keeps the last qualifying
-    update even after a later note by another actor, so a third party's note
-    on a `validated` lot neither bounds nor moves the quiet interval back.
+    `build`), or of a waiting lot by its holder or by an unknown author. It
+    keeps the last qualifying update even after a later note by another actor,
+    so a third party's note on a `validated` lot neither bounds nor moves the
+    quiet interval back.
 
     A full lot row without `activity_ts` (per-agent `items`, closed lots of
     the legacy projection) falls back to the pre-#9968 materials: an active
     state always counts; on a waiting lot only the holder's update counts
-    (`updated_by`); an unknown author counts, since doubt never proves idle.
+    (`updated_by`); an empty or `inconnu` author counts, since doubt never
+    proves idle.
     """
     if 'activity_ts' in lot:
         return resources.finite_float(lot.get('activity_ts'))
@@ -167,11 +170,11 @@ def _lot_activity(lot):
         return None
     if lot.get('state') in lifecycle.ACTIVE:
         return updated
-    author = lot.get('updated_by')
-    if author is None or not str(author).strip():
+    author = str(lot.get('updated_by') or '').strip()
+    if not author or author == interface.UNKNOWN_ACTOR:
         return updated
     assignee = lot.get('assignee')
-    if assignee is not None and str(author) == str(assignee):
+    if assignee is not None and author == str(assignee).strip():
         return updated
     return None
 

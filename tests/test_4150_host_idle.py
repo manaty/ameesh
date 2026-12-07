@@ -195,7 +195,7 @@ class HostIdleTest(unittest.TestCase):
                 self.assertEqual(out['state'], 'busy')
         # Full rows from `items` carry no `activity_ts`: a known third-party
         # author on a waiting lot is ignored, the holder's own update counts,
-        # and an unknown author counts (doubt never proves idle).
+        # and an empty or `inconnu` author counts (doubt never proves idle).
         for state in ('qa', 'validated', 'blocked', 'waiting_human', 'closed'):
             with self.subTest(state=state):
                 self.assertEqual(
@@ -204,7 +204,7 @@ class HostIdleTest(unittest.TestCase):
                     'idle')
         self.assertEqual(self.project(lots=[dict(legacy, updated_by='worker')])['state'],
                          'busy')
-        for unknown in (None, ''):
+        for unknown in (None, '', 'inconnu'):
             with self.subTest(updated_by=unknown):
                 self.assertEqual(
                     self.project(lots=[dict(legacy, updated_by=unknown)])['state'],

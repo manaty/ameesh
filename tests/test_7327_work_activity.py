@@ -137,6 +137,32 @@ class WorkActivityEquivalenceTest(support.PgTestCase):
         # per-lot projection does not reset the quiet interval either.
         self.assertIsNone(out['a1']['open'][0]['activity_ts'])
 
+    def test_9968_an_empty_or_unknown_author_counts(self):
+        """Un auteur vide ou « inconnu » peut être le titulaire : il compte.
+
+        #9968 (B de cx2) : ignorer ces lignes rendait `activity_ts` nul ou
+        ancien alors qu'elles peuvent être la mise à jour du titulaire, et
+        l'hôte pouvait s'arrêter à tort. Le doute ne prouve jamais le repos,
+        dans les deux projections (SQL agrégé et repli par lot).
+        """
+        self.lot(1, 'a1', 'validated', 5000.0)
+        self.event(1, '', at=5000.0)
+        self.lot(2, 'a1', 'qa', 6000.0)
+        self.event(2, interface.UNKNOWN_ACTOR, at=6000.0)
+        # Une ligne inconnue plus récente qu'une note tierce reste la
+        # dernière activité possible du titulaire.
+        self.lot(3, 'a1', 'blocked', 9000.0)
+        self.event(3, 'a1', at=5000.0)
+        self.event(3, 'mesh-design', at=8000.0)
+        self.event(3, interface.UNKNOWN_ACTOR, at=7000.0)
+
+        out = self.store.activity(['a1'])
+        self.assertEqual(out, interface.WorkItems.activity(self.store, ['a1']))
+        self.assertEqual(out['a1']['latest_updated_ts'], 7000.0)
+        self.assertEqual(
+            [(lot['id'], lot['activity_ts']) for lot in out['a1']['open']],
+            [(3, 7000.0), (2, 6000.0), (1, 5000.0)])
+
     def test_9968_a_lot_without_journal_keeps_the_updated_at(self):
         # Aucune ligne de journal : auteur inconnu, le doute ne prouve jamais
         # le repos (comportement conservateur d'avant #9968).

@@ -1072,12 +1072,12 @@ class WorkItems(interface.WorkItems):
         `limit` lots ont été lus : la liste serait tronquée.
 
         #9968 : `activity_ts` garde la dernière mise à jour qualifiante du
-        lot — état `intake`/`build`, ou ligne de journal dont l'auteur est le
-        titulaire — même si une note tierce lui succède ; `latest_updated_ts`
-        en est le maximum sur tous les lots, fermés compris. Un lot sans
-        aucune ligne de journal garde `updated_at` (auteur inconnu : le doute
-        ne prouve jamais le repos). Même règle que
-        `interface.WorkItems.lot_activity_ts`.
+        lot — état `intake`/`build`, ligne de journal dont l'auteur est le
+        titulaire, ou ligne d'auteur vide/`inconnu` (elle peut être la sienne)
+        — même si une note tierce lui succède ; `latest_updated_ts` en est le
+        maximum sur tous les lots, fermés compris. Un lot sans aucune ligne de
+        journal garde `updated_at` (auteur inconnu : le doute ne prouve jamais
+        le repos). Même règle que `interface.WorkItems.lot_activity_ts`.
 
         Comme `items`, cette lecture exige le schéma courant (colonnes
         `wake_at`/`legacy_state`) et n'utilise que des colonnes directes, sans
@@ -1114,7 +1114,9 @@ class WorkItems(interface.WorkItems):
             "     FROM work_items w"
             "     LEFT JOIN LATERAL ("
             "       SELECT max(e.created_at) FILTER ("
-            "                WHERE e.actor = w.assignee OR e.state IN (%s))"
+            "                WHERE (coalesce(e.actor, '') IN ('', %%s)"
+            "                       OR e.actor = w.assignee"
+            "                       OR e.state IN (%s)))"
             "                AS qualifying_ts,"
             "              count(*) AS lines"
             "         FROM work_item_events e"
@@ -1125,7 +1127,7 @@ class WorkItems(interface.WorkItems):
             % (limit, ", ".join(["%s"] * len(done)),
                ", ".join(["%s"] * len(active)),
                ", ".join(["%s"] * len(active))),
-            (*done, *active, *active, names))
+            (*done, *active, interface.UNKNOWN_ACTOR, *active, names))
         found = {row["assignee"]: row for row in rows}
         out = {}
         for name in names:

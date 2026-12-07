@@ -298,6 +298,14 @@ class PermanentCycleTest(PgTestCase):
         self.db.execute(
             "UPDATE work_items SET state='validated',"
             " updated_at=now()-interval '2 hours' WHERE id=%s", (lot["id"],))
+        # #9968 : le lot attend depuis deux heures, son journal aussi. La
+        # projection lit la dernière ligne qualifiante ; une ligne de création
+        # restée à « maintenant » ferait de ce lot une activité neuve, alors
+        # que le témoin décrit un lot au repos. La ligne prend donc le même
+        # âge que la ligne du lot, antidatée juste au-dessus.
+        self.db.execute(
+            "UPDATE work_item_events SET created_at=now()-interval '2 hours'"
+            " WHERE work_item_id=%s", (lot["id"],))
         self.db.execute(
             "UPDATE agent_registry SET session_work_item=%s,"
             " lease_owner=%s, lease_epoch=7,"
