@@ -16,7 +16,7 @@ keeps two organisations' meshes isolated: two databases, two sets of runners,
 no shared state and no bridge.
 
 The need nevertheless shows up in operation. An integration agent of another
-organisation (TPK), running against another database, could not write to this
+organisation (Contoso), running against another database, could not write to this
 mesh: its session belonged to the other base, the pilot it addressed was seen
 as stopped there, and the bureau was not declared in it. It fell back to a
 GitHub issue, which the bureau read and relayed into a lot by hand. A human

@@ -33,7 +33,7 @@ prestop_wait: 90
 # Réseau (design §6.4) : entrée refusée, sortie refusée par défaut puis
 # autorisée par les règles ci-dessous. DNS vers kube-system. Aucune
 # hypothèse sur le cluster : les CIDR d'exemple (TEST-NET) sont à remplacer
-# par ceux de TPK/IMA. Un CIDR 0.0.0.0/0 exclut automatiquement les
+# par ceux de Contoso. Un CIDR 0.0.0.0/0 exclut automatiquement les
 # métadonnées d'instance (169.254.0.0/16) ; une NetworkPolicy standard ne
 # filtre pas les domaines ni l'intra-pod.
 network:

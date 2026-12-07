@@ -150,10 +150,10 @@ class SubmitTest(PublicMailBase):
 
     def test_attribution_is_validated_and_normalized(self):
         receipt = public_mail.submit(self.db, "alpha", self.submission(
-            payload={"attribution": {"source": " ima ", "run_id": "r-1"}}))
+            payload={"attribution": {"source": " contoso ", "run_id": "r-1"}}))
         [row] = self.rows("beta")
         self.assertEqual(row["payload"]["attribution"],
-                         {"source": "ima", "run_id": "r-1"})
+                         {"source": "contoso", "run_id": "r-1"})
         with self.assertRaises(InvalidSubmission):
             public_mail.submit(self.db, "alpha", self.submission(
                 idempotency_key="attr-bad",

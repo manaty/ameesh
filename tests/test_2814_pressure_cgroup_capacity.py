@@ -2,7 +2,7 @@
 """#2814 : admission consciente du conteneur (`pressure_scope`), capacité
 enfichable et état `queued` des tours différés.
 
-Trois capacités demandées par TPK (issue manaty/ameesh#2110) :
+Trois capacités demandées par Contoso (issue manaty/ameesh#2110) :
 
 * `own_cgroup` : lire la pression du cgroup v2 du processus (PSI, quota,
   throttling, mémoire) au lieu de la charge du nœud, avec
@@ -271,7 +271,7 @@ class BreachesScopeTest(unittest.TestCase):
         self.assertEqual([b["key"] for b in found], ["max_load"])
 
     def test_own_cgroup_admits_a_loaded_node_when_the_container_is_idle(self):
-        # TPK, 19/10 : charge du nœud 19,6, conteneur à 377m CPU
+        # Contoso, 19/10 : charge du nœud 19,6, conteneur à 377m CPU
         verdict = resources.pressure(
             {"load1": 19.6, "psi_mem_some": 0.0, "mem_available_bytes": 8 * GIB,
              "cgroup_cpu_some": 0.5, "cgroup_mem_some": 0.1,

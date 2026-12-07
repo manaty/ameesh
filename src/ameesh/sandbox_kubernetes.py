@@ -485,7 +485,7 @@ class KubernetesJobProvider(JobProvider):
         # The copy image is its own policy field: the tour image can be
         # distroless (the kind witness has no /bin/sh nor coreutils), so the
         # copy is Python and the image is digest-pinned. The uid/gid/fsGroup are
-        # policy fields too (the witness runs 65532, the IMA image appuser 1000),
+        # policy fields too (the witness runs 65532, the Contoso image appuser 1000),
         # never a guess about one image.
         copy_script = (
             "import os, shutil\n"

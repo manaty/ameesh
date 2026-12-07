@@ -5,7 +5,7 @@ This file is not installed with ameesh and is not a production descriptor. It
 lives under ``tests/fixtures/ameesh_modules/`` with a neighbouring ``.dist-info``
 so the test suite can exercise the real ``importlib.metadata`` entry-point
 discovery path (group ``ameesh.modules``). The five types are the witness set
-of #1915/Q1; a real private descriptor (for example ThePackengers') is installed
+of #1915/Q1; a real private descriptor (for example Contoso') is installed
 the same way, with its own name and types.
 """
 NAME = "sample"

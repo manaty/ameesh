@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""TPK #2167 / lot #2894 A1 — the turn-context contract.
+"""Contoso #2167 / lot #2894 A1 — the turn-context contract.
 
 The runner allocates one turn id before the first side effect and hands every
 turn an `ameesh-turn-context/1` document through `AMEESH_TURN_CONTEXT`, tied

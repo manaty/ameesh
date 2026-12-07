@@ -161,9 +161,9 @@ unchanged.
 
 ```sh
 ameesh work footprint-policy                         # every policy set
-ameesh work footprint-policy tpk --unknown repository
-ameesh work footprint-policy tpk --max-in-flight 4   # or --no-cap
-ameesh work footprint-policy tpk --shared CHANGELOG.md src/locales/index.ts  # or --no-shared
+ameesh work footprint-policy contoso --unknown repository
+ameesh work footprint-policy contoso --max-in-flight 4   # or --no-cap
+ameesh work footprint-policy contoso --shared CHANGELOG.md src/locales/index.ts  # or --no-shared
 ```
 
 A pilot gesture (human, orchestrator or design agent), journaled in the

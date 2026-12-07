@@ -14,7 +14,7 @@ statiques : un `VolumeSnapshot` est daté et créé à la demande, jamais à cha
   supprimé l'ancien PVC avant d'appliquer (aucune donnée n'est écrasée par ce
   script).
 
-Aucun secret n'est lu. La classe de snapshot est celle du cluster (TPK/IMA) :
+Aucun secret n'est lu. La classe de snapshot est celle du cluster (Contoso) :
 `--class` l'épingle, sinon la classe par défaut du cluster s'applique. Le
 script est un outil d'opérateur : il imprime des manifestes, il n'appelle pas
 l'API Kubernetes et n'applique rien.

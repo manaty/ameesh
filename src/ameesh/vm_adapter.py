@@ -44,6 +44,15 @@ host (B de revue #8557): `sortir --pour <nom>` confirms only that replica, and
 a successful exit clears only its debt — the other replica's mark and debt
 stay until its own confirmed exit. `standby_timeout_s` stays strictly under
 the tick transaction's 120 s idle timeout.
+
+#9921: a halt effect is serialized with the exclusive staging start. Before
+committing a stop intent or running `halt_argv`, the tick takes the shared
+`staging.sequence` advisory lock and re-reads the log under it; a sequence
+that started after the evidence read is seen, and no start can slip between
+that read and the effect. The stop waits for the next tick once the sequence
+ends. Symmetrically, a staging start refuses while the halt command may run:
+`halt intent` is committed before the command, so a crash after the effect
+still leaves a durable blocker.
 """
 from __future__ import annotations
 
@@ -811,6 +820,32 @@ def stalled_role_wakes(queue, targets, controls, *, now):
     return stalled
 
 
+def staging_refusal(tx):
+    """#9921: a read-only staging verdict, to pause a prepared stop's aging.
+
+    Deliberately no lock: this only decides whether to keep the durable stop
+    intent fresh while a sequence holds the mesh. The authoritative check
+    remains `staging_hold`, taken under the start's lock just before the
+    effect.
+    """
+    from . import staging_watch
+    return staging_watch.refusal_text(staging_watch.active_run(tx))
+
+
+def staging_hold(tx):
+    """#9921: serialize a halt effect with the exclusive staging start.
+
+    The start takes the same transaction-scoped advisory lock for its
+    check-and-write. Taking it here and re-reading the shared log under it
+    closes the window between `stop_evidence` and the effect: the lock is
+    held until this transaction commits, so either the start commits a
+    `running` snapshot first (seen here) or it waits until the intent or the
+    halt command is committed. Returns the refusal text, or None.
+    """
+    from . import staging_watch
+    return staging_watch.hold_guard(tx)
+
+
 def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     """Revalidate native release proof and elected leader/reserve at effect time.
 
@@ -868,6 +903,11 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     # canon/read is doubt and refuses the halt, never a wake.
     prevalidation = host_release.prevalidation_wake_evidence(
         cfg, db, host, now=now, canons=canons)
+    # #9921: a running staging sequence holds the mesh (the same shared log
+    # that carries its exclusivity lock); no halt and no halt intent until it
+    # ends, then the next tick applies the stop if the rest still holds.
+    from . import staging_watch
+    staging = staging_watch.active_run(db)
     from . import release_progress
     try:
         release_roles, _ = release_progress.due_roles(
@@ -878,7 +918,8 @@ def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
                                           footprint=fp, cfg=cfg, now=now,
                                           adapter_wait=True, ci=ci,
                                           prevalidation=prevalidation,
-                                          release_roles=release_roles)
+                                          release_roles=release_roles,
+                                          staging=staging)
     if reason:
         # #7799: the R1 entry guard. `release_blocker` names the placed agents
         # whose lease is still live ("a lease is still held: <agents>"), so the
@@ -957,6 +998,24 @@ def current(control, request):
                 and control['release_epoch'] == request['release_epoch'])
 
 
+def halt_superseded(request):
+    """#9921: the result to keep when a return supersedes a stop request.
+
+    `halt intent` is committed before `halt_argv` and `halt sent` after it, so
+    either marker means the OS halt may still be in flight (or may have run
+    from a worker that died before its commit). The return closes the request:
+    no later tick will run another effect. But a plain obsoletion would erase
+    the only durable evidence and let a staging start while the VM goes down;
+    `HALT_SUPERSEDED` keeps the reservation in `staging_watch` until the live
+    control leaves `draining`/`returning` (a completed return) or a new
+    generation/epoch replaces the wave. None when no halt may run.
+    """
+    from . import staging_watch
+    if request.get('result') in staging_watch.HALT_MAY_RUN:
+        return staging_watch.HALT_SUPERSEDED
+    return None
+
+
 def settle_obsolete(db, host):
     """Settle the queued requests the live control no longer owns (#5932).
 
@@ -965,16 +1024,24 @@ def settle_obsolete(db, host):
     forever while the VM serves again (auditeur B1). The single UPDATE is
     fenced on the request's own generation/epoch and on the live control:
     a request of the current closed wave is never touched, and a concurrent
-    new drain cannot be caught (its request carries the newer epoch)."""
+    new drain cannot be caught (its request carries the newer epoch).
+
+    #9921: an obsolete stop request is not proof the halt ended. When its
+    durable marker says the command may run, keep the reservation marker
+    instead of the generic reason: the staging guard reads it until the
+    control leaves `draining`/`returning` or the wave changes."""
+    from . import staging_watch
     db.execute(
         "UPDATE vm_adapter_requests v SET status='obsolete',"
-        "result='superseded before the worker read it',"
+        "result=CASE WHEN v.result = any(%s) THEN %s"
+        " ELSE 'superseded before the worker read it' END,"
         "updated_at=clock_timestamp() "
         "WHERE v.host=%s AND v.status='pending' AND NOT EXISTS ("
         " SELECT 1 FROM host_lifecycle c WHERE c.host=v.host"
         " AND c.generation=v.generation AND c.release_epoch=v.release_epoch"
         " AND c.mode IN ('draining','returning') AND NOT c.claims_open)",
-        (host,))
+        (sorted(staging_watch.HALT_MAY_RUN),
+         staging_watch.HALT_SUPERSEDED, host))
 
 
 def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *, release_roles=()):
@@ -1457,7 +1524,9 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
             if deadline_only:
                 for row in q.pending_all(host):
                     if row['state'] == 'idle-drained' and current(control, row):
-                        q.finish(row, 'obsolete', 'return deadline within wake horizon')
+                        q.finish(row, 'obsolete',
+                                 halt_superseded(row)
+                                 or 'return deadline within wake horizon')
             if due:
                 reason = 'work due on the drained host'
             elif control.get('return_requested_ts') is not None:
@@ -1499,7 +1568,8 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
         if verb == 'idle-drained':
             if (due or control.get('return_requested_ts') is not None
                     or control['mode'] != 'draining' or control['hook_state'] != 'draining'):
-                q.finish(request, 'obsolete', 'return supersedes stop')
+                q.finish(request, 'obsolete',
+                         halt_superseded(request) or 'return supersedes stop')
                 return 'return requested'
             if state == 'stopped':
                 q.complete(request, 'compute stopped')
@@ -1515,6 +1585,14 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 q.finish(request, 'obsolete', 'CI transition recovered without halt')
                 q.return_intent(host, reason='CI transition recovered without halt')
                 return 'CI transition recovered; return requested'
+            if result in (STOP_PREPARED, HALT_INTENT):
+                # #9921: a staging sequence is a deliberate wait, not a halt
+                # deadline overrun. Keep the intent fresh and defer the
+                # effect; the guarded check below re-reads under the lock.
+                paused = staging_refusal(tx)
+                if paused:
+                    q.touch(request)
+                    return paused
             if result in HALTING:
                 q.refresh_stop_intent(host)
             if result in (HALT_INTENT, HALT_SENT):
@@ -1569,6 +1647,9 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                     or observed['on_ts'] is None or now - observed['on_ts'] < policy['min_on_s']):
                 return 'on hysteresis'
             if result not in (STOP_PREPARED, HALT_INTENT):
+                refusal = staging_hold(tx)
+                if refusal:
+                    return refusal
                 q.stop_intent(request)
                 # #8459 B1 (cx2): the standby debt is committed with the stop
                 # intent, a tick before `entrer`; a worker killed while the
@@ -1596,11 +1677,17 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 if not probe(target['standby_enter_argv'], policy['standby_timeout_s']):
                     return 'standby enter refused'
             if result == STOP_PREPARED:
+                refusal = staging_hold(tx)
+                if refusal:
+                    return refusal
                 q.finish(request, 'pending', HALT_INTENT)
                 return 'halt prepared'
             # The halt intent was committed by an earlier tick and the idle,
             # election and quiesce proofs hold again now. The command cannot
             # attest its own end: only the provider state proves the halt.
+            refusal = staging_hold(tx)
+            if refusal:
+                return refusal
             probe(target['halt_argv'], policy['io_timeout_s'])
             q.finish(request, 'pending', HALT_SENT)
             return 'halt sent'

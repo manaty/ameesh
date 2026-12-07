@@ -155,7 +155,7 @@ class RelayEndRegistryTest(PgTestCase):
         self.db.execute('TRUNCATE executors CASCADE')
         self.db.execute(
             "INSERT INTO executors (id,mesh,host,public_key,thumbprint,enrolled_by) "
-            "VALUES ('0123456789abcdef','ima','host','{}','thumb','human:test')")
+            "VALUES ('0123456789abcdef','contoso','host','{}','thumb','human:test')")
         self.db.execute(
             "INSERT INTO agent_registry (name,host,status,lease_owner,lease_epoch,lease_expires_at) "
             "VALUES ('builder','host','running','exec:0123456789abcdef:host:1',7, "
@@ -178,7 +178,7 @@ class RelayEndRegistryTest(PgTestCase):
     def plan_grant(self, run_ref='run-1'):
         return grants.finalize(
             self.db, session_token=self.session, run_ref=run_ref,
-            policies={'ima': self.policy}, base_urls=self.base_urls, tier='plan',
+            policies={'contoso': self.policy}, base_urls=self.base_urls, tier='plan',
             account_name=None, responsible='human:alice',
             policy_ref=self.policy.fingerprint(), has_deepseek_harness=False,
             plan_selector=lambda db, holder, agent: 'alice-codex')
@@ -186,7 +186,7 @@ class RelayEndRegistryTest(PgTestCase):
     def api_grant(self, run_ref='api-run'):
         return grants.issue(
             self.db, session_token=self.session, role='builder', run_ref=run_ref,
-            policies={'ima': self.policy}, base_urls=self.base_urls,
+            policies={'contoso': self.policy}, base_urls=self.base_urls,
             has_deepseek_harness=False, available=lambda tier: True)
 
     def revoked_at(self, token):

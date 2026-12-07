@@ -43,7 +43,7 @@
   (`kind`, `ref`) ; la clé primaire tranche la course entre deux reçus et la
   réutilisation par un autre geste est refusée (`accord_ref`). Un grant ne
   s'inscrit donc que sur un go qui le nomme comme mandat.
-- Sans `accord_operations` (TPK), rien ne change : refus `facade_refused` ou
+- Sans `accord_operations` (Contoso), rien ne change : refus `facade_refused` ou
   `accord_operation`.
 - Outils : `ameesh action request <id> --local --approver human:X --accord
   bureau#123`, puis `ameesh receipt sign <demande> --key <clé 0600>

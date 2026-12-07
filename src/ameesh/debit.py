@@ -2150,7 +2150,11 @@ def build(*, items: Iterable[Mapping[str, Any]],
             note = str(hold.get("note") or "")
             by = hold.get("by")
             assignee = item.get("assignee")
-            self_hold = bool(by and assignee and _norm(by) == _norm(assignee))
+            # #9933 : le hold d'un pilote assigné à son propre lot (découpage,
+            # veille) garde son traitement (#3498, #4235, #6089) : l'âge de sa
+            # pose, jamais celui de la série.
+            self_hold = bool(by and assignee and _norm(by) == _norm(assignee)
+                             and not hold.get("pilot"))
             # #9888 : l'âge d'un hold de l'assigné part du premier hold de sa
             # série ; reposer le hold ne remet pas le seuil à zéro.
             series_since = (planned_waits.hold_series_since(

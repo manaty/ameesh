@@ -314,7 +314,7 @@ class OldServerCompatTest(unittest.TestCase):
                 mock.patch("ameesh.agent_names.resolve",
                            side_effect=lambda name, **kw: name):
             self.assertTrue(registry.pending_spend_put(
-                None, "a", 0, "tour", "", attribution={"source": "ima"},
+                None, "a", 0, "tour", "", attribution={"source": "contoso"},
                 effort="high"))
         self.assertEqual(len(calls), 3)
         self.assertNotIn("effort", calls[-1])

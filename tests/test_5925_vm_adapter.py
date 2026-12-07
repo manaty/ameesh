@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from tests.support import PgTestCase
-from ameesh import config, host_release, registry, storage, vm_adapter as vm
+from ameesh import config, db as db_mod, host_release, registry, storage, vm_adapter as vm
 from ameesh.storage.postgres.vm_adapter import Queue
 
 
@@ -219,7 +219,10 @@ class AdapterTest(PgTestCase):
         self.hosts.holds.return_value = []
         real = storage.of(self.db)
         self.store = SimpleNamespace(host_lifecycle=real.host_lifecycle,
-                                     operations=self.operations, hosts=self.hosts)
+                                     operations=self.operations, hosts=self.hosts,
+                                     # #9921: the halt guard reads the shared
+                                     # staging log.
+                                     events=real.events)
         self.probe = mock.Mock(return_value=True)
 
     def request(self, state='idle-drained'):
@@ -595,10 +598,17 @@ class AdapterTest(PgTestCase):
         other = self.connect()
         locks = []
         def reconcile(argv, timeout, **_):
-            with other.transaction() as tx:
-                locks.append(tx.query(
-                    "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok",
-                    ('host-gate:burst',))[0]['ok'])
+            # #9937 : la clé `host-gate:burst` vaut pour toute la base ; une
+            # autre série du banc la tient le temps d'une transaction courte.
+            # Une attente bornée la traverse, pas un portail tenu par ce tick.
+            try:
+                with other.transaction() as tx:
+                    tx.execute("SET LOCAL lock_timeout='5s'")
+                    tx.query("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                             ('host-gate:burst',))
+                locks.append(True)
+            except db_mod.DbError:
+                locks.append(False)
             return True
         self.probe.side_effect = reconcile
         try:

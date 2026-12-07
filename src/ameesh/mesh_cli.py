@@ -1001,7 +1001,7 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
                 tag("pressure_scope") if fiches else "",
                 scope_note))
             if limits.get("pressure_scope") == "own_cgroup":
-                # #7675: the two IMA-era measures are optional (no default);
+                # #7675: the two Contoso-era measures are optional (no default);
                 # print them only when a Host fiche declares them.
                 parts = ["cgroup memory ≤ %s%s"
                          % (res.fmt_value("max_cgroup_memory_used",
@@ -2340,7 +2340,7 @@ def _show_unique_refs(db, args) -> int:
 
 def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
     if args.work_command == "add" and getattr(args, "json", False):
-        # #6043 : un exécutant externe (adaptateur IMA) lit le lot créé sans
+        # #6043 : un exécutant externe (adaptateur Contoso) lit le lot créé sans
         # relire le plan ; le texte habituel passe sur stderr.
         import contextlib
         args.json = False

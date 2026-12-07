@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8341 (manaty/ameesh#6581): the fixture's agent qualification states, 1.7.
 
-IMA's module tests needed agents in precise states (expired or foreign lease,
+Contoso's module tests needed agents in precise states (expired or foreign lease,
 stale canon, refused placement, ambiguous spend marker, open or settled
 reservation, cost row) and wrote the core's tables to get them.
 ``Fixture.agent``/``Fixture.agent_state`` reach those states through the
@@ -38,14 +38,14 @@ class StateBoundaryTest(unittest.TestCase):
 
     def test_an_uncreated_fixture_refuses_the_state_helpers(self):
         with self.assertRaises(fixture_mod.FixtureRefused):
-            self.fixture.agent("ima-agent")
+            self.fixture.agent("contoso-agent")
         with self.assertRaises(fixture_mod.FixtureRefused):
-            self.fixture.agent_state("ima-agent", "lease_live")
+            self.fixture.agent_state("contoso-agent", "lease_live")
 
     def test_an_unknown_state_a_bad_name_or_option_is_refused(self):
         self.fixture._created = True
         with self.assertRaises(fixture_mod.FixtureRefused) as caught:
-            self.fixture.agent_state("ima-agent", "lease_stolen")
+            self.fixture.agent_state("contoso-agent", "lease_stolen")
         self.assertIn("lease_expired", str(caught.exception))
         for name in ("", "a b", "x;drop", "../agent", None):
             with self.subTest(name=name), self.assertRaises(fixture_mod.FixtureRefused):
@@ -54,9 +54,9 @@ class StateBoundaryTest(unittest.TestCase):
                         {"spendkey": "typo"}, {"owner": "x"}):
             with self.subTest(options=options), \
                     self.assertRaises(fixture_mod.FixtureRefused):
-                self.fixture.agent_state("ima-agent", "cost", **options)
+                self.fixture.agent_state("contoso-agent", "cost", **options)
         with self.assertRaises(fixture_mod.FixtureRefused):
-            self.fixture.agent("ima-agent", host="bad host")
+            self.fixture.agent("contoso-agent", host="bad host")
 
     def test_a_long_agent_name_gets_a_plain_derived_host(self):
         # A registry name may use all 64 characters while a host is capped at
@@ -99,7 +99,7 @@ class StateBoundaryTest(unittest.TestCase):
         with mock.patch.object(states_mod, "reach",
                                side_effect=states_mod.StateNotReached("not here")):
             with self.assertRaises(fixture_mod.FixtureStateError) as caught:
-                self.fixture.agent_state("ima-agent", "lease_live")
+                self.fixture.agent_state("contoso-agent", "lease_live")
         self.assertEqual(str(caught.exception), "not here")
 
     def test_every_state_has_a_handler_a_check_and_its_options(self):
@@ -112,7 +112,7 @@ class StateBoundaryTest(unittest.TestCase):
 class FixtureStatesDatabaseTest(unittest.TestCase):
     """Every state on a disposable database, through the public fixture only."""
 
-    AGENT = "ima-state-8341"
+    AGENT = "contoso-state-8341"
 
     @classmethod
     def setUpClass(cls):
@@ -200,7 +200,7 @@ class FixtureStatesDatabaseTest(unittest.TestCase):
         self.state("canon_fresh")
 
     def test_a_canon_state_stays_on_its_agents_own_host(self):
-        other = "ima-state-8341-b"
+        other = "contoso-state-8341-b"
         self.fixture.agent(other)
         self.state("canon_stale")
         self.assertTrue(self.fixture.agent_state(other, "canon_fresh")["canon"]["fresh"])
@@ -208,12 +208,12 @@ class FixtureStatesDatabaseTest(unittest.TestCase):
         self.assertEqual(self.registered["placement"]["ref"],
                          "hosts/fixture-host-%s.md" % self.agent)
         # Agents registered on one explicit host share its canon state.
-        first = self.fixture.agent("ima-shared-a", host="ima-shared-host")
-        self.fixture.agent("ima-shared-b", host="ima-shared-host")
+        first = self.fixture.agent("contoso-shared-a", host="contoso-shared-host")
+        self.fixture.agent("contoso-shared-b", host="contoso-shared-host")
         self.assertTrue(first["canon"]["fresh"])
-        self.fixture.agent_state("ima-shared-a", "canon_stale")
+        self.fixture.agent_state("contoso-shared-a", "canon_stale")
         self.assertIn("canon_stale",
-                      self.fixture.agent_state("ima-shared-b", "spend_clear")["reasons"])
+                      self.fixture.agent_state("contoso-shared-b", "spend_clear")["reasons"])
         self.state("canon_fresh")
 
     def test_registering_again_releases_an_expired_lease_only(self):
@@ -248,7 +248,7 @@ class FixtureStatesDatabaseTest(unittest.TestCase):
         self.assertFalse(clear["spend"]["ledger_ambiguous"])
 
     def test_an_open_reservation_is_settled_with_its_cost(self):
-        account = "ima-account-8341"
+        account = "contoso-account-8341"
         opened = self.state("reservation_open", account=account, usd=2, limit_usd=50)
         self.assertEqual(opened["reservation"], {"state": "open", "usd": 2})
         self.assertEqual(opened["budget"]["usd"], 50)
@@ -350,7 +350,7 @@ class FixtureStatesDatabaseTest(unittest.TestCase):
 
     def test_an_unregistered_agent_is_a_state_error_without_secret(self):
         with self.assertRaises(fixture_mod.FixtureStateError) as caught:
-            self.fixture.agent_state("ima-never-registered", "lease_live")
+            self.fixture.agent_state("contoso-never-registered", "lease_live")
         self.assertIn("agent()", str(caught.exception))
         self.assertNotIn(self.fixture.dsn, str(caught.exception))
 

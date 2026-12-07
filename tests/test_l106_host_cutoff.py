@@ -241,18 +241,18 @@ class AlimentationTest(unittest.TestCase):
         unites = {
             ("list-unit-files", "--type=service", "--no-legend", "--plain"):
                 "ameesh-runner-agent@.service indirect enabled\n"
-                "ameesh-runner-ima.service enabled enabled\n"
+                "ameesh-runner-contoso.service enabled enabled\n"
                 "ameesh-runner-ancien.service disabled enabled\n",
-            ("show", "ameesh-runner-ima.service", "-p", "ExecStart", "--value"):
-                "{ path=/x/ameesh ; argv[]=/x/ameesh run --agents ima-coord --runner-id r }",
+            ("show", "ameesh-runner-contoso.service", "-p", "ExecStart", "--value"):
+                "{ path=/x/ameesh ; argv[]=/x/ameesh run --agents contoso-coord --runner-id r }",
             ("is-enabled", "ameesh-runner-agent@claude1.service"): "enabled\n",
             ("is-enabled", "ameesh-runner-agent@mesh-design.service"): "disabled\n",
         }
         couverture = hostcheck.runner_coverage(
-            ["claude1", "ima-coord", "mesh-design"], run=lambda *a: unites.get(a, ""))
+            ["claude1", "contoso-coord", "mesh-design"], run=lambda *a: unites.get(a, ""))
         self.assertEqual(couverture, {
             "claude1": "ameesh-runner-agent@claude1.service",
-            "ima-coord": "ameesh-runner-ima.service",
+            "contoso-coord": "ameesh-runner-contoso.service",
             "mesh-design": None})
         # une unité sans --agents mène tous les agents de l'hôte
         generique = {
@@ -273,16 +273,16 @@ class AlimentationTest(unittest.TestCase):
         unites = {
             (S, "list-unit-files", "--type=service", "--no-legend", "--plain"):
                 "ameesh-runner@.service indirect enabled\n"
-                "ameesh-runner@ima.service enabled enabled\n",
-            (S, "show", "ameesh-runner@ima.service", "-p", "ExecStart", "--value"):
+                "ameesh-runner@contoso.service enabled enabled\n",
+            (S, "show", "ameesh-runner@contoso.service", "-p", "ExecStart", "--value"):
                 "argv[]=/opt/ameesh/venv/bin/agent-runner --foreground",
             (S, "is-enabled", "ameesh-runner@mesh-design.service"): "enabled\n",
             (S, "is-enabled", "ameesh-runner@deepseek7.service"): "disabled\n",
         }
         run = lambda *a: unites.get(a, "") if a[:1] == (S,) else None  # noqa: E731
         self.assertEqual(
-            hostcheck.runner_coverage(["ima", "mesh-design", "deepseek7"], run=run),
-            {"ima": "ameesh-runner@ima.service",
+            hostcheck.runner_coverage(["contoso", "mesh-design", "deepseek7"], run=run),
+            {"contoso": "ameesh-runner@contoso.service",
              "mesh-design": "ameesh-runner@mesh-design.service",
              "deepseek7": None})
         # une instance sans --agents ne mène que son agent, pas tous

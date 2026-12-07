@@ -47,9 +47,9 @@ class CooldownTest(unittest.TestCase):
 
     def test_cle_api_sans_garde_par_defaut(self):
         """#5783 : une clé d'API mesurée n'a pas le bucket de rafale du forfait."""
-        for cle in (accounts.Profile("codex", "ima", kind="api_key_env"),
-                    accounts.Profile("codex", "ima", kind="api_key_env",
-                                     key_env="IMA_OPENAI_API_KEY")):
+        for cle in (accounts.Profile("codex", "contoso", kind="api_key_env"),
+                    accounts.Profile("codex", "contoso", kind="api_key_env",
+                                     key_env="CONTOSO_OPENAI_API_KEY")):
             with self.subTest(profil=cle):
                 self.assertEqual(account_window.max_active("codex", cle), 0)
                 self.assertEqual(account_window.min_start_gap("codex", cle), 0.0)
@@ -64,7 +64,7 @@ class CooldownTest(unittest.TestCase):
 
     def test_surcharge_explicite_prioritaire(self):
         """#5783 : le profil explicite gagne, dans les deux types de compte."""
-        cle = accounts.Profile("codex", "ima", kind="api_key_env",
+        cle = accounts.Profile("codex", "contoso", kind="api_key_env",
                                max_concurrent=3, min_start_gap_s=12.5)
         self.assertEqual(account_window.max_active("codex", cle), 3)
         self.assertEqual(account_window.min_start_gap("codex", cle), 12.5)
@@ -78,7 +78,7 @@ class CooldownTest(unittest.TestCase):
     def test_le_type_vient_de_la_configuration(self):
         profils = accounts.parse({"codex": [
             {"name": "forfait", "path": "/tmp/codex-forfait"},
-            {"name": "cle", "type": "api_key_env", "key_env": "IMA_OPENAI_KEY"},
+            {"name": "cle", "type": "api_key_env", "key_env": "CONTOSO_OPENAI_KEY"},
         ]})["codex"]
         self.assertEqual(account_window.max_active("codex", profils[0]), 2)
         self.assertEqual(account_window.min_start_gap("codex", profils[0]), 30.0)
@@ -233,9 +233,9 @@ class FenetreCourteTest(_Base):
     def test_cle_api_admission_sans_garde(self):
         """#5783 : une clé d'API mesurée ne pose ni place ni départ ; le 429
         partagé, lui, refuse toujours le tour."""
-        profil = accounts.Profile("codex", "ima", kind="api_key_env")
+        profil = accounts.Profile("codex", "contoso", kind="api_key_env")
         premier = account_window.claim_start(
-            self.db, "codex", "ima", "ameesh-agents-2", "ima-agent",
+            self.db, "codex", "contoso", "ameesh-agents-2", "contoso-agent",
             profile=profil)
         self.assertTrue(premier.ok)
         self.assertFalse(premier.begun)
@@ -244,39 +244,39 @@ class FenetreCourteTest(_Base):
         self.assertEqual(self.db.query(
             "SELECT agent FROM account_turn_slots"), [])
         account_window.record_rate_limit(
-            self.db, "codex", "ima", "h", "voisin", ERREUR_429)
+            self.db, "codex", "contoso", "h", "voisin", ERREUR_429)
         refuse = account_window.claim_start(
-            self.db, "codex", "ima", "h", "ima-agent", profile=profil)
+            self.db, "codex", "contoso", "h", "contoso-agent", profile=profil)
         self.assertFalse(refuse.ok)
         self.assertTrue(refuse.reason.startswith("account window: "))
         self.assertIn("short-window cooldown", refuse.reason)
-        self.assertIn("account ima", refuse.reason)
+        self.assertIn("account contoso", refuse.reason)
 
     def test_cle_api_ignore_le_plafond_du_forfait(self):
         """#5783 : trois places actives sur une clé ne bloquent pas le 4e tour."""
-        profil = accounts.Profile("codex", "ima", kind="api_key_env")
-        for name in ("ima-a", "ima-b", "ima-c"):
+        profil = accounts.Profile("codex", "contoso", kind="api_key_env")
+        for name in ("contoso-a", "contoso-b", "contoso-c"):
             self.db.execute(
                 "INSERT INTO agent_registry"
                 " (name, chantier, harness, host, status, session_account,"
                 "  status_since, lease_owner, lease_expires_at)"
-                " VALUES (%s, '', 'codex', 'h', 'running', 'ima', now(),"
+                " VALUES (%s, '', 'codex', 'h', 'running', 'contoso', now(),"
                 "         'runner', now() + interval '1 hour')", (name,))
             self.db.execute(
                 "INSERT INTO account_turn_slots (agent, harness, account, host, at)"
-                " VALUES (%s, 'codex', 'ima', 'h', now())", (name,))
+                " VALUES (%s, 'codex', 'contoso', 'h', now())", (name,))
         self.assertEqual(account_window.reason(
-            self.db, "codex", "ima", exclude_agent="ima-d", profile=profil), "")
+            self.db, "codex", "contoso", exclude_agent="contoso-d", profile=profil), "")
         quatre = account_window.claim_start(
-            self.db, "codex", "ima", "h", "ima-d", profile=profil)
+            self.db, "codex", "contoso", "h", "contoso-d", profile=profil)
         self.assertTrue(quatre.ok, quatre)
-        etat = account_window.state(self.db, "codex", "ima", profile=profil)
+        etat = account_window.state(self.db, "codex", "contoso", profile=profil)
         self.assertEqual(etat["max_active"], 0)
         # pas de plafond : les places et le dernier départ ne sont même pas lus
         self.assertEqual(etat["active_count"], 0)
         self.assertIsNone(etat["last_start_at"])
         lignes = account_window.rows(
-            self.db, [{"harness": "codex", "account": "ima"}],
+            self.db, [{"harness": "codex", "account": "contoso"}],
             profiles={"codex": [profil]})
         self.assertIn("no cap", "\n".join(account_window.format_rows(lignes)))
 
@@ -597,7 +597,7 @@ class FenetreCourteTest(_Base):
         self.assertEqual(account_window.doctor_lines(cfg, self.db), [])
         # une clé d'API n'a pas de plafond par défaut : aucun avertissement
         cle = dataclasses.replace(self.cfg, accounts={"codex": [
-            {"name": "ima", "type": "api_key_env", "key_env": "IMA_OPENAI_KEY"}]})
+            {"name": "contoso", "type": "api_key_env", "key_env": "CONTOSO_OPENAI_KEY"}]})
         self.assertEqual(account_window.doctor_lines(cle, self.db), [])
 
     def test_migration_presente(self):

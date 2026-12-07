@@ -6,7 +6,7 @@ classement des colonnes d'identité de `test_4299` (#8344) ne se sont vus
 qu'en CI de paquet, après le jalon ; deux retraits et plus de deux heures
 perdues. Ce module tient les deux témoins demandés au lot :
 
-* une fixture qui ajoute « IMA » dans une docstring fait rendre rouge le
+* une fixture qui ajoute un nom de client (fictif) dans une docstring fait rendre rouge le
   script de gel, donc `Refused("checks-red")` par `ameesh.freeze_checks` ;
 * une migration `ADD COLUMN approved_by text` non classée fait de même ;
 * une migration conforme (`work_items.planned_by`) reste verte, et un diff
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import hashlib
 import io
 import os
 import pathlib
@@ -43,6 +44,10 @@ GIT_ENV = {
     "GIT_COMMITTER_EMAIL": "banc@example.invalid",
 }
 KEEP = ("test_4259_client_literals", "garde-colonnes-identite")
+#: #9934 : nom fictif et son empreinte (tests/client_fingerprints.txt)
+CLIENT = "fakeclient"
+CLIENT_PRINT = hashlib.sha256(
+    ("ameesh-client-literal:" + CLIENT).encode("utf-8")).hexdigest()
 
 
 def load_script(name: str, relative: str):
@@ -253,7 +258,10 @@ class FreezeTree:
         self.write("src/ameesh/__init__.py", "")
         self.copy("scripts/garde-colonnes-identite.py")
         self.copy("tests/test_4259_client_literals.py")
-        self.copy("tests/client_literals.txt")
+        self.copy("scripts/garde-confidentialite-clients.py")
+        # #9934 : un nom fictif tient lieu de client ; son empreinte seule
+        self.write("tests/client_fingerprints.txt",
+                   "fingerprint %s %d\n" % (CLIENT_PRINT, len(CLIENT)))
 
     def _stub_test(self, ident: str) -> None:
         parts = ident.split(".")
@@ -287,7 +295,7 @@ class FreezeTree:
 
     def client_literal(self) -> None:
         self.write("src/ameesh/bad.py",
-                   'def f():\n    """Lit le depot IMA."""\n    return 1\n')
+                   'def f():\n    """Lit le depot FakeClient."""\n    return 1\n')
 
     def migration(self, text: str) -> None:
         self.write("src/ameesh/migrations/0099_test.sql", text)
@@ -306,14 +314,13 @@ class FreezeTest(unittest.TestCase):
     def run_freeze(self, sha: str, paths=None):
         return freeze_checks.run(self.tree.root, sha, gate=[], paths=paths)
 
-    def test_litteral_ima_dans_une_docstring_refuse_le_gel(self):
+    def test_nom_de_client_dans_une_docstring_refuse_le_gel(self):
         self.tree.client_literal()
         sha = self.tree.commit()
         with self.assertRaises(freeze_checks.Refused) as caught:
             self.run_freeze(sha, ["src/ameesh/bad.py"])
         self.assertEqual(caught.exception.cause, "checks-red")
         self.assertIn("src/ameesh/bad.py:2", str(caught.exception))
-        self.assertIn("IMA", str(caught.exception))
 
     def test_add_column_non_classee_refuse_le_gel(self):
         self.tree.agent_rename_stub()

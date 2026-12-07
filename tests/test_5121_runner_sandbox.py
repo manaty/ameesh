@@ -31,7 +31,7 @@ class SelectionTest(card_fixture.SandboxCase):
         worker.fail_turn.assert_not_called()
 
     def test_no_block_needs_neither_sync_state_nor_pinned_commit(self):
-        self.write('agents/tpk-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
+        self.write('agents/contoso-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
         self.commit()
         loaded, _ = self.load(trusted=True)
         with mock.patch.object(canon, 'load_configured', return_value=[loaded]), \
@@ -41,7 +41,7 @@ class SelectionTest(card_fixture.SandboxCase):
     def test_local_card_edit_cannot_bypass_a_still_pinned_sandbox_block(self):
         self.commit()
         pinned, _ = self.load(trusted=True)
-        self.write('agents/tpk-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
+        self.write('agents/contoso-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
         self.commit()
         local, _ = self.load(trusted=True)
         state = dict(last_good_commit=pinned.sources[0].commit, checked_ts=time.time(), status='ok')
@@ -61,7 +61,7 @@ class SelectionTest(card_fixture.SandboxCase):
     def test_select_loads_the_canon_once(self):
         # #5163 : select() passe sa liste à _pinned_canon(), qui ne relit plus
         # le canon (~0,2 s) pour chaque tour legacy.
-        self.write('agents/tpk-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
+        self.write('agents/contoso-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
         self.commit()
         loaded, _ = self.load(trusted=True)
         calls = []
@@ -91,8 +91,8 @@ class SelectionTest(card_fixture.SandboxCase):
         load.assert_called_once()
 
     def worker(self):
-        return NS(cfg=NS(canon=True), name='tpk-reviewer', db=object(),
-                  runner=NS(host='tpk-stg-reviewers'), _canon_id=lambda: None)
+        return NS(cfg=NS(canon=True), name='contoso-reviewer', db=object(),
+                  runner=NS(host='contoso-stg-reviewers'), _canon_id=lambda: None)
 
     def dispatch(self):
         self.commit()
@@ -108,7 +108,7 @@ class SelectionTest(card_fixture.SandboxCase):
         return worker, result, run
 
     def test_no_block_keeps_legacy_path_without_opening_sandbox_turn(self):
-        self.write('agents/tpk-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
+        self.write('agents/contoso-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + '---\n')
         worker, result, run = self.dispatch()
         self.assertIsNone(result)
         run.assert_not_called()
@@ -121,20 +121,20 @@ class SelectionTest(card_fixture.SandboxCase):
         worker.fail_turn.assert_not_called()
 
     def test_unreadable_block_refuses_instead_of_falling_back(self):
-        self.write('agents/tpk-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + 'sandbox: broken\n---\n')
+        self.write('agents/contoso-reviewer.md', card_fixture.agent_card().split('sandbox:')[0] + 'sandbox: broken\n---\n')
         worker, result, run = self.dispatch()
         self.assertFalse(result)
         run.assert_not_called()
         self.assertIn('profile-refused', worker.fail_turn.call_args.args[0])
 
     def test_revoked_profile_refuses_instead_of_falling_back(self):
-        self.write('agents/tpk-reviewer.md', card_fixture.agent_card(status='revoked'))
+        self.write('agents/contoso-reviewer.md', card_fixture.agent_card(status='revoked'))
         worker, result, run = self.dispatch()
         self.assertFalse(result)
         run.assert_not_called()
 
     def test_missing_host_sandbox_is_a_named_refusal(self):
-        self.write('hotes/tpk-stg-reviewers.md', card_fixture.host_card().split('  sandbox:')[0] + '---\n')
+        self.write('hotes/contoso-stg-reviewers.md', card_fixture.host_card().split('  sandbox:')[0] + '---\n')
         worker, result, run = self.dispatch()
         self.assertFalse(result)
         run.assert_not_called()
@@ -143,7 +143,7 @@ class SelectionTest(card_fixture.SandboxCase):
     def test_resynchronization_revocation_invalidates_admitted_grant(self):
         worker, _, run = self.dispatch()
         admitted = run.call_args.args[2][0]
-        self.write('agents/tpk-reviewer.md', card_fixture.agent_card(status='revoked'))
+        self.write('agents/contoso-reviewer.md', card_fixture.agent_card(status='revoked'))
         pinned = self.commit()
         loaded, _ = self.load(trusted=True)
         state = dict(status='ok', checked_ts=time.time(), last_good_commit=pinned)

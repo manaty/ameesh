@@ -42,7 +42,7 @@ Copy the opaque `definition.revision` returned by `get`. For `attach`, `detach`,
 A delegated agent decision also carries a top-level `approval`:
 
 ```json
-{"human":"human:alice","at":"2026-12-04T18:30:00Z","ref":"ima:approval:7"}
+{"human":"human:alice","at":"2026-12-04T18:30:00Z","ref":"contoso:approval:7"}
 ```
 
 The three members are required. For a date delegate `human` must be the project's responsible human; for a link verification it is the responsible human or a human link delegate of `delegates.links` (#9898). `at` is an ISO 8601 instant with a timezone, and `ref` the client's external approval reference (at most 500 characters). `ameesh portfolio apply` resolves the agent's active L41 session binding from the process ancestry for a delegated date, a delegated link verification, or an agent attachment/detachment; the receipt records it as `binding_id` and the event records `delegated: true` with the approval. The SQL guard rechecks the delegation, the binding and the approval shape, but does not verify the client's external approval: the accepted Project card's `delegates.dates` (or `delegates.links` for a verification) is the authority granted to that agent. It also proves that the writer is that agent's enrolled limited login (`session_user` in `limited_logins`) on the agent's registered host, never a connection that merely names it, and that the L41 binding belongs to that agent and host. `milestone`, `designate`, `accept-target` and `revise-forecast` are delegated to a bound agent; every other lifecycle operation remains with the responsible human. A bound agent may use `designate` only for a milestone it created itself, and never to clear a designation (#9896).

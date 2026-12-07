@@ -110,7 +110,7 @@ clock; use the live path to test an actual route.
 
 ## Wake rule
 
-The phone call goes through TPK's voice service (Twilio outbound). It is a new
+The phone call goes through Contoso's voice service (Twilio outbound). It is a new
 expense and is **off by default**. It is requested only when
 
 * the severity is `security`, `data-loss` or `outage` (immediately, even when
@@ -200,7 +200,7 @@ Any other status, schema, human or instant is ignored (absence, not
 "offline"). Memoria activation is a separate lot; until it is deployed and
 configured the resolver simply uses the ameesh journal.
 
-**Voice service** (TPK): `POST <AMEESH_INCIDENT_VOICE_URL>`,
+**Voice service** (Contoso): `POST <AMEESH_INCIDENT_VOICE_URL>`,
 `Authorization: Bearer <token>`, JSON
 
 ```json

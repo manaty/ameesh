@@ -1429,7 +1429,7 @@ def receipt_of(db: Db, work_item_id: int, command_id: str) -> dict | None:
 
 #: Collections actually collected for slice C. `observations` is conditional:
 #: it is present only when the host has a fresh, valid local projection of the
-#: IMA observations journal (#4425). `approvals` is conditional too: it is
+#: Contoso observations journal (#4425). `approvals` is conditional too: it is
 #: present only when the host has a fresh, valid local projection of the
 #: approval records (#4006).
 SOURCE_KEYS = ("milestones", "receipts", "observations", "decisions",

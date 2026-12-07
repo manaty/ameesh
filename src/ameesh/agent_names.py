@@ -16,7 +16,7 @@ from . import storage
 #: #8152 : noms primaires confirmés pendant la passe courante d'un worker
 #: (None hors passe). Une ligne lue du registre confirme son nom à cet instant ;
 #: une passe au repos appelait sinon `ameesh_resolve_agent_name` quatre fois
-#: pour le même nom (43 M appels chez IMA, manaty/ameesh#6379). Propre au fil,
+#: pour le même nom (43 M appels chez Contoso, manaty/ameesh#6379). Propre au fil,
 #: oublié à la fin de la passe : un renommage est vu à la passe suivante.
 _PASS_PRIMARIES: contextvars.ContextVar = contextvars.ContextVar(
     "ameesh_pass_primaries", default=None)

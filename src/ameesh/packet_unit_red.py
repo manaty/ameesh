@@ -12,6 +12,11 @@ initialement attribué au code qui se révèle ensuite instable ou lié au banc.
 La cible est normalisée (`origin/main`, `refs/heads/main` et `main` nomment
 `main`) à l'écriture comme à la comparaison : une note écrite avec une cible
 préfixée n'est jamais une exclusion muette.
+
+#9944 : le rouge d'unité attribué au lot seul ne laisse plus le lot en
+`validated` ; `return_to_build` le renvoie en build avec sa cause, sans boucle
+d'auteur (`package_exclusion`). L'instable, le rouge de la base et l'unité
+innocente ne sont jamais retirés : ils n'arrivent donc pas à ce retour.
 """
 from __future__ import annotations
 
@@ -22,6 +27,8 @@ import time
 
 PREFIX = 'packet-unit-red: '
 PATTERN = '^' + re.escape(PREFIX)
+#: #9944 : la note du retour automatique en build, posée sur le lot même.
+RETURN_PREFIX = 'unité rouge (#9944) : '
 #: Le tic paquet-horaire passe toutes les dix minutes, mais un porteur ouvert
 #: retient la composition suivante ; sa ci-full dure environ une heure (jobs
 #: bornés à soixante minutes), puis le tic suivant compose. Deux heures
@@ -134,3 +141,59 @@ def remember(db, lot, source, target, tests, *, actor='', base=None):
                     return False
         work.note(tx, lot, text, actor=actor, once=True)
     return not seen_source
+
+
+def return_to_build(db, lot, *, tests=(), source='', target='', base=None,
+                    package='', reason='', actor=''):
+    """#9944 : renvoie en build le lot dont le rouge d'unité est attribué à lui seul.
+
+    Le composeur n'appelle ce geste qu'après avoir écarté l'instable, le rouge
+    de la base et les unités innocentes : le retrait est alors déterministe.
+    La note `packet-unit-red` seule laissait le lot en `validated` et le pilote
+    devait le déplacer à la main (`#9898`, `#9886`). Le retour ne consomme pas
+    de boucle d'auteur (`package_exclusion`, #4043) et ne touche qu'un lot en
+    `qa`/`validated` : tout autre état est laissé intact (déjà en build, bloqué,
+    livré). La cause est écrite dans la note du déplacement.
+
+    Rend `(ok, pourquoi)` : `ok` vrai si le lot est en build après le geste
+    (déplacé maintenant ou déjà), `pourquoi` vide alors, ou le motif du
+    non-geste/refus. Un refus de transition est rendu, jamais levé : la
+    mémoire du rouge et la recomposition ne dépendent pas de ce retour ;
+    l'appelant le consigne. Une panne de base inattendue remonte à l'appelant.
+    """
+    from . import work, work_lifecycle as lifecycle
+
+    item = work.get(db, lot)
+    if item is None:
+        return False, 'lot introuvable'
+    current = lifecycle.phase(item)
+    if current == lifecycle.IN_PROGRESS:
+        return True, ''
+    if current not in lifecycle.TO_VALIDATE:
+        return False, 'lot en %s, pas en revue' % (current or '?')
+
+    tests = [str(test) for test in (tests or ()) if str(test)]
+    detail = (reason.strip().rstrip('.')
+              or "le rouge des tests ciblés de l'unité est attribué à ce lot seul")
+    pieces = [RETURN_PREFIX + detail,
+              'tests : %s' % (', '.join(tests[:5]) or 'non nommés')]
+    if package:
+        pieces.append('paquet %s' % package)
+    if source:
+        pieces.append('source %s' % source)
+    if target:
+        base_suffix = '@%s' % base[:12] if isinstance(base, str) and base else ''
+        pieces.append('cible %s%s' % (normalize_target(target), base_suffix))
+    pieces.append("retour en build automatique, sans boucle d'auteur")
+    text = ' ; '.join(pieces) + ' ; corrige puis regèle pour revenir au paquet'
+    actor = (actor or '').strip() or work.SYSTEM_SENDER
+    try:
+        work.move(db, lot, lifecycle.IN_PROGRESS, note=text, actor=actor,
+                  package_exclusion=True)
+    except work.WorkError as exc:
+        # Une course peut avoir déjà ramené le lot en build : le geste est fait.
+        current = lifecycle.phase(work.get(db, lot) or {})
+        if current == lifecycle.IN_PROGRESS:
+            return True, ''
+        return False, str(exc)
+    return True, ''

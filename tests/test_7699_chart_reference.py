@@ -5,7 +5,7 @@ Le chart `deploy/k8s/pod-shared/` est complété pour une exploitation réelle :
 NetworkPolicy (entrée refusée, sortie déclarée), ResourceQuota, PDB, image
 épinglée par digest, labels de version hors sélecteur immuable, `preStop` de
 drain borné par la grâce, sauvegarde/restauration par `VolumeSnapshot`.
-La qualification sur le cluster TPK (`Q-TPK`) reste hors série ; ces tests
+La qualification sur le cluster Contoso (`Q-Contoso`) reste hors série ; ces tests
 vérifient les contrats statiques et le rendu, pas l'application réelle.
 """
 from __future__ import annotations

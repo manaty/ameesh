@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8152 — coût d'un exécuteur au repos au-delà de 45 agents (manaty/ameesh#6379).
 
-Constat IMA (1.61.0, 128 agents au repos) : 0,4 cœur et 80 à 100 requêtes/s
+Constat Contoso (1.61.0, 128 agents au repos) : 0,4 cœur et 80 à 100 requêtes/s
 sans tour. Au-delà de 45 agents, le pas plafonné à 45 s refait croître les
 passes avec le nombre d'agents (2,8 passes/s à 128) ; chaque passe relisait
 `schema_non_additive_migrations` et appelait `ameesh_resolve_agent_name`

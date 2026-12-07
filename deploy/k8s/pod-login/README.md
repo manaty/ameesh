@@ -203,7 +203,7 @@ AMEESH_TEST_DSN=postgresql://… ./deploy/k8s/pod-witness/preuve-isolation-compt
 
 Sans `kind`/`kubectl`/`docker` ou sans DSN, il rend `77` : **non-concluant**,
 jamais vert. La création réelle du pod et la connexion du siège sont un geste
-Q-TPK hors série (voir `docs/ops/qualification-hote-pod.md`).
+Q-Contoso hors série (voir `docs/ops/qualification-hote-pod.md`).
 
 ## Ce que ce chart ne fait pas
 
@@ -212,4 +212,4 @@ Q-TPK hors série (voir `docs/ops/qualification-hote-pod.md`).
   exige la preuve D2.
 - Il ne lit, ne copie et n'affiche aucun identifiant.
 - Il n'ouvre aucun droit sur le pod partagé, ni sur un autre tenant.
-- Il ne remplace pas la qualification TPK/IMA (Q-TPK, hors série).
+- Il ne remplace pas la qualification Contoso (Q-Contoso, hors série).

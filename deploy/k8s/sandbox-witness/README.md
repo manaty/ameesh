@@ -1,4 +1,4 @@
-# Témoin kind du chemin sandbox — #8246 (TPK #2202 S6a)
+# Témoin kind du chemin sandbox — #8246 (Contoso #2202 S6a)
 
 Cluster **jetable**. Ce dossier ne contient ni image de production, ni
 kubeconfig réel, ni secret : il qualifie le chemin sandbox de bout en bout sur
@@ -10,7 +10,7 @@ un cluster `kind` local ou de CI, puis le cluster est supprimé.
 `tests/test_8246_sandbox_kind.py` avec `AMEESH_SANDBOX_KIND=1`. Le test :
 
 1. construit un canon git de test (Member, Agent `kind-reviewer`, Host
-   `tpk-stg-reviewers`, Placement) avec les blocs `sandbox` ;
+   `contoso-stg-reviewers`, Placement) avec les blocs `sandbox` ;
 2. passe l'admission S2 (`placement.sandbox_admission`) et les réservations S3
    (tranche + enveloppe du compte), puis écrit l'intention `sandbox_turns` ;
 3. démarre le superviseur S4 réel dans un processus enfant et le fournisseur

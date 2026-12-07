@@ -11460,7 +11460,7 @@ class AgentWorker(threading.Thread):
         # gardent le lot de session (hygiène du dossier), pas la comptabilité.
         lot_comptable = cost_mod.turn_attribution_lot(
             spec, self.agent.get("session_work_item"))
-        # #6005 : l'attribution d'appelant du tour (courrier IMA, par exemple),
+        # #6005 : l'attribution d'appelant du tour (courrier Contoso, par exemple),
         # à côté du lot — donnée seule, jamais admission, budget ni droit.
         attribution = cost_attribution.from_spec(spec)
         turn_label = containers_mod.turn_labels(
@@ -11687,7 +11687,7 @@ class AgentWorker(threading.Thread):
             self.fail_turn(budget_mod.PAUSE_PREFIX + refus, refus)
             return False
 
-        # #2894 (TPK #2167 A1) : le document de tour, écrit après le marqueur
+        # #2894 (Contoso #2167 A1) : le document de tour, écrit après le marqueur
         # comptable et la réservation de compte (l'état ouvert au lancement),
         # et avant que le harnais puisse agir. Écriture atomique et privée ;
         # un échec ne lance pas le harnais et ne laisse ni marqueur ni
@@ -13548,7 +13548,7 @@ class AgentWorker(threading.Thread):
                     # #8152 : une passe au repos partage le dernier contrôle
                     # réussi de l'exécuteur (5 s, #5980) au lieu de relire
                     # `schema_non_additive_migrations` à chaque passe (14 M
-                    # lectures chez IMA). Le tour garde son contrôle frais
+                    # lectures chez Contoso). Le tour garde son contrôle frais
                     # (`run_turn`, `writer_tick`) ; un refus invalide le partage.
                     migrations.admit_writer_connection(self.db)
                 except migrations.IncompatibleSchema as exc:

@@ -494,8 +494,10 @@ def alerts(db) -> list:
 
 # -- commande -----------------------------------------------------------------
 
-#: the `ameesh notify` subcommands handled here
-COMMANDS = ("raise", "resolve", "list")
+#: the `ameesh notify` subcommands handled here (`send` is the one-shot
+#: notice command, implemented by `app_notices`; it shares the canon and the
+#: refusals of `raise`)
+COMMANDS = ("raise", "resolve", "list", "send")
 
 
 def build_parser():
@@ -558,6 +560,12 @@ def main(argv: list) -> int:
     import json
     import os
     import sys
+    if argv and argv[0] == "send":
+        # #9928 : l'avis one-shot partage le canon, les refus et les lectures
+        # de livreur de la levée, mais il n'ouvre aucune alerte et ne se
+        # résout pas ; il vit dans `app_notices`.
+        from . import app_notices
+        return app_notices.main(list(argv[1:]))
     from . import config as config_mod, db as db_mod
     args = build_parser().parse_args(argv)
     cfg = config_mod.load()

@@ -329,7 +329,7 @@ def plan_fold(base_contract: str, contract: str, surface: str, version: str,
     revision_start = starts[0].start()
     # La liste des révisions est un bloc de paragraphes consécutifs : elle
     # s'arrête à la première ligne vide. Aucun nom de client n'est écrit ici
-    # (#4259) : ce qui suit le bloc (mapping IMA, sections) est du texte libre.
+    # (#4259) : ce qui suit le bloc (mapping Contoso, sections) est du texte libre.
     blank = contract.find("\n\n", revision_start)
     revision_end = len(contract) if blank < 0 else blank
     tail = contract[revision_end:]

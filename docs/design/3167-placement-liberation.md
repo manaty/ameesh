@@ -5,12 +5,12 @@ décisions marquées **[owner]** sont les siennes ; le reste en découle.
 
 Lots : **A = #4147** (empreinte, état inactif, alertes), **B = #4148**
 (transitions et adaptateurs). Partie C, hors ameesh :
-thepackengers/devops#472 (pools Kapsule de TPK).
+contoso/devops#472 (pools Kapsule de Contoso).
 
 ## 0. Le problème
 
 Un mesh garde aujourd'hui sa capacité allumée même sans travail. Nuit du
-2026-10-28 chez TPK : un pod non évacuable placé sur le nœud le plus vide a
+2026-10-28 chez Contoso : un pod non évacuable placé sur le nœud le plus vide a
 gardé un 4e nœud toute la nuit (`scaleDown: NoCandidates`). Côté Manaty,
 agents-1, agents-2 et agents-3 restent allumés la nuit alors que les agents
 toujours actifs (orchestrateur, auditeur, mesh-design) tiendraient sur un
@@ -34,7 +34,7 @@ Ce qui existe déjà et sur quoi on s'appuie :
 - **Travail d'un hôte** **[owner]**. Un hôte travaille si l'une de ces
   conditions est vraie pour lui ou pour un de ses agents :
   1. un tour est actif, ou un bail de lot est tenu par un de ses exécuteurs ;
-  2. un run ou Job déclaré par un demandeur (par exemple IMA) lui est
+  2. un run ou Job déclaré par un demandeur (par exemple Contoso) lui est
      attaché ;
   3. un lot actionnable ou du courrier non lu attend un de ses agents ;
   4. un réveil de lot est dû dans moins de `idle_after_s` pour un de ses
@@ -147,11 +147,11 @@ droit cloud ni Kubernetes : seuls les adaptateurs en ont.
 
 ### 3.4 Adaptateurs **[owner : les deux]**
 
-1. **Kubernetes (TPK)**. Le crochet annote le pod de l'exécuteur avec
+1. **Kubernetes (Contoso)**. Le crochet annote le pod de l'exécuteur avec
    `cluster-autoscaler.kubernetes.io/safe-to-evict`, `false` sur `busy` et
-   `true` sur `idle-drained`. Le pod de service IMA suit le même principe par
-   un crochet IMA. Le `terminationGracePeriodSeconds` du pod couvre le
-   drainage (≥ 35 min). Livré avec thepackengers/devops#472.
+   `true` sur `idle-drained`. Le pod de service Contoso suit le même principe par
+   un crochet Contoso. Le `terminationGracePeriodSeconds` du pod couvre le
+   drainage (≥ 35 min). Livré avec contoso/devops#472.
 2. **VM Scaleway (Manaty)**. Sur `idle-drained` d'un hôte burst, le crochet
    éteint la VM, comme `ci-autoscale` de nexlink-ci-1. Sur `busy`, il la
    rallume et attend la mesure fraîche de l'hôte avant de rendre la main.
@@ -168,20 +168,20 @@ droit cloud ni Kubernetes : seuls les adaptateurs en ont.
 - Les hôtes baseline restent allumés.
 - La nuit, le mesh Manaty retombe à 2 hôtes allumés.
 
-## 4. Partie C, côté TPK (thepackengers/devops#472)
+## 4. Partie C, côté Contoso (contoso/devops#472)
 
-Hors ameesh, réalisée par les agents TPK. Décisions **[owner]** du
+Hors ameesh, réalisée par les agents Contoso. Décisions **[owner]** du
 2026-10-28 :
 
-- Pool `baseline` de `tpk-stg` : 2 × DEV1-L, fixe, sans autoscaling. Il porte
-  le pod de service IMA, `ima-document-runtime` et les hôtes ameesh d'IMA.
+- Pool `baseline` de `contoso-stg` : 2 × DEV1-L, fixe, sans autoscaling. Il porte
+  le pod de service Contoso, `contoso-document-runtime` et les hôtes ameesh de Contoso.
 - Pool `burst` : DEV1-L, min 0, max 8, pour les Jobs d'implémentation et de
-  test. Le plafond ne monte que sur mesure, quand des runs IMA attendent.
+  test. Le plafond ne monte que sur mesure, quand des runs Contoso attendent.
 - Terraform fait foi. Le max 24 posé à la main hors Terraform est abandonné.
-- Les agents TPK réalisent C par #472. Le maillage Manaty ne touche ni leurs
+- Les agents Contoso réalisent C par #472. Le maillage Manaty ne touche ni leurs
   agents ni leur cluster.
 
-Le correctif provisoire est thepackengers/issue-manager-agent#1116,
+Le correctif provisoire est contoso/contoso-agent#1116,
 fusionné.
 
 ## 5. Hors périmètre

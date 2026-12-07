@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#4818 (manaty/ameesh#3643) : analyse d'impact avant dispatch.
 
-Constat (TPK, nuit du 29 au 30/10) : 14 PR en parallèle sur les mêmes fichiers
+Constat (Contoso, nuit du 29 au 30/10) : 14 PR en parallèle sur les mêmes fichiers
 chauds, 31 blocages QA en 6 h. La garde d'empreinte (#3185) existait, mais
 l'empreinte d'intake ne lisait que les chemins cités : un lot sans chemin
 cité ne retenait rien.
@@ -174,7 +174,7 @@ class RegleTest(unittest.TestCase):
                          [(".", "src")])
 
     def _lot(self, ident, state="intake", assignee=None, branch=None):
-        return {"id": ident, "app": "tpk", "state": state, "assignee": assignee,
+        return {"id": ident, "app": "contoso", "state": state, "assignee": assignee,
                 "branch": branch}
 
     def test_bloqueurs_slo_plafond_et_vehicule(self):
@@ -186,29 +186,29 @@ class RegleTest(unittest.TestCase):
         # membres sont comptés chacun
         self.assertEqual(slo.footprint_blockers(waiting, lots, paths), [])
         paths[4] = ["other"]
-        policies = {"tpk": {"max_in_flight": 2, "shared_paths": []}}
+        policies = {"contoso": {"max_in_flight": 2, "shared_paths": []}}
         held = slo.footprint_blockers(waiting, lots, paths, policies)
         self.assertEqual([(b["id"], b["reason"]) for b in held], [(2, "cap"), (3, "cap")])
-        policies["tpk"]["max_in_flight"] = 3
+        policies["contoso"]["max_in_flight"] = 3
         self.assertEqual(slo.footprint_blockers(waiting, lots, paths, policies), [])
 
     def test_plan_choisit_un_ensemble_disjoint(self):
         def row(ident, paths, priority=2, in_flight=0):
-            return {"id": ident, "state": "intake", "type": "evolution", "app": "tpk",
-                    "lot_team": "tpk", "priority": priority, "created_ts": ident,
+            return {"id": ident, "state": "intake", "type": "evolution", "app": "contoso",
+                    "lot_team": "contoso", "priority": priority, "created_ts": ident,
                     "footprint_paths": paths, "repository_in_flight": in_flight}
 
         rows = [row(1, ["src/a.py"], 1), row(2, ["src"]), row(3, ["docs"]),
                 row(4, ["CHANGELOG.md"]), row(5, ["CHANGELOG.md", "lib"])]
-        plan = project_plan.evaluate(rows, project="tpk", policies={
-            "tpk": {"shared_paths": ["CHANGELOG.md"], "max_in_flight": None}})
+        plan = project_plan.evaluate(rows, project="contoso", policies={
+            "contoso": {"shared_paths": ["CHANGELOG.md"], "max_in_flight": None}})
         self.assertEqual(plan["ready"], [1, 3, 4, 5])
         waiting = {r["id"]: r["waiting"] for r in plan["lots"]}
         self.assertEqual(waiting[2], ["footprint overlaps #1, dispatched first"])
 
         rows = [row(1, ["a"], in_flight=1), row(2, ["b"], in_flight=1), row(3, ["c"], in_flight=1)]
-        plan = project_plan.evaluate(rows, project="tpk",
-                                     policies={"tpk": {"max_in_flight": 2}})
+        plan = project_plan.evaluate(rows, project="contoso",
+                                     policies={"contoso": {"max_in_flight": 2}})
         self.assertEqual(plan["ready"], [1])
         self.assertIn("repository in-flight cap 2 reached with #1",
                       {r["id"]: r["waiting"] for r in plan["lots"]}[2])
@@ -743,7 +743,7 @@ class PassePushTest(PgTestCase):
         super().setUp()
         root = os.path.join(self.tmp, self._testMethodName)
         os.makedirs(root, exist_ok=True)
-        self.repo = _Repo(os.path.join(root, "tpk"))
+        self.repo = _Repo(os.path.join(root, "contoso"))
         self.repo.write("README.md", "base\n")
         self.repo.write("src/hot.py", "def hot_path():\n    pass\n")
         self.repo.commit("base")
@@ -754,12 +754,12 @@ class PassePushTest(PgTestCase):
         self.repo.git("remote", "add", "origin", origin)
         self.repo.git("push", "-q", "origin", "main")
         self.cfg = dataclasses.replace(self.cfg, radar={"projects": {
-            "tpk": {"repo": self.repo.root, "target": "main"}}})
+            "contoso": {"repo": self.repo.root, "target": "main"}}})
         storage.of(self.db).work_footprints.set_policy(
-            "tpk", actor="human:proprio", unknown_policy="repository")
+            "contoso", actor="human:proprio", unknown_policy="repository")
 
     def test_premier_push_remplace_le_marqueur_par_le_diff(self):
-        item = work.add(self.db, title="quelque chose de vague", app="tpk",
+        item = work.add(self.db, title="quelque chose de vague", app="contoso",
                         branch="lot/1-vague", cfg=self.cfg)
         self.assertEqual(fp.paths_of(self.db, item["id"]), ["."])
         self.db.execute("UPDATE work_items SET assignee = 'agent1', state = 'build'"
@@ -786,7 +786,7 @@ class PassePushTest(PgTestCase):
 
     def _lot_pousse_d_un_autre_clone(self, branch):
         """Le lot poussé depuis le clone du porteur, inconnu de celui de l'hôte."""
-        item = work.add(self.db, title="quelque chose de vague", app="tpk", branch=branch,
+        item = work.add(self.db, title="quelque chose de vague", app="contoso", branch=branch,
                         cfg=self.cfg)
         self.db.execute("UPDATE work_items SET assignee = 'agent1', state = 'build'"
                         " WHERE id = %s", (item["id"],))
@@ -816,7 +816,7 @@ class PassePushTest(PgTestCase):
                                      agents={"agent1"})["refreshed"], [])
 
     def test_forge_injoignable_les_refs_du_clone_et_la_passe_continue(self):
-        item = work.add(self.db, title="quelque chose de vague", app="tpk",
+        item = work.add(self.db, title="quelque chose de vague", app="contoso",
                         branch="lot/3-local", cfg=self.cfg)
         self.db.execute("UPDATE work_items SET assignee = 'agent1', state = 'build'"
                         " WHERE id = %s", (item["id"],))
@@ -835,7 +835,7 @@ class PassePushTest(PgTestCase):
         lots = []
         for i in range(3):
             branch = "lot/%d-c" % i
-            item = work.add(self.db, title="lot %d" % i, app="tpk", branch=branch,
+            item = work.add(self.db, title="lot %d" % i, app="contoso", branch=branch,
                             cfg=self.cfg)
             self.db.execute("UPDATE work_items SET assignee = 'agent1', state = 'build'"
                             " WHERE id = %s", (item["id"],))
@@ -866,9 +866,9 @@ class PassePushTest(PgTestCase):
         self.assertEqual([r["lot"] for r in after["refreshed"]], [lots[1]["id"]])
 
     def test_analyse_avec_clone_et_reprise_des_inconnues(self):
-        known = work.add(self.db, title="Accélérer `hot_path`", app="tpk", cfg=self.cfg)
+        known = work.add(self.db, title="Accélérer `hot_path`", app="contoso", cfg=self.cfg)
         self.assertEqual(fp.paths_of(self.db, known["id"]), ["src/hot.py"])
-        vague = work.add(self.db, title="vague", app="tpk", cfg=self.cfg)
+        vague = work.add(self.db, title="vague", app="contoso", cfg=self.cfg)
         self.assertEqual(fp.paths_of(self.db, vague["id"]), ["."])
         # le corps est précisé : la reprise (après le délai) trouve la surface
         self.db.execute("UPDATE work_items SET body = 'voir src/hot.py' WHERE id = %s",
@@ -896,7 +896,7 @@ class PassePushTest(PgTestCase):
 
     def test_une_reprise_inchangee_ne_remet_pas_l_activite_a_zero(self):
         # #5063 : l'occupant inconnu qui échoue en boucle doit pouvoir stagner
-        vague = work.add(self.db, title="vague", app="tpk", cfg=self.cfg)
+        vague = work.add(self.db, title="vague", app="contoso", cfg=self.cfg)
         lot = vague["id"]
         self.assertEqual(len(self._impact_notes(lot)), 1)
         self._age(lot)

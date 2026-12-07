@@ -151,36 +151,36 @@ class ChildrenPlacementTest(test_canon._CanonDbCase):
         self.assertTrue(self.spawn()["placement_ok"])
 
     def test_module_installe_ici_et_absent_de_l_hote_de_l_enfant(self):
-        # le parent a tpk : sa découverte ne vaut pas pour l'hôte de l'enfant
-        self.select_module("tpk")
-        tpk = FakeEntryPoint(sample(name="tpk"), name="tpk")
-        with external_points(tpk):
+        # le parent a contoso : sa découverte ne vaut pas pour l'hôte de l'enfant
+        self.select_module("contoso")
+        contoso = FakeEntryPoint(sample(name="contoso"), name="contoso")
+        with external_points(contoso):
             canon_sync.sync(self.db, self.load(), "atelier")
             row = self.spawn()
         self.assertEqual(row["host"], "enfants")
         pending = self.placement_of()
         self.assertIs(pending["placement_ok"], False)
-        self.assertIn("module availability to be confirmed by its host: tpk",
+        self.assertIn("module availability to be confirmed by its host: contoso",
                       pending["placement_diagnostic"])
         self.assertIsNone(registry.claim(self.db, "enfant1", "enfants/alice", 600))
         with external_points():
             canon_sync.sync(self.db, self.load(), "enfants")
         refused = self.placement_of()
         self.assertIs(refused["placement_ok"], False)
-        self.assertIn("module missing on this host: tpk (project acme-web)",
+        self.assertIn("module missing on this host: contoso (project acme-web)",
                       refused["placement_diagnostic"])
         self.assertIsNone(registry.claim(self.db, "enfant1", "enfants/alice", 600))
 
     def test_module_absent_ici_et_installe_sur_l_hote_de_l_enfant(self):
-        # le parent n'a pas tpk : l'hôte équipé n'est pas refusé pour autant
-        self.select_module("tpk")
-        tpk = FakeEntryPoint(sample(name="tpk"), name="tpk")
-        with external_points(tpk):
+        # le parent n'a pas contoso : l'hôte équipé n'est pas refusé pour autant
+        self.select_module("contoso")
+        contoso = FakeEntryPoint(sample(name="contoso"), name="contoso")
+        with external_points(contoso):
             canon_sync.sync(self.db, self.load(), "atelier")
         with external_points():
             self.assertEqual(self.spawn()["host"], "enfants")
         self.assertIs(self.placement_of()["placement_ok"], False)
-        with external_points(tpk):
+        with external_points(contoso):
             canon_sync.sync(self.db, self.load(), "enfants")
         admitted = self.placement_of()
         self.assertTrue(admitted["placement_ok"], admitted["placement_diagnostic"])

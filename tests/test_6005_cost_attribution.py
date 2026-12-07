@@ -34,9 +34,9 @@ from .support import FAKEBIN, PgTestCase
 
 class NormalizeTest(unittest.TestCase):
     def test_closed_keys_and_bounded_values(self):
-        got = ca.normalize({"source": " ima ", "run_type": "builder",
+        got = ca.normalize({"source": " contoso ", "run_type": "builder",
                             "issue_number": "1679", "pr_number": 12})
-        self.assertEqual(got, {"source": "ima", "run_type": "builder",
+        self.assertEqual(got, {"source": "contoso", "run_type": "builder",
                                "issue_number": 1679, "pr_number": 12})
         self.assertIsNone(ca.normalize(None))
         self.assertIsNone(ca.normalize({}))
@@ -44,7 +44,7 @@ class NormalizeTest(unittest.TestCase):
 
     def test_unknown_key_is_refused(self):
         with self.assertRaises(ca.AttributionError):
-            ca.normalize({"source": "ima", "secret": "x"})
+            ca.normalize({"source": "contoso", "secret": "x"})
         with self.assertRaises(ca.AttributionError):
             ca.normalize({"source": 3})
         with self.assertRaises(ca.AttributionError):
@@ -67,7 +67,7 @@ class NormalizeTest(unittest.TestCase):
             ca.normalize(big)
 
     def test_parse_json(self):
-        self.assertEqual(ca.parse('{"source":"ima"}'), {"source": "ima"})
+        self.assertEqual(ca.parse('{"source":"contoso"}'), {"source": "contoso"})
         with self.assertRaises(ca.AttributionError):
             ca.parse("not json")
 
@@ -78,38 +78,38 @@ class FromMessagesTest(unittest.TestCase):
         return {"id": 1, "payload": payload}
 
     def test_one_attribution(self):
-        rows = [self._row({"attribution": {"source": "ima"}}),
+        rows = [self._row({"attribution": {"source": "contoso"}}),
                 self._row({})]
-        self.assertEqual(ca.from_messages(rows), {"source": "ima"})
+        self.assertEqual(ca.from_messages(rows), {"source": "contoso"})
 
     def test_several_identical(self):
-        rows = [self._row({"attribution": {"source": "ima", "run_id": "r1"}}),
-                self._row({"attribution": {"source": "ima", "run_id": "r1"}})]
-        self.assertEqual(ca.from_messages(rows), {"source": "ima", "run_id": "r1"})
+        rows = [self._row({"attribution": {"source": "contoso", "run_id": "r1"}}),
+                self._row({"attribution": {"source": "contoso", "run_id": "r1"}})]
+        self.assertEqual(ca.from_messages(rows), {"source": "contoso", "run_id": "r1"})
 
     def test_two_different_is_ambiguous_never_guessed(self):
-        rows = [self._row({"attribution": {"source": "ima", "run_id": "r1"}}),
-                self._row({"attribution": {"source": "ima", "run_id": "r2"}})]
+        rows = [self._row({"attribution": {"source": "contoso", "run_id": "r1"}}),
+                self._row({"attribution": {"source": "contoso", "run_id": "r2"}})]
         self.assertIsNone(ca.from_messages(rows))
 
     def test_invalid_is_ignored(self):
         rows = [self._row({"attribution": {"unknown": "x"}}),
-                self._row({"attribution": {"source": "ima"}})]
-        self.assertEqual(ca.from_messages(rows), {"source": "ima"})
+                self._row({"attribution": {"source": "contoso"}})]
+        self.assertEqual(ca.from_messages(rows), {"source": "contoso"})
 
 
 class ReportTest(unittest.TestCase):
     def _rows(self):
         return [
             {"agent": "a", "usd": 2.0, "recorded_ts": 10.0,
-             "attribution": {"source": "ima", "run_type": "builder",
+             "attribution": {"source": "contoso", "run_type": "builder",
                              "issue_number": 1}},
             {"agent": "a", "usd": 1.0, "recorded_ts": 11.0,
-             "attribution": {"source": "ima", "run_type": "qa",
+             "attribution": {"source": "contoso", "run_type": "qa",
                              "issue_number": 1}},
             {"agent": "a", "usd": 4.0, "recorded_ts": 12.0, "attribution": None},
             {"agent": "a", "usd": 8.0, "recorded_ts": 13.0,
-             "attribution": {"source": "ima"}, "void_reason": "duplicate"},
+             "attribution": {"source": "contoso"}, "void_reason": "duplicate"},
         ]
 
     def test_groups_and_unattributed_remainder(self):
@@ -117,8 +117,8 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(data["total"], {"turns": 3, "usd": 7.0})
         self.assertEqual(data["unattributed"], {"turns": 1, "usd": 4.0})
         values = [group["values"] for group in data["groups"]]
-        self.assertEqual(values, [{"source": "ima", "run_type": "builder"},
-                                  {"source": "ima", "run_type": "qa"}])
+        self.assertEqual(values, [{"source": "contoso", "run_type": "builder"},
+                                  {"source": "contoso", "run_type": "qa"}])
 
     def test_until_bound_excludes_late_rows(self):
         data = ca.report(self._rows(), keys=("source",), until_ts=12.0)
@@ -129,7 +129,7 @@ class ReportTest(unittest.TestCase):
         comparent jamais `str` avec `None` (TypeError, rapport indisponible)."""
         rows = [
             {"agent": "a", "usd": 1.0, "recorded_ts": 1.0,
-             "attribution": {"source": "ima"}},
+             "attribution": {"source": "contoso"}},
             {"agent": "a", "usd": 1.0, "recorded_ts": 2.0,
              "attribution": {"run_type": "builder"}},
         ]
@@ -137,21 +137,21 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(data["total"], {"turns": 2, "usd": 2.0})
         self.assertEqual([group["values"] for group in data["groups"]],
                          [{"source": None, "run_type": "builder"},
-                          {"source": "ima", "run_type": None}])
+                          {"source": "contoso", "run_type": None}])
 
     def test_mixed_number_and_text_values_are_ordered(self):
         """B1 : l'ordre reste total quand deux groupes partiels mêlent un
         texte et un entier, au lieu de lever une TypeError."""
         rows = [
             {"agent": "a", "usd": 1.0, "recorded_ts": 1.0,
-             "attribution": {"source": "ima"}},
+             "attribution": {"source": "contoso"}},
             {"agent": "a", "usd": 1.0, "recorded_ts": 2.0,
              "attribution": {"issue_number": 7}},
         ]
         data = ca.report(rows, keys=("source", "issue_number"))
         self.assertEqual([group["values"] for group in data["groups"]],
                          [{"source": None, "issue_number": 7},
-                          {"source": "ima", "issue_number": None}])
+                          {"source": "contoso", "issue_number": None}])
 
     def test_unknown_group_key_is_refused(self):
         with self.assertRaises(ca.AttributionError):
@@ -213,10 +213,10 @@ class StorageTest(PgTestCase):
             attribution=attribution)
 
     def test_insert_writes_the_attribution_beside_the_lot(self):
-        self._insert({"source": "ima", "run_type": "builder"}, usd=2.0)
+        self._insert({"source": "contoso", "run_type": "builder"}, usd=2.0)
         row = storage.of(self.db).turn_costs.ledger()[-1]
         self.assertEqual(row["attribution"],
-                         {"source": "ima", "run_type": "builder"})
+                         {"source": "contoso", "run_type": "builder"})
         work_item = self.db.query(
             "SELECT work_item_id FROM turn_costs ORDER BY id DESC LIMIT 1")[0]
         self.assertIsNone(work_item["work_item_id"])
@@ -230,13 +230,13 @@ class StorageTest(PgTestCase):
         self.assertIsNone(row["attribution"])
 
     def test_operations_turns_exposes_attribution(self):
-        self._insert({"source": "ima"})
+        self._insert({"source": "contoso"})
         rows = storage.of(self.db).operations.turns(
             agent="attributed", since_s=3600, limit=10)
-        self.assertEqual(rows[0]["attribution"], {"source": "ima"})
+        self.assertEqual(rows[0]["attribution"], {"source": "contoso"})
 
     def test_marker_carries_and_returns_attribution(self):
-        attribution = {"source": "ima", "run_id": "r1", "issue_number": 7}
+        attribution = {"source": "contoso", "run_id": "r1", "issue_number": 7}
         self.assertTrue(registry.pending_spend_put(
             self.db, "attributed", 0, "tour", "", attribution=attribution))
         marker = registry.pending_spend_get(self.db, "attributed")
@@ -256,7 +256,7 @@ class StorageTest(PgTestCase):
     def test_new_writer_replacement_replaces_or_clears_attribution(self):
         self.assertTrue(registry.pending_spend_put(
             self.db, "rewritten", 0, "tour-a", "",
-            attribution={"source": "ima"}))
+            attribution={"source": "contoso"}))
         self.assertTrue(registry.pending_spend_put(
             self.db, "rewritten", 1, "tour-b", ""))
         self.assertIsNone(registry.pending_spend_get(
@@ -274,7 +274,7 @@ class StorageTest(PgTestCase):
         marqueur précédent pour le tour suivant."""
         self.assertTrue(registry.pending_spend_put(
             self.db, "replaced", 0, "tour-a", "",
-            attribution={"source": "ima", "run_id": "r-a"}))
+            attribution={"source": "contoso", "run_id": "r-a"}))
         self.previous_write(
             _OLD_PENDING_SPEND_PUT_GET,
             ("replaced", 1, "tour-b", "", None, None, "replaced", 1),
@@ -286,7 +286,7 @@ class StorageTest(PgTestCase):
         registry.pending_spend_clear(self.db, "replaced")
 
     def test_cli_report_groups_and_shows_unattributed(self):
-        self._insert({"source": "ima", "run_type": "builder"}, usd=2.0)
+        self._insert({"source": "contoso", "run_type": "builder"}, usd=2.0)
         self._insert(None, usd=1.0)
         args = argparse.Namespace(since="24h", until=None, by="source,run_type",
                                   agent=None, json=True)
@@ -311,7 +311,7 @@ class StorageTest(PgTestCase):
     def test_cli_report_bounds_the_period(self):
         """`ledger(since_ts=…)` veut un instant : une ligne de deux jours ne
         doit pas entrer dans la fenêtre de 24 h."""
-        self._insert({"source": "ima"}, usd=2.0)
+        self._insert({"source": "contoso"}, usd=2.0)
         self.db.execute(
             "INSERT INTO turn_costs (agent, harness, usd, recorded_at, attribution)"
             " VALUES ('attributed', 'deepseek', 5.0, now() - interval '2 days',"
@@ -324,7 +324,7 @@ class StorageTest(PgTestCase):
         self.assertEqual(code, 0)
         data = json.loads(out.getvalue())
         self.assertEqual(data["total"], {"turns": 1, "usd": 2.0})
-        self.assertEqual([g["values"] for g in data["groups"]], [{"source": "ima"}])
+        self.assertEqual([g["values"] for g in data["groups"]], [{"source": "contoso"}])
 
 
 class MailTest(PgTestCase):
@@ -346,10 +346,10 @@ class MailTest(PgTestCase):
         self.assertEqual(cli.cmd_send(
             PgBackend(self.cfg, self.db), self.cfg,
             ["pilot", "body", "--from", "sender", "--attribution",
-             '{"source": "ima", "environment": "staging", "issue_number": 1679}']), 0)
+             '{"source": "contoso", "environment": "staging", "issue_number": 1679}']), 0)
         message = mail.unread(self.db, "pilot")[0]
         self.assertEqual(message["payload"]["attribution"],
-                         {"source": "ima", "environment": "staging",
+                         {"source": "contoso", "environment": "staging",
                           "issue_number": 1679})
 
 
@@ -372,21 +372,21 @@ class TurnTest(PgTestCase):
         runner, worker = self._worker()
         registry.upsert(self.db, "sender", status="idle", harness="codex")
         mail.send(self.db, "sender", "attributed", "build something",
-                  payload={"attribution": {"source": "ima", "run_type": "builder"}})
+                  payload={"attribution": {"source": "contoso", "run_type": "builder"}})
         rows = mail.unread(self.db, "attributed")
         try:
             spec = worker._courrier_spec("mail", rows)
         finally:
             worker.watchdog_stop.set()
         self.assertEqual(spec["attribution"],
-                         {"source": "ima", "run_type": "builder"})
+                         {"source": "contoso", "run_type": "builder"})
 
     def test_turn_writes_the_attribution(self):
         runner, worker = self._worker()
         env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log}
-        attribution = {"source": "ima", "environment": "staging",
+        attribution = {"source": "contoso", "environment": "staging",
                        "run_type": "builder", "run_id": "r-1",
-                       "repo": "thepackengers/issue-manager-agent",
+                       "repo": "contoso/contoso-agent",
                        "issue_number": 1679, "run_kind": "fix"}
         try:
             with mock.patch.dict(os.environ, env, clear=False):
@@ -403,7 +403,7 @@ class TurnTest(PgTestCase):
 
     def test_repair_writes_the_marker_attribution(self):
         runner, worker = self._worker()
-        attribution = {"source": "ima", "run_id": "r-2"}
+        attribution = {"source": "contoso", "run_id": "r-2"}
         self.assertTrue(worker._compta_marque(0, "tour", "",
                                               attribution=attribution))
         # un autre worker répare (même bail, autre session)
@@ -424,7 +424,7 @@ class TurnTest(PgTestCase):
         doit pas écrire sur le grand livre l'attribution du tour précédent."""
         runner, worker = self._worker()
         self.assertTrue(worker._compta_marque(
-            0, "tour-a", "", attribution={"source": "ima", "run_id": "r-a"}))
+            0, "tour-a", "", attribution={"source": "contoso", "run_id": "r-a"}))
         self.previous_write(
             _OLD_PENDING_SPEND_PUT_GET,
             ("attributed", 1, "tour-b", "", None, None, "attributed", 1),
@@ -472,7 +472,7 @@ class MediatedCompatTest(unittest.TestCase):
         with mock.patch.object(cost_mod.storage, "of", return_value=fake):
             self._book()._insert_turn_cost(
                 agent="a1", spend_key="k",
-                attribution={"source": "ima"})
+                attribution={"source": "contoso"})
         self.assertEqual(len(calls), 2)
         self.assertNotIn("attribution", calls[1])
 
@@ -484,7 +484,7 @@ class MediatedCompatTest(unittest.TestCase):
         with mock.patch.object(cost_mod.storage, "of", return_value=fake):
             with self.assertRaises(db_mod.DbError):
                 self._book()._insert_turn_cost(
-                    agent="a1", attribution={"source": "ima"})
+                    agent="a1", attribution={"source": "contoso"})
 
 
 class MarkerCompatTest(unittest.TestCase):
@@ -543,7 +543,7 @@ class MarkerCompatTest(unittest.TestCase):
     def test_put_with_attribution_falls_back(self):
         api, calls = self._old_api(db_mod.DbError(
             "bad_args (400) : pending_spend.put : paramètre inconnu attribution"))
-        self.assertTrue(self._run(api, "put", {"source": "ima"}))
+        self.assertTrue(self._run(api, "put", {"source": "contoso"}))
         self.assertEqual(len(calls), 2)
         self.assertNotIn("attribution", calls[1])
 
@@ -558,7 +558,7 @@ class MarkerCompatTest(unittest.TestCase):
     def test_begin_with_attribution_falls_back(self):
         api, calls = self._old_api(db_mod.DbError(
             "bad_args (400) : pending_spend.put : paramètre inconnu attribution"))
-        marker = self._run(api, "begin", {"source": "ima"})
+        marker = self._run(api, "begin", {"source": "contoso"})
         self.assertEqual(marker["agent"], "a")
         self.assertEqual(len(calls), 2)
         self.assertNotIn("attribution", calls[1])
@@ -576,7 +576,7 @@ class MarkerCompatTest(unittest.TestCase):
         api, calls = self._old_api(db_mod.DbError(
             "bad_args (400) : pending_spend.put_get : paramètre inconnu attribution"),
             put_get=True)
-        marker = self._run(api, "begin", {"source": "ima"})
+        marker = self._run(api, "begin", {"source": "contoso"})
         self.assertEqual(marker["agent"], "a")
         self.assertEqual(len(calls), 2)
         self.assertNotIn("attribution", calls[1])

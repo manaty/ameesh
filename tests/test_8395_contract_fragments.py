@@ -26,7 +26,7 @@ installed external module and its client processes.
 Revision 1.10 adds ten (#10); it is additive to 1.9.
 Revision 1.11 adds eleven (#11); it is additive to 1.10.
 
-The [IMA mapping](mapping.md) records the consumer.
+The [Contoso mapping](mapping.md) records the consumer.
 
 ## Body
 
@@ -65,7 +65,7 @@ def with_paragraphs(*paragraphs: str) -> str:
     Les paragraphes restent dans le bloc de révisions (pas de ligne vide avant
     eux) ; la ligne vide qui ferme le bloc et le mapping qui suit sont gardés.
     """
-    marker = "\n\nThe [IMA mapping](mapping.md) records the consumer."
+    marker = "\n\nThe [Contoso mapping](mapping.md) records the consumer."
     return CONTRACT.replace(marker, "\n" + "\n".join(paragraphs) + marker, 1)
 
 

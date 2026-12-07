@@ -147,7 +147,8 @@ def _turn_open(agent):
 
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             fresh_within=180, capacity='burst', cost_eur_h=None, holds=None,
-            runs_declared=None, cost=None, latest_ts=None, rest_after_s=None):
+            runs_declared=None, cost=None, latest_ts=None, rest_after_s=None,
+            session_lots=()):
     """Pure projection. None inputs mean unreadable sources, never empty ones.
 
     `runs_declared` (#5905) is the `(interface, origin)` of `runs_interface`;
@@ -159,7 +160,9 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     `lots` may be the reduced open-lot projection of `work.activity` (#7327);
     `latest_ts` then carries the latest `updated_at` over every lot, closed
     ones included, so the quiet interval is bounded exactly as with the full
-    per-agent lists.
+    per-agent lists. `session_lots` (#9921) names the lots a host agent only
+    holds as its session: their `updated_ts` does not bound the quiet
+    interval, since another agent's bookkeeping on them is not work here.
 
     `rest_after_s` (#8029): the shorter rest of `exhausted_rest`; it replaces
     `idle_after_s` for the idle verdict only, scheduled wakes keep the
@@ -266,9 +269,25 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     if turns is not None:
         out['active_turns'] = max(turns, observed_turns)
     out['leases'] = leases
+    # #9921: `host_lots` also carries the lots an agent only holds as its
+    # session (`session_work_item`), even when another agent or nobody is
+    # assigned to them. Their bookkeeping writes (take refusals, review
+    # designations, notes) are not work on this host and must not reset the
+    # quiet interval. Their own assigned open lots and the closed-lot
+    # `latest_ts` still bound it.
+    session_only = set()
+    for ident in session_lots or ():
+        try:
+            session_only.add(int(ident))
+        except (TypeError, ValueError):
+            continue
     for lot in lots:
         updated = resources.finite_float(lot.get('updated_ts'))
-        if updated is not None:
+        try:
+            only_session = lot.get('id') is not None and int(lot['id']) in session_only
+        except (TypeError, ValueError):
+            only_session = False
+        if updated is not None and not only_session:
             since = max(since, updated)
         wake = resources.finite_float(lot.get('wake_ts'))
         if lot.get('state') not in DONE and wake is not None and wake < now + idle_after_s:
@@ -704,6 +723,7 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
             stamp = resources.finite_float(latest.get(agent['name']))
             if stamp is not None:
                 latest_ts = stamp if latest_ts is None else max(latest_ts, stamp)
+        session_only = set()
         if host_lots is not None:
             present = {lot['id'] for lot in host_lots}
             for agent in members or []:
@@ -711,6 +731,10 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                 if ident.isdigit() and int(ident) in by_id and int(ident) not in present:
                     host_lots.append(by_id[int(ident)])
                     present.add(int(ident))
+                    # #9921: this lot is here only as the agent's session, not
+                    # as work assigned on this host: its bookkeeping updates
+                    # are not activity here (see `project`).
+                    session_only.add(int(ident))
         # History can only shorten a quiet interval: a reading that already
         # excludes rest does not need the samples read (#4178).
         history = None
@@ -726,6 +750,7 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                             idle_after_s=idle_s, fresh_within=fresh,
                             capacity=capacity[host], cost=costs.get(host), holds=holds,
                             latest_ts=latest_ts, rest_after_s=rest_s,
+                            session_lots=session_only,
                             runs_declared=runs_interface(cfg, canons, host))
         out[host]["baseline_guard"] = host in protected
         control = (controls or {}).get(host) if isinstance(controls, dict) else None

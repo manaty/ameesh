@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8326 — le choix du tour d'un agent au repos ne tient pas l'admission.
 
-Constat IMA (manaty/ameesh#6567, 1.72.0) : sur 31 agents résidents au repos,
+Constat Contoso (manaty/ameesh#6567, 1.72.0) : sur 31 agents résidents au repos,
 chacun passait des minutes dans « choosing turn (accounts, budget, mail) »
 alors qu'aucun n'avait de courrier ni de consigne. Le journal d'admission
 nommait un détenteur `document` (44,1 s sur 48,5 s, 30 acquisitions, 6,9 s
@@ -403,7 +403,7 @@ class PasDeReveilPerduTest(unittest.TestCase):
 class BancTrenteEtUnAgents(unittest.TestCase):
     """31 agents au repos, un détenteur `document` qui tient l'admission.
 
-    Le détenteur du constat IMA est le tour d'un agent (30 acquisitions,
+    Le détenteur du constat Contoso est le tour d'un agent (30 acquisitions,
     44,1 s sur 48,5 s) : le banc le reproduit par 30 acquisitions de 5 ms
     sous le verrou partagé, et compte les acquisitions des choix au repos.
     """

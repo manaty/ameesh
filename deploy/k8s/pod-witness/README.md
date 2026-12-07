@@ -91,7 +91,7 @@ que le `PodDisruptionBudget` compte **1 pod et 0 interruption**, et que le
 rendu porte `image@sha256:…`, `preStop`, `terminationGracePeriodSeconds:
 120` et le label de version. Le `kubectl kustomize` complet est aussi
 construit. L'**application** de la NetworkPolicy par le CNI n'est pas
-prouvée par kind (kindnet) : le runbook de qualification la porte à Q-TPK.
+prouvée par kind (kindnet) : le runbook de qualification la porte à Q-Contoso.
 
 Le pod témoin (trois conteneurs : A, B et le superviseur) a **un seul
 `fsGroup` neutre** (`10000`) pour les deux PVC : jamais un `fsGroup` par
@@ -104,8 +104,8 @@ récursif élargirait les modes au groupe. Le pod de permissions n'a aucun
 L'admin du cluster (il peut monter un PVC), le noyau, les conditions du
 fournisseur, l'isolation réseau/IPC entre conteneurs d'un même pod, ni
 l'absence de faille dans un harnais. Ces limites sont celles du design §5.1.
-La qualification sur `tpk-stg` (stockage, PSA, RBAC réels) reste la tranche
-Q-TPK, hors série : ce témoin `kind` prouve le mécanisme, pas la plateforme.
+La qualification sur `contoso-stg` (stockage, PSA, RBAC réels) reste la tranche
+Q-Contoso, hors série : ce témoin `kind` prouve le mécanisme, pas la plateforme.
 
 ## Trace à joindre au lot
 

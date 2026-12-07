@@ -3,7 +3,7 @@
 meshes d'un même hôte est signalé depuis le registre de l'hôte.
 
 Le constat du 19/10/2026 sur pc-smichea : `config.json` (mesh Manaty) et
-`config-ancienne-base.json` (mesh thepackengers) déclarent les mêmes dossiers
+`config-ancienne-base.json` (mesh contoso) déclarent les mêmes dossiers
 Claude et Codex. Chaque mesh a sa base ; le contrôle #1883 ne voit que les
 configurations d'UNE base. Témoins :
 

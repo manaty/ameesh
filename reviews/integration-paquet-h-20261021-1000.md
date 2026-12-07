@@ -17,10 +17,10 @@ fusion de h-0900.
 | #2916 | `c4d845e669f4` (gel #15357) | sensitive | 2 avis ok (claude + codex) | ameesh-dev3 | SLO intake_started : le délai court pendant l'attente d'une décision ou d'un hold |
 | #2968 | `31fe44b65b8b` (gel #15335) | sensitive | 2 avis ok (claude + codex) | mty-amh-impl-03 | Relecture après fusion : le dépôt de l'assigné prime même s'il n'est pas l'auteur |
 | #2977 | `a9cd62903036` (gel #15475) | sensitive | 2 avis ok + avis deepseek supplémentaire | ameesh-dev4 | Porte #2924 : la preuve de contenu ne tient qu'à une occurrence de plus au même chemin |
-| #2973 | `898b36ccd0ce` (gel #15334) | sensitive | 2 avis ok (claude + codex) | ameesh-dev4 | Canon : chemins Process relatifs au scope (carte TPK sous ameesh/processus) |
+| #2973 | `898b36ccd0ce` (gel #15334) | sensitive | 2 avis ok (claude + codex) | ameesh-dev4 | Canon : chemins Process relatifs au scope (carte Contoso sous ameesh/processus) |
 | #2988 | `e435d81a253b` | light | avis d'une autre famille | mty-amh-impl-06 | Intake depuis une revue : sortir la logique d'intake de work.py vers la CLI |
 | #288 | `a21a52f13ac6` (gel #15421) | sensitive | ameesh-cx2 (codex) + ameesh-dev2 (claude) | mty-amh-impl-03 | L80b : cost per resident message — contrat 1.7 `turn_costs.inputs`, compatibilité 1.6, migration 0472 additive |
-| #2895 | `31b40fc899db` | light | avis d'une autre famille | ameesh-dev3 | TPK #2202 : tours relecteur bornés en bac à sable externe (conception) |
+| #2895 | `31b40fc899db` | light | avis d'une autre famille | ameesh-dev3 | Contoso #2202 : tours relecteur bornés en bac à sable externe (conception) |
 
 ## Composition (8 unités)
 

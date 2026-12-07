@@ -56,7 +56,7 @@ class ForgeRefreshTest(_Empreintes):
         item = self.lot_with_branch(branch_target="develop")
         gh = _gh({"repos/manaty/nexlink/compare/": COMPARE})
         with mock.patch.object(fp, "_clone_and_target", return_value=(None, "")):
-            result = fp.refresh(self.db, self.cfg, item["id"], actor="ima", gh=gh)
+            result = fp.refresh(self.db, self.cfg, item["id"], actor="contoso", gh=gh)
         self.assertEqual(gh.calls, [["api", "repos/manaty/nexlink/compare/develop...lot/6092-x"]])
         # un renommage compte ses deux chemins, comme `git diff --no-renames`
         self.assertEqual(fp.paths_of(self.db, item["id"]),
@@ -70,7 +70,7 @@ class ForgeRefreshTest(_Empreintes):
         item = self.lot_with_branch(branch_target="origin/develop")
         gh = _gh({"repos/manaty/nexlink/compare/": COMPARE})
         with mock.patch.object(fp, "_clone_and_target") as clone:
-            fp.refresh(self.db, self.cfg, item["id"], actor="ima", forge=True,
+            fp.refresh(self.db, self.cfg, item["id"], actor="contoso", forge=True,
                        head="c" * 40, gh=gh)
         clone.assert_not_called()
         self.assertEqual(gh.calls[0][1],
@@ -82,7 +82,7 @@ class ForgeRefreshTest(_Empreintes):
         item = self.lot_with_branch()
         gh = _gh({"repos/manaty/nexlink/compare/": COMPARE,
                   "repos/manaty/nexlink": {"default_branch": "trunk"}})
-        fp.refresh(self.db, self.cfg, item["id"], actor="ima", forge=True, gh=gh)
+        fp.refresh(self.db, self.cfg, item["id"], actor="contoso", forge=True, gh=gh)
         self.assertEqual(gh.calls[-1][1], "repos/manaty/nexlink/compare/trunk...lot/6092-x")
 
     def test_liste_tronquee_ou_forge_muette_n_ecrit_rien(self):
@@ -93,14 +93,14 @@ class ForgeRefreshTest(_Empreintes):
         for gh in (_gh({"repos/manaty/nexlink/compare/": full}),
                    _gh({"repos/manaty/nexlink/compare/": (1, "HTTP 404: Not Found")})):
             with self.assertRaises(work.WorkError):
-                fp.refresh(self.db, self.cfg, item["id"], actor="ima", forge=True, gh=gh)
+                fp.refresh(self.db, self.cfg, item["id"], actor="contoso", forge=True, gh=gh)
             self.assertEqual(fp.paths_of(self.db, item["id"]), ["src/a.py"])
 
     def test_un_repo_invalide_reste_un_refus(self):
         item = self.lot_with_branch(branch_target="develop")
         gh = _gh({"repos/manaty/nexlink/compare/": COMPARE})
         with self.assertRaises(work.WorkError):
-            fp.refresh(self.db, self.cfg, item["id"], actor="ima",
+            fp.refresh(self.db, self.cfg, item["id"], actor="contoso",
                        repo=self.tmp + "/pas-un-depot", gh=gh)
         self.assertEqual(gh.calls, [])
 
@@ -153,10 +153,10 @@ class ReleaseTest(_Empreintes):
             fp.release(self.db, self.cfg, premier["id"], actor="human:proprio")
 
     def test_lot_reserve_libere_par_son_executant_garde_la_reservation(self):
-        self.agent("ima", harness="codex")
-        self.db.execute("UPDATE agent_registry SET mode = 'externe' WHERE name = 'ima'")
+        self.agent("contoso", harness="codex")
+        self.db.execute("UPDATE agent_registry SET mode = 'externe' WHERE name = 'contoso'")
         self.agent("claude1", team="nexlink")
-        premier = work.add(self.db, title="réservé", app="nexlink", external_executor="ima",
+        premier = work.add(self.db, title="réservé", app="nexlink", external_executor="contoso",
                            actor="human:proprio", cfg=self.cfg)
         second = self.lot("attend")
         self.footprint(premier, "src/a.py")
@@ -165,9 +165,9 @@ class ReleaseTest(_Empreintes):
         self.assertTrue(storage.of(self.db).work_footprints.overlapping(second["id"]))
         with self.assertRaises(work.WorkError):
             fp.release(self.db, self.cfg, premier["id"], actor="claude1")
-        self.assertTrue(fp.release(self.db, self.cfg, premier["id"], actor="ima")["released"])
+        self.assertTrue(fp.release(self.db, self.cfg, premier["id"], actor="contoso")["released"])
         after = work.get(self.db, premier["id"])
-        self.assertEqual((after["state"], after["external_executor"]), ("intake", "ima"))
+        self.assertEqual((after["state"], after["external_executor"]), ("intake", "contoso"))
         self.assertEqual(storage.of(self.db).work_footprints.overlapping(second["id"]), [])
         # la réservation tient : L165 ne le prend pas
         self.assertNotIn(premier["id"],
@@ -184,11 +184,11 @@ class ReleaseTest(_Empreintes):
         self.assertEqual(work.get(self.db, premier["id"])["state"], "build")
 
     def test_b2_reservation_remplacee_entre_lecture_et_ecriture(self):
-        for name in ("ima", "ima2"):
+        for name in ("contoso", "ima2"):
             self.agent(name, harness="codex")
             self.db.execute("UPDATE agent_registry SET mode = 'externe' WHERE name = %s",
                             (name,))
-        lot = work.add(self.db, title="réservé", app="nexlink", external_executor="ima",
+        lot = work.add(self.db, title="réservé", app="nexlink", external_executor="contoso",
                        actor="human:proprio", cfg=self.cfg)
         self.db.execute("UPDATE work_items SET state = 'build' WHERE id = %s", (lot["id"],))
         read = work.get(self.db, lot["id"])
@@ -197,7 +197,7 @@ class ReleaseTest(_Empreintes):
                                    cfg=self.cfg)
         with mock.patch.object(work, "get", return_value=read):
             with self.assertRaises(work.WorkError):
-                fp.release(self.db, self.cfg, lot["id"], actor="ima")
+                fp.release(self.db, self.cfg, lot["id"], actor="contoso")
         after = work.get(self.db, lot["id"])
         self.assertEqual((after["state"], after["external_executor"]), ("build", "ima2"))
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8166 — exécuteur au repos, tranche 2 (manaty/ameesh#6392, suite de #8152).
 
-Constat IMA (128 agents au repos) : chaque agent publiait son aperçu toutes
+Constat Contoso (128 agents au repos) : chaque agent publiait son aperçu toutes
 les 15 s (deux appels git et une écriture), renouvelait seul son bail (une
 connexion neuve, un contrôle de schéma et un UPDATE au tiers du bail), et
 refaisait sa passe complète au pas de repos.

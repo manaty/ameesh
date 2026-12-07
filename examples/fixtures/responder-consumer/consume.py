@@ -7,7 +7,7 @@ valid routing: a `human:<id>` responder, or a requested phone wake.  A refusal,
 an invalid document or a routing with nobody available exits 1.
 
 This fixture is deliberately dependency-free: it is the shape an external
-consumer (IMA, an avatar) implements against
+consumer (Contoso, an avatar) implements against
 `docs/api/incident-responder-v1.md`.
 """
 from __future__ import annotations

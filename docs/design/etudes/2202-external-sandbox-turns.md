@@ -1,16 +1,16 @@
 ---
 type: Study
-title: "TPK #2202 — bounded external-sandbox reviewer turns: Job correlation, exactly-once result, sandbox limits and tranche admission"
+title: "Contoso #2202 — bounded external-sandbox reviewer turns: Job correlation, exactly-once result, sandbox limits and tranche admission"
 description: "Design note: a native sandbox execution mode of the runner; a restartable sandbox supervisor owns one Kubernetes Job; a durable turn↔Job correlation; an exactly-once application-bound result; admitted profile/placement with enforced limits; a shared tranche admission on top of the account envelopes. Owner decision #120571 (2026-10-21, option a) approved it as written."
 status: stable
-tags: [sandbox, kubernetes, tour, bail, exactly-once, budget, tranche, relecteur, tpk, limites]
+tags: [sandbox, kubernetes, tour, bail, exactly-once, budget, tranche, relecteur, contoso, limites]
 generated: { by: "ameesh-dev3", at: "2026-10-20T21:40:00Z" }
 sources:
-  - { resource: "manaty/ameesh#2202", title: "TPK: native support for bounded external-sandbox reviewer turns" }
+  - { resource: "manaty/ameesh#2202", title: "Contoso: native support for bounded external-sandbox reviewer turns" }
   - { resource: "manaty/ameesh#2167", title: "Supported turn-context and turn-observation API (lot #2894, note first)" }
   - { resource: "manaty/ameesh#2110", title: "Container-aware admission and elastic capacity (shipped in v1.16.0)" }
   - { resource: "manaty/ameesh#2166 and lot #2893", title: "PendingSpend.clear_if precision; exact marker clear by turn_id" }
-  - { resource: "thepackengers/issue-manager-agent#837 and #843", title: "IMA P4/M3 bounded reviewer preparation, focused proposal and qualification" }
+  - { resource: "contoso/contoso-agent#837 and #843", title: "Contoso P4/M3 bounded reviewer preparation, focused proposal and qualification" }
   - { resource: "docs/V1-MAILBOX-RUNNER.md §3", title: "Leases, epochs and the turn fence" }
   - { resource: "src/ameesh/account_budget.py; src/ameesh/storage/postgres/budgets.py", title: "Daily account envelope, reserve/settle, kept uncertainty" }
   - { resource: "src/ameesh/relay.py", title: "Model relay, session token, model policy, relay cost rows" }
@@ -57,21 +57,21 @@ Five pieces make that safe:
    zero. The USD 50 is a parameter of the tranche record, not a compiled
    constant.
 
-The consumer contract is read-only: IMA sends a structured review request and
+The consumer contract is read-only: Contoso sends a structured review request and
 reads a receipt. There is **no external lifecycle write API** in this design;
-IMA does not claim leases, create Jobs or call `end_turn`. That is the point of
+Contoso does not claim leases, create Jobs or call `end_turn`. That is the point of
 "ameesh stays the only lease/persona/turn/accounting authority". A v2 external
 supervisor API remains possible, but it is not needed for this pilot and is
 listed under "Alternatives considered".
 
 # Context
 
-ThePackengers is moving IMA's execution roles onto leased ameesh personas
-(IMA #704, P4/M3). The first pilot is a **bounded reviewer**: one PR/head review,
-no merge, fix, deploy or publish, running in a Kubernetes Job sandbox. IMA has
+Contoso is moving Contoso's execution roles onto leased ameesh personas
+(Contoso #704, P4/M3). The first pilot is a **bounded reviewer**: one PR/head review,
+no merge, fix, deploy or publish, running in a Kubernetes Job sandbox. Contoso has
 already qualified preparation against the pinned ameesh source
-`44a42555406f30939285316119c7c66e60d39c13` and real PostgreSQL (IMA #837,
-PR #843). ameesh is the lease/persona/turn/accounting authority; IMA keeps only
+`44a42555406f30939285316119c7c66e60d39c13` and real PostgreSQL (Contoso #837,
+PR #843). ameesh is the lease/persona/turn/accounting authority; Contoso keeps only
 application facts: which PR/head was reviewed, and the verdict.
 
 The missing native pieces are exactly four:
@@ -145,7 +145,7 @@ carries the exact fix. This design **depends** on an exact clear by
   `Context.sees` filtering, OpenAPI generated). There is no Kubernetes client
   in the package and no sandbox table.
 
-The IMA qualification reproduced the central gap: two successful `end_turn`
+The Contoso qualification reproduced the central gap: two successful `end_turn`
 calls under one owner/epoch increment `turns` twice, and a generic turn end
 carries no PR/head identity. Native leases already fence a stale owner and an
 expired lease, and `account_budget` settles once, but neither gives a
@@ -239,7 +239,7 @@ same facts to the adapter from its turn state; the sandbox contract depends
 on the facts, not on the file. If #2167's note changes a field name, this note
 follows it.
 
-There is no new external write API. IMA's controller sends the structured
+There is no new external write API. Contoso's controller sends the structured
 `ameesh-sandbox-request/1` payload (in an existing mail/work request) and reads
 the native receipt from `/api/v1`. It does not claim leases, create Jobs, call
 `end_turn` or write a result.
@@ -356,8 +356,8 @@ The `scope` object is application-bound and generic:
 ```json
 {
   "schema": "ameesh-sandbox-scope/1",
-  "application": "github:thepackengers/issue-manager-agent",
-  "repository": "thepackengers/issue-manager-agent",
+  "application": "github:contoso/contoso-agent",
+  "repository": "contoso/contoso-agent",
   "pr": 837,
   "head": "0123456789abcdef0123456789abcdef01234567",
   "base": "develop",
@@ -548,7 +548,7 @@ and sanitised:
 (invariant 8), so a Job that declares zero does not release its reservation.
 
 No credentials, raw transcripts, repository contents or private memory are
-stored. `findings` and `evidence` are bounded references; the trusted IMA
+stored. `findings` and `evidence` are bounded references; the trusted Contoso
 candidate helper remains the judge of exact-head checks and of the verdict's
 truth. Ameesh's receipt proves **which** scope/Job/turn produced which result,
 not that the model's finding is correct.
@@ -594,7 +594,7 @@ that agent while a non-terminal `sandbox_turns` row (including
 
 The `sandbox_turns` row keeps `cancel_requested_at`, `cancel_observed_at`,
 `job_phase`, `job_uid` and the final state, so the audit can always tell
-"requested" from "observed". This distinction is exactly what IMA's proposal
+"requested" from "observed". This distinction is exactly what Contoso's proposal
 requires and what a lease-only design cannot prove.
 
 ## 6. Admitted reviewer profile and placement
@@ -608,17 +608,17 @@ canon maintainer) merges it. The card carries the admission reference.
 
 ```yaml
 type: Agent
-title: tpk-reviewer
+title: contoso-reviewer
 harness: codex                    # inner harness; descriptor supplies model flags
 provider: openai
 model: gpt-6.1-sol
 credential_mode: api-key          # the account; the Job never sees the key
 tools: [repository.read, github.checks.read, review.report]
 sandbox:
-  profile: tpk-reviewer-2026-10
-  admitted_ref: "thepackengers/home#239"   # bureau-reviewed canon/decision PR
+  profile: contoso-reviewer-2026-10
+  admitted_ref: "contoso/home#239"   # bureau-reviewed canon/decision PR
   status: admitted                          # admitted | revoked
-  tranche: tpk-migration-2026-10
+  tranche: contoso-migration-2026-10
   credential: relay                         # no provider key in the Job
   session: none                             # fresh context per attempt
   capabilities: {merge: false, fix: false, deploy: false, publish: false}
@@ -636,7 +636,7 @@ sandbox:
 
 ```yaml
 type: Host
-title: tpk-stg-reviewers
+title: contoso-stg-reviewers
 responsible: human:smichea
 policy:
   harnesses: [codex, deepseek]
@@ -646,12 +646,12 @@ policy:
   lease_ttl: 300
   sandbox:
     provider: kubernetes
-    kubeconfig: /etc/ameesh/kubeconfig.d/tpk-stg   # 0600, runner user
+    kubeconfig: /etc/ameesh/kubeconfig.d/contoso-stg   # 0600, runner user
     namespace: reviewers
-    image: ghcr.io/thepackengers/ima-reviewer@sha256:…
-    allowed_profiles: [tpk-reviewer-2026-10]
+    image: ghcr.io/contoso/contoso-reviewer@sha256:…
+    allowed_profiles: [contoso-reviewer-2026-10]
     max_concurrent_jobs: 3
-    admitted_ref: "thepackengers/home#239"
+    admitted_ref: "contoso/home#239"
     job:
       activeDeadlineSeconds: 1200
       backoffLimit: 0
@@ -659,7 +659,7 @@ policy:
       automountServiceAccountToken: false
 ```
 
-The existing `Placement` card maps `tpk-reviewer` to `tpk-stg-reviewers`. The
+The existing `Placement` card maps `contoso-reviewer` to `contoso-stg-reviewers`. The
 `canon check` additions validate the blocks: range checks on the limits,
 `job_seconds > turn_seconds`, a digest-shaped image, a private kubeconfig path,
 `allowed_profiles` containing the profile, `max_concurrent_jobs` ≤
@@ -686,7 +686,7 @@ an in-flight turn's limits.
 
 The bureau's admission evidence is the canon PR/decision and the `admitted_ref`
 recorded on the card; the runner does not invent a second signature. The
-qualification values above come from IMA #837 and are examples, not compiled
+qualification values above come from Contoso #837 and are examples, not compiled
 constants.
 
 ## 7. Enforced limits
@@ -719,7 +719,7 @@ envelope stays per provider and calendar day.
 
 ```sql
 create table tranche_limits (
-    id           text primary key,              -- tpk-migration-2026-10
+    id           text primary key,              -- contoso-migration-2026-10
     project      text not null,
     cap_usd      numeric(12,2) not null check (cap_usd > 0),
     currency     text not null default 'USD',
@@ -814,7 +814,7 @@ signed decision; the bureau may review it, but no agent can raise the cap.
 
 Scope of "every enabled path": the boundary covers every turn the ameesh runner
 executes in this migration scope (local harness turns, sandbox turns, retries).
-A path that bypasses the runner and the relay (a direct provider key in IMA)
+A path that bypasses the runner and the relay (a direct provider key in Contoso)
 is **not covered**; the pilot therefore refuses it for the admitted profile
 (`credential: relay`). The consumer must inventory its Codex/direct-provider
 paths and either route them through the relay or keep them disabled during the
@@ -873,7 +873,7 @@ sandbox view, composed with #2167's `ameesh-turn-observation/1`:
   fields and can both be present;
 * `GET /api/v1/sandbox/turns?agent=&state=&scope=&limit=` → schema
   `ameesh-sandbox-turns/1`, bounded, for adoption/reconciliation and for
-  IMA's poll.
+  Contoso's poll.
 
 The block carries no secrets. The receipt is returned by the turn observation
 too, so a consumer that already reads `/api/v1/turns/{turn}` does not need a
@@ -887,7 +887,7 @@ account envelope (`billing_account`, `usd`, `period`, `state
 open|settled|kept|released`).
 
 There is no `POST` for lifecycle in the pilot: the runner is the only writer.
-IMA reads the receipt with the same credential it already uses for `/api/v1`.
+Contoso reads the receipt with the same credential it already uses for `/api/v1`.
 The endpoint is part of the #2167 observation family; if #2167 publishes a
 common turn-observation object, the sandbox fields nest under it.
 
@@ -970,7 +970,7 @@ stored or logged.
 8. The relay is the only meter for an admitted sandbox; unknown cost is kept.
 9. The contract/source/image are pinned and checked; an incompatible change is
    a new contract version.
-10. There is no external lifecycle write API in the pilot; IMA reads receipts.
+10. There is no external lifecycle write API in the pilot; Contoso reads receipts.
 11. Attempts are numbered per immutable `retry_family` under one admission lock;
     `attempt` never enters the family key, and the exact per-attempt
     `scope_digest` still binds the result.
@@ -1052,7 +1052,7 @@ Proposed lots (estimates in agent hours, to be re-estimated by the bureau):
 | S3 | `ameesh_admit_turn`/`ameesh_settle_turn`, tranche tables/CLI, account coupling, relay spend linkage; concurrency/kept tests | sensitive (money, SQL) | 6–8 h |
 | S4 | sandbox supervisor + provider (create/get/list/logs/delete), deterministic Job identity, adoption/cancel, fake provider + `kind` tests | sensitive (infra, secrets) | 8–10 h |
 | S5 | `/api/v1/sandbox` read routes/OpenAPI, `ameesh sandbox` CLI, observability/alerts, #2167 composition | light (API read) | 3–4 h |
-| S6 | IMA consumer adaptation (remove its correlation fields, read the receipt), staging/`kind` qualification, pilot runbook | consumer side + sensitive deployment (owner go for staging/prod) | 5–8 h |
+| S6 | Contoso consumer adaptation (remove its correlation fields, read the receipt), staging/`kind` qualification, pilot runbook | consumer side + sensitive deployment (owner go for staging/prod) | 5–8 h |
 
 Total ~35–47 agent hours. No implementation is proposed before the owner
 sign-off; no staging or production action is part of this note. The release
@@ -1060,9 +1060,9 @@ target is posted on #2202 after the design is agreed, as the issue says.
 
 # Alternatives considered
 
-* **External supervisor HTTP API (IMA's controller claims a lease and creates
+* **External supervisor HTTP API (Contoso's controller claims a lease and creates
   the Job).** It would move turn ownership to the consumer, duplicate the
-  mediated executor's identity/contract, and make ameesh depend on IMA's
+  mediated executor's identity/contract, and make ameesh depend on Contoso's
   dispatcher. Rejected for this pilot; a v2 could offer a narrow
   `sandbox.admit/bind/result` API for other consumers, built on the same
   tables/functions, without changing the native model.
@@ -1089,7 +1089,7 @@ Owner decision #120571 (2026-10-21, option a) approved the design **as
 written**, after #2167's decision #120568 (2026-10-21, option a):
 
 1. The **native supervisor** model: the runner owns the turn, the supervisor
-   owns the Job, IMA only sends the request and reads the receipt.
+   owns the Job, Contoso only sends the request and reads the receipt.
 2. The **profile/placement blocks** on the existing `Agent`/`Host` cards
    (rather than new card types), with the bureau canon PR + `admitted_ref` as
    the admission evidence.
@@ -1150,7 +1150,7 @@ spool.
 * `manaty/ameesh#2167` / lot #2894 — turn-context and observation API (first).
 * `manaty/ameesh#2110` / lot #2814 — container-aware admission and `queued`
   (the observability style reused, not the mechanism).
-* `thepackengers/issue-manager-agent#837`, PR #843 — IMA's preparation,
+* `contoso/contoso-agent#837`, PR #843 — Contoso's preparation,
   reproduction of the `end_turn` gap, and the focused correlation/result
   proposal.
 * `docs/V1-MAILBOX-RUNNER.md` §3 — lease/epoch fence.
