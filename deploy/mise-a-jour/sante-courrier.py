@@ -442,18 +442,16 @@ def sans_objet(ferme, menes, sans_vidange, resultat, hote: str,
     personne qui puisse recevoir la sonde. Dans les deux cas, aucune remise
     reelle ne peut etre observee : le motif est explicite et la sonde est
     classee `sans-objet` au lieu d'etre non concluante a chaque staging et
-    reportee sans fin. Une remise partie (meme sans reponse) reste une vraie
-    non-conclusion ; une sonde nommee, forcee ou desactivee garde la
-    classification demandee par l'operateur.
+    reportee sans fin. Une sonde tentee (remise partie, meme sans reponse, ou
+    envoi refuse par une cible retiree) reste une vraie non-conclusion ; une
+    sonde nommee, forcee ou desactivee garde la classification demandee par
+    l'operateur.
     """
     if sonde != "auto":
         return None
-    remise = resultat is not None and resultat.get("delai_s") is not None
-    if remise:
-        return None
-    # Une sonde remise puis sans reponse ou sans fin de tour est une vraie
-    # non-conclusion : la chaine a ete touchee, elle n'est plus sans objet.
-    if resultat is not None and resultat.get("remise_s") is not None:
+    # Une sonde tentee (remise partie, meme sans reponse, ou envoi refuse par
+    # une cible retiree) a touche la chaine : ce n'est plus un etat sans objet.
+    if resultat is not None:
         return None
     if ferme is not None:
         mode = str(ferme.get("mode") or "?")
@@ -468,7 +466,7 @@ def sans_objet(ferme, menes, sans_vidange, resultat, hote: str,
                 "raison": ("hote %s en %s, prises fermees : %s ; la sonde de "
                            "remise n'a pas d'objet avant le retour et n'est "
                            "pas reportee" % (hote, mode, detail))}
-    if menes or resultat is not None:
+    if menes:
         return None
     return {"motif": MOTIF_SANS_PERSONA,
             "raison": ("hote %s sans persona menee (aucun bail vivant) : "

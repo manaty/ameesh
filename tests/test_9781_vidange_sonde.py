@@ -335,6 +335,21 @@ class MailHealthClosedHostTest(unittest.TestCase):
                       report['sans_objet']['raison'])
         self.assertIn('prises fermees', report['pourquoi'])
 
+    def test_refused_probe_keeps_non_conclusive_even_on_closed_host(self):
+        # Un envoi refuse (cible retiree entre la selection et l'envoi) a
+        # touche la chaine : ce n'est pas un etat sans objet, même sur un
+        # hote ferme (#9946).
+        code, report = self.run_main(
+            _closed(), rows=self.rows(driven=True), unread=[],
+            probe=lambda *_a, **_k: dict(
+                message=None, destinataire='claude2', delai_s=None,
+                remise_s=None, concluant=False,
+                tour='cible retiree avant l\'envoi',
+                hote_destinataire='vm'))
+        self.assertEqual(report['verdict'], 'non-concluant')
+        self.assertEqual(code, 3)
+        self.assertIsNone(report['sans_objet'])
+
     def test_hote_ferme_release_fence_draining(self):
         h = self.health
         row = dict(host='vm', mode='available', claims_open=True)
