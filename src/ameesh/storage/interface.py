@@ -2772,6 +2772,23 @@ class GuestDrainDeferred(Exception):
     base reste une panne, un retrait différé est un refus temporaire."""
 
 
+def _activity_counts(row, actor: str) -> bool:
+    """#9968 : cette mise à jour du lot est-elle du travail de son titulaire ?
+
+    Un lot en ``intake``/``build`` demande du travail à son titulaire : toute
+    mise à jour y compte. Un lot en ``qa``, ``validated``, ``blocked`` ou
+    ``waiting_human`` attend un autre acteur : seule la mise à jour du
+    titulaire (``actor == assignee``) compte. Un auteur inconnu (``''``)
+    compte : le doute ne prouve jamais le repos. Même règle que
+    ``host_idle._lot_activity`` et que l'agrégat PostgreSQL."""
+    if row.get("state") in lifecycle.ACTIVE:
+        return True
+    actor = str(actor or "").strip()
+    if not actor:
+        return True
+    return actor == str(row.get("assignee") or "")
+
+
 class WorkItems(Domain):
     """Lots et journal de leurs transitions (ledger de reprise)."""
 
@@ -3454,36 +3471,71 @@ class WorkItems(Domain):
         """L'activité des lots de plusieurs assignés, en une lecture bornée.
 
         Rend, par assigné : ``latest_updated_ts`` (le plus récent
-        ``updated_at`` en epoch, ou None) et ``open`` (les lots non terminaux —
-        même prédicat que ``work_lifecycle.COMPLETED`` sur ``state`` — réduits
-        aux seuls champs utiles : ``id``, ``state``, ``assignee``,
-        ``planned_start``, ``wake_ts``, ``updated_ts``), ou None quand
-        ``limit`` lots ont été lus : une liste peut alors être tronquée, et une
-        lecture partielle ne prouve jamais qu'un hôte est au repos.
-        ``planned_start`` vaut None, comme ``items`` ne projette pas cette
-        colonne : l'appelant lit la même valeur qu'avant la réduction.
+        ``updated_at`` en epoch d'une mise à jour qui est du travail de
+        l'hôte, ou None) et ``open`` (les lots non terminaux — même prédicat
+        que ``work_lifecycle.COMPLETED`` sur ``state`` — réduits aux seuls
+        champs utiles : ``id``, ``state``, ``assignee``, ``planned_start``,
+        ``wake_ts``, ``updated_ts``, ``updated_by``), ou None quand ``limit``
+        lots ont été lus : une liste peut alors être tronquée, et une lecture
+        partielle ne prouve jamais qu'un hôte est au repos. ``planned_start``
+        vaut None, comme ``items`` ne projette pas cette colonne : l'appelant
+        lit la même valeur qu'avant la réduction.
+
+        #9968 : ``updated_by`` est l'auteur de la dernière ligne de journal
+        du lot (``''`` s'il est illisible). Une mise à jour en ``intake`` ou
+        ``build`` demande du travail au titulaire et compte toujours ; sur un
+        lot qui attend un autre acteur (``qa``, ``validated``, ``blocked``,
+        ``waiting_human``), seule la mise à jour du titulaire
+        (``updated_by == assignee``) compte — une note du pilote ou d'un
+        mécanisme n'est pas de l'activité de l'hôte. Un auteur inconnu compte
+        (le doute ne prouve jamais le repos). Voir ``host_idle._lot_activity``.
 
         Un assigné sans lot a une entrée à zéro (``open`` vide, pas None).
         Le corps par défaut lit ``items`` une fois par assigné (même résultat,
-        un aller-retour par agent) ; le pilote PostgreSQL l'agrège en une
-        requête pour tous les agents (#7327), sans charger leur historique.
+        un aller-retour par agent) et ``last_update_actors`` pour les auteurs ;
+        le pilote PostgreSQL l'agrège en une requête pour tous les agents
+        (#7327), sans charger leur historique.
 
         Lecture pure, sans verrou. Destination : les vues d'occupation des
         hôtes (``host_idle.snapshot``), jamais une décision d'écriture."""
         out = {}
         for name in dict.fromkeys(str(name) for name in assignees if name):
             rows = self.items(state=None, assignee=name, limit=limit)
+            authors = self.last_update_actors(
+                [row["id"] for row in rows if row.get("id") is not None])
+
+            def updated_by(row, authors=authors):
+                ident = row.get("id")
+                return "" if ident is None else authors.get(int(ident), "")
+
             out[name] = {
                 "latest_updated_ts": max(
                     (float(row["updated_ts"]) for row in rows
-                     if row.get("updated_ts") is not None), default=None),
+                     if row.get("updated_ts") is not None
+                     and _activity_counts(row, updated_by(row))), default=None),
                 "open": (None if len(rows) >= limit else [
-                    {key: row.get(key) for key in
-                     ("id", "state", "assignee", "planned_start", "wake_ts",
-                      "updated_ts")}
+                    dict({key: row.get(key) for key in
+                          ("id", "state", "assignee", "planned_start", "wake_ts",
+                           "updated_ts")},
+                         updated_by=updated_by(row))
                     for row in rows
                     if row.get("state") not in lifecycle.COMPLETED]),
             }
+        return out
+
+    def last_update_actors(self, item_ids: Sequence[int]) -> dict[int, str]:
+        """#9968 : l'auteur de la dernière ligne de journal de chaque lot.
+
+        Rend ``{work_item_id: actor}`` ; un lot sans ligne de journal (ou
+        dont l'auteur est vide) rend ``''`` : l'auteur de sa dernière mise à
+        jour est inconnu, et le doute compte comme activité (jamais le
+        repos). Lecture DÉRIVÉE (pas une opération du contrat médié) : le
+        pilote PostgreSQL l'agrège en une requête ; le repli lit ``events``
+        une fois par lot, sans écrire."""
+        out = {}
+        for ident in dict.fromkeys(int(i) for i in item_ids if i is not None):
+            rows = self.events(ident, 1)
+            out[ident] = str((rows[0].get("actor") if rows else "") or "")
         return out
 
     @abc.abstractmethod

@@ -1067,9 +1067,16 @@ class WorkItems(interface.WorkItems):
 
         Même résultat que la lecture par agent (`items`), mais un seul
         aller-retour et sans charger l'historique : par assigné, le plus récent
-        `updated_at` et la projection minimale des lots non terminaux (voir
-        `interface.WorkItems.activity`). `open` vaut None quand `limit` lots
-        ont été lus : la liste serait tronquée.
+        `updated_at` qui est du travail de l'hôte et la projection minimale des
+        lots non terminaux (voir `interface.WorkItems.activity`). `open` vaut
+        None quand `limit` lots ont été lus : la liste serait tronquée.
+
+        #9968 : le dernier auteur du journal accompagne chaque lot
+        (`updated_by`) et filtre `latest_updated_ts` — une mise à jour en
+        `intake`/`build` compte toujours, une mise à jour d'un lot qui attend
+        un autre acteur ne compte que si son auteur est le titulaire ; un
+        auteur inconnu compte. La même règle est portée par
+        `interface._activity_counts`.
 
         Comme `items`, cette lecture exige le schéma courant (colonnes
         `wake_at`/`legacy_state`) et n'utilise que des colonnes directes, sans
@@ -1079,10 +1086,12 @@ class WorkItems(interface.WorkItems):
         if not names:
             return {}
         limit = int(limit)
+        active = tuple(sorted(lifecycle.ACTIVE))
         done = tuple(sorted(lifecycle.COMPLETED))
         rows = self.db.query(
             "SELECT assignee,"
-            " extract(epoch from max(updated_at))::float8 AS latest_updated_ts,"
+            " max(updated_ts) FILTER (WHERE state IN (%s) OR last_actor = ''"
+            "     OR last_actor = assignee) AS latest_updated_ts,"
             " CASE WHEN count(*) < %d THEN coalesce(jsonb_agg("
             "   jsonb_build_object("
             "     'id', id, 'state', state, 'assignee', assignee,"
@@ -1090,13 +1099,24 @@ class WorkItems(interface.WorkItems):
             # la même valeur (None), sinon held_actions changerait de résultat.
             "     'planned_start', NULL,"
             "     'wake_ts', extract(epoch from wake_at)::float8,"
-            "     'updated_ts', extract(epoch from updated_at)::float8)"
+            "     'updated_ts', updated_ts, 'updated_by', last_actor)"
             "   ORDER BY updated_at DESC, id DESC) FILTER (WHERE state NOT IN (%s)), '[]'::jsonb)"
             " END AS open"
-            " FROM work_items WHERE assignee = ANY(%%s::text[])"
+            " FROM ("
+            "   SELECT w.id, w.assignee, w.state, w.updated_at, w.wake_at,"
+            "          extract(epoch from w.updated_at)::float8 AS updated_ts,"
+            "          coalesce(last.actor, '') AS last_actor"
+            "     FROM work_items w"
+            "     LEFT JOIN LATERAL ("
+            "       SELECT e.actor FROM work_item_events e"
+            "        WHERE e.work_item_id = w.id"
+            "        ORDER BY e.id DESC LIMIT 1) last ON true"
+            "    WHERE w.assignee = ANY(%%s::text[])"
+            " ) a"
             " GROUP BY assignee"
-            % (limit, ", ".join(["%s"] * len(done))),
-            (*done, names))
+            % (", ".join(["%s"] * len(active)), limit,
+               ", ".join(["%s"] * len(done))),
+            (*active, *done, names))
         found = {row["assignee"]: row for row in rows}
         out = {}
         for name in names:
@@ -1110,6 +1130,23 @@ class WorkItems(interface.WorkItems):
                 "open": list(row["open"]) if row["open"] is not None else None,
             }
         return out
+
+    def last_update_actors(self, item_ids) -> dict[int, str]:
+        """#9968 : l'auteur de la dernière ligne de journal de chaque lot.
+
+        Une requête pour tous les lots (index `work_item_events_item_idx`
+        `(work_item_id, id)`), jamais l'historique entier : `DISTINCT ON`
+        ne garde que la dernière ligne de chaque lot. Même résultat que le
+        repli de `interface.WorkItems.last_update_actors`."""
+        ids = sorted({int(ident) for ident in item_ids if ident is not None})
+        if not ids:
+            return {}
+        rows = self.db.query(
+            "SELECT DISTINCT ON (work_item_id) work_item_id, actor"
+            " FROM work_item_events"
+            " WHERE work_item_id = ANY(%s::bigint[])"
+            " ORDER BY work_item_id, id DESC", (ids,))
+        return {int(row["work_item_id"]): str(row["actor"] or "") for row in rows}
 
     def items_missing_ref(self, *, states, ref_prefix, limit,
                           attempt_prefix="", retry_s=0, terminal_prefix="",

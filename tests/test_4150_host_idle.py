@@ -162,6 +162,43 @@ class HostIdleTest(unittest.TestCase):
         self.assertEqual(self.project(lots=[dict(session, id=43, assignee='worker')],
                                       session_lots={42})['state'], 'busy')
 
+    def test_9968_a_third_party_note_on_a_waiting_lot_is_not_host_activity(self):
+        """A pilot's or a mechanism's note on a waiting lot does not count.
+
+        #9968: the aggregate activity bounded the quiet interval with the
+        latest `updated_at` of every lot, whatever its author or state. A
+        mesh-design note on a `validated` lot reset `idle_since` of the host
+        of its assignee (AG2, 09:35 to 10:38), so the drained burst host
+        never halted. Only `intake`/`build` ask the holder for work; on
+        `qa`/`validated`/`blocked`/`waiting_human`/closed lots, only the
+        holder's own update counts. An unknown author keeps the conservative
+        pre-#9968 behaviour: doubt never proves idle.
+        """
+        waiting = dict(id=42, state='validated', assignee='worker',
+                       updated_ts=NOW - 60, updated_by='mesh-design')
+        out = self.project(lots=[waiting])
+        self.assertEqual(out['state'], 'idle')
+        self.assertEqual(out['idle_since'], 7600)
+        # The holder's own note on the same waiting lot is work.
+        self.assertEqual(self.project(lots=[dict(waiting, updated_by='worker')])['state'],
+                         'busy')
+        # Any update that puts the lot back in an active state is work,
+        # whoever wrote it: it asks the holder for a gesture.
+        for state in ('intake', 'build'):
+            with self.subTest(state=state):
+                self.assertEqual(self.project(lots=[dict(waiting, state=state)])['state'],
+                                 'busy')
+        # Every other state waits on another actor.
+        for state in ('qa', 'blocked', 'waiting_human', 'closed'):
+            with self.subTest(state=state):
+                self.assertEqual(self.project(lots=[dict(waiting, state=state)])['state'],
+                                 'idle')
+        # No author (full row from `items`, or an unjournaled write) counts.
+        for unknown in (None, ''):
+            with self.subTest(updated_by=unknown):
+                self.assertEqual(self.project(lots=[dict(waiting, updated_by=unknown)])['state'],
+                                 'busy')
+
     def test_unknown_or_stale_is_never_idle(self):
         for reading in (self.reading(sampled_ts=NOW - 181),
                         self.reading(sampled_ts=NOW + 1),

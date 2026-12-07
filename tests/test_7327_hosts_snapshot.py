@@ -12,7 +12,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from ameesh import config, host_idle, storage
+from ameesh import config, host_idle, storage, work_lifecycle as lifecycle
 
 from . import test_4150_host_idle
 
@@ -22,15 +22,27 @@ DONE = host_idle.DONE
 
 def reduce_activity(rows, *, limit=1000):
     """La lecture agrégée telle que `work.activity` la rend."""
+    def author(row):
+        return str(row.get('updated_by') or '')
+
+    def counts(row):
+        # #9968 : `intake`/`build` demandent un geste ; ailleurs, seule la
+        # mise à jour du titulaire compte, et un auteur inconnu compte.
+        if row.get('state') in lifecycle.ACTIVE:
+            return True
+        return not author(row) or author(row) == str(row.get('assignee') or '')
+
     if len(rows) >= limit:
         open_rows = None
     else:
-        open_rows = [{key: lot.get(key) for key in
-                      ('id', 'state', 'assignee', 'planned_start', 'wake_ts',
-                       'updated_ts')}
+        open_rows = [dict({key: lot.get(key) for key in
+                           ('id', 'state', 'assignee', 'planned_start', 'wake_ts',
+                            'updated_ts')},
+                          updated_by=author(lot))
                      for lot in rows if lot.get('state') not in DONE]
     return {'latest_updated_ts': max(
-        (row['updated_ts'] for row in rows if row.get('updated_ts') is not None),
+        (row['updated_ts'] for row in rows
+         if row.get('updated_ts') is not None and counts(row)),
         default=None), 'open': open_rows}
 
 
@@ -93,6 +105,30 @@ class SnapshotEquivalenceTest(unittest.TestCase):
         self.assertEqual(out['state'], 'busy')
         # La fermeture n'est pas dans `open` : seul `latest_ts` la porte.
         self.assertEqual(out['idle_since'], NOW - 60)
+
+    def test_9968_a_third_party_note_on_a_waiting_lot_is_identical(self):
+        """Une note d'un autre acteur ne borne pas plus en agrégé qu'en plein.
+
+        Le lot reste dans `open` avec son auteur ; `latest_updated_ts` et
+        `project` appliquent la même règle, ouverte comme fermée.
+        """
+        rows = [self.open_lot(42, 'validated', updated_ts=NOW - 60,
+                              updated_by='mesh-design')]
+        out = self.assert_same(rows)
+        self.assertEqual(out['state'], 'idle')
+        self.assertEqual(out['idle_since'], 7600)
+        # La note du titulaire, elle, remet le repos à zéro.
+        rows = [self.open_lot(42, 'validated', updated_ts=NOW - 60,
+                              updated_by='worker')]
+        self.assertEqual(self.assert_same(rows)['state'], 'busy')
+        # Une fermeture par un tiers ne compte pas non plus ; par le
+        # titulaire, si.
+        rows = [self.open_lot(43, 'closed', updated_ts=NOW - 60,
+                              updated_by='ameesh')]
+        self.assertEqual(self.assert_same(rows)['state'], 'idle')
+        rows = [self.open_lot(43, 'closed', updated_ts=NOW - 60,
+                              updated_by='worker')]
+        self.assertEqual(self.assert_same(rows)['state'], 'busy')
 
     def test_near_wake_and_future_wake_are_identical(self):
         for wake, expected in ((NOW - 1, 'busy'), (NOW + 60, 'busy'),
