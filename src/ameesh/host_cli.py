@@ -16,6 +16,10 @@ d'agent) :
   ameesh host release-check <hôte> [--for 2h] [--json]
         garde d'entrée R1 de l'adaptateur VM (#7874) : lots ouverts des agents
         placés sur l'hôte ; 0 si aucun, 1 sinon (lecture seule).
+  ameesh host staging-off <hôte>
+        preuve d'arrêt soldé d'une VM d'agents `burst` pour le staging
+        (#9984) : imprime la raison préfixée `burst idle-drained` et rend 0,
+        sinon un refus nommé et 1 (lecture seule).
 
 Habilité : le responsable de la fiche `Host` visée, ou un membre de rôle
 coordinateur (`coordinator`, `coordinateur`, `coordinatrice`) du canon qui
@@ -281,6 +285,27 @@ def cmd_release_check(cfg: Config, db, args) -> int:
         return 0 if result["ok"] else 1
     print(host_release.release_check_text(result))
     return 0 if result["ok"] else 1
+
+
+def cmd_staging_off(cfg: Config, db, args) -> int:
+    """#9984 : preuve d'arrêt soldé d'un hôte burst, pour la séquence staging.
+
+    Sortie : la raison (préfixe exact `burst idle-drained`) et code 0 quand
+    l'hôte est éteint ; sinon un refus nommé et code 1. Lecture seule ; toute
+    preuve illisible refuse, jamais ne suppose l'arrêt."""
+    from . import host_release
+    canons = None
+    try:
+        canons = canon_mod.load_configured(cfg)
+    except Exception:  # noqa: BLE001 - canon illisible : le prédicat refuse
+        canons = None
+    reason = host_release.staging_off_reason(cfg, db, args.host, canons=canons)
+    if reason is None:
+        print("hôte %s requis : aucun arrêt soldé de l'adaptateur VM" % args.host,
+              file=sys.stderr)
+        return 1
+    print(reason)
+    return 0
 
 
 def cmd_show(cfg: Config, db, args) -> int:
@@ -552,6 +577,9 @@ def _parser() -> argparse.ArgumentParser:
     rc.add_argument("--for", dest="duration",
                     help="fenêtre de vidange visée (défaut 2h) : un réveil programmé avant sa fin retient (#9961)")
     rc.add_argument("--json", action="store_true")
+    so = sub.add_parser("staging-off",
+                        help="preuve d'arrêt soldé d'un hôte burst (lecture seule)")
+    so.add_argument("host")
     dev = top.add_parser("device", help="l'appareil (VM) et mon poste (L93)")
     dsub = dev.add_subparsers(dest="device_command", required=True)
     for name in ("enroll", "challenge"):
@@ -605,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         handler = {"enroll": cmd_enroll, "revoke": cmd_revoke, "list": cmd_list,
                    "show": cmd_show, "release-check": cmd_release_check,
+                   "staging-off": cmd_staging_off,
                    "minimum-version": cmd_minimum_version}[args.command]
         return handler(cfg, db, args)
     except Refused as exc:

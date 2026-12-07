@@ -3217,7 +3217,8 @@ def _attestation_valid(data, sha: str, topology=None) -> bool:
     reportes = data.get("reportes") or {}
     if not isinstance(hosts, dict) or not isinstance(reportes, dict):
         return False
-    if set(reportes) - topology.reportable:
+    if any(not topology.reports(host, detail)
+           for host, detail in reportes.items()):
         return False
     if set(hosts) != set(topology.required(reportes)):
         return False

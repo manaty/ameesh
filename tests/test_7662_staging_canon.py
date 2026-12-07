@@ -64,6 +64,36 @@ class SequenceTest(_TmpMixin, unittest.TestCase):
                          ("ameesh-agents-1", "ameesh-agents-2",
                           "ameesh-agents-3", "manaty-mesh-1"))
 
+    def test_a_stopped_burst_agent_is_reportable_with_its_proof_only(self):
+        """#9984 : une VM d'agents `burst` arrêtée soldée est reportable avec le
+        préfixe exact ; sans preuve, ou pour une VM `baseline`, jamais."""
+        topology = canon.StagingTopology(
+            hosts=("ag1", "ag2", "srv"), agents=("ag1", "ag2"), server="srv",
+            burst=frozenset({"ag1"}))
+        proof = {"raison": "burst idle-drained: stop request done"}
+        self.assertTrue(topology.reports("ag1", proof))
+        self.assertFalse(topology.reports("ag1", {"raison": "indisponible"}))
+        self.assertFalse(topology.reports("ag2", proof))
+        # Le serveur reste reportable sans preuve d'arrêt ; le détail (raison
+        # non vide) est contrôlé par l'attestation.
+        self.assertTrue(topology.reports("srv", {"raison": "sans acces root"}))
+
+    def test_attestation_accepts_the_stopped_burst_agent_proof(self):
+        sha = "a" * 40
+        topology = canon.StagingTopology(
+            hosts=("ag1", "srv"), agents=("ag1",), server="srv",
+            burst=frozenset({"ag1"}))
+        proof = {"raison": "burst idle-drained: stop request done"}
+        data = {"sha": sha, "hotes": {"srv": {"actif": sha}},
+                "reportes": {"ag1": proof}}
+        self.assertTrue(release_cutoff._attestation_valid(data, sha, topology))
+        # Le marqueur est la preuve : une simple indisponibilité est refusée,
+        # et un report sans raison aussi.
+        data["reportes"] = {"ag1": {"raison": "indisponible"}}
+        self.assertFalse(release_cutoff._attestation_valid(data, sha, topology))
+        data["reportes"] = {"ag1": {"raison": ""}}
+        self.assertFalse(release_cutoff._attestation_valid(data, sha, topology))
+
     def test_an_empty_sequence_is_falsy(self):
         """#7662 : un objet vide ne vaut jamais un hôte dans un `or`."""
         self.assertFalse(canon.StagingTopology())

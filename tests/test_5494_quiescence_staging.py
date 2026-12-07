@@ -118,6 +118,27 @@ class QuiescenceTest(unittest.TestCase):
         self.assertIn("poste sans cible ssh", res.stderr)
         self.assertEqual(self.alertes(), [])
 
+    def test_a_settled_burst_stop_is_not_verified(self):
+        """#9984 : la VM burst dont l'adaptateur a soldé l'arrêt n'est pas
+        contactée ; une autre VM injoignable reste un refus."""
+        python = self.bin / "python-arret"
+        python.write_text(
+            '#!/usr/bin/env bash\n'
+            'case "$*" in\n'
+            '  *"staging-off ameesh-agents-1"*|*"staging-off ameesh-agents-2"*)\n'
+            '    echo "burst idle-drained: stop request done"; exit 0 ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n')
+        python.chmod(0o755)
+        (self.faux / "root@10.77.0.4.rc").write_text("255\n")
+        res = self.sonde(QUIESCENCE_PYTHON=str(python))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # ameesh-agents-1 (précédent) et ameesh-agents-2 (cible) sont sautés.
+        self.assertEqual([cible for cible, _ in self.appels()],
+                         ["root@10.77.0.5", "root@10.77.0.1"])
+        self.assertIn("arret solde (burst idle-drained), non verifie", res.stderr)
+        self.assertEqual(self.alertes(), [])
+
     def test_chaque_fait_bloque_et_alerte_le_pilote_et_le_bureau(self):
         cas = [
             ("root@10.77.0.3", "etranger\t1001\t4242\tbash staging.sh"),
