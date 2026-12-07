@@ -50,6 +50,7 @@ import types
 import uuid
 
 from . import canon as canon_mod
+from . import client_privacy
 from . import config
 from . import land
 from . import mail
@@ -1497,7 +1498,11 @@ def generate_notes(*, project: "ProjectRelease", repo: str, since: str, target: 
                    packets: list[Packet], direct: list[dict], migrations: list[str],
                    runs: list[str] | None = None,
                    version_bump: str = "level") -> tuple[str, list[int], list[tuple[int, str]]]:
-    """The markdown notes of a release, generated from the merged packets."""
+    """The markdown notes of a release, generated from the merged packets.
+
+    #9953: reasons and lines copied from the registry go through the client
+    privacy guard of `target` (a reason citing a client is masked)."""
+    public = client_privacy.PublicText.at(repo, target)
     included: set[int] = set()
     excluded: list[tuple[int, str]] = []
     for packet in packets:
@@ -1566,6 +1571,8 @@ def generate_notes(*, project: "ProjectRelease", repo: str, since: str, target: 
         lines += ["**Excluded at this cut** (from the merged packet manifests)",
                   "", "| lot | reason |", "|---|---|"]
         for lot, reason in excluded[:120]:
+            if public.unreadable or public.cites(reason):
+                reason = "reason masked (client name, #9953)"
             lines.append("| #%d | %s |" % (lot, _clean(reason).replace("|", "\\|")))
         lines.append("")
     if runs:
@@ -1575,7 +1582,7 @@ def generate_notes(*, project: "ProjectRelease", repo: str, since: str, target: 
         "green target head named above.",
         "",
     ]
-    return "\n".join(lines).rstrip() + "\n", sorted(included), excluded
+    return public.lines("\n".join(lines)).rstrip() + "\n", sorted(included), excluded
 
 
 # --------------------------------------------------------------------------

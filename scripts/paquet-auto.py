@@ -8021,9 +8021,17 @@ def notify_base_red(name: str, carrier: int, tests: list[str], *,
 def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
             composition: Composition, candidates: list[Candidate],
             tests: list[TestRun] | None, inclusion_rc: int,
-            freeze_seconds: float, composition_text: str = "", head: str = "") -> str:
+            freeze_seconds: float, composition_text: str = "", head: str = "",
+            root: Path | str | None = None) -> str:
     """Le corps de la PR ; `tests=None` seulement quand aucune série n'a été
-    consignée (#7740 : la poussée vient après elles)."""
+    consignée (#7740 : la poussée vient après elles).
+
+    #9953 : titres et lignes recopiés du registre passent par la garde
+    confidentialité de l'arbre composé `root` (par défaut celui de ce
+    script) : un titre qui cite un client devient « lot #N »."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from ameesh import client_privacy
+    public = client_privacy.PublicText(str(root or Path(__file__).resolve().parents[1]))
     by_lot = {candidate.lot: candidate for candidate in candidates}
     units = ", ".join("#%d" % unit.lot for unit in composition.units) or "aucun"
     discarded = ", ".join("#%d" % item.lot for item in composition.discarded) or "aucun"
@@ -8041,7 +8049,7 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         lines.append("  - #%d : %s%s." % (item.lot, item.reason, detail))
     for unit in composition.units:
         candidate = by_lot.get(unit.lot)
-        title = _one_line(candidate.title if candidate else "")[:160]
+        title = public.title(unit.lot, _one_line(candidate.title if candidate else "")[:160])
         lines.append("- #%d `%s`%s" % (
             unit.lot, unit.source[:12], (": " + title) if title else ""))
     if tests is None:
@@ -8067,7 +8075,7 @@ def pr_body(*, name: str, target: str, base_sha: str, carrier: int,
         lines += ["## Copie de la composition", "",
                   "Copie lisible ; l’instantané ameesh de cette tête fait autorité.",
                   "", composition_text]
-    return "\n".join(lines)
+    return public.lines("\n".join(lines))
 
 
 def mail_body(*, name: str, target: str, base_sha: str, carrier: int,
@@ -8831,7 +8839,8 @@ def compose_packet(args: argparse.Namespace) -> int:
                            candidates=candidates, tests=tests,
                            inclusion_rc=inclusion_rc,
                            freeze_seconds=freeze_seconds,
-                           composition_text=manifest_text, head=head)
+                           composition_text=manifest_text, head=head,
+                           root=worktree)
 
         def freeze_changes() -> list[Discarded]:
             """#6566 : relit le gel des unités sur la base, juste avant la poussée.
