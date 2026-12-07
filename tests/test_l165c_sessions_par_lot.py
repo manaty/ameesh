@@ -2444,6 +2444,7 @@ class ReveilProgrammeCliTest(_Base):
                          "--why", "séance owner", "--actor", "tester")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("wake scheduled", proc.stdout)
+        self.assertNotIn("scheduled wake cannot be delivered", proc.stderr)
         self.assertIsNotNone(work.get(self.db, lot)["wake_ts"])
         self.assertIn("wake: séance owner", work.events(self.db, lot)[0]["note"])
         proc = self.mesh("work", "show", str(lot))
@@ -2452,6 +2453,28 @@ class ReveilProgrammeCliTest(_Base):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("cancelled", proc.stdout)
         self.assertIsNone(work.get(self.db, lot)["wake_ts"])
+
+    def test_queued_lot_warns_that_its_wake_has_no_recipient(self):
+        self.register("c1", "claude")
+        work.add(self.db, title="Pending development", assignee="c1")
+        lot = work.add(self.db, title="Check status", assignee="c1")["id"]
+        self.assertIsNone(work.get(self.db, lot)["assignee"])
+        due = "2099-01-02T03:04:05+00:00"
+        warning = "scheduled wake cannot be delivered"
+        for command in (("wake", str(lot), "--at", due),
+                        ("note", str(lot), "Check status", "--wake-at", due),
+                        ("note", str(lot), "Check status wake_at=" + due),
+                        ("show", str(lot))):
+            with self.subTest(command=command):
+                result = self.mesh("work", *command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(warning, result.stderr)
+        item = work.get(self.db, lot)
+        self.assertIsNone(item["assignee"])
+        self.assertIsNotNone(item["wake_ts"])
+        cancelled = self.mesh("work", "wake", str(lot), "--cancel")
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertNotIn(warning, cancelled.stderr)
 
     def test_work_note_porte_l_echeance(self):
         self.register("c2", "claude")
