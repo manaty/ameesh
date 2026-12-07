@@ -1,14 +1,14 @@
 {
- "_generated": "2026-12-05T15:59:50Z",
- "_source": "#9847 : vitesse relative des hôtes de CI, médiane du rapport durée de part / estimation statique sur 10 runs de paquet (47531249713, 47523062656, 47515656202, 47508827880, 47500303933, 47461757747, 47451394977, 47429367764, 47391464957, 47406242118), 2026-12-05 ; ameesh-ci-3 normalisé à 1,0 (mesuré ~1,8x plus rapide), ameesh-ci-1 et ameesh-ci-2 à 0,54 et 0,56.",
+ "_generated": "2026-12-07",
+ "_source": "#9967 : runs 47783406664 et 47794406359 ; les quatre parts psycopg de ci-3, pondérées à 1 contre 0,54–0,56, durent 42–44 min contre 18–28 min sur ci-1/ci-2. Pondération égale provisoire à confirmer par une ci-full.",
  "hosts": {
   "ameesh-ci-1": {
    "runners": 8,
-   "speed": 0.54
+   "speed": 1.0
   },
   "ameesh-ci-2": {
    "runners": 8,
-   "speed": 0.56
+   "speed": 1.0
   },
   "ameesh-ci-3": {
    "runners": 8,
