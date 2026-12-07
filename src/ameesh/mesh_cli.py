@@ -30,6 +30,7 @@
   agent-mesh work issue-ref <id> owner/repo#N | --none   correct the issue reference, journaled (#1603)
   agent-mesh work set-type <id> bug|evolution   retype a {work}, journaled (#2954)
   agent-mesh work set-priority <id> 1|2|3 --reason "…"   change an open {work}'s priority, journaled (#3370)
+  agent-mesh work set-title <id> "<title>"|- --reason "…"   correct a {work}'s title, journaled, old title kept out of views (#9954)
   agent-mesh work resolve <id> --with <other> [--done | --abort]   prepared conflict resolution (L160d)
   agent-mesh work queue add|remove <id> | show [--target T]   merge queue per target (L160e)
   agent-mesh work land <id> [--project P]   land the queue head now (L160e2)
@@ -2121,7 +2122,7 @@ def _work_actor(cfg: Config, db, args: argparse.Namespace) -> None:
             print(('warning: unknown actor: no identity bound to this session (AGENT_MAIL_NAME, ameesh mail bind); the %s journal will say "%s"; pass --actor human:<id>') % (v.noun, work.UNKNOWN_ACTOR),
                   file=sys.stderr)
         return
-    if args.work_command in (*_OWN_ACTOR, "set-app", "set-type", "set-priority",
+    if args.work_command in (*_OWN_ACTOR, "set-app", "set-type", "set-priority", "set-title",
                             "issue-ref", "backfill-app") or getattr(args, "actor", None) is None:
         return
     args.actor, warning = work.resolve_actor(cfg, db, args.actor)
@@ -3599,6 +3600,15 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 print(json.dumps(item, ensure_ascii=False, indent=2))
             else:
                 print(('%s #%d: priority %s (%s)') % (v.noun, item["id"], item.get("priority"), work.PRIORITY_LABELS.get(item.get("priority"), "?")))
+            return 0
+        if args.work_command == "set-title":
+            title = sys.stdin.read() if args.title == "-" else args.title
+            item = work.set_title(db, args.id, title, reason=args.reason,
+                                  actor=args.actor, cfg=cfg)
+            if args.json:
+                print(json.dumps(item, ensure_ascii=False, indent=2))
+            else:
+                print(('%s #%d: title %s') % (v.noun, item["id"], item.get("title")))
             return 0
         if args.work_command == "issue-ref":
             if bool(args.ref) == bool(args.none):
@@ -5490,6 +5500,18 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     pw_priority.add_argument("--actor", default="",
                              help="human, orchestrator or design agent; default: bound session")
     pw_priority.set_defaults(func=cmd_work)
+    pw_title = work_sub.add_parser(
+        "set-title", help=("correct a %s's title, with a journal entry that names no "
+                           "title (the old one is kept out of the views)") % v.noun)
+    pw_title.add_argument("id", type=int)
+    pw_title.add_argument("title", help="the new title; - reads it from standard input")
+    pw_title.add_argument("--reason", default="",
+                          help="why the title changes (required, journaled)")
+    pw_title.add_argument("--json", action="store_true")
+    pw_title.add_argument("--actor", default="",
+                          help="human, orchestrator, design agent or the assignee of an "
+                               "open lot; default: bound session")
+    pw_title.set_defaults(func=cmd_work)
     pw_iref = work_sub.add_parser(
         "issue-ref", help=("correct a %s's issue reference (owner/repo#N), with a journal entry") % v.noun)
     pw_iref.add_argument("id", type=int)

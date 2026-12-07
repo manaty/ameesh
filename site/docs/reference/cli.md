@@ -866,6 +866,8 @@ ameesh work reviewers <id> [--apply] [--if-corrector AGENT] [--json]
         # read the automatic reviewer designation of the latest freeze, or retry it outside the freeze hook (recovery)
 ameesh work set-priority <id> {1,2,3} --reason REASON [--json] [--actor A]
         # change the priority (1 high, 2 normal, 3 low), journaled
+ameesh work set-title <id> TITLE|- --reason REASON [--json] [--actor A]
+        # correct the title (- reads it from stdin), journaled without naming a title; the old one is kept out of the views
 ameesh work set-type <id> {bug,evolution} [--json] [--actor A]
         # retype the lot, journaled; a basket `improvement` can only be left
 ameesh work wake <id> [--at TIME | --in DURATION | --cancel] [--why TEXT] [--actor A]
@@ -878,7 +880,8 @@ Several of these are read-only unless the option that writes is given:
 `coherence`, `reviewers` and `wip` need `--apply`, `footprint` and
 `footprint-policy` their named option; `neighbors`, `pending-reviews` and
 `fixes-owed` only report. `set-priority`, `set-type`, `issue-ref` and
-`reviewer` are reserved to a human, an orchestrator or a design agent, and
+`reviewer` are reserved to a human, an orchestrator or a design agent
+(`set-title` also to the assignee of an open lot), and
 `fire` is the pilot's merge gesture (canon §2); every write is journaled in
 the lot.
 
