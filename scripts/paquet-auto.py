@@ -7787,6 +7787,31 @@ def remember_unit_red(repo: Path, lot: int, source: str, target: str,
             connection.close()
 
 
+def return_unit_red_to_build(repo: Path, lot: int, *, tests, source: str,
+                             target: str, base, name: str, reason: str) -> tuple[bool, str]:
+    """#9944 : le lot dont le rouge d'unité est attribué à lui seul repasse en build.
+
+    Le composeur n'arrive ici qu'après avoir écarté l'instable, le rouge de la
+    base et les unités innocentes : le retrait est déterministe. Le retour est
+    donc un geste du composeur, sans boucle d'auteur, qui écrit sa cause sur
+    le lot ; un échec n'arrête ni la mémoire du rouge ni la recomposition, il
+    est consigné et laisse au pilote le geste manuel.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+    from ameesh import config, db, packet_unit_red
+    connection = None
+    try:
+        connection = db.connect(config.load())
+        return packet_unit_red.return_to_build(
+            connection, lot, tests=tests, source=source, target=target,
+            base=base, package=name, reason=reason)
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def notify_removals(repo: Path, name: str, removals: list[Removal], *,
                     sender: str | None, log=print, sources=None, target='', base=None) -> list[str]:
     """Prévient l'auteur de chaque unité retirée (§11 bis, #3931).
@@ -7795,21 +7820,26 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
     consigné, et le courrier du pilote porte les lots retirés. Rend les
     échecs, pour la trace du tic. Une mémoire impossible à écrire arrête en
     revanche la tentative : aucun retrait réputé durable sans sa note.
+
+    #9944 : le lot retiré pour un rouge attribué à lui seul repasse en build
+    automatiquement (`--package-exclusion`, #4043), avec sa cause sur le lot ;
+    le courrier à l'assigné le dit. Un retrait de repli, sans attribution sûre
+    (#3801), ne déplace pas le lot : le rouge peut venir d'une autre unité du
+    préfixe, le pilote garde le geste. Le retour est tenté même quand la
+    mémoire existait déjà (nouvelle base, lot revalidé depuis) ; un échec est
+    consigné, jamais bloquant.
     """
     failed: list[str] = []
     for removal in removals:
+        notified = None
         if sources is not None:
             try:
-                if not remember_unit_red(repo, removal.lot, sources[removal.lot],
-                                         target, removal.tests, sender, base=base):
-                    continue
+                notified = remember_unit_red(repo, removal.lot,
+                                             sources[removal.lot], target,
+                                             removal.tests, sender, base=base)
             except (PaquetAutoError, ValueError, KeyError) as exc:
                 raise PaquetAutoError('retrait #%d non mémorisé : %s'
                                       % (removal.lot, exc)) from exc
-        author = lot_author(removal.lot, repo)
-        if not author:
-            log("auteur de #%d inconnu : courrier non envoyé" % removal.lot)
-            continue
         tests = ", ".join(removal.tests[:3]) or "tests ciblés"
         if removal.proof == "prefixes":
             why = ("les tests ciblés de ton unité ont rougi sur son préfixe "
@@ -7825,6 +7855,32 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
             why = ("les tests ciblés de ton unité ont rougi sur son préfixe "
                    "composé ; le module propre de ton unité est rouge "
                    "(retrait de repli, sans attribution #3801 sûre)")
+        moved = False
+        move_why = ''
+        if sources is not None and removal.attributed:
+            moved, move_why = return_unit_red_to_build(
+                repo, removal.lot, tests=removal.tests,
+                source=sources[removal.lot], target=target, base=base,
+                name=name, reason=why)
+            if moved:
+                log("lot #%d en build (#9944 : retour automatique)" % removal.lot)
+            else:
+                log("lot #%d non repassé en build (#9944) : %s"
+                    % (removal.lot, move_why))
+        elif sources is not None:
+            # #9944 : le repli du rouge propre (attribution incertaine) retire
+            # l'unité pour recomposer, mais ne déplace pas le lot : le rouge
+            # peut venir d'une autre unité du préfixe. Le pilote garde le geste.
+            move_why = ("retrait de repli sans attribution #3801 sûre : le rouge "
+                        "peut venir d'une autre unité du préfixe")
+            log("lot #%d laissé à son état (#9944 : attribution non établie, "
+                "pas de retour en build)" % removal.lot)
+        if notified is False:
+            continue
+        author = lot_author(removal.lot, repo)
+        if not author:
+            log("auteur de #%d inconnu : courrier non envoyé" % removal.lot)
+            continue
         body = (
             "#%d retiré du paquet %s : %s. Tests : %s. Le paquet est recomposé "
             "sans ton lot ; corrige puis regèle, il reviendra à une coupure "
@@ -7835,6 +7891,12 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
                      'pendant au plus %s depuis le premier retrait ; '
                      'une nouvelle source est réadmise immédiatement.'
                      % (sources[removal.lot], unit_red_bound_label()))
+            if moved:
+                body += (" Ton lot est en build (retour automatique, sans "
+                         "boucle d'auteur).")
+            else:
+                body += (" Le retour automatique en build n'a pas eu lieu (%s) : "
+                         "le pilote doit déplacer ton lot." % move_why)
         try:
             send_mail(author, removal.lot, body, sender)
         except PaquetAutoError as exc:
