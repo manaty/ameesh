@@ -255,6 +255,84 @@ class InspectionTest(unittest.TestCase):
             queue.ci_transition_current.return_value['host'] = 'ci-2'
             self.assertFalse(vm_adapter.ci_return_pending(None, 'ci-1'))
 
+
+class MissingReservationEvidenceTest(unittest.TestCase):
+    """#9989: an unreadable reservation read must not keep a closed CI host
+    drained between two transitions.
+
+    With no transition slot held, no halt can be in flight: the durable stop
+    intent is settled as a return. A held slot (a halt may still be in flight),
+    an open host (a stop must not start on doubt) and a manual drain (an
+    operator's intent) keep the strict gate.
+    """
+
+    def setUp(self):
+        from ameesh import vm_adapter
+        self.vm = vm_adapter
+        self.queue = mock.Mock()
+        self.control = {
+            'host': 'ci-1', 'mode': 'draining', 'claims_open': False,
+            'automatic': True,
+            'generation': 2, 'release_epoch': 3, 'return_requested_ts': None,
+            'hook_state': 'draining'}
+        self.queue.control.return_value = self.control
+        self.queue.ci_transition_current.return_value = {
+            'host': None, 'return_requested': False}
+        self.queue.pending.return_value = [dict(
+            state='idle-drained', result=vm_adapter.STOP_PREPARED,
+            generation=2, release_epoch=3)]
+        self.policy = {'targets': {'ci-1': {
+            'kind': 'ci', 'ci_transition': {'repo': 'example/project'}}}}
+
+    def tick(self, result='return requested'):
+        with mock.patch.object(self.vm, 'Queue', return_value=self.queue), \
+             mock.patch.object(self.vm, 'ci_transition_settings',
+                               return_value={'reservation_ttl_s': 900}), \
+             mock.patch.object(self.vm.host_release, 'ci_reservation_observe',
+                               side_effect=RuntimeError('github unavailable')), \
+             mock.patch.object(self.vm, 'tick_host',
+                               return_value=result) as tick:
+            observed = self.vm.tick_target(None, None, self.policy, 'ci-1', None,
+                                           ci_read=object())
+        return observed, tick
+
+    def test_closed_host_between_transitions_requests_the_return(self):
+        observed, tick = self.tick()
+        self.assertEqual(observed, 'return requested')
+        tick.assert_called_once()
+        self.queue.return_intent.assert_called_once_with(
+            'ci-1', reason='CI reservation evidence unavailable')
+
+    def test_held_transition_slot_keeps_the_strict_gate(self):
+        self.queue.ci_transition_current.return_value = {
+            'host': 'ci-1', 'return_requested': False}
+        observed, tick = self.tick()
+        self.assertEqual(observed, 'CI reservation evidence unavailable')
+        tick.assert_not_called()
+        self.queue.return_intent.assert_not_called()
+
+    def test_open_host_does_not_start_a_stop_on_doubt(self):
+        self.control.update(mode='available', claims_open=True)
+        observed, tick = self.tick()
+        self.assertEqual(observed, 'CI reservation evidence unavailable')
+        tick.assert_not_called()
+        self.queue.return_intent.assert_not_called()
+
+    def test_a_manual_drain_keeps_its_operator_intent(self):
+        self.control.update(automatic=False)
+        observed, tick = self.tick()
+        self.assertEqual(observed, 'CI reservation evidence unavailable')
+        tick.assert_not_called()
+        self.queue.return_intent.assert_not_called()
+
+    def test_an_already_requested_return_is_not_reissued(self):
+        self.control.update(return_requested_ts=123)
+        observed, tick = self.tick()
+        self.assertEqual(observed, 'return requested')
+        tick.assert_called_once()
+        self.queue.return_intent.assert_not_called()
+
+
 class CandidateEvidenceTest(unittest.TestCase):
     def test_idle_runner_needs_no_obligation_candidates(self):
         from ameesh.ci_transition_guard import halt_candidates

@@ -1146,6 +1146,23 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
     return result
 
 
+def ci_draining_without_evidence(host, control, slot):
+    """#9989: a closed CI host outside an active transition must return when
+    the reservation read is unavailable.
+
+    The GitHub reservation evidence gates a new stop. It must not keep a host
+    drained: with no transition slot held, no halt can be in flight, so the
+    durable stop intent is settled as a return. An open host stays open (a stop
+    never starts on doubt), a manual drain keeps its operator intent, and a
+    held slot keeps the strict gate (a halt may still be in flight and is
+    reconciled, not overridden).
+    """
+    return (bool(control) and control.get('automatic')
+            and not control['claims_open']
+            and control['mode'] in ('draining', 'returning')
+            and slot.get('host') != host)
+
+
 def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
                 evidence=None, ci_read=None):
     """#8422: dispatch one enrolled target to its own controller.
@@ -1177,7 +1194,10 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
                 db, cfg, host, ci_read, now=queue.now(), ttl_s=settings['reservation_ttl_s'])
         except Exception:
             if not control or control.get('return_requested_ts') is None:
-                return 'CI reservation evidence unavailable'
+                if not ci_draining_without_evidence(host, control, slot):
+                    return 'CI reservation evidence unavailable'
+                queue.return_intent(host, reason='CI reservation evidence unavailable')
+                control = queue.control(host)
             observation = {'waiting': None}
         if observation['waiting']:
             if control and control['mode'] in ('draining', 'returning'):
@@ -1626,6 +1646,14 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                     fp = evidence(cfg, tx, host, control, now=now,
                                   quiet_s=quiet_s, on_ts=observed['on_ts'])
             except Refused as exc:
+                if (result == STOP_PREPARED and target.get('kind') == 'ci'
+                        and target.get('ci_transition')):
+                    # #9989: no halt was authorized. A rest proof lost before
+                    # the halt revokes the intent instead of keeping the VM
+                    # drained; the next idle window opens a fresh drain.
+                    q.finish(request, 'obsolete', 'CI rest lost before halt')
+                    q.return_intent(host, reason='CI rest lost before halt')
+                    return 'CI rest lost; return requested'
                 # #8126: each canon refusal keeps its own durable marker, so
                 # the alert names the right cause; any other refusal still
                 # escapes this tick.
