@@ -69,7 +69,9 @@ class SloNoActionTest(unittest.TestCase):
                       {"vehicle_exit_ts": 1},
                       {"level": 2},
                       {"urgent": True},
-                      {"critical": True}):
+                      # #9892 : un P1 de niveau 2 garde le réveil ; son
+                      # niveau 1 en attente de véhicule est couvert à part.
+                      {"critical": True, "urgent": True, "level": 2}):
             with self.subTest(delta=delta):
                 self.assertEqual(
                     alert_briefs.quiet_modes(self._alert(**delta), ["pilot"], self.BY_NAME),

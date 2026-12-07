@@ -1311,12 +1311,23 @@ def slo_vehicle_wait(alert: dict, name: str | None = None) -> bool:
     du canon portée par le bureau, lot lui-même véhicule du paquet (`self`),
     CI de paquet rouge (une unité est à corriger) et sortie du véhicule
     (`vehicle_exit_ts`, à remettre en build ou au paquet suivant). Les
-    niveaux 2/3, un P1 et une urgence réveillent aussi : la relance du palier
+    niveaux 2/3 et une urgence réveillent aussi : la relance du palier
     supérieur est un geste.
+
+    #9892 (décision owner #245453 a) : un P1 (`critical`) au niveau 1 suit la
+    même règle — dans la file du paquet sans CI rouge, le pilote n'a aucun
+    geste de plus (une CI de paquet à la fois, §11 bis) ; le 05/12, 6
+    réveils urgents « late by 0 min » sans geste. La PR de paquet rouge ou
+    immobile (`packet_pr_stale`) garde le réveil, P1 ou non ; toutes les
+    autres étapes P1 restent immédiates et urgentes.
     """
-    if not (slo_ordinary_l1(alert)
+    if not (alert.get("type") == "slo_breach"
+            and int(alert.get("level") or 0) == 1
+            and (slo_ordinary_l1(alert) or alert.get("critical"))
             and alert.get("lot_state") == "validated"
             and alert.get("step") == "verdict_merge"):
+        return False
+    if alert.get("packet_pr_stale"):
         return False
     waiting = alert.get("waiting") or {}
     # `merge-approval`/`merge-outcome` attendent un tiers nommé (approbateur,
@@ -1358,7 +1369,8 @@ def quiet_modes(alert: dict, names, by_name: dict) -> dict:
     alerte SLO copiée à plusieurs coordinateurs n'en réveille qu'un, stable
     d'une passe à l'autre (`_one_orchestrator`) ; les autres la lisent en copie
     à leur tour suivant, et le palier suivant reprend si rien ne bouge. Un P1
-    (`urgent`) réveille tout le monde, comme avant.
+    (`urgent`) réveille tout le monde, comme avant, sauf en attente de
+    véhicule sans CI rouge au niveau 1 (#9892, `slo_vehicle_wait`).
 
     #7009 : une pause critique ne réveille pas un destinataire lui-même en
     pause budget sur le même compte (11/11 03:32-04:23Z : auditeur,
@@ -1383,6 +1395,14 @@ def quiet_modes(alert: dict, names, by_name: dict) -> dict:
                        "reason": "budget pause on the same account: no action due"}
                 for name in names
                 if account and _budget_paused_on(by_name.get(name), account)}
+    vehicles = {name for name in names
+                if name not in escalated and slo_vehicle_wait(alert, name)}
+    if vehicles and alert.get("critical"):
+        # #9892 (décision #245453 a) : un P1 en attente de véhicule part en
+        # `info`, sans l'urgence que `notify` porte depuis l'alerte.
+        return {name: {"payload": {"info": True, "urgent": False},
+                       "reason": "P1 validated lot waiting for its merge vehicle, "
+                                 "no red CI: no action due"} for name in vehicles}
     if alert.get("urgent"):
         return {}
     if kind in CAPACITY_WAKE_TYPES and not alert.get("critical") and len(names) > 1:
@@ -1415,8 +1435,6 @@ def quiet_modes(alert: dict, names, by_name: dict) -> dict:
         return {name: {"payload": {"info": True},
                        "reason": "status report: no action due"}
                 for name in names if name not in escalated}
-    vehicles = {name for name in names
-                if name not in escalated and slo_vehicle_wait(alert, name)}
     if vehicles:
         return {name: {"payload": {"info": True},
                        "reason": "validated lot waiting for its merge vehicle: "
