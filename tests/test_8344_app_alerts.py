@@ -162,6 +162,26 @@ class _PgCase(PgTestCase):
 
 
 class RaiseResolveTest(_PgCase):
+    def test_update_revision_and_recipient(self):
+        first = self.raise_()
+        updated = self.raise_(text="six tickets", update=True)
+        self.assertEqual(updated["state"], "updated")
+        self.assertEqual(updated["revision"], 2)
+        from ameesh import alert_ack
+        initial = dict(app_alerts.alerts(self.db)[0], app_revision=1)
+        self.assertNotEqual(alert_ack.key_of(initial),
+                            alert_ack.key_of(app_alerts.alerts(self.db)[0]))
+        self.assertEqual((updated["episode"], updated["raised_ts"]),
+                         (first["episode"], first["raised_ts"]))
+        self.assertEqual(app_alerts.listing(self.db)[0]["text"], "six tickets")
+        self.assertEqual(self.raise_(text="six tickets", update=True)["state"], "open")
+        with self.assertRaises(app_alerts.AppAlertRefused):
+            self.raise_(text="changed", to="human:bob", update=True)
+        self.resolve()
+        reopened = self.raise_(text="new episode", update=True)
+        self.assertEqual((reopened["state"], reopened["revision"], reopened["episode"]),
+                         ("raised", 1, first["episode"] + 1))
+
     def test_une_levee_repetee_ne_change_rien(self):
         first = self.raise_()
         self.assertEqual(first["state"], "raised")
@@ -231,6 +251,25 @@ class RaiseResolveTest(_PgCase):
 
 
 class DeliveryTest(_PgCase):
+    def test_update_redelivered_once_without_resolution(self):
+        self.raise_()
+        self.pass_()
+        self.raise_(text="six tickets", update=True)
+        self.now += 60
+        self.pass_()
+        self.assertEqual(len(self.sender.sent), 2)
+        self.assertIn("update", self.sender.sent[-1][1].body)
+        self.assertTrue(all("resolved" not in title for _, title in self.sent()))
+        self.pass_(self.make_notifier(state=self.notifier.state))
+        self.assertEqual(len(self.sender.sent), 2)
+        self.raise_(text="six tickets", urgent=True, update=True)
+        self.now += 60
+        self.pass_()
+        self.assertEqual(len(self.sender.sent), 3)
+        self.assertTrue(self.sender.sent[-1][1].urgent)
+        self.pass_()
+        self.assertEqual(len(self.sender.sent), 3)
+
     def test_poussee_une_fois_resolue_une_fois(self):
         self.raise_()
         self.pass_()
