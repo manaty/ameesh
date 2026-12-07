@@ -119,7 +119,7 @@ def direct_usage(state_dir: str, hour: int) -> dict:
 
 def host_usage(state_dir: str, hour: int, *, host: str = "") -> dict:
     """Le relevé de l'hôte pour l'heure `hour` (epoch // 3600)."""
-    from .modules.dev import plan_github
+    from . import plan_github
     consumers = {}
     if str(state_dir or "").strip():
         try:
