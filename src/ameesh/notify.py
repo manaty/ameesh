@@ -5016,7 +5016,10 @@ class Notifier:
                      bool(alert.get("waits_reset")), alert.get("resume_kind"), passed,
                      bool(alert.get("covered_by_decision"))],
                     sort_keys=True, ensure_ascii=False)
-            quiet = alert_briefs.quiet_modes(alert, briefs, by_name)
+            quiet = alert_briefs.quiet_modes(
+                alert, briefs, by_name,
+                avatar_names=(avatar,) if avatar else (),
+                desk_names=route_names)
             for name, text in sorted(briefs.items()):
                 if not self._delivery_open():
                     break
