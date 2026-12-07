@@ -10,7 +10,15 @@ so it can bypass what the API verifies (branch protection, required checks).
 
     ameesh work merge-pr <pr> --head <frozen sha> --lot N [--repo owner/repo]
                           [--target branch] [--fetch-url URL] [--push-url URL]
-                          [--dry-run] [--json]
+                          [--via-api] [--dry-run] [--json]
+
+Two writes, one set of guards. By default the merge is a local `merge --no-ff`
+compare-and-swap **pushed over SSH** (outside the token). `--via-api` merges
+the same frozen head **through the API** (`gh pr merge --match-head-commit`,
+the project's `merge_method`): it pushes nothing and needs a token carrying
+the `workflow` scope — the path that exists on a host without an SSH key for
+the repository (#9972). Both modes replay the guards below; only the write and
+its read-back differ.
 
 The gesture, and its guards (all checked BEFORE any write):
 
@@ -54,8 +62,9 @@ The gesture, and its guards (all checked BEFORE any write):
    status does not satisfy it; an unreadable protection without a
    declaration refuses, and a declared empty list covers only the proven
    GitHub-plan 403 (no protection can exist on that repository), never a
-   rights refusal. This path writes outside the API, so it never
-   bypasses the protection it cannot see; when the base is not the
+   rights refusal. The push path writes outside the API, so it never
+   bypasses the protection it cannot see; the `--via-api` path goes through
+   the API and is bound by that same protection; when the base is not the
    repository's default target, it must not already be merged into that
    default (#2603: a stacked PR would land on a dead branch) — the guard
    refuses before any write and gives the `gh pr edit --base` to run;
@@ -67,24 +76,30 @@ The gesture, and its guards (all checked BEFORE any write):
 7. **the target has not moved**: the target's fresh head is an ancestor of
    the freeze (`merge-base --is-ancestor`); otherwise nothing is written and
    the target must be merged back into the branch, CI and review redone;
-8. **the merge commit tree is identical to the freeze tree**: the local
-   `merge --no-ff` must produce exactly the reviewed tree; two parents
-   (target head, freeze), a message naming the PR and the guards;
+8. **the merge tree is identical to the freeze tree**: the local
+   `merge --no-ff` must produce exactly the reviewed tree (two parents,
+   target head and freeze, for the push path; the same tree proof serves
+   `--via-api` before the API call);
 9. **fresh guard just before the write**: the PR is read a second time
    (state, head, base, mergeability, checks), the queue admission is replayed
    on that view, and `refs/pull/<pr>/head` as well as the target head are
    read again on the remote. Any mutation since the merge commit was built
    stops the gesture without writing. The window between this last read and
-   the push cannot be closed by git alone: the compare-and-swap below closes
-   the race on the target, not a PR closure or a check turning red in that
-   instant — the final read-back notes it and never declares the lot on a
-   non-`MERGED` PR;
-10. **the push is a compare-and-swap**: `--force-with-lease=<ref>:<head>` on
-    a remote **outside the token** (SSH); if the target moved between the
-    read and the push, git refuses — never `--force`;
-11. **read-back**: the PR is read until `MERGED`, its merge commit must be
-    the one pushed, the target head read back must be that commit; the lot is
-    declared merged only after that read-back.
+   the write cannot be closed by git alone: the compare-and-swap (push), or
+   `--match-head-commit` (API), closes the race on the head, not a PR closure
+   or a check turning red in that instant — the final read-back notes it and
+   never declares the lot on a non-`MERGED` PR;
+10. **the write**: default, a compare-and-swap push
+    `--force-with-lease=<ref>:<head>` on a remote **outside the token**
+    (SSH); if the target moved between the read and the push, git refuses —
+    never `--force`. `--via-api`: `gh pr merge --<merge_method>
+    --match-head-commit <head>`, nothing pushed, GitHub refusing a moved
+    head;
+11. **read-back**: the PR is read until `MERGED`; default, its merge commit
+    must be the one pushed and the target head that commit; `--via-api`, the
+    merge commit is GitHub's, the target head must be that commit and its
+    tree must be the frozen tree. The lot is declared merged only after that
+    read-back.
 
 An **already `MERGED`** PR is bound by the same link (#1003 N1, P2 blocker):
 its content evidence (`refs/pull/<pr>/head`, ancestor of the target) is not
@@ -94,15 +109,17 @@ another branch/target, refuses without declaring anything. `--dry-run` never
 declares, `already` included.
 
 The read remote can stay the token one (reading a workflow does not need the
-scope); only the push must be outside the token. `--dry-run` runs every guard
-(the fresh one included) and builds the merge commit without pushing or
-declaring: it is the verification a review can require from a merge gesture.
+scope). `--dry-run` runs every guard (the fresh one included) and builds the
+merge commit without pushing, merging or declaring: it is the verification a
+review can require from a merge gesture, in both modes.
 
-Without a remote outside the token (no SSH key on the host), the command
-stops before any write and names the owner's decision: `gh auth refresh -s
-workflow`, a fine-grained PAT with `Workflows: write` given to the API, a
-GitHub App, or an SSH deploy key. See docs/EXPLOITATION.md, section "Merge
-outside the gh API of a PR touching .github/workflows/**".
+Without a remote outside the token (no SSH key on the host), `--via-api`
+merges through the API when the host's `gh` token carries the `workflow`
+scope — the case of `ameesh-agents-1` (#9972). Without that scope either, the
+command stops before any write and names the owner's decision: `gh auth
+refresh -s workflow`, a fine-grained PAT with `Workflows: write` given to the
+API, a GitHub App, or an SSH deploy key. See docs/EXPLOITATION.md, section
+"Merging a PR touching `.github/workflows/**`".
 """
 from __future__ import annotations
 
@@ -520,14 +537,18 @@ def _slug_identity(slug: str):
     return None
 
 
-def _bind_repo_identity(repo: str, slug: str, fetch_url: str, push_url: str) -> tuple:
+def _bind_repo_identity(repo: str, slug: str, fetch_url: str,
+                        push_url: str | None = None) -> tuple:
     """One repository identity for the PR, the lot, the admission, the read
     and the push (#1003 B/P1).
 
-    The checkout (`repo`), `--fetch-url` and `--push-url` must designate the
-    SAME repository: `owner/repo` key for GitHub, real path for a local
-    transport. The PR's `slug` must designate that same identity, in the same
-    form: from a clone of A, `--repo B` with A's remotes is refused as a
+    The checkout (`repo`), `--fetch-url` and, when the gesture pushes,
+    `--push-url` must designate the SAME repository: `owner/repo` key for
+    GitHub, real path for a local transport. `--via-api` pushes nothing, so it
+    has no push identity to bind (`push_url=None`): the read remote and the
+    slug are still verified against the checkout. The PR's `slug` must
+    designate that same identity, in the same form: from a clone of A,
+    `--repo B` with A's remotes is refused as a
     divergence, even when A and B share the same commits; a local transport
     with a GitHub key is not verifiable and refuses too. Without a readable
     `origin`, nothing is verifiable: the gesture refuses before any PR read,
@@ -539,7 +560,10 @@ def _bind_repo_identity(repo: str, slug: str, fetch_url: str, push_url: str) -> 
             "cannot verify the repository of this checkout (%s): its origin is missing or "
             "unreadable — run the gesture from the checkout of the repository it merges; "
             "nothing written" % (_redact(origin_url) or "no origin"))
-    for what, url in (("--fetch-url", fetch_url), ("--push-url", push_url)):
+    remotes = [("--fetch-url", fetch_url)]
+    if push_url is not None:
+        remotes.append(("--push-url", push_url))
+    for what, url in remotes:
         ident = _remote_identity(url)
         if ident is None:
             raise MergePrError("cannot verify the identity of %s (%s): nothing written"
@@ -547,7 +571,7 @@ def _bind_repo_identity(repo: str, slug: str, fetch_url: str, push_url: str) -> 
         if ident != origin:
             raise MergePrError(
                 "%s (%s) and this checkout's origin (%s) are not the same repository: the "
-                "lot, its admission, the PR read and the push must be one repository; "
+                "lot, its admission, the PR read and the write must be one repository; "
                 "nothing written" % (what, _redact(url), _redact(origin_url)))
     slug_ident = _slug_identity(slug)
     if slug_ident is None:
@@ -578,18 +602,24 @@ def pr_view(slug: str, pr: int, gh=land._gh) -> dict:
 
 
 def message(pr: int, head: str, target: str, tip: str, tree: str, *,
-            title: str = "", head_ref: str = "", lot: int | None = None) -> str:
-    """The merge commit message: the PR, the guards, the lot."""
-    subject = "Merge PR #%d%s into %s (merge outside gh, #1003/REL-11)" % (
-        pr, " from %s" % head_ref if head_ref else "", target)
+            title: str = "", head_ref: str = "", lot: int | None = None,
+            via_api: bool = False) -> str:
+    """The merge commit message: the PR, the guards, the lot. On the API path
+    the local commit is only the tree proof — GitHub writes the landed commit —
+    so the message says so."""
+    subject = "Merge PR #%d%s into %s (%s, #1003/REL-11)" % (
+        pr, " from %s" % head_ref if head_ref else "", target,
+        "via gh API" if via_api else "merge outside gh")
     lines = [subject, ""]
     if title:
         lines += ["%s (head %s)." % (title, head[:12]), ""]
+    write = ("the local commit is only the tree proof, the landed commit is GitHub's "
+             "(--match-head-commit)." if via_api else
+             "push --force-with-lease (compare-and-swap).")
     lines += [
         "Local merge commit: frozen head == the PR head (%s), %s %s is an ancestor of the "
         "freeze," % (head[:12], target, tip[:12]),
-        "merge commit tree == the freeze tree (%s), push --force-with-lease "
-        "(compare-and-swap)." % tree,
+        "merge commit tree == the freeze tree (%s), %s" % (tree, write),
         "The gh API refuses to merge a PR touching %s** without the workflow scope."
         % WORKFLOW_PREFIX,
     ]
@@ -722,17 +752,22 @@ def _already(slug: str, pr: int, head: str, view: dict, *, target: str,
 def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None, cfg=None,
                  project=None, target: str | None = None,
                  fetch_url: str | None = None, push_url: str | None = None,
+                 via_api: bool = False,
                  gh=land._gh, dry_run: bool = False, exception: str = "", reason: str = "",
                  actor: str = "",
                  attempts: int | None = None, poll_s: float | None = None,
                  sleep=time.sleep, work_dir: str | None = None) -> dict:
-    """Merge PR `pr` (head `head`, lot `lot`) onto `target` by a local commit
-    and a compare-and-swap push outside the token, with the module's guards —
-    including the queue admission (`merge_queue.readiness`), replayed before
-    any write and a second time just before the push. Nothing is written
-    before the fresh guard; `dry_run` stops before the push. Returns the
-    report (`state`: merged | already | already-unverified | dry-run |
-    pushed-unverified).
+    """Merge PR `pr` (head `head`, lot `lot`) onto `target` with the module's
+    guards — including the queue admission (`merge_queue.readiness`), replayed
+    before any write and a second time just before the write.
+
+    Default: a local merge commit and a compare-and-swap push outside the
+    token. `via_api` (#9972): the same guards, then `gh pr merge
+    --match-head-commit` through the API — nothing pushed, and the token must
+    carry the `workflow` scope. Nothing is written before the fresh guard;
+    `dry_run` stops before the write. Returns the report (`state`: merged |
+    already | already-unverified | dry-run | pushed-unverified |
+    merged-unverified).
 
     #2333 (canon §11 bis): a lot branch (`lot/**`, `agent/**`, `review/**`)
     is not merged directly on the integration target; only an `integration/**`
@@ -759,18 +794,26 @@ def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None,
     if slug_ident[0] == "github":
         slug = slug_ident[1]
     fetch_url = (fetch_url or "").strip() or ("https://github.com/%s.git" % slug)
-    push_url = check_push_url(push_url or ("git@github.com:%s.git" % slug))
+    if via_api:
+        # #9972: the API path pushes nothing; a push remote here would be a
+        # gesture the operator did not choose (and an identity to bind).
+        if (push_url or "").strip():
+            raise MergePrError("the API merge pushes nothing: drop --push-url with --via-api")
+        push_url = None
+    else:
+        push_url = check_push_url(push_url or ("git@github.com:%s.git" % slug))
     # L165 (EP4) : la fusion hors API est un geste du pilote hors base. Le bail
     # élu est vérifié avant la première lecture GitHub ; il est renouvelé juste
-    # avant le push avec la marge de l'appel. Un `--dry-run` n'agit pas et n'a
-    # rien à fencer.
+    # avant l'écriture avec la marge de l'appel. Un `--dry-run` n'agit pas et
+    # n'a rien à fencer.
     fence = None
     if not dry_run:
         from ... import pilot_gesture
         fence = pilot_gesture.gate(cfg, db, "merge",
                                    "merge-pr #%d (lot #%d)" % (pr, lot))
     # #1003 B/P1: one repository identity, verified before the first read; a
-    # divergence writes nothing and admits nothing.
+    # divergence writes nothing and admits nothing. The API path has no push
+    # identity to bind.
     _bind_repo_identity(repo, slug, fetch_url, push_url)
     view = pr_view(slug, pr, gh=gh)
     branch = (view.get("baseRefName") or "").strip()
@@ -906,7 +949,7 @@ def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None,
                 "the merge tree %s differs from the frozen tree %s: the merge would not be a "
                 "no-op — nothing written" % (tree[:12], frozen_tree[:12]))
         text = message(pr, head, target, tip, tree, title=(view.get("title") or ""),
-                       head_ref=(view.get("headRefName") or ""), lot=lot)
+                       head_ref=(view.get("headRefName") or ""), lot=lot, via_api=via_api)
         proc = _run(owner, "-c", "user.name=%s" % IDENTITY[0],
                     "-c", "user.email=%s" % IDENTITY[1],
                     "commit", "--quiet", "--no-verify", "-F", "-", stdin=text.encode(),
@@ -921,6 +964,7 @@ def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None,
                                % (merge_sha[:12], tip[:12], head[:12], " ".join(parents)))
         evidence = {"pr": pr, "url": view.get("url") or "", "target": target,
                     "frozen": head, "tip": tip,
+                    "mode": "api" if via_api else "direct",
                     # #3314 (#3308) : `api_base` laissait croire à une lecture
                     # d'API ; `pr_view` ne demande pas `baseRefOid` (absent de
                     # gh 2.45), et ce champ est le tip de la cible rapatrié et
@@ -978,6 +1022,104 @@ def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None,
         if dry_run:
             evidence.update(state="dry-run", pushed=False, remote_tip="",
                             reservation="not taken (dry-run)")
+            if via_api:
+                evidence["api_merge"] = "not called (dry-run)"
+            return evidence
+
+        method = "merge"
+        if project is not None:
+            method = str(getattr(project, "merge_method", "") or "merge")
+
+        if via_api:
+            # #9972: same guards, another write. `gh pr merge --match-head-commit`
+            # is checked by GitHub when it merges the head, and the API honors
+            # the branch protection the push path cannot see; nothing is
+            # pushed. A PR touching a workflow needs the token's `workflow`
+            # scope — without it the API refuses and nothing is written.
+            reservation.refresh()
+            if fence is not None:
+                from ... import pilot_gesture
+                try:
+                    fence.hold(db, margin_s=PILOT_CALL_MARGIN_S)
+                except pilot_gesture.GestureRefused as exc:
+                    raise MergePrError(str(exc)) from exc
+            error = land.pr_merge(slug, pr, head, method, gh=gh)
+            if error and not error.startswith(land.TIMED_OUT):
+                raise MergePrError(
+                    "the API refused to merge PR #%d on %s (%s): nothing was written by "
+                    "this call — the merge of a PR touching %s** needs the token's "
+                    "`workflow` scope (or an SSH push remote without --via-api)"
+                    % (pr, target, _redact(error), WORKFLOW_PREFIX))
+            ok, last, final, merged_sha = False, None, "", ""
+            attempts = ATTEMPTS if attempts is None else max(1, int(attempts))
+            poll_s = POLL_S if poll_s is None else max(0.0, float(poll_s))
+            for attempt in range(attempts):
+                last = pr_view(slug, pr, gh=gh)
+                final = (last.get("state") or "").upper()
+                merged_sha = ((last.get("mergeCommit") or {}).get("oid") or "").lower()
+                if final == "MERGED" and _same(last.get("headRefOid"), head) \
+                        and merged_sha:
+                    ok = True
+                    break
+                if attempt + 1 < attempts:
+                    sleep(poll_s)
+            remote_tip = _ls_remote(owner, fetch_url, target)
+            why = ""
+            if ok and not _same(remote_tip, merged_sha):
+                ok = False
+                why = ("PR #%d is MERGED at %s, but %s is at %s, not the merged commit: "
+                       "the target did not take this merge — check it by hand before "
+                       "declaring the lot"
+                       % (pr, merged_sha[:12], target, remote_tip[:12] or "?"))
+            if ok:
+                # The write is GitHub's merge commit, not a pushed one: its
+                # tree must still be the frozen tree. Squash and rebase land
+                # the same content, so the tree is the right proof for all
+                # three methods.
+                fetched_post = _run(
+                    owner, "fetch", "--quiet", "--no-tags", fetch_url,
+                    "+refs/heads/%s:refs/ameesh/merge-pr/post" % target,
+                    timeout=FETCH_TIMEOUT)
+                post = _out(owner, "rev-parse", "refs/ameesh/merge-pr/post") \
+                    if fetched_post.returncode == 0 else ""
+                post_tree = _out(owner, "rev-parse", "%s^{tree}" % post) if post else ""
+                if fetched_post.returncode != 0:
+                    ok = False
+                    why = ("PR #%d is MERGED at %s but %s cannot be read back (%s): "
+                           "check the merged tree by hand before declaring the lot"
+                           % (pr, merged_sha[:12], target,
+                              _redact(resolutions._err(fetched_post)[-200:])))
+                elif not _same(post, merged_sha) or post_tree != tree:
+                    ok = False
+                    why = ("PR #%d is MERGED at %s, but the merged tree %s is not the "
+                           "frozen tree %s (%s tip %s): the merge is a fact, the lot is "
+                           "not declared — check it by hand"
+                           % (pr, merged_sha[:12], (post_tree or "?")[:12],
+                              frozen_tree[:12], target, (post or "?")[:12]))
+                else:
+                    evidence["merged_tree"] = post_tree
+            # The API's merge commit is the fact; the local merge commit built
+            # for the tree proof is only evidence (it was never pushed).
+            evidence["local_merge"] = merge_sha
+            if merged_sha:
+                evidence["merge"] = merged_sha
+            evidence.update(state="merged" if ok else "merged-unverified",
+                            pushed=False, via_api=True, method=method,
+                            remote_tip=remote_tip, pr_state=final, pr_merge=merged_sha)
+            if not ok:
+                evidence["why"] = why or (
+                    "the API merge of PR #%d on %s is not proven (PR %s, merged commit %s, "
+                    "%s tip %s%s): check the PR and the branch by hand before declaring "
+                    "the lot" % (pr, target, final or "?", merged_sha[:12] or "?",
+                                 target, remote_tip[:12] or "?",
+                                 " — the call timed out" if error else ""))
+            if ok and db is not None and cfg is not None:
+                try:
+                    from ... import release_progress
+                    release_progress.refresh_matching(cfg, db, slug, target)
+                except Exception:
+                    # A completed merge cannot be undone by an observation failure.
+                    pass
             return evidence
 
         ref = "refs/heads/%s" % target
@@ -1000,9 +1142,19 @@ def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None,
             error = _redact("%s: %s" % (type(exc).__name__, exc))
         remote_tip = _ls_remote(owner, fetch_url, target)
         if error and not _same(remote_tip, merge_sha):
+            hint = ""
+            if any(token in error.lower() for token in
+                   ("permission denied", "publickey", "could not read from remote")):
+                # #9972: the hosts of the mesh have no GitHub SSH key; the API
+                # path (same guards) is the documented alternative when the
+                # gh token carries the workflow scope.
+                hint = (" — no SSH write access on this host: if `gh auth status` carries "
+                        "the `workflow` scope, re-run with --via-api (same guards, API "
+                        "merge, no push)")
             raise MergePrError("push refused or unreadable (%s); %s is at %s, not %s — nothing "
-                               "was written by this call; read it again before retrying"
-                               % (error, target, remote_tip[:12] or "?", merge_sha[:12]))
+                               "was written by this call; read it again before retrying%s"
+                               % (error, target, remote_tip[:12] or "?", merge_sha[:12],
+                                  hint))
 
         if db is not None and cfg is not None:
             try:
@@ -1050,9 +1202,9 @@ def direct_merge(slug: str, pr: int, head: str, *, lot: int, repo: str, db=None,
 
 def add_parser(work_sub, func) -> None:
     parser = work_sub.add_parser(
-        "merge-pr", help="merge a PR touching .github/workflows/** when the token lacks the "
-                         "workflow scope (REL-11/#1003): local merge with guards, "
-                         "compare-and-swap push over a non-token remote, read-back")
+        "merge-pr", help="merge a PR touching .github/workflows/** (REL-11/#1003): local "
+                         "merge pushed over a non-token remote, or `--via-api` merge through "
+                         "the API; same guards, read-back")
     parser.add_argument("pr", type=int)
     parser.add_argument("--head", required=True,
                         help="the frozen/reviewed commit, full 40-hex SHA")
@@ -1062,7 +1214,13 @@ def add_parser(work_sub, func) -> None:
     parser.add_argument("--fetch-url", default=None,
                         help="remote read for the PR and the target (default: origin)")
     parser.add_argument("--push-url", default=None,
-                        help="non-token remote pushed to (default: git@github.com:owner/repo.git)")
+                        help="non-token remote pushed to (default: git@github.com:owner/repo.git); "
+                             "refused with --via-api")
+    parser.add_argument("--via-api", action="store_true",
+                        help="#9972: merge through the API (`gh pr merge "
+                             "--match-head-commit`, the project's merge method) instead of "
+                             "pushing a local merge commit; needs a token carrying the "
+                             "`workflow` scope and pushes nothing")
     parser.add_argument("--lot", type=int, required=True,
                         help="the frozen lot that authorizes the gesture (freeze, review "
                              "verdict, admission); the merge is declared on it")
@@ -1074,7 +1232,7 @@ def add_parser(work_sub, func) -> None:
                         help="why the packet exception is taken (incident: target red; "
                              "unblock: CI stuck); written to the lot's journal")
     parser.add_argument("--dry-run", action="store_true",
-                        help="run every guard and build the merge commit; push nothing")
+                        help="run every guard and build the merge commit; push and merge nothing")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--actor", default="",
                         help="who declares the merge on the lot (default: the session's bound "
@@ -1085,9 +1243,12 @@ def add_parser(work_sub, func) -> None:
 def _human(out: dict) -> str:
     state = out.get("state")
     if state == "dry-run":
-        return ("PR #%s: guards pass, merge commit %s would be pushed on %s (tree %s == frozen "
-                "tree %s, %s workflow file(s)); nothing pushed"
-                % (out["pr"], out["merge"][:12], out["target"], out["tree"][:12],
+        write = ("would be merged by the API (`gh pr merge --%s --match-head-commit`)"
+                 % (out.get("method") or "merge")) if out.get("api_merge") else \
+                "would be pushed"
+        return ("PR #%s: guards pass, merge commit %s %s on %s (tree %s == frozen "
+                "tree %s, %s workflow file(s)); nothing written"
+                % (out["pr"], out["merge"][:12], write, out["target"], out["tree"][:12],
                    out["frozen_tree"][:12], len(out.get("workflow_files") or [])))
     if state == "already":
         return ("PR #%s is already MERGED: %s is on %s (%s)"
@@ -1095,15 +1256,20 @@ def _human(out: dict) -> str:
     if state == "already-unverified":
         return "PR #%s is already MERGED but %s" % (out["pr"], out.get("why") or "")
     if state == "merged":
-        text = ("PR #%s merged: %s on %s (tree %s == frozen tree %s, push --force-with-lease)"
+        how = ("API merge --%s --match-head-commit" % (out.get("method") or "merge")) \
+            if out.get("via_api") else "push --force-with-lease"
+        text = ("PR #%s merged: %s on %s (tree %s == frozen tree %s, %s)"
                 % (out["pr"], out["merge"][:12], out["target"], out["tree"][:12],
-                   out["frozen_tree"][:12]))
+                   out["frozen_tree"][:12], how))
         recorded = out.get("recorded")
         if recorded:
             text += "; lot #%s declared merged" % out.get("lot")
         elif out.get("record_warning"):
             text += "; WARNING lot not declared: %s" % out["record_warning"]
         return text
+    if state == "merged-unverified":
+        return ("PR #%s merged, but not verified for the lot: %s"
+                % (out["pr"], out.get("why") or ""))
     return "PR #%s: %s" % (out["pr"], out.get("why") or state)
 
 
@@ -1127,9 +1293,15 @@ def run(cfg, db, args) -> int:
                                "PR, give --repo owner/repo; nothing written" % (slug,))
         origin = plan_git._out(cwd, "remote", "get-url", "origin") or ""
         fetch_url = args.fetch_url or origin or ("https://github.com/%s.git" % slug)
-        push_url = check_push_url(args.push_url or ("git@github.com:%s.git" % slug))
+        via_api = bool(getattr(args, "via_api", False))
+        if via_api and (args.push_url or "").strip():
+            raise MergePrError("--via-api merges through the API and pushes nothing: drop "
+                               "--push-url")
+        push_url = None if via_api else check_push_url(
+            args.push_url or ("git@github.com:%s.git" % slug))
         out = direct_merge(slug, args.pr, args.head, lot=args.lot, repo=cwd, db=db, cfg=cfg,
                            target=args.target, fetch_url=fetch_url, push_url=push_url,
+                           via_api=via_api,
                            dry_run=args.dry_run, exception=args.exception or "",
                            reason=args.reason or "", actor=args.actor or "")
         # N1 (#1003): `--dry-run` never declares anything, including on an
@@ -1158,8 +1330,11 @@ def run(cfg, db, args) -> int:
                     db, args.lot, connector=work.merge_connector(),
                     evidence={"seen": "merge-pr", "sha": sha,
                               "pr": "%s#%d" % (slug, args.pr)}, actor=actor,
-                    extra="ameesh work merge-pr %d --head %s (merge outside gh, "
-                         "#1003/REL-11)" % (args.pr, out["frozen"][:12]))
+                    extra="ameesh work merge-pr %d --head %s (%s, "
+                         "#1003/REL-11)" % (
+                             args.pr, out["frozen"][:12],
+                             "merge via gh API --match-head-commit" if out.get("via_api")
+                             else "merge outside gh"))
                 if recorded["result"] not in ("merged", "already"):
                     raise MergePrError(recorded["detail"])
                 out["recorded"] = recorded
