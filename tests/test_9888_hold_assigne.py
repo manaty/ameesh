@@ -213,6 +213,25 @@ class SelfHoldDebitTest(unittest.TestCase):
         self.assertEqual(report["totals"]["flagged_holds"], 0)
 
 
+    def test_hold_renouvele_d_un_pilote_assigne_garde_l_age_de_sa_pose(self):
+        # #9933 : un pilote assigné à son lot de veille (#8026) repose son
+        # hold à chaque point ; l'âge part de la dernière pose.
+        pilote = lambda who: who == "mesh-design"  # noqa: E731
+        report = run(
+            items=[item(8026, assignee="mesh-design", app="ameesh")],
+            events=[event(8026, 1, T - 13 * H, "hold: point de 10:00Z",
+                          actor="mesh-design"),
+                    event(8026, 2, T - 6 * H, "hold: point de 17:00Z",
+                          actor="mesh-design"),
+                    event(8026, 3, T - 1 * H, "hold: point de 22:30Z",
+                          actor="mesh-design")],
+            closure_allowed=pilote)
+        self.assertEqual(report["slow_waits"], [])
+        rows = [row for row in report["holds"] if row["lot"] == 8026]
+        self.assertEqual([row["since_ts"] for row in rows], [T - 1 * H])
+        self.assertFalse(rows[0]["self_hold"])
+
+
 class HoldSeriesTest(unittest.TestCase):
     """#9888 : la série d'un hold, lue directement (le cœur du calcul)."""
 
