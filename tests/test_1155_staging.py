@@ -126,6 +126,14 @@ state=${FAKE_STATE:?}
 printf 'stub %s %s\n' "$0" "$*" >> "$state/calls.log"
 printf 'venv-python %s\n' "$*" >> "$state/calls.log"
 if [ "${1:-}" = "-" ]; then exit 0; fi   # notification
+# #9984 : arret solde d'une VM burst, sur scenario explicite seulement.
+if [ "${1:-}" = -m ] && [ "${2:-}" = ameesh.host_cli ]; then
+  if [ "${3:-}" = staging-off ] && grep -qx "burst=$4" "$state/scenario" 2>/dev/null; then
+    echo "burst idle-drained: stop request done (generation 1, release epoch 1), claims closed"
+    exit 0
+  fi
+  exit 1
+fi
 if [ "${1:-}" = -m ] && [ "${2:-}" = ameesh.staging_watch ]; then shift; fi
 if [[ "${1:-}" = */staging_watch.py || "${1:-}" = ameesh.staging_watch ]]; then
   if grep -qx suivi-off-after-start "$state/scenario" && test -s "$state/staging-snapshots.jsonl"; then exit 1; fi
@@ -1519,7 +1527,10 @@ class StagingTest(unittest.TestCase):
         ])
         self.assertFalse([line for line in self.calls()
                           if line.startswith('venv-python ')
-                          and 'staging_watch' not in line])
+                          and 'staging_watch' not in line
+                          # #9984 : la lecture d'arrêt soldé précède le
+                          # preflight, sans mutation ni notification.
+                          and 'staging-off' not in line])
 
     def test_secondary_base_non_additive_defers_the_poste_before_backup(self):
         """#5692 : une base secondaire bloquee ne fait pas echouer le staging
@@ -1951,6 +1962,31 @@ class StagingTest(unittest.TestCase):
         self.assertNotIn('--hote manaty-mesh-1=', ligne)
         self.assertIn('--hote ameesh-agents-1=', ligne)
         self.assertIn('--hote ameesh-agents-2=', ligne)
+
+    def test_burst_agent_stopped_is_reported_not_deployed(self):
+        """#9984 : un arret solde (`burst idle-drained`) reporte la VM comme le
+        poste eteint ; les autres VM restent deployees, la preuve porte le
+        marqueur et l'attestation la nomme dans `reportes`."""
+        (self.state / 'scenario').write_text('burst=ameesh-agents-2\n')
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        actions = self.actions()
+        self.assertFalse([a for a in actions if a[0] == 'ameesh-agents-2'], actions)
+        self.assertEqual([a for a in actions if a[1] == 'installer'],
+                         [('ameesh-agents-1', 'installer'),
+                          ('ameesh-agents-3', 'installer'),
+                          ('manaty-mesh-1', 'installer')])
+        trace = next(t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'absent')
+        self.assertEqual(trace['verdict'], 'reporte')
+        self.assertEqual(trace['sha'], self.sha)
+        self.assertIn('burst idle-drained', trace['detail'])
+        self.assertIn('ameesh-agents-2 : arrete (reporte)', p.stdout)
+        ligne = self.actif_args()
+        self.assertNotIn('--hote ameesh-agents-2=', ligne)
+        self.assertIn('--absent ameesh-agents-2=burst idle-drained', ligne)
+        self.assertIn('--hote ameesh-agents-1=', ligne)
+        self.assertIn('--hote ameesh-agents-3=', ligne)
 
     def test_vm_backup_failure_migrates_nothing(self):
         """Dump serveur en echec : ni migration ni installation."""

@@ -2043,6 +2043,9 @@ class StagingTopology:
     agents: tuple[str, ...] = ()
     server: str | None = None
     workstation: str | None = None
+    #: #9984 : VM d'agents de classe `burst` (fiche Host), seules dont un arrêt
+    #: soldé par l'adaptateur VM peut être reporté avec sa preuve.
+    burst: frozenset[str] = frozenset()
 
     def __bool__(self) -> bool:
         """Une séquence nue est fausse : un profil vide n'est jamais un hôte."""
@@ -2057,6 +2060,22 @@ class StagingTopology:
     def reportable(self) -> frozenset[str]:
         """Hôtes dont l'absence peut être déclarée (§14) : serveur et poste."""
         return frozenset(h for h in (self.server, self.workstation) if h)
+
+    def reports(self, host: str, detail=None) -> bool:
+        """#9984 : ce report est-il autorisé par le canon ?
+
+        Le serveur et le poste le sont toujours ; une VM d'agents `burst`
+        seulement avec la preuve d'arrêt soldé (`host_release.
+        staging_off_reason`, préfixe exact), jamais une VM `baseline` ni un
+        simple mot. Le détail doit porter la raison, comme tout report.
+        """
+        if host in self.reportable:
+            return True
+        if host not in self.burst or not isinstance(detail, dict):
+            return False
+        from .host_release import STAGING_OFF_MARKER
+        reason = str(detail.get("raison") or "").strip()
+        return reason.startswith(STAGING_OFF_MARKER)
 
     def required(self, reported: Iterable[str] = ()) -> tuple[str, ...]:
         """Hôtes que la preuve doit porter, une fois les reports retirés."""
@@ -2088,10 +2107,17 @@ def staging_topology(canons: Iterable["Canon"]) -> StagingTopology:
     agents = tuple(title for _order, title, kind in entries if kind == "agents")
     servers = [title for _order, title, kind in entries if kind == "server"]
     postes = [title for _order, title, kind in entries if kind == "workstation"]
+    # #9984 : la classe `burst` vient de la même lecture que la libération
+    # d'hôte (fiche + `capacity`), jamais d'un nom d'hôte du cœur.
+    from . import host_idle
+    classes, _costs = host_idle.capacities(
+        canons or (), [title for _order, title, _kind in entries])
+    burst = frozenset(host for host, state in classes.items() if state == "burst")
     return StagingTopology(hosts=tuple(title for _order, title, _kind in entries),
                            agents=agents,
                            server=servers[0] if servers else None,
-                           workstation=postes[0] if postes else None)
+                           workstation=postes[0] if postes else None,
+                           burst=burst)
 
 
 # ==========================================================================

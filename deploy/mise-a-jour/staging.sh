@@ -37,7 +37,9 @@
 # peut etre declare absent de la meme facon avec
 # `--absent manaty-mesh-1=raison` : les trois VM d'agents restent requises et
 # atteste ; l'attestation le nomme dans `reportes`, sans bloquer la sequence
-# (bureau #147558). Les trois VM d'agents ne sont jamais reportables.
+# (bureau #147558). Une VM d'agents de classe `burst` dont l'adaptateur VM a
+# solde l'arret est reportee de meme (#9984, `burst idle-drained`), sans
+# bloquer la sequence ; toute autre VM d'agents reste requise.
 #
 # Les outils python de la sequence (sonde de courrier, notification, et
 # actif.py en fin de sequence) tournent avec le venv du lanceur sur le poste et
@@ -239,6 +241,11 @@ HOTE_SERVEUR=manaty-mesh-1
 ORDRE=("${HOTES_AGENTS[@]}" "$HOTE_SERVEUR" pc-smichea)
 #: VM de la sequence complete ; seul le serveur sans acces root est reportable
 HOTES_VMS=("${HOTES_AGENTS[@]}" "$HOTE_SERVEUR")
+#: #9984 : prefixe exact de la preuve d'arret solde d'une VM d'agents burst.
+#: Seul `ameesh host staging-off` l'emet ; tout autre texte laisse l'hote requis.
+MARQUEUR_BURST="burst idle-drained"
+declare -A DRAINED_RAISON=()
+DRAINED_AGENTS=()
 #: sans le poste, cette sequence pourra attester les quatre VM (poste reporte)
 SANS_POSTE=${SANS_POSTE:-0}
 SERVEUR_ABSENT=0
@@ -481,6 +488,19 @@ else
   fi
 fi
 
+# VM sert aussi a poste.sh (migrations, sauvegarde) : la topologie et VM
+# doivent dire la meme chose. La topologie composee pose VM depuis SERVEUR_SSH.
+# Verifie avant toute lecture de base (#9984) : un refus ne doit rien appeler.
+ADRESSE_MESH=${CIBLE[manaty-mesh-1]#*@}
+if [ "$TOPOLOGIE_COMPOSEE" = 1 ] && [ -z "${VM:-}" ]; then
+  VM=$ADRESSE_MESH
+fi
+if [ "${VM:-}" != "$ADRESSE_MESH" ]; then
+  echo "VM (« ${VM:-absent} ») doit etre l'adresse de manaty-mesh-1 (« $ADRESSE_MESH ») dans $BASCULE_ENV" >&2
+  exit 2
+fi
+PERSONAS_VM_VAL=${PERSONAS_VM:-}
+
 # --- selection ------------------------------------------------------------
 if [ -n "$HOTES_FILTRE" ]; then
   # Selection normalisee : un nom connu compte une seule fois, quel que soit
@@ -539,6 +559,57 @@ if [ "$POSTE_ABSENT" = 0 ]; then
   case " ${HOTES[*]} " in *" pc-smichea "*) ;; *) SEQUENCE_COMPLETE=0 ;; esac
 fi
 
+# --- VM d'agents burst arretees par l'adaptateur VM (#9984) ----------------
+# Un arret solde (`ameesh host staging-off`, prefixe exact) vaut un poste
+# eteint : la VM est REPORTEE, sa mise a jour se fera a son reveil, jamais en
+# dessous. Aucune preuve (canon illisible, base injoignable, requete non
+# soldee, hote baseline) = l'hote reste requis. Le dry-run ne lit pas la base
+# et ne touche a rien.
+arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
+  local nom=$1 sortie
+  [ "$A_BLANC" = 0 ] || return 1
+  [ -x "$VENV/bin/python" ] || return 1
+  sortie=$(PYTHONPATH="$DEPOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+    timeout 20 "$VENV/bin/python" -m ameesh.host_cli staging-off "$nom" 2>/dev/null) || return 1
+  case "$sortie" in
+    "$MARQUEUR_BURST"*) printf '%s\n' "$sortie"; return 0 ;;
+  esac
+  return 1
+}
+if [ "$A_BLANC" = 0 ]; then
+  restauration=()
+  for nom in "${HOTES[@]}"; do
+    if [ "$(mode_de "$nom")" = agents ] && raison=$(arrete_burst "$nom"); then
+      DRAINED_AGENTS+=("$nom")
+      DRAINED_RAISON[$nom]=$raison
+      continue
+    fi
+    restauration+=("$nom")
+  done
+  HOTES=("${restauration[@]}")
+  [ ${#HOTES[@]} -gt 0 ] || { echo "sequence vide : toutes les VM demandees sont arretees (\`burst idle-drained\`)" >&2; exit 2; }
+  if [ ${#DRAINED_AGENTS[@]} -gt 0 ]; then
+    # Une VM burst reportee ne rend pas la sequence partielle : comme le poste
+    # absent, elle est prouvee absente et nommee dans `reportes`.
+    SEQUENCE_COMPLETE=1
+    for nom in "${HOTES_AGENTS[@]}"; do
+      case " ${HOTES[*]} " in
+        *" $nom "*) ;;
+        *) case " ${DRAINED_AGENTS[*]} " in *" $nom "*) ;; *) SEQUENCE_COMPLETE=0 ;; esac ;;
+      esac
+    done
+    if [ "$SERVEUR_ABSENT" = 0 ]; then
+      case " ${HOTES[*]} " in *" $HOTE_SERVEUR "*) ;; *) SEQUENCE_COMPLETE=0 ;; esac
+    fi
+    if [ "$POSTE_ABSENT" = 0 ]; then
+      case " ${HOTES[*]} " in *" pc-smichea "*) ;; *) SEQUENCE_COMPLETE=0 ;; esac
+    fi
+    for nom in "${DRAINED_AGENTS[@]}"; do
+      echo "  $nom : arrete ($MARQUEUR_BURST), reporte — mise a jour a son reveil" >&2
+    done
+  fi
+fi
+
 # Hote des migrations quand le poste est absent (#3848), choisi et valide avant
 # toute mutation : une VM d'agents de la sequence. #5692 : rejouable quand le
 # preflight reporte le poste (base secondaire bloquee) — la sequence continue
@@ -581,18 +652,6 @@ if [ "$(mode_de "$HOTE_LOCAL")" != poste ] && [ "$(mode_de "$HOTE_LOCAL")" != ag
     *) echo "HOTE_OUTILS (« $HOTE_OUTILS ») n'est pas dans la sequence (${HOTES[*]})" >&2; exit 2 ;;
   esac
 fi
-
-# VM sert aussi a poste.sh (migrations, sauvegarde) : la topologie et VM
-# doivent dire la meme chose. La topologie composee pose VM depuis SERVEUR_SSH.
-ADRESSE_MESH=${CIBLE[manaty-mesh-1]#*@}
-if [ "$TOPOLOGIE_COMPOSEE" = 1 ] && [ -z "${VM:-}" ]; then
-  VM=$ADRESSE_MESH
-fi
-if [ "${VM:-}" != "$ADRESSE_MESH" ]; then
-  echo "VM (« ${VM:-absent} ») doit etre l'adresse de manaty-mesh-1 (« $ADRESSE_MESH ») dans $BASCULE_ENV" >&2
-  exit 2
-fi
-PERSONAS_VM_VAL=${PERSONAS_VM:-}
 
 # --- cible ----------------------------------------------------------------
 SHA=$(git -C "$DEPOT" rev-parse --verify "${REF}^{commit}") \
@@ -1562,6 +1621,12 @@ if [ "$SERVEUR_ABSENT" = 1 ]; then
   trace "$HOTE_SERVEUR" absent reporte "$SERVEUR_RAISON"
   echo "  $HOTE_SERVEUR : absent (reporte) — $SERVEUR_RAISON"
 fi
+# #9984 : la preuve d'arret solde precede toute mutation, comme celle du poste ;
+# actif.py exige cet evenement au commit vise pour attester sans la VM.
+for nom in "${DRAINED_AGENTS[@]}"; do
+  trace "$nom" absent reporte "${DRAINED_RAISON[$nom]}"
+  echo "  $nom : arrete (reporte) — ${DRAINED_RAISON[$nom]}"
+done
 
 # --- preflight (lecture seule), sauvegarde, puis migrations ---------------
 etape "preflight : verifier chaque hote (lecture seule)"
@@ -2103,6 +2168,9 @@ else
   if [ "$SERVEUR_ABSENT" = 1 ]; then
     ARGS_ACTIF+=(--absent "$HOTE_SERVEUR=$SERVEUR_RAISON")
   fi
+  for nom in "${DRAINED_AGENTS[@]}"; do
+    ARGS_ACTIF+=(--absent "$nom=${DRAINED_RAISON[$nom]}")
+  done
   for lot in ${VERIF_LOTS[@]+"${VERIF_LOTS[@]}"}; do
     ARGS_ACTIF+=(--lot "$lot")
   done

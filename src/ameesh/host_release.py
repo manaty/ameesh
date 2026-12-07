@@ -61,6 +61,10 @@ from . import work_lifecycle as lifecycle
 
 #: the only states the owner decided the hook receives (§3.3)
 STATES = ("busy", "draining", "idle-drained")
+#: #9984: a burst host the VM adapter actually stopped is off, like the
+#: workstation; a staging proof may report it with this exact prefix. Only the
+#: predicate below emits it, and every consumer checks the prefix.
+STAGING_OFF_MARKER = "burst idle-drained"
 #: #5932: exit code of an adapter that QUEUED the transition asynchronously.
 #: It is neither an acknowledgement (exit 0) nor a failure: the worker owns
 #: the completion, claims stay closed and the scanner records a wait.
@@ -138,6 +142,47 @@ def _canon_read(cfg):
             continue
         out.append(canon)
     return out, unknown
+
+
+def staging_off_reason(cfg, db, host, *, canons=None) -> str | None:
+    """#9984: why a burst host is off for staging, or None (still required).
+
+    A burst host drained and actually stopped by the VM adapter emits no
+    reading and refuses ssh: it is a powered-off workstation, not a missing
+    agent VM. The proof is the settled stop request of the current generation
+    and release epoch (`idle-drained` `done`, #5932), read on a host the canon
+    classes `burst`, with claims closed, a `draining` lifecycle and no wake
+    requested: a `lost` host, a wake in progress or any unreadable evidence is
+    doubt and keeps the host required. The returned reason starts with the
+    exact `STAGING_OFF_MARKER` prefix, the only value consumers trust."""
+    try:
+        if canons is None:
+            canons, unknown = _canon_read(cfg)
+            if unknown:
+                return None
+        classes, _costs = host_idle.capacities(canons, [host])
+        if classes.get(host) != "burst":
+            return None
+        control = storage.of(db).host_lifecycle.get(host)
+        if not control or str(control.get("mode") or "") != "draining":
+            return None
+        if control.get("release_state") != "idle-drained":
+            return None
+        if control.get("claims_open"):
+            return None
+        # A wake already requested keeps the host required: the stop request
+        # may still read `done` while the VM starts again.
+        if control.get("return_requested_ts") is not None:
+            return None
+        generation = control.get("generation")
+        epoch = control.get("release_epoch")
+        from .storage.postgres.vm_adapter import Queue
+        if Queue(db).status(host, generation, epoch, "idle-drained") != "done":
+            return None
+        return ("%s: stop request done (generation %s, release epoch %s), "
+                "claims closed" % (STAGING_OFF_MARKER, generation, epoch))
+    except Exception:  # noqa: BLE001 - unreadable evidence is doubt, not proof
+        return None
 
 
 #: #8537 : prévalidation due — un gel vivant sans rapport sur sa tête, assez

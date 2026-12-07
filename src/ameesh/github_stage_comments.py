@@ -74,10 +74,11 @@ def _staging_proof(attestation, sha, topology):
     """#8313: the attestation covers the canon's staging sequence at `sha`.
 
     Every host of the sequence is either active at the commit or reported
-    absent; only the canon-declared reportable hosts (server, workstation) may
-    be reported, never an agent VM, and an active proof must name the commit.
-    An empty sequence proves nothing: a bare profile has no staging host.
-    This is the rule the release path applies to the same attestation (#7662).
+    absent; only the canon-declared reportable hosts (server, workstation) and
+    a burst agent VM with the settled-stop proof (#9984) may be reported, and
+    an active proof must name the commit. An empty sequence proves nothing: a
+    bare profile has no staging host. This is the rule the release path
+    applies to the same attestation (#7662).
     """
     if not topology.hosts:
         return False
@@ -85,7 +86,8 @@ def _staging_proof(attestation, sha, topology):
     reportes = attestation.get("reportes") or {}
     if not isinstance(hosts, dict) or not isinstance(reportes, dict):
         return False
-    if set(reportes) - topology.reportable:
+    if any(not topology.reports(host, detail)
+           for host, detail in reportes.items()):
         return False
     if set(hosts) != set(topology.required(reportes)):
         return False
