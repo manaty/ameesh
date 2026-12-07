@@ -163,6 +163,42 @@ class PersistenceTest(unittest.TestCase):
         self.assertIn("Le retour automatique en build n'a pas eu lieu", body)
         self.assertIn('lot en blocked', body)
 
+    def test_uncertain_fallback_never_returns_the_lot_to_build(self):
+        # #9944 (verdict bloqué sur faee8d36c) : le repli du rouge propre,
+        # construit sans attribution #3801 sûre, retire l'unité pour
+        # recomposer mais ne déplace pas le lot : le rouge peut venir d'une
+        # autre unité du préfixe.
+        removal = paquet_auto.Removal(1, tests=['tests.test_bug'],
+                                      attributed=False, proof='')
+        with mock.patch.object(paquet_auto, 'remember_unit_red', return_value=True), \
+                mock.patch.object(paquet_auto, 'return_unit_red_to_build') as move, \
+                mock.patch.object(paquet_auto, 'lot_author', return_value='author'), \
+                mock.patch.object(paquet_auto, 'send_mail') as mail:
+            paquet_auto.notify_removals(pathlib.Path('.'), 'h-28', [removal],
+                sender='pilot', sources={1:X}, target='main', base=X, log=lambda _: None)
+        move.assert_not_called()
+        body = mail.call_args.args[2]
+        self.assertNotIn("Ton lot est en build", body)
+        self.assertIn("Le retour automatique en build n'a pas eu lieu", body)
+        self.assertIn('le pilote doit déplacer ton lot', body)
+        self.assertIn('attribution #3801 sûre', body)
+
+    def test_prefix_attribution_does_return_the_lot_to_build(self):
+        # #9944 : le rouge situé sur les préfixes est bien attribué à l'unité ;
+        # son retrait déplace le lot, comme la preuve #3801.
+        removal = paquet_auto.Removal(1, tests=['tests.test_bug'],
+                                      attributed=True, proof='prefixes',
+                                      evidence=['préfixe base+u1 (premier rouge à #1)'])
+        with mock.patch.object(paquet_auto, 'remember_unit_red', return_value=True), \
+                mock.patch.object(paquet_auto, 'return_unit_red_to_build',
+                                  return_value=(True, '')) as move, \
+                mock.patch.object(paquet_auto, 'lot_author', return_value='author'), \
+                mock.patch.object(paquet_auto, 'send_mail') as mail:
+            paquet_auto.notify_removals(pathlib.Path('.'), 'h-28', [removal],
+                sender='pilot', sources={1:X}, target='main', base=X, log=lambda _: None)
+        move.assert_called_once()
+        self.assertIn("Ton lot est en build", mail.call_args.args[2])
+
 
 from .support import PgTestCase
 

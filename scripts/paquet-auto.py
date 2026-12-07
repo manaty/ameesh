@@ -7823,9 +7823,11 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
 
     #9944 : le lot retiré pour un rouge attribué à lui seul repasse en build
     automatiquement (`--package-exclusion`, #4043), avec sa cause sur le lot ;
-    le courrier à l'assigné le dit. Le retour est tenté même quand la mémoire
-    existait déjà (nouvelle base, lot revalidé depuis) ; un échec est consigné,
-    jamais bloquant.
+    le courrier à l'assigné le dit. Un retrait de repli, sans attribution sûre
+    (#3801), ne déplace pas le lot : le rouge peut venir d'une autre unité du
+    préfixe, le pilote garde le geste. Le retour est tenté même quand la
+    mémoire existait déjà (nouvelle base, lot revalidé depuis) ; un échec est
+    consigné, jamais bloquant.
     """
     failed: list[str] = []
     for removal in removals:
@@ -7855,7 +7857,7 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
                    "(retrait de repli, sans attribution #3801 sûre)")
         moved = False
         move_why = ''
-        if sources is not None:
+        if sources is not None and removal.attributed:
             moved, move_why = return_unit_red_to_build(
                 repo, removal.lot, tests=removal.tests,
                 source=sources[removal.lot], target=target, base=base,
@@ -7865,6 +7867,14 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
             else:
                 log("lot #%d non repassé en build (#9944) : %s"
                     % (removal.lot, move_why))
+        elif sources is not None:
+            # #9944 : le repli du rouge propre (attribution incertaine) retire
+            # l'unité pour recomposer, mais ne déplace pas le lot : le rouge
+            # peut venir d'une autre unité du préfixe. Le pilote garde le geste.
+            move_why = ("retrait de repli sans attribution #3801 sûre : le rouge "
+                        "peut venir d'une autre unité du préfixe")
+            log("lot #%d laissé à son état (#9944 : attribution non établie, "
+                "pas de retour en build)" % removal.lot)
         if notified is False:
             continue
         author = lot_author(removal.lot, repo)
