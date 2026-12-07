@@ -319,10 +319,10 @@ class TurnAdmissionTest(PgTestCase):
         with mock.patch('ameesh.canon.load_configured',return_value=[loaded]), \
              mock.patch('ameesh.canon_sync.state',return_value=state), \
              mock.patch.dict(os.environ,{'AMEESH_TRANCHE':'bypass'}):
-            self.assertEqual(turn_budget.local_tranche(cfg,self.db,'tpk-reviewer'),'migration')
+            self.assertEqual(turn_budget.local_tranche(cfg,self.db,'contoso-reviewer'),'migration')
         with mock.patch('ameesh.canon.load_configured',return_value=[loaded]), \
              mock.patch('ameesh.canon_sync.state',return_value=dict(state,checked_ts=1)):
-            self.refusal('profile-refused',turn_budget.local_tranche,cfg,self.db,'tpk-reviewer')
+            self.refusal('profile-refused',turn_budget.local_tranche,cfg,self.db,'contoso-reviewer')
 
     def test_runner_uses_tranche_before_launch_and_keeps_unscoped_behavior(self):
         from ameesh import accounts, registry, turn_budget

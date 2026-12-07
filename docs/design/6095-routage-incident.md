@@ -52,7 +52,7 @@ owner (UTC+8) sleeps, the French team is at work.
    authorizes nothing (same rule as `prod-go/1`). The window is at most seven
    days. The resolver sends a short reason; the number stays in the voice
    service's secrets.
-5. **Consumers** use the JSON CLI contract (IMA for production P1s, avatars to
+5. **Consumers** use the JSON CLI contract (Contoso for production P1s, avatars to
    route instead of queueing, later mesh hand-offs). A dependency-free
    consumer fixture in `examples/fixtures/responder-consumer` is exercised by
    the producer tests.
@@ -75,7 +75,7 @@ timestamp.
 ## Out of scope
 
 The canon data of `manaty/home` (Application cards, member timezones and
-eligibility), the Memoria last-interaction endpoint and the IMA consumer are
-separate lots in their own repositories, as are the TPK voice service and the
+eligibility), the Memoria last-interaction endpoint and the Contoso consumer are
+separate lots in their own repositories, as are the Contoso voice service and the
 owner-go activation. Until they land, `ameesh responder` works on a canon that
 declares cards, and the phone wake stays `disabled`.

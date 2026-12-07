@@ -177,8 +177,8 @@ Le geste de qualification est un contrôle d'identité, pas une confiance au
 
 ## Limites
 
-- La qualification TPK réelle (cluster, StorageClass, PSA, connexion des
-  sièges) est la tranche Q-TPK, hors série.
+- La qualification Contoso réelle (cluster, StorageClass, PSA, connexion des
+  sièges) est la tranche Q-Contoso, hors série.
 - Le code ne déplace aucun fichier : il vérifie et journalise. Le bureau
   déplace des pods et des PVC ; la personne se connecte elle-même.
 - Une StorageClass `ReadWriteOnce` ne permet qu'un pod consommateur à la

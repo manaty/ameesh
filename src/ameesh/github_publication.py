@@ -564,7 +564,7 @@ class Index:
         norm = " %s " % _norm_text(text)
         for repo, number, title in self.private_titles():
             key = _norm_text(title)
-            # tout titre privé, même d'un seul mot (« env_mytpk ») : le texte
+            # tout titre privé, même d'un seul mot (« env_mycontoso ») : le texte
             # qui le cite est refusé, la référence dit quoi reformuler
             if repo == target or not key:
                 continue

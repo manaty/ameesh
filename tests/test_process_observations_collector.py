@@ -23,7 +23,7 @@ NOW = dt.datetime(2026, 10, 29, 12, 0, 0, tzinfo=dt.timezone.utc)
 SHA = "a" * 40
 OTHER = "b" * 40
 REPO = "manaty/ameesh"
-C_REPO = "thepackengers/issue-manager-agent"
+C_REPO = "contoso/contoso-agent"
 
 
 def _write(path: str, payload: object) -> None:
@@ -102,7 +102,7 @@ def approval(comment_id: int = 1, *, state: str = "current",
         body_sha256=body_sha256,
         artifact=SimpleNamespace(
             repo=C_REPO, revision=revision,
-            path="knowledge/architecture/ima-ameesh-process-contract.md"),
+            path="knowledge/architecture/contoso-ameesh-process-contract.md"),
         state=state,
         superseded_by=superseded_by,
         revoked_by=revoked_by,
@@ -131,7 +131,7 @@ class Bench(unittest.TestCase):
     def source(self, **overrides) -> po.Source:
         values = dict(
             journal=self.journal_path, projection=self.projection_path,
-            authority="ima", journal_id="ima",
+            authority="contoso", journal_id="contoso",
             repos=(REPO, C_REPO), issues=(),
             staging_state_dir=self.staging, staging_app="ameesh",
             staging_hosts=("ameesh-agents-1", "ameesh-agents-2",
@@ -142,12 +142,12 @@ class Bench(unittest.TestCase):
 
     def config(self, **overrides) -> dict:
         section = {
-            "authority": "ima",
+            "authority": "contoso",
             "journal": self.journal_path,
             "projection": self.projection_path,
             "max_age_s": 300,
             "source": {
-                "journal_id": "ima",
+                "journal_id": "contoso",
                 "repos": [REPO, C_REPO],
                 "issues": [],
                 "staging": {

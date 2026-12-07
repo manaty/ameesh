@@ -629,6 +629,23 @@ jobs:
       # vert muet.
       - name: garde alias/classe (#4521)
         run: python3 scripts/garde-alias-classe.py --root . --project ameesh --policy scripts/alias-review-classes.json
+      # #9934 (décision owner du 06/12/2026) : le dépôt est public, aucun nom
+      # de client n'y entre. La liste est tenue par empreintes
+      # (tests/client_fingerprints.txt). Une PR lit ses fichiers changés
+      # depuis la base composée (la cible est gardée), ses messages de commit,
+      # son titre et son corps ; une poussée lit l'arbre entier (~1 min).
+      # Fichier d'empreintes illisible : code 2, jamais de vert muet.
+      - name: garde confidentialité clients (#9934)
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          args=(--text-env PR_TITLE --text-env PR_BODY)
+          if [ "$EVENT_NAME" = pull_request ] && git cat-file -e "${AMEESH_CI_BASE:-}^{commit}" 2>/dev/null; then
+            args+=(--changed-since "$AMEESH_CI_BASE" --commits "$AMEESH_CI_BASE..HEAD")
+          fi
+          python3 scripts/garde-confidentialite-clients.py "${args[@]}"
       - name: lancement à la main sur la tête d'une PR ouverte (#1635)
         if: github.event_name == 'workflow_dispatch'
         env:

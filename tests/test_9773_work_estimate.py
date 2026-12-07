@@ -123,11 +123,11 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(obs["delay_minutes"], 60.0)
 
     def test_no_turn_and_no_measure_keep_the_holes_visible(self):
-        row = {"id": 10, "app": "", "workstream": "tpk", "type": "evolution",
+        row = {"id": 10, "app": "", "workstream": "contoso", "type": "evolution",
                "change_size": None, "assignee": "", "created_ts": 0.0,
                "merged_ts": 600.0}
         obs = work_estimate.observation(row, None, ())
-        self.assertEqual(obs["project"], "tpk")
+        self.assertEqual(obs["project"], "contoso")
         self.assertEqual(obs["size"], "?")
         self.assertEqual(obs["profile"], "?")
         self.assertIsNone(obs["effort_minutes"])

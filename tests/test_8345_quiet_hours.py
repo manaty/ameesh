@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8345 : heures calmes par humain dans `ameesh notify`.
 
-Témoins du lot (manaty/ameesh#6585, IMA#1804) : une fenêtre locale déclarée
+Témoins du lot (manaty/ameesh#6585, Contoso#1804) : une fenêtre locale déclarée
 sur la carte Member (ou dans `notify.quiet_hours` de l'hôte) retient les
 poussées non urgentes et les rend en UNE synthèse à la sortie ; une alerte
 urgente traverse la fenêtre ; le mail à l'avatar est écrit quand même ; un

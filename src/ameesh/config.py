@@ -774,7 +774,7 @@ class Config:
     #: `ameesh.veille` ; absente = aucune veille. Aucune source propre à un
     #: client n'est codée ici : tout vient de `veille.sources`.
     veille: dict = field(default_factory=dict)
-    #: #4425 : journal d'observations IMA. Clé `observations` du fichier de
+    #: #4425 : journal d'observations Contoso. Clé `observations` du fichier de
     #: configuration : `authority` (sans défaut), `journal` et `projection`
     #: (chemins locaux), `max_age_s`, `owner_uid` éventuel, et côté bureau
     #: `source` (identité `journal_id`/`repos`/`issues`, `staging` pour les

@@ -210,7 +210,7 @@ class EpisodePublicationTest(unittest.TestCase):
 
 
 def _agent(**extra):
-    return dict(dict(name="tpk-dev", host="mac", canon="", mode="execute", status="idle",
+    return dict(dict(name="contoso-dev", host="mac", canon="", mode="execute", status="idle",
                      lease_expires_ts=NOW - 60, last_turn_ts=NOW - 600), **extra)
 
 

@@ -18,7 +18,7 @@ from .test_l119_backlog import _Base
 
 
 class ReservationSystemeTest(_Base):
-    NAME = "system:ima-backlog"
+    NAME = "system:contoso-backlog"
     HUMAN = "human:proprio"
 
     def declare(self, name=None, responsible=None):
@@ -80,11 +80,11 @@ class ReservationSystemeTest(_Base):
 
     def test_le_lot_du_systeme_porte_la_cle_durable_et_la_session(self):
         self.declare()
-        lot = self.add(unique_ref="ima-8468", external_session="ima-run-1")
+        lot = self.add(unique_ref="contoso-8468", external_session="contoso-run-1")
         self.assertEqual(lot["external_executor"], self.NAME)
-        self.assertEqual(lot["external_session"], "ima-run-1")
+        self.assertEqual(lot["external_session"], "contoso-run-1")
         # Un rejeu rend le même lot (aucune nouvelle écriture).
-        again = self.add(unique_ref="ima-8468", external_session="ima-run-1")
+        again = self.add(unique_ref="contoso-8468", external_session="contoso-run-1")
         self.assertTrue(again.get("existing"))
         self.assertEqual(again["id"], lot["id"])
         self.assertEqual(self.count_lots(), 1)
@@ -141,7 +141,7 @@ class ReservationSystemeTest(_Base):
     # -- CLI -----------------------------------------------------------------
     def test_cli_un_systeme_declare_cree_son_lot(self):
         self.declare()
-        proc = self.mesh("work", "add", "--title", "lot IMA", "--app", "agence-x",
+        proc = self.mesh("work", "add", "--title", "lot Contoso", "--app", "agence-x",
                          "--new-project", "--external-executor", self.NAME,
                          "--actor", self.NAME)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -157,10 +157,10 @@ class ReservationSystemeTest(_Base):
 
     def test_cli_l_ancienne_identite_nue_reste_refusee(self):
         self.declare()
-        self.agent("ima-backlog-1", harness="claude")
-        proc = self.mesh("work", "add", "--title", "lot IMA", "--app", "agence-x",
+        self.agent("contoso-backlog-1", harness="claude")
+        proc = self.mesh("work", "add", "--title", "lot Contoso", "--app", "agence-x",
                          "--new-project", "--external-executor", self.NAME,
-                         "--actor", "ima-backlog-1", "--estimate", "30m")
+                         "--actor", "contoso-backlog-1", "--estimate", "30m")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("ima-backlog-1 is neither a human", proc.stderr)
+        self.assertIn("contoso-backlog-1 is neither a human", proc.stderr)
         self.assertEqual(self.count_lots(), 0)

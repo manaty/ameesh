@@ -6,7 +6,7 @@ classement des colonnes d'identité de `test_4299` (#8344) ne se sont vus
 qu'en CI de paquet, après le jalon ; deux retraits et plus de deux heures
 perdues. Ce module tient les deux témoins demandés au lot :
 
-* une fixture qui ajoute « IMA » dans une docstring fait rendre rouge le
+* une fixture qui ajoute « Contoso » dans une docstring fait rendre rouge le
   script de gel, donc `Refused("checks-red")` par `ameesh.freeze_checks` ;
 * une migration `ADD COLUMN approved_by text` non classée fait de même ;
 * une migration conforme (`work_items.planned_by`) reste verte, et un diff
@@ -287,7 +287,7 @@ class FreezeTree:
 
     def client_literal(self) -> None:
         self.write("src/ameesh/bad.py",
-                   'def f():\n    """Lit le depot IMA."""\n    return 1\n')
+                   'def f():\n    """Lit le depot Contoso."""\n    return 1\n')
 
     def migration(self, text: str) -> None:
         self.write("src/ameesh/migrations/0099_test.sql", text)
@@ -306,14 +306,14 @@ class FreezeTest(unittest.TestCase):
     def run_freeze(self, sha: str, paths=None):
         return freeze_checks.run(self.tree.root, sha, gate=[], paths=paths)
 
-    def test_litteral_ima_dans_une_docstring_refuse_le_gel(self):
+    def test_litteral_contoso_dans_une_docstring_refuse_le_gel(self):
         self.tree.client_literal()
         sha = self.tree.commit()
         with self.assertRaises(freeze_checks.Refused) as caught:
             self.run_freeze(sha, ["src/ameesh/bad.py"])
         self.assertEqual(caught.exception.cause, "checks-red")
         self.assertIn("src/ameesh/bad.py:2", str(caught.exception))
-        self.assertIn("IMA", str(caught.exception))
+        self.assertIn("Contoso", str(caught.exception))
 
     def test_add_column_non_classee_refuse_le_gel(self):
         self.tree.agent_rename_stub()

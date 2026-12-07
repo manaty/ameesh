@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#4134 (E de #2846) : première admission native TPK et réconciliation des versions.
+"""#4134 (E de #2846) : première admission native Contoso et réconciliation des versions.
 
 Qualification réelle sur des artefacts hors dépôt et témoins synthétiques :
 
-* la carte TPK publiée au pin `thepackengers/home@83525af...` compile en
+* la carte Contoso publiée au pin `contoso/home@83525af...` compile en
   `process-workflow/1` avec la forme approuvée (14 étapes, 46 arêtes, 7 types,
-  `draft` initial, projection `thepackengers/3`) ;
+  `draft` initial, projection `contoso/3`) ;
 * la projection réelle de #704 (fixture capturée par le bureau) est lue par le
   registre B réel, sur PostgreSQL : sans l'approbation owner de l'artefact
   exact, le transfert est refusé `approval-missing` (témoin déterministe) ;
   avec elle, la première adoption est acceptée avec son reçu et sa preuve.
   Une tête changée, une approbation révoquée et une projection dont
-  `artifact_repos` omet `thepackengers/home` sont refusées.
+  `artifact_repos` omet `contoso/home` sont refusées.
 
 Les fixtures (carte et commentaires #704) sont capturées hors du dépôt, dans le
 coffre du bureau ; seuls les tests de qualification réelle sont sautés sans
@@ -42,7 +42,7 @@ from ameesh import process_workflow as pw
 
 #: les fixtures sont lues AVANT `tests.support`, qui retire de l'environnement
 #: toute variable AMEESH_* hors réglages du banc (L142).
-CARD_FIXTURE_ENV = "AMEESH_TPK_CARD_FIXTURE"
+CARD_FIXTURE_ENV = "AMEESH_CONTOSO_CARD_FIXTURE"
 APPROVALS_FIXTURE_ENV = "AMEESH_APPROVALS_704_FIXTURE"
 CARD_FIXTURE = os.environ.get(CARD_FIXTURE_ENV)
 APPROVALS_FIXTURE = os.environ.get(APPROVALS_FIXTURE_ENV)
@@ -55,10 +55,10 @@ from .test_process_workflow import fixture as workflow_fixture  # noqa: E402
 
 UTC = dt.timezone.utc
 
-#: pin publié de la carte TPK (thepackengers/home#253, fusion 2026-10-20)
-HOME_REPO = "thepackengers/home"
+#: pin publié de la carte Contoso (contoso/home#253, fusion 2026-10-20)
+HOME_REPO = "contoso/home"
 HOME_REV = "83525afb03d4c70e23bdb70f80d9545c518dc15a"
-HOME_PATH = "ameesh/processus/tpk-work-delivery.md"
+HOME_PATH = "ameesh/processus/contoso-work-delivery.md"
 PIN = "%s@%s:%s" % (HOME_REPO, HOME_REV, HOME_PATH)
 OTHER_REV = "b" * 40
 OTHER_PIN = "%s@%s:%s" % (HOME_REPO, OTHER_REV, HOME_PATH)
@@ -82,7 +82,7 @@ def _workflow_block(raw: bytes) -> bytes:
     return b"workflow:\n" + match.group(1).rstrip()
 
 
-class TpkCardPinTest(unittest.TestCase):
+class ContosoCardPinTest(unittest.TestCase):
     """La carte publiée, seule (aucune base, aucun réseau)."""
 
     def setUp(self) -> None:
@@ -106,7 +106,7 @@ class TpkCardPinTest(unittest.TestCase):
         self.assertEqual(len(artifact.transitions), 46)
         self.assertEqual(len(artifact.types), 7)
         self.assertIn("governance-tracking", artifact.types)
-        self.assertEqual(artifact.projection.project, "thepackengers/3")
+        self.assertEqual(artifact.projection.project, "contoso/3")
         self.assertEqual(result.encoding.stage_labels["draft"],
                          "Spécification / draft")
         self.assertEqual(result.encoding.stage_labels["stopped"], "STOP")
@@ -121,7 +121,7 @@ class TpkCardPinTest(unittest.TestCase):
                          WORKFLOW_SHA256)
 
 
-class TpkAdmissionTest(PgTestCase):
+class ContosoAdmissionTest(PgTestCase):
     """Registre B réel ; témoins synthétiques et qualification privée explicite."""
 
     def setUp(self) -> None:
@@ -141,7 +141,7 @@ class TpkAdmissionTest(PgTestCase):
             " VALUES (%s, 'idle', %s, %s, now() + interval '1 hour')",
             (ACME_ACTOR, ACME_RUNNER, ACME_EPOCH))
         # Public synthetic workflow: admission guards need an exact reference,
-        # not the private TPK card or its topology.
+        # not the private Contoso card or its topology.
         self.artifact = pw.compile_workflow(workflow_fixture(), ref=PIN, version=1)
         self.fixture_path = APPROVALS_FIXTURE
         self.tmp = tempfile.mkdtemp(prefix="t4134-", dir=os.environ.get("TMPDIR"))
@@ -181,10 +181,10 @@ class TpkAdmissionTest(PgTestCase):
         self.assertEqual(pa.write_projection(projection, path), "written")
         return path
 
-    def lot(self, app: str = "tpk") -> int:
+    def lot(self, app: str = "contoso") -> int:
         return int(self.db.query(
             "INSERT INTO work_items (title, state, app)"
-            " VALUES ('tpk admission fixture', 'intake', %s) RETURNING id",
+            " VALUES ('contoso admission fixture', 'intake', %s) RETURNING id",
             (app,))[0]["id"])
 
     def events(self, lot: int):
@@ -198,7 +198,7 @@ class TpkAdmissionTest(PgTestCase):
         return row[0]["workflow_ref"]
 
     def transfer(self, lot: int, *, path: str, pin: str = PIN, version: int = 1,
-                 spec=None, approval=CONTRACT_APPROVAL, project: str = "tpk",
+                 spec=None, approval=CONTRACT_APPROVAL, project: str = "contoso",
                  artifact_repos: bool = True):
         source = {"repo": REPO, "issue": ISSUE, "approvers": [APPROVER]}
         if artifact_repos:
@@ -238,7 +238,7 @@ class TpkAdmissionTest(PgTestCase):
     def home_comment(*, revision: str = HOME_REV,
                      created: str = "2026-10-28T02:00:00Z",
                      ident: int = 91001) -> dict:
-        body = ("Owner approval — TPK Process card admission pin\n\n"
+        body = ("Owner approval — Contoso Process card admission pin\n\n"
                 "Admitted artifact: `%s@%s:%s`\n"
                 % (HOME_REPO, revision, HOME_PATH))
         return _comment(ident, body, created=created)
@@ -294,7 +294,7 @@ class TpkAdmissionTest(PgTestCase):
         self.assertEqual(proof["approval_source"], "github")
         self.assertEqual(proof["authority"], AUTHORITY)
         self.assertEqual(proof["lot"], lot)
-        self.assertEqual(proof["project"], "tpk")
+        self.assertEqual(proof["project"], "contoso")
         self.assertEqual(proof["workflow_ref"], PIN)
         self.assertEqual(proof["workflow_version"], 1)
         self.assertEqual(proof["approval"]["comment_id"], approval.comment_id)

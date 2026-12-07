@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""In-Job witness of the TPK #2202 sandbox path (qualification only).
+"""In-Job witness of the Contoso #2202 sandbox path (qualification only).
 
 This file is *not* an admitted reviewer image and is never imported by ameesh.
 The qualification passes it to the Job with ``python -c <script> <mode>

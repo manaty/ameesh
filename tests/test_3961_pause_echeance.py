@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#3961 (issue #3014) : une pause opérateur a une échéance et se voit.
 
-Le 27/10, une maintenance du maillage TPK IMA a posé `pause --operator` sur
+Le 27/10, une maintenance du maillage Contoso a posé `pause --operator` sur
 62/65 agents ; la reprise conditionnelle n'a pas eu lieu et les agents sont
 restés gelés 70 min, sans échéance ni alerte. Ici : la pose porte une
 échéance (4 h par défaut, `--indefinite` explicite), l'exécuteur la lève à
@@ -200,9 +200,9 @@ class EcheanceTest(PgTestCase):
         self.assertIn("operator_pause_host", notify.DEFAULT_TYPES)
 
     def test_briefs_go_to_orchestrators_not_to_the_paused_agents(self):
-        alerte = {"type": "operator_pause_host", "agent": None, "host": "ima",
+        alerte = {"type": "operator_pause_host", "agent": None, "host": "contoso",
                   "agents": ["ouvrier"], "orchestrators": ["orch"],
-                  "detail": "2/3 agents of host ima under operator pause"}
+                  "detail": "2/3 agents of host contoso under operator pause"}
         listing = [{"name": "ouvrier", "team": "ameesh"},
                    {"name": "orch", "team": "ameesh"},
                    {"name": "auditeur", "team": "ameesh"}]

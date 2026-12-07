@@ -37,25 +37,25 @@ ROOT_MANIFEST = (
     "  - id: home\n    ref: main\n    bundle: .\n    entrypoint: index.md\n"
     "    workspace_path: home\n    enforcement: required\n"
     "extensions:\n  ameesh:\n    scope: %s\n    projects:\n"
-    "      thepackengers:\n        modules: [%s]\n")
+    "      contoso:\n        modules: [%s]\n")
 
 PACKAGE = ("---\ntype: WorkPackage\ntitle: jalon pt\nkind: milestone\n"
-           "responsible: human:bob\nteam: thepackengers\n---\n")
+           "responsible: human:bob\nteam: contoso\n---\n")
 
 
 def pairs(db):
     return sorted((row["project"], row["module"]) for row in ModuleStore(db).stored())
 
 
-def tpk_points():
-    return external_points(FakeEntryPoint(sample(types=("parcel",), name="tpk"),
-                                          name="tpk"))
+def contoso_points():
+    return external_points(FakeEntryPoint(sample(types=("parcel",), name="contoso"),
+                                          name="contoso"))
 
 
 class ScopedSubtreeLoadTest(_TmpMixin, unittest.TestCase):
     """`canon.load` of the subtree the root manifest scopes."""
 
-    def home(self, scope="ameesh", modules_="tpk"):
+    def home(self, scope="ameesh", modules_="contoso"):
         _bare, clone = publish(self.make_tmp(), "home")
         write(clone, "federation.yaml", ROOT_MANIFEST % (scope, modules_))
         write(clone, "org/index.md", "---\ntype: Index\ntitle: org\n---\n")
@@ -74,12 +74,12 @@ class ScopedSubtreeLoadTest(_TmpMixin, unittest.TestCase):
         self.assertEqual(scoped.scopes, {})
         # the canon's identity is unchanged (state key, card references)
         self.assertEqual((scoped.id, scoped.id_source), ("ameesh", canon.ID_FROM_DIRECTORY))
-        with tpk_points():
+        with contoso_points():
             self.assertEqual(modules.declarations(scoped.federation, scoped),
                              modules.declarations(whole.federation, whole))
             self.assertEqual([(r["project"], r["module"])
                               for r in modules.declarations(scoped.federation, scoped)],
-                             [("thepackengers", "tpk")])
+                             [("contoso", "contoso")])
         self.assertIn("federation-root-inherited", {f.code for f in scoped.load_findings})
 
     def test_the_root_manifest_is_read_at_the_loaded_commit(self):
@@ -89,12 +89,12 @@ class ScopedSubtreeLoadTest(_TmpMixin, unittest.TestCase):
         commit_all(clone, "local", push=False)
         scoped = canon.load(os.path.join(clone, "ameesh"))
         projects = scoped.federation["extensions"]["ameesh"]["projects"]
-        self.assertEqual(projects["thepackengers"]["modules"], ["tpk"])
+        self.assertEqual(projects["contoso"]["modules"], ["contoso"])
         # an explicit ref reads the manifest of that commit
         head = git(clone, "rev-parse", "HEAD")
         pinned = canon.load(os.path.join(clone, "ameesh"), ref=head)
         projects = pinned.federation["extensions"]["ameesh"]["projects"]
-        self.assertEqual(projects["thepackengers"]["modules"], ["it"])
+        self.assertEqual(projects["contoso"]["modules"], ["it"])
 
     def test_a_subtree_outside_the_scope_gets_no_manifest(self):
         clone = self.home(scope="ameesh")
@@ -102,7 +102,7 @@ class ScopedSubtreeLoadTest(_TmpMixin, unittest.TestCase):
 
     def test_a_root_manifest_without_scope_is_not_inherited(self):
         clone = self.home()
-        manifest = (ROOT_MANIFEST % ("ameesh", "tpk")).replace("    scope: ameesh\n", "")
+        manifest = (ROOT_MANIFEST % ("ameesh", "contoso")).replace("    scope: ameesh\n", "")
         write(clone, "federation.yaml", manifest)
         commit_all(clone, "no scope")
         self.assertIsNone(canon.load(os.path.join(clone, "ameesh")).federation)
@@ -126,21 +126,21 @@ class NoManifestSyncTest(test_canon._CanonDbCase):
         self.db.execute("DELETE FROM project_modules")
 
     def test_a_canon_without_manifest_deletes_no_row(self):
-        applied = canon_with(packages=("thepackengers",), federation_=federation(
-            projects={"thepackengers": {"modules": ["tpk"]}}))
-        with tpk_points():
+        applied = canon_with(packages=("contoso",), federation_=federation(
+            projects={"contoso": {"modules": ["contoso"]}}))
+        with contoso_points():
             modules.sync(self.db, applied)
-            self.assertEqual(pairs(self.db), [("thepackengers", "tpk")])
-            bare = canon_with(packages=("thepackengers",))
+            self.assertEqual(pairs(self.db), [("contoso", "contoso")])
+            bare = canon_with(packages=("contoso",))
             bare.federation = None
             modules.sync(self.db, bare)
-        self.assertEqual(pairs(self.db), [("thepackengers", "tpk")])
+        self.assertEqual(pairs(self.db), [("contoso", "contoso")])
 
     def test_a_reviewed_withdrawal_still_removes_the_rows(self):
-        applied = canon_with(packages=("thepackengers",), federation_=federation(
-            projects={"thepackengers": {"modules": ["tpk"]}}))
-        withdrawn = canon_with(packages=("thepackengers",), federation_=federation())
-        with tpk_points():
+        applied = canon_with(packages=("contoso",), federation_=federation(
+            projects={"contoso": {"modules": ["contoso"]}}))
+        withdrawn = canon_with(packages=("contoso",), federation_=federation())
+        with contoso_points():
             modules.sync(self.db, applied)
             modules.sync(self.db, withdrawn)
         self.assertEqual(pairs(self.db), [])
@@ -155,27 +155,27 @@ class ScopedSubtreeSyncTest(test_canon._CanonDbCase):
 
     def test_the_subtree_sync_keeps_the_root_writer_rows(self):
         _bare, clone = publish(self.make_tmp(), "home")
-        write(clone, "federation.yaml", ROOT_MANIFEST % ("ameesh", "tpk"))
+        write(clone, "federation.yaml", ROOT_MANIFEST % ("ameesh", "contoso"))
         write(clone, "ameesh/plan/pt.md", PACKAGE)
         commit_all(clone, "home")
-        with tpk_points():
+        with contoso_points():
             modules.sync(self.db, canon.load(clone))
-            self.assertEqual(pairs(self.db), [("thepackengers", "tpk")])
+            self.assertEqual(pairs(self.db), [("contoso", "contoso")])
             modules.sync(self.db, canon.load(os.path.join(clone, "ameesh")))
-        self.assertEqual(pairs(self.db), [("thepackengers", "tpk")])
+        self.assertEqual(pairs(self.db), [("contoso", "contoso")])
 
     def test_a_complete_subtree_writes_the_same_rows(self):
         # the scope is exactly the subtree and no other member: nothing more
         # is read by the whole canon, the subtree is a full writer
         _bare, clone = publish(self.make_tmp(), "home")
-        write(clone, "federation.yaml", ROOT_MANIFEST % ("ameesh", "tpk"))
+        write(clone, "federation.yaml", ROOT_MANIFEST % ("ameesh", "contoso"))
         write(clone, "ameesh/plan/pt.md", PACKAGE)
         commit_all(clone, "home")
         scoped = canon.load(os.path.join(clone, "ameesh"))
         self.assertIs(scoped.federation_partial, False)
-        with tpk_points():
+        with contoso_points():
             modules.sync(self.db, scoped)
-        self.assertEqual(pairs(self.db), [("thepackengers", "tpk")])
+        self.assertEqual(pairs(self.db), [("contoso", "contoso")])
 
     def partial_home(self, extra_members=""):
         _bare, clone = publish(self.make_tmp(), "home")
@@ -183,10 +183,10 @@ class ScopedSubtreeSyncTest(test_canon._CanonDbCase):
             'federation: "0.1"\nroot: home\nmembers:\n'
             "  - id: home\n    ref: main\n    bundle: .\n    entrypoint: index.md\n"
             "    workspace_path: home\n    enforcement: required\n%s"
-            "extensions:\n  ameesh:\n    scope: [ameesh, autre]\n    modules: [tpk]\n"
+            "extensions:\n  ameesh:\n    scope: [ameesh, autre]\n    modules: [contoso]\n"
             % extra_members))
         write(clone, "ameesh/plan/pt.md", PACKAGE)
-        write(clone, "autre/plan/pa.md", PACKAGE.replace("thepackengers", "acme")
+        write(clone, "autre/plan/pa.md", PACKAGE.replace("contoso", "acme")
               .replace("jalon pt", "jalon pa"))
         commit_all(clone, "home")
         return clone
@@ -195,13 +195,13 @@ class ScopedSubtreeSyncTest(test_canon._CanonDbCase):
         # review B (mty-amh-impl-11): a federation module, a project read only
         # under another folder of the scope
         clone = self.partial_home()
-        with tpk_points():
+        with contoso_points():
             modules.sync(self.db, canon.load(clone))
-            self.assertEqual(pairs(self.db), [("acme", "tpk"), ("thepackengers", "tpk")])
+            self.assertEqual(pairs(self.db), [("acme", "contoso"), ("contoso", "contoso")])
             scoped = canon.load(os.path.join(clone, "ameesh"))
             self.assertIs(scoped.federation_partial, True)
             modules.sync(self.db, scoped)
-            self.assertEqual(pairs(self.db), [("acme", "tpk"), ("thepackengers", "tpk")])
+            self.assertEqual(pairs(self.db), [("acme", "contoso"), ("contoso", "contoso")])
             # alone, a partial view writes nothing either (no wrong options)
             self.db.execute("DELETE FROM project_modules")
             modules.sync(self.db, scoped)
@@ -227,7 +227,7 @@ class ScopedSubtreeRevisionTest(_TmpMixin, unittest.TestCase):
         _bare, clone = publish(self.make_tmp(), "home")
         git(clone, "checkout", "-q", "-b", "stable")
         write(clone, "federation.yaml",
-              (ROOT_MANIFEST % ("ameesh", "tpk")).replace("ref: main", "ref: stable"))
+              (ROOT_MANIFEST % ("ameesh", "contoso")).replace("ref: main", "ref: stable"))
         write(clone, "ameesh/plan/pt.md", PACKAGE)
         git(clone, "add", "-A")
         git(clone, "commit", "-q", "-m", "stable")

@@ -116,7 +116,7 @@ project to its recipients:
   "coherence": {
     "recipients": {
       "ameesh": "human:smichea",
-      "issue-manager-agent": ["human:sebastien", "human:julian"]
+      "contoso-agent": ["human:sebastien", "human:julian"]
     }
   }
 }

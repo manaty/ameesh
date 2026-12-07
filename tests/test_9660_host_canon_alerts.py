@@ -15,15 +15,15 @@ DAY = 86400.0
 
 
 def state(**extra):
-    return dict(dict(host="mac", canon="tpk", status="invalid",
+    return dict(dict(host="mac", canon="contoso", status="invalid",
                      diagnostic="project-modules-invalid (home:federation.yaml): "
-                                "unknown installed module: tpk",
+                                "unknown installed module: contoso",
                      refused_commit=None, last_good_commit="a" * 40,
                      status_since_ts=NOW - GRACE - 60), **extra)
 
 
 def agent(**extra):
-    return dict(dict(name="tpk-dev", host="mac", canon="tpk", mode="execute",
+    return dict(dict(name="contoso-dev", host="mac", canon="contoso", mode="execute",
                      status="idle", lease_expires_ts=NOW - 600,
                      last_turn_ts=NOW - 3600), **extra)
 
@@ -39,12 +39,12 @@ class ProjectTest(unittest.TestCase):
     def test_invalid_after_grace_alerts_the_responsible_with_reason_and_commit(self):
         alert, = self.alerts()
         self.assertEqual(alert["type"], "host_canon_invalid")
-        self.assertEqual((alert["host"], alert["canon"]), ("mac", "tpk"))
+        self.assertEqual((alert["host"], alert["canon"]), ("mac", "contoso"))
         self.assertEqual(alert["responsible"], "human:ellie")
         self.assertEqual(alert["reason"], "project-modules-invalid")
         self.assertEqual(alert["commit"], "a" * 40)
-        self.assertEqual(alert["agents"], ["tpk-dev"])
-        for text in ("project-modules-invalid", "aaaaaaaaaaaa", "tpk-dev", "ameesh hosts mac"):
+        self.assertEqual(alert["agents"], ["contoso-dev"])
+        for text in ("project-modules-invalid", "aaaaaaaaaaaa", "contoso-dev", "ameesh hosts mac"):
             self.assertIn(text, alert["detail"])
 
     def test_nothing_before_the_grace(self):
@@ -285,7 +285,7 @@ class StatusSinceDbTest(PgTestCase):
     def record(self, status):
         storage.of(self.db).canon.record_state(
             "mac", status, root="/c", source="git", commit=None, good=False,
-            diagnostic="project-modules-invalid: x" if status != "ok" else "", canon="tpk")
+            diagnostic="project-modules-invalid: x" if status != "ok" else "", canon="contoso")
 
     def test_since_moves_only_with_the_status(self):
         self.record("invalid")
@@ -305,7 +305,7 @@ class StatusSinceDbTest(PgTestCase):
                         "WHERE host = 'mac'")
         old = self.since()
         self.previous_update("canon_state", {"status": "ok", "diagnostic": ""},
-                             where={"host": "mac", "canon": "tpk"}, added=("status_since",))
+                             where={"host": "mac", "canon": "contoso"}, added=("status_since",))
         self.assertGreater(self.since(), old + 3600)
 
     def test_pass_and_hosts_view_over_the_base(self):
@@ -325,32 +325,32 @@ class StatusSinceDbTest(PgTestCase):
 
     def test_listing_carries_the_creation(self):
         self.db.execute("INSERT INTO agent_registry (name, host, status) VALUES "
-                        "('tpk-new-9660', 'mac', 'idle') ON CONFLICT (name) DO NOTHING")
+                        "('contoso-new-9660', 'mac', 'idle') ON CONFLICT (name) DO NOTHING")
         self.addCleanup(self.db.execute,
-                        "DELETE FROM agent_registry WHERE name = 'tpk-new-9660'")
+                        "DELETE FROM agent_registry WHERE name = 'contoso-new-9660'")
         row, = [r for r in storage.of(self.db).operations.listing()
-                if r["name"] == "tpk-new-9660"]
+                if r["name"] == "contoso-new-9660"]
         self.assertIsNotNone(row["created_ts"])
 
     def test_hosts_shows_canon_state_and_last_lease(self):
         self.record("invalid")
         self.db.execute(
             "INSERT INTO agent_registry (name, host, canon, status, lease_owner, "
-            " lease_expires_at, created_at) VALUES ('tpk-dev-9660', 'mac', 'tpk', 'idle', "
+            " lease_expires_at, created_at) VALUES ('contoso-dev-9660', 'mac', 'contoso', 'idle', "
             " 'r', now() - interval '3 hours', now() - interval '5 days') "
             "ON CONFLICT (name) DO NOTHING")
         self.addCleanup(self.db.execute,
-                        "DELETE FROM agent_registry WHERE name = 'tpk-dev-9660'")
+                        "DELETE FROM agent_registry WHERE name = 'contoso-dev-9660'")
         text = self.mesh("hosts", "mac")
         self.assertEqual(text.returncode, 0, text.stderr)
-        self.assertIn("canon      tpk invalid since", text.stdout)
+        self.assertIn("canon      contoso invalid since", text.stdout)
         self.assertIn("project-modules-invalid", text.stdout)
-        self.assertIn("leases     last lease 3h ago (tpk-dev-9660)", text.stdout)
+        self.assertIn("leases     last lease 3h ago (contoso-dev-9660)", text.stdout)
         proc = self.mesh("hosts", "mac", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         view, = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual(view["canon_states"][0]["status"], "invalid")
-        self.assertEqual(view["leases"]["agents"], ["tpk-dev-9660"])
+        self.assertEqual(view["leases"]["agents"], ["contoso-dev-9660"])
 
 
 if __name__ == "__main__":

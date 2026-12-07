@@ -19,7 +19,7 @@ from ameesh import plan_github, storage, subject_github, work, work_subjects
 from .fake_github import FakeGh
 from .test_8193_work_subjects import APP, _SubjectBase
 
-REPO = "thepackengers/transport-manager"
+REPO = "contoso/transport-manager"
 HUMAN = "Plan de la refonte.\n\nNe pas toucher à ce paragraphe."
 FAKEBIN = os.path.join(os.path.dirname(__file__), "fakebin")
 
@@ -172,16 +172,16 @@ class SubjectEpicTest(_SubjectBase):
         self.assertNotIn("ameesh-agents-1", body)
         # terme exclu de l'organisation, même en privé ; la section entière est
         # contrôlée : un champ non filtré refuse l'écriture sans recopier le terme
-        guard = plan_github.Guard(exclude_terms=("TPK",))
+        guard = plan_github.Guard(exclude_terms=("Contoso",))
         lots = [dict(id=1, title="Neutre", state="intake", issue_ref="")]
-        text = subject_github.render(dict(id=5, slug="tpk", title="Neutre"), lots,
+        text = subject_github.render(dict(id=5, slug="contoso", title="Neutre"), lots,
                                      guard=guard, public=False)
-        self.assertNotIn("tpk", text.casefold())
-        with mock.patch.object(subject_github, "_title", return_value="TPK"):
+        self.assertNotIn("contoso", text.casefold())
+        with mock.patch.object(subject_github, "_title", return_value="Contoso"):
             with self.assertRaises(work.WorkError) as caught:
                 subject_github.render(dict(id=5, slug="ok", title="x"), lots,
                                       guard=guard, public=False)
-        self.assertNotIn("TPK", str(caught.exception))
+        self.assertNotIn("Contoso", str(caught.exception))
         self.assertEqual(next(i for i in gh.repo(REPO)["issues"]
                               if i["number"] == 814)["body"], "")
 

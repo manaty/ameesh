@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#9789 (manaty/ameesh#7042) : trois manques de `ameesh notify raise`.
 
-Constat d'IMA (thepackengers/issue-manager-agent#1804) : une levée était
+Constat de Contoso (contoso/contoso-agent#1804) : une levée était
 acceptée sans aucun livreur vivant ; un livreur sans canon sur disque ne
 résolvait ni les routes d'application ni les avatars ; le texte perdait ses
 retours à la ligne. Ces témoins couvrent la liveness rapportée et
@@ -148,21 +148,21 @@ class RouteSnapshotTest(_NoCanonCase):
         notifier = self.deliverer()
         self.assertEqual(app_alerts.route_channels(notifier.cfg), {})
         self.pass_(notifier)
-        self.assertEqual(self.sent(), [("team", "ima: triage stalled (q1)")])
+        self.assertEqual(self.sent(), [("team", "contoso: triage stalled (q1)")])
         self.resolve()
         self.now += 60
         self.pass_(notifier)
-        self.assertEqual(self.sent()[-1], ("team", "ima: resolved — triage stalled (q1)"))
+        self.assertEqual(self.sent()[-1], ("team", "contoso: resolved — triage stalled (q1)"))
 
     def test_le_canon_du_livreur_prime(self):
         self.raise_(route="triage-team")
         self.db.execute("UPDATE app_alerts SET route_channels = ARRAY['ailleurs']")
         self.pass_()                                    # livreur AVEC canon
-        self.assertEqual(self.sent(), [("team", "ima: triage stalled (q1)")])
+        self.assertEqual(self.sent(), [("team", "contoso: triage stalled (q1)")])
 
     def n1_raise(self, *, to=None, route=None, key="q1"):
         self.previous_write(N1_RAISE, (APP, "triage_stalled", key, to, route, False,
-                                       "stalled again", "ima-n1"), added=ADDED_0639)
+                                       "stalled again", "contoso-n1"), added=ADDED_0639)
 
     def test_levee_n_1_neuve_sans_instantane_attend(self):
         self.n1_raise(route="triage-team")
@@ -191,7 +191,7 @@ class RouteSnapshotTest(_NoCanonCase):
         self.assertEqual(self.sender.sent, [])
         [entry] = notifier.state["active"].values()
         self.assertEqual((entry["human"], entry["status"]),
-                         ("route:ima/other", "sans_canal"))
+                         ("route:contoso/other", "sans_canal"))
 
     def test_une_levee_neuve_apres_n_1_reprend_l_instantane(self):
         self.raise_(route="triage-team")
@@ -208,11 +208,11 @@ class RouteSnapshotTest(_NoCanonCase):
         notifier = self.deliverer()
         self.raise_(route="triage-team")
         self.pass_(notifier)
-        self.assertEqual(self.sent(), [("team", "ima: triage stalled (q1)")])
+        self.assertEqual(self.sent(), [("team", "contoso: triage stalled (q1)")])
         self.resolve()
         self.now += 60
         self.pass_(notifier)
-        self.assertEqual(self.sent()[-1], ("team", "ima: resolved — triage stalled (q1)"))
+        self.assertEqual(self.sent()[-1], ("team", "contoso: resolved — triage stalled (q1)"))
         t8344._canon(self.root, t8344.ALERTS_BLOCK.replace("[team]", "[other]"))
         self.n1_raise(route="triage-team")
         self.now += 60
@@ -231,8 +231,8 @@ class RouteSnapshotTest(_NoCanonCase):
         self.assertEqual(self.raise_(key="b", route="triage-team")["route_channels"],
                          ["other"])
         self.pass_(notifier)
-        self.assertEqual(sorted(self.sent()), [("other", "ima: triage stalled (b)"),
-                                               ("team", "ima: triage stalled (a)")])
+        self.assertEqual(sorted(self.sent()), [("other", "contoso: triage stalled (b)"),
+                                               ("team", "contoso: triage stalled (a)")])
 
     def test_resumes_de_route_par_ensemble_de_canaux_et_reprise(self):
         """B #50727 (cx2) : débit dépassé sur une route, deux versions du canon.
@@ -252,17 +252,17 @@ class RouteSnapshotTest(_NoCanonCase):
         for name, message in self.sender.sent:
             by_channel.setdefault(name, []).append(message.title)
         self.assertEqual(sorted(by_channel), ["other", "team"])
-        self.assertIn("ima: triage stalled (a)", by_channel["team"])
-        self.assertIn("ima: triage stalled (c)", by_channel["other"])
+        self.assertIn("contoso: triage stalled (a)", by_channel["team"])
+        self.assertIn("contoso: triage stalled (c)", by_channel["other"])
         for name in ("team", "other"):
             self.assertEqual(len(by_channel[name]), 2, by_channel)   # alerte + résumé
         self.assertFalse([line for line in self.logs if "lost" in line], self.logs)
         humans = {e["alert"]["app_key"]: e["human"]
                   for e in notifier.state["active"].values()}
-        self.assertEqual(humans, {"a": "route:ima/triage-team#team",
-                                  "b": "route:ima/triage-team#team",
-                                  "c": "route:ima/triage-team#other",
-                                  "d": "route:ima/triage-team#other"})
+        self.assertEqual(humans, {"a": "route:contoso/triage-team#team",
+                                  "b": "route:contoso/triage-team#team",
+                                  "c": "route:contoso/triage-team#other",
+                                  "d": "route:contoso/triage-team#other"})
         self.assertEqual(sorted(notifier.state["last_summary"]), sorted(set(humans.values())))
         sent = len(self.sender.sent)
         state = json.loads(json.dumps(notifier.state))
@@ -276,10 +276,10 @@ class RouteSnapshotTest(_NoCanonCase):
         self.raise_(route="triage-team")
         self.pass_()
         [entry] = self.notifier.state["active"].values()
-        self.assertEqual(entry["human"], "route:ima/triage-team")
-        self.assertEqual(app_alerts.split_route("route:ima/r#team,other"),
-                         ("route:ima/r", ("team", "other")))
-        self.assertEqual(app_alerts.route_recipient("route:ima/r", None), "route:ima/r")
+        self.assertEqual(entry["human"], "route:contoso/triage-team")
+        self.assertEqual(app_alerts.split_route("route:contoso/r#team,other"),
+                         ("route:contoso/r", ("team", "other")))
+        self.assertEqual(app_alerts.route_recipient("route:contoso/r", None), "route:contoso/r")
 
 
 class AvatarSnapshotTest(_NoCanonCase):
@@ -318,7 +318,7 @@ class AvatarSnapshotTest(_NoCanonCase):
         self.assertEqual(self.raise_()["avatar"], "bureau")
         self.resolve()
         self.previous_write(N1_RAISE, (APP, "triage_stalled", "q1", "human:bob", None,
-                                       False, "stalled again", "ima-n1"),
+                                       False, "stalled again", "contoso-n1"),
                             added=ADDED_0639)
         [alert] = app_alerts.alerts(self.db)
         self.assertEqual((alert["responsible"], alert["avatar"]), ("human:bob", None))

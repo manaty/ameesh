@@ -187,14 +187,14 @@ class TableTest(unittest.TestCase):
                "cached_input_tokens": 0, "output_tokens": 1, "cum_usd": None,
                "cum_input_tokens": None, "cum_cached_input_tokens": None,
                "cum_output_tokens": None}
-        attribution = {"source": "ima", "run_type": "builder", "issue_number": 1679}
+        attribution = {"source": "contoso", "run_type": "builder", "issue_number": 1679}
         bound = self.c.bind("turn_costs.insert",
                             kwargs=dict(req, attribution=attribution))
         self.assertEqual(bound["attribution"], attribution)
         self.assertIsNone(
             self.c.bind("turn_costs.insert", kwargs=dict(req))["attribution"])
         with self.assertRaises(ValueError):
-            self.c.bind("turn_costs.insert", kwargs=dict(req, attribution="ima"))
+            self.c.bind("turn_costs.insert", kwargs=dict(req, attribution="contoso"))
 
     def test_turn_costs_insert_accepts_the_optional_service_tier(self):
         """Contrat 1.17 (#8296) : palier de service facultatif, chaîne ou nulle."""
@@ -230,13 +230,13 @@ class TableTest(unittest.TestCase):
         """Contrat 1.12 (#6005) : le marqueur porte aussi l'attribution."""
         bound = self.c.bind("pending_spend.put",
                             args=("a", 1, "tour", "", None, None,
-                                  {"source": "ima"}))
-        self.assertEqual(bound["attribution"], {"source": "ima"})
+                                  {"source": "contoso"}))
+        self.assertEqual(bound["attribution"], {"source": "contoso"})
         self.assertIsNone(self.c.bind("pending_spend.put",
                                       args=("a", 1, "tour", "", None, None))["attribution"])
         with self.assertRaises(ValueError):
             self.c.bind("pending_spend.put",
-                        args=("a", 1, "tour", "", None, None, "ima"))
+                        args=("a", 1, "tour", "", None, None, "contoso"))
 
     def test_pending_spend_put_accepts_the_optional_effort(self):
         """Contrat 1.22 (#9770) : le marqueur porte aussi l'effort du tour."""

@@ -2,7 +2,7 @@
 """#9914 : `host_disk_soon_full` ne clignote plus et la projection disque tient
 compte du GC d'images du nœud.
 
-Constat TPK (06/12 07:40-07:50Z) : l'alerte était levée, résolue 42 s plus
+Constat Contoso (06/12 07:40-07:50Z) : l'alerte était levée, résolue 42 s plus
 tard par le GC kubelet, puis relancée ~2 min après par un tirage d'image —
 deux messages Slack par cycle, et un « floor in 22.9 h » que le GC empêche.
 Les témoins ci-dessous couvrent : l'hystérésis d'épisode (échantillons

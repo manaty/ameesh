@@ -391,7 +391,7 @@ class OperatorMoveTest(_MoveCase):
         # AUTRE unité (coordinateur partagé), la preuve locale ne vaut pas et
         # le bail vivant doit refuser (B de la relecture #3299).
         _row, owner, epoch = self._pret()
-        registry.runner_seen(self.db, "atelier", "runner-ima@atelier", ["ouvrier"])
+        registry.runner_seen(self.db, "atelier", "runner-contoso@atelier", ["ouvrier"])
         cfg = dataclasses.replace(self.cfg, host="atelier")
         with mock.patch.object(relocation, "unit_stopped", return_value=True):
             with self.assertRaisesRegex(relocation.MoveError, "live lease"):

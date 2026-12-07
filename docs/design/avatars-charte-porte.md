@@ -1,16 +1,16 @@
 ---
 type: Design
-title: "Avatars, charte et porte d'actions ; répartition IMA / ameesh (v1)"
-description: "Spec validée par l'owner le 17/11/2026 : avatar commun à TPK et Manaty, répartition IMA/ameesh, charte traduite dans la porte d'actions, mode de la porte au canon (journal ou enforce), journal des quatre gestes Manaty, et lots de la série #7627-#7638."
+title: "Avatars, charte et porte d'actions ; répartition Contoso / ameesh (v1)"
+description: "Spec validée par l'owner le 17/11/2026 : avatar commun à Contoso et Manaty, répartition Contoso/ameesh, charte traduite dans la porte d'actions, mode de la porte au canon (journal ou enforce), journal des quatre gestes Manaty, et lots de la série #7627-#7638."
 status: draft
-tags: [avatar, charte, porte-actions, action-gate, ima, repartition, gouvernance, autorite]
+tags: [avatar, charte, porte-actions, action-gate, contoso, repartition, gouvernance, autorite]
 generated: { by: "ameesh-dev3/deepseek", at: "2026-11-17T02:45:00Z" }
 sources:
   - { resource: "manaty/ameesh#5815", title: "Avatars, charte et porte d'actions : note de conception de la spec owner du 17/11" }
   - { resource: "5322-avatar-humain.md", title: "Avatar d'humain : conversation continue, placement à préférence, enfants restreints et attach distant" }
   - { resource: "specification.md", title: "ameesh v1 specification, §7 à §9 (actions, porte, approbations)" }
   - { resource: "generic-core-boundary.md", title: "Frontière du cœur générique : les modules n'y déclarent pas de connecteur" }
-  - { resource: "thepackengers/home:architecture/aix-avatars.md", title: "Matière de la spec : charte et avatars TPK" }
+  - { resource: "contoso/home:architecture/aix-avatars.md", title: "Matière de la spec : charte et avatars Contoso" }
 ---
 
 **Lot #7627**, note de conception de référence de la série #7627-#7638.
@@ -20,10 +20,10 @@ le mode de la porte pour tous les lots est au §3.7 ; la liste des lots de la
 série au §8. La question Q4 de `5322-avatar-humain.md` renvoie
 ici.
 
-# Avatars, charte et porte d'actions ; répartition IMA / ameesh (v1)
+# Avatars, charte et porte d'actions ; répartition Contoso / ameesh (v1)
 
-> **Validée avec l'owner le 17/11/2026** (décisions prises en séance, §1). Remplace le premier jet `avatars-repartition-ima-ameesh-v0.md`.
-> Matière : décisions owner des 12/11 et 17/11 ; `thepackengers/home`, `architecture/aix-avatars.md` ; ameesh 1.57 (`docs/design/5322-avatar-humain.md`, `docs/design/specification.md` §7 à §9) ; mesures du 17/11 dans les deux bases, sur le poste et sur la VM `bureau-goal`.
+> **Validée avec l'owner le 17/11/2026** (décisions prises en séance, §1). Remplace le premier jet `avatars-repartition-contoso-ameesh-v0.md`.
+> Matière : décisions owner des 12/11 et 17/11 ; `contoso/home`, `architecture/aix-avatars.md` ; ameesh 1.57 (`docs/design/5322-avatar-humain.md`, `docs/design/specification.md` §7 à §9) ; mesures du 17/11 dans les deux bases, sur le poste et sur la VM `bureau-goal`.
 > Le plan d'implémentation est dans `avatars-plan-implementation.md`.
 
 ## 1. Décisions
@@ -31,7 +31,7 @@ ici.
 | # | Décision | Date |
 |---|---|---|
 | 1 | Chaque collaborateur a un avatar qui le représente et qui se clone pour les tâches. | 12/11 |
-| 2 | La répartition du code entre IMA et ameesh (§5). | 17/11 |
+| 2 | La répartition du code entre Contoso et ameesh (§5). | 17/11 |
 | 3 | Pas d'alerte « avatar silencieux » pour l'instant. | 17/11 |
 | 4 | Le bureau devient l'avatar de Sébastien côté Manaty. Un avatar par organisation. | 17/11 |
 | 5 | Pas de Memoria sur le mesh Manaty : Sébastien y est le seul humain. | 17/11 |
@@ -40,26 +40,26 @@ ici.
 | 8 | À Manaty, l'owner garde sa clé fichier. Son accord est son « go » dans la session ; le bureau signe avec la clé. La porte y journalise le geste, elle ne le bloque pas. | 17/11 |
 | 9 | Réveil de l'avatar Manaty : les messages de l'owner, les urgences et les demandes tout de suite ; le reste groupé toutes les 30 minutes. | 17/11 |
 | 10 | La mémoire de l'avatar Manaty va dans un dépôt GitHub privé au nom de l'owner. | 17/11 |
-| 11 | Avatars TPK dans le cloud : un pod partagé, comme décidé le 12/11. Il attend un lot d'infrastructure ameesh. | 17/11 |
-| 12 | Les agents personnels TPK (`tpk-dev-<login>`, `tpk-docs-<login>`) deviennent des clones de l'avatar de la personne. | 17/11 |
+| 11 | Avatars Contoso dans le cloud : un pod partagé, comme décidé le 12/11. Il attend un lot d'infrastructure ameesh. | 17/11 |
+| 12 | Les agents personnels Contoso (`contoso-dev-<login>`, `contoso-docs-<login>`) deviennent des clones de l'avatar de la personne. | 17/11 |
 | 13 | Démarrage : tout en parallèle. La bascule du bureau attend le go de l'owner, après un essai avec un avatar de test. | 17/11 |
 
 ## 2. Le même modèle pour les deux meshs
 
-Un avatar a six fonctions. Entre TPK et Manaty, la réception, la mémoire, la voix et le mode de contrôle diffèrent.
+Un avatar a six fonctions. Entre Contoso et Manaty, la réception, la mémoire, la voix et le mode de contrôle diffèrent.
 
-| Fonction | TPK (plusieurs personnes) | Manaty (Sébastien seul) |
+| Fonction | Contoso (plusieurs personnes) | Manaty (Sébastien seul) |
 |---|---|---|
 | Corps : session permanente, poste ou cloud, attach, clones | ameesh | ameesh |
 | Réception : ce qui est adressé à la personne | Memoria collecte Slack, GitHub et mail par personne, puis écrit dans la boîte ameesh de l'avatar | aucune collecte : courrier ameesh, et lecture directe avec les comptes de Sébastien |
-| Mémoire | Memoria ; IMA en produit une copie Markdown dans le dépôt persona | le dépôt git de l'avatar, écrit par l'avatar (composant mémoire d'ameesh) |
-| Voix : publier | apps TPK (issue-agent, issue-manager), sous le nom « Prénom-AI » | les comptes de Sébastien |
+| Mémoire | Memoria ; Contoso en produit une copie Markdown dans le dépôt persona | le dépôt git de l'avatar, écrit par l'avatar (composant mémoire d'ameesh) |
+| Voix : publier | apps Contoso (issue-agent, issue-manager), sous le nom « Prénom-AI » | les comptes de Sébastien |
 | Autorité | plafond d'organisation (canon) et charte de la personne (dépôt persona) | charte seule |
 | Contrôle de l'autorité | porte d'actions : le code refuse ce que la charte ne couvre pas | porte d'actions : le code journalise les quatre gestes réservés |
 
 Deux conséquences :
-- **ameesh ne connaît pas Memoria.** Il fournit la boîte de l'avatar ; ce qui la remplit est extérieur. Memoria reste un composant de TPK.
-- **Dans les deux cas, l'avatar lit sa mémoire dans son dépôt persona.** Seul l'auteur change : l'avatar lui-même à Manaty, Memoria à TPK.
+- **ameesh ne connaît pas Memoria.** Il fournit la boîte de l'avatar ; ce qui la remplit est extérieur. Memoria reste un composant de Contoso.
+- **Dans les deux cas, l'avatar lit sa mémoire dans son dépôt persona.** Seul l'auteur change : l'avatar lui-même à Manaty, Memoria à Contoso.
 
 ## 3. La porte d'actions
 
@@ -84,7 +84,7 @@ Chaque geste est journalisé avec l'approbation qui l'a autorisé. Un geste dont
 - Une approbation permanente ne nomme ni son bénéficiaire ni sa cible. Colonnes de `standing_approvals` : `approver`, `connector`, `operations`, `action_class`, `max_amount`, `currency`, `valid_until`. La recherche d'une couverture (`receipts.py`, `standing_cover`) ne passe ni l'agent ni la cible.
 - À Manaty, l'autorité de l'owner passe par une clé fichier : 319 décisions signées avec elle depuis le 12/10, dont 71 sur les sept derniers jours. La clé est sur le poste et sur la VM `bureau-goal`. La base ne distingue pas les signatures de l'owner de celles du bureau.
 
-### 3.3 Comment la charte s'y traduit (TPK)
+### 3.3 Comment la charte s'y traduit (Contoso)
 
 | Issue de la charte | Dans la porte |
 |---|---|
@@ -94,7 +94,7 @@ Chaque geste est journalisé avec l'approbation qui l'a autorisé. Un geste dont
 | Jamais | Aucun connecteur n'offre l'opération, ou le canon la refuse. |
 | Non couvert par la charte | Aucune approbation permanente ne la couvre : elle attend l'approbation. C'est le comportement par défaut de la porte. |
 
-Le plafond d'organisation devient la politique du canon : elle dit quelles opérations peuvent recevoir une approbation permanente. La charte de la personne devient ses approbations permanentes, qu'elle ne peut signer que sous ce plafond. À TPK l'approbation se donne par passkey.
+Le plafond d'organisation devient la politique du canon : elle dit quelles opérations peuvent recevoir une approbation permanente. La charte de la personne devient ses approbations permanentes, qu'elle ne peut signer que sous ce plafond. À Contoso l'approbation se donne par passkey.
 
 ### 3.4 À Manaty : un journal
 
@@ -105,11 +105,11 @@ Le plafond d'organisation devient la politique du canon : elle dit quelles opér
 
 ### 3.5 Ce qui manque
 
-1. **Des connecteurs fournis par un module.** IMA apporte ceux de TPK : publier sur Slack, commenter et fusionner sur GitHub, envoyer un mail, répondre à une demande de gouvernance, lancer un run. Le module développement ou le module Nexlink apporte ceux de Manaty.
+1. **Des connecteurs fournis par un module.** Contoso apporte ceux de Contoso : publier sur Slack, commenter et fusionner sur GitHub, envoyer un mail, répondre à une demande de gouvernance, lancer un run. Le module développement ou le module Nexlink apporte ceux de Manaty.
 2. **Une approbation permanente liée à son bénéficiaire, à une cible et au plafond.** Sans cela, l'approbation d'une personne couvrirait l'avatar d'une autre.
 3. **Le lien avec la charte.** Chaque approbation permanente cite la ligne et la version de la charte ; l'action enregistre cette version (champ `policy_version`, déjà dans l'empreinte).
-4. **Aucun autre chemin (TPK).** L'avatar ne doit plus avoir d'outil qui fait ces gestes directement. La liste blanche d'outils existe, mais elle n'a été vue appliquée par le runner qu'aux clones (`runner.py`, profil de spawn). Pour l'avatar du pilote TPK, l'interdiction d'agir tient à 103 règles locales sur le PC.
-5. **L'enrôlement des passkeys (TPK)**, une fois par personne. Il sert aussi à l'attach distant.
+4. **Aucun autre chemin (Contoso).** L'avatar ne doit plus avoir d'outil qui fait ces gestes directement. La liste blanche d'outils existe, mais elle n'a été vue appliquée par le runner qu'aux clones (`runner.py`, profil de spawn). Pour l'avatar du pilote Contoso, l'interdiction d'agir tient à 103 règles locales sur le PC.
+5. **L'enrôlement des passkeys (Contoso)**, une fois par personne. Il sert aussi à l'attach distant.
 6. **Le récap des actions**, rangé par issue de la charte.
 7. **Le mode journal (Manaty)** : reçu signé par la clé fichier accepté pour les quatre gestes, référence au go de la session, distinction entre la signature de l'owner et celle de son avatar.
 
@@ -141,7 +141,7 @@ complet. Le lot qui lit la clé (#7630) l'ajoute aux clés connues de
 | Valeur | Sens | Mesh |
 |---|---|---|
 | `journal` (défaut) | La porte **inscrit** les gestes réservés, leur autorisation et leur issue, mais ne refuse pas un geste hors charte. `canon check` n'exige pas de liste d'outils pour un avatar. | Manaty (décisions 7 et 8). |
-| `enforce` | La porte **refuse** tout geste qu'aucune approbation ne couvre (approbation du geste ou approbation permanente bornée). L'avatar n'a aucun outil qui fait directement un geste sous charte ; `canon check` refuse un avatar sans liste d'outils ; un harnais qui ne peut pas prouver l'application de la liste refuse de démarrer. | TPK (décisions 6 et 7). |
+| `enforce` | La porte **refuse** tout geste qu'aucune approbation ne couvre (approbation du geste ou approbation permanente bornée). L'avatar n'a aucun outil qui fait directement un geste sous charte ; `canon check` refuse un avatar sans liste d'outils ; un harnais qui ne peut pas prouver l'application de la liste refuse de démarrer. | Contoso (décisions 6 et 7). |
 
 Règles du contrat :
 
@@ -200,13 +200,13 @@ Règles du contrat :
 ### 4.4 Réveil et coût
 
 - Le bureau a reçu 1 428 courriers en sept jours. 551 sont passifs (copie, information, accusé). Les 877 autres ouvriraient un tour sous le runner : 35 à 240 par jour. Parmi eux, 8 demandes ou réponses et 7 messages de l'owner.
-- Un tour Opus coûte environ 0,35 $ estimé au tarif public (mesuré sur les trois agents de gouvernance et sur l'avatar du pilote TPK).
+- Un tour Opus coûte environ 0,35 $ estimé au tarif public (mesuré sur les trois agents de gouvernance et sur l'avatar du pilote Contoso).
 - Règle retenue : les messages de l'owner, les urgences et les demandes réveillent tout de suite ; le reste est traité en un tour toutes les 30 minutes. Cela fait au plus 50 tours par jour, environ 17 $ estimés, contre 85 $ si chaque courrier réveillait.
 
 ### 4.5 Étapes
 
 1. **Mémoire.** Le bureau réunit les fiches du poste et de la VM dans le dépôt privé.
-2. **Charte Manaty.** Le bureau l'écrit à partir des consignes en mémoire, au format de la charte TPK. L'owner la valide.
+2. **Charte Manaty.** Le bureau l'écrit à partir des consignes en mémoire, au format de la charte Contoso. L'owner la valide.
 3. **Poste.** Mise à jour du client Manaty, sur secteur.
 4. **Essai avec un avatar de test**, sur le poste et une VM d'agents : réveil par courrier, cadence de 30 minutes, déplacement vers la VM et retour, attach. Ces fonctions n'ont jamais tourné.
 5. **Fiches.** PR au canon Manaty : bloc `avatar`, `releve: preference`, second placement. La fiche de l'hôte `pc-smichea` doit aussi accepter le partage d'utilisateur pour la mémoire (`memory_isolation: shared-uid-accepted`), car d'autres agents y tournent sous le même compte.
@@ -216,7 +216,7 @@ Règles du contrat :
 
 ## 5. Répartition corrigée
 
-La règle ne change pas : si le mesh Manaty en aurait besoin aussi, c'est dans ameesh ; sinon dans IMA. Les ajouts sont en gras.
+La règle ne change pas : si le mesh Manaty en aurait besoin aussi, c'est dans ameesh ; sinon dans Contoso. Les ajouts sont en gras.
 
 | Où | Quoi |
 |---|---|
@@ -225,13 +225,13 @@ La règle ne change pas : si le mesh Manaty en aurait besoin aussi, c'est dans a
 | Module Nexlink | release et alertes Nexlink |
 | Canon de chaque mesh | noms des rôles, hôtes, personnes, processus, routes d'alerte ; **fiches d'avatar, plafond d'organisation, classe de chaque opération** |
 | **Dépôt persona de chaque personne** | **charte, préférences, mémoire lue par l'avatar** |
-| **Memoria (TPK seulement)** | **réception par personne et mémoire ; la mémoire d'IMA y migre** |
-| IMA | entrée des demandes TPK, tri, QA et déploiements TPK, Jobs Kubernetes, documents, Studio ; **connecteurs de publication TPK ; relais de Memoria vers la boîte de l'avatar** |
+| **Memoria (Contoso seulement)** | **réception par personne et mémoire ; la mémoire de Contoso y migre** |
+| Contoso | entrée des demandes Contoso, tri, QA et déploiements Contoso, Jobs Kubernetes, documents, Studio ; **connecteurs de publication Contoso ; relais de Memoria vers la boîte de l'avatar** |
 
 Trois règles s'ajoutent :
 - **Joindre un humain, c'est écrire à son avatar.** Alertes et demandes d'approbation vont à l'avatar, qui les présente. Slack et le mobile ne portent que le signal « ton avatar a besoin de toi ». Cela remplace le canal Slack direct envisagé pour notify, et le nom `bureau` en dur.
-- **IMA est l'avatar du travail sans propriétaire.** Ses agents de rôle sont ses clones : `agent spawn`, outils restreints, compte rendu au parent.
-- **Un avatar n'agit au nom de son humain que par la porte** : contrôle par le code à TPK, journal à Manaty.
+- **Contoso est l'avatar du travail sans propriétaire.** Ses agents de rôle sont ses clones : `agent spawn`, outils restreints, compte rendu au parent.
+- **Un avatar n'agit au nom de son humain que par la porte** : contrôle par le code à Contoso, journal à Manaty.
 
 ## 6. Choix par défaut du bureau, non revus en séance
 
@@ -266,7 +266,7 @@ note (canon §6). Chaque lot cite la section de la spec qu'il applique.
 | **#7633** | Hôte partagé d'avatars en pod Kubernetes, clone dans son pod | décision 11 |
 | **#7634** | Joindre un humain, c'est écrire à son avatar ; « bureau » hors du cœur | §5 |
 | **#7635** | Qualification des fonctions d'avatar sur hôtes réels, avatar d'essai | §4.5.4 |
-| **#7636** | Contrat public ameesh ↔ module extérieur (IMA), testé des deux côtés | §5 |
+| **#7636** | Contrat public ameesh ↔ module extérieur (Contoso), testé des deux côtés | §5 |
 | **#7637** | Cœur générique : rôles, hôtes et release de Manaty au canon ou par module | §5 |
 | **#7638** | Gouvernance Manaty : étude chiffrée de la part mécanique à mettre en code | §5 |
 

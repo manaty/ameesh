@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#4164 — provider account credits: exhaustion, gate, one alert, auto-resume.
 
-Acceptance of manaty/ameesh#3181 (OpenAI IMA incident of 2026-10-28): a fake
+Acceptance of manaty/ameesh#3181 (OpenAI Contoso incident of 2026-10-28): a fake
 provider returning `insufficient_quota` gives exactly one alert, no further
 grant to that account's agents, their turns kept requested with the reason;
 then a successful probe sets the account back to `ok`, the held turns are
@@ -150,8 +150,8 @@ class AcceptanceTest(_CreditsBase):
             return spec
 
     def test_exhaustion_holds_alerts_once_then_probe_resumes(self):
-        _r1, a1 = self._worker("ima-verif", "codex", {})
-        _r2, a2 = self._worker("ima-docs", "codex", {})
+        _r1, a1 = self._worker("contoso-verif", "codex", {})
+        _r2, a2 = self._worker("contoso-docs", "codex", {})
         try:
             # 1. the provider says the credits are gone
             self.assertIsNotNone(self._turn(a1, "verifier",
@@ -159,8 +159,8 @@ class AcceptanceTest(_CreditsBase):
             self.assertFalse(a1.fast_failure)          # not a fast failure (L48)
             row = self._row()
             self.assertEqual((row["state"], row["source"], row["agent"]),
-                             ("exhausted", "turn", "ima-verif"))
-            ligne = registry.get(self.db, "ima-verif")
+                             ("exhausted", "turn", "contoso-verif"))
+            ligne = registry.get(self.db, "contoso-verif")
             self.assertEqual((ligne["status"], ligne["status_text"]),
                              ("blocked", "provider_credits_exhausted: codex/(default)"))
             self.assertTrue(ligne["last_error"].startswith("provider_credits_exhausted:"))
@@ -172,7 +172,7 @@ class AcceptanceTest(_CreditsBase):
             self.assertIsNone(self._turn(a1))
             self.assertIsNone(self._turn(a2))
             self.assertEqual(len(self.turns()), tours)
-            for name, prompt in (("ima-verif", "verifier"), ("ima-docs", "documents")):
+            for name, prompt in (("contoso-verif", "verifier"), ("contoso-docs", "documents")):
                 ligne = registry.get(self.db, name)
                 self.assertEqual((ligne["status"], ligne["status_text"],
                                   ligne["pending_prompt"]),
@@ -186,7 +186,7 @@ class AcceptanceTest(_CreditsBase):
             self.assertEqual((alerte["harness"], alerte["account"], alerte["reason"],
                               alerte["held"], alerte["targets"]),
                              ("codex", "", "provider_credits_exhausted",
-                              ["ima-docs", "ima-verif"], ["owner"]))
+                              ["contoso-docs", "contoso-verif"], ["owner"]))
             cle = exploitation.alert_key(alerte)
 
             # 4. a failed probe keeps the episode: same alert, no new note
@@ -204,10 +204,10 @@ class AcceptanceTest(_CreditsBase):
             self.assertIsNotNone(self._turn(a1))
             self.assertEqual(self._row()["state"], "ok")
             self.assertEqual(self._credit_alerts(), [])     # resolution = recovery notice
-            self.assertEqual(registry.get(self.db, "ima-verif")["status"], "idle")
+            self.assertEqual(registry.get(self.db, "contoso-verif")["status"], "idle")
             # the other held turn is granted without operator action
             self.assertIsNotNone(self._turn(a2))
-            ligne = registry.get(self.db, "ima-docs")
+            ligne = registry.get(self.db, "contoso-docs")
             self.assertEqual(ligne["status"], "idle")
             self.assertFalse(ligne["pending_prompt"])
             self.assertEqual(len(self.turns()), tours + 3)

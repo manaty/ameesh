@@ -146,7 +146,7 @@ DISK_TREND_STEP_S = 300.0
 #: kept until the reason is clear for this many consecutive samples (the
 #: current one included, one sample per `DISK_TREND_STEP_S`: 15 min), so a
 #: garbage collection or a single image pull cannot resolve and re-raise the
-#: same episode (TPK, 06/12: raise, GC 42 s later, re-raise 2 min later, two
+#: same episode (Contoso, 06/12: raise, GC 42 s later, re-raise 2 min later, two
 #: Slack messages per cycle). The level reasons also release below a
 #: low-water mark, like a thermostat.
 DISK_HOLD_SAMPLES = 3
@@ -194,7 +194,7 @@ AGENT_MEMORY_HIGH_RATIO = 0.9
 #: reads this process's cgroup v2 (PSI, `cpu.stat` throttling,
 #: `memory.current` vs `memory.max`) and DROPS the node-wide load. In a
 #: container the node load says nothing about the container's own capacity
-#: (TPK, 19/10: node load 19.6, ameesh container 377m CPU); the default is
+#: (Contoso, 19/10: node load 19.6, ameesh container 377m CPU); the default is
 #: therefore `own_cgroup` when the process is in a container, `host` otherwise.
 PRESSURE_SCOPES = ("own_cgroup", "host")
 PRESSURE_SCOPE_KEY = "pressure_scope"
@@ -214,7 +214,7 @@ DEFAULT_MAX_CGROUP_THROTTLED = 0.5
 #: and nowhere else in the native guards. **No default**: a host that does
 #: not declare it keeps the previous behaviour (unwatched).
 #: #7675 (E3b): share of CPU periods with at least one throttled task
-#: (`nr_throttled` delta / `nr_periods` delta), the measure IMA's private
+#: (`nr_throttled` delta / `nr_periods` delta), the measure Contoso's private
 #: gate used. Distinct from the wall-time `max_cgroup_throttled`: a single
 #: throttled microsecond counts a whole period. **No default** either.
 CGROUP_KEYS = ("max_cgroup_memory_used", "max_cgroup_throttled",
@@ -1100,7 +1100,7 @@ class CgroupMeter:
             out["throttled"] = round(min(1.0, delta / (window * 1e6)), 4)
         # #7675: the period ratio is a different fact from the wall-time one:
         # one throttled microsecond makes a whole period count. Kept separate
-        # so a policy can watch either (IMA's gate is the period ratio).
+        # so a policy can watch either (Contoso's gate is the period ratio).
         periods = stat.get("nr_periods")
         before_periods = before.get("nr_periods")
         throttled = stat.get("nr_throttled")
@@ -2424,7 +2424,7 @@ def breaches(reading: dict, limits: dict) -> list[dict]:
                         "label": "cgroup CPU throttled (share of wall time)",
                         "value": throttled, "limit": limit,
                         "critical": throttled >= limit + (1.0 - limit) / 2.0})
-        # #7675 (E3b): the two measures IMA's private gate used. Same
+        # #7675 (E3b): the two measures Contoso's private gate used. Same
         # critical rule as the other cgroup ceilings.
         used, limit = cg("cpu_used_ratio"), limits.get("max_cgroup_cpu_used")
         if used is not None and limit is not None and used > limit:

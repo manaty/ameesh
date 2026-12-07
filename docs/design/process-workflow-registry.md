@@ -110,8 +110,8 @@ sources = pr.read_sources(context)                # real collections, in the tx
   of #4006 and the conditional `observations` of #4425); a collection absent
   from the host is not declared: a verifier that requires it refuses
   `source-unavailable` (fail-closed). `approvals` is declared only when the
-  host has a fresh, valid IMA #704 projection; `observations` is declared only
-  when the host has a fresh, valid IMA observations projection (#4425).
+  host has a fresh, valid Contoso #704 projection; `observations` is declared only
+  when the host has a fresh, valid Contoso observations projection (#4425).
   `receipts` carries `{accepted, guard, event_id, command_id, workflow_stage,
   workflow_version, sha256, evidence, facts}` — `guard` is the Process guard
   or the reserved verifier name (`hold`, `revision_transfer`).
@@ -204,8 +204,8 @@ here).
 | 1b | `planning`/`start_work`: budget | three native envelopes, none read by C: lot `work_items.budget_usd numeric(12,4)` (migration 0004, **not projected** by `_lock_lot`); account `account_budgets` (migration 0443, daily per billing account); agent `budget_usd` (canon declarative field, `canon_sync.DECLARATIVE`) | none: no native budget check | which envelope (lot vs agent vs account), threshold, period — **missing**. Shape matters: a lot field added to `_lock_lot` is a plain projection and **escapes** `source-unavailable` (an absent field reads as empty, not as a missing source); an account/agent envelope would be one more declared collection in `SOURCE_KEYS`, fail-closed when absent |
 | 1c | reviewed governance authority | no generic native object; only candidates: native decision request L233 (open requests only), module proof `work_module_milestones` (`schemas`/`rules`, `actor_role`, `separation_of_duties`), `reviewer` designation | nothing generic | source role/actor and review rule — **missing**; any acceptance would be invented |
 | 2 | `revision_transfer`: admission/transfer explicitly reviewed, bounded to lot/project/revision/actor, refused on absent or stale proof | reserved name `TRANSFER_VERIFIER = "revision_transfer"` (`process_registry` and `process_verifiers`), called by `transfer_revision`; **installed** by `install_verifiers` (#4007) and published in `RESERVED_VERIFIERS`; source: the conditional `approvals` collection (#4006) | contract `revision-transfer/1` (#4007): see [Revision transfer](#revision-transfer-4007-a-of-2846) | approver identity is a GitHub login compared to agent names (see the named limit there) |
-| 3 | `docs`, `investigation`, `governance-tracking`, `promotion`, `human_operation` admitted by an **active project module**, without bypassing the SQL guard | `INSTALLED_TYPES` carries the five (+ `bug`, `evolution`); completion is per type; SQL guard `ameesh_module_requirements` (migration 0363): `bug`/`evolution`/`improvement` stay admitted, any other type needs `project_modules.types` for the lot's project; modules are written only by canon sync | SQL `AMEESH_MODULE_RULE: work item type % has no active module in project %` (every write of the lot — insert, state change or any other update — and module-milestone insert; trigger of 0363, `ameesh_module_requirements` redefined by 0427); C `type-unsupported` | the active module is canon-declared: `extensions.ameesh.projects.<project>.modules` names **installed** descriptors only (`modules.installed()`), whose types must be disjoint within a project; the installed registry also discovers external descriptors installed in the environment through the `ameesh.modules` entry point group (#2847); a private descriptor (for example ThePackengers', name chosen by its owner, not in this repository) declares the five, so a project admits them by selecting that module in its canon, while a project without it is still refused by the SQL guard; since #5001 ameesh also ships the built-in `work-types` module, which declares the same five with no schema, rule or behaviour, is never always-active and is selected per project like any module (`modules: [work-types]`), so a standard install admits them without a private descriptor and the SQL guard is unchanged; the exact external descriptor revision and project/canon admission revisions remain to be supplied by its owner; `improvement` is admitted by the legacy SQL but absent from `INSTALLED_TYPES`, so C refuses its `advance` `type-unsupported` (`hold`/`release` do not check the type and pass) |
-| 4 | `observations` staging/preprod: reliable native source, fail-closed | conditional `observations` collection (#4425): the local `ameesh-observations/1` projection derived from the bureau's append-only journal; `deployed` records from native staging attestations, QA `pass`/`fail` from the IMA contract #796 when it exists, human acceptances from #4006 | absent projection → `source-unavailable` for `merged_and_staging_deployed`, `staging_pass`/`staging_failure`, `preprod_*`, `repair_started`; revoked/superseded/expired/future record → `evidence-missing`; stale artifact/environment/kind → `revision-mismatch` / `observation-result-mismatch`; the guard still requires an accepted receipt referencing the observation | QA envelope (external IMA #796) — named missing; the reader and the witness are ready and nothing is invented |
+| 3 | `docs`, `investigation`, `governance-tracking`, `promotion`, `human_operation` admitted by an **active project module**, without bypassing the SQL guard | `INSTALLED_TYPES` carries the five (+ `bug`, `evolution`); completion is per type; SQL guard `ameesh_module_requirements` (migration 0363): `bug`/`evolution`/`improvement` stay admitted, any other type needs `project_modules.types` for the lot's project; modules are written only by canon sync | SQL `AMEESH_MODULE_RULE: work item type % has no active module in project %` (every write of the lot — insert, state change or any other update — and module-milestone insert; trigger of 0363, `ameesh_module_requirements` redefined by 0427); C `type-unsupported` | the active module is canon-declared: `extensions.ameesh.projects.<project>.modules` names **installed** descriptors only (`modules.installed()`), whose types must be disjoint within a project; the installed registry also discovers external descriptors installed in the environment through the `ameesh.modules` entry point group (#2847); a private descriptor (for example Contoso', name chosen by its owner, not in this repository) declares the five, so a project admits them by selecting that module in its canon, while a project without it is still refused by the SQL guard; since #5001 ameesh also ships the built-in `work-types` module, which declares the same five with no schema, rule or behaviour, is never always-active and is selected per project like any module (`modules: [work-types]`), so a standard install admits them without a private descriptor and the SQL guard is unchanged; the exact external descriptor revision and project/canon admission revisions remain to be supplied by its owner; `improvement` is admitted by the legacy SQL but absent from `INSTALLED_TYPES`, so C refuses its `advance` `type-unsupported` (`hold`/`release` do not check the type and pass) |
+| 4 | `observations` staging/preprod: reliable native source, fail-closed | conditional `observations` collection (#4425): the local `ameesh-observations/1` projection derived from the bureau's append-only journal; `deployed` records from native staging attestations, QA `pass`/`fail` from the Contoso contract #796 when it exists, human acceptances from #4006 | absent projection → `source-unavailable` for `merged_and_staging_deployed`, `staging_pass`/`staging_failure`, `preprod_*`, `repair_started`; revoked/superseded/expired/future record → `evidence-missing`; stale artifact/environment/kind → `revision-mismatch` / `observation-result-mismatch`; the guard still requires an accepted receipt referencing the observation | QA envelope (external Contoso #796) — named missing; the reader and the witness are ready and nothing is invented |
 
 ### Refusals: two levels (B and C)
 
@@ -272,7 +272,7 @@ C checks neither type nor guard sources (except `decisions` for
   `install_verifier("revision_transfer", …)` is added without a published
   contract (lot/project binding, identity of the reviewed revision and actor,
   proof source, staleness rule, independence rule).
-* **Q3** — (superseded by #4425, see [Observations journal](#observations-journal-ima-4425-b-of-2846))
+* **Q3** — (superseded by #4425, see [Observations journal](#observations-journal-contoso-4425-b-of-2846))
   the source is now conditional: without a fresh projection, C still refuses
   `source-unavailable` (witnessed on C's callable; through B it is
   `verifier-refused`); with a fresh projection, the guarded collection is
@@ -290,7 +290,7 @@ type); the matrix publishes "not admitted" for the missing facts below.
 | 3 | governance: source role/actor and review rule | consumer policy / module rules |
 | 4 | transfer proof: binding to lot (`work_item_id`) and project (`app`/`workstream`, native), reviewed revision identity and reviewing actor, proof source, staleness rule, independence rule, refusal codes | consumer policy; codes published with the contract |
 | 5 | module declaring the five types (name, content) | pilot decision |
-| 6 | reliable observation source: shape, attestation, freshness | #4425 publishes the `ameesh-observations/1` projection, the native staging attestations, the supersession/freshness rules and the fail-closed reader; the QA envelope waits for the external IMA #796 contract |
+| 6 | reliable observation source: shape, attestation, freshness | #4425 publishes the `ameesh-observations/1` projection, the native staging attestations, the supersession/freshness rules and the fail-closed reader; the QA envelope waits for the external Contoso #796 contract |
 
 ### Seam unchanged
 
@@ -304,26 +304,26 @@ caller-supplied verifier and no client boolean. A field that needs more asks
 for **one more declared collection**, read in the same transaction; absent ⇒
 `source-unavailable`, never a private SQL read by C.
 
-## Approval bridge IMA/GitHub (#4006, C of #2846)
+## Approval bridge Contoso/GitHub (#4006, C of #2846)
 
 Owner decision **#143364** (option a, signed 27/10 06:58Z, approval #132): no
 new token. The bureau reuses an existing GitHub token that already reads the
-IMA repository's issues, keeps it in the bureau vault on `bureau-goal` (0600)
+Contoso repository's issues, keeps it in the bureau vault on `bureau-goal` (0600)
 and records its name and real scopes on lot **#4005**, never its value. There
 is **one reader**, on `bureau-goal`; agent hosts read a local read-only
 projection and never call GitHub themselves.
 
 ### Source and authority
 
-The source is the IMA-owned record: issue
-`thepackengers/issue-manager-agent#704`, its comments and state. IMA remains
+The source is the Contoso-owned record: issue
+`contoso/contoso-agent#704`, its comments and state. Contoso remains
 the decision authority; this bridge only *reads* the records and normalises
 them. `source=api` is never an authority (it is refused by
 `require_approval(..., source="api")`). The authority's name is not a code
 constant (#4259): it is `approvals.authority` in the configuration, mandatory
-and without default (`ima` for the TPK mesh); the reader writes it into the
+and without default (`contoso` for the Contoso mesh); the reader writes it into the
 projection, and a projection whose `authority` differs from the host's
-configured one is refused (`projection-source`). No IMA database, API or private content is copied into
+configured one is refused (`projection-source`). No Contoso database, API or private content is copied into
 this repository.
 
 An owner approval is a comment that:
@@ -401,16 +401,16 @@ or approver therefore cannot be substituted for the expected one.
 ```json
 {
   "approvals": {
-    "authority": "ima",
-    "projection": "/var/lib/ameesh/approvals/ima-704.json",
+    "authority": "contoso",
+    "projection": "/var/lib/ameesh/approvals/contoso-704.json",
     "max_age_s": 300,
     "owner_uid": 0,
     "source": {
-      "repo": "thepackengers/issue-manager-agent",
+      "repo": "contoso/contoso-agent",
       "issue": 704,
       "approvers": ["smichea"],
-      "artifact_repos": ["thepackengers/home"],
-      "token_file": "/etc/ameesh/secrets/ima-github.token",
+      "artifact_repos": ["contoso/home"],
+      "token_file": "/etc/ameesh/secrets/contoso-github.token",
       "api_base": "https://api.github.com",
       "ttl_s": 300,
       "timeout_s": 10,
@@ -480,8 +480,8 @@ runs only from `bureau-goal` with the real #704 fixture
 real qualification once the #4005 token is recorded. The fixture file stays
 in the bureau vault, never in Git. A read-only pre-check from an existing
 host token on 27/10 normalised the two owner approvals cited by the Process
-contract (P1 `d918149…:knowledge/architecture/ima-ameesh-work-contract.md`,
-Process `6c771e2…:knowledge/architecture/ima-ameesh-process-contract.md`);
+contract (P1 `d918149…:knowledge/architecture/contoso-ameesh-work-contract.md`,
+Process `6c771e2…:knowledge/architecture/contoso-ameesh-process-contract.md`);
 it is not the official bureau qualification and does not replace #4005.
 
 ### Discriminating cases proposed for review (no code)
@@ -497,14 +497,14 @@ Witnesses name the level they observe: **C** = the verifier callable
 | `revision_transfer` | #4007: see the refusal contract in [Revision transfer](#revision-transfer-4007-a-of-2846) (existing codes only, the bridge code in `facts["detail"]`) |
 | `observations` | without a fresh projection: any staging/preprod advance → C `source-unavailable`, B `verifier-refused`, no effect (rollback). With a fresh projection: a valid record referenced by an accepted receipt is accepted; a revoked, superseded, expired or future record is absent → C `evidence-missing`; a bad revision or environment → C `revision-mismatch` / `observation-result-mismatch` |
 
-## Observations journal IMA (#4425, B of #2846)
+## Observations journal Contoso (#4425, B of #2846)
 
 Owner decision #155437 (option a, signed 29/10 00:05Z, approval #146) makes
-IMA the trusted collector: deployments, QA results and human acceptances are
+Contoso the trusted collector: deployments, QA results and human acceptances are
 native observations, written through a local journal API and projected
 read-only to the hosts. Lot B implements the collector and the fail-closed
 reader; the real qualification runs from `bureau-goal` with the #4424
-credential, and the QA envelope waits for the external IMA #796 contract
+credential, and the QA envelope waits for the external Contoso #796 contract
 (nothing is invented).
 
 ### Journal and projection are distinct
@@ -581,7 +581,7 @@ revision), `source_revision`, `actor`, `observed_at`, `state`
   observations are **audit-only today**: no Process guard consumes
   `environment=acceptance` (the revision-transfer guard reads #4006 directly);
   wiring a consumer is a separate decision, not inferred here.
-* **QA IMA**: the envelope is the external IMA #796 contract. Until it exists,
+* **QA Contoso**: the envelope is the external Contoso #796 contract. Until it exists,
   a configured `qa` key is refused `reader-config` and no QA `pass`/`fail` is
   collected; the reader and the witness are ready for the contract.
 
@@ -681,7 +681,7 @@ client.
 * **Target revision**: the command's `workflow_ref` is an exact pin
   `owner/repo@<40-hex sha>:<path>`; a branch, a tag, a short sha or any other
   form binds to no exact approval and is refused.
-* **Proof source**: the `approvals` projection (IMA #704, `source=github`,
+* **Proof source**: the `approvals` projection (Contoso #704, `source=github`,
   authority read from the projection, i.e. the configured
   `approvals.authority`, #4259). The approval source and the contract version are module
   constants (`TRANSFER_APPROVAL_SOURCE`, `TRANSFER_CONTRACT`): no caller, test
@@ -743,9 +743,9 @@ is configuration, not code, and is recorded in each accepted proof
 ### Named limit
 
 The independence rule compares a GitHub login (the approver) with agent names
-(actor, assignee). If an agent ever posted on IMA #704 under the approver's
+(actor, assignee). If an agent ever posted on Contoso #704 under the approver's
 GitHub account, C could not tell; the bridge's author rule (`User`, configured
-approvers) and IMA remain the authority on who approved.
+approvers) and Contoso remain the authority on who approved.
 
 ### Proofs
 
@@ -756,22 +756,22 @@ API, verifiers installed by `install_verifiers`, projection read by
 receipt, and a revoked approval or a missing projection leaves no event and
 no pinned revision.
 
-## TPK admission (#4134, E of #2846)
+## Contoso admission (#4134, E of #2846)
 
-First native admission of the TPK Process revision (entry 1 of the #2846
+First native admission of the Contoso Process revision (entry 1 of the #2846
 breakdown) and the version reconciliation. A qualification, not product code:
 the admitted revision is pinned on a dedicated test lot; no consumer mapping is
-activated and no IMA upgrade is performed.
+activated and no Contoso upgrade is performed.
 
 ### Admitted revision and authority
 
 | object | value |
 |---|---|
-| publication pin | `thepackengers/home@83525afb03d4c70e23bdb70f80d9545c518dc15a:ameesh/processus/tpk-work-delivery.md` (merge of home#253, 2026-10-20T23:51:08Z; blob `6d677fe09e678d1e2ba1a11cf0e492585f574b45`) |
+| publication pin | `contoso/home@83525afb03d4c70e23bdb70f80d9545c518dc15a:ameesh/processus/contoso-work-delivery.md` (merge of home#253, 2026-10-20T23:51:08Z; blob `6d677fe09e678d1e2ba1a11cf0e492585f574b45`) |
 | card | 14 751 bytes, SHA-256 `1db5cd93bbd2cb231e7ccfb47dd55f8e7a0872e00c5f767bc431bc2ad01734f0`; `updated: 2026-10-16` |
 | workflow block | 42 lines, SHA-256 `4a39217ed5a2a31014a5ecb6bc7917d89c9e6e1208cc22ddbef17aac9c9f0b91`; byte-identical to the approved contract block |
-| approved contract | `thepackengers/issue-manager-agent@6c771e2e16bc04e8ce3b04a55df67ad4aca77cb8:knowledge/architecture/ima-ameesh-process-contract.md`; approval #704/6206927953 |
-| compiled | 14 stages, 46 edges, 7 types, initial `draft`, projection `thepackengers/3` |
+| approved contract | `contoso/contoso-agent@6c771e2e16bc04e8ce3b04a55df67ad4aca77cb8:knowledge/architecture/contoso-ameesh-process-contract.md`; approval #704/6206927953 |
+| compiled | 14 stages, 46 edges, 7 types, initial `draft`, projection `contoso/3` |
 
 The pin is the publication of the approved contract; the block comparison is
 raw (not a YAML re-normalisation). The card adds only presentation keys
@@ -779,7 +779,7 @@ raw (not a YAML re-normalisation). The card adds only presentation keys
 
 **Exact-artifact approval.** `revision_transfer` needs a current approval of
 the exact artifact named by `workflow_ref`. The #704 approval 6206927953
-approves the IMA contract, not the home card; the `APPROVED` review of home#253
+approves the Contoso contract, not the home card; the `APPROVED` review of home#253
 is a publication approval and C reads only #704 issue comments. With the real
 #704 projection (bureau G1, 2026-10-28T02:54Z: 4 approvals, 0 refusals,
 digest `5c3ce5e276db7e933ef47506450c8f02982bb691890485bf7d109effb4a49a2c`, source `a92afbd92236d3d516f2d9c3638dde031cd775aca33432d529d63447f1a49996`), the bridge answers
@@ -787,7 +787,7 @@ digest `5c3ce5e276db7e933ef47506450c8f02982bb691890485bf7d109effb4a49a2c`, sourc
 `verifier-refused` / `evidence-missing`. The owner approval of the exact pin
 must be posted on #704; the proposed text is in decision #154308 (owner
 `smichea`, no new authority). The projection must also declare
-`thepackengers/home` in `approvals.source.artifact_repos`, otherwise the whole
+`contoso/home` in `approvals.source.artifact_repos`, otherwise the whole
 projection is refused as out of scope.
 
 ### Version reconciliation
@@ -795,33 +795,33 @@ projection is refused as out of scope.
 | version | value | role |
 |---|---|---|
 | Process pin | home `83525afb03d4c70e23bdb70f80d9545c518dc15a` + card path | `workflow_ref` |
-| Process revision content | IMA `6c771e2e16bc04e8ce3b04a55df67ad4aca77cb8` | approved contract; approval 6206927953 |
-| native `workflow_version` | `1` | first admission sequence; **not** a TPK/IMA version (no numeric TPK version is published) |
+| Process revision content | Contoso `6c771e2e16bc04e8ce3b04a55df67ad4aca77cb8` | approved contract; approval 6206927953 |
+| native `workflow_version` | `1` | first admission sequence; **not** a Contoso version (no numeric Contoso version is published) |
 | native journal version | max `work_item_events.id` | `expected_version`; not a Process version |
-| IMA serving at publication | 1.11.0 @ `44a42555406f30939285316119c7c66e60d39c13` | card text; Dockerfile at `954cebc1ac8c97dda6993c545a46099d93871cdd` |
-| IMA committed qualification | 1.11.3 | historical relay 6293775913 |
+| Contoso serving at publication | 1.11.0 @ `44a42555406f30939285316119c7c66e60d39c13` | card text; Dockerfile at `954cebc1ac8c97dda6993c545a46099d93871cdd` |
+| Contoso committed qualification | 1.11.3 | historical relay 6293775913 |
 | bureau qualification | 1.11.4 @ `e15f3ef3a65a4b1f0d9ce995a45a5f5b857b4d8f` | historical relay 6293775913 |
-| IMA develop at 2026-10-28 | ameesh 1.16.0 + 8 fixes @ `92ae35324062957d5865606bf1332a47c36b3adf` | Dockerfile at `c7b0a82e36438e85ba9957b254036b2df0ae71e6`; not an admission authority |
+| Contoso develop at 2026-10-28 | ameesh 1.16.0 + 8 fixes @ `92ae35324062957d5865606bf1332a47c36b3adf` | Dockerfile at `c7b0a82e36438e85ba9957b254036b2df0ae71e6`; not an admission authority |
 | ameesh publication acceptance | 1.16.0 @ `fba44801e250b88aacd9fab7166115bead75935d` | past publication check |
 | ameesh installed / staging | 1.26.0 @ `904cefc74acf6b18c2e5133a776e6e18719bc5ac` (three VMs) | code of the admission; A and C installed |
 
 The admission authority is the installed 1.26.0/904cefc (A and C active, with
 `process-verifier-install/1` `installed: true`), the exact pin and the exact
-owner approval of that pin. The IMA serving version is not upgraded by this
+owner approval of that pin. The Contoso serving version is not upgraded by this
 admission; the card's "serving pin remains 1.11.0" is a publication-time
 statement. A new card or contract revision is a new explicit transfer, version
 +1, never a silent adoption. `0` remains the unpinned default.
 
 ### Receipt and witnesses
 
-* Card pin/content: `tests/test_4134_process_admission.TpkCardPinTest` on the
+* Card pin/content: `tests/test_4134_process_admission.ContosoCardPinTest` on the
   real card fixture (file SHA-256, compiled shape, 42-line block SHA-256).
-* Deterministic refusal: `TpkAdmissionTest.test_refusal_without_pin_approval`
+* Deterministic refusal: `ContosoAdmissionTest.test_refusal_without_pin_approval`
   on the real #704 fixture and the real B registry; no event, no pinned
   revision, `approval-missing` in the `verifier-refused` message.
 * Configuration prerequisite:
   `test_home_artifact_requires_artifact_repos` (the projection is refused
-  when `artifact_repos` omits `thepackengers/home`).
+  when `artifact_repos` omits `contoso/home`).
 * Head change and revocation: `test_head_change_is_refused` and
   `test_revoked_approval_is_refused` (synthetic approvals, real card/registry).
 * Installation: `test_revision_transfer_installation_receipt` (contract,

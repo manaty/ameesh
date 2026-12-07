@@ -10,9 +10,9 @@ design [`7633-hote-avatars-pod.md`](../../../docs/design/7633-hote-avatars-pod.m
 aucun agent n'applique ce chart, et aucun secret n'y figure.
 
 Le runbook de qualification, la mise à jour/retour arrière et la passation
-TPK/IMA sont dans
+Contoso sont dans
 [`docs/ops/qualification-hote-pod.md`](../../../docs/ops/qualification-hote-pod.md).
-La qualification réelle sur `tpk-stg` (Q-TPK) est **hors série** : le chart
+La qualification réelle sur `contoso-stg` (Q-Contoso) est **hors série** : le chart
 livre les manifestes et la procédure, pas le déploiement.
 
 ## Objets rendus
@@ -120,7 +120,7 @@ network:
 - Elle **ne filtre pas l'intra-pod** (les conteneurs partagent le namespace
   réseau) : c'est la limite assumée du design §5.1, pas une garde.
 - L'**application** dépend du CNI. `kind` accepte les objets mais ne prouve
-  pas le filtrage ; Q-TPK le qualifie (voir le runbook).
+  pas le filtrage ; Q-Contoso le qualifie (voir le runbook).
 
 ## Ressources des conteneurs (#9676)
 
@@ -370,7 +370,7 @@ jetable, prouve que la quota refuse un second pod, que le PDB compte 1 pod et
 0 interruption, et vérifie le digest, le `preStop` et les labels dans le
 rendu. Il rend `77` si `kind`/`kubectl`/`docker`/PyYAML manque ou si
 `AMEESH_TEST_DSN` n'est pas posé : **non-concluant, jamais vert**. L'effet
-réel de la NetworkPolicy n'est pas prouvé par kind (CNI) : Q-TPK le qualifie.
+réel de la NetworkPolicy n'est pas prouvé par kind (CNI) : Q-Contoso le qualifie.
 
 ```sh
 AMEESH_TEST_DSN=postgresql://… ./deploy/k8s/pod-witness/preuve-isolation-comptes.sh
@@ -390,8 +390,8 @@ tourne sur la tête gelée (canon §3/§11 bis), le pilote le lance à la main.
   contre l'admin du cluster : limites du design §5.1.
 - Pas de fournisseur de pods enfants (`pod_hosts`, RBAC, admission, TTL) :
   tranche P4, dans `deploy/k8s/pod-provisioner/`.
-- Pas de déploiement ni de qualification sur TPK : le runbook et la passation
-  sont prêts, Q-TPK est un lot TPK/IMA hors série.
+- Pas de déploiement ni de qualification sur Contoso : le runbook et la passation
+  sont prêts, Q-Contoso est un lot Contoso hors série.
 
 ## Fichiers
 

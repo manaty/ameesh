@@ -274,9 +274,9 @@ The owner has already undertaken anonymous-volume cleanup. Do not start a
 second prune while it runs. Keep all named volumes in
 [the preservation manifest](operations/411-docker-volumes-keep.json), even
 the five that had no container reference. In particular, preserve the four
-`nexlink-page_*` data/config volumes, `tpk-dbg-bundle`, the two ameesh database
+`nexlink-page_*` data/config volumes, `contoso-dbg-bundle`, the two ameesh database
 volumes, both codex review databases, all ten `supabase_db_sophia-cost-order-*`
-volumes and `tpk-browser-extension_pgdata`. Preserve all referenced anonymous
+volumes and `contoso-browser-extension_pgdata`. Preserve all referenced anonymous
 volumes as well; stopped containers still count as references.
 
 After that prune ends, the proposed next action is **cache only**:

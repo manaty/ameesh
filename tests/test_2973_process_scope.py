@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#2973 : chemins Process relatifs au périmètre ameesh.
 
-La fédération réelle (home de ThePackengers) roote le membre à `.` et déclare
+La fédération réelle (home de Contoso) roote le membre à `.` et déclare
 `extensions.ameesh.scope: ameesh` comme un filtre de chemins ; sa carte Process
 vit sous `ameesh/processus/`. Elle est une règle (valide, injectée) ; une carte
 hors `processus/` ou hors périmètre ne l'est pas ; un bundle sans périmètre et
@@ -19,7 +19,7 @@ from .test_canon import commit_all, write
 from .test_l43_perimetre_hote import HOST, _Canons, codes
 from .test_l538_process_inject import REGLE, TITRE, carte
 
-CARTE = "ameesh/processus/tpk-work-delivery.md"
+CARTE = "ameesh/processus/contoso-work-delivery.md"
 
 
 class ProcessPerimetreTest(_Canons, unittest.TestCase):

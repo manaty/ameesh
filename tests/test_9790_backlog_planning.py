@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#9790 (manaty/ameesh#7044) : planification du backlog par un planificateur
-externe (IMA).
+externe (Contoso).
 
 1. `work subject add --order N` : phase ordonnée, idempotente (0636) ;
 2. un lot qui a des parts (`part_of`) est un conteneur dans la prévision de
@@ -177,37 +177,37 @@ class UniqueRefLookupTest(PgTestCase):
         self.db.execute("TRUNCATE work_items, work_creation_gate CASCADE")
 
     def test_lookup_across_projects_and_states(self):
-        a = work.add(self.db, title="a", app="nexlink", unique_ref="ima:a#1")
-        b = work.add(self.db, title="b", app="ameesh", unique_ref="ima:b#2")
+        a = work.add(self.db, title="a", app="nexlink", unique_ref="contoso:a#1")
+        b = work.add(self.db, title="b", app="ameesh", unique_ref="contoso:b#2")
         work.close(self.db, b["id"], abandoned=True)
-        out = work.by_unique_refs(self.db, ["ima:b#2", " ima:a#1 ", "ima:b#2", "ima:none"])
-        self.assertEqual(out["unique_refs"], ["ima:b#2", "ima:a#1", "ima:none"])
+        out = work.by_unique_refs(self.db, ["contoso:b#2", " contoso:a#1 ", "contoso:b#2", "contoso:none"])
+        self.assertEqual(out["unique_refs"], ["contoso:b#2", "contoso:a#1", "contoso:none"])
         self.assertEqual([(r["id"], r["project"], r["state"]) for r in out["lots"]],
                          [(b["id"], "ameesh", "closed"), (a["id"], "nexlink", "intake")])
-        self.assertEqual(out["missing"], ["ima:none"])
+        self.assertEqual(out["missing"], ["contoso:none"])
         # la clé est à la casse près
-        self.assertEqual(work.by_unique_refs(self.db, ["IMA:A#1"])["missing"], ["IMA:A#1"])
+        self.assertEqual(work.by_unique_refs(self.db, ["Contoso:A#1"])["missing"], ["Contoso:A#1"])
         with self.assertRaises(work.WorkError):
             work.by_unique_refs(self.db, [])
         with self.assertRaises(work.WorkError):
             work.by_unique_refs(self.db, ["k%d" % i for i in range(work.MAX_UNIQUE_REFS + 1)])
 
     def test_cli_repeated_and_stdin(self):
-        a = work.add(self.db, title="a", app="nexlink", unique_ref="ima:a#1")
-        b = work.add(self.db, title="b", app="ameesh", unique_ref="ima:b,2")
-        proc = self.mesh("work", "show", "--unique-ref", "ima:a#1", "--unique-ref", "ima:b,2",
+        a = work.add(self.db, title="a", app="nexlink", unique_ref="contoso:a#1")
+        b = work.add(self.db, title="b", app="ameesh", unique_ref="contoso:b,2")
+        proc = self.mesh("work", "show", "--unique-ref", "contoso:a#1", "--unique-ref", "contoso:b,2",
                          "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
         self.assertEqual([r["id"] for r in out["lots"]], [a["id"], b["id"]])
         proc = subprocess.run(
             [sys.executable, "-m", "ameesh.main", "work", "show", "--unique-ref", "-"],
-            input="ima:b,2\n\nima:none\n", capture_output=True, text=True,
+            input="contoso:b,2\n\nima:none\n", capture_output=True, text=True,
             timeout=scaled(60), env=self.env(), cwd=self.tmp)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("ima:b,2 → #%d b (ameesh, intake)" % b["id"], proc.stdout)
-        self.assertIn("ima:none → not found", proc.stdout)
-        proc = self.mesh("work", "show", str(a["id"]), "--unique-ref", "ima:a#1")
+        self.assertIn("contoso:b,2 → #%d b (ameesh, intake)" % b["id"], proc.stdout)
+        self.assertIn("contoso:none → not found", proc.stdout)
+        proc = self.mesh("work", "show", str(a["id"]), "--unique-ref", "contoso:a#1")
         self.assertEqual(proc.returncode, 1, proc.stdout)
         self.assertIn("not both", proc.stderr)
         proc = self.mesh("work", "show")
@@ -216,8 +216,8 @@ class UniqueRefLookupTest(PgTestCase):
         self.assertEqual(json.loads(proc.stdout)["id"], a["id"])
 
 
-class ImaRoundTripTest(PgTestCase):
-    """#9798 : l'aller-retour d'IMA chaîne les quatre gestes (Fini quand de
+class ContosoRoundTripTest(PgTestCase):
+    """#9798 : l'aller-retour de Contoso chaîne les quatre gestes (Fini quand de
     manaty/ameesh#7044) : epic GitHub → phases ordonnées, lot conteneur,
     dépendances lues en masse, lien inter-projets par unique-ref ; rejoué,
     il ne crée rien."""
@@ -228,11 +228,11 @@ class ImaRoundTripTest(PgTestCase):
         self.db.execute("TRUNCATE work_subjects RESTART IDENTITY")
 
     def mirror(self):
-        """Une passe du miroir : ce qu'IMA écrit depuis l'epic GitHub."""
+        """Une passe du miroir : ce que Contoso écrit depuis l'epic GitHub."""
         created = []
         for slug, order in (("phase-2", 2), ("phase-1", 1)):
             _, new = work_subjects.add(self.db, slug, slug.title(), project=self.HOME,
-                                       order=order, actor="ima")
+                                       order=order, actor="contoso")
             created.append(new)
         ids = {}
         for key, app, phase, minutes in (("epic", self.HOME, "phase-1", "10h"),
@@ -240,18 +240,18 @@ class ImaRoundTripTest(PgTestCase):
                                          ("part-b", self.HOME, "phase-1", "1h"),
                                          ("suite", self.HOME, "phase-2", "1h"),
                                          ("amont", self.OTHER, None, "1h")):
-            ref = "ima:gh#%s" % key
+            ref = "contoso:gh#%s" % key
             existing = work.existing_by_unique_ref(self.db, ref)
             row = existing or work.add(self.db, title=key, app=app, unique_ref=ref,
                                        footprint=["src/%s" % key])
             created.append(existing is None)
             ids[key] = row["id"]
             if existing is None:
-                estimates.set_estimate(self.db, row["id"], minutes, actor="ima")
+                estimates.set_estimate(self.db, row["id"], minutes, actor="contoso")
                 if phase:
-                    work_subjects.attach(self.db, row["id"], phase, actor="ima")
+                    work_subjects.attach(self.db, row["id"], phase, actor="contoso")
         # le prérequis inter-projets se résout par sa clé, pas par un numéro
-        found = work.by_unique_refs(self.db, ["ima:gh#amont"])
+        found = work.by_unique_refs(self.db, ["contoso:gh#amont"])
         self.assertEqual([(r["id"], r["project"]) for r in found["lots"]],
                          [(ids["amont"], self.OTHER)])
         edges = dependencies.bulk(self.db, ids=sorted(ids.values()))
@@ -259,12 +259,12 @@ class ImaRoundTripTest(PgTestCase):
                  for e in row["dependencies"]}
         for key in ("part-a", "part-b"):  # un lien rejoué n'est pas recréé
             created.append(dependencies.add_link(self.db, ids[key], ids["epic"],
-                                                 "part_of", actor="ima"))
+                                                 "part_of", actor="contoso"))
         # un prérequis rejoué sur un lot fermé serait refusé : le miroir lit
         # d'abord toutes les arêtes, satisfaites comprises
         for lot_, blocker in ((ids["suite"], ids["epic"]), (ids["part-a"], ids["amont"])):
             if (lot_, blocker) not in known:
-                created.append(dependencies.add(self.db, lot_, blocker, actor="ima"))
+                created.append(dependencies.add(self.db, lot_, blocker, actor="contoso"))
         return ids, created, edges
 
     def test_round_trip_then_replay(self):

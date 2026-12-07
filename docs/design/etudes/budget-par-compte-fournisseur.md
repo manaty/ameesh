@@ -3,7 +3,7 @@ type: Study
 title: "Study — a shared daily USD budget per provider billing account (OpenAI 100 $/day, DeepSeek 100 $/day)"
 description: "Billing account identity independent of key, agent, harness and host; calendar-day envelope in Europe/Paris; atomic admission by dollar reservation in the central database; conservative settlement; coverage boundary; migration and CLI. Design note for owner review before implementation (lot #1469, issue #1101)."
 status: decided
-tags: [budget, cout, compte, fournisseur, openai, deepseek, admission, reservation, tpk]
+tags: [budget, cout, compte, fournisseur, openai, deepseek, admission, reservation, contoso]
 generated: { by: "ameesh-dev7/claude-opus-5-5", at: "2026-10-15T04:00:00+02:00" }
 sources:
   - { resource: "../decisions/0019-budgets-et-routage.md", title: "Decision 0019 (budgets and routing)" }
@@ -13,7 +13,7 @@ sources:
 
 # Design note: daily budget per provider account
 
-Lot #1469, issue #1101. Required for 1.11.0 (TPK). Sensitive class (money,
+Lot #1469, issue #1101. Required for 1.11.0 (Contoso). Sensitive class (money,
 concurrency, SQL): two review families. This note is for the owner to decide
 before any code is written.
 
@@ -136,9 +136,9 @@ fact. For OpenAI, there is no balance reading yet. External usage is not seen
 until a usage API source is added (proposed as a later lot). The docs will say
 so in those words.
 
-**IMA consumer.** No IMA adapter exists in the ameesh source. If IMA calls the
+**Contoso consumer.** No Contoso adapter exists in the ameesh source. If Contoso calls the
 providers itself, it is outside the boundary unless it goes through the relay
-(the recommended path). Adoption: IMA's pin moves from `9de79648` to the 1.11.0
+(the recommended path). Adoption: Contoso's pin moves from `9de79648` to the 1.11.0
 tag. The adapter declares its `billing_account` and goes through the relay with
 its agent token.
 

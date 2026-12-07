@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#4425 : journal d'observations IMA, projection derivee et lecteur fail-closed.
+"""#4425 : journal d'observations Contoso, projection derivee et lecteur fail-closed.
 
 Aucune base et aucun reseau : le journal, la projection, les etats derives et
 les refus stables sont prouves sur des fixtures. Le collecteur reel est
@@ -41,7 +41,7 @@ def observation(
 
 
 def identity(**overrides) -> po.ObservationIdentity:
-    values = dict(authority="ima", journal_id="ima",
+    values = dict(authority="contoso", journal_id="contoso",
                   repos=("manaty/ameesh",), issues=())
     values.update(overrides)
     return po.ObservationIdentity(**values)
@@ -56,7 +56,7 @@ class Bench(unittest.TestCase):
         self.projection_path = os.path.join(self.directory, "projection.json")
         self.source = po.Source(
             journal=self.journal_path, projection=self.projection_path,
-            authority="ima", journal_id="ima",
+            authority="contoso", journal_id="contoso",
             repos=("manaty/ameesh",), issues=(), staging_app="ameesh")
 
     def journal(self, *, write: bool = True) -> po.Journal:
@@ -79,9 +79,9 @@ class Bench(unittest.TestCase):
         self.assertEqual(written, "written")
         return po.load_projection(
             {"observations": {
-                "authority": "ima", "projection": self.projection_path,
+                "authority": "contoso", "projection": self.projection_path,
                 "max_age_s": 300,
-                "source": {"journal_id": "ima",
+                "source": {"journal_id": "contoso",
                            "repos": ["manaty/ameesh"], "issues": []}}},
             now=now)
 
@@ -242,9 +242,9 @@ class ProjectionTest(Bench):
         journal.supersede("obs-1", "obs-2", reason="next-deployment")
         projection = self.projection(journal)
         loaded = self.write_and_load(projection)
-        self.assertEqual(loaded.authority, "ima")
+        self.assertEqual(loaded.authority, "contoso")
         self.assertEqual(loaded.digest, projection.digest)
-        self.assertEqual(loaded.source["journal_id"], "ima")
+        self.assertEqual(loaded.source["journal_id"], "contoso")
         self.assertEqual(loaded.source["entries"], 3)
         self.assertEqual(loaded.collector["host"], "bureau-goal")
         self.assertEqual(len(loaded.observations), 2)
@@ -256,9 +256,9 @@ class ProjectionTest(Bench):
     def test_missing_stale_future_and_invalid_projection(self):
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW)
         self.assertEqual(raised.exception.code, "projection-missing")
@@ -268,17 +268,17 @@ class ProjectionTest(Bench):
         po.write_projection(projection, self.projection_path)
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW + dt.timedelta(hours=1))
         self.assertEqual(raised.exception.code, "projection-stale")
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW - dt.timedelta(minutes=5))
         self.assertEqual(raised.exception.code, "projection-future")
@@ -295,9 +295,9 @@ class ProjectionTest(Bench):
             json.dump(payload, handle)
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW)
         self.assertEqual(raised.exception.code, "projection-digest")
@@ -323,9 +323,9 @@ class ProjectionTest(Bench):
         os.chmod(self.projection_path, 0o664)
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW)
         self.assertEqual(raised.exception.code, "projection-permissions")
@@ -333,9 +333,9 @@ class ProjectionTest(Bench):
         os.chmod(self.directory, 0o775)
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW)
         self.assertEqual(raised.exception.code, "projection-permissions")
@@ -457,7 +457,7 @@ class ProjectionTest(Bench):
         other.record(observation("obs-1"))
         source = po.Source(
             journal=other_path, projection=self.projection_path,
-            authority="ima", journal_id="ima",
+            authority="contoso", journal_id="contoso",
             repos=("manaty/ameesh",), issues=(), staging_app="ameesh")
         late = po.build_projection(
             source, other, now=NOW + dt.timedelta(minutes=1),
@@ -472,10 +472,10 @@ class ProjectionTest(Bench):
         po.write_projection(projection, self.projection_path)
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
                                   "max_age_s": 1,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW + dt.timedelta(seconds=120))
         self.assertEqual(raised.exception.code, "projection-stale")
@@ -494,9 +494,9 @@ class ProjectionTest(Bench):
         os.chmod(self.projection_path, 0o644)
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW)
         self.assertEqual(raised.exception.code, "projection-invalid")
@@ -520,9 +520,9 @@ class ProjectionTest(Bench):
         os.chmod(self.projection_path, 0o644)
         with self.assertRaises(po.ProjectionError) as raised:
             po.load_projection(
-                {"observations": {"authority": "ima",
+                {"observations": {"authority": "contoso",
                                   "projection": self.projection_path,
-                                  "source": {"journal_id": "ima",
+                                  "source": {"journal_id": "contoso",
                                              "repos": [], "issues": []}}},
                 now=NOW)
         self.assertEqual(raised.exception.code, "projection-invalid")
@@ -631,13 +631,13 @@ class ReaderTest(Bench):
 class ConfigurationTest(unittest.TestCase):
     def _section(self, **overrides):
         section = {
-            "authority": "ima",
-            "journal": "/var/lib/ameesh/observations/ima.jsonl",
-            "projection": "/var/lib/ameesh/observations/ima.json",
+            "authority": "contoso",
+            "journal": "/var/lib/ameesh/observations/contoso.jsonl",
+            "projection": "/var/lib/ameesh/observations/contoso.json",
             "source": {
-                "journal_id": "ima",
+                "journal_id": "contoso",
                 "repos": ["manaty/ameesh"],
-                "issues": ["thepackengers/issue-manager-agent#704"],
+                "issues": ["contoso/contoso-agent#704"],
                 "staging": {"state_dir": "/home/agent/.local/state/ameesh",
                             "app": "ameesh",
                             "hosts": ["ameesh-agents-1", "ameesh-agents-2",
@@ -652,10 +652,10 @@ class ConfigurationTest(unittest.TestCase):
 
     def test_source_from_config(self):
         source = po.source_from_config(self._section())
-        self.assertEqual(source.authority, "ima")
+        self.assertEqual(source.authority, "contoso")
         self.assertEqual(source.repos, ("manaty/ameesh",))
         self.assertEqual(source.issues,
-                         ("thepackengers/issue-manager-agent#704",))
+                         ("contoso/contoso-agent#704",))
         self.assertTrue(source.acceptances)
         self.assertEqual(source.ttl_s, 300)
 

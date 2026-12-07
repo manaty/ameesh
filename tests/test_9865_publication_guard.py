@@ -94,7 +94,7 @@ class RefusalTest(unittest.TestCase):
         self.assertIn("acme/secret-app#5 (title)",
                       gp.refusal(comment("about the key leak"), index=idx))
         # un titre d'un seul mot aussi, en mot entier
-        for title in ("env_mytpk", "OpenAI"):
+        for title in ("env_mycontoso", "OpenAI"):
             idx = index(titles={PRIVATE: [(527, title)]}, declared=[PRIVATE])
             self.assertIn("acme/secret-app#527 (title)",
                           gp.refusal(comment("see %s." % title.lower()), index=idx))

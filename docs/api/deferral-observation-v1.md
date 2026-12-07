@@ -1,7 +1,7 @@
 # Deferral observation, version 1 (`ameesh-deferral/1`)
 
 Contract element of the [external module public contract v1](module-contract-v1.md),
-tranche **E3b** of the [IMA mapping](../design/ima-public-contract-mapping.md)
+tranche **E3b** of the [Contoso mapping](../design/contoso-public-contract-mapping.md)
 ([#7675](https://github.com/manaty/ameesh/issues/5868), under
 [#5827](https://github.com/manaty/ameesh/issues/5827)). It answers one question:
 *why does this agent not run a turn right now?* — with a bounded, closed and
@@ -65,7 +65,7 @@ constants, so a rename cannot silently change the mapping.
 * No free text is copied: the operator/runner text stays in `status_text`,
   and no prompt, mail body, payload or credential enters the block.
 * The accounting state is **not** restated. `accounting.state` (see
-  [`ameesh-turn-observation/1`](../EXPLOITATION.md#observation-dun-tour--ameesh-turn-observe-tpk-2167-lot-2894-b))
+  [`ameesh-turn-observation/1`](../EXPLOITATION.md#observation-dun-tour--ameesh-turn-observe-contoso-2167-lot-2894-b))
   remains authoritative, including when the ledger evidence is ambiguous: the
   native reservation is retained and the block never claims the work failed or
   was settled. A deferred block and `accounting.state == "unknown"` coexist.
@@ -92,7 +92,7 @@ field, its type or its meaning does not change. A consumer ignores unknown
 fields, requires `schema`, and reads an unknown `reason` or `state` as
 `unknown`, never as success or availability. Removing a reason, or narrowing
 the block, is a breaking change under the public contract's compatibility
-rule. The proposed IMA adoption and the removal of its private pressure /
+rule. The proposed Contoso adoption and the removal of its private pressure /
 scheduling overrides remain tracked in
-[IMA#1803](https://github.com/thepackengers/issue-manager-agent/issues/1803);
+Contoso#1803;
 this document alone does not close that request.
