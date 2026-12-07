@@ -63,6 +63,7 @@ class PacketReadyLotsTest(unittest.TestCase):
         self.assertFalse([line for line in self.logs if "not prepared" in line], self.logs)
         self.assertEqual(self.titles(), {9001: "lot 9001", 9002: "lot 9002"})
         self.assertEqual(sorted(call.args[2] for call in self.send.call_args_list), ["pilot"])
+        self.assertEqual(self.send.call_args.kwargs["payload"]["lots"], [9001, 9002])
 
     def test_entrees_entieres_et_illisibles(self):
         self.assertEqual(

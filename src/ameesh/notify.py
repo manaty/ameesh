@@ -4995,6 +4995,8 @@ class Notifier:
                            "idle_agents"):
                 if alert.get(field_) is not None:
                     payload[field_] = alert[field_]
+            if kind == "packet_ready_waiting" and alert.get("lots") is not None:
+                payload["lots"] = _alert_lot_ids(alert)
             if kind == "mail_undeliverable":
                 # Contrat du courrier d'orchestrateur (L118/#3036) : le
                 # destinataire mort, la raison et le compte, pour que le
