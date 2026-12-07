@@ -3647,7 +3647,7 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
         deltas=_input_deltas(inputs),
         global_families=getattr(inputs, "global_families", ()),
         production_floor=inputs.policy.production_floor,
-        excluded_families=inputs.excluded_families)
+        excluded_families=getattr(inputs, "excluded_families", ()))
 
 
 def carried_plan(cfg, db, lot: int, sha: str, *,
@@ -4080,12 +4080,14 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
                 "is unreadable under the lock (%s: %s); the designation is left "
                 "to the recovery path"
                 % (type(exc).__name__, str(exc)[:200]))
-        if excluded - frozenset(inputs.excluded_families):
+        prepared_exclusions = frozenset(
+            getattr(inputs, "excluded_families", ()) or ())
+        if excluded - prepared_exclusions:
             return Unavailable(
                 "the reading is stale: the lot's review family exclusion was "
                 "extended during the pre-transaction reading; the designation "
                 "is left to the recovery path")
-        if excluded != frozenset(inputs.excluded_families):
+        if excluded != prepared_exclusions:
             inputs = dataclasses.replace(inputs, excluded_families=excluded)
     manual = _manual(tx, item)
     waiver = _effective_waiver(tx, item)
@@ -4921,7 +4923,7 @@ def designate(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
             # sans courrier, B/P1 dev4) : il est exclu, et l'attente est
             # journalisée si la couverture manque.
             excluded_now = {str(value or "").strip().lower()
-                            for value in inputs.excluded_families or ()
+                            for value in getattr(inputs, "excluded_families", ()) or ()
                             if str(value or "").strip()}
             live_seats = [seat for seat in _with_live_families(
                 db, _kept_seats(completion["shape"], item),
