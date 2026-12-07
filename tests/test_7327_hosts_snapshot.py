@@ -22,15 +22,17 @@ DONE = host_idle.DONE
 
 def reduce_activity(rows, *, limit=1000):
     """La lecture agrégée telle que `work.activity` la rend."""
-    def author(row):
-        return str(row.get('updated_by') or '')
-
-    def counts(row):
-        # #9968 : `intake`/`build` demandent un geste ; ailleurs, seule la
-        # mise à jour du titulaire compte, et un auteur inconnu compte.
+    def activity_ts(row):
+        if 'activity_ts' in row:
+            return row.get('activity_ts')
+        # Lignes pleines sans `activity_ts` (#9968) : la règle de repli de
+        # `host_idle._lot_activity` — état actif, auteur titulaire, ou doute.
         if row.get('state') in lifecycle.ACTIVE:
-            return True
-        return not author(row) or author(row) == str(row.get('assignee') or '')
+            return row.get('updated_ts')
+        author = str(row.get('updated_by') or '').strip()
+        if not author or author == str(row.get('assignee') or ''):
+            return row.get('updated_ts')
+        return None
 
     if len(rows) >= limit:
         open_rows = None
@@ -38,12 +40,11 @@ def reduce_activity(rows, *, limit=1000):
         open_rows = [dict({key: lot.get(key) for key in
                            ('id', 'state', 'assignee', 'planned_start', 'wake_ts',
                             'updated_ts')},
-                          updated_by=author(lot))
+                          activity_ts=activity_ts(lot))
                      for lot in rows if lot.get('state') not in DONE]
     return {'latest_updated_ts': max(
-        (row['updated_ts'] for row in rows
-         if row.get('updated_ts') is not None and counts(row)),
-        default=None), 'open': open_rows}
+        (activity_ts(row) for row in rows
+         if activity_ts(row) is not None), default=None), 'open': open_rows}
 
 
 class SnapshotEquivalenceTest(unittest.TestCase):
@@ -109,25 +110,35 @@ class SnapshotEquivalenceTest(unittest.TestCase):
     def test_9968_a_third_party_note_on_a_waiting_lot_is_identical(self):
         """Une note d'un autre acteur ne borne pas plus en agrégé qu'en plein.
 
-        Le lot reste dans `open` avec son auteur ; `latest_updated_ts` et
-        `project` appliquent la même règle, ouverte comme fermée.
+        `activity_ts` garde la dernière mise à jour qualifiante même quand une
+        note tierce lui succède : le repos ne recule pas. Les lignes pleines
+        sans `activity_ts` gardent la règle de repli (auteur du journal).
         """
-        rows = [self.open_lot(42, 'validated', updated_ts=NOW - 60,
-                              updated_by='mesh-design')]
+        rows = [self.open_lot(42, 'validated', updated_ts=NOW - 30,
+                              activity_ts=None)]
         out = self.assert_same(rows)
         self.assertEqual(out['state'], 'idle')
         self.assertEqual(out['idle_since'], 7600)
-        # La note du titulaire, elle, remet le repos à zéro.
+        # La note du titulaire à NOW-60 reste l'activité, malgré la note
+        # tierce plus récente : l'hôte n'est pas au repos.
+        rows = [self.open_lot(42, 'validated', updated_ts=NOW - 30,
+                              activity_ts=NOW - 60)]
+        self.assertEqual(self.assert_same(rows)['state'], 'busy')
+        # Pleines lignes sans `activity_ts` : la règle de repli (auteur
+        # connu tiers, titulaire, doute) est la même des deux côtés.
+        rows = [self.open_lot(42, 'validated', updated_ts=NOW - 60,
+                              updated_by='mesh-design')]
+        self.assertEqual(self.assert_same(rows)['state'], 'idle')
         rows = [self.open_lot(42, 'validated', updated_ts=NOW - 60,
                               updated_by='worker')]
         self.assertEqual(self.assert_same(rows)['state'], 'busy')
         # Une fermeture par un tiers ne compte pas non plus ; par le
         # titulaire, si.
         rows = [self.open_lot(43, 'closed', updated_ts=NOW - 60,
-                              updated_by='ameesh')]
+                              activity_ts=None)]
         self.assertEqual(self.assert_same(rows)['state'], 'idle')
         rows = [self.open_lot(43, 'closed', updated_ts=NOW - 60,
-                              updated_by='worker')]
+                              activity_ts=NOW - 60)]
         self.assertEqual(self.assert_same(rows)['state'], 'busy')
 
     def test_near_wake_and_future_wake_are_identical(self):

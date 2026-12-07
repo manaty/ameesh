@@ -148,18 +148,20 @@ def _turn_open(agent):
 def _lot_activity(lot):
     """#9968: the instant a lot update proves work by the host's agent.
 
-    Only a lot in an active state (`lifecycle.ACTIVE`: `intake`, `build`)
-    asks its holder for work: any update there bounds the quiet interval.
-    `qa`, `validated`, `blocked` and `waiting_human` wait on another actor,
-    and a note by a pilot or a mechanism on them is not work on the host;
-    a note by the holder still is (`updated_by` names the journal's last
-    author, the update's author). An unknown author (no journal line, empty
-    or missing `updated_by`) keeps the update: doubt never proves idle, as
-    for every unreadable source of this projection.
+    `activity_ts`, computed by `work.activity` (see
+    `storage.interface.WorkItems.lot_activity_ts`), is the last update that
+    counts as work here: any update of a lot in an active state (`intake`,
+    `build`), or of a waiting lot by its holder. It keeps the last qualifying
+    update even after a later note by another actor, so a third party's note
+    on a `validated` lot neither bounds nor moves the quiet interval back.
 
-    `updated_by` comes from the reduced `work.activity` projection (#7327);
-    a full lot row without it keeps the conservative pre-#9968 behaviour.
+    A full lot row without `activity_ts` (per-agent `items`, closed lots of
+    the legacy projection) falls back to the pre-#9968 materials: an active
+    state always counts; on a waiting lot only the holder's update counts
+    (`updated_by`); an unknown author counts, since doubt never proves idle.
     """
+    if 'activity_ts' in lot:
+        return resources.finite_float(lot.get('activity_ts'))
     updated = resources.finite_float(lot.get('updated_ts'))
     if updated is None:
         return None
@@ -663,11 +665,11 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
         # One aggregate read for every agent whose host can still prove idle
         # (#7327): the per-agent `items` read cost seconds per agent on the
         # live mesh, and the workstation timed out on a one-host view. The
-        # aggregate still includes closed lots through `latest_updated_ts`:
-        # work that closes a lot resets the quiet interval, and a truncated
-        # list cannot prove an idle host. #9968: the projection already drops
-        # a third actor's update on a lot waiting on that actor, for both
-        # `latest_updated_ts` and the per-lot `updated_by` read below.
+        # Aggregate still includes closed lots through `latest_updated_ts`:
+        # a close that is the holder's work resets the quiet interval, and a
+        # truncated list cannot prove an idle host. #9968: the projection
+        # already drops a third actor's update on a lot waiting on that actor,
+        # for both `latest_updated_ts` and the per-lot `activity_ts` below.
         # A host whose own reading already excludes rest only needs the
         # session lot, for the lease count and the hold filter: its full
         # per-agent lists cost seconds per view and cannot change the verdict

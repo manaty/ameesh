@@ -169,35 +169,46 @@ class HostIdleTest(unittest.TestCase):
         latest `updated_at` of every lot, whatever its author or state. A
         mesh-design note on a `validated` lot reset `idle_since` of the host
         of its assignee (AG2, 09:35 to 10:38), so the drained burst host
-        never halted. Only `intake`/`build` ask the holder for work; on
-        `qa`/`validated`/`blocked`/`waiting_human`/closed lots, only the
-        holder's own update counts. An unknown author keeps the conservative
-        pre-#9968 behaviour: doubt never proves idle.
+        never halted. The reduced projection now carries `activity_ts`, the
+        last update that is work for the holder; a later third-party note
+        does not erase it, or the quiet interval would move back.
         """
         waiting = dict(id=42, state='validated', assignee='worker',
-                       updated_ts=NOW - 60, updated_by='mesh-design')
+                       updated_ts=NOW - 60, activity_ts=None)
         out = self.project(lots=[waiting])
         self.assertEqual(out['state'], 'idle')
         self.assertEqual(out['idle_since'], 7600)
-        # The holder's own note on the same waiting lot is work.
-        self.assertEqual(self.project(lots=[dict(waiting, updated_by='worker')])['state'],
-                         'busy')
-        # Any update that puts the lot back in an active state is work,
-        # whoever wrote it: it asks the holder for a gesture.
+        # The holder's last qualifying update (NOW-60) is kept when a third
+        # party notes the lot at NOW-30: the interval must not move back.
+        qualified = dict(waiting, updated_ts=NOW - 30, activity_ts=NOW - 60)
+        self.assertEqual(self.project(lots=[qualified])['state'], 'busy')
+        out = self.project(lots=[qualified], idle_after_s=60)
+        self.assertEqual(out['state'], 'idle')
+        self.assertEqual(out['idle_since'], NOW - 60)
+        # An active state asks the holder for work, whoever wrote the update.
+        legacy = dict(id=42, state='validated', assignee='worker',
+                      updated_ts=NOW - 60)
         for state in ('intake', 'build'):
             with self.subTest(state=state):
-                self.assertEqual(self.project(lots=[dict(waiting, state=state)])['state'],
-                                 'busy')
-        # Every other state waits on another actor.
-        for state in ('qa', 'blocked', 'waiting_human', 'closed'):
+                out = self.project(lots=[dict(legacy, state=state,
+                                              updated_by='mesh-design')])
+                self.assertEqual(out['state'], 'busy')
+        # Full rows from `items` carry no `activity_ts`: a known third-party
+        # author on a waiting lot is ignored, the holder's own update counts,
+        # and an unknown author counts (doubt never proves idle).
+        for state in ('qa', 'validated', 'blocked', 'waiting_human', 'closed'):
             with self.subTest(state=state):
-                self.assertEqual(self.project(lots=[dict(waiting, state=state)])['state'],
-                                 'idle')
-        # No author (full row from `items`, or an unjournaled write) counts.
+                self.assertEqual(
+                    self.project(lots=[dict(legacy, state=state,
+                                            updated_by='mesh-design')])['state'],
+                    'idle')
+        self.assertEqual(self.project(lots=[dict(legacy, updated_by='worker')])['state'],
+                         'busy')
         for unknown in (None, ''):
             with self.subTest(updated_by=unknown):
-                self.assertEqual(self.project(lots=[dict(waiting, updated_by=unknown)])['state'],
-                                 'busy')
+                self.assertEqual(
+                    self.project(lots=[dict(legacy, updated_by=unknown)])['state'],
+                    'busy')
 
     def test_unknown_or_stale_is_never_idle(self):
         for reading in (self.reading(sampled_ts=NOW - 181),
