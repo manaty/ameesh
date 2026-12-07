@@ -25,7 +25,8 @@ No command, environment, arbitrary log output or credential is journaled.
 #9921: the exclusive start also serializes with a VM halt effect: the adapter
 takes the same advisory lock before committing a stop intent or running the
 halt command, and refuses while a sequence is in flight; a start refuses while
-a halt command was already sent (the OS may go down under the release).
+the halt command may run (from `halt intent`, committed before the command, so
+a crash after the effect leaves a durable blocker).
 """
 from __future__ import annotations
 
@@ -47,11 +48,14 @@ LIMIT = 1000
 HISTORY_LIMIT = 200
 HISTORY_MAX = 10000
 TERMINAL = frozenset(("completed", "partial", "failed", "unattested"))
-#: #9921: durable stop markers after which the halt command may already have
-#: run. A staging start refuses while one is current (the OS can go down mid
-#: release); earlier markers are still contestable by the adapter's re-read.
-HALT_SENT = frozenset(("halt sent", "halt deadline passed", "archive intent",
-                       "archive refused", "poweroff sent"))
+#: #9921: durable stop markers after which the halt command may run. `halt
+#: intent` is committed before `halt_argv`: a crash between the command and its
+#: `halt sent` commit leaves it as the latest durable marker, so it must block
+#: too. A staging start refuses while one is current (the OS can go down mid
+#: release); the earlier `poweroff intent` is still contestable by the
+#: adapter's in-lock re-read.
+HALT_MAY_RUN = frozenset(("halt intent", "halt sent", "halt deadline passed",
+                          "archive intent", "archive refused", "poweroff sent"))
 #: #5425: liveness fields of a snapshot, all absent from an older launcher's
 _LIVENESS = ("beat", "progress", "silence_s", "stall_s")
 #: #5558: last step of a host proved healthy by its run (installer, restart,
@@ -318,20 +322,22 @@ def hold_guard(db):
 
 
 def _halting_hosts(tx) -> list[str]:
-    """#9921: hosts whose halt command may already have run.
+    """#9921: hosts on which the halt command may run.
 
     The durable stop journal is the authority, not the latest event: a start
-    that only checks the log could miss a halt committed a moment earlier.
-    A stale generation/epoch is not current and does not block.
+    that only checks the log could miss a halt committed a moment earlier, and
+    a crash after `halt_argv` loses nothing durable because `halt intent` was
+    committed before the command. A stale generation/epoch is not current and
+    does not block.
     """
     rows = tx.query(
         "select distinct v.host from vm_adapter_requests v "
         "join host_lifecycle h on h.host=v.host "
         " and h.generation=v.generation and h.release_epoch=v.release_epoch "
         "where v.state='idle-drained' and v.status='pending' "
-        "and v.result in ('halt sent','halt deadline passed','archive intent',"
-        "'archive refused','poweroff sent') "
-        "and h.mode in ('draining','returning') order by v.host limit 8")
+        "and v.result = any(%s) "
+        "and h.mode in ('draining','returning') order by v.host limit 8",
+        (sorted(HALT_MAY_RUN),))
     return [str(row.get("host")) for row in rows if row.get("host")]
 
 
@@ -402,9 +408,10 @@ def record(db, snapshot: dict, *, exclusive: bool = False,
         others = {run: data for run, data in active.items() if run not in supersede}
         if others:
             raise Busy("staging sequence already running: " + ", ".join(others))
-        # #9921: a halt whose command may already have run means the OS can go
-        # down under the release. Refused (75, retried) until the host is
-        # stopped and returns, or the stop request is settled.
+        # #9921: the halt command may run once `halt intent` is durable (and
+        # did run if the process died before `halt sent`); the OS may go down
+        # under the release. Refused (75, retried) until the host is stopped
+        # and returns, or the stop request is settled.
         halting = _halting_hosts(tx)
         if halting:
             raise Busy("host halt in progress: " + ", ".join(halting))

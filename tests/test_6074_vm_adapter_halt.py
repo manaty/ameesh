@@ -36,8 +36,8 @@ class EnrollmentTest(unittest.TestCase):
     def test_markers_match_the_alert_reader(self):
         self.assertEqual(set(host_release.ADAPTER_HALTING), set(vm.HALTING))
         self.assertEqual(
-            staging_watch.HALT_SENT,
-            frozenset((set(vm.HALTING) - {vm.HALT_INTENT}) | {vm.POWEROFF_SENT}))
+            staging_watch.HALT_MAY_RUN,
+            frozenset(set(vm.HALTING) | {vm.POWEROFF_SENT}))
         self.assertLessEqual(set(host_release.ADAPTER_AGING), set(vm.PHASES))
         self.assertLessEqual(set(host_release.ADAPTER_IMMEDIATE), set(vm.HALTING))
         self.assertEqual(host_release.ADAPTER_POWERON_REFUSED, vm.POWERON_REFUSED)
@@ -145,8 +145,11 @@ class HaltTest(PgTestCase):
         with mock.patch("ameesh.staging_watch.active_run", return_value=idle):
             self.assertEqual(self.tick(), 'halt prepared')
         self.assertEqual(self.stop()['result'], 'halt intent')
-        # A long staging is a deliberate wait, not a halt deadline overrun:
-        # the intent is refreshed instead of aging into `halt deadline passed`.
+        # A sequence already in flight when the intent was committed (or an
+        # unreadable log) is a deliberate wait, not a halt deadline overrun:
+        # the intent is refreshed instead of aging into `halt deadline
+        # passed`. New starts are refused from `halt intent` on (durable
+        # blocker), so this path is defensive.
         self.age(400)
         with mock.patch("ameesh.staging_watch.active_run", return_value=active):
             self.assertEqual(self.tick(), refusal)

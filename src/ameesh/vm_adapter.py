@@ -50,7 +50,9 @@ committing a stop intent or running `halt_argv`, the tick takes the shared
 `staging.sequence` advisory lock and re-reads the log under it; a sequence
 that started after the evidence read is seen, and no start can slip between
 that read and the effect. The stop waits for the next tick once the sequence
-ends.
+ends. Symmetrically, a staging start refuses while the halt command may run:
+`halt intent` is committed before the command, so a crash after the effect
+still leaves a durable blocker.
 """
 from __future__ import annotations
 

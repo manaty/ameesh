@@ -158,9 +158,10 @@ class ExclusiveRecordTest(unittest.TestCase):
             self.start("mine")
         self.assertEqual(self.log.rows, [])
 
-    def test_a_prepared_halt_does_not_refuse_the_start(self):
-        # Up to `halt intent` the adapter re-reads the log under the same lock
-        # before the effect; staging wins and the halt waits for a later tick.
+    def test_no_durable_halt_does_not_refuse_the_start(self):
+        # Up to `poweroff intent` the adapter re-reads the log under the same
+        # lock before the effect; staging wins and the halt waits for a later
+        # tick.
         self.start("mine")
         self.assertEqual([r["data"]["run"] for r in self.log.rows], ["mine"])
 
@@ -239,9 +240,18 @@ class HaltingStartPgTest(PgTestCase):
         with self.assertRaisesRegex(staging_watch.Busy, "host halt in progress: vm"):
             self.start("halt-sent")
 
-    def test_a_halt_intent_still_lets_the_start_win(self):
+    def test_a_halt_intent_refuses_the_start(self):
+        # A crash after `halt_argv` and before its `halt sent` commit leaves
+        # `halt intent` as the latest durable marker: the command may have run.
         self.db.execute("UPDATE vm_adapter_requests SET result='halt intent'")
-        self.start("halt-intent")
+        with self.assertRaisesRegex(staging_watch.Busy, "host halt in progress: vm"):
+            self.start("halt-intent")
+
+    def test_a_poweroff_intent_still_lets_the_start_win(self):
+        # Before `halt intent` the adapter re-reads the log under the same
+        # lock before the command: staging wins and the halt waits.
+        self.db.execute("UPDATE vm_adapter_requests SET result='poweroff intent'")
+        self.start("poweroff-intent")
 
 
 class InheritedRunIdTest(unittest.TestCase):
