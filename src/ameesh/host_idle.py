@@ -179,6 +179,15 @@ def _lot_activity(lot):
     return None
 
 
+def wake_holds(lot, until):
+    """A scheduled wake of an open lot keeps its host busy when it falls
+    before `until`; a past wake not yet consumed holds too (no lower bound).
+    #9961: `host_release.release_check` reads the same rule over the drain
+    window, so the guard never lets through a window this projection ends."""
+    wake = resources.finite_float(lot.get('wake_ts'))
+    return lot.get('state') not in DONE and wake is not None and wake < until
+
+
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             fresh_within=180, capacity='burst', cost_eur_h=None, holds=None,
             runs_declared=None, cost=None, latest_ts=None, rest_after_s=None,
@@ -328,8 +337,7 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             only_session = False
         if updated is not None and not only_session:
             since = max(since, updated)
-        wake = resources.finite_float(lot.get('wake_ts'))
-        if lot.get('state') not in DONE and wake is not None and wake < now + idle_after_s:
+        if wake_holds(lot, now + idle_after_s):
             busy = True
     # Closed lots are absent from the reduced projection: their latest update
     # is carried separately, or a close would not reset the quiet interval.
