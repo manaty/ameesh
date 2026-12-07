@@ -838,8 +838,16 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
             worker.get("installed") or "inconnu", worker.get("version") or "inconnue",
             worker.get("detail") or "preuve runtime et canon conforme"))
         if worker["state"] != "rattrape":
-            lignes.append("  Rattrapage au bureau par mecanisme autorise ; sans tag : "
-                          "en retard, attend tag ; jamais en dessous.")
+            # #9941 : nommer l'etiquette du commit staging quand elle existe ;
+            # « attend tag » ne vaut que pour une tete non etiquetee.
+            tag = worker.get("tag")
+            if tag:
+                lignes.append("  taguée %s : rattrapage dû au bureau, "
+                              "ameesh-vm-adapter-catchup ; jamais en dessous."
+                              % tag)
+            else:
+                lignes.append("  Rattrapage au bureau par mecanisme autorise ; "
+                              "sans tag : en retard, attend tag ; jamais en dessous.")
     controles = attestation.get("controles_vm")
     if controles:
         #: #9623 : les copies root ne suivent pas le staging ; le dire dans la
