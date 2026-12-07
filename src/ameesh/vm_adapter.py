@@ -119,6 +119,11 @@ PHASES = (STOP_PREPARED, POWEROFF_SENT) + HALTING
 # server GET did not allow `poweron`; committed once, so the row ages from the
 # first refusal and host_release names the host past the stall bound.
 POWERON_REFUSED = 'poweron refused'
+# #9984 B (ameesh-cx2, #51971): durable wake intent. It is committed in the
+# tick's transaction, which ends before the provider call: a worker killed
+# after the provider accepted cannot roll the intent (nor `poweron_at`, nor
+# the return request) back. `poweron sent` journals the accepted call.
+POWERON_INTENT = 'poweron intent'
 POWERON_SENT = 'poweron sent'
 # Leave time for a candidate to start before also requesting its successor.
 # Election itself remains the authority that chooses the holder.
@@ -1096,6 +1101,28 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *, re
                 return
 
 
+def run_poweron_effects(db, policy, effects, provider):
+    """#9984 B (ameesh-cx2, #51971): run committed wake intents after their commit.
+
+    `_tick_host` commits the intent in its transaction (`poweron_at`, the
+    return request and the `poweron intent` marker) and hands the provider call
+    here: the effect never shares that transaction, so a worker killed after
+    the provider accepted cannot roll the proof back. The second transaction
+    only journals the accepted call; losing it leaves the durable intent,
+    which still forbids reading the host as off for staging.
+    """
+    for host, request in effects:
+        provider.action(policy['targets'][host], 'poweron')
+        with db.transaction() as tx:
+            q = Queue(tx)
+            control = q.control(host)
+            pending = q.pending(host)
+            if (control and pending and current(control, pending[0])
+                    and pending[0]['state'] == 'busy'
+                    and pending[0]['result'] == POWERON_INTENT):
+                q.finish(pending[0], 'pending', POWERON_SENT)
+
+
 def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None):
     """One bounded operator tick; never opens native claims itself.
 
@@ -1114,9 +1141,17 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
                     if policy['targets'][host].get('kind') == 'ci'
                     else stop_evidence)
     tick_state = []
+    effects = []
     try:
         result = _tick_host(cfg, db, policy, host, provider, probe=probe,
-                            evidence=evidence, tick_state=tick_state)
+                            evidence=evidence, tick_state=tick_state,
+                            effects=effects)
+        if result == POWERON_INTENT:
+            # The tick's transaction is committed: the wake intent is durable
+            # before the provider call. The call is replayed every tick until
+            # the provider reports the VM out of `stopped`.
+            run_poweron_effects(db, policy, effects, provider)
+            result = 'starting'
     except Exception:
         if tick_state:
             try:
@@ -1396,7 +1431,8 @@ def ci_ready(q, db, host, control, request, *, after, now):
     return 'ready'
 
 
-def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
+def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
+               effects):
     target = policy['targets'][host]
     store = storage.of(db)
     controls = {c['host']: c for c in store.host_lifecycle.listing()}
@@ -1702,26 +1738,31 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 if request.get('result') != POWERON_REFUSED:
                     q.finish(request, 'pending', POWERON_REFUSED)
                 return 'poweron not allowed'
-            # #9984 B (ameesh-cx2): a wake effect is serialized with a staging
-            # sequence, like the halt below. `poweron_at` stays durable until
-            # `healthy`, so a sequence that starts after this tick sees it.
+            # #9984 B (ameesh-cx2, #51971): the wake intent is committed by
+            # this tick's transaction; the provider call runs after that
+            # commit (`run_poweron_effects`). `poweron_at` stays durable until
+            # `healthy`, so the staging proof never reads this host as off
+            # once the wake is committed, even if the worker dies between the
+            # provider call and the next commit.
             refusal = staging_hold(tx)
             if refusal:
                 return refusal
             q.started(host)
-            provider.action(target, 'poweron')
-            if request.get('result') == POWERON_REFUSED:
-                q.finish(request, 'pending', POWERON_SENT)
-            return 'starting'
+            q.finish(request, 'pending', POWERON_INTENT)
+            effects.append((host, dict(request)))
+            return POWERON_INTENT
         if state == 'stopped':
             if observed['off_ts'] is None or now - observed['off_ts'] < policy['min_off_s']:
                 return 'off hysteresis'
             refusal = staging_hold(tx)
             if refusal:
                 return refusal
+            # Same split as `stopped in place`: durable intent first, effect
+            # after the commit (#9984 B, #51971).
             q.started(host)
-            provider.action(target, 'poweron')
-            return 'starting'
+            q.finish(request, 'pending', POWERON_INTENT)
+            effects.append((host, dict(request)))
+            return POWERON_INTENT
         if state != 'running':
             return 'provider transition'
         after = max(observed['on_ts'] or now, observed['poweron_ts'] or 0, control['requested_ts'])

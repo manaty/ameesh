@@ -279,6 +279,59 @@ class AdapterTest(PgTestCase):
         self.assertIn('staging in progress', result)
         self.provider.action.assert_not_called()
 
+    def staging_proof(self):
+        canon = SimpleNamespace(hosts=[SimpleNamespace(
+            title='burst', fiche=SimpleNamespace(data={'capacity': 'burst'}))])
+        return host_release.staging_off_reason(self.cfg, self.db, 'burst',
+                                               canons=[canon])
+
+    def test_a_committed_wake_intent_survives_the_provider_effect(self):
+        # #9984 B (ameesh-cx2, #51971) : l'intention de reveil est commise
+        # avant l'effet ; un worker tue entre l'effet accepte et son journal
+        # ne rend pas la preuve d'arret a un hote qui demarre.
+        control = self.q.control('burst')
+        self.q.request('burst', control['generation'],
+                       control['release_epoch'], 'idle-drained')
+        self.q.finish(self.q.pending('burst')[0], 'done', 'compute stopped')
+        self.db.execute("UPDATE host_lifecycle SET release_state='idle-drained' "
+                        "WHERE host='burst'")
+        self.assertTrue(self.staging_proof().startswith(
+            host_release.STAGING_OFF_MARKER))
+        self.operations.listing.return_value = [dict(
+            name='role', releve='election', lease_live=False, status='idle',
+            admitted_hosts=['burst'], vm_wake_mail_id=17)]
+        self.provider.state.return_value = 'stopped'
+        self.observe_old('stopped')
+        status = dict(holder=None, candidates=[dict(host='burst', declared=True,
+                                                    admitted=True, preference_rank=0)])
+        seen = {}
+
+        def accept_then_die(target, action):
+            # The intent is already committed when the provider is called.
+            seen['powering'] = self.q.powering('burst')
+            seen['return_requested'] = self.q.control('burst')['return_requested_ts']
+            seen['proof'] = self.staging_proof()
+            raise RuntimeError('worker killed after the provider accepted')
+
+        self.provider.action.side_effect = accept_then_die
+        with mock.patch('ameesh.vm_adapter.election.status', return_value=status):
+            with self.assertRaisesRegex(RuntimeError, 'worker killed'):
+                self.tick()
+        self.assertTrue(seen['powering'])
+        self.assertIsNotNone(seen['return_requested'])
+        self.assertIsNone(seen['proof'])
+        # The interrupted tick rolled nothing back: the intent is durable.
+        self.assertTrue(self.q.powering('burst'))
+        self.assertIsNone(self.staging_proof())
+        busy = self.q.pending('burst')[0]
+        self.assertEqual(busy['result'], vm.POWERON_INTENT)
+        # The next tick replays the committed wake, then journals the effect.
+        self.provider.action.side_effect = None
+        with mock.patch('ameesh.vm_adapter.election.status', return_value=status):
+            self.assertEqual(self.tick(), 'starting')
+        self.provider.action.assert_called_with(TARGET, 'poweron')
+        self.assertEqual(self.q.pending('burst')[0]['result'], vm.POWERON_SENT)
+
     def test_a_ready_hub_candidate_does_not_wake_the_drained_vm(self):
         # #8121: le hub (jamais une cible de l'adaptateur) est prêt et ses
         # prises sont ouvertes ; le candidat de la VM endormie n'a pas de
