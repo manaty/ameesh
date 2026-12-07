@@ -1394,6 +1394,14 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
                  if "Escalated from level " in body} if isinstance(names, dict) else set()
     names = [name for name in names if not name.startswith("thread:")]
     kind = alert.get("type")
+    if kind == "host_idle_reserved" and alert.get("informational"):
+        # #9978 : un hôte baseline au repos n'a pas de geste de drainage ; le
+        # constat de coût (VM encore vue running) reste lisible au tour
+        # suivant, sans réveil du pilote.
+        return {name: {"payload": {"info": True},
+                       "reason": "idle baseline host observed running: "
+                                 "cost signal, no action due"}
+                for name in names}
     if kind == "critical_budget_pause":
         account = (alert.get("episode") or ("",))[0]
         return {name: {"payload": {"info": True, "urgent": False},

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import contextlib
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -73,6 +74,42 @@ class WorkerDriftTest(unittest.TestCase):
             git('tag', 'v1.2.5', untagged)
             self.assertIsNone(staging_watch.release_tag_of([repo], untagged))
             self.assertIsNone(staging_watch.release_tag_of([repo], 'f' * 40))
+
+    def test_forge_read_names_the_tag_a_no_tags_clone_lacks(self):
+        # #9979 : l'exécuteur de staging fetch son clone avec --no-tags ; le
+        # tag de release n'y est jamais. La lecture `forge` le lit à distance,
+        # sans toucher au clone, et garde la règle d'unicité.
+        with tempfile.TemporaryDirectory() as root:
+            origin = os.path.join(root, 'origin')
+            os.makedirs(origin)
+
+            def git(*args, cwd=origin):
+                return subprocess.check_output(
+                    ['git', '-C', cwd, *args],
+                    stderr=subprocess.DEVNULL, text=True).strip()
+
+            git('init')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            git('commit', '--allow-empty', '-m', 'release')
+            sha = git('rev-parse', 'HEAD')
+            git('tag', '-a', 'v2.7.0', '-m', 'release', sha)
+            clone = os.path.join(root, 'clone')
+            subprocess.check_call(
+                ['git', 'clone', '--quiet', '--no-tags', origin, clone],
+                stderr=subprocess.DEVNULL)
+            self.assertIsNone(staging_watch.release_tag_of([clone], sha))
+            self.assertEqual('v2.7.0', staging_watch.release_tag_of(
+                [clone], sha, forge=True))
+            # Deux étiquettes de release : ambigu, rien n'est nommé.
+            git('tag', 'v2.7.1', sha)
+            self.assertIsNone(staging_watch.release_tag_of(
+                [clone], sha, forge=True))
+            # Une étiquette hors grammaire ne compte pas.
+            git('tag', '-d', 'v2.7.1')
+            git('tag', 'release-2.7.2', sha)
+            self.assertEqual('v2.7.0', staging_watch.release_tag_of(
+                [clone], sha, forge=True))
 
     def test_runtime_and_canon_drift_are_visible(self):
         alert, = self.findings(tick(running_venv='venv-123456789abc', canon_ref='old'))
@@ -208,7 +245,7 @@ class WorkerDriftTest(unittest.TestCase):
             report = staging_watch.vm_adapter_report(
                 mock.Mock(), cfg=mock.Mock(), sha=SHA, now=NOW)
         self.assertEqual('v2.5.1', report['tag'])
-        tag_of.assert_called_once_with(['repo'], SHA)
+        tag_of.assert_called_once_with(['repo'], SHA, forge=True)
 
     def test_report_is_shared_and_appears_in_staging_mail(self):
         actif = charger_actif()
