@@ -46,7 +46,10 @@ class IssueFreshnessTest(unittest.TestCase):
         repo.reader = mock.Mock()
         repo.reader.get.return_value = []
         repo.reader.last_read = plan_github.ReadMeta(0, stale=True, source="cache")
-        with self.assertRaises(plan_github.GithubError):
+        repo.reader.reads.clock.return_value = 0.0
+        repo.reader.reads.blocked.return_value = 60.0
+        # #9963 : refusée comme limite de quota, pas comme panne
+        with self.assertRaises(plan_github.GithubRateLimited):
             repo.issues()
 
 

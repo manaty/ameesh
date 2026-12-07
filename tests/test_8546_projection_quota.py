@@ -24,6 +24,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from ameesh import plan_github, work
 
@@ -143,6 +144,32 @@ class PageCacheTest(unittest.TestCase):
         self.assertGreaterEqual(record["not_modified"], 0)
 
 
+    def test_sous_la_reserve_une_page_perimee_est_une_limite(self):
+        """#9963 : sous la réserve, la page du cache est périmée ; elle remonte
+        en limite de quota (passage reporté), jamais en panne."""
+        clock = Clock()
+        gh = _PageGh()
+        reads = plan_github.SharedReads(self.state, clock=clock,
+                                        caller="projection-test")
+        repo = plan_github._Repo(gh, REPO, False, reads=reads)
+        repo.issues()
+        reserve_at = clock.now + 900
+        reads.note(_reserve_headers(reserve_at), status=200, now=clock.now)
+        gh.calls.clear()
+        clock.advance(30)
+        with self.assertRaises(plan_github.GithubRateLimited) as caught:
+            repo.issues()
+        self.assertTrue(caught.exception.reserve)
+        self.assertEqual(caught.exception.reset, reserve_at)
+        self.assertEqual(gh.calls, [])
+
+
+def _reserve_headers(reset: float) -> dict:
+    """Le quota core sous la réserve (#6649) : restant, mais < 20 %."""
+    return {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "100",
+            "X-RateLimit-Used": "4900", "X-RateLimit-Reset": str(int(reset)),
+            "X-RateLimit-Resource": "core"}
+
 class CadenceTest(PgTestCase):
     def setUp(self):
         super().setUp()
@@ -185,6 +212,26 @@ class CadenceTest(PgTestCase):
         self.projector(1300.0).tick(self.db, now=1300.0)
         self.assertEqual(len(self.gh.repo(REPO)["issues"]), 2)
 
+
+    def test_la_reserve_reporte_sans_alerte(self):
+        """#9963 : passes sous la réserve, cache plein : aucune panne comptée,
+        donc jamais « Projection GitHub arrêtée »."""
+        lines: list = []
+        work.add(self.db, title="Export", app="web")
+        first = plan_github.Projector(self.cfg, log=lines.append, gh=self.gh,
+                                      clock=lambda: 1000.0)
+        self.assertEqual([r["project"] for r in first.tick(self.db, now=1000.0)], ["web"])
+        reads = plan_github.SharedReads(self.state_dir, clock=lambda: 1000.0)
+        reads.note(_reserve_headers(9000.0), status=200, now=1000.0)
+        work.add(self.db, title="Import", app="web")
+        with mock.patch.object(plan_github.Projector, "_alert_outage") as alert:
+            for now in (1400.0, 1800.0, 2200.0, 2600.0):
+                plan_github.Projector(self.cfg, log=lines.append, gh=self.gh,
+                                      clock=lambda now=now: now).tick(self.db, now=now)
+        alert.assert_not_called()
+        self.assertTrue(any("quota, pass stopped" in line for line in lines), lines)
+        self.assertFalse(any("failed, retrying" in line for line in lines), lines)
+        self.assertEqual(len(self.gh.repo(REPO)["issues"]), 1)
 
 if __name__ == "__main__":
     unittest.main()

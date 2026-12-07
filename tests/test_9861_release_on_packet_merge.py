@@ -229,6 +229,40 @@ class PacketMergeReleaseTest(ReleaseFixtureMixin, unittest.TestCase):
         self.assertIn("#2000", report["notes"])
         self.assertEqual(self.run_tick(_paris(10, 30))["result"], "already-recorded")
 
+    def land_train(self, at, lots):
+        """#9969: a train lands as the one commit `train_git.compose` writes."""
+        stamp = datetime.fromtimestamp(at, ZoneInfo("Europe/Paris")).isoformat()
+        self.git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": stamp}):
+            self.git(self.seed, "checkout", "-qb", "lot/%d-train" % lots[0])
+            self.write("train-%d.txt" % lots[0], "x\n")
+            self.commit("lot %d" % lots[0])
+            self.git(self.seed, "checkout", "-q", "main")
+            self.git(self.seed, "merge", "--no-ff", "-q", "lot/%d-train" % lots[0], "-m",
+                     "Integration train\n\n{\"members\": []}\n\n"
+                     + "".join("ameesh-work: %d\n" % lot for lot in lots))
+        self.head = self.git(self.seed, "rev-parse", "HEAD")
+        self.git(self.seed, "push", "-q", "origin", "main")
+        return self.head
+
+    def test_a_train_commit_is_a_packet_merge(self):
+        # #9969: a target fed by trains has no PR merge after its last packet
+        first = self.run_tick(_paris(10, 6))
+        self.assertEqual(first["result"], "released", first)
+        train = self.land_train(_paris(11), [9935, 9950])
+        rules, _ = release_cutoff.compiled_rules(self.cfg, "ameesh")
+        self.assertEqual(release_cutoff.release_slot(self.project, rules, _paris(12)),
+                         (_paris(11), "train %s" % train[:9]))
+        waiting = self.run_tick(_paris(11, 2))
+        self.assertEqual(waiting["result"], "debounce", waiting)
+        self.assertEqual(waiting["packet_merge"], train)
+        report = self.run_tick(_paris(11, 6))
+        self.assertEqual(report["result"], "released", report)
+        self.assertEqual(report["label"], "train %s" % train[:9])
+        self.assertEqual(report["cutoff_at"], _paris(11))
+        self.assertIn("train %s" % train[:9], report["notes"])
+        self.assertEqual(self.run_tick(_paris(11, 30))["result"], "already-recorded")
+
     def test_a_pending_major_go_waits_without_consuming_the_merge(self):
         with mock.patch.object(release_cutoff, "build_plan",
                                side_effect=release_cutoff.MajorGoPending("waits for go")):

@@ -192,6 +192,11 @@ from typing import Any, Callable, Protocol, Sequence, TypedDict
 #: ne lisent pas la réservation gardent le CAS d'origine.
 UNCHECKED = object()
 
+#: Acteur d'un geste dont l'auteur n'est pas connu : `work.UNKNOWN_ACTOR`
+#: l'écrit au journal quand aucune identité n'est liée à la session. #9968 :
+#: un auteur vide ou « inconnu » ne prouve pas que la ligne n'est pas celle du
+#: titulaire ; le doute ne permet jamais de conclure au repos.
+UNKNOWN_ACTOR = "inconnu"
 #: §4 (owner 14/10/2026) : début de la note de journal d'un lot RENDU à la file
 #: d'équipe (`work.return_to_queue`, balayage `ameesh work wip`). Un lot
 #: `build` sans assigné n'est prenable QUE s'il a été rendu ainsi : un lot en
@@ -3453,37 +3458,112 @@ class WorkItems(Domain):
     def activity(self, assignees: Sequence[str], *, limit: int = 1000) -> dict[str, dict]:
         """L'activité des lots de plusieurs assignés, en une lecture bornée.
 
-        Rend, par assigné : ``latest_updated_ts`` (le plus récent
-        ``updated_at`` en epoch, ou None) et ``open`` (les lots non terminaux —
-        même prédicat que ``work_lifecycle.COMPLETED`` sur ``state`` — réduits
-        aux seuls champs utiles : ``id``, ``state``, ``assignee``,
-        ``planned_start``, ``wake_ts``, ``updated_ts``), ou None quand
-        ``limit`` lots ont été lus : une liste peut alors être tronquée, et une
-        lecture partielle ne prouve jamais qu'un hôte est au repos.
-        ``planned_start`` vaut None, comme ``items`` ne projette pas cette
-        colonne : l'appelant lit la même valeur qu'avant la réduction.
+        Rend, par assigné : ``latest_updated_ts`` (le plus récent instant
+        d'activité de l'hôte en epoch, ou None) et ``open`` (les lots non
+        terminaux — même prédicat que ``work_lifecycle.COMPLETED`` sur
+        ``state`` — réduits aux seuls champs utiles : ``id``, ``state``,
+        ``assignee``, ``planned_start``, ``wake_ts``, ``updated_ts``,
+        ``activity_ts``), ou None quand ``limit`` lots ont été lus : une liste
+        peut alors être tronquée, et une lecture partielle ne prouve jamais
+        qu'un hôte est au repos. ``planned_start`` vaut None, comme ``items``
+        ne projette pas cette colonne : l'appelant lit la même valeur qu'avant
+        la réduction.
+
+        #9968 : ``activity_ts`` est le dernier instant de mise à jour du lot
+        qui est du travail de l'hôte (``lot_activity_ts``), None quand il n'y
+        en a pas. Une mise à jour en ``intake`` ou ``build`` demande du
+        travail au titulaire et compte toujours ; sur un lot qui attend un
+        autre acteur (``qa``, ``validated``, ``blocked``, ``waiting_human``),
+        seules comptent une ligne de journal dont l'auteur est le titulaire,
+        une ligne d'auteur vide ou inconnu (elle peut être la sienne : le
+        doute ne prouve jamais le repos), ou une mise à jour faite dans un
+        état actif. Une note tierce plus récente ne fait donc pas disparaître
+        la dernière activité qualifiante : le repos ne recule jamais.
+        ``latest_updated_ts`` est le maximum de ces instants sur tous les
+        lots, fermés compris.
 
         Un assigné sans lot a une entrée à zéro (``open`` vide, pas None).
         Le corps par défaut lit ``items`` une fois par assigné (même résultat,
-        un aller-retour par agent) ; le pilote PostgreSQL l'agrège en une
-        requête pour tous les agents (#7327), sans charger leur historique.
+        un aller-retour par agent) et ``lot_activity_ts`` pour les instants ;
+        le pilote PostgreSQL l'agrège en une requête pour tous les agents
+        (#7327), sans charger leur historique.
 
         Lecture pure, sans verrou. Destination : les vues d'occupation des
         hôtes (``host_idle.snapshot``), jamais une décision d'écriture."""
         out = {}
         for name in dict.fromkeys(str(name) for name in assignees if name):
             rows = self.items(state=None, assignee=name, limit=limit)
+            times = self.lot_activity_ts(rows)
+
+            def activity_ts(row, times=times):
+                ident = row.get("id")
+                if ident is None:
+                    return None
+                # Un lot non calculé par un pilote reste un doute : sa
+                # dernière mise à jour compte, jamais le repos.
+                return times.get(int(ident), row.get("updated_ts"))
+
             out[name] = {
                 "latest_updated_ts": max(
-                    (float(row["updated_ts"]) for row in rows
-                     if row.get("updated_ts") is not None), default=None),
+                    (float(ts) for ts in (activity_ts(row) for row in rows)
+                     if ts is not None), default=None),
                 "open": (None if len(rows) >= limit else [
-                    {key: row.get(key) for key in
-                     ("id", "state", "assignee", "planned_start", "wake_ts",
-                      "updated_ts")}
+                    dict({key: row.get(key) for key in
+                          ("id", "state", "assignee", "planned_start", "wake_ts",
+                           "updated_ts")},
+                         activity_ts=activity_ts(row))
                     for row in rows
                     if row.get("state") not in lifecycle.COMPLETED]),
             }
+        return out
+
+    def lot_activity_ts(self, rows: Sequence[dict]) -> dict[int, float | None]:
+        """#9968 : le dernier instant d'activité de l'hôte, par lot.
+
+        ``rows`` porte au moins ``id``, ``state``, ``assignee`` et
+        ``updated_ts``. Un lot en ``intake``/``build`` demande du travail à
+        son titulaire : sa dernière mise à jour compte. Sur un lot qui attend
+        un autre acteur, compte une ligne de journal dont l'auteur est le
+        titulaire, une ligne d'auteur vide ou ``UNKNOWN_ACTOR`` (elle peut
+        être celle du titulaire : le doute ne prouve jamais le repos), ou
+        écrite dans un état ``intake``/``build`` ; la plus récente de ces
+        lignes est gardée même si une note tierce lui succède (le repos ne
+        recule pas). Un lot sans aucune ligne de journal garde ``updated_ts``.
+        Rend ``{id: epoch ou None}``, une entrée par lot.
+
+        Lecture DÉRIVÉE (pas une opération du contrat médié) : le repli lit
+        ``events`` une fois par lot ; un pilote peut l'agréger sans changer le
+        résultat."""
+        out = {}
+        for row in rows:
+            ident = row.get("id")
+            if ident is None:
+                continue
+            ident = int(ident)
+            updated = row.get("updated_ts")
+            updated = None if updated is None else float(updated)
+            if row.get("state") in lifecycle.ACTIVE:
+                out[ident] = updated
+                continue
+            events = self.events(ident, None)
+            if not events:
+                out[ident] = updated
+                continue
+            assignee = str(row.get("assignee") or "").strip()
+            qualifying = []
+            for event in events:
+                stamp = event.get("created_ts")
+                if stamp is None:
+                    continue
+                author = str(event.get("actor") or "").strip()
+                # Un auteur vide ou `inconnu` peut être le titulaire : la
+                # ligne compte, sinon son activité récente disparaîtrait et
+                # l'hôte pourrait s'arrêter à tort.
+                if (not author or author == UNKNOWN_ACTOR
+                        or author == assignee) \
+                        or str(event.get("state") or "") in lifecycle.ACTIVE:
+                    qualifying.append(float(stamp))
+            out[ident] = max(qualifying, default=None)
         return out
 
     @abc.abstractmethod
