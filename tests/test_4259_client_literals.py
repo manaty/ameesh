@@ -46,7 +46,8 @@ def git(repo, *args):
                           capture_output=True, text=True).stdout
 
 
-class ClientFingerprintsGuard(unittest.TestCase):
+class ClientLiteralsGuard(unittest.TestCase):
+    """Joué au gel (scripts/freeze-checks.py, #8387) : le code seul, ~20 s."""
 
     def test_aucun_nom_de_client_dans_le_code(self):
         prints = garde.Fingerprints.load(PRINTS_FILE)
@@ -56,6 +57,9 @@ class ClientFingerprintsGuard(unittest.TestCase):
             "nom de client cité dans src/ameesh (#4259, #9934) : le mettre "
             "en configuration, ou un nom fictif dans un exemple\n"
             + "\n".join(findings))
+
+
+class ClientFingerprintsMechanism(unittest.TestCase):
 
     def test_fichier_d_empreintes(self):
         prints = garde.Fingerprints.load(PRINTS_FILE)
@@ -75,7 +79,8 @@ class ClientFingerprintsGuard(unittest.TestCase):
                      "<p>Fake-Client</p>\n",
                      "voir le ticket fake\nclient #12\n",
                      "image: ghcr.io/x/zq-widget-hub@sha256:abc\n",
-                     "ZqWidgetHub\n"):
+                     "ZqWidgetHub\n",
+                     'stdin = "a\\n\\nfakeclient:none\\n"\n'):
             with self.subTest(text=text):
                 self.assertTrue(scanner.scan_text(text))
 

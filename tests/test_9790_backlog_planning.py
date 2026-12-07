@@ -202,7 +202,7 @@ class UniqueRefLookupTest(PgTestCase):
         self.assertEqual([r["id"] for r in out["lots"]], [a["id"], b["id"]])
         proc = subprocess.run(
             [sys.executable, "-m", "ameesh.main", "work", "show", "--unique-ref", "-"],
-            input="contoso:b,2\n\nima:none\n", capture_output=True, text=True,
+            input="contoso:b,2\n\ncontoso:none\n", capture_output=True, text=True,
             timeout=scaled(60), env=self.env(), cwd=self.tmp)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("contoso:b,2 → #%d b (ameesh, intake)" % b["id"], proc.stdout)

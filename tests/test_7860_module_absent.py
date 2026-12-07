@@ -54,11 +54,11 @@ class ResolveTest(unittest.TestCase):
         self.assertIn("ameesh canon sync", warning["install"])
 
     def test_a_missing_team_module_names_the_team_projects(self):
-        c = canon_with(packages=("contoso",), agents=[("contoso", ["contoso", "contoso"])],
+        c = canon_with(packages=("contoso",), agents=[("contoso", ["contoso", "fabrikam"])],
                        federation_=federation(teams={"contoso": {"modules": ["contoso"]}}))
         [warning] = modules.resolve(c.federation, c).warnings
         self.assertEqual((warning["scope"], warning["team"], warning["projects"]),
-                         ("team", "contoso", ["contoso", "contoso"]))
+                         ("team", "contoso", ["contoso", "fabrikam"]))
 
     def test_a_missing_federation_module_still_refuses_the_canon(self):
         with self.assertRaisesRegex(ValueError, "unknown installed module: contoso"):

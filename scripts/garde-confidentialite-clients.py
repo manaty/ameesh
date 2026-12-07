@@ -97,14 +97,22 @@ def words_of(text: str) -> list[str]:
     return _WORD.findall(text.lower())
 
 
+_ESCAPE = re.compile(r"\\[A-Za-z]")
+
+
 def candidates(text: str) -> set[str]:
-    words = words_of(text)
-    out = set(words)
-    for size in (2, 3):
-        groups = set(zip(*(words[k:] for k in range(size))))
-        out.update(map("-".join, groups))
-        out.update("".join(g) for g in groups
-                   if min(map(len, g)) >= 2 and sum(map(len, g)) >= 6)
+    out: set[str] = set()
+    streams = [words_of(text)]
+    if "\\" in text:
+        # « \nnom » dans une chaîne : l'échappement colle sa lettre au mot
+        streams.append(words_of(_ESCAPE.sub(" ", text)))
+    for words in streams:
+        out.update(words)
+        for size in (2, 3):
+            groups = set(zip(*(words[k:] for k in range(size))))
+            out.update(map("-".join, groups))
+            out.update("".join(g) for g in groups
+                       if min(map(len, g)) >= 2 and sum(map(len, g)) >= 6)
     return out
 
 
@@ -136,9 +144,19 @@ class Scanner:
 
 
 def tracked_files(root: str) -> list[str]:
-    out = subprocess.run(["git", "-C", root, "ls-files", "-z"], check=True,
-                         capture_output=True).stdout
-    return [p for p in out.decode("utf-8").split("\0") if p]
+    """Fichiers suivis ; hors dépôt git (arbre exporté du gel), tous les fichiers."""
+    proc = subprocess.run(["git", "-C", root, "rev-parse", "--show-prefix"],
+                          capture_output=True, text=True)
+    if proc.returncode == 0 and not proc.stdout.strip():
+        out = subprocess.run(["git", "-C", root, "ls-files", "-z"], check=True,
+                             capture_output=True).stdout
+        return [p for p in out.decode("utf-8").split("\0") if p]
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        files.extend(os.path.relpath(os.path.join(dirpath, name), root)
+                     for name in sorted(filenames))
+    return files
 
 
 def changed_files(root: str, base: str) -> list[str]:
