@@ -14090,6 +14090,7 @@ class Runner:
         adapters.configure(cfg)
         self.stop = threading.Event()
         self.wake_all = threading.Event()
+        self.packet_ci_service = None
         self.workers: dict[str, AgentWorker] = {}
         #: L93 : canaux locaux « mon poste » (état en lecture seule, arrêt propre)
         self.device_channels: list = []
@@ -16401,6 +16402,12 @@ class Runner:
         saturé retarder la préemption (verdict codex3 L11 B1) : tous les signaux
         partent d'abord, la journalisation passe par la file bornée.
         """
+        from . import packet_events
+        if item.get("channel") == packet_events.CHANNEL:
+            service = getattr(self, "packet_ci_service", None)
+            if service is not None:
+                service.event(item)
+            return
         if item.get("channel") == train_events.CHANNEL:
             service = getattr(self, "train_service", None)
             if service is not None:
@@ -16506,6 +16513,9 @@ class Runner:
         annonce = False
         while not self.stop.is_set():
             channels = [CHANNEL_MAIL, CHANNEL_LEASE, CHANNEL_BUDGET]
+            if getattr(self, "packet_ci_service", None) is not None:
+                from . import packet_events
+                channels.append(packet_events.CHANNEL)
             service = getattr(self, "train_service", None)
             if service is not None:
                 channels.append(train_events.CHANNEL)
@@ -16728,6 +16738,8 @@ class Runner:
     def shutdown(self) -> None:
         self.stop.set()
         self.wake_all.set()
+        if self.packet_ci_service is not None:
+            self.packet_ci_service.shutdown()
         # L93 : les canaux locaux s'arrêtent avant que la base ne se ferme
         for channel in getattr(self, "device_channels", ()):
             try:
@@ -19638,6 +19650,12 @@ class Runner:
             if not self.did_turn:
                 log_async("no work available")  # chemin de sortie : par la file
             return 0 if self.did_turn else 3
+        watch = getattr(self.cfg, "packet_watch", None) or {}
+        release = getattr(self.cfg, "release", None) or {}
+        if watch.get("projects") and (watch.get("role") or release.get("role")):
+            from . import packet_events
+            self.packet_ci_service = packet_events.Service(self.cfg, self.stop)
+            self.packet_ci_service.start()
         self.listener_thread = threading.Thread(target=self._listen_loop,
                                                 name="listen", daemon=True)
         self.listener_thread.start()

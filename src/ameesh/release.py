@@ -923,6 +923,7 @@ def _packet_watch(cfg, args) -> int:
     try:
         results = packet_watch.tick(
             cfg, db, now=now, dry_run=getattr(args, "dry_run", False),
+            ci_notification=getattr(args, "ci_notification", False),
             only=getattr(args, "project", None) if args.release_command == "packet-watch"
             else None,
             rules_of=lambda name: release_cutoff.compiled_rules(cfg, name)[0])
@@ -957,6 +958,8 @@ def _elected_tick(cfg, args):
     if role and watch_role and role != watch_role:
         raise ReleaseError("release.role and packet_watch.role must agree")
     role = role or watch_role
+    if not role and getattr(args, "ci_notification", False):
+        raise ReleaseError("CI packet wake-up requires an elected release role")
     if not role:
         return None  # compatibility until the avatar migrates host units
     # Validate the independent staging route before acquiring an execution
@@ -989,7 +992,7 @@ def _elected_tick(cfg, args):
         value = getattr(args, name, None)
         if value is not None:
             command += ["--" + name, str(value)]
-    for name in ("force", "no_staging", "json", "dry_run", "apply"):
+    for name in ("force", "no_staging", "json", "dry_run", "apply", "ci_notification"):
         if getattr(args, name, False):
             command.append("--" + name.replace("_", "-"))
     selected = getattr(args, "project", None)
@@ -1504,6 +1507,8 @@ def add_parser(sub, func) -> None:
         "packet-watch", help="#2601: alert the composer and the pilot when a compiled "
                              "packet slot passes with ready lots and a free target "
                              "(also run by `tick`)")
+    watch_p.add_argument("--ci-notification", action="store_true",
+                         help=argparse.SUPPRESS)
     watch_p.add_argument("--project", default=None)
     watch_p.add_argument("--now", type=float, default=None)
     watch_p.add_argument("--dry-run", action="store_true",

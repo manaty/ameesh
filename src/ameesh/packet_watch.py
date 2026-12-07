@@ -494,7 +494,7 @@ def check(cfg, db, watch: ProjectWatch, rules, *, now: float, state: dict,
 
 
 def tick(cfg, db, *, now: float, rules_of, dry_run: bool = False,
-         only: str | None = None, gh=None) -> list[dict]:
+         only: str | None = None, gh=None, ci_notification: bool = False) -> list[dict]:
     """Tous les projets surveillés de l'hôte ; `rules_of(name)` rend la
     mécanique compilée (`release_cutoff.compiled_rules`, sans repli).
 
@@ -529,7 +529,7 @@ def tick(cfg, db, *, now: float, rules_of, dry_run: bool = False,
             last = float(checked.get(name))
         except (TypeError, ValueError):  # absent or unreadable: check now
             last = None
-        if last is None or now - last >= POLL_INTERVAL:
+        if ci_notification or last is None or now - last >= POLL_INTERVAL:
             if not dry_run:
                 checked[name] = now
             results += _auto_merge(cfg, db, name, watch.app or name, gh=gh, dry_run=dry_run,
