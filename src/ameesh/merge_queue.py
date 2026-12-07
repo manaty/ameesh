@@ -1003,9 +1003,19 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     # porte du véhicule qui descend `record` à ses membres) : la preuve est
     # alors écrite au journal et la relecture après fusion la relit.
 
+    #9939 : quand `db` et la ligne du lot sont fournis, la porte lit la
+    déclaration d'exclusion de familles du lot (`review_exclusion`, geste du
+    pilote). Un `ok` d'une famille exclue ne compte pas (`rejected`, cause
+    `excluded-family`), comme un siège manuel de cette famille ne couvre rien
+    à la désignation. Une lecture impossible refuse la porte (l'absence
+    d'exclusion ne se suppose pas) et `excluded_families` nomme les familles
+    lues. Le compte requis n'est **jamais** abaissé : trop peu de familles
+    laisse la porte fermée, en attente explicite.
+
     Rend `{ok, why, class, required, accepted, accepted_unfiltered, blocked,
     waived, author, author_family, author_families, authors, corrections,
-    on_freeze, unproven, completed_ts, deltas, vehicle, attribution_read}` ; ne
+    on_freeze, unproven, completed_ts, deltas, vehicle, attribution_read,
+    excluded_families}` ; ne
     lève jamais. `author_families` porte toutes les familles prouvées exclues
     (#3584) ; `author_family` reste la famille unique, vide si plusieurs.
     `deltas` (#7745) porte, quand la provenance est lue, les familles d'auteur
@@ -1048,7 +1058,8 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
            "attribution_read": False, "provenance_exclusions": [],
            "provenance_manifest": "",
            "exclude_author_family": exclude_author_family,
-           "distinct_families": distinct_families}
+           "distinct_families": distinct_families,
+           "excluded_families": []}
     if not frozen:
         out["why"] = "no freeze to review: the fire names the exact frozen head"
         return out
@@ -1176,6 +1187,31 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
             distinct_families=distinct_families)
         out["ok"] = True
         return out
+    # #9939 : une famille que le lot exclut lui-même de sa relecture ne compte
+    # pas, même si son verdict est un `ok` sur la tête exacte. La lecture est
+    # stricte quand une connexion est lisible : un journal illisible refuse la
+    # porte au lieu de supposer l'absence d'exclusion (l'indépendance ne se
+    # suppose jamais). Un appelant sans connexion (banc, porte sur des jalons
+    # seuls) n'a pas de déclaration à lire — même garde que la lecture de
+    # plage, qui exige `db.query`. Le compte requis, lui, n'est jamais abaissé :
+    # une exclusion qui laisse trop peu de familles produit une attente
+    # explicite, jamais une admission implicite.
+    excluded_families: frozenset = frozenset()
+    if (db is not None and item is not None
+            and callable(getattr(db, "query", None))):
+        from . import review_exclusion
+        try:
+            excluded_families = review_exclusion.families(
+                db, int(item.get("id") or 0), cfg=cfg)
+        except Exception as exc:  # noqa: BLE001 - lecture stricte : refus fermé
+            out["error"] = str(exc)
+            out["why"] = ("no review verdict ok on the freeze %s (class: %s): the "
+                          "lot's model-family exclusion cannot be read (%s: %s), so "
+                          "no verdict can be proven independent (canon §2: "
+                          "independence is never assumed)"
+                          % (frozen[:12], cls, type(exc).__name__, exc))
+            return out
+    out["excluded_families"] = sorted(excluded_families)
     if family_of is None and families is None and db is not None:
         from . import review_lot
         try:
@@ -1240,6 +1276,27 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     # historique garde son message d'échec fermé.
     latest_ok = [mark for mark in latest.values()
                  if (mark.get("verdict") or "") == "ok"]
+    # #9939 : un `ok` d'une famille exclue par le lot ne compte pas. Le filtre
+    # précède le refus anticipé : sinon une tête couverte par deux avis de la
+    # famille exclue passerait pour assez relue puis lirait Git pour rien, et
+    # le refus ne dirait pas pourquoi ces avis ne comptent pas.
+    excluded_ok: list[dict] = []
+    if excluded_families:
+        kept_ok = []
+        for mark in latest_ok:
+            try:
+                family = _verdict_family(mark)
+            except RegistryReadError:
+                # Le chemin historique refuse la famille illisible plus bas,
+                # avec son propre diagnostic ; ici elle n'est pas « exclue ».
+                family = ""
+            if family.strip().lower() in excluded_families:
+                excluded_ok.append({"actor": str(mark.get("actor") or ""),
+                                    "family": family, "id": mark.get("id"),
+                                    "at_ts": mark.get("at_ts")})
+            else:
+                kept_ok.append(mark)
+        latest_ok = kept_ok
     # #6990 : quand le barème demande deux avis, qu'un seul est rendu et que
     # la famille manquante est en pause budget au-delà du seuil du canon, la
     # porte admet sur cet avis plus la CI complète du paquet (décision owner
@@ -1259,7 +1316,11 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     # et écrit la preuve).
     fallback = None
     fallback_refused = ""
-    if (not klass.get("production_reviews_floor") and required == 2
+    # #9939 : quand le lot exclut une famille, le repli « famille en pause »
+    # ne transforme pas l'attente explicite en admission à un avis : la
+    # famille manquante peut être précisément celle que le lot interdit.
+    if (not excluded_families
+            and not klass.get("production_reviews_floor") and required == 2
             and len(latest_ok) == 1 and db is not None and item is not None):
         try:
             evidence = _paused_family_fallback(
@@ -1347,6 +1408,11 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         elif unfiltered:
             out["why"] += ("; these %d ok verdict(s) are not proven independent "
                            "(no author reading)" % len(unfiltered))
+        if excluded_ok:
+            out["rejected"] = [dict(row, reason="excluded-family")
+                               for row in excluded_ok]
+            out["why"] += ("; %d ok verdict(s) from a model family excluded for "
+                           "this lot were not counted (#9939)" % len(excluded_ok))
         return out
     # #2726 : la porte lit elle-même la plage gelée quand l'appelant ne passe
     # pas les auteurs — le feu, la file et le paquet, qui ne les lisaient pas.
@@ -1697,6 +1763,13 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                           "proven independent (canon §2: independence is never assumed)"
                           % (frozen[:12], cls, exc, actor or "(none)"))
             return out
+        if family.strip().lower() in excluded_families:
+            # #9939 : le lot interdit cette famille à sa relecture ; l'avis ne
+            # couvre rien, même sur la tête exacte et hors de toute famille
+            # d'auteur. Le compte requis n'est pas abaissé pour autant.
+            rejected.append({"actor": actor, "family": family,
+                             "reason": "excluded-family"})
+            continue
         if strict:
             if not family:
                 rejected.append({"actor": actor, "family": "",
@@ -1834,7 +1907,9 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                   "unknown-family": "unknown model family (independence not proven)",
                   "author-family": ("family of the author of every delta of the head"
                                     if per_delta
-                                    else "family of an author of the head")}
+                                    else "family of an author of the head"),
+                  "excluded-family": ("model family excluded for this lot by its "
+                                      "review declaration (#9939)")}
         out["why"] += "; not counted: %s" % ", ".join(
             "%s (%s): %s" % (row["actor"] or "?", row["family"] or "family unknown",
                              causes.get(row["reason"], row["reason"]))
@@ -1855,7 +1930,7 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
 #: Le cache ne nourrit que la passe d'alertes (`exploitation._slo_breaches`) :
 #: aucun chemin de fusion ne le lit. Une fusion refait toujours la porte
 #: complète ; un verdict mémorisé ne peut donc jamais autoriser un merge.
-GATE_CACHE_VERSION = "6990.1"
+GATE_CACHE_VERSION = "9939.1"
 #: Une famille d'acteur ou un reçu de provenance peut changer sans nouveau
 #: jalon : la porte se relit au plus tard après ce délai.
 GATE_CACHE_TTL_S = 3600.0
@@ -1872,6 +1947,7 @@ _GATE_CODE_FILES = (
     "merge_queue.py", "review_authors.py", "review_designation_activation.py",
     "lot_class.py", "plan_git.py", "modules/dev/plan_git.py", "canon.py",
     "review_lot.py", "review.py", "provenance_scope.py", "packet_reviews.py",
+    "review_exclusion.py",
     "modules/dev/lot_class.py", "modules/dev/review.py", "modules/dev/review_target.py",
 )
 _GATE_CODE_FINGERPRINT: str | None = None
@@ -1915,14 +1991,16 @@ def _gate_code_version() -> str:
 
 
 def _gate_cache_signature(cfg, item, marks, repo, frozen, target, base,
-                          base_sha, klass=None) -> str:
+                          base_sha, klass=None, exclusions=()) -> str:
     """Les entrées dont le verdict de porte dépend, sans lecture Git.
 
     Les jalons sont figés par identifiant et contenu (une annulation ou un
     verdict ajouté change la signature) ; la cible et sa base entrent dans la
     clé, car un commit déjà fusionné ne compte plus comme auteur (#3116). Le
     canon et sa référence décident de la classe et des familles compilées ;
-    la version du code de la porte périme tout résultat d'avant une règle."""
+    la version du code de la porte périme tout résultat d'avant une règle.
+    `exclusions` (#9939) entre dans la clé : une famille exclue par le lot
+    change le verdict de porte sans nouveau jalon."""
     item = dict(item or {})
     mark_sig = sorted(
         (str(mark.get("id") or ""), str(mark.get("kind") or ""),
@@ -1941,6 +2019,7 @@ def _gate_cache_signature(cfg, item, marks, repo, frozen, target, base,
         str(getattr(cfg, "canon", "") or ""),
         str(getattr(cfg, "canon_ref", "") or ""),
         str((klass or {}).get("class") or ""),
+        sorted(str(value or "") for value in exclusions or ()),
         mark_sig,
     ], sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -2057,8 +2136,19 @@ def review_gate_for_item(db, cfg, item: dict, marks, *, klass=None,
         base_sha = fresh_sha or (plan_git._commit(repo, base) if base else None)
     except Exception:  # noqa: BLE001 - une lecture ratée ne conclut pas
         return None
+    # #9939 : la déclaration d'exclusion du lot entre dans la signature du
+    # cache ; une lecture impossible ne réutilise aucun verdict mémorisé.
+    exclusion_sig: tuple = ()
+    if gate_cache is not None and lot:
+        from . import review_exclusion
+        try:
+            exclusion_sig = tuple(sorted(review_exclusion.families(
+                db, lot, cfg=cfg)))
+        except Exception as exc:  # noqa: BLE001 - pas de cache sur une lecture ratée
+            exclusion_sig = ("unreadable", "%s: %s" % (type(exc).__name__, exc))
     signature = _gate_cache_signature(cfg, item, marks, repo, frozen, target,
-                                      base, base_sha, klass) \
+                                      base, base_sha, klass,
+                                      exclusions=exclusion_sig) \
         if gate_cache is not None else None
     if fresh and entry.get("key") == signature:
         return {"ok": bool(entry.get("ok")), "cached": True}

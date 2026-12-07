@@ -71,7 +71,7 @@ def _family_of(db, inputs, name: str) -> str:
 
 def outlook(*, required: int, reviewer: Mapping, authors: Iterable = (),
             candidates: Iterable = (), families, seats: Iterable = (),
-            earlier: Iterable = ()) -> dict:
+            earlier: Iterable = (), excluded_families: Iterable = ()) -> dict:
     """Les familles qui resteraient éligibles si `reviewer` corrigeait.
 
     `authors` sont les auteurs de la tête gelée, `seats` les relecteurs manuels
@@ -111,7 +111,8 @@ def outlook(*, required: int, reviewer: Mapping, authors: Iterable = (),
                             candidates=list(candidates or ()),
                             families=families, already=list(seats or ()),
                             fixers=registered,
-                            hypothetical=[{"name": name, "family": family}])
+                            hypothetical=[{"name": name, "family": family}],
+                            excluded_families=excluded_families)
     except Exception as exc:  # noqa: BLE001 - entrées incohérentes : doute
         out.update({"state": STATE_UNSURE,
                     "why": "sélection illisible : %s" % (exc,)})
@@ -170,7 +171,8 @@ def check(cfg, db, lot: int, reviewer: str, *, fetch: bool = True) -> dict:
                   reviewer={"name": name, "family": family},
                   authors=inputs.authors, candidates=inputs.candidates,
                   families=inputs.policy.families, seats=inputs.manual_seats,
-                  earlier=inputs.correctors)
+                  earlier=inputs.correctors,
+                  excluded_families=inputs.excluded_families)
     out.update(lot=int(lot))
     return out
 

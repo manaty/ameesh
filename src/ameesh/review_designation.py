@@ -688,7 +688,7 @@ def names_of(rows: Iterable) -> set:
 
 
 def manual_seats(already: Iterable, *, authors: Iterable = (), fixers: Iterable = (),
-                 families) -> list:
+                 families, excluded_families: Iterable = ()) -> list:
     """The manual reviewers that can count toward the required opinions.
 
     A manual reviewer is kept in the column whatever happens (`#2627`); this
@@ -704,10 +704,17 @@ def manual_seats(already: Iterable, *, authors: Iterable = (), fixers: Iterable 
     safety net when the caller's `authors` list is partial. A row with no
     proven family (`test_only`, #3518, or a corrector whose commit the author
     rewrote, #4457) excludes only the name; its family stays eligible.
+
+    `excluded_families` (#9939) are the families the lot itself excludes from
+    its review (confidentiality): a manual seat of one covers nothing, like an
+    unknown family, and the selection must provide the opinion elsewhere.
     """
     names, forbidden = families_of(authors)
     fixer_names = names_of(fixers)
     forbidden = forbidden | families_of(fixers)[1]
+    excluded = {str(value or "").strip().lower()
+                for value in excluded_families or () if str(value or "").strip()}
+    forbidden = forbidden | excluded
     if unknown_families(authors):
         # An author of unknown family makes every reviewer's independence
         # unprovable: no manual reviewer can cover a seat either (#2627).
@@ -730,7 +737,7 @@ def manual_seats(already: Iterable, *, authors: Iterable = (), fixers: Iterable 
 
 
 def automatic_seats(automatic: Iterable, *, authors: Iterable = (), fixers: Iterable = (),
-                    families) -> list:
+                    families, excluded_families: Iterable = ()) -> list:
     """The automatic reviewers already designated for **the same freeze** (#3596).
 
     A retry of the same freeze keeps the seats it already handed out: they
@@ -744,13 +751,17 @@ def automatic_seats(automatic: Iterable, *, authors: Iterable = (), fixers: Iter
     The independence rules are those of the first selection: a known family
     from the policy, outside every author's family and every corrector's
     family, and the agent itself is never a seat. An author of unknown family
-    makes independence unprovable: no seat counts (canon §2).
+    makes independence unprovable: no seat counts (canon §2). A family the lot
+    excludes (#9939) never covers a seat either: the seat stays to provide.
     """
     if unknown_families(authors):
         return []
     names, forbidden = families_of(authors)
     fixer_names = names_of(fixers)
     forbidden = forbidden | families_of(fixers)[1]
+    forbidden = forbidden | {str(value or "").strip().lower()
+                             for value in excluded_families or ()
+                             if str(value or "").strip()}
     covered = set(forbidden)
     seats = []
     seen_names = set()
@@ -871,7 +882,8 @@ def _fixer_provenance_text(rows: Iterable) -> str:
 
 def _by_delta_select(*, required: int, authors, candidates, families, already,
                      fixers, hypothetical=(), deltas, global_families=(),
-                     advances=None, automatic=(), preferred=()):
+                     advances=None, automatic=(), preferred=(),
+                     excluded_families=()):
     """#7745 : la sélection quand la provenance se lit par delta d'auteur.
 
     Même sortie que `select`, mais l'indépendance se juge par delta : la
@@ -894,6 +906,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         return None                      # pas de lecture : chemin historique
     glob = {str(value).strip().lower() for value in global_families or ()
             if str(value).strip()}
+    excluded = {str(value).strip().lower() for value in excluded_families or ()
+                if str(value).strip()}
     common = set(deltas[0])
     for delta in deltas[1:]:
         common &= set(delta)
@@ -912,6 +926,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
            "manual": [], "why": "no review required",
            "forbidden": sorted(common),
            "author_families": sorted(author_families),
+           "excluded_families": sorted(excluded),
            "seat_families": [], "seats": [], "families": [],
            "fixers": sorted(fixer_names)}
     if required == 0:
@@ -930,6 +945,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         family = str(row.get("family") or "").strip().lower()
         if (not name or name in forbidden_names or not family
                 or family in PLACEHOLDER_FAMILIES or family in common
+                or family in excluded
                 or (declared and family not in declared)):
             return None
         return {"name": name, "family": family}
@@ -964,7 +980,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
 
     eligible = [c for c in candidates or ()
                 if c.eligible(forbidden_names=forbidden_names | seat_names,
-                              forbidden_families=common | seat_families,
+                              forbidden_families=common | seat_families | excluded,
                               families=families)]
     best: dict = {}
     for candidate in eligible:
@@ -1025,7 +1041,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     # et le pilote cherchait un second relecteur claude que la porte refuse.
     seated = set(families_now)
     remaining = sorted(set(available) - seated)
-    unavailable = sorted(declared - common - seated - set(available))
+    unavailable = sorted(declared - common - seated - set(available) - excluded)
     why = ("%d independent review(s) missing by author delta "
            "(eligible families: %s; forbidden author families: %s; "
            "uncovered deltas: %s)"
@@ -1058,7 +1074,8 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
            families, already: Iterable = (), fixers: Iterable = (),
            hypothetical: Iterable = (),
            advances: Optional[Mapping] = None, automatic: Iterable = (),
-           preferred: Iterable = (), deltas=None, global_families=()) -> dict:
+           preferred: Iterable = (), deltas=None, global_families=(),
+           excluded_families: Iterable = ()) -> dict:
     """Chooses `required` (1 or 2) independent reviewers, by plan pace then load.
 
     - each reviewer's family differs from that of **every** author, and for two
@@ -1110,6 +1127,15 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       exactly like `fixers` (name and family), but reported apart from the
       registered correctors so a projection never reads as a fact. The
       returned `fixers` keeps the registered ones alone.
+    - `excluded_families` (#9939) names the families the lot itself excludes
+      from its review (confidentiality). They are forbidden like an author's
+      family for the purpose of covering a seat, but they do **not** reduce
+      `required`: a policy that can no longer provide the required number of
+      independent families returns `waiting`, never an implicit admission.
+      The excluded families are reported apart (`excluded_families`) from the
+      author families (`forbidden`), so a refusal does not read as an
+      attribution defect. A manual or automatic seat of an excluded family
+      covers nothing and is left out of `reviewers`.
     - `deltas` (#7745) bascule sur la règle **par delta d'auteur** : chaque
       élément porte les familles d'auteur d'un commit contigu (`review_deltas.
       delta_families`). Une famille n'est alors exclue que du delta qu'elle a
@@ -1141,13 +1167,16 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
             families=families, already=already, fixers=fixers,
             hypothetical=hypothetical, deltas=deltas,
             global_families=global_families, advances=advances,
-            automatic=automatic, preferred=preferred)
+            automatic=automatic, preferred=preferred,
+            excluded_families=excluded_families)
         if selected is not None:
             return selected
     registered_fixers = list(fixers or ())
     simulated_fixers = list(hypothetical or ())
     all_fixers = registered_fixers + simulated_fixers
     names, forbidden = families_of(authors)
+    excluded = {str(value or "").strip().lower()
+                for value in excluded_families or () if str(value or "").strip()}
     fixer_names = names_of(registered_fixers)
     hypothetical_names = names_of(simulated_fixers) - fixer_names
     fixer_provenance = _fixer_provenance_text(all_fixers)
@@ -1162,9 +1191,9 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
 
     forbidden = forbidden | families_of(all_fixers)[1]
     seats = manual_seats(already, authors=authors, fixers=all_fixers,
-                         families=families)
+                         families=families, excluded_families=excluded)
     kept = automatic_seats(automatic, authors=authors, fixers=all_fixers,
-                           families=families)
+                           families=families, excluded_families=excluded)
     if kept:
         # #3596: an automatic seat already provided on this freeze is never
         # counted twice, and it is the one kept (the manual column may name the
@@ -1185,6 +1214,7 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
            "manual": seats, "why": "no review required",
            "forbidden": sorted(forbidden),
            "author_families": sorted(forbidden),
+           "excluded_families": sorted(excluded),
            "seat_families": sorted(seat_families),
            "seats": seat_rows, "families": [],
            "fixers": sorted(fixer_names)}
@@ -1211,7 +1241,7 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
     eligible = [c for c in candidates or ()
                 if c.eligible(forbidden_names=(names | seat_names | fixer_names
                                                | hypothetical_names),
-                              forbidden_families=forbidden | seat_families,
+                              forbidden_families=forbidden | seat_families | excluded,
                               families=families)]
     # #2668: a family's advance over its plan pace (points), lower is further
     # behind. An unreadable or stale reading (#1561) is neutral: 0, as if at
@@ -1269,6 +1299,9 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
                             % ", ".join(row["name"] for row in kept))
         if fixer_names or hypothetical_names:
             missing_why += " (corrector(s) excluded: %s)" % excluded_fixers_text()
+        if excluded:
+            missing_why += (" (families excluded by the lot: %s)"
+                            % ", ".join(sorted(excluded)))
         out.update({
             "state": WAITING,
             "missing": remaining - len(chosen),
@@ -1788,7 +1821,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
           already: Iterable = (), fixers: Iterable = (), required: Optional[int] = None,
           advances: Optional[Mapping] = None, held: Iterable = (),
           answered: Iterable = (), doubts: Iterable = (),
-          deltas=None, global_families=(), production_floor=False) -> dict:
+          deltas=None, global_families=(), production_floor=False,
+          excluded_families: Iterable = ()) -> dict:
     """Designates the reviewers of the lot's latest freeze, or says why it waits.
 
     `policy` carries the already parsed rules (`Rule` or `{rules: [...]}`
@@ -1850,6 +1884,11 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     designation may name them, but no new request is sent. A missing seat is
     still provided and asked (the second family of a two-opinion freeze), so
     an isolated verdict never passes for a complete designation.
+
+    `excluded_families` (#9939) are the families the lot excludes from its
+    review. They are never designated and a manual seat of one covers no
+    opinion; `required` is unchanged, so an exclusion that leaves too few
+    families produces an explicit waiting designation.
 
     The freeze is re-read **once**, and the provided inputs (paths, authors,
     class) are those of this freeze: if the `Port` refuses a freeze that has
@@ -1944,7 +1983,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
         selection = select(required=required, authors=authors, candidates=candidates,
                            families=families, already=already, fixers=fixers,
                            advances=advances, automatic=previous, preferred=preferred,
-                           deltas=deltas, global_families=global_families)
+                           deltas=deltas, global_families=global_families,
+                           excluded_families=excluded_families)
     # #4679 B/P2 : un reçu de correctif introuvable **sans rattachement de lot**
     # ne prouve rien sur cette tête. Il n'entre ni dans `fixers` ni dans la
     # porte ; le gel le dit, pour que l'objet absent ne disparaisse pas en
@@ -2014,7 +2054,7 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
         correction = (None if unknown else review_correction.outlook(
             required=required, reviewer=seat, authors=authors,
             candidates=candidates, families=families, seats=already,
-            earlier=fixers))
+            earlier=fixers, excluded_families=excluded_families))
         messages.append({
             "to": seat["name"],
             "family": seat.get("family") or "",
@@ -2042,7 +2082,7 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
         correction = (None if unknown else review_correction.outlook(
             required=required, reviewer=reviewer, authors=authors,
             candidates=candidates, families=families, seats=already,
-            earlier=fixers))
+            earlier=fixers, excluded_families=excluded_families))
         messages.append({
             "to": reviewer["name"],
             "family": reviewer["family"],

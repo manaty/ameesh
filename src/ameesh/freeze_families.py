@@ -164,7 +164,7 @@ def _delta_why(required: int, deltas, gaps, eligible, forbidden) -> str:
 
 
 def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
-                   distinct: bool) -> dict:
+                   distinct: bool, excluded=()) -> dict:
     """La règle par delta : chaque commit a ses `required` autres familles.
 
     Les familles des sièges déjà pourvus comptent pour les deltas qu'elles
@@ -172,8 +172,10 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     ou None quand aucun sous-ensemble de la politique ne couvre la tête.
     """
     commits = list(getattr(inputs, "commit_families", {}) or {})
+    excluded = {_lower(value) for value in excluded or () if _lower(value)}
     seat_families = sorted({seat["family"] for seat in seats})
-    available = [family for family in families if family not in seat_families]
+    available = [family for family in families
+                 if family not in seat_families and family not in excluded]
     target = rdl.minimal_seats(deltas, available, required,
                                already=seat_families, distinct=bool(distinct))
     author_families = sorted({family for delta in deltas for family in delta})
@@ -196,6 +198,7 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
         "families": sorted(set(families)),
         "forbidden": forbidden,
         "author_families": author_families,
+        "excluded_families": sorted(set(families) & excluded),
         "eligible": eligible,
         "manual_seats": seats,
         "authors": [dict(entry, commits=_commits_of(inputs, entry["name"]))
@@ -234,10 +237,12 @@ def assess(inputs) -> dict:
     rows = _rows(inputs)
     strict = _strict(policy, required)
     distinct = _distinct(policy)
+    excluded = {_lower(value) for value in
+                (getattr(inputs, "excluded_families", ()) or ()) if _lower(value)}
     deltas = _deltas_of(inputs) if strict and required > 0 else None
     if deltas is not None:
         return _assess_deltas(inputs, required, families, seats, rows, deltas,
-                              distinct)
+                              distinct, excluded)
     # Repli historique : la famille de tout auteur est exclue de toute la tête
     # (`exclude_author_family` et deux avis la rendent stricte même à un avis
     # sur une classe normale).
@@ -246,7 +251,8 @@ def assess(inputs) -> dict:
         for entry in rows.values():
             forbidden.update(entry["families"])
     forbidden.discard("")
-    available = [family for family in families if family not in forbidden]
+    available = [family for family in families
+                 if family not in forbidden and family not in excluded]
     if distinct:
         seat_families = {seat["family"] for seat in seats}
         pool = [family for family in available if family not in seat_families]
@@ -264,6 +270,7 @@ def assess(inputs) -> dict:
         "families": sorted(set(families)),
         "forbidden": sorted(forbidden),
         "author_families": sorted(forbidden),
+        "excluded_families": sorted(set(families) & excluded),
         "eligible": sorted(set(pool)),
         "manual_seats": seats,
         "authors": [dict(entry, commits=_commits_of(inputs, entry["name"]))
@@ -278,6 +285,9 @@ def assess(inputs) -> dict:
                       "forbidden: %s"
                       % (need, ", ".join(out["eligible"]) or "none",
                          ", ".join(out["forbidden"]) or "none"))
+        if out.get("excluded_families"):
+            out["why"] += ("; excluded by the lot: %s"
+                           % ", ".join(out["excluded_families"]))
     return out
 
 
@@ -366,6 +376,9 @@ def message(inputs, verdict: Mapping | None = None) -> str:
     if forbidden and deltas:
         lines.append("families forbidden for every delta: %s"
                      % ", ".join(sorted(forbidden)))
+    if verdict.get("excluded_families"):
+        lines.append("families excluded by the lot: %s"
+                     % ", ".join(verdict["excluded_families"]))
     if verdict.get("manual_seats"):
         lines.append("manual seats already counted: %s" % ", ".join(
             "%s (%s)" % (seat.get("name") or "?", seat.get("family") or "?")
