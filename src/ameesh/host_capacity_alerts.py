@@ -11,13 +11,24 @@ EPISODE_GAP_S = 15 * 60.0
 
 def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
             held_hosts=(), draining_hosts=(), orchestrators=(), provider_running=(),
-            drain_refused=None):
+            drain_refused=None, permanent_hosts=()):
     """Alert projection over A2 evidence; no host lifecycle effects.
 
     `drain_refused` (#9694) maps a host to the open lots for which
     `ameesh host drain` refuses it (`host_release.release_check`): a lot
     waiting for review or a human is not actionable, so the host reads idle,
     yet the drain this alert proposes is refused. No drain proposal then.
+
+    `permanent_hosts` (#9978) are the hosts in permanent mode: their Host
+    card (or their own configuration) declares `lifecycle_hook`, so the
+    automatic drain already owns their rest and will withdraw them after
+    `idle_after_s` without any gesture. The reserved-idle alert would only
+    propose that same gesture (and wake the pilot for nothing): it is not
+    emitted for them, under any capacity class or detail branch (#9978's
+    expected: a permanent or baseline host at rest emits no such alert; a
+    baseline host without the hook keeps the provider-running anomaly). They
+    still count in `baseline_oversized`, whose subject is the size of the
+    baseline, not the withdrawal of one host.
 
     A host whose `capacity` is `none` admits no agent (#7727): it is outside
     both the reserved-idle alert and the oversized-baseline count, even when
@@ -39,7 +50,15 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
             continue
         idle[host] = fp
     out = []
+    permanent = set(permanent_hosts)
     for host, fp in idle.items():
+        if host in permanent:
+            # #9978: the automatic drain is the gesture; proposing it (and
+            # waking the pilot) every `idle_after_s` before the scanner acts
+            # is noise (AG3, 06-07/12: one episode every few hours). The
+            # expected also excludes the provider-running variant for such a
+            # host; a baseline host without the hook keeps that anomaly.
+            continue
         if fp.get('capacity') != 'burst' and host not in provider_running:
             continue
         if fp.get('capacity') == 'burst' and host in (drain_refused or {}):
@@ -139,7 +158,34 @@ def alerts(cfg, db, listing, now, *, canons, readings, held_hosts=(), orchestrat
                    baseline_hosts=cfg.baseline_hosts, held_hosts=held_hosts,
                    draining_hosts=excluded, orchestrators=orchestrators,
                    provider_running=running,
-                   drain_refused=_drain_refused(db, footprints, listing, controls))
+                   drain_refused=_drain_refused(db, footprints, listing, controls),
+                   permanent_hosts=_permanent_hosts(cfg, canons, readings))
+
+
+def _permanent_hosts(cfg, canons, hosts):
+    """#9978: the hosts whose own scanner declares a lifecycle hook.
+
+    Declaring the hook arms the automatic drain at any hour (#8418: "mode
+    permanent"): after `idle_after_s` of proven rest the scanner withdraws
+    the host by itself, so the reserved-idle alert proposes nothing else.
+    The precedence is the scanner's (#8443): per-host configuration, then
+    the Host card, and only the host itself reads a global `lifecycle_hook`
+    (another host's configuration says nothing about this one). An ambiguous
+    canon (two different cards) is not a proven automatic drain: the alert
+    stays, like the scanner's refusal.
+    """
+    from . import host_release
+    own = getattr(cfg, "host", None)
+    out = set()
+    for host in hosts:
+        try:
+            hook = host_release.hook_for(cfg, canons, host,
+                                         global_hook=(host == own))
+        except ValueError:
+            continue
+        if hook:
+            out.add(host)
+    return out
 
 
 def _drain_refused(db, footprints, listing, controls):

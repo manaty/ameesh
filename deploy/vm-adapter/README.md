@@ -681,6 +681,12 @@ drainage native restent celles de l'adaptateur. Un job guest vivant, un
 relevé illisible ou un run non déclaré bloquent le drainage **et** la preuve
 `idle-drained` ; le doute ne vaut jamais zéro.
 
+Depuis #9978, l'alerte `host_idle_reserved` ne se lève pas pour un hôte en
+mode permanent : le drainage automatique est le geste, et la proposer (avec
+réveil du pilote) dans la fenêtre où le scanner va l'exécuter n'ajoute rien.
+Le hook se lit comme le scanner le lit (#8443) : configuration de l'hôte,
+puis sa carte ; la configuration globale d'un autre hôte ne le déclare pas.
+
 Ce qui ne peut pas servir de garde-fou permanent :
 - une retenue (`ameesh hosts HOST --hold`) : elle ferme les baux de tous
   les agents de l'hôte (`claimable`), gèle les effets automatiques et expire
