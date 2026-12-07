@@ -122,7 +122,8 @@ class WorkerDriftTest(unittest.TestCase):
     def test_tagged_staging_names_the_tag_and_the_office_gesture(self):
         alert, = self.findings(tick(canon_ref='old'), tag='v2.5.1')
         self.assertIn('taguée v2.5.1', alert['detail'])
-        self.assertIn('ameesh-vm-adapter-catchup', alert['detail'])
+        self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', alert['detail'])
+        self.assertNotIn('ameesh-vm-adapter-catchup', alert['detail'])
         self.assertNotIn('attend tag', alert['detail'])
 
     def test_untagged_staging_waits_for_a_tag(self):
@@ -262,5 +263,6 @@ class WorkerDriftTest(unittest.TestCase):
         report['tag'] = 'v2.5.1'
         corps = actif.corps_courrier(attestation, 'proof')
         self.assertIn('taguée v2.5.1', corps)
-        self.assertIn('ameesh-vm-adapter-catchup', corps)
+        self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', corps)
+        self.assertNotIn('ameesh-vm-adapter-catchup', corps)
         self.assertNotIn('attend tag', corps)
