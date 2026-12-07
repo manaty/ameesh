@@ -686,6 +686,9 @@ mode permanent : le drainage automatique est le geste, et la proposer (avec
 réveil du pilote) dans la fenêtre où le scanner va l'exécuter n'ajoute rien.
 Le hook se lit comme le scanner le lit (#8443) : configuration de l'hôte,
 puis sa carte ; la configuration globale d'un autre hôte ne le déclare pas.
+Un hôte **baseline** au repos n'a pas non plus de geste de drainage : si le
+provider le voit encore running, le constat de coût part en information
+(`informational`), sans réveil.
 
 Ce qui ne peut pas servir de garde-fou permanent :
 - une retenue (`ameesh hosts HOST --hold`) : elle ferme les baux de tous

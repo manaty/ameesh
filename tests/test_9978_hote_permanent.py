@@ -5,10 +5,11 @@ AG3 déclare `lifecycle_hook` et `runs_interface: guest` (#8418) : le scanner
 la retire seul après `idle_after_s` de repos prouvé. L'alerte
 `host_idle_reserved` la signalait pourtant toutes les quelques heures
 (06-07/12), en proposant un drainage que le scanner allait faire, sans geste
-utile. Un hôte dont le hook est déclaré (mode permanent) ne l'émet plus ;
-`capacity: baseline` l'était déjà. Le mode est lu comme le scanner le lit
-(#8443) : configuration de l'hôte, puis sa carte ; la configuration globale
-d'un autre hôte ne dit rien de celui-ci.
+utile. Un hôte dont le hook est déclaré (mode permanent) ne l'émet plus. Un
+hôte baseline au repos n'a pas de geste non plus : le constat de coût d'une
+VM encore vue running reste, en information sans réveil. Le mode est lu comme
+le scanner le lit (#8443) : configuration de l'hôte, puis sa carte ; la
+configuration globale d'un autre hôte ne dit rien de celui-ci.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from ameesh import config, host_capacity_alerts, host_idle, storage
+from ameesh import alert_briefs, config, host_capacity_alerts, host_idle, storage
 
 NOW = 10000
 HOOK = "@ameesh-python -m ameesh.vm_adapter request"
@@ -64,18 +65,30 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(alert['hosts'], ['a', 'ag3', 'b'])
         self.assertEqual(alert['burst_candidates'], ['ag3'])
 
-    def test_une_vm_baseline_sans_hook_garde_son_anomalie(self):
-        # A baseline host believed stopped but measured running is the cost
-        # anomaly the provider-running branch exists for; it is kept for a
-        # baseline host that does not declare the permanent mode.
+    def test_une_vm_baseline_sans_hook_reste_un_signal_sans_reveil(self):
+        # #9978 : un hôte baseline au repos n'a pas de geste de drainage. Le
+        # constat de coût (VM encore vue running) reste, en information sans
+        # réveil ; il n'emprunte pas la voie actionnable de l'alerte.
         fps = {'base': footprint(capacity='baseline')}
         alert, = self.project(fps, provider_running={'base'})
         self.assertEqual((alert['type'], alert['host']), ('host_idle_reserved', 'base'))
+        self.assertTrue(alert.get('informational'))
         self.assertIn('VM base observed running', alert['detail'])
-        # #9978: a host declared permanent is silent for this type, the
-        # expected also covering a baseline host at rest.
+        names = {'pilot': 'capacity', 'audit': 'capacity'}
+        by_name = {name: {'name': name, 'lease_live': True} for name in names}
+        modes = alert_briefs.quiet_modes(alert, names, by_name)
+        self.assertEqual(set(modes), set(names))
+        for decision in modes.values():
+            self.assertTrue(decision['payload'].get('info'))
+            self.assertNotIn('cc', decision['payload'])
+        # A host declared permanent is silent even for this cost signal.
         self.assertEqual(self.project(fps, provider_running={'base'},
                                       permanent_hosts={'base'}), [])
+
+    def test_un_hote_burst_garde_la_voie_actionnable(self):
+        alert, = self.project({'burst': footprint()})
+        self.assertFalse(alert.get('informational'))
+        self.assertIn('propose drainage', alert['detail'])
 
 
 class AlertsTest(unittest.TestCase):

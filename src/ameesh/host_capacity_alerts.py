@@ -25,10 +25,16 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
     `idle_after_s` without any gesture. The reserved-idle alert would only
     propose that same gesture (and wake the pilot for nothing): it is not
     emitted for them, under any capacity class or detail branch (#9978's
-    expected: a permanent or baseline host at rest emits no such alert; a
-    baseline host without the hook keeps the provider-running anomaly). They
-    still count in `baseline_oversized`, whose subject is the size of the
+    expected: a permanent host at rest emits no such alert). They still
+    count in `baseline_oversized`, whose subject is the size of the
     baseline, not the withdrawal of one host.
+
+    A baseline host at rest is not reserved capacity to withdraw either: it
+    never gets the actionable `host_idle_reserved`. When the provider still
+    reports it running, that cost anomaly is kept as an **informational**
+    alert (`informational: True`) which `alert_briefs` delivers without a
+    wake (#9978), not as a drain proposal; without that evidence there is no
+    alert at all.
 
     A host whose `capacity` is `none` admits no agent (#7727): it is outside
     both the reserved-idle alert and the oversized-baseline count, even when
@@ -55,9 +61,9 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
         if host in permanent:
             # #9978: the automatic drain is the gesture; proposing it (and
             # waking the pilot) every `idle_after_s` before the scanner acts
-            # is noise (AG3, 06-07/12: one episode every few hours). The
-            # expected also excludes the provider-running variant for such a
-            # host; a baseline host without the hook keeps that anomaly.
+            # is noise (AG3, 06-07/12: one episode every few hours). A
+            # permanent host is silent even when the provider still reports
+            # the VM running: its scanner owns the withdrawal.
             continue
         if fp.get('capacity') != 'burst' and host not in provider_running:
             continue
@@ -65,6 +71,9 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
             continue
         agents = sorted(a['name'] for a in listing if a.get('host') == host)
         if fp.get('capacity') != 'burst':
+            # #9978: a baseline host at rest has no drain gesture; the
+            # provider-running reading is a cost signal, not reserved
+            # capacity. Keep it visible, but as information without wake.
             detail = ('VM %s observed running without activity: %s. '
                       'Review whether this reserve is still needed; preserve critical '
                       'roles and their guards. No automatic action.' % (host, host_idle.line(fp)))
@@ -79,7 +88,9 @@ def project(footprints, listing, *, now, idle_after_s=1800, baseline_hosts=0,
         out.append(_alert('host_idle_reserved', None, fp['idle_since'],
                           now - fp['idle_since'], idle_after_s, detail,
                           host=host, agents=agents, footprint=fp,
-                          orchestrators=list(orchestrators)))
+                          orchestrators=list(orchestrators),
+                          **({'informational': True}
+                             if fp.get('capacity') != 'burst' else {})))
     # #8421: `baseline_hosts` 0 means no baseline at all (hub only at rest);
     # then no idle host can exceed a baseline, and `host_idle_reserved` names
     # each idle burst host. A zero threshold must not turn every idle host
