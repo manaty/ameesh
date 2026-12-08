@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.23, 8 December 2026**. Scope: an
+Contract revision: **1.24, 8 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -105,6 +105,13 @@ each module namespace, so a consumer tells a pending backport from the next
 sequential migration without reading the migration ledger. It is additive to
 1.22 and changes no pending entry, exit code, ordering or module-local
 numbering.
+Revision 1.24 adds the documented preparation of a Process lot on the public fixture and
+`Fixture.process_lot` (#10058, manaty/ameesh#7299): the public sequence
+`canon` + `canon sync` + `work add` + `module <name> adopt` (first pin, no
+approval) is written out, `transfer_revision` stays the approved path of a
+later revision, and the fixture can place the pinned lot at a non-initial,
+non-released stage of its card without the consumer writing a core table or
+replacing a verifier; it is additive to 1.23.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
