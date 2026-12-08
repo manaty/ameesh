@@ -1769,16 +1769,18 @@ def psql_full_target_s() -> float:
 #: #8549 : la flotte CI n'est pas homogène. Sur les paquets h-10 et h-11
 #: (runs 46263017075, 46269383939), toutes les parts partent à t0 et les
 #: hôtes sont saturés (PSI cpu 50-97 %, vol nul) : à estimation égale, une
-#: part dure 20-25 min sur ameesh-ci-1 (EPYC 7402P) et 30-37 min sur ci-2 et
-#: ci-3 (EPYC 7401P), soit une vitesse relative ~0,66 ; le mur du paquet
-#: (38-40 min) est celui des hôtes lents. La variable de dépôt
-#: `AMEESH_CI_HOSTS` (JSON `{"<étiquette>": {"runners": N, "speed": v}}`)
-#: décrit les hôtes ; pour un paquet ou une release, chaque pilote reçoit
-#: alors la même proportion des places de chaque hôte, ses parts sont pesées
-#: par la vitesse de leur place (les lourdes vers l'hôte rapide) et chaque
-#: part porte l'étiquette de son hôte (`<pilote>_hosts`, lue par `runs-on`
-#: dans le pool prioritaire). Variable absente ou illisible : parts égales,
-#: sans étiquette, comme avant.
+#: part dure 20-25 min sur un EPYC 7402P et 30-37 min sur un EPYC 7401P, soit
+#: une vitesse relative ~0,66 ; le mur du paquet est celui des hôtes lents.
+#: #10055 : le placement des VM change (le 8/12, ci-2 sur 7401P est 2,0 à
+#: 2,2 fois plus lente que ci-1/ci-3 sur 7402P ; le 7/12, c'était l'inverse),
+#: d'où une table de vitesses remesurée, dans le fichier ou la variable.
+#: La variable de dépôt `AMEESH_CI_HOSTS` (JSON
+#: `{"<étiquette>": {"runners": N, "speed": v}}`) décrit les hôtes ; pour un
+#: paquet ou une release, chaque pilote reçoit alors la même proportion des
+#: places de chaque hôte, ses parts sont pesées par la vitesse de leur place
+#: (les lourdes vers l'hôte rapide) et chaque part porte l'étiquette de son
+#: hôte (`<pilote>_hosts`, lue par `runs-on` dans le pool prioritaire).
+#: Variable absente ou illisible : parts égales, sans étiquette, comme avant.
 HOSTS_VAR = "AMEESH_CI_HOSTS"
 #: #9847 — le fichier de vitesses livré avec le dépôt : sans variable de
 #: dépôt, le routage s'active sur ces mesures (paquet, release, main
