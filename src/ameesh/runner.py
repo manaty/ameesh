@@ -12027,7 +12027,7 @@ class AgentWorker(threading.Thread):
                 # #7668 : une conversation privée (avatar, fiche sans projet)
                 # ne publie que dans le fil du lot qu'elle traite ; le projet
                 # par défaut de l'exécuteur n'est jamais un repli.
-                feed_lot = lot_du_tour if fil.private_conversation(self.agent) else None
+                feed_lot = lot_du_tour if fil.private_conversation(self.agent, self.cfg) else None
                 conversation_recorder = Recorder(
                     self.cfg, agent=self.name, turn=turn_id, session=session,
                     project=fil.conversation_project(self.db, self.cfg, self.agent, feed_lot),
