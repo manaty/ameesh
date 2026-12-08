@@ -43,6 +43,9 @@ class DecisionTest(unittest.TestCase):
     def test_waiting_and_inactivity_must_both_exceed_the_threshold(self):
         now = 10_000.0
         self.assertTrue(attach.idle_return_due(now, now - 400, now - 400, 300))
+        # un prompt humain sans Stop (tour en cours) interdit toujours la coupe
+        self.assertFalse(attach.idle_return_due(now, now - 400, now - 400, 300,
+                                                turn_open=True))
         # entrées récentes : pas de coupe
         self.assertFalse(attach.idle_return_due(now, now - 100, now - 400, 300))
         # activité humaine récente : elle remet le compteur
@@ -127,25 +130,53 @@ class ActivityTest(unittest.TestCase):
 
     def test_matching_session_gives_the_last_prompt_time(self):
         stamp = time.time() - 60
-        self._state(session="s-1", turn=str(int(stamp * 1000)), seq=2)
-        got = attach_journal.last_human_activity(self.cfg, NAME, "s-1")
-        self.assertAlmostEqual(got, stamp, delta=1.0)
+        self._state(session="s-1", turn=str(int(stamp * 1000)),
+                    prompt_at=str(int(stamp * 1000)), seq=2)
+        got = attach_journal.human_activity(self.cfg, NAME, "s-1")
+        self.assertIsNotNone(got)
+        self.assertAlmostEqual(got[0], stamp, delta=1.0)
+        self.assertFalse(got[1])          # Stop reçu : harnais au repos
+
+    def test_prompt_without_stop_marks_the_turn_open(self):
+        stamp = time.time() - 60
+        self._state(session="s-1", turn=str(int(stamp * 1000)),
+                    prompt_at=str(int(stamp * 1000)), seq=1)
+        got = attach_journal.human_activity(self.cfg, NAME, "s-1")
+        self.assertIsNotNone(got)
+        self.assertTrue(got[1])           # prompt sans Stop : tour en cours
+        self.assertFalse(attach.idle_return_due(time.time(), time.time() - 3600,
+                                                got[0], 60.0, turn_open=got[1]))
 
     def test_another_session_without_a_prompt_is_not_observable(self):
-        self._state(session="s-old", turn=str(int((time.time() - 3600) * 1000)), seq=2)
-        self.assertIsNone(attach_journal.last_human_activity(self.cfg, NAME, "s-new"))
+        self._state(session="s-old", turn=str(int((time.time() - 3600) * 1000)),
+                    prompt_at=str(int((time.time() - 3600) * 1000)), seq=2)
+        self.assertIsNone(attach_journal.human_activity(self.cfg, NAME, "s-new"))
         # une session neuve dont le premier prompt est daté après `since` est
         # observable : c'est le seul écrivain de cet attach (verrou de session).
-        self._state(session="s-new", turn=str(int((time.time() - 10) * 1000)), seq=1)
-        self.assertIsNotNone(attach_journal.last_human_activity(
+        self._state(session="s-new", turn=str(int((time.time() - 10) * 1000)),
+                    prompt_at=str(int((time.time() - 10) * 1000)), seq=1)
+        self.assertIsNotNone(attach_journal.human_activity(
             self.cfg, NAME, "", since=time.time() - 60))
 
+    def test_stop_only_state_is_not_observable(self):
+        # état perdu puis Stop : next_ids daterait `turn` maintenant, mais ce
+        # n'est pas un prompt humain ; sans `prompt_at`, aucune preuve.
+        attach_journal.next_ids(self.cfg, NAME, "s-1", "Stop")
+        state = attach_journal._read_state(
+            os.path.join(self.tmp, NAME, attach_journal.STATE_FILE))
+        self.assertNotIn("prompt_at", {k: v for k, v in state.items() if v})
+        self.assertIsNone(attach_journal.human_activity(self.cfg, NAME, "s-1"))
+        # un ancien état (turn seul, sans prompt_at) ne prouve rien non plus
+        self._state(session="s-1", turn=str(int(time.time() * 1000)), seq=2)
+        self.assertIsNone(attach_journal.human_activity(self.cfg, NAME, "s-1"))
+
     def test_missing_or_corrupt_state_means_not_observable(self):
-        self.assertIsNone(attach_journal.last_human_activity(self.cfg, NAME, "s-1"))
-        self._state(session="s-1", turn="not-a-number", seq=1)
-        self.assertIsNone(attach_journal.last_human_activity(self.cfg, NAME, "s-1"))
-        self._state(session="s-1", turn="1", seq=1)
-        self.assertIsNone(attach_journal.last_human_activity(self.cfg, NAME, "s-1"))
+        self.assertIsNone(attach_journal.human_activity(self.cfg, NAME, "s-1"))
+        self._state(session="s-1", turn="not-a-number",
+                    prompt_at="not-a-number", seq=1)
+        self.assertIsNone(attach_journal.human_activity(self.cfg, NAME, "s-1"))
+        self._state(session="s-1", turn="1", prompt_at="1", seq=1)
+        self.assertIsNone(attach_journal.human_activity(self.cfg, NAME, "s-1"))
 
 
 class ConfigTest(unittest.TestCase):
@@ -200,7 +231,7 @@ class AttachIdleEndToEndTest(PgTestCase):
         attach.IDLE_STOP_GRACE = 1.0
 
     def _prepare(self, *, critical: bool, threshold: float, state: str = "old",
-                 age: float = 3600.0):
+                 age: float = 3600.0, seq: int = 2):
         cfg = dataclasses.replace(
             self.cfg, attach_critical_idle_s=threshold,
             critical_agents=(NAME,) if critical else ())
@@ -215,8 +246,9 @@ class AttachIdleEndToEndTest(PgTestCase):
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, attach_journal.STATE_FILE)
         if state == "old":
-            payload = {"session": "claude-sess-1",
-                       "turn": str(int((time.time() - age) * 1000)), "seq": 2}
+            stamp = int((time.time() - age) * 1000)
+            payload = {"session": "claude-sess-1", "turn": str(stamp),
+                       "prompt_at": str(stamp), "seq": seq}
         else:
             payload = None
         if payload is not None:
@@ -300,6 +332,23 @@ class AttachIdleEndToEndTest(PgTestCase):
         self.assertIn("critical agent, inputs waiting", journal)
         self.assertIn("returning the lease to the runner", journal)
 
+    def test_open_human_turn_is_not_cut(self):
+        # prompt humain ancien mais sans Stop : le harnais travaille encore,
+        # aucune coupe même si les entrées attendent depuis une heure.
+        cfg, message = self._prepare(critical=True, threshold=1.0, seq=1)
+        marker = os.path.join(self.tmp, "pret-tour-ouvert")
+        thread, result = self._attach_in_thread(cfg, self._env(marker, 1.2))
+        self._wait(marker)
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result.get("code"), 0)
+        self.assertEqual(self._notify_lines(), [])
+        journal = self._log(cfg)
+        self.assertIn("a human turn is in progress", journal)
+        self.assertNotIn("returning the lease to the runner", journal)
+        # le détachement ordinaire marque quand même le courrier dû (#7861)
+        self.assertEqual(attach_mail.due_marker(cfg, NAME), message)
+
     def test_non_critical_agent_keeps_the_old_behaviour(self):
         cfg, message = self._prepare(critical=False, threshold=0.5)
         marker = os.path.join(self.tmp, "pret-non-critique")
@@ -326,8 +375,9 @@ class AttachIdleEndToEndTest(PgTestCase):
         time.sleep(0.4)
         path = os.path.join(cfg.agent_dir(NAME), attach_journal.STATE_FILE)
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump({"session": "claude-sess-1",
-                       "turn": str(int(time.time() * 1000)), "seq": 1}, handle)
+            stamp = str(int(time.time() * 1000))
+            json.dump({"session": "claude-sess-1", "turn": stamp,
+                       "prompt_at": stamp, "seq": 2}, handle)
         thread.join(10)
         self.assertFalse(thread.is_alive())
         self.assertEqual(result.get("code"), 0)
@@ -375,9 +425,9 @@ class NoTuiTest(PgTestCase):
         os.makedirs(cfg.agent_dir(NAME), exist_ok=True)
         with open(os.path.join(cfg.agent_dir(NAME), attach_journal.STATE_FILE),
                   "w", encoding="utf-8") as handle:
-            json.dump({"session": "claude-sess-1",
-                       "turn": str(int((time.time() - 3600) * 1000)), "seq": 2},
-                      handle)
+            stamp = str(int((time.time() - 3600) * 1000))
+            json.dump({"session": "claude-sess-1", "turn": stamp,
+                       "prompt_at": stamp, "seq": 2}, handle)
         marker = os.path.join(self.tmp, "pret-tui")
         env = {
             "AMEESH_BIN_DIR": FAKEBIN,

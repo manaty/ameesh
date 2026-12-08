@@ -145,20 +145,24 @@ def is_critical(cfg, db, name: str, agent: dict | None = None) -> bool:
 
 
 def idle_return_due(now: float, waiting_since: float | None,
-                    last_human: float | None, threshold: float) -> bool:
+                    last_human: float | None, threshold: float, *,
+                    turn_open: bool = False) -> bool:
     """#7291 : un attach critique doit-il rendre le bail ?
 
     Vrai quand les entrées attendent depuis au moins `threshold` ET qu'aucune
     activité humaine n'a eu lieu dans ce même intervalle. `last_human` None
     signifie « activité non observable » : on ne coupe jamais sur une
-    supposition. `threshold` nul désactive le retour.
+    supposition. `turn_open` (prompt humain sans `Stop`) interdit la coupe :
+    le harnais travaille encore pour l'humain. `threshold` nul désactive le
+    retour.
     """
     try:
         threshold = float(threshold)
         now = float(now)
     except (TypeError, ValueError):
         return False
-    if threshold <= 0 or waiting_since is None or last_human is None:
+    if (threshold <= 0 or waiting_since is None or last_human is None
+            or turn_open):
         return False
     try:
         waited = now - float(waiting_since)

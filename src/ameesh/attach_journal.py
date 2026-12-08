@@ -61,44 +61,48 @@ def _write_state(path: str, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def last_human_activity(cfg, name: str, session: str, *,
-                        since: float | None = None) -> float | None:
-    """#7291 : dernière activité humaine du journal A0, en secondes epoch.
+def human_activity(cfg, name: str, session: str, *,
+                   since: float | None = None) -> tuple[float, bool] | None:
+    """#7291 : dernière preuve d'activité humaine du journal A0.
 
-    `next_ids` écrit l'état avant l'entrée `human_message` : son champ `turn`
-    est l'horodatage (ms) du dernier prompt humain de la session. C'est le
-    signal neutre de l'attach — jamais une écriture ni une lecture dans la TUI
-    du harnais (#7789/#6001).
+    Rend `(dernier prompt humain, tour encore ouvert)` en secondes epoch, ou
+    None quand l'activité n'est pas observable. Le prompt est explicite :
+    `next_ids` n'écrit `prompt_at` que sur `UserPromptSubmit`. Un état créé
+    par un `Stop` (session nouvelle, état perdu) ou un ancien état sans
+    `prompt_at` ne prouve donc aucune activité — on ne coupe jamais sur une
+    supposition. `seq == 1` signifie prompt sans `Stop` : le harnais travaille
+    encore pour l'humain, et l'appelant doit garder la session.
 
-    None quand l'activité humaine n'est pas observable : état absent ou
-    illisible, aucun prompt pour la session reprise, ou état d'une autre
-    session sans prompt depuis `since` (nouvelle session : son identifiant
-    n'est connu qu'au premier prompt). L'appelant ne coupe alors jamais : la
-    règle #7291 interdit de rendre le bail sur une supposition.
+    Le signal reste neutre : l'état `attach-conversation.json` écrit par le
+    hook, jamais une lecture ou une écriture dans la TUI du harnais
+    (#7789/#6001).
     """
     state = _read_state(_state_path(cfg, name))
     if not state:
         return None
     try:
-        turn = int(state.get("turn"))
+        prompt_ms = int(state.get("prompt_at"))
     except (TypeError, ValueError):
         return None
-    if turn <= 0:
+    if prompt_ms <= 0:
         return None
-    stamp = turn / 1000.0
+    stamp = prompt_ms / 1000.0
     now = time.time()
-    # Un état d'une autre époque (turn en secondes, fichier fabriqué) n'est pas
-    # une preuve d'activité : ne jamais couper sur une valeur incohérente.
+    # Un état d'une autre époque (valeur en secondes, fichier fabriqué) n'est
+    # pas une preuve d'activité : jamais de coupe sur une valeur incohérente.
     if stamp < 946684800.0 or stamp > now + 3600.0:
         return None
     recorded = state.get("session")
-    if isinstance(recorded, str) and recorded and recorded == session:
-        return stamp
-    if since is not None and stamp >= float(since):
+    if not (isinstance(recorded, str) and recorded and recorded == session):
         # une session neuve n'a pas d'identifiant connu avant son premier
-        # prompt : un turn postérieur au début de CET attach en est un.
-        return stamp
-    return None
+        # prompt : un prompt postérieur au début de CET attach en est un.
+        if since is None or stamp < float(since):
+            return None
+    try:
+        seq = int(state.get("seq"))
+    except (TypeError, ValueError):
+        seq = 0
+    return stamp, seq == 1
 
 
 def next_ids(cfg, name: str, session: str, event: str, *, now=None) -> tuple[str, int]:
@@ -106,13 +110,18 @@ def next_ids(cfg, name: str, session: str, event: str, *, now=None) -> tuple[str
     a replayed hook takes a new seq rather than overwriting an answer."""
     path = _state_path(cfg, name)
     state = _read_state(path)
+    stamp = int((time.time() if now is None else now) * 1000)
+    prompt_at = state.get("prompt_at") if state.get("session") == session else None
+    if event == "UserPromptSubmit":
+        prompt_at = stamp
     if event == "UserPromptSubmit" or state.get("session") != session \
             or not isinstance(state.get("seq"), int) or not state.get("turn"):
-        turn = "%d" % int((time.time() if now is None else now) * 1000)
+        turn = "%d" % stamp
         seq = 1 if event == "UserPromptSubmit" else 2
     else:
         turn, seq = str(state["turn"]), state["seq"] + 1
-    _write_state(path, {"session": session, "turn": turn, "seq": seq})
+    _write_state(path, {"session": session, "turn": turn, "seq": seq,
+                        "prompt_at": prompt_at})
     return turn, seq
 
 

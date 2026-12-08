@@ -20779,6 +20779,7 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
         prompt_since = time.time() if agent.get("pending_prompt") else None
         alerted_since = None
         observabilite_signalee = False
+        tour_ouvert_signale = False
         notified: set[int] = set()
         while not stop.is_set():
             try:
@@ -20807,17 +20808,27 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
                 if (not idle["done"] and critique_idle and since is not None
                         and now - since >= seuil_idle
                         and proc is not None and proc.poll() is None):
-                    last_human = attach_journal.last_human_activity(
+                    activite = attach_journal.human_activity(
                         cfg, name, session_attache, since=session_started)
-                    if last_human is None:
+                    if activite is None:
                         if not observabilite_signalee:
                             log_async(
                                 "[%s] attach: critical agent, inputs waiting for %s; "
-                                "human activity is not observable (no A0 journal for "
+                                "human activity is not observable (no A0 prompt for "
                                 "this session): session kept"
                                 % (name, attach_mod.duration_text(now - since)))
                             observabilite_signalee = True
-                    elif attach_mod.idle_return_due(now, since, last_human,
+                    elif activite[1]:
+                        # prompt humain sans Stop : le harnais travaille encore
+                        # pour l'humain, on ne coupe jamais un tour en cours.
+                        if not tour_ouvert_signale:
+                            log_async(
+                                "[%s] attach: critical agent, inputs waiting for %s; "
+                                "a human turn is in progress (no Stop yet): "
+                                "session kept"
+                                % (name, attach_mod.duration_text(now - since)))
+                            tour_ouvert_signale = True
+                    elif attach_mod.idle_return_due(now, since, activite[0],
                                                     seuil_idle):
                         waited = now - since
                         log_async(
