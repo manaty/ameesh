@@ -1558,11 +1558,18 @@ class DryRunReport:
     porte l'empreinte enregistrée en base et les raisons non additives du
     fichier courant, pour nommer les deux côtés d'une migration appliquée puis
     modifiée ; `unknown` liste les versions que cette base a et que ce code ne
-    connaît pas, noyau (`module` nul) ou module."""
+    connaît pas, noyau (`module` nul) ou module. `applied_core` et
+    `applied_modules` portent la version appliquée la plus haute de chaque
+    espace de noms (#10047), pour qu'un consommateur distingue un rétroportage
+    d'une migration séquentielle sans lire le registre."""
 
     pending: tuple[Migration, ...]
     modified: tuple[tuple[Migration, str], ...]
     unknown: tuple[tuple[str | None, int], ...]
+    #: #10047 : version appliquée la plus haute du noyau, None si aucune
+    applied_core: int | None = None
+    #: #10047 : (module, version appliquée la plus haute) des modules qui en ont
+    applied_modules: tuple[tuple[str, int], ...] = ()
 
     def as_dict(self, *, additive_only: bool = False) -> dict:
         """L'objet stable ``ameesh-migrate-dry-run/1`` (jamais du texte)."""
@@ -1570,6 +1577,10 @@ class DryRunReport:
             "schema": DRY_RUN_SCHEMA,
             "dry_run": True,
             "additive_only": additive_only,
+            "applied": {
+                "core": self.applied_core,
+                "modules": {module: version for module, version in self.applied_modules},
+            },
             "pending": [
                 {"module": migration.module, "version": migration.version,
                  "label": migration.label, "checksum": migration.checksum,
@@ -1596,7 +1607,10 @@ def dry_run(db: PsqlDriver | PsycopgDriver, directory: str = MIGRATIONS_DIR,
     registre des migrations. Une migration de module modifiée après coup est
     rendue dans `modified` au lieu de lever (le rapport doit nommer les deux
     empreintes) ; un schéma de module inscrit qui manque ou dont l'identité a
-    changé reste un refus (`DbError`), comme `pending_modules`."""
+    changé reste un refus (`DbError`), comme `pending_modules`.
+
+    #10047 : `applied_core` et `applied_modules` sont dérivés des mêmes
+    lectures que `pending` et `modified` — aucune requête ni écriture en plus."""
     done = _applied_readonly(db)
     known = discover(directory)
     missing, modified, unknown = _compare(known, done)
@@ -1605,16 +1619,21 @@ def dry_run(db: PsqlDriver | PsycopgDriver, directory: str = MIGRATIONS_DIR,
     unknown_entries = [(None, version) for version in unknown]
     schemas = module_schemas(_module_rows(modules), core_schema or db.cfg.schema)
     registered = _module_schema_rows(db)
+    applied_modules = []
     for schema in schemas:
         missing_module, modified_module, done_module = _module_survey(
             db, schema, registered, require_schema=True)
         pending.extend(missing_module)
         findings.extend(modified_module)
+        if done_module:
+            applied_modules.append((schema.module, max(done_module)))
         known_versions = {migration.version for migration in schema.migrations}
         unknown_entries.extend(
             (schema.module, version) for version in sorted(done_module)
             if version not in known_versions)
-    return DryRunReport(tuple(pending), tuple(findings), tuple(unknown_entries))
+    return DryRunReport(tuple(pending), tuple(findings), tuple(unknown_entries),
+                        applied_core=max(done) if done else None,
+                        applied_modules=tuple(applied_modules))
 
 
 def marker_available(db) -> bool:

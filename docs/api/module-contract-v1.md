@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.22, 6 December 2026**. Scope: an
+Contract revision: **1.23, 8 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -99,6 +99,12 @@ manaty/ameesh#7221). It carries `minutes` (the estimate in force, as
 of the estimate in force, and the latest module estimate in `module`. The
 field is additive to 1.21, and a read-only application now needs SELECT
 on `work_item_estimates`.
+Revision 1.23 adds an additive `applied` block in `ameesh-migrate-dry-run/1` (#10047,
+manaty/ameesh#7292): the applied high-water version of the core namespace and of
+each module namespace, so a consumer tells a pending backport from the next
+sequential migration without reading the migration ledger. It is additive to
+1.22 and changes no pending entry, exit code, ordering or module-local
+numbering.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -213,6 +219,7 @@ The object uses schema `ameesh-migrate-dry-run/1`:
 | `schema` | constant `ameesh-migrate-dry-run/1`. |
 | `dry_run` | boolean, `true`. |
 | `additive_only` | boolean, the flag given. |
+| `applied` | the applied high-water of each migration namespace, read from the same read-only inventory as the rest of the report (additive, #10047): `core` is the highest applied core version (integer), or `null` when no core migration is recorded; `modules` maps each module with at least one applied migration to its highest applied module-local version. A module absent from `modules` has no applied migration. A `pending` entry whose `version` is below the high-water of its own namespace (`core` when its `module` is `null`, otherwise `modules[module]`) is a backport; a version above it is the next migration in sequence. The block changes no pending entry, exit code, ordering or module-local numbering. |
 | `pending` | array of core then module migrations not recorded as applied, in application order. Each entry: `module` (string, or `null` for the core), `version` (integer; module-local for a module migration), `label`, `checksum` (SHA-256 of the SQL file) and `non_additive` (array of reasons; empty when the migration only adds). |
 | `modified` | array of applied migrations whose recorded checksum differs from this code's. Each entry: `module`, `version`, `label`, `checksum`, `non_additive` (the reasons of this code's SQL file, computed as for `pending`) and `applied_checksum` (the recorded value). A non-empty array is exit `1`; `non_additive` describes the file, it does not add a pending refusal. |
 | `unknown` | array of database versions this code does not know: `module` (string or `null`) and `version`. Informational; it does not by itself change the exit code. |

@@ -2187,7 +2187,18 @@ class HoldWatch:
 
     # -- lecture ---------------------------------------------------------------
     def tripped(self) -> bool:
-        return self._hit.is_set()
+        """Le gel a-t-il été vu PENDANT la passe ?
+
+        #10050 : la preuve `held` est publiée avant que `_hit` ne soit posé,
+        mais les deux transitions se font sous `_lock`. Un lecteur qui a vu
+        la preuve (fichier de vie) doit donc obtenir `True` : il attend la
+        fin de la transition au lieu de lire un `False` transitoire entre la
+        publication et le drapeau. Sans cela, une passe qui venait de voir le
+        gel publié pouvait encore écrire l'état local ou lancer sa partie
+        partagée (`cmd_notify`, #9994).
+        """
+        with self._lock:
+            return self._hit.is_set()
 
     def detail(self) -> str:
         return self._detail
