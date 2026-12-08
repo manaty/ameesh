@@ -493,6 +493,67 @@ class AvatarTest(_PgCase):
         self.assertEqual(len(self.sender.sent), 1)          # le seul signal
         self.assertEqual(self.notifier.state["active"], {})
 
+    def test_lost_checkpoint_recovers_the_original_deposits_per_episode_and_recipient(self):
+        bob = "human:bob"
+        _write(os.path.join(self.root, "membres", "bob.md"),
+               "---\ntype: Member\ntitle: bob\n---\n")
+        _write(os.path.join(self.root, "agents", "desk-bob.md"),
+               "---\ntype: Agent\ntitle: desk-bob\nresponsible: human:bob\n"
+               "avatar:\n  conversation: portable\n---\n")
+        registry.upsert(self.db, "desk-bob", harness="claude", host=self.cfg.host)
+        self.assertIsNotNone(registry.claim(self.db, "desk-bob", "runner-bob", 3600))
+        routes = self.notify_config(routes={ALICE: ["app"], bob: ["app"]})
+        recipients = ((ALICE, "bureau"), (bob, "desk-bob"))
+
+        def rows():
+            return self.db.query("SELECT id, recipient, body, payload FROM agent_mailbox"
+                                 " WHERE payload->>'alert' = %s ORDER BY id",
+                                 (app_alerts.ALERT_TYPE,))
+
+        def pass_from_checkpoint(save):
+            notifier = self.make_notifier(ncfg=routes)
+            lease, can_deliver = notify.enter_shared_state(self.db, notifier, self.cfg)
+            self.assertTrue(can_deliver)
+            self.assertIsNotNone(lease)
+            try:
+                self.pass_(notifier)
+            finally:
+                if save:
+                    self.assertTrue(notify.leave_shared_state(self.db, notifier, lease,
+                                                              cfg=self.cfg))
+                else:
+                    # The mailbox commit survives the loss of the notifier checkpoint.
+                    notify.release_shared_state(self.db, lease, cfg=self.cfg)
+
+        def deliver_and_replay(phase):
+            before = rows()
+            pass_from_checkpoint(False)
+            after = rows()
+            fresh = after[len(before):]
+            self.assertCountEqual([row["recipient"] for row in fresh], ["bureau", "desk-bob"])
+            self.now += 125  # the rendered elapsed duration would change on replay
+            pass_from_checkpoint(True)
+            replayed = rows()
+            self.assertEqual(len(replayed), len(after))
+            self.assertEqual(replayed, after)
+            self.assertTrue(all(row["payload"]["idempotency_key"].startswith(
+                "notify.avatar:" + phase + ":") for row in fresh))
+
+        for episode in (1, 2):
+            for human, agent in recipients:
+                self.assertEqual(self.raise_(key=agent, to=human)["episode"], episode)
+            deliver_and_replay("raised")
+            for human, agent in recipients:
+                self.raise_(key=agent, to=human, text="changed report", update=True)
+            deliver_and_replay("raised")
+            for _, agent in recipients:
+                self.assertEqual(self.resolve(key=agent)["state"], "resolved")
+            deliver_and_replay("resolved")
+
+        delivered = rows()
+        self.assertEqual(len(delivered), 12)
+        self.assertEqual(len({row["payload"]["idempotency_key"] for row in delivered}), 12)
+
     def test_urgente_reveille_l_avatar(self):
         self.raise_(kind="intake_down")
         self.pass_()

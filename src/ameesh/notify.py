@@ -4466,6 +4466,25 @@ class Notifier:
             return ""
         return dead.get(str(name), "unavailable")
 
+    def _avatar_event_mail(self, db, entry, avatar, human, message, payload):
+        if not _app_alert(entry["alert"]):
+            return mail.send(db, work.SYSTEM_SENDER, avatar, message.text,
+                             kind="event", payload=payload)
+        # A retry renders a different elapsed duration. The first deposit is
+        # authoritative for this recipient, application episode, revision and phase.
+        identity = self._notified_id(entry, human)
+        key = "notify.avatar:%s:%s" % (message.event, alert_id_for(identity))
+        try:
+            return mail.send(db, work.SYSTEM_SENDER, avatar, message.text,
+                             kind="event", payload=payload, idempotency_key=key)
+        except (db_mod.DbError, ValueError):
+            # A previous deposit may carry an earlier elapsed duration, or
+            # another holder may have committed between lookup and insertion.
+            found = storage.of(db).mailbox.by_idempotency_key(work.SYSTEM_SENDER, avatar, key)
+            if found is None:
+                raise
+            return found
+
     def _deliver_avatar(self, entry: dict, avatar: str, human: str,
                         now: float, db) -> bool:
         """Dépose l'alerte dans la boîte de l'avatar (#7634).
@@ -4514,9 +4533,8 @@ class Notifier:
                         app_notices.mark_delivered(tx, [notice_id])
                     entry["notice_delivered"] = True
                 else:
-                    entry["avatar_mail_id"] = mail.send(
-                        db, work.SYSTEM_SENDER, avatar, message.text,
-                        kind="event", payload=payload)
+                    entry["avatar_mail_id"] = self._avatar_event_mail(
+                        db, entry, avatar, human, message, payload)
             except Exception as exc:  # noqa: BLE001 — la route directe reprend
                 self.log("[%s] avatar %s unreachable (%s): direct route"
                          % (alert.get("type"), avatar,
@@ -5713,10 +5731,10 @@ class Notifier:
         message = render(entry["alert"], "resolved", now,
                          raised_ts=entry.get("raised_ts"))
         try:
-            mail.send(db, work.SYSTEM_SENDER, avatar, message.text, kind="event",
-                      payload={"alert": entry["alert"].get("type"),
-                               "human": entry.get("human"), "avatar": avatar,
-                               "key": entry.get("key")})
+            human = entry.get("human")
+            self._avatar_event_mail(db, entry, avatar, human, message,
+                                    {"alert": entry["alert"].get("type"),
+                                     "human": human, "avatar": avatar, "key": entry.get("key")})
         except Exception as exc:  # noqa: BLE001 — la résolution ne bloque pas
             self.log("[%s] avatar %s resolution not delivered: %s"
                      % (entry["alert"].get("type"), avatar,
