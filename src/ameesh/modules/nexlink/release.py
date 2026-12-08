@@ -536,8 +536,20 @@ def plan(cfg, project, *, now, version=None, state=None):
                             pending.get("version"),
                             pending.get("label") or label))
     value = skipped or choose_version(project, version)
+    fresh_empty = (not skipped and rc.same_tree(project.repo, base, previous)
+                   and rc.is_ancestor(project.repo, main, base))
+    if fresh_empty:
+        # #10051: the tick skips a fresh empty candidate before any branch
+        # (`_cut`). Only when main is already in base is the merged tree base's
+        # own; otherwise the merge may bring a fix from main, and only the
+        # tick's merged tree decides.
+        skipped, skipped_empty = value, True
     notes = "Merge develop %s + main %s; final-tree CI pending." % (base, main)
-    if skipped:
+    if fresh_empty:
+        notes = ("Créneau sauté : coupe vide, develop %s n'apporte rien depuis la "
+                 "release précédente ; release-%s non posée, aucune branche ni CI."
+                 % (base, value))
+    elif skipped:
         if skipped_empty:
             notes = ("Créneau sauté : le candidat figé release-%s est vide, aucun "
                      "contenu nouveau à publier ; aucun tag, aucune branche." % skipped)
@@ -574,7 +586,8 @@ def plan_text(plan):
                 "aucun tag ni branche" % (plan.skipped, plan.base[:12]))
     return ("Nexlink %s — develop %s + main %s ; CI arbre final à produire%s"
             % (plan.version, plan.base[:12], plan.previous["commit"][:12],
-               " ; delta vide : créneau sauté, aucune branche ni CI" if plan.empty else ""))
+               " ; develop sans delta : le tick saute si l'arbre fusionné avec main "
+               "l'est aussi" if plan.empty else ""))
 
 
 def merge_candidate(project, base, main, *, version="", cutoff_at=None):

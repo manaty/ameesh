@@ -231,6 +231,41 @@ class PlanTests(unittest.TestCase):
         self.assertIn("coupe vide", out.getvalue())
         self.assertIn("release-11av non posée", out.getvalue())
 
+    def dry_run(self, *, ancestor, as_json):
+        """#10051: a fresh cut whose base carries the previous release's tree
+        (11de: develop = release/11de), no pending."""
+        stack, choose = self.patched(tags={})
+        stack.enter_context(mock.patch.object(rc, "same_tree", return_value=True))
+        stack.enter_context(mock.patch.object(rc, "is_ancestor", return_value=ancestor))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = release._dry_run(self.cfg, self.project, now=1000,
+                                    version=None, as_json=as_json)
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_dry_run_announces_the_skip_of_a_fresh_empty_cut(self):
+        payload = json.loads(self.dry_run(ancestor=True, as_json=True))
+        self.assertEqual(payload["result"], "skipped")
+        self.assertEqual(payload["skipped"], "11ax")
+        self.assertTrue(payload["skipped_empty"])
+        self.assertIn("coupe vide", payload["notes"])
+        text = self.dry_run(ancestor=True, as_json=False)
+        self.assertIn("coupe vide", text)
+        self.assertIn("release-11ax non posée", text)
+
+    def test_dry_run_keeps_the_cut_when_main_may_bring_content(self):
+        # main outside base: the merge may carry a fix from main, the tick's
+        # merged tree decides; the preview announces no skip.
+        payload = json.loads(self.dry_run(ancestor=False, as_json=True))
+        self.assertEqual(payload["result"], "planned")
+        self.assertIsNone(payload["skipped"])
+        self.assertFalse(payload["skipped_empty"])
+        self.assertTrue(payload["empty"])
+        text = self.dry_run(ancestor=False, as_json=False)
+        self.assertNotIn("créneau sauté", text)
+        self.assertIn("develop sans delta", text)
+
 
 class ExecuteTests(unittest.TestCase):
     def setUp(self):
