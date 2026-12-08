@@ -227,10 +227,13 @@ class HostsFileTest(unittest.TestCase):
         self.assertEqual(len(slots), 24)
         self.assertEqual({host for host, _ in slots},
                          {"ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"})
-        # #10055 : le 8/12, ci-2 est sur un EPYC 7401P, deux fois plus lent
-        # que les EPYC 7402P de ci-1/ci-3 ; ces valeurs sont remesurées quand
-        # le placement des VM change (voir docs/EXPLOITATION.md).
-        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.5, "ameesh-ci-3": 1.0}
+        # #10060 : le 0,5 de #10055 compensait des poids psql périmés (les
+        # parts de ci-2 pesaient 1,5 à 2,8 fois leur estimation), pas un hôte
+        # deux fois plus lent : le débit mesuré du run 48130871801 est le même
+        # à ~2 % près sur les trois hôtes. ci-2 garde 0,95 en marge tant que
+        # sa table psycopg du 05/12 n'est pas remesurée ; ces valeurs sont
+        # remesurées quand le placement des VM change (docs/EXPLOITATION.md).
+        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.95, "ameesh-ci-3": 1.0}
         for host, speed in slots:
             self.assertEqual(speed, expected[host])
 
