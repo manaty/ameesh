@@ -578,6 +578,10 @@ TYPE_LABELS = {
     "operator_pause_host": "most agents of a host under operator pause",
     # #254: not pushed by default (add it to `notify.types`)
     "host_hold": "host on hold",
+    # #10012: the hold linked to a lot — reminded before its end, then
+    # expired while the lot is still open; not pushed by default
+    "host_hold_expiring": "host hold linked to a lot is about to expire",
+    "host_hold_expired_cause_open": "host hold expired while its lot is still open",
     "budget_drift": "counted spend strays from the provider balance",
     "reservations_kept_burst": "kept account reservations pile up for an agent",
     "account_cap_kept": "billing account blocked by kept reservations",

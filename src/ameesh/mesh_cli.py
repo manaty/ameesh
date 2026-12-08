@@ -602,10 +602,11 @@ def _print_host_gate(part: dict, now: float) -> None:
 
 def _print_hold(hold: dict | None) -> None:
     if hold:
-        print("  ON HOLD    until %s, by %s: %s (alerts about its agents muted; "
+        linked = (" — lot #%d" % int(hold["work_id"])) if hold.get("work_id") else ""
+        print("  ON HOLD    until %s, by %s: %s%s (alerts about its agents muted; "
               "ameesh hosts %s --release)" % (
                   time.strftime("%Y-%m-%d %H:%M", time.localtime(float(hold["until_ts"]))),
-                  hold["author"], hold["reason"], hold["host"]))
+                  hold["author"], hold["reason"], linked, hold["host"]))
 
 
 def _host_hold(cfg: Config, args: argparse.Namespace) -> int:
@@ -617,6 +618,9 @@ def _host_hold(cfg: Config, args: argparse.Namespace) -> int:
         return 2
     if args.hold and args.release:
         print("ameesh hosts: --hold or --release, not both", file=sys.stderr)
+        return 2
+    if getattr(args, "lot", None) is not None and not args.hold:
+        print("ameesh hosts: --lot goes with --hold", file=sys.stderr)
         return 2
     if args.hold:
         if not args.until or not (args.reason or "").strip():
@@ -646,9 +650,15 @@ def _host_hold(cfg: Config, args: argparse.Namespace) -> int:
                 print("ameesh hosts: %s is neither a Host of the canon nor a host of the "
                       "registry" % args.host, file=sys.stderr)
                 return 1
+            if getattr(args, "lot", None) is not None:
+                item = work.get(db, args.lot)
+                if item is None:
+                    print("ameesh hosts: no lot #%d" % args.lot, file=sys.stderr)
+                    return 1
             # the bounds are the database's (its clock, not the caller's)
             hold = hosts.hold(args.host, seconds=seconds, until_ts=until_ts,
-                              reason=args.reason.strip(), author=author)
+                              reason=args.reason.strip(), author=author,
+                              work_id=getattr(args, "lot", None))
             if hold is None:
                 print("ameesh hosts: %s" % (
                     host_holds.TOO_LONG if seconds is not None else
@@ -660,6 +670,9 @@ def _host_hold(cfg: Config, args: argparse.Namespace) -> int:
                     args.host, time.strftime("%Y-%m-%d %H:%M",
                                              time.localtime(float(hold["until_ts"]))),
                     hold["reason"])
+            if hold.get("work_id"):
+                text += "; tied to lot #%d (reminder one hour before the end, alert if it " \
+                    "expires while the lot is still open)" % int(hold["work_id"])
             if args.json:
                 print(json.dumps(dict(hold, action="hold"), ensure_ascii=False))
         else:
@@ -887,8 +900,9 @@ def cmd_hosts(cfg: Config, args: argparse.Namespace) -> int:
         return _host_hold(cfg, args)
     if getattr(args, "publish", False):
         return _host_publish(cfg, args)
-    if args.until or args.reason:
-        print("ameesh hosts: --until and --reason go with --hold", file=sys.stderr)
+    if args.until or args.reason or getattr(args, "lot", None) is not None:
+        print("ameesh hosts: --until, --reason and --lot go with --hold",
+              file=sys.stderr)
         return 2
     db = _open(cfg)
     try:
@@ -4748,6 +4762,10 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     p_hosts.add_argument("--until", default=None,
                          help="end of the hold: a span (90m, 2h) or an ISO date")
     p_hosts.add_argument("--reason", default=None, help="why the host is held (required)")
+    p_hosts.add_argument("--lot", type=int, default=None, metavar="N",
+                         help="with --hold: the open lot this hold waits on (#10012); a "
+                              "reminder one hour before the end, then an alert if the hold "
+                              "expires while the lot is still neither delivered nor closed")
     p_hosts.add_argument("--actor", default=None,
                          help="who holds or releases, without a session identity "
                               "(human:<id>); a human, an orchestrator, a design agent "

@@ -6702,15 +6702,24 @@ class HostResources(Domain):
     @abc.abstractmethod
     def holds(self) -> list[dict]:
         """#254 : les pauses en cours (`until` pas encore passé, heure de la
-        base) : host, reason, author, created_ts, until_ts."""
+        base) : host, reason, author, created_ts, until_ts, work_id."""
+
+    @abc.abstractmethod
+    def linked_holds(self) -> list[dict]:
+        """#10012 : les pauses qui nomment un lot (`work_id` non NULL), en
+        cours ou échues, avec l'état et le titre du lot (`work_state`,
+        `work_title`, `project` = `work_items.app`) ; une ligne par hôte."""
 
     @abc.abstractmethod
     def hold(self, host: str, *, reason: str, author: str, seconds: float | None = None,
-             until_ts: float | None = None) -> dict | None:
+             until_ts: float | None = None, work_id: int | None = None) -> dict | None:
         """#254 : pose (ou remplace) la pause de `host`, pour `seconds` ou
         jusqu'à `until_ts`, bornée à l'heure de la base (après maintenant,
         24 h au plus) ; None hors de ces bornes. L'historique
-        (`host_hold_events`) est écrit dans la même transaction."""
+        (`host_hold_events`) est écrit dans la même transaction.
+
+        #10012 : `work_id` lie la pause au lot qu'elle attend (NULL : aucune
+        liaison, comportement d'avant)."""
 
     @abc.abstractmethod
     def release(self, host: str, *, author: str) -> bool:
