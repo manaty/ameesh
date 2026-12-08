@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""External witness of the public surfaces, contract v1.7 (#7701/#6573/#8341).
+"""External witness of the public surfaces, contract v1.7 (#7701/#6573/#8341/#10058).
 
 This distribution is outside ``src/`` on purpose: it is an installed consumer,
 not part of the package.  It imports only the published Python surfaces
@@ -14,7 +14,11 @@ docs/api/module-contract-v1-coverage.md:
   ``ameesh migrate``, used by public commands, and dropped again;
 * Process admission (``ameesh process check``), a Pipeline module adoption, a
   verifier acceptance, a verifier refusal and the resulting journal are
-  observed through public JSON;
+  observed through public JSON, after the documented preparation sequence
+  (``canon``, ``canon sync``, ``work add``, ``module <name> adopt``);
+* a lot prepared at a non-initial stage by ``Fixture.process_lot`` (#10058)
+  keeps its state and version on a refused command, takes a real transition
+  and replays it from another process, without writing a core table;
 * usage and accounting observations (``ameesh cost turns``, ``ameesh budget``)
   are readable on the fixture;
 * mail usage, refusals and races go through :mod:`ameesh.public.mail`, with one
@@ -50,6 +54,9 @@ HOST = "atelier"
 PIPELINE = "witness-delivery"
 PROJECT = "witness"
 STATE_AGENT = "witness-states"
+#: fixed command keys of the prepared-stage scenario (UUIDs, as the registry wants)
+STOP_COMMAND = "00000000-0000-4000-8000-000000010058"
+REFUSED_COMMAND = "00000000-0000-4000-8000-000000010059"
 
 
 #: A clean child of the fixture environment.  ``connect()`` reads the process
@@ -417,6 +424,9 @@ def run(admin_dsn: str, report: dict) -> None:
         report["process"] = {"lot": lot, "stage": shown.get("workflow_stage"),
                              "events": len(notes), "admitted": True, "refused": True}
 
+        # 2b. A lot prepared at a non-initial stage, then a real transition.
+        report["process_lot"] = _process_lot(fixture)
+
         # 3. Native usage and accounting observation, from the public CLI.
         turns = _json(fixture.cli("cost", "turns", "--json"), "cost turns")
         budget = _json(fixture.cli("budget", "--json"), "budget")
@@ -525,9 +535,58 @@ def run(admin_dsn: str, report: dict) -> None:
         fixture.close()
     report["teardown"] = {"database": database, "closed": True}
     report["checks"] = [name for name in
-                        ("fixture", "canon", "process", "usage", "mail", "connect",
-                         "states", "views", "teardown")
+                        ("fixture", "canon", "process", "process_lot", "usage", "mail",
+                         "connect", "states", "views", "teardown")
                         if name in report]
+
+
+def _registry(fixture, lot: int) -> dict:
+    """The lot's Process fields, read through ``work show --json``."""
+    shown = _json(fixture.cli("work", "show", str(lot), "--json"), "work show")
+    fields = {key: shown.get(key) for key in ("state", "workflow_ref", "workflow_stage",
+                                              "workflow_version")}
+    fields["events"] = len(shown.get("events") or [])
+    return fields
+
+
+def _process_lot(fixture) -> dict:
+    """A lot prepared at ``review`` keeps its state on a refusal, then moves."""
+    prepared = fixture.process_lot(PIPELINE, project=PROJECT, assignee=PEER,
+                                   lot_type="docs", stage="review")
+    lot = prepared["lot"]
+    if (prepared["schema"] != public_fixture.PROCESS_LOT_SCHEMA
+            or prepared["initial"] != "draft" or not prepared["prepared"]
+            or prepared["workflow_stage"] != "review" or prepared["state"] != "qa"):
+        raise WitnessFailure("process_lot did not prepare review: %r" % prepared)
+    before = _registry(fixture, lot)
+    if before["workflow_stage"] != "review" or before["state"] != "qa":
+        raise WitnessFailure("work show does not carry the prepared stage: %r" % before)
+    peer_env = {"AGENT_MAIL_NAME": PEER}
+    denial = _refused(fixture.cli(
+        "module", PIPELINE, "advance", str(lot), "--to", "done", "--guard",
+        "work_completed", "--command-id", REFUSED_COMMAND, env=peer_env),
+        "advance work_completed")
+    if "verifier-refused" not in denial:
+        raise WitnessFailure("expected verifier-refused, got: %s" % denial[-300:])
+    if _registry(fixture, lot) != before:
+        raise WitnessFailure("a refused command changed the lot: %r"
+                             % _registry(fixture, lot))
+    command = ("module", PIPELINE, "advance", str(lot), "--to", "stopped",
+               "--guard", "stop_work", "--ref", "reason=abandoned",
+               "--command-id", STOP_COMMAND)
+    accepted = _json(fixture.cli(*command, env=peer_env), "advance stop_work")
+    if not accepted.get("accepted") or accepted.get("workflow_stage") != "stopped":
+        raise WitnessFailure("stop_work was not accepted: %r" % accepted)
+    after = _registry(fixture, lot)
+    replayed = _json(fixture.cli(*command, env=peer_env), "replay stop_work")
+    if not replayed.get("replayed") or replayed.get("event_id") != accepted.get("event_id"):
+        raise WitnessFailure("the replay did not return the receipt: %r" % replayed)
+    if _registry(fixture, lot) != after:
+        raise WitnessFailure("the replay changed the lot: %r" % _registry(fixture, lot))
+    return {"lot": lot, "prepared": prepared["workflow_stage"],
+            "refused": {"stage": before["workflow_stage"], "unchanged": True},
+            "accepted": {"stage": after["workflow_stage"], "state": after["state"]},
+            "replayed": True}
 
 
 def _states(fixture) -> dict:
