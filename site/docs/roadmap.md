@@ -636,6 +636,7 @@ notes are in [Releases](releases/2.0.0.md).
 - **v2.13.1** (2026-12-08): +3 internal lots.
 - **v2.13.2** (2026-12-08): +5 internal lots.
 - **v2.13.3** (2026-12-08): +1 internal lots.
+- **v2.13.4** (2026-12-08): +3 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
