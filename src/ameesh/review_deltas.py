@@ -19,6 +19,13 @@ famille du gel est porté par les seuls commits de repli, dans leur delta.
 #9758 : la famille **historique de la référence** ne s'attache pas au commit
 courant qui porte sa propre famille (avis cx2).
 
+#10062 : un delta qui mêle plusieurs familles d'auteurs ne peut pas recevoir
+deux avis de deux familles distinctes quand une seule famille reste éligible.
+Son besoin est borné par ses familles éligibles, sans jamais descendre sous un
+avis (`needed_verdicts`) ; un delta à une seule famille d'auteur garde le
+besoin de la politique. La même fonction nourrit la porte de fusion, le train,
+la désignation et le gel, qui ne divergent plus sur ce cas (#6625).
+
 Aucun nombre n'est en dur : `required` est le compte lu dans la politique
 compilée, les familles sont celles qu'elle déclare.
 """
@@ -84,6 +91,32 @@ def eligible_families(delta, reviewer_families: Iterable, *, distinct: bool = DI
     return families
 
 
+def needed_verdicts(delta: Iterable, eligible: Iterable, required: int) -> int:
+    """#10062 : le besoin d'avis d'un delta, borné par les familles éligibles.
+
+    Un delta qui mêle **plusieurs familles d'auteurs** — un commit écrit par
+    une famille et committé par une autre, ou un delta contigu qui porte deux
+    auteurs — ne peut pas recevoir deux avis de deux familles distinctes quand
+    une seule famille reste éligible. Le besoin y est donc le plus petit entre
+    `required` et le nombre de familles éligibles, sans jamais descendre sous
+    un avis : une famille éligible couvre ce delta, aucune famille éligible
+    reste un manque explicite. C'est le calcul partagé par la porte de fusion,
+    le train, la désignation et le gel (`uncovered`/`covered`), pour qu'ils ne
+    divergent plus sur le même delta (#6625).
+
+    Un delta à **une seule** famille d'auteur garde le besoin de la politique :
+    lui retirer un avis cacherait une famille en pause, absente ou non
+    pourvue, alors que la couverture est possible en désignant les autres
+    familles. La lecture prudente laisse donc la porte fermée et dit pourquoi.
+    """
+    required = max(int(required or 0), 0)
+    if required == 0:
+        return 0
+    if len(set(delta or ())) <= 1:
+        return required
+    return min(required, max(len(list(eligible or ())), 1))
+
+
 def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
               *, distinct: bool = DISTINCT) -> list[dict]:
     """Les deltas que les avis retenus ne couvrent pas encore.
@@ -94,6 +127,10 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
     d'avis indépendants qui manquent. Rendre les manques permet à la porte de
     refuser en nommant le delta, au lieu de dire « famille d'auteur » pour un
     avis qui compte sur les autres deltas.
+
+    #10062 : le besoin d'un delta à plusieurs familles d'auteurs est borné par
+    ses familles éligibles (`needed_verdicts`) ; les deux avis ne peuvent pas
+    être exigés quand un seul relecteur indépendant existe.
     """
     required = max(int(required or 0), 0)
     if required == 0:
@@ -101,9 +138,10 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
     out = []
     for index, delta in enumerate(deltas or ()):
         got = eligible_families(delta, reviewer_families, distinct=distinct)
-        if len(got) < required:
+        need = needed_verdicts(delta, got, required)
+        if len(got) < need:
             out.append({"index": index, "families": sorted(delta),
-                        "eligible": got, "missing": required - len(got)})
+                        "eligible": got, "missing": need - len(got)})
     return out
 
 

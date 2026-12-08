@@ -1265,15 +1265,16 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         known_authors[name.lower()] = {
             "name": name,
             "families": sorted(value for value in proven if value)}
-    # #3397 : la porte se ferme sans lire la plage gelée quand les `ok` de la
-    # tête sont déjà trop peu nombreux pour atteindre le compte requis, quels
-    # que soient leurs auteurs. `_attribution_on_freeze` lit Git sur chaque
+    # #3397 : la porte se ferme sans lire la plage gelée quand **aucun** `ok`
+    # n'est rendu sur la tête : le compte requis ne peut alors être atteint,
+    # quels que soient les auteurs. `_attribution_on_freeze` lit Git sur chaque
     # fichier de la plage (des dizaines de secondes sur un gros lot sensible)
     # et la passe d'alertes (`_review_gate_open`) l'appelait pour rendre ce
-    # refus. Compter les `ok` par acteur suffit : la lecture des auteurs ne
-    # peut qu'en écarter, jamais en ajouter. Sans connexion (banc, porte
-    # appelée sans base), la lecture est de toute façon impossible : le chemin
-    # historique garde son message d'échec fermé.
+    # refus. #10062 : un seul `ok` ne suffit plus à fermer sans lire, car un
+    # delta qui mêle plusieurs familles d'auteurs peut n'avoir besoin que d'un
+    # avis (`review_deltas.needed_verdicts`) ; la lecture doit alors décider.
+    # Sans connexion (banc, porte appelée sans base), la lecture est de toute
+    # façon impossible : le chemin historique garde son message d'échec fermé.
     latest_ok = [mark for mark in latest.values()
                  if (mark.get("verdict") or "") == "ok"]
     # #9939 : un `ok` d'une famille exclue par le lot ne compte pas. Le filtre
@@ -1344,27 +1345,19 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 out["fallback_required"] = 2
                 required = 1
                 out["required"] = 1
-    if len(latest_ok) < required and callable(getattr(db, "query", None)):
-        # #3400 (auditeur sur #3397) : ces `ok` ne sont pas des avis
-        # **acceptés**. Le filtre d'indépendance (auteurs, correcteurs,
-        # familles) n'a pas été appliqué — c'est la lecture Git qu'on évite —
-        # donc `accepted` les compterait à tort. Ils restent lisibles sous
-        # `accepted_unfiltered`, un nom qui ne les fait pas passer pour des
-        # avis indépendants ; aucune décision ne lit `accepted` sur une porte
-        # fermée (`packet_candidates` exige `ok`).
-        unfiltered = [{"actor": str(mark.get("actor") or ""),
-                       "family": _verdict_family(mark),
-                       "id": mark.get("id"), "at_ts": mark.get("at_ts")}
-                      for mark in sorted(latest_ok, key=_mark_order)]
-        out["accepted_unfiltered"] = unfiltered
+    if not latest_ok and callable(getattr(db, "query", None)):
+        # #3397 : sans aucun `ok`, la porte ferme sans lire la plage gelée.
+        # #10062 : un seul `ok` ne suffit plus à fermer, car un delta qui mêle
+        # plusieurs familles d'auteurs peut n'avoir besoin que d'un avis ; la
+        # lecture par delta doit alors décider. `accepted_unfiltered` reste
+        # vide : il n'y a aucun `ok` à lister sans la lecture qui prouverait
+        # son indépendance (#3400).
+        out["accepted_unfiltered"] = []
         need = ("two independent verdicts from different model families, neither from "
                 "an author's" if required >= 2 else "one verdict from another agent")
-        got = ", ".join("%s (%s)" % (entry["actor"] or "?",
-                                     entry["family"] or "famille inconnue")
-                        for entry in unfiltered) or "aucun"
         out["why"] = ("no review verdict ok on the freeze %s (class: %s): %d independent "
-                      "review verdict(s) required, %s; got %s"
-                      % (frozen[:12], cls, required, need, got))
+                      "review verdict(s) required, %s; got aucun"
+                      % (frozen[:12], cls, required, need))
         if fallback_refused:
             out["why"] += "; " + fallback_refused
         # #3397 : le retour anticipé garde le diagnostic du chemin historique
@@ -1405,9 +1398,6 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
             else:
                 out["why"] += ("; the supplied author reading names no author of this "
                                "head and no other ok verdict names it")
-        elif unfiltered:
-            out["why"] += ("; these %d ok verdict(s) are not proven independent "
-                           "(no author reading)" % len(unfiltered))
         if excluded_ok:
             out["rejected"] = [dict(row, reason="excluded-family")
                                for row in excluded_ok]

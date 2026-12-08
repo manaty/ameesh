@@ -45,7 +45,7 @@ class _QueryDb:
 
 
 class ReviewGateShortCircuitTest(unittest.TestCase):
-    """Un compte de `ok` insuffisant ferme la porte sans lire les auteurs."""
+    """Sans aucun `ok`, la porte ferme sans lire ; un `ok` fait lire (#10062)."""
 
     def gate(self, marks, *, db=None, **kwargs):
         return merge_queue.review_gate(
@@ -56,30 +56,34 @@ class ReviewGateShortCircuitTest(unittest.TestCase):
             family_of=lambda name: {"r1": "claude", "r2": "codex"}.get(name, ""),
             **kwargs)
 
-    def test_one_ok_where_two_are_required_never_reads_the_frozen_range(self):
+    def test_no_ok_closes_without_reading_the_frozen_range(self):
+        """#3397 tient sans aucun `ok` : le refus est établi par le compte."""
         with mock.patch.object(merge_queue, "_attribution_on_freeze",
                                side_effect=AssertionError("frozen range read")):
-            out = self.gate([_mark("r1")], db=_QueryDb())
+            out = self.gate([], db=_QueryDb())
         self.assertFalse(out["ok"])
         self.assertEqual(out["required"], 2)
         self.assertIn("no review verdict ok on the freeze", out["why"])
-        # #3400 : l'ok reste lisible, mais il n'est pas *accepté* : sans la
-        # lecture des auteurs, son indépendance n'est pas prouvée.
         self.assertEqual(out["accepted"], [])
-        self.assertEqual([entry["actor"] for entry in out["accepted_unfiltered"]],
-                         ["r1"])
-        self.assertEqual(out["accepted_unfiltered"][0]["family"], "claude")
+        self.assertEqual(out["accepted_unfiltered"], [])
 
-    def test_the_author_s_own_ok_is_never_accepted_on_the_short_circuit(self):
-        """#3400 : l'auteur de la tête ne compte pas, même quand la porte ferme
-        sur le seul compte ; l'ancien `accepted` le listait sans filtre."""
+    def test_one_ok_reads_the_range_because_a_mixed_delta_may_need_one(self):
+        """#10062 : un seul `ok` ne suffit plus à fermer sans lire.
+
+        Un delta qui mêle deux familles d'auteurs n'a qu'une famille éligible
+        quand la troisième est celle de ses relecteurs : un avis le couvre. La
+        porte doit donc lire les auteurs pour décider, au lieu de compter les
+        `ok` et de refuser sans preuve.
+        """
         with mock.patch.object(merge_queue, "_attribution_on_freeze",
-                               side_effect=AssertionError("frozen range read")):
-            out = self.gate([_mark("author")], db=_QueryDb())
+                               side_effect=RuntimeError("range read")) as read:
+            out = self.gate([_mark("r1")], db=_QueryDb())
+        self.assertTrue(read.called)
         self.assertFalse(out["ok"])
+        self.assertEqual(out["required"], 2)
+        self.assertIn("frozen range cannot be read", out["why"])
         self.assertEqual(out["accepted"], [])
-        self.assertEqual([entry["actor"] for entry in out["accepted_unfiltered"]],
-                         ["author"])
+        self.assertEqual(out["accepted_unfiltered"], [])
 
     def test_enough_ok_verdicts_still_read_the_range(self):
         """Au compte requis, la porte garde sa lecture complète : on ne

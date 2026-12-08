@@ -109,17 +109,19 @@ class SelectByDeltaTest(unittest.TestCase):
                          ["claude-r"])
         self.assertEqual(out["missing"], 1)
 
-    def test_a_global_family_covers_no_delta(self):
+    def test_a_global_family_is_excluded_and_one_other_family_covers(self):
         # Commit réattribué (#7324) : codex et deepseek ont tous deux écrit le
-        # seul delta (familles globales), seul claude reste recevable ; il
-        # est pourvu en attendant (#3596) mais ne couvre pas les deux avis.
+        # seul delta (familles globales), seul claude reste recevable. #10062 :
+        # ce delta à deux familles d'auteurs n'a qu'une famille éligible ; un
+        # avis de claude le couvre, et les familles globales restent exclues.
         out = self.select(("claude-r", "codex-r", "deepseek-r"),
                           deltas=[{"codex", "deepseek"}],
                           global_families={"codex", "deepseek"})
-        self.assertEqual(out["state"], rd.WAITING, out)
-        self.assertEqual(out["missing"], 1)
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
+        self.assertEqual(out["missing"], 0)
         self.assertEqual([seat["name"] for seat in out["reviewers"]],
                          ["claude-r"])
+        self.assertEqual(out["forbidden"], ["codex", "deepseek"])
 
     def test_an_unknown_author_family_still_waits(self):
         out = self.select(("claude-r", "codex-r", "deepseek-r"),
