@@ -134,7 +134,8 @@ class Versioned:
         reviews = max(reviews, merge_queue.required_verdicts(classified))
         requirement = Requirement(row["work_item_id"], base, head, risk, reviews, self.commit,
                                   files=tuple(classified["files"]), project=self.project,
-                                  train_reviews_paths=named, train_reviews_wide=wide)
+                                  train_reviews_paths=named, train_reviews_wide=wide,
+                                  target=str(row.get("target") or ""))
         requirement.check(row, base)
         return requirement
 
