@@ -475,7 +475,13 @@ class DeepSeekTierPgTest(PgTestCase):
             self.assertEqual((row['tier'], row['account_name']),
                              ('deepseek', None))
             self.assertIsNotNone(row['first_byte_at'])
-            cost = self.db.query('select * from turn_costs')[0]
+            # #10049: the relay sends the response body before writing
+            # turn_costs in its `finally`; on a loaded runner the client comes
+            # back first. Wait (bounded) for the row instead of assuming it
+            # landed when urlopen returned.
+            cost = self.wait_for(
+                lambda: self.db.query('select * from turn_costs'),
+                timeout=5.0)[0]
             self.assertEqual((cost['harness'], cost['turn_id'], cost['source']),
                              ('deepseek', 'turn-key', 'relay'))
             self.assertEqual(
