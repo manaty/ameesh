@@ -1027,6 +1027,13 @@ Two declarations still make an agent critical whatever its roles:
 `ameesh resume`, when it plans the account of the next session, judges an
 agent the same way.
 
+The same L242c determination decides when an `ameesh attach` session of a
+critical agent gives its lease back: waiting inputs older than
+`attach_critical_idle_s` (default 20 min) with no human prompt in the A0
+journal end the attach, and the runner resumes the agent (see
+`EXPLOITATION.md`, « Attach critique inactif »). Non-critical agents and
+`--max` keep their previous behaviour.
+
 **Per-agent choice.** For a critical agent, the account choice of § 2–4 is
 made for that agent alone:
 

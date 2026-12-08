@@ -61,6 +61,46 @@ def _write_state(path: str, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def last_human_activity(cfg, name: str, session: str, *,
+                        since: float | None = None) -> float | None:
+    """#7291 : dernière activité humaine du journal A0, en secondes epoch.
+
+    `next_ids` écrit l'état avant l'entrée `human_message` : son champ `turn`
+    est l'horodatage (ms) du dernier prompt humain de la session. C'est le
+    signal neutre de l'attach — jamais une écriture ni une lecture dans la TUI
+    du harnais (#7789/#6001).
+
+    None quand l'activité humaine n'est pas observable : état absent ou
+    illisible, aucun prompt pour la session reprise, ou état d'une autre
+    session sans prompt depuis `since` (nouvelle session : son identifiant
+    n'est connu qu'au premier prompt). L'appelant ne coupe alors jamais : la
+    règle #7291 interdit de rendre le bail sur une supposition.
+    """
+    state = _read_state(_state_path(cfg, name))
+    if not state:
+        return None
+    try:
+        turn = int(state.get("turn"))
+    except (TypeError, ValueError):
+        return None
+    if turn <= 0:
+        return None
+    stamp = turn / 1000.0
+    now = time.time()
+    # Un état d'une autre époque (turn en secondes, fichier fabriqué) n'est pas
+    # une preuve d'activité : ne jamais couper sur une valeur incohérente.
+    if stamp < 946684800.0 or stamp > now + 3600.0:
+        return None
+    recorded = state.get("session")
+    if isinstance(recorded, str) and recorded and recorded == session:
+        return stamp
+    if since is not None and stamp >= float(since):
+        # une session neuve n'a pas d'identifiant connu avant son premier
+        # prompt : un turn postérieur au début de CET attach en est un.
+        return stamp
+    return None
+
+
 def next_ids(cfg, name: str, session: str, event: str, *, now=None) -> tuple[str, int]:
     """(turn, seq) of this entry; the state is written before the entry, so
     a replayed hook takes a new seq rather than overwriting an answer."""
