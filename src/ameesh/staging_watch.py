@@ -41,6 +41,8 @@ from pathlib import Path
 from ameesh import storage
 
 EVENT = "staging.sequence"
+#: #10031: the durable request that precedes the first sequence snapshot.
+REQUEST_EVENT = "staging.request"
 LIMIT = 1000
 #: Per request key, the first history read. The pass escalates (doubling) when
 #: the window is full, so a busy key never makes the alert family unreadable;
@@ -314,6 +316,63 @@ def refusal_text(state) -> str | None:
             str(state.get("sha") or "?")[:12])
     if state.get("state") == "unknown":
         return "staging state unreadable: %s" % (
+            state.get("reason") or "no measurement")
+    return None
+
+
+def active_request(db) -> dict:
+    """#10031: a staging request queued or preparing, as the drain guard reads it.
+
+    The launcher's first `staging.sequence` snapshot comes only after the
+    executor prepared its worktree and the script checked the drained hosts.
+    A drain opened in that window leaves the host merely `draining` when the
+    script starts: `staging-off` requires a settled `idle-drained` stop, so
+    the host stays required and its rolling restart runs with the claims
+    closed. A pending request inside its start deadline, or a running one
+    whose launcher has not published yet, is that handoff.
+
+    A blocked, expired or terminal request never holds: it will not start.
+    Unreadable history is doubt and holds, as for the sequence log.
+    """
+    try:
+        events = storage.of(db).events
+        rows = events.latest_type(REQUEST_EVENT, 60, LIMIT)
+        if len(rows) >= LIMIT:
+            return {"state": "unknown", "reason": "staging requests truncated"}
+    except Exception as exc:  # noqa: BLE001 - unreadable requests forbid the drain
+        return {"state": "unknown", "reason": type(exc).__name__}
+    now = time.time()
+    for row in rows:
+        data = row.get("data") or {}
+        if not isinstance(data, dict):
+            continue
+        state = str(data.get("state") or "")
+        if state not in ("pending", "running"):
+            continue
+        if str(data.get("blocked_reason") or ""):
+            continue
+        if state == "pending":
+            deadline = data.get("deadline")
+            if (isinstance(deadline, (int, float))
+                    and not isinstance(deadline, bool) and now >= deadline):
+                continue
+            return {"state": "active", "kind": "pending",
+                    "run": data.get("request"), "sha": data.get("sha")}
+        return {"state": "active", "kind": "starting",
+                "run": data.get("run") or data.get("request"),
+                "sha": data.get("sha")}
+    return {"state": "idle"}
+
+
+def request_refusal_text(state) -> str | None:
+    """#10031: why a staging request forbids the drain, or None when none is live."""
+    if state.get("state") == "active":
+        what = "pending" if state.get("kind") == "pending" else "starting"
+        return "staging request %s (%s, %s)" % (
+            what, state.get("run") or "request inconnue",
+            str(state.get("sha") or "?")[:12])
+    if state.get("state") == "unknown":
+        return "staging requests unreadable: %s" % (
             state.get("reason") or "no measurement")
     return None
 

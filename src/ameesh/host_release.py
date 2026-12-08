@@ -1765,6 +1765,27 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
     return "draining"
 
 
+def _staging_hold(db):
+    """#10031: live staging activity also forbids the automatic drain.
+
+    #9921 already refuses the halt and the halt intent while a sequence holds
+    the mesh. The withdrawal start must be refused too: it closes the host's
+    claims, and started in the middle of the rolling restart it keeps the
+    restarted runner from taking its lease back. The sequence then rolls back
+    a healthy restart (AG2, 08/12 05:05Z: a runner restarted, read itself
+    idle, and closed the host's claims eleven seconds later). The hold covers
+    the request before the first sequence snapshot as well: a drain opened
+    while the executor prepares leaves the host merely `draining`, which
+    `staging-off` does not report, so the sequence keeps it and hits the same
+    closed claims. Unreadable staging history is doubt and never authorizes
+    the drain, exactly as for the halt.
+    """
+    from . import staging_watch
+    return (staging_watch.refusal_text(staging_watch.active_run(db))
+            or staging_watch.request_refusal_text(
+                staging_watch.active_request(db)))
+
+
 def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
                 actor, now, runner, clock):
     control = controls.get(host)
@@ -1780,6 +1801,10 @@ def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
         return None
     if holds.get(host):
         api.note_release_blocked(host, owner=owner)
+        return None
+    staging = _staging_hold(db)
+    if staging:
+        api.note_release_blocked(host, owner=owner, reason=staging)
         return None
     try:
         hook = hook_for(cfg, canons, host)
