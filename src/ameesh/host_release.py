@@ -94,10 +94,81 @@ CI_WAKE_FRESH_S = 1800.0
 DETAIL_MAX = 400
 #: a run count is usable only when A published a real source
 RUNS_UNKNOWN_SOURCES = ("", host_idle.RUNS_UNDECLARED, "inconnue")
+#: #10018: hosts drained in the same short window belong to the same release
+#: wave. Their stalled-adapter alerts are merged into one alert per wave (and
+#: therefore one mail per recipient listing the hosts), instead of one mail per
+#: host: on 08/12 three hosts and three pilots produced nine wakes in 4 s.
+WAVE_WINDOW_S = 60.0
 
 
 def _bounded(text, limit=DETAIL_MAX):
     return " ".join(str(text or "").split())[:limit]
+
+
+def _wave_of(control, since, now):
+    """#10018: the release wave of a host control, as a bucketed instant.
+
+    The drain request starts the wave. Hosts drained by the same release
+    therefore share the bucket; a later drain gets another one. A legacy
+    control without `requested_ts` falls back to the alert's own start.
+    """
+    stamp = resources.finite_float((control or {}).get("requested_ts"))
+    if stamp is None:
+        stamp = resources.finite_float(since)
+    if stamp is None:
+        stamp = now
+    return int(float(stamp) // WAVE_WINDOW_S)
+
+
+def _merge_wave_alerts(items):
+    """#10018: one `host_release_adapter_stalled` alert per release wave.
+
+    `items` is `[(wave, alert)]`. A wave of one host keeps its alert as is; a
+    larger one becomes one alert listing every host, its state and its reason.
+    The merged alert keeps `hosts`, `wave` and per-host `causes`, so `ameesh
+    alerts` and `--follow` still name each host while the mail stays single.
+    """
+    from .exploitation import _alert
+    groups: dict[int, list[dict]] = {}
+    order: list[int] = []
+    for wave, alert in items:
+        if wave not in groups:
+            groups[wave] = []
+            order.append(wave)
+        groups[wave].append(alert)
+    out = []
+    for wave in order:
+        group = groups[wave]
+        if len(group) == 1:
+            out.append(group[0])
+            continue
+        ordered = sorted(group, key=lambda row: str(row.get("host") or ""))
+        hosts = list(dict.fromkeys(
+            str(row.get("host")) for row in ordered if row.get("host")))
+        starts = [float(row["since"]) for row in ordered
+                  if row.get("since") is not None]
+        since = min(starts) if starts else None
+        detail = (
+            "%d hosts have a VM adapter request stalled in the same release "
+            "wave (%s). Claims stay closed and each host keeps its acknowledged "
+            "state; do not clear the hook while a VM may be stopped.\n%s"
+            % (len(hosts), ", ".join(hosts),
+               "\n".join("- %s" % (row.get("detail") or "") for row in ordered)))
+        causes = [{"host": row.get("host"), "state": row.get("state"),
+                   "generation": row.get("generation"),
+                   "release_epoch": row.get("release_epoch"),
+                   "reason": row.get("reason"),
+                   "since": (round(float(row["since"]))
+                             if row.get("since") is not None else None)}
+                  for row in ordered]
+        out.append(_alert(
+            "host_release_adapter_stalled", None, since,
+            max(float(row.get("value") or 0.0) for row in ordered),
+            max(float(row.get("threshold") or 0.0) for row in ordered),
+            detail, host=None, hosts=hosts, wave=wave, grouped=True,
+            reason="wave", causes=causes,
+            orchestrators=list(ordered[0].get("orchestrators") or ())))
+    return out
 
 
 def _canon_read(cfg):
@@ -2018,6 +2089,9 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
         except Exception:
             listing = []
     out = []
+    #: #10018: stalled-adapter alerts held back until every control is read,
+    #: then merged by release wave (one alert, one mail per recipient).
+    wave_alerts: list[tuple[int, dict]] = []
     try:
         from . import release_progress
         _, unknown = release_progress.due_roles(
@@ -2119,13 +2193,17 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                 short = None
             if short:
                 since = resources.finite_float(short.get('updated_ts')) or now
-                out.append(_alert('host_release_adapter_stalled', None, since,
-                                  max(0.0, now - since), 0.0,
-                                  'Host %s: VM adapter reports %s; the scheduled return '
-                                  'prevents halt. Extend the drain if a halt is needed.' %
-                                  (host, short['result']), host=host, state='draining',
-                                  generation=generation, release_epoch=epoch,
-                                  reason='drain_too_short', orchestrators=list(orchestrators)))
+                wave = _wave_of(control, since, now)
+                alert = _alert('host_release_adapter_stalled', None, since,
+                               max(0.0, now - since), 0.0,
+                               'Host %s: VM adapter reports %s; the scheduled return '
+                               'prevents halt. Extend the drain if a halt is needed.' %
+                               (host, short['result']), host=host, state='draining',
+                               generation=generation, release_epoch=epoch,
+                               reason='drain_too_short', orchestrators=list(orchestrators))
+                alert["wave"] = wave
+                alert["hosts"] = [host]
+                wave_alerts.append((wave, alert))
         pending = _pending_adapter_requests(db, host) if gate_closed else []
         live = [row for row in pending
                 if row.get("generation") == generation
@@ -2270,13 +2348,17 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                               host, int(_age(stalled) or 0.0), int(stall),
                               "open" if control.get("claims_open") else "closed",
                               control.get("hook_state") or "none"))
-            out.append(_alert("host_release_adapter_stalled", None, since,
-                              max(0.0, now - since), stall, detail,
-                              host=host, state=stalled.get("state"),
-                              generation=stalled.get("generation"),
-                              release_epoch=stalled.get("release_epoch"),
-                              reason=reason,
-                              orchestrators=list(orchestrators)))
+            wave = _wave_of(control, since, now)
+            alert = _alert("host_release_adapter_stalled", None, since,
+                           max(0.0, now - since), stall, detail,
+                           host=host, state=stalled.get("state"),
+                           generation=stalled.get("generation"),
+                           release_epoch=stalled.get("release_epoch"),
+                           reason=reason,
+                           orchestrators=list(orchestrators))
+            alert["wave"] = wave
+            alert["hosts"] = [host]
+            wave_alerts.append((wave, alert))
             continue
         if live:
             # Normal wait: the operator worker owns the completion. The native
@@ -2319,6 +2401,7 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                           host=host, state=control.get("release_state"),
                           generation=control.get("generation"),
                           orchestrators=list(orchestrators)))
+    out.extend(_merge_wave_alerts(wave_alerts))
     # #4148 guard: a burst host that the A projection calls idle but whose run
     # source is unknown must not be drained. Name it once, and point at #4147.
     try:
