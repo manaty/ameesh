@@ -398,6 +398,9 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
         -- supervision (bénéficiaire, cibles, ligne et version de charte)
         'beneficiary_kind', 'beneficiary', 'beneficiary_clones', 'targets',
         'charter_line', 'charter_version',
+        -- #10068 (0653) : domaines de destinataires bornant une cible
+        -- `email:` — non secrets et nécessaires à la supervision des envois
+        'recipient_domains',
         -- #7865 : dimension dépense du grant (plafonds, périmètre, horizon),
         -- non secrète et nécessaire à la supervision de l'argent délégué
         'max_per_month', 'max_per_day', 'spend_providers', 'spend_purposes',

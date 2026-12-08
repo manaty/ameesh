@@ -33,7 +33,8 @@ class Grants(interface.Grants):
     def register(self, *, approver, nonce, challenge, authenticator_id, receipt_json,
                  connector, operations_json, action_class, max_amount, currency, exp, iat,
                  until, clock_skew, registered_by, beneficiary_kind="none", beneficiary="",
-                 beneficiary_clones=False, targets_json="[]", charter_line="",
+                 beneficiary_clones=False, targets_json="[]",
+                 recipient_domains_json="[]", charter_line="",
                  charter_version="", max_per_month=0, max_per_day=0,
                  spend_providers_json="[]", spend_purposes_json="[]",
                  review_horizon_hours=24) -> int | None:
@@ -42,13 +43,14 @@ class Grants(interface.Grants):
             "%s::text, %s::text, %s::jsonb, %s::text, %s::bigint, %s::text, %s::bigint, "
             "%s::bigint, %s::bigint, %s::integer, %s::text, %s::text, %s::text, "
             "%s::boolean, %s::jsonb, %s::text, %s::text, %s::bigint, %s::bigint, "
-            "%s::jsonb, %s::jsonb, %s::integer) AS id",
+            "%s::jsonb, %s::jsonb, %s::integer, %s::jsonb) AS id",
             (approver, nonce, challenge, authenticator_id, receipt_json, connector,
              operations_json, action_class, max_amount, currency, exp, iat, until,
              int(clock_skew), registered_by, beneficiary_kind, beneficiary,
              bool(beneficiary_clones), targets_json, charter_line, charter_version,
              int(max_per_month), int(max_per_day), spend_providers_json,
-             spend_purposes_json, int(review_horizon_hours)),
+             spend_purposes_json, int(review_horizon_hours),
+             recipient_domains_json),
         )
         return rows[0].get("id") if rows else None
 
@@ -81,8 +83,10 @@ class Grants(interface.Grants):
         plafonds de dépense) est refaite par `reserve` pour chaque candidat.
         L44 (0031) : seuls les grants dont l'authentificateur est déclaré par
         `canon` (celui de l'action). #7629 : le bénéficiaire et la cible sont
-        pré-filtrés ici. #7865 : un grant de dépense exige une action de
-        dépense dont le fournisseur et l'objet sont dans son périmètre."""
+        pré-filtrés ici. #10068 : la contrainte de destinataires est
+        pré-filtrée sur la même cible e-mail. #7865 : un grant de dépense
+        exige une action de dépense dont le fournisseur et l'objet sont dans
+        son périmètre."""
         return self.db.query(
             """
             SELECT s.id FROM standing_approvals s
@@ -94,6 +98,7 @@ class Grants(interface.Grants):
                AND ameesh_standing_beneficiary_ok(s.beneficiary_kind, s.beneficiary,
                                                   %s::text)
                AND ameesh_standing_target_ok(s.targets, %s::text)
+               AND ameesh_standing_recipients_ok(s.recipient_domains, %s::text)
                AND (s.max_per_month = 0 AND s.max_per_day = 0
                     OR EXISTS (SELECT 1 FROM actions a
                                 WHERE a.action_id = %s::text
@@ -106,7 +111,7 @@ class Grants(interface.Grants):
              ORDER BY s.valid_until, s.id
             """,
             (connector, operation, action_class, amount, amount, currency, proposed_by,
-             target, action_id, canon),
+             target, target, action_id, canon),
         )
 
     def revoke(self, grant_id, by) -> bool:
@@ -122,7 +127,7 @@ class Grants(interface.Grants):
                    s.receipt AS receipt_json,
                    a.facade,
                    s.beneficiary_kind, s.beneficiary, s.beneficiary_clones,
-                   s.targets, s.charter_line, s.charter_version,
+                   s.targets, s.recipient_domains, s.charter_line, s.charter_version,
                    s.max_per_month, s.max_per_day, s.spend_providers, s.spend_purposes,
                    s.review_horizon_hours,
                    extract(epoch from s.valid_until)::float8 AS until_ts,
@@ -141,7 +146,7 @@ class Grants(interface.Grants):
             SELECT id, approver, nonce, authenticator_id, connector, operations, action_class,
                    max_amount, currency, consumed_amount, uses,
                    beneficiary_kind, beneficiary, beneficiary_clones, targets,
-                   charter_line, charter_version,
+                   recipient_domains, charter_line, charter_version,
                    max_per_month, max_per_day, spend_providers, spend_purposes,
                    review_horizon_hours,
                    extract(epoch from valid_until)::float8 AS until_ts,

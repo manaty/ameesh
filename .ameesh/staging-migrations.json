@@ -30,6 +30,11 @@
       "previous_writes_justification": "#9762: la fenêtre N-1 est fermée ; tout nouvel insert sans authority_version est refusé (défaut refusant + déclencheur dédié). Les lignes historiques NULL restent lisibles et ne sont jamais réécrites ; l'écrivain API pose la version 1 depuis 1.87.0.",
       "decision": 244690,
       "approval_option": "a"
+    },
+    "src/ameesh/migrations/0653_standing_recipient_domains.sql": {
+      "checksum": "b7ff093564e2f159369d922cab592b9ae33b8d57262d43d1aea6de098221262a",
+      "lot": 10068,
+      "restore": "src/ameesh/migrations/rollback/0653_restore.sql"
     }
   },
   "exceptions": {

@@ -668,6 +668,8 @@ def cmd_standing_register(cfg: Config, args: argparse.Namespace) -> int:
             print("charter   : %s (%s)" % (grant_row.get("charter_line") or "?",
                                            grant_row.get("charter_version") or "?"))
         print("targets   : %s" % (", ".join(grant_row.get("targets") or []) or "no bound"))
+        print("recipients: %s" % (", ".join(grant_row.get("recipient_domains") or [])
+                                  or "no domain bound"))
     return 0
 
 
@@ -675,7 +677,8 @@ def cmd_standing_request(cfg: Config, args: argparse.Namespace) -> int:
     """#7684 : compose la demande d'un grant, à faire signer par la clé fichier.
 
     Le canon garde le plafond : cette commande ne fait que construire la
-    demande (durée, montant, bénéficiaire, cibles, charte, accord) ; c'est
+    demande (durée, montant, bénéficiaire, cibles, domaines de destinataires,
+    charte, accord) ; c'est
     `ameesh action standing register` qui applique `standing_approvals` du
     canon à l'enregistrement. La sortie est le JSON à signer par
     `ameesh receipt sign <demande> --key <clé 0600> --credential-id <id>`.
@@ -701,6 +704,7 @@ def cmd_standing_request(cfg: Config, args: argparse.Namespace) -> int:
             operations=args.operation, action_class=args.action_class,
             until=until, max_amount=args.max_amount, currency=args.currency,
             beneficiary=args.beneficiary, targets=args.target,
+            recipient_domains=args.recipient_domain,
             charter_line=args.charter_line, charter_version=args.charter_version,
             charter=charter, accord=_accord(args.accord),
             requested_by=args.requested_by, ttl=args.ttl)
@@ -1283,6 +1287,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="agent:<id> or avatar (the canon policy may require it)")
     p.add_argument("--target", action="append", default=[], dest="target",
                    help="target pattern (repeatable; * and ? only)")
+    p.add_argument("--recipient-domain", action="append", default=[],
+                   dest="recipient_domain", metavar="DOMAIN",
+                   help="exact e-mail recipient domain (repeatable; every to/cc "
+                        "address of an email: target must match one)")
     p.add_argument("--charter-line", default=None,
                    help="canon charter line (#7629 policy)")
     p.add_argument("--charter-version", default=None,
