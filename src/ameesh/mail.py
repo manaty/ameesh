@@ -151,8 +151,8 @@ def _replay_id(mailbox, message_id: int, body: str, work_item_id: str | None,
 _UNKNOWN_QUALIFICATION = object()
 
 
-def _canon_row(cfg, name: str):
-    """#7668 : carte du canon local pour `name`, ou `_UNKNOWN_QUALIFICATION`.
+def _canon_private(cfg, name: str):
+    """#7668 : confidentialité de la fiche de `name`, ou `_UNKNOWN_QUALIFICATION`.
 
     Repli d'une session médiée, à qui le contrat 1.1 ne sert pas `agents.get` :
     le canon du poste reste la seule déclaration lisible. Seule une carte
@@ -163,11 +163,18 @@ def _canon_row(cfg, name: str):
         from . import canon as canon_mod
         if cfg is None or not canon_mod.configured(cfg):
             return _UNKNOWN_QUALIFICATION
+        found = False
         for canon in canon_mod.from_config_all(cfg):
+            if not getattr(canon, "readable", True):
+                return _UNKNOWN_QUALIFICATION
             agent = canon.agent(name)
             if agent is not None:
-                return {"name": agent.title, "team": agent.team,
-                        "releve": agent.releve}
+                found = True
+                if (fil.card_private_correspondent(agent)
+                        or getattr(getattr(agent, "fiche", None), "untrusted", False)):
+                    return True
+        if found:
+            return False
     except Exception:  # noqa: BLE001 — qualification indisponible, pas un refus
         return _UNKNOWN_QUALIFICATION
     return _UNKNOWN_QUALIFICATION
@@ -191,10 +198,11 @@ def _avatar_correspondence(db, *agents) -> bool:
         from .mediated_executor.contract import NotSupportedRemotely
         if not isinstance(exc, NotSupportedRemotely):
             return True
-        rows = [_canon_row(getattr(db, "cfg", None), name) for name in agents]
-        if any(row is _UNKNOWN_QUALIFICATION for row in rows):
-            return True
-    return any(fil.avatar_conversation(row) for row in rows)
+        return any(_canon_private(getattr(db, "cfg", None), name) is not False
+                   for name in agents)
+    from . import canon as canon_mod
+    with canon_mod.configured_cache():
+        return any(fil.private_correspondent(row, getattr(db, "cfg", None)) for row in rows)
 
 
 #: #9887 : une annonce de tête **ouvre** sur l'annonce elle-même (après un
