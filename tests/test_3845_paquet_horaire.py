@@ -671,7 +671,7 @@ class TargetRedTest(Base):
             "head_sha": "f" * 40, "workflow": "tests", "concluded_ts": concluded,
             "url": "u",
             "failures": [{"test": "tests.test_5925_vm_adapter.T.test_real_stop_evidence",
-                          "module": "tests.test_5925_vm_adapter",
+                          "module": "test_5925_vm_adapter",
                           "status": "echec"}],
         }]
 
@@ -793,6 +793,18 @@ class TargetRedTest(Base):
         self.assertEqual([run["run_id"] for run in found], [11])
         self.assertEqual(found[0]["failures"][0]["module"], "tests.test_x")
         store.ci.failures.assert_called_once_with("manaty/ameesh", 11)
+
+    def test_chemin_du_module_au_format_reel_de_la_ci(self):
+        # #10013 (B relecture) : `test-parts.py` écrit le module **nu** ; le
+        # fichier est `tests/<module>.py` (cf. ci-flow.py). Les autres formes
+        # restent lues, et l'identifiant du test sert de repli.
+        self.assertEqual(ph.test_file_path("test_5925_vm_adapter"),
+                         "tests/test_5925_vm_adapter.py")
+        self.assertEqual(ph.test_file_path("tests.test_x"), "tests/test_x.py")
+        self.assertEqual(ph.test_file_path("tests/test_x.py"), "tests/test_x.py")
+        self.assertEqual(ph.test_file_path("", "tests.test_x.C.test_a"),
+                         "tests/test_x.py")
+        self.assertEqual(ph.test_file_path("", "T.test_a"), "")
 
 
 class CompositionLockTest(Base):
@@ -988,6 +1000,21 @@ class FollowTest(Base):
         self.open_carrier()
         self.shell.ci[4000] = {"runs": [dict(red_run(), status="running")]}
         self.assertIn("en cours", ph.tick(self.ctx))
+
+    def test_suivi_sans_membre_bouge_ne_lit_pas_la_liste_prete(self):
+        # N relecture #10013 : la liste prête (fetch, worktree, candidats) n'est
+        # lue que si un membre de la composition a bougé depuis sa source.
+        self.open_carrier()
+        self.shell.ci[4000] = {"runs": [dict(red_run(), status="running")]}
+        original = ph.ready_lots
+        calls = []
+
+        def counted(ctx):
+            calls.append(1)
+            return original(ctx)
+        with mock.patch.object(ph, "ready_lots", side_effect=counted):
+            ph.tick(self.ctx)
+        self.assertEqual(calls, [])
 
     def test_composition_vivante_compte_comme_en_cours(self):
         # #4329 : le tick suit un porteur dont une composition lancée hors du

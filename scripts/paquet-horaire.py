@@ -1564,21 +1564,43 @@ def deferred(ctx: Context, rows: list[dict]) -> str:
     return line
 
 
+def test_file_path(module: str, test: str = "") -> str:
+    """Le fichier d'un module de test, au format que la CI écrit.
+
+    `test-parts.py` enregistre le module **nu** (`test_5925_vm_adapter`, cf.
+    `_module_of`), que `ci-flow.py` reconstitue déjà en `tests/<module>.py`
+    pour ses annotations ; un module pointé (`tests.test_x`) et un chemin
+    `.py` restent lus tels quels. Sans module, l'identifiant du test
+    (`tests.<module>[.<Classe>].<test>`) nomme le module ; un identifiant qui
+    ne commence pas par `tests` n'est pas deviné.
+    """
+    module = str(module or "").strip()
+    if module:
+        if module.endswith(".py"):
+            return module
+        if "." in module:
+            return module.replace(".", "/") + ".py"
+        return "tests/%s.py" % module
+    parts = str(test or "").strip().split(".")
+    if len(parts) >= 3 and parts[0] == "tests":
+        return "tests/%s.py" % parts[1]
+    return ""
+
+
 def failing_test_paths(red: list[dict]) -> dict[str, list[str]]:
     """#10013 : les fichiers de test en échec sur la cible, par chemin.
 
     `ci.main_red` rend les noms de tests ; le module de chaque échec
-    (`ci.failures`) donne son fichier. Un échec sans module n'est pas deviné :
-    il ne désigne aucun fichier.
+    (`ci.failures`, nom nu) donne son fichier. Un échec sans module ni
+    identifiant lisible n'est pas deviné : il ne désigne aucun fichier.
     """
     found: dict[str, list[str]] = {}
     for run in red or ():
         for failure in run.get("failures") or ():
             test = str(failure.get("test") or "").strip()
-            module = str(failure.get("module") or "").strip()
-            if not test or not module:
+            path = test_file_path(str(failure.get("module") or ""), test)
+            if not test or not path:
                 continue
-            path = module if module.endswith(".py") else module.replace(".", "/") + ".py"
             tests = found.setdefault(path, [])
             if test not in tests:
                 tests.append(test)
@@ -2494,25 +2516,15 @@ def refreshed_members(ctx: Context, item: dict, sha: str) -> dict[int, dict]:
         return {}
     if not units:
         return {}
-    try:
-        ready = {int(lot) for lot in ready_lots(ctx)}
-    except Exception as error:  # noqa: BLE001 - liste illisible : aucun geste
-        ctx.say("#%d : liste prête illisible (%s) ; aucun contrôle des membres "
-                "revalidés" % (int(item["id"]), error))
-        return {}
-    # #10013 : le clone du tic ne rapatrie que la cible ; les têtes des lots
-    # sont dans le clone du radar, rempli par `paquet-candidats`. L'ascendance
-    # s'y lit, sinon un membre présent seulement sur la forge paraîtrait
-    # illisible et la recomposition n'aurait jamais lieu.
-    payload = ctx.candidates_cache or {}
-    clone = str(payload.get("clone") or "").strip()
-    found: dict[int, dict] = {}
+    # #10013 : ne lire la liste prête (fetch, worktree, paquet-candidats) que
+    # si un membre a réellement bougé depuis la composition ; sans cela, le
+    # suivi d'un porteur reste une lecture de base.
+    start = composition_start(item)
+    moved: list[tuple[object, int, str]] = []
     for unit in units:
-        if len(unit.lots) != 1:
+        if len(unit.lots) != 1 or not unit.source:
             continue
         lot = int(unit.lots[0])
-        if lot not in ready or not unit.source:
-            continue
         try:
             member = show(ctx, lot)
         except HoraireError as error:
@@ -2525,9 +2537,28 @@ def refreshed_members(ctx: Context, item: dict, sha: str) -> dict[int, dict]:
         # Une source composée peut différer de la tête gelée sans regel (remise
         # d'un lot : #7271). Seul un gel postérieur au début de la composition
         # prouve que le membre a été revalidé sur une nouvelle tête.
-        if frozen_ts(member) <= composition_start(item):
+        if frozen_ts(member) <= start:
             continue
-        where = ("-C", clone) if clone else ()
+        moved.append((unit, lot, current))
+    if not moved:
+        return {}
+    try:
+        ready = {int(lot) for lot in ready_lots(ctx)}
+    except Exception as error:  # noqa: BLE001 - liste illisible : aucun geste
+        ctx.say("#%d : liste prête illisible (%s) ; aucun contrôle des membres "
+                "revalidés" % (int(item["id"]), error))
+        return {}
+    # #10013 : le clone du tic ne rapatrie que la cible ; les têtes des lots
+    # sont dans le clone du radar, rempli par `paquet-candidats`. L'ascendance
+    # s'y lit, sinon un membre présent seulement sur la forge paraîtrait
+    # illisible et la recomposition n'aurait jamais lieu.
+    payload = ctx.candidates_cache or {}
+    clone = str(payload.get("clone") or "").strip()
+    where = ("-C", clone) if clone else ()
+    found: dict[int, dict] = {}
+    for unit, lot, current in moved:
+        if lot not in ready:
+            continue
         carried = ctx.git(*where, "merge-base", "--is-ancestor", current, unit.source)
         if carried.returncode == 0:
             continue
