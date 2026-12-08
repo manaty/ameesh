@@ -16,6 +16,15 @@ drop function if exists ameesh_standing_register_spend(
 drop function if exists ameesh_standing_recipients_ok(jsonb, text);
 drop function if exists ameesh_standing_recipient_domain_ok(text);
 
+-- Un grant borné ne survit pas à la perte de sa borne : sans elle, le code
+-- N-1 le laisserait couvrir n'importe quel destinataire (élargissement muet
+-- d'une couverture permanente). On le révoque AVANT de perdre la colonne ;
+-- à réémettre sous le code N-1, avec des `targets` explicites, s'il reste
+-- nécessaire.
+update standing_approvals
+   set revoked_at = now(), revoked_by = 'rollback-0653'
+ where revoked_at is null and recipient_domains <> '[]'::jsonb;
+
 alter table standing_approvals
     drop column if exists recipient_domains;
 

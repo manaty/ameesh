@@ -275,6 +275,67 @@ class RecipientDomainsTest(ActionsBase):
         self.assertEqual(self.count_grants(), 0)
 
 
+class RollbackRecipientDomainsTest(ActionsBase):
+    """B de relecture : le retour arrière ne rouvre jamais un grant borné.
+
+    `0653_restore.sql` perd la colonne `recipient_domains` ; un grant qui
+    portait la borne couvrirait alors n'importe quel destinataire. Le script
+    le révoque donc AVANT le drop. Le test applique le script sur un schéma
+    migré (classe à part : le schéma de la classe est bien rétabli en N-1) et
+    vérifie qu'il ne couvre plus rien, alors qu'un grant sans borne garde sa
+    couverture.
+    """
+
+    def register(self, **overrides) -> int:
+        value = standing(**overrides)
+        receipt = self.alice.receipt(make_request(ALICE, standing=value))
+        verdict, grant = receipts.register_standing(
+            self.db, receipt, POLICY, registered_by="porte", limits=STANDING_LIMITS)
+        self.assertTrue(verdict.ok, verdict.reason)
+        self.assertIsNotNone(grant)
+        return int(grant)
+
+    def propose_email(self, target: str) -> dict:
+        return actions.propose(
+            self.db, self.noop, operation=OPERATION, proposed_by=AGENT,
+            target=target, amount=30, currency=CURRENCY, project="demo",
+            args={"subject": "bonjour", "n": 1})
+
+    def covers(self, grant: int, action: dict) -> bool:
+        rows = self.db.query(
+            "SELECT ameesh_standing_covers(%s, %s) AS ok",
+            (grant, action["action_id"]))
+        return bool(rows[0]["ok"])
+
+    def test_le_retour_arriere_revoque_le_grant_borne(self) -> None:
+        bounded = self.register(recipient_domains=["acme.example"],
+                                targets=["email:*"])
+        unbounded = self.register(targets=["email:*"])
+        action = self.propose_email("email:will@acme.example")
+        self.assertTrue(self.covers(bounded, action))
+        self.assertTrue(self.covers(unbounded, action))
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        restore = os.path.join(
+            root, "src/ameesh/migrations/rollback/0653_restore.sql")
+        with open(restore, encoding="utf-8") as fh:
+            self.db.script(fh.read())
+
+        rows = self.db.query(
+            "SELECT id, revoked_at, revoked_by FROM standing_approvals")
+        states = {int(row["id"]): row for row in rows}
+        self.assertIsNotNone(states[bounded]["revoked_at"])
+        self.assertEqual(states[bounded]["revoked_by"], "rollback-0653")
+        self.assertIsNone(states[unbounded]["revoked_at"])
+        self.assertFalse(self.covers(bounded, action))
+        self.assertTrue(self.covers(unbounded, action))
+        self.assertEqual(
+            self.db.query(
+                "SELECT count(*) AS n FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = 'standing_approvals' "
+                "AND column_name = 'recipient_domains'", (self.schema,))[0]["n"], 0)
+
+
 class RecipientDomainsCliTest(unittest.TestCase):
     def test_cli_compose_la_contrainte(self):
         directory = tempfile.mkdtemp(prefix="ameesh-10068-")
