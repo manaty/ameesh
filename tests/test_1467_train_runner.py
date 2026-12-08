@@ -98,8 +98,8 @@ class TrainRunnerTest(PgTestCase):
                            source=merge_queue.source_of(self.host), frozen_id=mark["id"])
         self.db.execute("INSERT INTO turn_costs (agent, harness, session, recorded_at)"
                         " VALUES ('author', 'deepseek', 's-author', now())")
-        self.receipts = {"commit:" + self.head:
-                         dataclasses.asdict(author(self.head, harness="deepseek"))}
+        self.receipts = {}
+        self.record_commit_receipt(self.head, harness="deepseek", item_id=item["id"])
         for reader, family in (("r1", "claude"), ("r2", "codex")):
             mark = self.ops.add_milestone(item["id"], "verdict", sha=self.head,
                                           actor=reader, verdict="ok", note="")
@@ -150,6 +150,26 @@ class TrainRunnerTest(PgTestCase):
         self.git(self.publisher, "add", "-A")
         self.git(self.publisher, "commit", "-qm", message)
         return self.git(self.publisher, "rev-parse", "HEAD")
+
+    def record_commit_receipt(self, sha, *, actor="author", harness="deepseek", item_id=None):
+        """Écrit le reçu de commit dans le fournisseur du banc **et** en base.
+
+        #10048 : la porte du train lit la provenance des commits dans la base,
+        comme en production (le fournisseur du train n'est qu'un adaptateur de
+        lecture) ; depuis que la classe porte la base gelée, son attribution
+        par delta lit réellement ce reçu. Un banc qui ne l'écrivait que dans le
+        fournisseur faisait dire « author provenance unknown » à la porte.
+        """
+        receipt = dataclasses.asdict(author(sha, actor=actor, harness=harness))
+        self.receipts["commit:" + sha] = receipt
+        self.db.execute(
+            "INSERT INTO provenance_receipts"
+            " (subject, sha, actor, session, turn, harness, work_item_id)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (subject) DO NOTHING",
+            (receipt["subject"], sha, receipt["actor"], receipt["session"],
+             receipt["turn"], receipt["harness"], item_id))
+        return receipt
 
     def passage(self, **kw):
         return train_runner.Passage(**dict(dict(cfg=self.cfg, project=self.project, owner="runner-a",
@@ -527,8 +547,8 @@ class TrainRunnerTest(PgTestCase):
                                            verdict=None, note="")
             member = self.ops.queue_add(item["id"], target="main", frozen_sha=head,
                 note="", actor="fixture", source=original["source"], frozen_id=freeze["id"])
-            self.receipts["commit:" + head] = dataclasses.asdict(
-                author(head, actor=agent, harness="deepseek"))
+            self.record_commit_receipt(head, actor=agent, harness="deepseek",
+                                       item_id=item["id"])
             for reader, family in (("r1", "claude"), ("r2", "codex")):
                 mark = self.ops.add_milestone(item["id"], "verdict", sha=head,
                     actor=reader, verdict="ok", note="")
@@ -654,6 +674,8 @@ class TrainRunnerTest(PgTestCase):
         self.db.execute("UPDATE turn_costs SET harness = 'codex' WHERE agent = 'author'")
         self.receipts["commit:" + self.head] = dataclasses.asdict(
             author(self.head, harness="codex"))
+        self.db.execute("UPDATE provenance_receipts SET harness = 'codex'"
+                        " WHERE subject = %s", ("commit:" + self.head,))
         self.mechanics.load.side_effect = None
         self.mechanics.load.return_value = rules
         result = self.passage().step(self.db, self.now)
