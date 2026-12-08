@@ -1673,10 +1673,19 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
     due = due_map(storage.of(db), listing, host)
     targets = return_targets(row, listing, controls, known_hosts=known,
                              holds=holds, startable=startable, due=due)
+    # #10053: a dated manual drain is an operator window, like the ordinary
+    # mail rule of #8129. The two capacity causes a packet can create -- a CI
+    # job waiting on this host's runners, a prevalidation demand on its freeze
+    # -- wait for the announced return instead of cancelling the window. The
+    # scheduled return itself (`return_at` falls due) and every other cause
+    # (due work, urgent mail, pending prompt, restart) still wake the host; an
+    # automatic drain keeps waking on all of them.
+    manual_window = _dated_manual_drain(row)
     need_return = (targets
                    or row.get("return_requested_ts") is not None
-                   or ci.get("state") == "waiting"
-                   or prevalidation.get("state") == "waiting")
+                   or (not manual_window and ci.get("state") == "waiting")
+                   or (not manual_window
+                       and prevalidation.get("state") == "waiting"))
     if need_return and row.get("return_requested_ts") is None:
         # #9718: the automatic cancels the drain too, so it is journaled with
         # the same event as an operator return: who cancelled, and why. The
@@ -1685,9 +1694,9 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
         causes = []
         if targets:
             causes.append("work due: " + ", ".join(targets))
-        if ci.get("state") == "waiting":
+        if ci.get("state") == "waiting" and not manual_window:
             causes.append("CI queue waiting")
-        if prevalidation.get("state") == "waiting":
+        if prevalidation.get("state") == "waiting" and not manual_window:
             causes.append("prevalidation waiting")
         api.note_return_request(host, actor=actor,
                                 reason="; ".join(causes) or "return requested",
@@ -1698,7 +1707,18 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
                                 controls, now)
     runs_known, runs_count, _runs_source = runs_evidence(footprint)
     if released:
-        if need_return or not runs_known or (runs_count or 0) > 0:
+        # #10053: `idle-drained` is the adapter's proof that the host is
+        # stopped; the A reading then necessarily goes stale (and a lending
+        # host's `runs_interface: guest` can no longer produce a fresh count).
+        # `not runs_known` used to ask for `busy` right after the stop and the
+        # adapter powered the VM back on (AG1, 08/12 15:45:57Z: busy 3 s after
+        # the idle-drained acknowledgement). The zero-runs proof was taken
+        # before the halt; after it, only a *measured* positive count wakes
+        # the host, or a fresh reading whose runs stay unreadable (the host is
+        # up again: doubt). A missing reading is the expected stopped state,
+        # not a wake cause.
+        runs_wake = (runs_count or 0) > 0 if runs_known else reading is not None
+        if need_return or runs_wake:
             _run_transition(cfg, api, canons, row, "busy", actor=actor,
                             runner=runner, clock=clock)
             return "busy"
