@@ -969,17 +969,29 @@ class GuestAdmissionWitnessTest(_LeaseBench):
                          "gate-preempted")
         self.assertEqual(self.api.drain(self.HOST, actor="test")["mode"], "draining")
 
-    def wait_lost(self, guard, remote, timeout=10.0):
+    def witness_cancel(self, remote, order=None):
+        # Mock sets `called` BEFORE running `side_effect` (#10025): the
+        # witness waits for an event set at the end of the side effect, so
+        # whatever the cancellation records is visible when it returns.
+        cancelled = threading.Event()
+
+        def cancel(*_a, **_k):
+            if order is not None:
+                order.append("cancel")
+            cancelled.set()
+            return True
+        remote.cancel.side_effect = cancel
+        return cancelled
+
+    def wait_lost(self, guard, cancelled, timeout=10.0):
         # `guard.lost` is computed from the last proven renewal and can be
         # true before the watch thread has run `_abandon`/`cancel_job`; the
         # witness waits for the cancellation itself, not just the predicate.
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not remote.cancel.called:
-            time.sleep(0.05)
-        return guard.lost and remote.cancel.called
+        return cancelled.wait(timeout) and guard.lost
 
     def test_a_forced_drain_cancels_the_running_job(self):
         remote = mock.Mock()
+        cancelled = self.witness_cancel(remote)
         guard = offload._GuestAdmission(self.HOST, remote=remote,
                                         state={"job": "j-witness"})
         with self.guest_config(), mock.patch.object(offload, "GUEST_RENEW_S", 0.1):
@@ -988,7 +1000,7 @@ class GuestAdmissionWitnessTest(_LeaseBench):
                 row = self.api.drain(self.HOST, actor="test",
                                      force_reason="retour urgent")
                 self.assertEqual(row["mode"], "draining")
-                self.assertTrue(self.wait_lost(guard, remote), "révocation non vue")
+                self.assertTrue(self.wait_lost(guard, cancelled), "révocation non vue")
             finally:
                 guard.__exit__(None, None, None)
         self.assertEqual(guard.lost_reason, "lease lost")
@@ -1002,7 +1014,7 @@ class GuestAdmissionWitnessTest(_LeaseBench):
         # l'expiration du bail, donc après l'annulation.
         order = []
         remote = mock.Mock()
-        remote.cancel.side_effect = lambda *_a, **_k: (order.append("cancel"), True)[1]
+        cancelled = self.witness_cancel(remote, order)
         guard = offload._GuestAdmission(self.HOST, remote=remote,
                                         state={"job": "j-witness"})
         # port 9 : refusé à la connexion, comme une base tombée
@@ -1018,7 +1030,7 @@ class GuestAdmissionWitnessTest(_LeaseBench):
                     load.return_value = unreachable
                     with self.assertRaises(host_lifecycle.GuestDrainDeferred):
                         self.api.drain(self.HOST, actor="test")
-                    self.assertTrue(self.wait_lost(guard, remote), "perte non détectée")
+                    self.assertTrue(self.wait_lost(guard, cancelled), "perte non détectée")
                     self.assertEqual(order, ["cancel"])
                     with self.assertRaises(host_lifecycle.GuestDrainDeferred):
                         self.api.drain(self.HOST, actor="test")
