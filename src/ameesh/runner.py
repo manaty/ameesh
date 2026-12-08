@@ -20406,15 +20406,23 @@ class _HarnessTerminal:
 
 def _attach_session_summary(terminal: _HarnessTerminal,
                             alert_since: float | None, *,
-                            remote: bool = False) -> None:
+                            remote: bool = False, name: str = "",
+                            idle: dict | None = None) -> None:
     """#7789 : ce que l'attach n'a pas pu dire au terminal du harnais.
 
     Rendu après `restore()`, jamais pendant la session : l'attente d'inputs
     qui a franchi le seuil est signalée ici plutôt que dans la TUI, et le
     chemin du journal n'est nommé que s'il a effectivement reçu des lignes
     (jamais en distant : le fichier est sur l'hôte, pas sur le poste).
+    #7291 : un retour de bail décidé par l'inactivité humaine a sa ligne
+    explicite, avec la commande de réattache.
     """
-    if alert_since is not None:
+    if idle:
+        age = _duree(max(0.0, float(idle.get("waited") or 0.0)))
+        print("attach: critical agent idle with inputs waiting (oldest %s); "
+              "returned to the runner; reattach: ameesh attach %s"
+              % (age, name or "?"), flush=True)
+    elif alert_since is not None:
         age = _duree(max(0.0, time.time() - alert_since))
         print("attach: inputs were waiting (oldest %s); returned to the runner."
               % age, flush=True)
@@ -20504,6 +20512,7 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
     vérifié, et la dernière page du journal est imprimée avant le harnais.
     """
     from . import attach as attach_mod
+    from . import attach_journal
     from . import attach_mail
     from . import attach_session as attach_session_mod
     from . import attach_wake
@@ -20751,6 +20760,16 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
     #: #7789 : l'attente signalée pendant la session, rendue à l'humain après
     #: le harnais (le terminal du harnais, lui, ne reçoit plus rien)
     attente = {"since": None}
+    #: #7291 : retour de bail décidé par l'inactivité humaine. `done` est lu
+    #: par le `finally` (réveil de l'exécuteur même sans courrier) et par le
+    #: résumé de fin de session ; `retour` coupe le harnais proprement.
+    idle = {"done": False, "since": None, "waited": 0.0}
+    retour = threading.Event()
+    seuil_idle = attach_mod.critical_idle_threshold(cfg)
+    critique_idle = bool(seuil_idle > 0 and attach_mod.is_critical(cfg, db, name, agent))
+    #: session reprise par l'attach ; une session neuve n'a pas d'identifiant
+    #: avant son premier prompt (voir `attach_journal.last_human_activity`).
+    session_attache = agent.get("session_id") or ""
     #: #7861 : le courrier plus ancien que l'attach est déjà à la charge du
     #: hook ou du tour de détachement ; seuls les nouveaux messages sont
     #: signalés à l'humain pendant la session.
@@ -20759,6 +20778,8 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
     def check_inputs() -> None:
         prompt_since = time.time() if agent.get("pending_prompt") else None
         alerted_since = None
+        observabilite_signalee = False
+        tour_ouvert_signale = False
         notified: set[int] = set()
         while not stop.is_set():
             try:
@@ -20776,6 +20797,56 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
                               "close the session to return to the runner" % name)
                     alerted_since = since
                     attente["since"] = since
+                # #7291 : un agent critique ne garde pas le bail quand les
+                # entrées attendent et qu'aucune activité humaine n'a eu lieu
+                # dans ce même intervalle. Le signal est le journal A0 (état
+                # `attach-conversation.json` écrit par le hook AVANT l'entrée
+                # `human_message`), jamais une lecture ou une écriture dans la
+                # TUI du harnais (#7789/#6001). Pas d'observabilité = pas de
+                # coupe : on ne rend jamais le bail sur une supposition.
+                now = time.time()
+                if (not idle["done"] and critique_idle and since is not None
+                        and now - since >= seuil_idle
+                        and proc is not None and proc.poll() is None):
+                    activite = attach_journal.human_activity(
+                        cfg, name, session_attache, since=session_started)
+                    if activite is None:
+                        if not observabilite_signalee:
+                            log_async(
+                                "[%s] attach: critical agent, inputs waiting for %s; "
+                                "human activity is not observable (no A0 prompt for "
+                                "this session): session kept"
+                                % (name, attach_mod.duration_text(now - since)))
+                            observabilite_signalee = True
+                    elif activite[1]:
+                        # prompt humain sans Stop : le harnais travaille encore
+                        # pour l'humain, on ne coupe jamais un tour en cours.
+                        if not tour_ouvert_signale:
+                            log_async(
+                                "[%s] attach: critical agent, inputs waiting for %s; "
+                                "a human turn is in progress (no Stop yet): "
+                                "session kept"
+                                % (name, attach_mod.duration_text(now - since)))
+                            tour_ouvert_signale = True
+                    elif attach_mod.idle_return_due(now, since, activite[0],
+                                                    seuil_idle):
+                        waited = now - since
+                        log_async(
+                            "[%s] attach: critical agent, inputs waiting for %s "
+                            "with no human activity for %s; ending the session and "
+                            "returning the lease to the runner"
+                            % (name, attach_mod.duration_text(waited),
+                               attach_mod.duration_text(now - activite[0])))
+                        try:
+                            ok, reason = attach_mail.notify_idle(name, waited)
+                        except Exception as exc:  # noqa: BLE001 — le bail prime
+                            ok, reason = False, "%s: %s" % (type(exc).__name__, exc)
+                        if not ok:
+                            log_async("[%s] attach: idle-return notification not "
+                                      "shown (%s)" % (name, reason))
+                        idle.update(done=True, since=since, waited=waited)
+                        attente["since"] = since
+                        retour.set()
             except db_mod.DbError as exc:
                 log_async("[%s] attach: cannot check waiting inputs (%s)" % (name, exc))
             # #7861 : un courrier non passif arrivé pendant la session est
@@ -20951,12 +21022,20 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
             if etat["deadline"] > 0 and time.time() >= etat["deadline"]:
                 perdu.set()
             while proc.poll() is None:
-                if perdu.is_set() or stop_event.is_set():
+                if perdu.is_set() or stop_event.is_set() or retour.is_set():
                     # `perdu` : le bail/session est perdu (échec) ;
                     # `stop_event` : coupure du relais ou arrêt demandé
-                    # (fermeture propre).
-                    stop_group_now(proc, "lease lost (attach)" if perdu.is_set()
-                                   else "attach stopped", name=name)
+                    # (fermeture propre) ; `retour` : #7291, attach critique
+                    # inactif — SIGTERM d'abord, le harnais peut vider son
+                    # état, puis SIGKILL après le délai de grâce.
+                    if (retour.is_set() and not perdu.is_set()
+                            and not stop_event.is_set()):
+                        stop_group_now(proc, "idle critical agent, returning to runner",
+                                       name=name, grace=attach_mod.IDLE_STOP_GRACE,
+                                       hard=False)
+                    else:
+                        stop_group_now(proc, "lease lost (attach)" if perdu.is_set()
+                                       else "attach stopped", name=name)
                     break
                 time.sleep(0.2)
             code = proc.wait()
@@ -20964,16 +21043,16 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
             winch.disarm()
             terminal.restore()
         if (code and not expired.is_set() and not perdu.is_set()
-                and not stop_event.is_set()
+                and not stop_event.is_set() and not retour.is_set()
                 and time.monotonic() - launched < attach_mod.EARLY_FAILURE_S):
             for line in attach_mod.early_failure_lines(
                     cfg, name, agent, compte,
                     time.monotonic() - launched, code):
                 print(line, file=sys.stderr)
-        if stop_event.is_set() and not perdu.is_set():
-            # Coupure du relais ou SIGTERM de l'hôte : la session se ferme
-            # proprement (bail rendu), un code négatif de groupe tué n'est pas
-            # une erreur de l'attach.
+        if (stop_event.is_set() or retour.is_set()) and not perdu.is_set():
+            # Coupure du relais ou SIGTERM de l'hôte, ou retour d'inactivité
+            # (#7291) : la session se ferme proprement (bail rendu), un code
+            # négatif de groupe tué n'est pas une erreur de l'attach.
             code = 0
         if expired.is_set():
             code = 124
@@ -21007,13 +21086,20 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
             pass
         if due is not None:
             attach_mail.wake(db, name, due)
+        elif idle["done"]:
+            # #7291 : le retour d'inactivité réveille l'exécuteur même quand
+            # l'entrée qui attend n'est pas du courrier (consigne en attente) :
+            # pas de marqueur, mais la passe relit le registre tout de suite.
+            attach_mail.wake(db, name, 0)
         # #7789 : le bail est rendu avant toute sortie ; le garde vide alors
         # le journal de la session dans le fichier, puis rend le terminal.
         if terminal is not None:
             terminal.restore()
             if proc is not None:
                 try:
-                    _attach_session_summary(terminal, attente["since"], remote=remote)
+                    _attach_session_summary(
+                        terminal, attente["since"], remote=remote, name=name,
+                        idle=idle if idle["done"] else None)
                 except Exception:  # noqa: BLE001 — la sortie ne retient jamais le bail
                     pass
         # #7863 : les réglages de réveil de CET attach ne servent plus.

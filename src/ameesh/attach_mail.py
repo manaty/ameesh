@@ -104,6 +104,37 @@ def notify_mail(name: str, row) -> tuple[bool, str]:
     return True, ""
 
 
+def notice_idle(name: str, waited_s: float) -> tuple[str, str]:
+    """#7291 : (titre, corps) du retour de bail d'un attach critique inactif.
+
+    L'humain reçoit l'agent, l'ancienneté des entrées en attente et la
+    commande de réattache ; aucun contenu de message n'y passe.
+    """
+    from .attach import duration_text
+    return ("Session attachée inactive : %s" % name,
+            "agent critique, entrées en attente depuis %s sans activité humaine ; "
+            "le bail revient à l'exécuteur. Réattacher : ameesh attach %s"
+            % (duration_text(waited_s), name))
+
+
+def notify_idle(name: str, waited_s: float) -> tuple[bool, str]:
+    """#7291 : prévient l'humain du retour de bail, sans jamais lever.
+
+    Même canal de bureau que #7861 (`platform.notify`), donc jamais la TUI du
+    harnais (#7789/#6001) ; un échec est journalisé par l'appelant et ne
+    retient ni l'arrêt ni le bail.
+    """
+    from .platform import notify as platform_notify
+    title, body = notice_idle(name, waited_s)
+    try:
+        platform_notify.send(title, body, timeout=NOTICE_TIMEOUT_S)
+    except platform_notify.NotifyError as exc:
+        return False, str(exc)
+    except OSError as exc:  # défensif : un lancement impossible n'est pas fatal
+        return False, str(exc)
+    return True, ""
+
+
 #: taille d'une page de non-lus : la borne de `mail.unread_active` (L125)
 PAGE = mail.UNREAD_LIMIT
 
@@ -253,6 +284,9 @@ def wake(db, name: str, max_id: int) -> bool:
     de l'exécuteur ; ce NOTIFY explicite porte l'intention et suit le
     marqueur, au cas où un auditeur l'aurait manqué. Best effort : le
     marqueur reste la source durable, le sondage de l'exécuteur le lira.
+    #7291 : `max_id` 0 est admis quand aucun marqueur n'existe (entrée en
+    attente qui n'est pas du courrier, par exemple une consigne en attente) ;
+    seul le réveil compte alors, et l'exécuteur relit le registre.
     """
     from . import db as db_mod, storage
     try:

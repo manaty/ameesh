@@ -206,6 +206,11 @@ ameesh attach avatar-alice --host ameesh-agents-1 \
 - **Copie enfant** : si l'agent attaché est un enfant, chaque message humain
   est recopié au journal du parent (design §4.2), seulement si parent et
   enfant partagent le même `responsible`, avec `meta={child, copied_from}`.
+- **Inactivité d'un agent critique (#7291)** : le retour de bail décidé par
+  les entrées en attente sans activité humaine (`attach_critical_idle_s`,
+  défaut 20 min) vaut aussi en distant. Le wrapper de l'hôte arrête le
+  harnais et rend le bail dans son `finally` ; la notification de bureau part
+  du canal de l'hôte (`platform.notify`), comme #7861.
 - **Bornes** : `--max` du poste est porté par la trame `REQ` jusqu'à l'argv
   du wrapper de l'hôte (et reste borné par la session du relais) ; un
   `SIGWINCH` relit la taille réelle du terminal avant chaque `WINSIZE`.
