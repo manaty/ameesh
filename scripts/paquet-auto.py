@@ -2260,7 +2260,8 @@ def keep_composition(candidates: list[Candidate],
                      already_discarded: set[int],
                      prior_discarded: set[int] | None = None,
                      base: str = "",
-                     kept_ci: KeptCI | None = None
+                     kept_ci: KeptCI | None = None,
+                     refresh: list[int] | tuple[int, ...] = ()
                      ) -> tuple[list[Candidate], list[Discarded]]:
     """#4581 : restreint la liste prête aux membres de la composition précédente.
 
@@ -2271,6 +2272,12 @@ def keep_composition(candidates: list[Candidate],
     lots d'une unité de résolution sont écrits aux écartés pour la coupure
     suivante, jamais composés ici. Tout lot prêt qui n'était pas dans la
     composition précédente est nommé de même.
+
+    #10013 : un membre **revalidé** (`refresh`) est la seule exception à la
+    source composée : sa nouvelle tête gelée remplace l'ancienne source, et il
+    entre dans la même composition (donc dans la même ci-full). Le tic ne le
+    demande que lorsque la liste calculée le dit prêt (verdicts acquis sur
+    cette tête) ; un lot absent de la liste reste écarté, jamais deviné.
 
     #9889 : un lot **P1** qui n'était pas au manifeste
     conservé (`prior_discarded` est la table `## Écartés` de ce manifeste, donc
@@ -2286,6 +2293,7 @@ def keep_composition(candidates: list[Candidate],
     """
     kept_ci = kept_ci or KeptCI()
     prior_discarded = set(prior_discarded or ())
+    refreshed = {int(lot) for lot in refresh or ()}
     base = base or rev(worktree, "HEAD") or ""
     by_lot = {candidate.lot: candidate for candidate in candidates}
     members: list[Candidate] = []
@@ -2312,6 +2320,14 @@ def keep_composition(candidates: list[Candidate],
             discarded.append(Discarded(
                 lot, KEEP_NOT_READY_REASON,
                 "composé %s, plus dans la liste prête" % source[:12]))
+            continue
+        if lot in refreshed and not same_source(worktree, source, candidate.source):
+            # #10013 : membre revalidé, admis à sa nouvelle tête. L'ancienne
+            # source n'a plus à être lue : c'est la nouvelle qui est composée.
+            print("membre revalidé #%d : source composée %s remplacée par la "
+                  "tête gelée %s (#10013)"
+                  % (lot, source[:12], candidate.source[:12]), flush=True)
+            members.append(candidate)
             continue
         if rev(worktree, source) is None:
             # la source composée est le second parent d'une fusion de la tête
@@ -8825,6 +8841,7 @@ def compose_packet(args: argparse.Namespace) -> int:
         # suivante, nommés aux écartés (le contrôle d'inclusion lit ce motif).
         keep = str(getattr(args, "keep_composition", None) or "")
         admitted_lots: list[int] = []
+        refreshed_lots = [int(lot) for lot in getattr(args, "refresh", None) or ()]
         if keep:
             specs, prior_discarded = composition_snapshot(
                 repo, keep, args.name, target=args.target,
@@ -8835,7 +8852,7 @@ def compose_packet(args: argparse.Namespace) -> int:
                 candidates, specs, worktree=worktree,
                 already_discarded={item.lot for item in errors},
                 prior_discarded=prior_discarded, base=base_sha,
-                kept_ci=kept_ci)
+                kept_ci=kept_ci, refresh=refreshed_lots)
             member_lots = {lot for lots, _source in specs for lot in lots}
             admitted_lots = [candidate.lot for candidate in candidates
                              if candidate.lot not in member_lots]
@@ -9623,6 +9640,12 @@ def main(argv: list[str] | None = None) -> int:
                              "un P1 (#9889 : admis s'il est devenu prêt depuis le "
                              "début de la composition, avant le départ de sa "
                              "ci-full, et fusionne proprement)")
+    parser.add_argument("--refresh", type=int, action="append", default=[],
+                        metavar="LOT",
+                        help="#10013 : avec --keep-composition, admettre ce membre "
+                             "revalidé à sa nouvelle tête gelée (répétable) au "
+                             "lieu de l'écarter vers la coupure suivante ; il "
+                             "doit être prêt dans la liste calculée")
     parser.add_argument("--replay", default=None, metavar="REF",
                         help="rejouer le manifeste d'une référence et comparer "
                              "les arbres (avec --candidates-json : refuser une "
@@ -9710,8 +9733,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.replay:
             if args.carrier or args.local:
                 raise InputError("--replay : ni --carrier ni --local")
-            if args.keep_composition:
-                raise InputError("--keep-composition ne s'applique pas à --replay")
+            if args.keep_composition or args.refresh:
+                raise InputError("--keep-composition et --refresh ne s'appliquent "
+                                 "pas à --replay")
             if not args.base:
                 raise InputError("--replay exige --base")
             if args.candidates_json:
@@ -9726,6 +9750,9 @@ def main(argv: list[str] | None = None) -> int:
                              "composition part de la tête fraîche de la cible")
         if args.candidates_json:
             raise InputError("--candidates-json ne s'applique qu'à --replay")
+        if args.refresh and not args.keep_composition:
+            raise InputError("--refresh exige --keep-composition : il ne "
+                             "rafraîchit qu'un membre d'une composition conservée")
         if not args.carrier:
             raise InputError("--carrier : le lot porteur est requis")
         if args.publish:
@@ -9733,10 +9760,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise InputError("--publish exige --publish-sha : le SHA complet "
                                  "attesté par la marque de tests")
             if args.local or args.no_packet_record or args.exclude \
-                    or args.keep_composition:
+                    or args.keep_composition or args.refresh:
                 raise InputError("--publish : ni --local, ni --no-packet-record, "
-                                 "ni --exclude, ni --keep-composition (la tête "
-                                 "testée est publiée telle quelle)")
+                                 "ni --exclude, ni --keep-composition, ni --refresh "
+                                 "(la tête testée est publiée telle quelle)")
             return publish_tested(args)
         if args.no_packet_record and not args.local:
             raise InputError("--no-packet-record est réservé au banc avec --local")

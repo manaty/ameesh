@@ -260,6 +260,9 @@ WAIVE_REFUSED_RE = re.compile(r"designation refused: .* is neither a human")
 MARK_ATTEMPT = MARK + "tentative "
 MARK_FAILED = MARK + "échec "
 MARK_STUCK = MARK + "reprise épuisée "
+#: #10013 : borne de l'attente d'un correctif quand la cible est rouge en
+#: ci-full (« environ 45 min », constat auditeur du 08/12).
+TARGET_RED_WAIT_S = 45 * 60
 #: #6563 : une unité enregistrée sur le porteur (`work packet record`) avant
 #: tout gel prouve une composition en cours ou poussée par un autre.
 COMPOSITION_RECORD_PREFIX = "packet composition recorded: "
@@ -287,9 +290,12 @@ RECOMPOSITION = "recomposition"
 ATTEMPT_RE = re.compile(
     r"^paquet-horaire: tentative (composition|recomposition) n=(\d+) base=(\S+) "
     r"par=(\S+):(\d+)(?: run=(\S+) sans=([\d,]*))?(?: epoque=(\d+))?"
-    r"(?: publie=(\S+))?(?: motifs=(\[.*\]))?$")
+    r"(?: publie=(\S+))?(?: motifs=(\[.*\]))?(?: refresh=([\d,]*))?$")
 #: #4237 : le `run=` d'une recomposition demandée par le pilote (sous-commande)
 PILOT_RUN = "pilote"
+#: #10013 : le `run=` d'une recomposition qui admet des membres revalidés à
+#: leur nouvelle tête (`paquet-auto --refresh`).
+REFRESH_RUN = "membre-revalide"
 FAILED_RE = re.compile(r"^paquet-horaire: échec (composition|recomposition) n=(\d+) base=(\S+)")
 FENCED_RE = re.compile(
     r"^paquet-horaire: non concluant (composition|recomposition) n=(\d+) base=(\S+)")
@@ -505,6 +511,10 @@ class Context:
     defer_of: object = None
     #: #9759 : écrit un report P1 au journal partagé ; None : aucun report
     defer_record: object = None
+    #: #10013 : lit les exécutions rouges de la cible en ci-full, avec leurs
+    #: échecs (`ci.main_red` + `ci.failures`) ; None : aucune lecture (bancs
+    #: sans base), donc aucune attente de correctif.
+    target_red: object = None
 
     def alive(self, pid: int) -> bool:
         """Un processus vit-il encore sous ce pid, sur cet hôte ? (#4501)
@@ -889,12 +899,15 @@ def publication_mode(ctx: Context):
 def paquet_auto(ctx: Context, name: str, carrier: int, *,
                 exclude: list[int] = (), exclude_reasons: list[str] = (),
                 only: list[int] = (), force: bool = False,
-                publish: str = "", keep_composition: str = "") -> Result:
+                publish: str = "", keep_composition: str = "",
+                refresh: list[int] = ()) -> Result:
     """`publish` : « réf@sha » de la tête testée (#4237), publiée sans retester.
 
     `keep_composition` (#4581) : la tête gelée dont la recomposition reprend
     les membres, moins les `--exclude` ; les lots prêts depuis vont à la
     coupure suivante.
+    `refresh` (#10013) : avec `keep_composition`, les membres revalidés admis
+    à leur nouvelle tête au lieu d'être écartés vers la coupure suivante.
     """
     cmd = [ctx.python, str(SCRIPT_DIR / "paquet-auto.py"), "--repo", str(ctx.repo),
            "--target", ctx.target, "--name", name, "--carrier", str(carrier),
@@ -930,6 +943,8 @@ def paquet_auto(ctx: Context, name: str, carrier: int, *,
         cmd += ["--exclude-reason", reason]
     if keep_composition:
         cmd += ["--keep-composition", keep_composition]
+    for lot in refresh:
+        cmd += ["--refresh", str(lot)]
     if ctx.dry_run:
         ctx.say("[essai] %s" % " ".join(cmd))
         return Result(0, "aucun lot prêt : rien à composer (essai)\n", "")
@@ -1379,6 +1394,11 @@ def compose(ctx: Context, rows: list[dict]) -> str:
     held = deferred(ctx, rows)
     if held:
         return held
+    # #10013 : une ci-full composée sur une cible rouge sans son correctif ne
+    # peut pas reverdir la cible ; attendre le lot qui touche le test en échec.
+    wait = target_red_wait(ctx, ready)
+    if wait:
+        return wait
     groups = [ready]
     parallel = parallel_decision(ctx)
     if parallel is not None:
@@ -1544,6 +1564,149 @@ def deferred(ctx: Context, rows: list[dict]) -> str:
     return line
 
 
+def failing_test_paths(red: list[dict]) -> dict[str, list[str]]:
+    """#10013 : les fichiers de test en échec sur la cible, par chemin.
+
+    `ci.main_red` rend les noms de tests ; le module de chaque échec
+    (`ci.failures`) donne son fichier. Un échec sans module n'est pas deviné :
+    il ne désigne aucun fichier.
+    """
+    found: dict[str, list[str]] = {}
+    for run in red or ():
+        for failure in run.get("failures") or ():
+            test = str(failure.get("test") or "").strip()
+            module = str(failure.get("module") or "").strip()
+            if not test or not module:
+                continue
+            path = module if module.endswith(".py") else module.replace(".", "/") + ".py"
+            tests = found.setdefault(path, [])
+            if test not in tests:
+                tests.append(test)
+    return found
+
+
+def candidate_freeze_ts(entry: dict) -> float:
+    """Le gel d'un candidat de `paquet-candidates`, 0 s'il n'est pas daté."""
+    declared = (entry.get("freeze") or {}).get("declared") or {}
+    try:
+        return max(float(declared.get("at_ts") or 0), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def red_moment(run: dict) -> float:
+    """Quand le rouge de la cible a été vu : conclusion, sinon début de lecture."""
+    for key in ("concluded_ts", "first_seen_ts", "created_ts"):
+        try:
+            moment = float(run.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if moment > 0:
+            return moment
+    return 0.0
+
+
+def candidate_touches(ctx: Context, payload: dict, entry: dict,
+                      paths: list[str]) -> list[str]:
+    """#10013 : les tests en échec que ce candidat modifie.
+
+    La liste calculée ne lit les fichiers modifiés que des lots **prêts**
+    (#3256 C) : un correctif encore en `qa` n'en porte pas. On lit alors son
+    diff depuis la base du paquet (`base...tête`, le `merge-base` écarte les
+    commits déjà sur la cible) dans le clone qui porte sa tête fraîche
+    (`clone`, rempli par `paquet-candidats`). Une lecture impossible ne
+    conclut pas : le lot ne retient pas la composition.
+    """
+    files = {str(path) for path in entry.get("files") or ()}
+    if files:
+        return [path for path in paths if path in files]
+    head = str(entry.get("source") or entry.get("frozen_sha")
+               or entry.get("published_head") or "").strip()
+    base = str(payload.get("base") or "").strip()
+    clone = str(payload.get("clone") or "").strip()
+    if not head or not base or not clone:
+        return []
+    result = ctx.git("-C", clone, "diff", "--name-only",
+                     "%s...%s" % (base, head), "--", *paths)
+    if result.returncode != 0:
+        ctx.say("#%s : diff du candidat illisible (rc %d) : pas d'attente"
+                % (entry.get("work_item") or "?", result.returncode))
+        return []
+    changed = {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    return [path for path in paths if path in changed]
+
+
+def target_red_wait(ctx: Context, ready: list[int]) -> str:
+    """#10013 : attendre le correctif d'une cible rouge plutôt que composer à vide.
+
+    Quand la cible est rouge en ci-full et qu'un lot `qa` ou `validé` touche un
+    fichier de test en échec, un paquet composé sans lui ne peut pas reverdir la
+    cible : le tic attend ce correctif au lieu de lancer une ci-full perdue.
+    L'attente est bornée à `TARGET_RED_WAIT_S` après le rouge et après le gel du
+    correctif ; passé la borne, la composition reprend sans lui (le rouge est
+    alors un défaut de la base, §3). Un correctif déjà prêt n'attend rien : il
+    entre par la liste prête. Rend le motif de l'attente, ou "" pour composer.
+    """
+    if ctx.target_red is None:
+        return ""
+    try:
+        red = ctx.target_red()
+    except Exception as error:  # noqa: BLE001 - lecture impossible : composer
+        ctx.say("rouge de la cible illisible (%s) : composition sans attente" % error)
+        return ""
+    failing = failing_test_paths(red or ())
+    if not failing:
+        return ""
+    try:
+        payload = candidates(ctx)
+    except HoraireError as error:
+        ctx.say("liste des correctifs illisible (%s) : composition sans attente" % error)
+        return ""
+    ready_set = {int(lot) for lot in ready}
+    waiting: dict[int, dict] = {}
+    covered: set[str] = set()
+    for entry in payload.get("candidates") or ():
+        if entry.get("error"):
+            continue
+        if str(entry.get("state") or "") not in ("qa", "validated"):
+            continue
+        try:
+            lot = int(entry.get("work_item") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not lot:
+            continue
+        touched = candidate_touches(ctx, payload, entry, list(failing))
+        if not touched:
+            continue
+        if lot in ready_set:
+            covered.update(touched)
+        else:
+            waiting[lot] = {"entry": entry, "touched": touched}
+    pending = [path for path in failing if path not in covered
+               and any(path in item["touched"] for item in waiting.values())]
+    if not pending:
+        return ""
+    concerned = sorted(lot for lot, item in waiting.items()
+                       if any(path in item["touched"] for path in pending))
+    # La borne se lit aussi sur le rouge lui-même : un correctif gelé depuis
+    # longtemps ne retient plus une cible rouge récente (et réciproquement).
+    fresh = ctx.now - TARGET_RED_WAIT_S
+    recent_red = any(red_moment(run) > fresh for run in red or ())
+    recent_fixer = any(0 < candidate_freeze_ts(item["entry"]) > fresh
+                       for item in waiting.values()
+                       if any(path in item["touched"] for path in pending))
+    if not (recent_red or recent_fixer):
+        ctx.say("cible rouge : correctif(s) %s trop ancien(s) pour attendre, "
+                "composition" % ", ".join("#%d" % lot for lot in concerned))
+        return ""
+    tests = [test for path in pending for test in failing[path]]
+    return ("cible rouge sur %s ; attente du correctif %s (test(s) %s), "
+            "au plus %d min"
+            % (ctx.target, ", ".join("#%d" % lot for lot in concerned),
+               ", ".join(tests), TARGET_RED_WAIT_S // 60))
+
+
 # ---------------------------------------------------------------------------
 # Tentatives et reprise
 # ---------------------------------------------------------------------------
@@ -1572,6 +1735,9 @@ class Attempt:
     publish: str = ""
     #: #4237 : motifs d'exclusion du pilote, appariés à `exclude`
     reasons: list[str] = field(default_factory=list)
+    #: #10013 : membres revalidés admis à leur nouvelle tête malgré la
+    #: composition conservée (`paquet-auto --refresh`)
+    refresh: list[int] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -1592,7 +1758,8 @@ def attempts(item: dict) -> list[Attempt]:
         note = str(ev.get("note") or "")
         match = ATTEMPT_RE.match(note)
         if match:
-            step, n, base, host, pid, run_id, without, epoch, ref, why = match.groups()
+            (step, n, base, host, pid, run_id, without, epoch, ref, why,
+             refresh) = match.groups()
             try:
                 reasons = [str(text) for text in json.loads(why)] if why else []
             except ValueError:
@@ -1601,7 +1768,8 @@ def attempts(item: dict) -> list[Attempt]:
                 step, int(n), "" if base == "-" else base, host, int(pid), run_id or "",
                 [int(lot) for lot in (without or "").split(",") if lot],
                 ts=float(ev.get("created_ts") or 0), epoch=int(epoch or 0),
-                publish=ref or "", reasons=reasons))
+                publish=ref or "", reasons=reasons,
+                refresh=[int(lot) for lot in (refresh or "").split(",") if lot]))
             continue
         fenced = FENCED_RE.match(note)
         match = fenced or FAILED_RE.match(note)
@@ -1673,13 +1841,16 @@ def attempt(ctx: Context, carrier: int, name: str, this: Attempt) -> str:
         mark += " publie=%s" % this.publish
     if this.reasons:
         mark += " motifs=%s" % json.dumps(this.reasons, ensure_ascii=False)
+    if this.refresh:
+        mark += " refresh=%s" % ",".join(str(lot) for lot in this.refresh)
     ctx.note(carrier, mark)
     if this.publish:
         result = paquet_auto(ctx, name, carrier, publish=this.publish)
         return after_compose(ctx, carrier, name, result, this)
     if this.reasons:
         reasons = list(this.reasons)
-    elif this.step == RECOMPOSITION and this.run_id != PILOT_RUN:
+    elif this.step == RECOMPOSITION and this.run_id != PILOT_RUN \
+            and this.run_id != REFRESH_RUN:
         reasons = [EXCLUDE_CI_FULL_REASON] * len(this.exclude)
     else:
         reasons = []
@@ -1689,6 +1860,7 @@ def attempt(ctx: Context, carrier: int, name: str, this: Attempt) -> str:
                          only=this.only,
                          keep_composition=(this.base
                                            if this.step == RECOMPOSITION else ""),
+                         refresh=list(this.refresh),
                          force=this.step == RECOMPOSITION or this.n > 1 or this.force)
     return after_compose(ctx, carrier, name, result, this)
 
@@ -1837,7 +2009,7 @@ def resume(ctx: Context, item: dict, this: Attempt) -> str:
                 this.step, this.n, this.base, run_id=this.run_id,
                 exclude=list(this.exclude), only=carrier_group(item), force=True,
                 publish=("%s@%s" % (kept[2], kept[1]) if kept else this.publish),
-                reasons=list(this.reasons)))
+                reasons=list(this.reasons), refresh=list(this.refresh)))
         if MARK_STUCK + this.key in marks(item):
             return "#%d : reprise de la %s épuisée, déjà signalée" % (carrier, this.step)
         ctx.mail(ctx.pilot, carrier,
@@ -1867,7 +2039,8 @@ def resume(ctx: Context, item: dict, this: Attempt) -> str:
                                                only=carrier_group(item),
                                                publish=("%s@%s" % (kept[2], kept[1])
                                                         if kept else ""),
-                                               reasons=list(this.reasons)))
+                                               reasons=list(this.reasons),
+                                               refresh=list(this.refresh)))
 
 
 def tested_since(item: dict, since: float) -> tuple[str, str, str] | None:
@@ -1979,7 +2152,7 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
                 this.publish.rsplit("@", 1)[-1] if strict else this.base,
                 run_id=CONTRACT_PROOF_RUN if strict else this.run_id,
                 exclude=list(this.exclude), only=only,
-                reasons=list(this.reasons)))
+                reasons=list(this.reasons), refresh=list(this.refresh)))
     elif result.returncode == auto.PAUSED_RC:
         # #5084 : pause posée pendant la tentative, relue avant de pousser ;
         # rien n'est poussé, la tentative n'est pas décomptée (comme un refus
@@ -2019,7 +2192,7 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         return attempt(ctx, carrier, name, Attempt(
             this.step, this.n + 1, this.base, run_id=this.run_id,
             exclude=list(this.exclude), only=list(this.only),
-            reasons=list(this.reasons)))
+            reasons=list(this.reasons), refresh=list(this.refresh)))
     if result.returncode == auto.COMPOSITION_RED_RC:
         # #6272 : un rouge de composition (contrat, test d'une unité, gel,
         # types clients) n'est pas une panne du composeur. L'échec est
@@ -2277,6 +2450,128 @@ def composition_evidence(item: dict, now: float) -> str:
     return ""
 
 
+def composition_start(item: dict) -> float:
+    """#10013 : le début de la composition d'un porteur : sa création.
+
+    Un membre regelé pendant la composition (avant même le gel du porteur)
+    n'est pas dans la composition lue ; la création du porteur précède la
+    lecture de la liste prête. Sans date de création, le gel du porteur est la
+    seule borne connue.
+    """
+    try:
+        created = float(item.get("created_ts") or 0)
+    except (TypeError, ValueError):
+        created = 0.0
+    return created if created > 0 else frozen_ts(item)
+
+
+def refreshed_members(ctx: Context, item: dict, sha: str) -> dict[int, dict]:
+    """#10013 : les membres revalidés que la composition gelée ne porte plus.
+
+    Un membre gelé sur une nouvelle tête après la composition rend sa ci-full
+    inutile : la porte de fusion la refuse (« composed source ... does not
+    carry its frozen head »). On lit donc la composition de la tête gelée et,
+    pour chaque unité à un seul lot **prêt**, si la tête gelée courante n'est
+    plus contenue dans la source composée et qu'elle a été gelée après le
+    début de la composition. Une unité de résolution (plusieurs lots) n'est
+    jamais rafraîchie ici : elle se relit. Un membre re-gelé mais pas encore
+    prêt n'est pas rendu : le tic attend son gel prêt, puis recomposera avec
+    lui.
+    """
+    if not sha:
+        return {}
+    try:
+        manifest = manifest_at(ctx, item, sha)
+    except HoraireError as error:
+        ctx.say("#%d : composition de %s illisible (%s) ; aucun contrôle des "
+                "membres revalidés" % (int(item["id"]), sha[:12], error))
+        return {}
+    try:
+        units = composition_units(manifest)
+    except Exception as error:  # noqa: BLE001 - un manifeste illisible ne conclut pas
+        ctx.say("#%d : unités de la composition illisibles (%s) ; aucun contrôle "
+                "des membres revalidés" % (int(item["id"]), error))
+        return {}
+    if not units:
+        return {}
+    try:
+        ready = {int(lot) for lot in ready_lots(ctx)}
+    except Exception as error:  # noqa: BLE001 - liste illisible : aucun geste
+        ctx.say("#%d : liste prête illisible (%s) ; aucun contrôle des membres "
+                "revalidés" % (int(item["id"]), error))
+        return {}
+    # #10013 : le clone du tic ne rapatrie que la cible ; les têtes des lots
+    # sont dans le clone du radar, rempli par `paquet-candidats`. L'ascendance
+    # s'y lit, sinon un membre présent seulement sur la forge paraîtrait
+    # illisible et la recomposition n'aurait jamais lieu.
+    payload = ctx.candidates_cache or {}
+    clone = str(payload.get("clone") or "").strip()
+    found: dict[int, dict] = {}
+    for unit in units:
+        if len(unit.lots) != 1:
+            continue
+        lot = int(unit.lots[0])
+        if lot not in ready or not unit.source:
+            continue
+        try:
+            member = show(ctx, lot)
+        except HoraireError as error:
+            ctx.say("#%d : gel du membre #%d illisible (%s)"
+                    % (int(item["id"]), lot, error))
+            continue
+        current = frozen_sha(member)
+        if not current or current == unit.source:
+            continue
+        # Une source composée peut différer de la tête gelée sans regel (remise
+        # d'un lot : #7271). Seul un gel postérieur au début de la composition
+        # prouve que le membre a été revalidé sur une nouvelle tête.
+        if frozen_ts(member) <= composition_start(item):
+            continue
+        where = ("-C", clone) if clone else ()
+        carried = ctx.git(*where, "merge-base", "--is-ancestor", current, unit.source)
+        if carried.returncode == 0:
+            continue
+        if carried.returncode != 1:
+            ctx.say("#%d : ascendance de #%d dans la source composée %s "
+                    "illisible (rc %d)"
+                    % (int(item["id"]), lot, unit.source[:12], carried.returncode))
+            continue
+        found[lot] = {"frozen": current, "source": unit.source}
+    return found
+
+
+def refresh_recompose(ctx: Context, item: dict, sha: str,
+                      members: dict[int, dict]) -> str:
+    """#10013 : annuler la ci-full et recomposer avec les membres revalidés.
+
+    Le membre entre à sa **nouvelle** tête (`paquet-auto --refresh`) dans la
+    composition conservée, au lieu d'aller à la coupure suivante : une seule
+    ci-full repart, et la cible n'attend pas un tic de pilote.
+    """
+    carrier = int(item["id"])
+    branch = str(item.get("branch") or "")
+    name = auto.package_name(branch)
+    if not name:
+        return "#%d : branche de paquet illisible, membres revalidés non recomposés" % carrier
+    lots = sorted(members)
+    run = run_for(ci_status(ctx, carrier), sha)
+    if run is not None and str(run.get("status") or "") in RUN_IN_FLIGHT:
+        ctx.must("ci", "cancel", str(carrier), "--all",
+                 what="annulation de la ci-full #%d pour un membre revalidé" % carrier)
+        ctx.say("#%d : ci-full %s annulée, membre(s) revalidé(s) %s"
+                % (carrier, str(run.get("run_id") or "?"),
+                   ", ".join("#%d" % lot for lot in lots)))
+    ctx.mail(ctx.pilot, carrier,
+             "#%d %s : membre(s) revalidé(s) %s (nouvelle tête %s) ; la source "
+             "composée ne porte plus leur tête gelée, recomposition au même tic."
+             % (carrier, name, ", ".join("#%d" % lot for lot in lots),
+                ", ".join("#%d@%s" % (lot, members[lot]["frozen"][:12])
+                          for lot in lots)))
+    return attempt(ctx, carrier, name, Attempt(
+        RECOMPOSITION, 1, sha, run_id=REFRESH_RUN,
+        only=carrier_group(item), force=True, refresh=lots))
+
+
 def follow(ctx: Context, item: dict) -> str:
     """Un porteur horaire ouvert : publier, attendre, ou traiter un rouge."""
     carrier = int(item["id"])
@@ -2312,6 +2607,14 @@ def follow(ctx: Context, item: dict) -> str:
         if evidence:
             return "#%d : %s" % (carrier, evidence)
     left = pending(ctx, item, sha)
+    members = refreshed_members(ctx, item, sha)
+    if members:
+        # #10013 : une tentative qui porte déjà ce rafraîchissement le reprend
+        # (marque `refresh=`) ; sinon, annuler la ci-full devenue inutile et
+        # recomposer au même tic avec le membre à sa nouvelle tête.
+        if left is not None and set(members) <= set(left.refresh):
+            return resume(ctx, item, left)
+        return refresh_recompose(ctx, item, sha, members)
     if left is not None:
         return resume(ctx, item, left)
     if not sha:
@@ -3086,6 +3389,38 @@ def read_defer(project: str, target: str) -> dict | None:
             close()
 
 
+def read_target_red(target: str, *, repo: str = "") -> list[dict]:
+    """#10013 : les exécutions rouges de la cible, avec leurs tests en échec.
+
+    `ci.main_red` (L161c) rend la dernière exécution conclue de chaque
+    workflow et une exécution en cours dont un échec est déjà relevé. On ne
+    garde que le dépôt du projet quand son slug est connu : une branche
+    `main` d'un autre dépôt n'est pas la cible. Les échecs sont lus avec leur
+    module (`ci.failures`), pour nommer le fichier de test que le correctif
+    doit toucher.
+    """
+    from ameesh import ci, storage
+    db = _connect()
+    try:
+        runs = ci.main_red(db, (target,))
+        out: list[dict] = []
+        for run in runs:
+            if repo and str(run.get("repo") or "").lower() != repo.lower():
+                continue
+            failures = [
+                {"test": str(item.get("test") or ""),
+                 "module": str(item.get("module") or ""),
+                 "status": str(item.get("status") or "")}
+                for item in storage.of(db).ci.failures(
+                    run["repo"], int(run["run_id"]))]
+            out.append(dict(run, failures=failures))
+        return out
+    finally:
+        close = getattr(db, "close", None)
+        if close:
+            close()
+
+
 def write_defer(project: str, target: str, state: dict, *, by: str) -> dict:
     """#9759 : écrit le report P1 au journal partagé (`packet.defer`)."""
     from ameesh import packet_defer
@@ -3441,6 +3776,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     actor = args.actor or os.environ.get("AMEESH_ROLE") or args.pilot
     pose_git_identity(args.pilot)
+    # #10013 : sans slug du dépôt, un rouge de `main` ne peut pas être
+    # attribué à cette cible ; aucune attente plutôt qu'un rouge d'un autre
+    # dépôt.
+    repo_slug = auto.repo_slug(repo)
+    target_red = (lambda: read_target_red(args.target, repo=repo_slug)) \
+        if repo_slug else None
     try:
         zone, document = _zone()
         unit_tests = getattr(document, "packet_tests", None)
@@ -3469,7 +3810,10 @@ def main(argv: list[str] | None = None) -> int:
                   # #6563 : le bail par porteur tenu par `paquet-auto` ; une
                   # lecture par porteur suivi, jamais une prise.
                   carrier_claim=lambda carrier: read_carrier_claim(
-                      args.project, carrier))
+                      args.project, carrier),
+                  # #10013 : le rouge de la cible, lu au relevé de CI (L161c)
+                  # avec ses tests en échec ; seule la cible du clone compte.
+                  target_red=target_red)
     try:
         if args.command in ("compose", "recompose") and not args.attached:
             # #7824 : hors du tour, dans une unité ; l'appelant rend la main

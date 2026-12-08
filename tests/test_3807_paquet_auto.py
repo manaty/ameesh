@@ -627,6 +627,35 @@ class PaquetAutoBanc(unittest.TestCase):
         self.assertEqual(discarded[0].reason, paquet_auto.KEEP_REFROZEN_REASON)
         self.assertIn("nouvelle tête", discarded[0].detail)
 
+    def test_keep_composition_admet_un_membre_revalide_sur_refresh(self) -> None:
+        # #10013 : le tic nomme le membre revalidé ; il entre à sa NOUVELLE
+        # tête gelée dans la même composition (et la même ci-full), au lieu
+        # d'aller à la coupure suivante.
+        first = self.lot(1, "un.txt", "1\n")
+        second = self.lot(2, "deux.txt", "2\n")
+        refrozen = self.lot(4, "quatre.txt", "4\n")
+        candidates = [paquet_auto.Candidate(1, first),
+                      paquet_auto.Candidate(2, refrozen)]
+        specs = [([1], first[:12]), ([2], second[:12])]
+        members, discarded = paquet_auto.keep_composition(
+            candidates, specs, worktree=self.repo, already_discarded=set(),
+            refresh=[2])
+        self.assertEqual(discarded, [])
+        self.assertEqual([member.lot for member in members], [1, 2])
+        self.assertEqual(members[1].source, refrozen)
+        # sans le rafraîchissement, le même membre reste écarté (#4581)
+        members, discarded = paquet_auto.keep_composition(
+            candidates, specs, worktree=self.repo, already_discarded=set())
+        self.assertEqual([member.lot for member in members], [1])
+        self.assertEqual([item.lot for item in discarded], [2])
+
+    def test_refresh_exige_keep_composition(self) -> None:
+        # #10013 : --refresh ne rafraîchit qu'un membre d'une composition
+        # conservée ; seul, il ne compose rien et le dit.
+        self.assertEqual(
+            paquet_auto.main(["--name", "h-x", "--carrier", "9",
+                              "--refresh", "2"]), 2)
+
     def test_keep_composition_nomme_le_membre_absent(self) -> None:
         first = self.lot(1, "un.txt", "1\n")
         second = self.lot(2, "deux.txt", "2\n")
