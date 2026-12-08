@@ -662,6 +662,151 @@ class ComposeTest(Base):
         self.assertLess(calls.index(mail), calls.index(close))
 
 
+class TargetRedTest(Base):
+    """#10013 : une cible rouge en ci-full attend le correctif qui la reverdit."""
+
+    def red(self, *, concluded=NOW - 60):
+        return [{
+            "repo": "manaty/ameesh", "branch": "main", "run_id": "99",
+            "head_sha": "f" * 40, "workflow": "tests", "concluded_ts": concluded,
+            "url": "u",
+            "failures": [{"test": "tests.test_5925_vm_adapter.T.test_real_stop_evidence",
+                          "module": "test_5925_vm_adapter",
+                          "status": "echec"}],
+        }]
+
+    def payload(self, *, fixer_ready=False, freeze=NOW - 60):
+        fixer = {"work_item": 3801,
+                 "state": "validated" if fixer_ready else "qa",
+                 "ready": fixer_ready,
+                 "files": ["tests/test_5925_vm_adapter.py"],
+                 "frozen_sha": "c" * 40,
+                 "freeze": {"declared": {"sha": "c" * 40, "at_ts": freeze}}}
+        other = {"work_item": 3807, "state": "validated", "ready": True,
+                 "files": ["src/ameesh/other.py"],
+                 "freeze": {"declared": {"sha": "d" * 40, "at_ts": NOW - 60}}}
+        return {"ready": ([3801] if fixer_ready else []) + [3807],
+                "candidates": [fixer, other]}
+
+    def test_cible_rouge_attend_le_correctif_en_qa(self):
+        self.ready = [3807]
+        self.ctx.target_red = self.red
+        self.ctx.candidates_cache = self.payload()
+        out = ph.tick(self.ctx)
+        self.assertIn("cible rouge", out)
+        self.assertIn("#3801", out)
+        self.assertIn("test_5925", out)
+        self.assertEqual([c for c in self.shell.calls
+                          if "paquet-auto.py" in " ".join(c)], [])
+        self.assertEqual(self.shell.ran("work", "add"), [])
+
+    def test_cible_rouge_en_cours_attend_aussi(self):
+        # Un rouge déjà relevé sur une exécution encore en cours compte : la
+        # borne part de sa première lecture, pas d'une conclusion absente.
+        self.ready = [3807]
+        self.ctx.target_red = lambda: [dict(self.red(concluded=0)[0],
+                                            first_seen_ts=NOW - 60)]
+        self.ctx.candidates_cache = self.payload()
+        out = ph.tick(self.ctx)
+        self.assertIn("cible rouge", out)
+        self.assertIn("#3801", out)
+        self.assertEqual([c for c in self.shell.calls
+                          if "paquet-auto.py" in " ".join(c)], [])
+
+    def test_cible_rouge_bornee_puis_compose(self):
+        # Le correctif est en qa mais son gel et le rouge dépassent la borne :
+        # la composition reprend sans lui (défaut de la base, §3).
+        self.ready = [3807]
+        self.shell.items[4000] = carrier()
+        old = NOW - 2 * ph.TARGET_RED_WAIT_S
+        self.ctx.target_red = lambda: self.red(concluded=old)
+        self.ctx.candidates_cache = self.payload(freeze=old)
+        out = ph.tick(self.ctx)
+        self.assertIn("ci-full demandée", out)
+        self.assertEqual(len(self.shell.ran("work", "add")), 1)
+
+    def test_cible_rouge_correctif_pret_est_inclus(self):
+        # « ou l'inclure s'il est prêt » : le correctif revalidé entre dans le
+        # paquet, qui peut alors reverdir la cible.
+        self.ready = [3801, 3807]
+        self.shell.items[4000] = carrier()
+        self.ctx.target_red = self.red
+        self.ctx.candidates_cache = self.payload(fixer_ready=True)
+        out = ph.tick(self.ctx)
+        self.assertIn("ci-full demandée", out)
+        body = self.shell.added[-1][self.shell.added[-1].index("--body") + 1]
+        self.assertIn("#3801", body)
+
+    def test_cible_rouge_correctif_sans_fichiers_precalcules(self):
+        # #10013 : `paquet-candidats` ne lit les fichiers modifiés que des
+        # lots prêts (#3256 C) ; le diff du correctif en qa est lu à sa tête
+        # pour savoir s'il touche le test en échec.
+        self.ready = [3807]
+        self.ctx.target_red = self.red
+        payload = self.payload()
+        payload.update(clone="/clone", base="e" * 40)
+        payload["candidates"][0]["files"] = []
+        self.ctx.candidates_cache = payload
+        run = self.ctx.git
+
+        def git(*args, **kw):
+            if "diff" in args:
+                return ph.Result(0, "tests/test_5925_vm_adapter.py\n")
+            return run(*args, **kw)
+        with mock.patch.object(self.ctx, "git", side_effect=git):
+            out = ph.tick(self.ctx)
+        self.assertIn("cible rouge", out)
+        self.assertIn("#3801", out)
+        self.assertEqual([c for c in self.shell.calls
+                          if "paquet-auto.py" in " ".join(c)], [])
+
+    def test_diff_du_candidat_non_pret_part_de_la_base_du_paquet(self):
+        payload = self.payload()
+        payload.update(clone="/clone", base="e" * 40)
+        entry = payload["candidates"][0]
+        entry["files"] = []
+        with mock.patch.object(
+                self.ctx, "git",
+                return_value=ph.Result(0, "tests/test_5925_vm_adapter.py\n")) as git:
+            touched = ph.candidate_touches(
+                self.ctx, payload, entry, ["tests/test_5925_vm_adapter.py"])
+        self.assertEqual(touched, ["tests/test_5925_vm_adapter.py"])
+        args = git.call_args.args
+        self.assertEqual(args[0], "-C")
+        self.assertEqual(args[1], "/clone")
+        self.assertIn("%s...%s" % ("e" * 40, "c" * 40), args)
+
+    def test_lecture_du_rouge_ne_garde_que_le_depot_de_la_cible(self):
+        # `ci.main_red` rend les `main` de tous les dépôts ; seule celle du
+        # clone du projet désigne la cible, avec ses tests en échec.
+        from ameesh import ci, storage
+        runs = [{"repo": "manaty/ameesh", "run_id": 11, "concluded_ts": NOW - 60},
+                {"repo": "manaty/nexlink", "run_id": 22, "concluded_ts": NOW - 60}]
+        store = mock.Mock()
+        store.ci.failures.return_value = [
+            {"test": "tests.test_x.T.test_a", "module": "tests.test_x",
+             "status": "echec"}]
+        with mock.patch.object(ph, "_connect", return_value=mock.Mock()), \
+             mock.patch.object(ci, "main_red", return_value=runs), \
+             mock.patch.object(storage, "of", return_value=store):
+            found = ph.read_target_red("main", repo="manaty/ameesh")
+        self.assertEqual([run["run_id"] for run in found], [11])
+        self.assertEqual(found[0]["failures"][0]["module"], "tests.test_x")
+        store.ci.failures.assert_called_once_with("manaty/ameesh", 11)
+
+    def test_chemin_du_module_au_format_reel_de_la_ci(self):
+        # #10013 (B relecture) : `test-parts.py` écrit le module **nu** ; le
+        # fichier est `tests/<module>.py` (cf. ci-flow.py). Les autres formes
+        # restent lues, et l'identifiant du test sert de repli.
+        self.assertEqual(ph.test_file_path("test_5925_vm_adapter"),
+                         "tests/test_5925_vm_adapter.py")
+        self.assertEqual(ph.test_file_path("tests.test_x"), "tests/test_x.py")
+        self.assertEqual(ph.test_file_path("tests/test_x.py"), "tests/test_x.py")
+        self.assertEqual(ph.test_file_path("", "tests.test_x.C.test_a"),
+                         "tests/test_x.py")
+        self.assertEqual(ph.test_file_path("", "T.test_a"), "")
+
+
 class CompositionLockTest(Base):
     """#5941 : le verrou unique, pris après la liste et relu sous le verrou."""
 
@@ -856,6 +1001,21 @@ class FollowTest(Base):
         self.shell.ci[4000] = {"runs": [dict(red_run(), status="running")]}
         self.assertIn("en cours", ph.tick(self.ctx))
 
+    def test_suivi_sans_membre_bouge_ne_lit_pas_la_liste_prete(self):
+        # N relecture #10013 : la liste prête (fetch, worktree, candidats) n'est
+        # lue que si un membre de la composition a bougé depuis sa source.
+        self.open_carrier()
+        self.shell.ci[4000] = {"runs": [dict(red_run(), status="running")]}
+        original = ph.ready_lots
+        calls = []
+
+        def counted(ctx):
+            calls.append(1)
+            return original(ctx)
+        with mock.patch.object(ph, "ready_lots", side_effect=counted):
+            ph.tick(self.ctx)
+        self.assertEqual(calls, [])
+
     def test_composition_vivante_compte_comme_en_cours(self):
         # #4329 : le tick suit un porteur dont une composition lancée hors du
         # tic tient le verrou : ni publication, ni ci-full, ni recomposition.
@@ -866,6 +1026,80 @@ class FollowTest(Base):
         self.assertIn("composition en cours (%s:4321)" % self.ctx.host, out)
         self.assertEqual(self.shell.ran("ci", "run"), [])
         self.assertEqual(self.shell.ran("work", "reviewer"), [])
+
+    def test_membre_revalide_annule_et_recompose_a_sa_nouvelle_tete(self):
+        # #10013 : le membre #3801 a été regelé et revalidé pendant la ci-full.
+        # La composition gelée ne porte plus sa tête : le tic annule le run
+        # devenu inutile et recompose au même passage avec sa nouvelle tête.
+        self.open_carrier()
+        self.manifest = MANIFEST
+        self.ready = [3801, 3807]
+        self.shell.items[3801] = {
+            "id": 3801, "state": "validated",
+            "freeze": {"declared": {"sha": HEAD2, "at_ts": NOW - 60}}}
+        self.shell.ci[4000] = {"runs": [dict(red_run(), status="running")]}
+        ph.tick(self.ctx)
+        cancel = self.shell.ran("ci", "cancel", "4000", "--all")
+        self.assertEqual(len(cancel), 1, self.shell.calls)
+        auto = [c for c in self.shell.calls if "paquet-auto.py" in " ".join(c)][0]
+        self.assertIn("--force", auto)
+        self.assertEqual(auto[auto.index("--keep-composition") + 1], HEAD)
+        self.assertEqual(auto[auto.index("--refresh") + 1], "3801")
+        self.assertNotIn("--exclude", auto)
+        notes = ph.marks(self.shell.items[4000])
+        self.assertTrue(any(n.startswith(ph.MARK_ATTEMPT + "recomposition n=1 base=%s"
+                                         % HEAD) and "refresh=3801" in n
+                            for n in notes), notes)
+
+    def test_membre_revalide_sur_ci_annulee_recompose_au_tic(self):
+        # #10013 (incident -07) : la ci-full est annulée pour un membre regelé.
+        # Un run annulé est non concluant ; le tic recompose au même passage
+        # avec la nouvelle tête au lieu d'attendre le pilote.
+        self.open_carrier()
+        self.manifest = MANIFEST
+        self.ready = [3801, 3807]
+        self.shell.items[3801] = {
+            "id": 3801, "state": "validated",
+            "freeze": {"declared": {"sha": HEAD2, "at_ts": NOW - 60}}}
+        self.shell.ci[4000] = {"runs": [dict(red_run(), status="cancelled")]}
+        ph.tick(self.ctx)
+        auto = [c for c in self.shell.calls if "paquet-auto.py" in " ".join(c)]
+        self.assertEqual(len(auto), 1, self.shell.calls)
+        self.assertEqual(auto[0][auto[0].index("--refresh") + 1], "3801")
+        self.assertEqual(self.shell.ran("ci", "cancel", "4000", "--all"), [])
+
+    def test_membre_regle_pendant_la_composition_est_repris(self):
+        # #10013 : un gel posé pendant la composition (après la création du
+        # porteur, avant le gel du porteur) n'est pas dans la composition lue ;
+        # la borne est le début de la composition, pas le gel du porteur.
+        item = self.open_carrier()
+        item["freeze"]["declared"]["at_ts"] = NOW - 60
+        self.manifest = MANIFEST
+        self.ready = [3801, 3807]
+        self.shell.items[3801] = {
+            "id": 3801, "state": "validated",
+            "freeze": {"declared": {"sha": HEAD2, "at_ts": NOW - 300}}}
+        self.shell.ci[4000] = {"runs": [dict(red_run(), status="running")]}
+        ph.tick(self.ctx)
+        auto = [c for c in self.shell.calls if "paquet-auto.py" in " ".join(c)]
+        self.assertEqual(len(auto), 1, self.shell.calls)
+        self.assertEqual(auto[0][auto[0].index("--refresh") + 1], "3801")
+
+    def test_membre_regelee_pas_encore_pret_ne_recompose_pas(self):
+        # #10013 : une nouvelle tête pas encore prête n'est pas devinée ; le
+        # tic attend son gel prêt avant de recomposer avec elle.
+        self.open_carrier()
+        self.manifest = MANIFEST
+        self.ready = [3807]
+        self.shell.items[3801] = {
+            "id": 3801, "state": "qa",
+            "freeze": {"declared": {"sha": HEAD2, "at_ts": NOW - 60}}}
+        self.shell.ci[4000] = {"runs": [dict(red_run(), status="running")]}
+        out = ph.tick(self.ctx)
+        self.assertIn("en cours", out)
+        self.assertEqual(self.shell.ran("ci", "cancel", "4000", "--all"), [])
+        self.assertFalse([c for c in self.shell.calls
+                          if "paquet-auto.py" in " ".join(c)])
 
     def test_rouge_deterministe_retire_et_recompose_une_fois(self):
         self.open_carrier()
@@ -911,6 +1145,10 @@ class FollowTest(Base):
     def test_red_of_old_source_preserves_a_new_freeze_and_its_state(self):
         item = self.open_carrier()
         item["freeze"]["declared"]["at_ts"] = NOW - 600
+        # #10013 : la tête neuve n'est pas encore prête ; le cas « revalidé »
+        # est traité plus haut (recomposition avec `--refresh`). Ici le lot
+        # reste écarté et son nouveau gel est conservé (#7271).
+        self.ready = [3807]
         unit = {"id": 3801, "assignee": "mty-amh-impl-02", "state": "validated",
                 "freeze": {"declared": {"sha": HEAD2, "at_ts": NOW - 100}}}
         self.shell.items[3801] = unit
