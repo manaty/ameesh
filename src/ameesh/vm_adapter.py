@@ -154,6 +154,21 @@ POWERON_REFUSED = 'poweron refused'
 # the return request) back. `poweron sent` journals the accepted call.
 POWERON_INTENT = 'poweron intent'
 POWERON_SENT = 'poweron sent'
+#: #10041: life of a fenced CI stop intent before the cycle takes it. The cycle
+#: wants runner and queue scans made after the intent (`proof_after`), and the
+#: guard scans each repository at most every `ci.GUARD_SCAN_S` (600 s; 625 s
+#: measured on 08/12). A `halt_deadline_s` of a few minutes expired before the
+#: first such scan, and ci-3 stayed drained at « CI fenced halt ready » for
+#: good. The 180 s margin covers the worker tick and the scan's own passage,
+#: and stays under the 900 s `host_release_adapter_stall` bound: past the
+#: window the tick revokes the intent and asks for the return.
+CI_INTENT_WINDOW_S = 600 + 180
+
+
+def ci_intent_window_s(policy):
+    return max(policy['halt_deadline_s'], CI_INTENT_WINDOW_S)
+
+
 # Leave time for a candidate to start before also requesting its successor.
 # Election itself remains the authority that chooses the holder.
 ROLE_WAKE_FAILOVER_S = 150
@@ -285,8 +300,12 @@ def reconcile_ci_return(db, policy, host, provider, read):
                                                       set(settings['runner_names'])))
 
 
-def ci_halt_intent_current(cfg, db, policy, host, provider, initial, *, proof_after=None):
-    """Revalidate the committed drain without keeping a transaction open."""
+def ci_halt_intent_current(cfg, db, policy, host, provider, initial, *, proof_after=None,
+                           window_s=None):
+    """Revalidate the committed drain without keeping a transaction open.
+
+    `window_s` bounds the intent's age (default `halt_deadline_s`); the
+    start of the cycle passes `ci_intent_window_s` (#10041)."""
     queue = Queue(db)
     control = queue.control(host)
     if (not control or control.get('mode') != 'draining' or control.get('claims_open')
@@ -302,7 +321,7 @@ def ci_halt_intent_current(cfg, db, policy, host, provider, initial, *, proof_af
         proof_after = queue.result_since(pending[0], STOP_PREPARED)
     if (not isinstance(proof_after, (float, int)) or isinstance(proof_after, bool)
             or not math.isfinite(proof_after) or proof_after <= 0
-            or now - proof_after >= policy['halt_deadline_s']):
+            or now - proof_after >= (policy['halt_deadline_s'] if window_s is None else window_s)):
         return False
     deadline = control.get('return_ts')
     if deadline is not None and deadline <= now + policy['wake_delay_s']:
@@ -352,7 +371,8 @@ def start_fenced_ci_halt(cfg, db, policy, host, provider, read):
     return ci_transition_cycle.start(
         host, settings['repo'], frozenset(settings['runner_names']), read, lease, remote,
         lambda: ci_halt_intent_current(cfg, db, policy, host, provider, control,
-                                       proof_after=proof_after),
+                                       proof_after=proof_after,
+                                       window_s=ci_intent_window_s(policy)),
         ttl_s=settings['lease_ttl_s'], proof_after=proof_after,
         prepared=lambda epoch: queue.ci_halt_marker(pending[0], epoch, STOP_PREPARED, HALT_INTENT),
         sent=lambda epoch: queue.ci_halt_marker(pending[0], epoch, HALT_INTENT, HALT_SENT),
@@ -1760,11 +1780,22 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                 if target.get('replica'):
                     q.note_standby_enter(host)
                 return 'stop prepared'
-            q.refresh_stop_intent(host)
             if target.get('kind') == 'ci' and target.get('ci_transition'):
+                since = q.result_since(request, STOP_PREPARED)
+                if (result == STOP_PREPARED and since is not None
+                        and now - since >= ci_intent_window_s(policy)):
+                    # #10041: the cycle refuses an intent past its window; kept,
+                    # it would hold the VM drained, billed and idle for good.
+                    # Same exit as #9989: no halt was authorized, the next
+                    # idle window opens a fresh drain.
+                    q.finish(request, 'obsolete', 'CI stop intent expired before halt')
+                    q.return_intent(host, reason='CI stop intent expired before halt')
+                    return 'CI stop intent expired; return requested'
+                q.refresh_stop_intent(host)
                 # The committed intent is consumed after this transaction by
                 # the fenced controller; never run the legacy CI commands.
                 return 'CI fenced halt ready'
+            q.refresh_stop_intent(host)
             if not probe(target['quiesce_argv'], policy['io_timeout_s']):
                 return 'quiesce pending'
             # #8420: fail closed. No halt intent, and no halt, while the hub
