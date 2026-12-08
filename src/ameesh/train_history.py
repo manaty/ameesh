@@ -221,6 +221,12 @@ class Recorded:
             # exacte (un inconnu lève plus haut) : le titulaire absent n'a rien
             # écrit et ne doit pas être réintroduit comme auteur par la porte.
             authors_complete=True,
+            # #10048 : les familles du canon compilé, pour que la lecture de
+            # provenance par commit rende une famille par delta (#7745). Sans
+            # elles, `_attribution_on_freeze` lit des commits sans famille et
+            # la règle par delta ne ferme plus le delta de son auteur. La
+            # famille **des avis** reste celle de leur date, par `family_of`.
+            families=self.families,
             # #2726 : le train lit les drapeaux compilés qu'il applique déjà au
             # compte d'avis ; la porte les reçoit au lieu de supposer un repli.
             exclude_author_family=getattr(self.review_rules, "exclude_author_family",

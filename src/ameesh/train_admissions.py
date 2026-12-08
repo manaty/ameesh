@@ -67,6 +67,14 @@ class Requirement:
     #: l'admission relise exactement la porte de fusion (règle qui nomme le
     #: chemin, et attrape-tout `**` qui ne baisse jamais le plancher).
     project: str = ""
+    #: #10048 : la cible nommée du sujet. La porte des avis lit la provenance
+    #: par commit depuis la base **exacte** (`base`) et borne ses exclusions à
+    #: cette cible. Sans ces deux faits dans la classe, `_attribution_on_freeze`
+    #: rend `None` et la porte retombe sur la règle « tête entière » : la
+    #: famille de tout auteur de la tête est alors exclue, et un lot écrit par
+    #: deux familles sur des deltas disjoints ne peut plus entrer au train
+    #: (#6625, #7745).
+    target: str = ""
     train_reviews_paths: dict = field(default_factory=dict)
     train_reviews_wide: int = 0
     #: #6972 : le plancher de pilote du lot (#3183), lu par `floored` avec le
@@ -77,9 +85,16 @@ class Requirement:
 
     def klass(self) -> dict:
         """La classe et les chemins classés, lus par la porte des avis (#2681),
-        avec la lecture par chemin du canon (#3542) et le plancher (#3183)."""
+        avec la lecture par chemin du canon (#3542) et le plancher (#3183).
+
+        #10048 : la classe porte la base gelée **exacte** et la cible, comme
+        celle de la porte de fusion. `_attribution_on_freeze` peut alors lire
+        les familles par commit et appliquer la règle par delta (#7745) au
+        train, au lieu de la règle historique « famille de tout auteur de la
+        tête » qui fermait le lot à deux familles d'auteurs (#6625)."""
         klass = {"class": self.risk, "files": list(self.files),
                  "project": self.project,
+                 "base_sha": self.base, "target": self.target,
                  "train_reviews_paths": dict(self.train_reviews_paths),
                  "train_reviews_wide": self.train_reviews_wide}
         if self.reviews_floor:
