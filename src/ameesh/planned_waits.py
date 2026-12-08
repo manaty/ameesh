@@ -1144,6 +1144,44 @@ def human_gate(lot: int, holds, requests, *, executors=()) -> dict | None:
     return None
 
 
+#: #6134 : ce qui, dans le journal d'un lot, dit qu'une note a armé le réveil
+#: courant — `--wake-at` ajoute `[réveil programmé: …]` à sa note et
+#: `ameesh work wake` écrit `wake: … (due …)`. Une délivrance ou une annulation
+#: n'arme rien.
+_WAKE_ARM_MARK = "[réveil programmé:"
+_WAKE_ARM_PREFIX = "wake: "
+_WAKE_DONE_PREFIXES = ("wake: scheduled wake delivered", "wake: cancelled")
+
+
+def _wake_arming_event(events) -> dict | None:
+    """#6134 : le dernier événement qui a armé le réveil du lot, ou None."""
+    for event in events or ():
+        note = str(event.get("note") or "").strip()
+        if note.startswith(_WAKE_DONE_PREFIXES):
+            continue
+        if _WAKE_ARM_MARK in note.lower() or (
+                note.startswith(_WAKE_ARM_PREFIX) and "(due " in note):
+            return event
+    return None
+
+
+def abandoned_wake_hold(db, lot, *, cfg):
+    """#6134: did the hold which armed this wake get lifted before delivery?"""
+    arm = _wake_arming_event(storage.of(db).work.events(int(lot), 200))
+    if arm is None or not is_hold_note(arm.get("note")):
+        return "", None
+    holds = active_holds(db, storage.of(db).progress.lot_hold_events(
+        [int(lot)], HOLD_NOTE_PATTERNS), cfg=cfg)
+    if (holds.get(int(lot)) or {}).get(str(arm.get("actor") or "")):
+        return "", None
+    return ("the hold note that armed it (%s) was lifted before delivery"
+            % (arm.get("actor") or "unknown author"), arm.get("id"))
+
+
+FROZEN_WAKE_RECHECK_S = 60.0
+FROZEN_WAKE_MAX_DEFER_S = 24 * 3600.0
+
+
 def lot_human_gate(db, lot: int, requests, *, cfg=None) -> dict | None:
     """#8285 : `human_gate` lu en base pour un lot — retenues actives
     (`active_holds`) et routes humaines du runtime, une lecture du registre et
