@@ -750,6 +750,17 @@ message de sonde est relu en base
 clôture de lot n’est automatique : le rapporteur reprend lui-même sa
 vérification après déploiement.
 
+Depuis #10017, ce courrier n’est **urgent** (réveil immédiat, sans fenêtre de
+regroupement) que pour un rapporteur qui porte encore un **lot actif** de
+l’attestation, c’est-à-dire un lot ni promu ni fermé (§5) : les autres le
+lisent en `info`, à leur tour suivant, sans réveil. Les porteurs sont relus en
+base au moment de l’émission ; une lecture impossible garde l’urgence d’avant,
+pour ne pas perdre le geste. Pour le serveur sans accès root reporté, ce même
+courrier porte le geste de rattrapage : `staging_deferred` ne renvoie pas un
+second courrier urgent 12 à 50 s après à un destinataire déjà servi par le
+courrier « Staging actif » du même commit ; il reste le repli quand ce
+courrier n’a pas été émis (émission en échec, autre projet).
+
 Un hôte **sans exécutant** (mode serveur, comme `manaty-mesh-1`) ne peut pas
 prouver sa chaîne par une remise locale : sa preuve est le `controler` vert
 plus une **sonde croisée**, remise à une persona menée et libre d’un autre hôte

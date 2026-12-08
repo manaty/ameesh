@@ -355,8 +355,9 @@ class GuardTest(unittest.TestCase):
         self.cfg = types.SimpleNamespace(state_dir=self.tmp.name)
 
     def tick(self, rows, by_commit, *, declared=None, right=active(), pairs=(),
-             today=None):
+             today=None, covered=()):
         pairs = set(pairs)
+        covered = set(covered)
 
         def ancestry(repo, ancestor, descendant):
             if ancestor == descendant:
@@ -377,6 +378,8 @@ class GuardTest(unittest.TestCase):
                                return_value=right), \
              mock.patch.object(staging_deferred, "_is_ancestor",
                                side_effect=ancestry), \
+             mock.patch.object(staging_deferred, "_actif_covered",
+                               side_effect=lambda db, sha, name, hosts: name in covered), \
              mock.patch.object(staging_deferred, "_registry_rows",
                                return_value=[{"name": "bureau", "mode": "externe"}]), \
              mock.patch("ameesh.alert_briefs.project_pilots",
@@ -384,6 +387,50 @@ class GuardTest(unittest.TestCase):
              mock.patch("ameesh.mail.send") as send:
             report = staging_deferred.tick(self.cfg, object(), project(), today=today)
         return report, send
+
+    def test_actif_covered_reads_the_commit_emission_key_and_its_hosts(self):
+        """#10017 : la couverture se lit sur la cle d'emission exacte du
+        courrier « Staging actif » (commit court : destinataire) et sur les
+        hotes qu'il a nommes."""
+        row = {"payload": {"staging_actif": {"reportes": [HOST]}}}
+        mailbox = types.SimpleNamespace(get=mock.Mock(return_value=row))
+        with mock.patch("ameesh.mail.staging_emission",
+                        return_value=42) as emission, \
+             mock.patch("ameesh.storage.of",
+                        return_value=types.SimpleNamespace(mailbox=mailbox)):
+            self.assertTrue(staging_deferred._actif_covered(
+                object(), SHA, "pilot", [HOST]))
+        self.assertEqual(emission.call_args.args[1], "pilot")
+        self.assertEqual(emission.call_args.args[3], "%s:pilot" % SHA[:12])
+        mailbox.get.assert_called_once_with(42)
+
+    def test_actif_covered_refuses_a_courier_that_did_not_name_the_host(self):
+        """#10017 : un courrier du meme commit qui ne nommait pas cet hote ne
+        couvre pas son report (il a ete ajoute apres l'emission)."""
+        row = {"payload": {"staging_actif": {"reportes": ["pc-smichea"]}}}
+        mailbox = types.SimpleNamespace(get=mock.Mock(return_value=row))
+        with mock.patch("ameesh.mail.staging_emission", return_value=42), \
+             mock.patch("ameesh.storage.of",
+                        return_value=types.SimpleNamespace(mailbox=mailbox)):
+            self.assertFalse(staging_deferred._actif_covered(
+                object(), SHA, "pilot", [HOST]))
+
+    def test_a_target_already_served_by_the_actif_courier_is_not_mailed_again(self):
+        """#10017 : le second courrier urgent de 12-50 s est supprime pour le
+        destinataire deja servi par le courrier « Staging actif » du commit."""
+        rows = [attestation(SHA, reportes={HOST: {"raison": "deferred"}})]
+        report, send = self.tick(rows, {SHA: TAG}, covered={'pilot'})
+        self.assertEqual(report['result'], 'alerted')
+        self.assertEqual(report['covered_by_actif'], ['pilot'])
+        self.assertEqual(send.call_count, 1)
+        self.assertNotIn('pilot', [call.args[2] for call in send.call_args_list])
+
+    def test_all_targets_covered_send_nothing_and_say_so(self):
+        rows = [attestation(SHA, reportes={HOST: {"raison": "deferred"}})]
+        report, send = self.tick(rows, {SHA: TAG}, covered={'human', 'pilot'})
+        self.assertEqual(report['result'], 'covered-by-actif')
+        self.assertEqual(report['covered_by_actif'], ['human', 'pilot'])
+        self.assertEqual(send.call_count, 0)
 
     def test_a_declaration_is_a_trace_and_does_not_lift_the_alert(self):
         rows = [attestation(SHA, reportes={HOST: {"raison": "deferred"}})]

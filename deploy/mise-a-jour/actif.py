@@ -55,8 +55,14 @@ le signal que si l'ACTIVATION est prouvee, hote par hote :
 Le signal est durable — une attestation JSON sous
 `~/.local/state/ameesh/mise-a-jour/actif-<sha>.json` — et borne : un courrier
 par rapporteur, jamais deux fois pour le meme commit, meme apres une erreur
-d'ecriture survenue apres l'envoi. La cle d'emission est ecrite dans
-l'attestation AVANT l'envoi ; une relance recherche le courrier deja depose
+d'ecriture survenue apres l'envoi. Depuis #10017, il n'est urgent (reveil
+immediat) que pour un rapporteur qui porte encore un lot actif de
+l'attestation ; les autres le lisent en `info`, a leur tour suivant, sans
+reveil. Le serveur sans acces root reporte est nomme dans ce meme courrier
+avec son geste de rattrapage : `staging_deferred` ne renvoie pas un second
+courrier a un destinataire deja servi pour ce commit. La cle d'emission est
+ecrite dans l'attestation AVANT l'envoi ; une relance recherche le courrier
+deja depose
 portant cette cle avant de renvoyer. La recherche filtre en base sur le
 destinataire, l'expediteur systeme et la cle, sans plafond historique. Si la
 lecture echoue (base injoignable), la marque d'emission est preservee et
@@ -774,14 +780,56 @@ def enregistrer_attestation(attestation: dict) -> int:
         conn.close()
 
 
-def envoyer(dest: str, corps: str, charge: dict) -> int:
-    """Un courrier urgent (reveil immediat, sans fenetre de regroupement) et
-    signale comme evenement de staging. Une seule voie d'envoi, comme le
+#: Etats de workflow qui ne sont plus « actifs » pour le signal de staging :
+#: un lot promu a deja ete rendu actif, un lot ferme n'attend plus rien
+#: (canon §5 : fait = actif en staging).
+LOTS_CLOS = ("promoted", "closed")
+
+
+def porteurs_actifs(lots) -> set[str]:
+    """#10017 : les agents qui portent encore un lot actif de ce staging.
+
+    Un lot fusionne mais pas encore promu attend le signal (canon §5) : son
+    porteur est reveille. Un lot deja promu ou ferme, ou un lot illisible,
+    ne reveille personne. Une base injoignable propage l'erreur : l'appelant
+    garde alors l'urgence d'avant, pour ne pas perdre le geste.
+    """
+    from ameesh import work_lifecycle
+    noms = set()
+    if not lots:
+        return noms
+    conn = db_mod.connect(config.load())
+    try:
+        for lot in lots:
+            try:
+                item = work.get_brief(conn, int(lot))
+            except (TypeError, ValueError):
+                continue
+            if not item:
+                continue
+            if work_lifecycle.phase(item) in LOTS_CLOS:
+                continue
+            nom = str(item.get("assignee") or "").strip()
+            if nom:
+                noms.add(nom)
+    finally:
+        conn.close()
+    return noms
+
+
+def envoyer(dest: str, corps: str, charge: dict, *, urgent: bool = True) -> int:
+    """Un courrier signale comme evenement de staging.
+
+    Urgent (reveil immediat, sans fenetre de regroupement) seulement quand le
+    destinataire porte un lot actif de ce staging (#10017) ; sinon il reste
+    lisible a son tour suivant (`info`). Une seule voie d'envoi, comme le
     courrier d'echec de staging.sh."""
+    charge_utile = {"staging_actif": charge}
+    charge_utile["urgent" if urgent else "info"] = True
     conn = db_mod.connect(config.load())
     try:
         return mail.send(conn, work.SYSTEM_SENDER, dest, corps, kind="event",
-                         payload={"urgent": True, "staging_actif": charge})
+                         payload=charge_utile)
     finally:
         conn.close()
 
@@ -840,6 +888,16 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
     for hote, detail in sorted(reportes.items()):
         lignes.append("- %s : REPORTE — %s ; mise a jour a son retour, jamais "
                       "en dessous" % (hote, (detail or {}).get("raison") or "absent"))
+    if HOTE_SERVEUR in reportes:
+        # #10017 : le serveur sans acces root ne se rattrape pas tout seul ;
+        # ce courrier est le seul du staging, il porte donc le geste.
+        lignes += [
+            "",
+            "Serveur sans acces root (%s) : le staging ne peut pas l'installer."
+            " Geste de rattrapage root de l'avatar apres chaque coupure, puis"
+            " `ameesh release catchup` (procedure : docs/DEPLOIEMENT-HOTE-AGENTS.md,"
+            " « Serveur sans acces root »)." % HOTE_SERVEUR,
+        ]
     worker = attestation.get("vm_adapter")
     if worker:
         lignes.append("- VM adapter : %s — runtime %s ; installe %s ; version %s ; %s" % (
@@ -1058,6 +1116,15 @@ def main(argv: list[str] | None = None) -> int:
         #: #4616 : sequence menee avec --sans-retour (migration non additive)
         attestation["retour_automatique"] = RETOUR_DESACTIVE
 
+    # #10017 : un seul critere d'urgence, calcule une fois sur les lots
+    # attestes. Une lecture impossible garde l'urgence d'avant : on ne perd
+    # pas le geste sur un doute de base.
+    try:
+        porteurs = porteurs_actifs(attestation["lots"])
+    except Exception as exc:  # noqa: BLE001 — l'urgence d'avant reste le repli
+        porteurs = None
+        print("porteurs de lots illisibles, courrier urgent a tous : %s" % exc,
+              file=sys.stderr)
     echecs = []
     ambigus = []
     for nom in attestation["rapporteurs"]:
@@ -1100,7 +1167,8 @@ def main(argv: list[str] | None = None) -> int:
             message = envoyer(nom, corps_courrier(attestation, chemin),
                               {"sha": sha, "hotes": sorted(preuve),
                                "reportes": sorted(reportes),
-                               "lots": attestation["lots"], "emission": cle})
+                               "lots": attestation["lots"], "emission": cle},
+                              urgent=porteurs is None or nom in porteurs)
         except Exception as exc:  # noqa: BLE001 — le signal durable reste ecrit
             echecs.append(nom)
             print("courrier non remis a %s : %s" % (nom, exc), file=sys.stderr)
