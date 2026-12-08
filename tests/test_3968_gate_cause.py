@@ -186,7 +186,6 @@ class GateCauseTest(PgTestCase):
 
     def test_the_early_refusal_names_the_author_reading_it_was_given(self):
         """La file #3928 ne lit plus « no author reading » après avoir lu."""
-        self.verdict("orchestrateur", "claude")
         out = self.gate(
             authors=[{"name": "claude2", "family": "deepseek"},
                      {"name": "deepseek3", "family": "deepseek"}],
@@ -198,8 +197,9 @@ class GateCauseTest(PgTestCase):
         self.assertNotIn("no author reading", out["why"])
         self.assertEqual(out["author_families"], ["deepseek"], out)
 
-    def test_the_early_refusal_without_a_reading_keeps_its_old_cause(self):
-        self.verdict("orchestrateur", "claude")
+    def test_the_early_refusal_without_a_reading_says_no_verdict(self):
+        """Sans aucun `ok`, le refus anticipé ne lit pas la plage (#3397)."""
         out = self.gate()
         self.assertFalse(out["ok"], out)
-        self.assertIn("no author reading", out["why"])
+        self.assertIn("got aucun", out["why"])
+        self.assertEqual(out["accepted_unfiltered"], [])

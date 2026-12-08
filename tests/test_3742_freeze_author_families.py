@@ -212,13 +212,19 @@ class AssessByDeltaTest(unittest.TestCase):
 
     def test_a_global_family_closes_the_only_delta(self):
         # #7324 : la famille du gel est globale, elle ne couvre aucun delta.
+        # #10062 : le delta mêle deux familles d'auteurs (codex du gel,
+        # deepseek du commit) et la politique n'en laisse qu'une éligible :
+        # claude couvre seul, mais la famille du gel reste interdite et
+        # n'apparaît jamais parmi les familles recevables.
         verdict = ff.assess(_inputs(
             authors=[{"name": "author", "family": "deepseek"},
                      {"name": "r1", "family": "codex"}],
             commit_families=self.families(("a", "deepseek")),
             global_families=("codex",)))
-        self.assertEqual(verdict["state"], "short", verdict)
+        self.assertEqual(verdict["state"], "ok", verdict)
         self.assertEqual(verdict["forbidden"], ["codex", "deepseek"])
+        self.assertEqual(verdict["eligible"], ["claude"])
+        self.assertEqual(verdict["need"], 1)
         self.assertEqual(verdict["deltas"][0]["families"], ["codex", "deepseek"])
 
     def test_a_manual_seat_of_another_delta_counts(self):

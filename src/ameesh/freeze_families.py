@@ -177,7 +177,8 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     available = [family for family in families
                  if family not in seat_families and family not in excluded]
     target = rdl.minimal_seats(deltas, available, required,
-                               already=seat_families, distinct=bool(distinct))
+                               already=seat_families, distinct=bool(distinct),
+                               policy_families=families)
     author_families = sorted({family for delta in deltas for family in delta})
     common: set = set(deltas[0]) if deltas else set()
     for delta in deltas[1:]:
@@ -185,9 +186,9 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     forbidden = sorted(common)
     eligible = sorted({family for family in available if family not in common})
     gaps = rdl.uncovered(deltas, seat_families, required,
-                         distinct=bool(distinct))
+                         distinct=bool(distinct), policy_families=families)
     reachable = rdl.uncovered(deltas, list(available) + seat_families, required,
-                              distinct=bool(distinct))
+                              distinct=bool(distinct), policy_families=families)
     out = {
         "state": "ok" if target is not None else "short",
         "cause": CAUSE,
