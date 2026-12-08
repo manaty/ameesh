@@ -95,7 +95,11 @@ depuis l'intention. À l'échéance sans preuve : `halt deadline passed`, une
 alerte qui nomme l'hôte et la génération, aucun poweroff, jamais `lost`. Une
 preuve qui arrive après l'échéance reste valable. Un `stopped in place` sans
 intention halt de la vague est une anomalie : il est alerté et jamais archivé
-automatiquement. Un retour demandé pendant ces phases passe par la demande
+automatiquement. Une VM CI clôturée (`ci_transition`) garde son intention
+`poweroff intent` au moins 780 s (`CI_INTENT_WINDOW_S`, #10041) : le cycle
+attend un relevé des runners postérieur à l'intention, mené au plus toutes
+les 600 s par dépôt ; passé ce délai sans arrêt, l'intention est révoquée et
+le retour demandé. Un retour demandé pendant ces phases passe par la demande
 `busy` : depuis la veille, `poweron` part si `allowed_actions` le permet
 (sinon alerte `poweron_refused` après la borne de blocage), puis running,
 relevé frais, santé et réconciliation, comme tout réveil. Une interruption se relit depuis le dernier marqueur, et le GET fournisseur
