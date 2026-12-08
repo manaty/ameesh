@@ -120,7 +120,7 @@ class Log:
             project=self.project, lot=self.lot,
             thread_text=full if thread_text is not None else None)
 
-    def drain_threads(self, *, limit=32):
+    def drain_threads(self, *, limit=32, transport=None, deadline=None):
         """At-least-once delivery; a failed post remains pending past detail
         retention, until thread retention (`prune`).
 
@@ -137,8 +137,13 @@ class Log:
         with self.db.transaction() as tx:
             store = storage.of(tx).conversations
             for row in store.pending_threads(self.agent, limit=limit):
+                # Make progress on the oldest entry. A hook can leave the
+                # remainder pending to deliver its mailbox before host expiry.
+                if done and deadline is not None and time.monotonic() >= deadline:
+                    break
                 entry = fil.record(
                     self.cfg, tx, sender=row["author"],
+                    transport=transport,
                     recipients=[self.agent] if row["kind"] == "human_message" else [],
                     text=row["thread_text"], ts=row["ts"], project=row["project"], lot=row["lot"],
                     meta={"conversation": {"agent": self.agent, "seq": row["seq"],
