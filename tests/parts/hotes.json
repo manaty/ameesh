@@ -1,6 +1,6 @@
 {
  "_generated": "2026-12-08",
- "_source": "#10055 : runs de paquet 48073886052 et 48106946022 (plus six runs du 8/12), médiane de la durée des parts psycopg par hôte, ameesh-ci-1 normalisé à 1,0. Le 8/12, ameesh-ci-2 tourne sur un EPYC 7401P (2,0 GHz, 64 Mo de L3) quand ci-1/ci-3 sont sur des EPYC 7402P (2,8 GHz, 128 Mo) : ses parts durent 2,0 à 2,2 fois plus longtemps à poids égal. Le placement change (le 7/12, ci-2 était sur 7402P et ~1,7 fois plus rapide que ci-1/ci-3 restés sur 7401P) : remesurer la table quand le modèle de CPU d'un hôte change, la ligne #8532 de chaque part le donne.",
+ "_source": "#10060 : run de paquet 48130871801 (tête b48d64f, 08/12/2026 18:30Z, 24 parts vertes). Le débit de chaque hôte, somme des durées de tests des flux (psql + psycopg) divisée par le mur de ses parts, donne ameesh-ci-1 24,4 s/s, ameesh-ci-2 23,8 et ameesh-ci-3 23,9 : les trois hôtes sont équivalents à ~2 % près. Le 0,5 de #10055 venait du déséquilibre des poids psql (les parts de ci-2 pesaient 1,5 à 2,8 fois leur estimation), pas d'un hôte deux fois plus lent ; ci-2 garde 0,95 en marge tant que sa table psycopg du 05/12 n'est pas remesurée. Le placement change (le 7/12 ci-2 était sur 7402P, le 8/12 sur 7401P) : remesurer quand le modèle de CPU change, la ligne #8532 de chaque part le donne.",
  "hosts": {
   "ameesh-ci-1": {
    "runners": 8,
@@ -8,7 +8,7 @@
   },
   "ameesh-ci-2": {
    "runners": 8,
-   "speed": 0.5
+   "speed": 0.95
   },
   "ameesh-ci-3": {
    "runners": 8,

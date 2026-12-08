@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.23, 8 December 2026**. Scope: an
+Contract revision: **1.24, 8 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -105,6 +105,13 @@ each module namespace, so a consumer tells a pending backport from the next
 sequential migration without reading the migration ledger. It is additive to
 1.22 and changes no pending entry, exit code, ordering or module-local
 numbering.
+Revision 1.24 adds the documented preparation of a Process lot on the public fixture and
+`Fixture.process_lot` (#10058, manaty/ameesh#7299): the public sequence
+`canon` + `canon sync` + `work add` + `module <name> adopt` (first pin, no
+approval) is written out, `transfer_revision` stays the approved path of a
+later revision, and the fixture can place the pinned lot at a non-initial,
+non-released stage of its card without the consumer writing a core table or
+replacing a verifier; it is additive to 1.23.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -839,6 +846,57 @@ after `canon_stale`, a lease state still succeeds and `canon_stale` stays in
 and a lost key produce them; the fixture writes those two facts itself, inside
 the core package and only on its disposable database. The consumer still
 writes no core table.
+
+### Preparing a Process lot (#10058)
+
+A module test that exercises its own Process guards needs a lot pinned on its
+Pipeline card. `ameesh work add` alone does not pin it: the lot has no
+`workflow_ref`, and every `ameesh module <name> advance|hold|release` on it
+is refused (`workflow-absent` in the registry). The public sequence that
+prepares a pinned lot on the fixture is:
+
+1. `canon(files)` with a `Pipeline` card (and the `federation.yaml` entry that
+   activates it for the project), then `cli("canon", "sync", "--json",
+   "--host", host)`: the card becomes the module `<name>`;
+2. `cli("work", "add", "--app", project, "--assignee", agent, "--type", type,
+   ...)`: the type must be one of the card's `types`, and the assignee a
+   registered agent; the core gives an agent at most one lot not started, so
+   a second one goes to the team queue unassigned and cannot be adopted by
+   that agent;
+3. `cli("module", name, "adopt", lot, env={"AGENT_MAIL_NAME": agent})`, signed
+   by the assignee (or a pilot): the **first pin**, at the card's `initial`
+   stage, revision `0`, journaled as `pipeline adopted`. It needs no approval
+   and is not a revision transfer;
+4. the transitions themselves, through `ameesh module <name> advance`, each
+   decided by the installed verifier of its guard.
+
+The revision transfer (`transfer_revision`, verifier `revision_transfer`) is
+the path of a **later** revision of an already pinned lot, not of the first
+pin. It requires the current approval of the exact pinned artifact; without
+it the registry refuses with `verifier-refused`, and neither the stage, the
+revision nor the journal version moves. The fixture does not change that rule
+and installs or replaces no verifier.
+
+`Fixture.process_lot` runs that sequence and, when asked, places the lot at a
+later stage of the same card, so a test reaches a stage whose real
+predecessors need proofs it does not own (freezes, reviews, deliveries)
+without writing a core table:
+
+| Element | Contract |
+| --- | --- |
+| `process_lot(module, *, project, assignee, lot_type, stage=None, title="fixture process lot") -> dict` | Steps 2 and 3 above, through the installed executables, then — for a `stage` other than the card's `initial` — the lot is moved to that stage and to the core it projects, with one journal line (`fixture: stage prepared: …`) that is not a receipt. The card, the stage, the type and the assignee are checked before the first write, so a refusal leaves no lot. The next command is the consumer's own `ameesh module <module> advance`, which expects the journal version in the report. |
+| Report | `schema` (`PROCESS_LOT_SCHEMA`, `"ameesh-fixture-process-lot/1"`), `lot`, `module`, `project`, `assignee`, `type`, `initial`, `prepared` (true when the stage was placed), and the registry state: `work_item_id`, `state`, `workflow_ref`, `workflow_stage`, `workflow_version`, `version` (the journal's optimistic version), `receipts`. `ameesh work show --json` reads the same `state`, `workflow_ref`, `workflow_stage` and `workflow_version`. |
+| `PROCESS_LOT_SCHEMA` | The report schema, `"ameesh-fixture-process-lot/1"`; its presence on `ameesh.public.fixture` is the feature probe of `process_lot`. `ameesh.public.fixture.CONTRACT_VERSION` keeps `"1.7"`; the package revision `ameesh.public.CONTRACT_VERSION` that lists this section is the one to gate on. |
+| Refusals | A non-plain `module`, `project`, `assignee`, `lot_type` or `stage`, or an empty or multi-line `title`, is `FixtureRefused` (code `refused`) before any command. An unknown module, an unregistered or stopped assignee, an uncovered type, an undeclared stage, a stage whose core releases the lot (`merged`, `promoted`, `delivered`, `closed`) or an assignee that already has a lot not started is `FixtureStateError` (code `state`), with no DSN in its message. A released core is reached by a real transition from a prepared earlier stage, because only a transition writes its side effects. |
+
+The prepared lot is an ordinary pinned lot of the fixture's database: a real
+transition from the prepared stage is accepted or refused by the installed
+verifier, a refusal leaves `state`, `workflow_stage`, `workflow_version` and
+the journal version unchanged, and replaying the same `--command-id` from
+another process returns the accepted receipt (`replayed: true`). The stage is
+placed only on the fixture's disposable database and disappears with it. Like
+`canon_stale`, the placement has no production write path: the fixture writes
+that fact itself, inside the core package; the consumer writes no core table.
 
 ## Public production connection (1.6, #6573)
 

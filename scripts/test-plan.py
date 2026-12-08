@@ -265,6 +265,21 @@ RECENT_FAILURE_DAYS = 7
 #: plus lourd, soit ~21-22 min de tests par part à 4 processus et un mur
 #: attendu ~26-27 min avec la mise en route. À confirmer sur les premiers
 #: paquets.
+#:
+#: #10060 (08/12) : le paquet h-11 (run 48130871801) dure 32 min 46 s, la
+#: part psql 5/12 31 min 34 s ; la cible §6 manque de 2,8 min. La cause n'est
+#: pas le nombre de parts : les estimations psql de la table du 05/12 avaient
+#: dérivé (test_1467_train_runner, alourdi par #10048 : 1 602 s dans la table
+#: contre 4 057 s mesurées ; test_789 : 6 671 contre 4 380), et le 0,5 de
+#: ci-2 (#10055) compensait ce déséquilibre en donnant à ci-2 la moitié du
+#: travail estimé. 13 psql + 11 psycopg est écarté : les 24 places donnent
+#: alors 4 + 4 à ci-1, 5 psql + 3 psycopg à ci-3 et 4 + 4 à ci-2 ; les parts
+#: psycopg coûtant ~1,5 fois plus de mur par seconde estimée que les psql,
+#: ci-3 devient le mur par psycopg. `PARTS` reste 12 + 12 ; `psql` est
+#: remesuré sur le run (#10060, tests/parts/durees.json) et les vitesses
+#: d'hôte reviennent à 1,0 / 0,95 / 1,0 (tests/parts/hotes.json), le débit des
+#: trois hôtes étant le même à ~2 % près. Critère : deux paquets consécutifs
+#: sous 30 min, part max mesurée.
 PARTS = {"psycopg": (4, 12), "psql": (3, 12)}
 #: #8291 : le nocturne psql dimensionne ses parts sur le plafond, comme la
 #: carte depuis #8261. Les 25 et 26/11, une part coupée à 60 min par nuit
@@ -1847,10 +1862,11 @@ def deal_slots(slots: list[tuple[str, float]],
     """#8549 — les places, des plus rapides aux plus lentes, données tour à
     tour au pilote le moins servi par rapport à son nombre de parts : chaque
     pilote reçoit la même proportion de places de chaque hôte. Les durées
-    estimées de psql et de psycopg ne sont pas à la même échelle (h-11 :
-    ~0,29 s de mur par seconde estimée pour psql, ~0,44 pour psycopg sur
-    ci-1) ; le découpage 12 + 12 les équilibre déjà entre pilotes, et ce
-    partage garde cet équilibre."""
+    estimées de psql et de psycopg ne sont pas à la même échelle (h-11 du
+    08/12 : ~0,27 s de mur par seconde estimée pour psql, ~0,43 pour psycopg
+    sur ci-1) ; le découpage 12 + 12 les équilibre déjà entre pilotes, et ce
+    partage garde cet équilibre (#10060 : 13 psql + 11 psycopg donnerait cinq
+    parts psql et trois psycopg à ci-3, et rendrait psycopg le mur)."""
     dealt: dict[str, list[tuple[str, float]]] = {d: [] for d in counts}
     for slot in slots[:sum(counts.values())]:
         driver = min((d for d in counts if len(dealt[d]) < counts[d]),
