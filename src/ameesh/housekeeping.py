@@ -4137,7 +4137,7 @@ def lot_of_worktree(db, agent: str, path: str, branch: str = "",
     return None
 
 
-def worktree_holders(path: str, allow=()) -> tuple[bool, str]:
+def worktree_holders(path: str, allow=(), agent: str = "") -> tuple[bool, str]:
     """(tenu, détail) d'un worktree : un détenteur CONSTATÉ, ou le doute qui
     nomme les processus illisibles (#3396).
 
@@ -4146,9 +4146,15 @@ def worktree_holders(path: str, allow=()) -> tuple[bool, str]:
     sous les pieds d'un agent ; le détail le dit, au lieu du « a process is
     working in it » qui faisait passer un doute pour une observation. `allow`
     (L230) : noms des processus dont l'illisibilité n'est pas un doute — le
-    choix de l'hôte, vide par défaut ; un détenteur CONSTATÉ reste rapporté."""
+    choix de l'hôte, vide par défaut ; un détenteur CONSTATÉ reste rapporté.
+
+    `agent` (#10019) : le worktree appartient à cet agent. Un processus
+    illisible d'un AUTRE agent (son service de runner vérifié, `_runner_agent`)
+    n'est pas un doute ici ; un processus hors service de runner, un agent
+    inconnu ou le même agent gardent le doute global. Un détenteur CONSTATÉ
+    reste rapporté quel que soit son agent."""
     try:
-        found = platform.holders(_real(path), allow=allow)
+        found = platform.holders(_real(path), allow=allow, agent=agent)
     except platform.NotAvailable as exc:
         names = getattr(exc, "holders", None)
         if names:
@@ -4162,10 +4168,11 @@ def worktree_holders(path: str, allow=()) -> tuple[bool, str]:
         "%s %s" % (holder.get("pid"), holder_name(holder)) for holder in found[:3])
 
 
-def worktree_in_use(path: str, allow=()) -> bool:
+def worktree_in_use(path: str, allow=(), agent: str = "") -> bool:
     """Un processus de l'hôte travaille-t-il dans ce worktree ? Fail-closed :
-    un doute répond OUI. `worktree_holders` dit lequel des deux (#3396)."""
-    return worktree_holders(path, allow=allow)[0]
+    un doute répond OUI. `worktree_holders` dit lequel des deux (#3396), et
+    `agent` restreint le doute à cet agent (#10019)."""
+    return worktree_holders(path, allow=allow, agent=agent)[0]
 
 
 def _blocked_by_holders(blocked: dict, detail: str) -> None:
@@ -4814,7 +4821,7 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                             lock_path, journal_path, skip_roots,
                             held: str = "modified or untracked files",
                             orphan: bool = False, opaque: bool = False,
-                            host: str = "",
+                            host: str = "", agent: str = "",
                             budget: PassBudget | None = None,
                             reserve_s: float = 0.0) -> dict:
     """#3728 : archive puis retrait d'un worktree gardé pour des fichiers
@@ -4884,7 +4891,7 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
         idle_before=now - due_after,
         idle_note="worktree active within %s" % fmt_idle(due_after),
         archive=keep_archive, opaque=opaque, verify=verify_head,
-        budget=budget, reserve_s=reserve_s)
+        agent=agent, budget=budget, reserve_s=reserve_s)
     entries = [dict(base, kind="artifact", detail="%s; %s" % (why, b.pop("detail")), **b)
                for b in built]
     if made.get("offsite"):
@@ -5066,7 +5073,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         if lot is None:
             # Un processus dans le worktree : inutile de lire Git, on attend
             # (le test #2167 exige qu'aucune lecture Git ne soit faite).
-            in_use, holder_detail = worktree_holders(path, allow=allow)
+            in_use, holder_detail = worktree_holders(path, allow=allow,
+                                                      agent=row["agent"])
             if in_use:
                 plan.append(dict(base, action="attend", detail=holder_detail))
                 continue
@@ -5170,7 +5178,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             continue
         # #2167: holders (including unreadable processes) can retain the
         # whole host's worktrees; do not pay for Git before that decision.
-        in_use, holder_detail = worktree_holders(path, allow=allow)
+        in_use, holder_detail = worktree_holders(path, allow=allow,
+                                                  agent=row["agent"])
         if in_use:
             if ended:
                 _blocked_by_holders(blocked, holder_detail)
@@ -5260,7 +5269,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 else "%s; git status unreadable with its administrative "
                      "directory present; kept" % why)))
             continue
-        in_use, holder_detail = worktree_holders(path, allow=allow)
+        in_use, holder_detail = worktree_holders(path, allow=allow,
+                                                  agent=row["agent"])
         if in_use:
             if ended:
                 _blocked_by_holders(blocked, holder_detail)
@@ -5316,7 +5326,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             else:
                 procs = platform.user_paths(allow=allow)
                 held = procs.holders(path)
-                doubt = procs.doubt()
+                doubt = procs.doubt(agent=row["agent"])
                 if doubt:
                     hold = "%s (%s)" % (HOLDERS_UNREADABLE, doubt)
                 else:
@@ -5333,7 +5343,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                     archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                     allow=allow, lock_path=lock_path, journal_path=journal_path,
                     skip_roots=skip_roots, held="ignored files only",
-                    host=host, budget=budget, reserve_s=reserve_s)
+                    host=host, agent=row["agent"],
+                    budget=budget, reserve_s=reserve_s)
                 entries += done["entries"]
                 plan.append(done["plan"])
                 if done["removed"]:
@@ -5363,6 +5374,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 allow=allow,
                 lock_path=lock_path, journal_path=journal_path, skip_roots=skip_roots,
                 idle_before=idle_before, verify=verify_original_head,
+                agent=row["agent"],
                 budget=budget, reserve_s=reserve_s)
             entries += [dict(base, kind="artifact", detail="%s; %s" % (why, b.pop("detail")),
                              **b) for b in built]
@@ -5414,7 +5426,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                 allow=allow, lock_path=lock_path, journal_path=journal_path,
                 skip_roots=skip_roots, held=held, orphan=orphan, opaque=opaque,
-                host=host,
+                host=host, agent=row["agent"],
                 budget=budget, reserve_s=reserve_s)
             entries += done["entries"]
             if done["plan"]["action"] != "garde":
@@ -5525,7 +5537,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
 def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow, lock_path,
                           journal_path, skip_roots=(), idle_before: float | None = None,
                           idle_note: str = "worktree active within 24 h", archive=None,
-                          opaque: bool = False, verify=None,
+                          opaque: bool = False, verify=None, agent: str = "",
                           budget: PassBudget | None = None, reserve_s: float = 0.0
                           ) -> tuple[str, int, str, list]:
     """L230/#1665: removal of a kept worktree (lot merged, or orphan), under the
@@ -5580,8 +5592,8 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
             # `git worktree lock` or a submodule may have been done meanwhile
             again = platform.user_paths(allow=allow)
             held = again.holders(path)
-            refusal = again.doubt() or ("processus dedans (%s)" % ", ".join(held[:3])
-                                        if held else "")
+            refusal = again.doubt(agent=agent) or ("processus dedans (%s)" % ", ".join(held[:3])
+                                                   if held else "")
             if not refusal and verify is not None:
                 refusal = verify()
             # #8516: an opaque archive is precisely the case where the git

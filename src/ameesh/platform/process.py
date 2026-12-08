@@ -775,7 +775,8 @@ def _inside(target: str, real: str | None, is_dir: bool) -> bool:
 
 
 def holders(path: str | None, needle: str | None = None, exclude=(), *,
-            mapped: bool = False, session: bool = False, allow=()) -> list[dict]:
+            mapped: bool = False, session: bool = False, allow=(),
+            agent="") -> list[dict]:
     """Les processus qui tiennent `path` : fichier ouvert (dans le dossier,
     si `path` en est un), dossier courant dans `path` (dossier seulement), ou
     `needle` sur la ligne de commande (hors argv[0] et hors les PID de
@@ -805,7 +806,13 @@ def holders(path: str | None, needle: str | None = None, exclude=(), *,
     s'y trouver (même règle que `user_paths`), sinon le refus reste un doute.
     Un détenteur CONSTATÉ (fichier ouvert, dossier courant, `needle`) reste
     rapporté, même si son nom est dans `allow` : l'allow ne lève que le doute,
-    jamais une observation."""
+    jamais une observation.
+
+    `agent` (#10019) : le doute d'un processus illisible n'est porté que par
+    l'agent de son service de runner VÉRIFIÉ ; un processus d'un autre agent
+    ne retient pas la réponse. Un détenteur constaté de cet autre agent reste
+    rapporté ; un processus hors runner, ou de la même chaîne non vérifiée,
+    reste un doute."""
     real = os.path.realpath(path) if path else None
     is_dir = bool(real) and os.path.isdir(real)
     exclude = set(int(p) for p in exclude)
@@ -813,10 +820,10 @@ def holders(path: str | None, needle: str | None = None, exclude=(), *,
     ps = _psutil()
     if ps is not None:
         return _holders_psutil(ps, real, is_dir, needle, exclude, mapped,
-                               session=session, allow=allow)
+                               session=session, allow=allow, agent=agent)
     if _proc_ok():
         return _holders_proc(real, is_dir, needle, exclude, mapped,
-                             session=session, allow=allow)
+                             session=session, allow=allow, agent=agent)
     raise NotAvailable("file holders",
                        "neither psutil nor /proc to list open files")
 
@@ -1026,6 +1033,59 @@ def _cgroup(pid) -> str:
     return next((line[3:] for line in lines if line.startswith("0::")), "")
 
 
+#: unité systemd d'un exécuteur d'agent, sous `ameesh-agents.slice`
+RUNNER_UNIT_PREFIX = "ameesh-runner-agent@"
+AGENTS_SLICE = "ameesh-agents.slice"
+
+
+def _runner_agent(cgroup: str) -> str:
+    """The agent of a cgroup owned by `ameesh-runner-agent@<agent>.service`.
+
+    The unit is the component directly under `ameesh-agents.slice`; a cgroup
+    elsewhere (a role service, the manager, another slice, or a forged nested
+    unit deeper in a runner's own subtree) has no agent. The cgroup is
+    kernel-owned state; it is not read from an argv or a name."""
+    parts = [part for part in str(cgroup or "").split("/") if part]
+    try:
+        index = parts.index(AGENTS_SLICE)
+    except ValueError:
+        return ""
+    if index + 1 >= len(parts):
+        return ""
+    unit = parts[index + 1]
+    if not unit.startswith(RUNNER_UNIT_PREFIX) or not unit.endswith(".service"):
+        return ""
+    agent = unit[len(RUNNER_UNIT_PREFIX):-len(".service")]
+    if not agent or "@" in agent or "/" in agent:
+        return ""
+    return agent
+
+
+def _verified_runner_agent(pid, executors) -> str:
+    """#10019: the agent of the VERIFIED runner service this process belongs to.
+
+    Returns "" unless the process sits in `ameesh-runner-agent@<agent>.service`
+    AND one of its parents is that unit's MainPID, verified by systemd (same
+    uid, start ticks and control group). A process merely moved into another
+    runner's cgroup, an orphan whose chain no longer reaches a verified
+    MainPID, or a host whose user manager cannot be asked proves nothing and
+    stays a doubt. The parent chain is read from /proc/stat, which a
+    non-dumpable process still exposes."""
+    if executors is None:
+        return ""
+    agent = _runner_agent(_cgroup(pid))
+    if not agent:
+        return ""
+    identities = executors()
+    for ancestor in _parent_chain(pid):
+        identity = identities.get(ancestor)
+        if identity is None:
+            continue
+        if _trusted_executor(ancestor, executors) and _runner_agent(identity[1]) == agent:
+            return agent
+    return ""
+
+
 def _argv0(pid) -> str:
     return _read_text(os.path.join(PROC, str(pid), "cmdline")).split("\0", 1)[0]
 
@@ -1126,7 +1186,8 @@ def _snapshot_detail(detail: str, pid) -> str:
     return "%s [%s]" % (detail, snapshot) if snapshot else detail
 
 
-def _doubt_proc(pid, uid: int, managers, allow=(), executors=None) -> str | None:
+def _doubt_proc(pid, uid: int, managers, allow=(), executors=None,
+                agent="") -> str | None:
     """L63b: why a process whose open files were denied leaves the answer
     unknown, read on /proc; None when it cannot hold anything of the user's:
     gone, a zombie (no files left), running as another user (effective uid:
@@ -1136,7 +1197,14 @@ def _doubt_proc(pid, uid: int, managers, allow=(), executors=None) -> str | None
     process explicitly named by `allow` (L230, `comm` and one of its first two argv entries; an
     unreadable status is a doubt). The detail carries the process's readable
     identity (`_unreadable_snapshot`, #9727) so a later blockage can be
-    identified after the fact."""
+    identified after the fact.
+
+    #10019: `agent` restricts the doubt to that agent. A process that
+    belongs to a VERIFIED runner service of another agent (`_verified_runner_agent`)
+    cannot be working for this agent's worktrees: it is not a doubt here,
+    although an observed holder of it still is (the observation is recorded
+    before the refusal). An unknown chain, another cgroup, or the same agent
+    keeps the doubt."""
     try:
         status = _proc_status(pid)
     except OSError as exc:
@@ -1153,6 +1221,10 @@ def _doubt_proc(pid, uid: int, managers, allow=(), executors=None) -> str | None
                                     or _trusted_child(pid, executors, status)))
             or _allowed_proc(pid, allow)):
         return None
+    if agent:
+        owner = _verified_runner_agent(pid, executors)
+        if owner and owner != agent:
+            return None
     return _snapshot_detail("%s %s" % (pid, " ".join(status.get("Name") or ["?"])), pid)
 
 
@@ -1344,7 +1416,7 @@ def _verdict(pid: int, hit: str, argv: list[str], needle, exclude,
 
 
 def _holders_psutil(ps, real, is_dir, needle, exclude, mapped=False,
-                    session=False, allow=()) -> list[dict]:
+                    session=False, allow=(), agent="") -> list[dict]:
     me = os.getpid()
     try:
         ps.Process(me).open_files()
@@ -1368,7 +1440,7 @@ def _holders_psutil(ps, real, is_dir, needle, exclude, mapped=False,
         executors = _once(executor_processes)
 
         def doubt(pid):
-            return _doubt_proc(pid, uid, managers, allow, executors)
+            return _doubt_proc(pid, uid, managers, allow, executors, agent)
     else:
         def doubt(pid):
             return _doubt_psutil(ps, pid, user, allow)
@@ -1459,7 +1531,7 @@ def _mapped_proc(pid: str, real: str, is_dir: bool) -> str:
 
 
 def _holders_proc(real, is_dir, needle, exclude, mapped=False, session=False,
-                  allow=()) -> list[dict]:
+                  allow=(), agent="") -> list[dict]:
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
     except OSError as exc:
@@ -1514,13 +1586,14 @@ def _holders_proc(real, is_dir, needle, exclude, mapped=False, session=False,
         if row:
             found.append(row)
         elif refused:
-            who = _doubt_proc(pid, uid, managers, allow, executors)
+            who = _doubt_proc(int(pid), uid, managers, allow, executors, agent)
             if who:
                 doubts[pid] = who
     # L63b : même règle que la voie psutil — un détenteur vérifié ne se jette
     # pas parce qu'un tiers du même utilisateur refuse ses fichiers ouverts.
     if not found:
-        _settle(doubts, lambda pid: _doubt_proc(pid, uid, managers, allow, executors))
+        _settle(doubts, lambda pid: _doubt_proc(pid, uid, managers, allow,
+                                                executors, agent))
     return found
 
 
@@ -1547,16 +1620,32 @@ class UserPaths:
         self.paths: dict = {}
         self.mounts: dict = {}
         self.unreadable: list = []
+        #: #10019 : the verified runner agent of each `unreadable` entry, ""
+        #: when unknown, kept ALIGNED with `unreadable` (a report shows both).
+        self.unreadable_agents: list = []
         self.allowed: list = []
         self.docker = ""
         self.available = available
 
-    def doubt(self) -> str:
-        """Why nothing can be judged free of processes, or ''."""
+    def doubt(self, agent: str = "") -> str:
+        """Why nothing can be judged free of processes, or ''.
+
+        `agent` (#10019) restricts the unreadable-process doubt to that
+        agent's verified runner: an unreadable process of another agent's
+        runner does not hold this agent's worktrees. Without `agent` (or
+        when the process's runner is unknown) the doubt is global, as before.
+        An observed path stays in `paths` for every process, so a holder that
+        could be observed still blocks whatever agent owns the path."""
         if not self.available:
             return "process table unreadable on this host"
         if self.unreadable:
-            return "process(es) of the user unreadable: %s" % ", ".join(self.unreadable[:5])
+            rows = self.unreadable
+            if agent and len(self.unreadable_agents) == len(self.unreadable):
+                rows = [detail for owner, detail in zip(self.unreadable_agents,
+                                                        self.unreadable)
+                        if owner in ("", agent)]
+            if rows:
+                return "process(es) of the user unreadable: %s" % ", ".join(rows[:5])
         if self.docker:
             return self.docker
         return ""
@@ -2059,7 +2148,11 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
     for pid, name in candidates:
         if containers is not None and (pid in marked or listed_container(pid)):
             continue
-        out.unreadable.append(_snapshot_detail("%s %s" % (pid, name), pid))
+        detail = _snapshot_detail("%s %s" % (pid, name), pid)
+        out.unreadable.append(detail)
+        # #10019 : l'agent du runner vérifié, pour restreindre le doute aux
+        # worktrees de cet agent ; "" (inconnu) reste un doute global.
+        out.unreadable_agents.append(_verified_runner_agent(pid, executors))
     for row in containers or ():
         who = "%d docker:%s" % (row["pid"], row["name"])
         for source in row["sources"]:
