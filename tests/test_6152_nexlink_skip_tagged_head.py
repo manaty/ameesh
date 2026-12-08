@@ -231,10 +231,10 @@ class PlanTests(unittest.TestCase):
         self.assertIn("coupe vide", out.getvalue())
         self.assertIn("release-11av non posée", out.getvalue())
 
-    def dry_run(self, *, ancestor, as_json):
+    def dry_run(self, *, ancestor, as_json, tags=None):
         """#10051: a fresh cut whose base carries the previous release's tree
-        (11de: develop = release/11de), no pending."""
-        stack, choose = self.patched(tags={})
+        (11de: develop = release/11de), no pending unless saved."""
+        stack, choose = self.patched(tags=tags or {})
         stack.enter_context(mock.patch.object(rc, "same_tree", return_value=True))
         stack.enter_context(mock.patch.object(rc, "is_ancestor", return_value=ancestor))
         out = io.StringIO()
@@ -265,6 +265,26 @@ class PlanTests(unittest.TestCase):
         text = self.dry_run(ancestor=False, as_json=False)
         self.assertNotIn("créneau sauté", text)
         self.assertIn("develop sans delta", text)
+
+    def test_dry_run_never_skips_a_pending_the_tick_resumes(self):
+        # B of ameesh-cx2: develop back on the previous release's tree while
+        # a non-empty cut is still pending (active), or an empty one carrying
+        # its own tag (reconciled): `execute` resumes it, no fresh cut.
+        for pending, tags in (({}, {}), ({"empty": True}, {"11av": "e" * 40})):
+            with self.subTest(pending=pending):
+                self.save_pending(**pending)
+                payload = json.loads(self.dry_run(ancestor=True, as_json=True, tags=tags))
+                self.assertEqual(payload["result"], "planned")
+                self.assertIsNone(payload["skipped"])
+                self.assertFalse(payload["skipped_empty"])
+
+    def test_dry_run_skips_the_fresh_cut_after_settling_an_older_pending(self):
+        self.save_pending(cutoff_at=500)
+        with mock.patch.object(nx, "pending_already_cut", return_value=("11au", False)):
+            payload = json.loads(self.dry_run(ancestor=True, as_json=True))
+        self.assertEqual(payload["result"], "skipped")
+        self.assertTrue(payload["skipped_empty"])
+        self.assertIn("soldé", payload["notes"])
 
 
 class ExecuteTests(unittest.TestCase):
