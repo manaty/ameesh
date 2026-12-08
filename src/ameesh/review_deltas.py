@@ -20,11 +20,12 @@ famille du gel est porté par les seuls commits de repli, dans leur delta.
 courant qui porte sa propre famille (avis cx2).
 
 #10062 : un delta qui mêle plusieurs familles d'auteurs ne peut pas recevoir
-deux avis de deux familles distinctes quand une seule famille reste éligible.
-Son besoin est borné par ses familles éligibles, sans jamais descendre sous un
-avis (`needed_verdicts`) ; un delta à une seule famille d'auteur garde le
-besoin de la politique. La même fonction nourrit la porte de fusion, le train,
-la désignation et le gel, qui ne divergent plus sur ce cas (#6625).
+deux avis de deux familles distinctes quand la politique n'en laisse qu'une
+éligible. Son besoin est borné par les familles **déclarées par la politique**
+moins celles de ses auteurs, sans jamais descendre sous un avis
+(`needed_verdicts`) ; un delta à une seule famille d'auteur garde le besoin de
+la politique. La même fonction nourrit la porte de fusion, le train, la
+désignation et le gel, qui ne divergent plus sur ce cas (#6625).
 
 Aucun nombre n'est en dur : `required` est le compte lu dans la politique
 compilée, les familles sont celles qu'elle déclare.
@@ -91,34 +92,38 @@ def eligible_families(delta, reviewer_families: Iterable, *, distinct: bool = DI
     return families
 
 
-def needed_verdicts(delta: Iterable, eligible: Iterable, required: int) -> int:
-    """#10062 : le besoin d'avis d'un delta, borné par les familles éligibles.
+def needed_verdicts(delta: Iterable, policy_families: Iterable, required: int,
+                    *, distinct: bool = DISTINCT) -> int:
+    """#10062 : le besoin d'avis d'un delta, borné par les familles de la politique.
 
-    Un delta qui mêle **plusieurs familles d'auteurs** — un commit écrit par
-    une famille et committé par une autre, ou un delta contigu qui porte deux
-    auteurs — ne peut pas recevoir deux avis de deux familles distinctes quand
-    une seule famille reste éligible. Le besoin y est donc le plus petit entre
-    `required` et le nombre de familles éligibles, sans jamais descendre sous
-    un avis : une famille éligible couvre ce delta, aucune famille éligible
-    reste un manque explicite. C'est le calcul partagé par la porte de fusion,
-    le train, la désignation et le gel (`uncovered`/`covered`), pour qu'ils ne
-    divergent plus sur le même delta (#6625).
+    Un delta qui mêle **plusieurs familles d'auteurs** ne peut pas recevoir
+    deux avis de deux familles distinctes quand la politique n'en laisse
+    qu'une éligible. Son besoin est le plus petit entre `required` et le
+    nombre de familles **déclarées par la politique** moins celles des auteurs
+    du delta, sans jamais descendre sous un avis. Ce n'est pas le nombre
+    d'avis déjà rendus qui borne le besoin : une famille déclarée et éligible
+    mais pas encore entendue reste due.
 
-    Un delta à **une seule** famille d'auteur garde le besoin de la politique :
-    lui retirer un avis cacherait une famille en pause, absente ou non
-    pourvue, alors que la couverture est possible en désignant les autres
-    familles. La lecture prudente laisse donc la porte fermée et dit pourquoi.
+    Sans `policy_families` (lecture incomplète) ou sans familles distinctes
+    (`distinct=False`, deux avis d'une même famille sont permis), aucune
+    réduction n'est faite : la porte garde le besoin de la politique et refuse
+    par défaut. Un delta à **une seule** famille d'auteur garde aussi ce
+    besoin : lui retirer un avis cacherait une famille en pause, absente ou
+    non pourvue, alors que la couverture est possible en désignant les autres.
     """
     required = max(int(required or 0), 0)
     if required == 0:
         return 0
-    if len(set(delta or ())) <= 1:
+    declared = _families(policy_families)
+    if not distinct or not declared or len(set(delta or ())) <= 1:
         return required
-    return min(required, max(len(list(eligible or ())), 1))
+    eligible = declared - _families(delta)
+    return min(required, max(len(eligible), 1))
 
 
 def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
-              *, distinct: bool = DISTINCT) -> list[dict]:
+              *, distinct: bool = DISTINCT,
+              policy_families: Iterable | None = None) -> list[dict]:
     """Les deltas que les avis retenus ne couvrent pas encore.
 
     Chaque entrée est `{index, families, eligible, missing}` : `index` est le
@@ -129,8 +134,10 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
     avis qui compte sur les autres deltas.
 
     #10062 : le besoin d'un delta à plusieurs familles d'auteurs est borné par
-    ses familles éligibles (`needed_verdicts`) ; les deux avis ne peuvent pas
-    être exigés quand un seul relecteur indépendant existe.
+    les familles déclarées de la politique moins celles de ses auteurs
+    (`needed_verdicts`) ; les deux avis ne peuvent pas être exigés quand la
+    politique n'en laisse qu'une éligible. Sans `policy_families`, le besoin
+    de la politique s'applique.
     """
     required = max(int(required or 0), 0)
     if required == 0:
@@ -138,7 +145,8 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
     out = []
     for index, delta in enumerate(deltas or ()):
         got = eligible_families(delta, reviewer_families, distinct=distinct)
-        need = needed_verdicts(delta, got, required)
+        need = needed_verdicts(delta, policy_families, required,
+                               distinct=distinct)
         if len(got) < need:
             out.append({"index": index, "families": sorted(delta),
                         "eligible": got, "missing": need - len(got)})
@@ -146,19 +154,25 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
 
 
 def covered(deltas: Iterable, reviewer_families: Iterable, required: int,
-            *, distinct: bool = DISTINCT) -> bool:
+            *, distinct: bool = DISTINCT,
+            policy_families: Iterable | None = None) -> bool:
     """Tous les deltas ont-ils leurs `required` avis de familles recevables ?"""
-    return not uncovered(deltas, reviewer_families, required, distinct=distinct)
+    return not uncovered(deltas, reviewer_families, required, distinct=distinct,
+                         policy_families=policy_families)
 
 
 def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
-                  already: Iterable = (), distinct: bool = DISTINCT):
+                  already: Iterable = (), distinct: bool = DISTINCT,
+                  policy_families: Iterable | None = None):
     """Le plus petit ensemble de familles à ajouter pour couvrir tous les deltas.
 
     `already` sont les familles des sièges déjà pourvus (manuels ou d'un gel
     antérieur), `available` les familles des candidats disponibles. Rend la
     liste des familles à ajouter, ou `None` quand aucun sous-ensemble de
     `available` ne couvre la tête : le gel ne peut pas être relu et le dit.
+
+    `policy_families` est l'univers déclaré par la politique : il borne le
+    besoin d'un delta mixte (#10062). Absent, aucune réduction n'est faite.
 
     Le balayage est borné : les familles d'une politique compilée sont peu
     nombreuses (trois dans le canon ameesh) et `required` vaut 1 ou 2. L'ordre
@@ -179,13 +193,15 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
         pool.append(family)
     # Un delta vide (un humain, une adaptation de tests seule) n'exclut aucune
     # famille : les sièges déjà pourvus peuvent suffire.
-    if covered(deltas, seats, required, distinct=distinct):
+    if covered(deltas, seats, required, distinct=distinct,
+               policy_families=policy_families):
         return []
     if distinct:
         target: tuple = ()
         for size in range(1, len(pool) + 1):
             for combo in combinations(pool, size):
-                if covered(deltas, seats + list(combo), required, distinct=distinct):
+                if covered(deltas, seats + list(combo), required, distinct=distinct,
+                           policy_families=policy_families):
                     target = combo
                     break
             if target:
@@ -196,6 +212,7 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
     # chaque siège ajouté est une famille, et une famille peut être répétée.
     for size in range(1, len(pool) + 1):
         for combo in combinations(pool + pool, size):
-            if covered(deltas, seats + list(combo), required, distinct=False):
+            if covered(deltas, seats + list(combo), required, distinct=False,
+                       policy_families=policy_families):
                 return list(combo)
     return None

@@ -1901,7 +1901,8 @@ def _manual_covers(inputs: Inputs) -> bool:
         # #7745 : la couverture se juge par delta, comme la porte du gel.
         from . import review_deltas
         return review_deltas.covered(
-            deltas, [seat["family"] for seat in inputs.manual_seats], required)
+            deltas, [seat["family"] for seat in inputs.manual_seats], required,
+            policy_families=inputs.policy.families)
     return len(inputs.manual_seats) >= required
 
 

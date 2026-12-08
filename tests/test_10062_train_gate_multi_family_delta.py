@@ -6,8 +6,10 @@ codex1 (deux familles d'auteurs) ; seule la famille deepseek reste éligible.
 La porte et le train exigeaient deux avis indépendants pour ce delta, alors
 qu'une seule famille peut le relire : le train refusait un lot que la porte
 avait validé. Le besoin d'un delta qui mêle plusieurs familles d'auteurs est
-maintenant borné par ses familles éligibles (`review_deltas.needed_verdicts`),
-calcul partagé par la porte, le train, la désignation et le gel.
+maintenant borné par les familles **déclarées par la politique** moins celles
+de ses auteurs (`review_deltas.needed_verdicts`), calcul partagé par la porte,
+le train, la désignation et le gel. Une famille déclarée mais pas encore
+entendue reste due ; `distinct=False` ne réduit jamais le besoin.
 
 Témoin : une tête d'un seul commit écrit par claude et committé par codex,
 relue par deepseek. La porte passe, le train qualifie la même tête. Sans aucun
@@ -93,6 +95,32 @@ class MultiFamilyDeltaTest(HistoryFixture, PgTestCase):
         self.assertEqual(rows[self.head]["families"], ["claude", "codex"])
         self.assertEqual(rows[self.head]["eligible"], ["deepseek"])
         self.assertTrue(rows[self.head]["covered"])
+
+    def test_a_second_declared_eligible_family_is_still_due(self):
+        # Quatre familles déclarées : pour le delta claude+codex, deepseek et
+        # gemini sont éligibles ; un seul avis deepseek ne couvre pas.
+        four = ("claude", "codex", "deepseek", "gemini")
+        self.verdict(self.head, "ds-r", "deepseek")
+        out = merge_queue.review_gate(
+            self.db, self.marks(), self.head, repo=self.repo,
+            klass=self.klass, item=work.get(self.db, self.lot),
+            families=four)
+        self.assertFalse(out["ok"], out)
+        rows = {row["sha"]: row for row in out["deltas"]}
+        self.assertEqual(rows[self.head]["eligible"], ["deepseek"])
+        self.assertEqual(rows[self.head]["missing"], 1)
+
+    def test_no_reduction_when_families_need_not_be_distinct(self):
+        # distinct=False : deux avis deepseek sont permis par la politique ;
+        # un seul ne suffit donc pas, même sur un delta mixte.
+        self.verdict(self.head, "ds-r", "deepseek")
+        out = merge_queue.review_gate(
+            self.db, self.marks(), self.head, repo=self.repo,
+            klass=self.klass, item=work.get(self.db, self.lot),
+            families=FAMILIES, distinct_families=False)
+        self.assertFalse(out["ok"], out)
+        rows = {row["sha"]: row for row in out["deltas"]}
+        self.assertEqual(rows[self.head]["missing"], 1)
 
     def test_no_eligible_family_is_an_explicit_refusal_everywhere(self):
         # Les seuls avis disponibles viennent des deux familles d'auteur :

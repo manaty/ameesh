@@ -123,6 +123,19 @@ class SelectByDeltaTest(unittest.TestCase):
                          ["claude-r"])
         self.assertEqual(out["forbidden"], ["codex", "deepseek"])
 
+    def test_two_declared_eligible_families_take_two_seats(self):
+        # #10062 : quatre familles déclarées ; le delta claude+codex laisse
+        # deepseek et gemini éligibles, donc deux sièges, pas un.
+        four = ("claude", "codex", "deepseek", "gemini")
+        out = rd.select(
+            required=2, authors=(CODEX,), families=four,
+            candidates=[rd.Candidate("deepseek-r", "deepseek", True, 0),
+                        rd.Candidate("gemini-r", "gemini", True, 0)],
+            deltas=[{"claude", "codex"}])
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
+        self.assertEqual({seat["family"] for seat in out["reviewers"]},
+                         {"deepseek", "gemini"})
+
     def test_an_unknown_author_family_still_waits(self):
         out = self.select(("claude-r", "codex-r", "deepseek-r"),
                           authors=[CODEX, {"name": "ghost", "family": ""}],

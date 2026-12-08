@@ -76,9 +76,12 @@ class CoverageTest(unittest.TestCase):
         deltas = [{"claude", "codex"}, {"claude", "deepseek"}]
         self.assertEqual(rdl.eligible_families(deltas[0], FAMILIES), ["deepseek"])
         self.assertEqual(rdl.eligible_families(deltas[1], FAMILIES), ["codex"])
-        self.assertFalse(rdl.covered(deltas, {"claude"}, 2))
-        self.assertTrue(rdl.covered(deltas, {"codex", "deepseek"}, 2))
-        missing = rdl.uncovered(deltas, {"claude"}, 2)
+        self.assertFalse(rdl.covered(deltas, {"claude"}, 2,
+                                     policy_families=FAMILIES))
+        self.assertTrue(rdl.covered(deltas, {"codex", "deepseek"}, 2,
+                                    policy_families=FAMILIES))
+        missing = rdl.uncovered(deltas, {"claude"}, 2,
+                                policy_families=FAMILIES)
         self.assertEqual([row["index"] for row in missing], [0, 1])
         self.assertEqual([row["missing"] for row in missing], [1, 1])
 
@@ -88,10 +91,14 @@ class CoverageTest(unittest.TestCase):
         delta = [{"claude", "codex"}]
         self.assertEqual(rdl.eligible_families({"claude", "codex"}, FAMILIES),
                          ["deepseek"])
-        self.assertFalse(rdl.covered(delta, {"claude"}, 2))
-        self.assertFalse(rdl.covered(delta, {"codex"}, 2))
-        self.assertTrue(rdl.covered(delta, {"deepseek"}, 2))
-        self.assertTrue(rdl.covered(delta, {"codex", "deepseek"}, 1))
+        self.assertFalse(rdl.covered(delta, {"claude"}, 2,
+                                     policy_families=FAMILIES))
+        self.assertFalse(rdl.covered(delta, {"codex"}, 2,
+                                     policy_families=FAMILIES))
+        self.assertTrue(rdl.covered(delta, {"deepseek"}, 2,
+                                    policy_families=FAMILIES))
+        self.assertTrue(rdl.covered(delta, {"codex", "deepseek"}, 1,
+                                    policy_families=FAMILIES))
 
     def test_distinct_families_off_lets_one_family_cover_both_reviews(self):
         deltas = [{"claude"}, {"codex"}]
@@ -107,17 +114,20 @@ class MultiFamilyDeltaTest(unittest.TestCase):
     """#10062 : un delta à plusieurs familles d'auteurs borne son besoin.
 
     Le cas #6625 : un delta écrit par claude et codex ne laisse que deepseek
-    éligible. Deux avis de deux autres familles y sont impossibles ; le besoin
-    est ramené à un avis, calcul partagé par la porte et le train. Aucune
-    famille éligible reste un manque explicite, jamais une dispense.
+    éligible dans la politique. Deux avis de deux autres familles y sont
+    impossibles ; le besoin est ramené à un avis, calcul partagé par la porte
+    et le train. Une famille déclarée et éligible mais pas encore entendue
+    reste due, et `distinct=False` ne réduit jamais le besoin.
     """
 
     def test_two_author_families_with_one_eligible_family_are_covered(self):
         delta = [{"claude", "codex"}]
         self.assertEqual(
-            rdl.needed_verdicts({"claude", "codex"}, ["deepseek"], 2), 1)
-        self.assertTrue(rdl.covered(delta, {"deepseek"}, 2))
-        self.assertEqual(rdl.uncovered(delta, {"deepseek"}, 2), [])
+            rdl.needed_verdicts({"claude", "codex"}, FAMILIES, 2), 1)
+        self.assertTrue(rdl.covered(delta, {"deepseek"}, 2,
+                                    policy_families=FAMILIES))
+        self.assertEqual(rdl.uncovered(delta, {"deepseek"}, 2,
+                                       policy_families=FAMILIES), [])
         # Les deux familles d'auteur restent bien exclues du delta.
         self.assertEqual(
             rdl.eligible_families({"claude", "codex"}, FAMILIES),
@@ -125,16 +135,53 @@ class MultiFamilyDeltaTest(unittest.TestCase):
 
     def test_no_eligible_family_is_an_explicit_shortage(self):
         delta = [{"claude", "codex"}]
-        self.assertFalse(rdl.covered(delta, {"claude", "codex"}, 2))
-        missing = rdl.uncovered(delta, {"claude", "codex"}, 2)
+        self.assertFalse(rdl.covered(delta, {"claude", "codex"}, 2,
+                                     policy_families=FAMILIES))
+        missing = rdl.uncovered(delta, {"claude", "codex"}, 2,
+                                policy_families=FAMILIES)
         self.assertEqual(missing[0]["eligible"], [])
         self.assertEqual(missing[0]["missing"], 1)
 
     def test_a_single_author_family_keeps_the_policy_requirement(self):
         # Une famille en pause ou absente ne fait pas tomber le besoin : le
         # delta à une seule famille d'auteur garde les deux avis.
-        self.assertEqual(rdl.needed_verdicts({"claude"}, ["codex"], 2), 2)
-        self.assertFalse(rdl.covered([{"claude"}], {"claude", "codex"}, 2))
+        self.assertEqual(rdl.needed_verdicts({"claude"}, FAMILIES, 2), 2)
+        self.assertFalse(rdl.covered([{"claude"}], {"claude", "codex"}, 2,
+                                     policy_families=FAMILIES))
+
+    def test_a_declared_family_not_yet_heard_is_still_due(self):
+        # Quatre familles déclarées : pour le delta claude+codex, deepseek et
+        # gemini sont éligibles ; un seul avis deepseek ne couvre pas.
+        four = ("claude", "codex", "deepseek", "gemini")
+        delta = [{"claude", "codex"}]
+        self.assertEqual(rdl.needed_verdicts(delta[0], four, 2), 2)
+        self.assertFalse(rdl.covered(delta, {"deepseek"}, 2,
+                                     policy_families=four))
+        missing = rdl.uncovered(delta, {"deepseek"}, 2, policy_families=four)
+        self.assertEqual(missing[0]["missing"], 1)
+        self.assertTrue(rdl.covered(delta, {"deepseek", "gemini"}, 2,
+                                    policy_families=four))
+        self.assertEqual(rdl.minimal_seats(delta, ["deepseek", "gemini"], 2,
+                                           policy_families=four),
+                         ["deepseek", "gemini"])
+
+    def test_no_reduction_without_distinct_families(self):
+        # distinct=False : deux avis de la même famille sont permis, donc le
+        # besoin de la politique reste 2 même avec une seule famille éligible.
+        delta = [{"claude", "codex"}]
+        self.assertEqual(
+            rdl.needed_verdicts(delta[0], FAMILIES, 2, distinct=False), 2)
+        self.assertFalse(rdl.covered(delta, {"deepseek"}, 2,
+                                     policy_families=FAMILIES,
+                                     distinct=False))
+        self.assertTrue(rdl.covered(delta, ["deepseek", "deepseek"], 2,
+                                    policy_families=FAMILIES, distinct=False))
+
+    def test_no_reduction_without_the_policy_universe(self):
+        # Lecture incomplète : la porte refuse par défaut, sans borner.
+        delta = [{"claude", "codex"}]
+        self.assertEqual(rdl.needed_verdicts(delta[0], None, 2), 2)
+        self.assertFalse(rdl.covered(delta, {"deepseek"}, 2))
 
 
 class MinimalSeatsTest(unittest.TestCase):
@@ -164,7 +211,8 @@ class MinimalSeatsTest(unittest.TestCase):
         # #10062 : la famille globale (claude) ne peut relire aucun delta ;
         # codex et deepseek suffisent, un avis par delta.
         deltas = [{"claude", "codex"}, {"claude", "deepseek"}]
-        seats = rdl.minimal_seats(deltas, FAMILIES, 2)
+        seats = rdl.minimal_seats(deltas, FAMILIES, 2,
+                                  policy_families=FAMILIES)
         self.assertEqual(seats, ["codex", "deepseek"])
         self.assertNotIn("claude", seats)
 
