@@ -368,6 +368,8 @@ class NotifyGateTest(unittest.TestCase):
         notifier.dry_run = True
         notifier.log = lambda _text: None
         notifier._github_watcher = None
+        #: #9994 : les passes mécaniques consultent le guetteur de hold.
+        notifier.hold_watch = None
         with mock.patch("ameesh.github_watch.Watcher") as watcher:
             watcher.return_value.tick = mock.Mock(return_value=[])
             notifier._github_inputs(object(), 1000.0)

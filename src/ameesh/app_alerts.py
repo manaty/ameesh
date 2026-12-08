@@ -39,6 +39,14 @@ flowing.
 refuses before any write without one. The row keeps what the raise read in the canon (the route's
 channels, the human's avatar), so a deliverer without a filesystem canon still
 delivers. The text keeps its line breaks.
+
+#10024 (manaty/ameesh#7278): `ameesh notify list` offers a bounded page per
+application and alert type, with a stable opaque continuation — a keyset on
+`(raised_at, app, type, key)`, so a row resolved between two pages neither
+hides nor duplicates its neighbours. The historical output stays the default:
+without `--limit` or `--cursor`, `--json` is still the bare array of at most
+500 rows; with either flag it is `{alerts, complete, next_cursor, limit}`.
+Listing delivers and resolves nothing.
 """
 from __future__ import annotations
 
@@ -429,11 +437,24 @@ def resolve_alert(db, *, app: str, type: str, key: str,
     return row
 
 
-_COLUMNS = ("select app, type, key, recipient, route, urgent, episode, text, raised_by,"
+#: `ameesh notify list` (lot #10024): the historical default stays 500 rows;
+#: a caller that pages asks for 1 to 1000 rows at a time
+PAGE_DEFAULT = 500
+PAGE_MAX = 1000
+#: an opaque continuation is bounded before it reaches the database
+CURSOR_MAX = 2048
+_CURSOR_PREFIX = "v1."
+
+_COLUMNS = ("app, type, key, recipient, route, urgent, episode, text, raised_by,"
             " route_channels, avatar, snapshot_episode, revision,"
             " extract(epoch from raised_at)::float8 as raised_ts,"
-            " extract(epoch from resolved_at)::float8 as resolved_ts, resolved_by"
-            " from app_alerts")
+            " extract(epoch from resolved_at)::float8 as resolved_ts, resolved_by")
+_SELECT = "select " + _COLUMNS + " from app_alerts"
+#: `raised_us` is the exact keyset position of a row (microseconds since the
+#: epoch): an integer, so the boundary needs no float round-trip
+_POSITION_SELECT = ("select " + _COLUMNS +
+                    ", (extract(epoch from raised_at) * 1000000)::bigint as raised_us"
+                    " from app_alerts")
 
 
 def _row(row) -> dict:
@@ -451,27 +472,119 @@ def _row(row) -> dict:
 
 
 def get(db, app: str, kind: str, key: str) -> dict | None:
-    rows = db.query(_COLUMNS + " where app = %s and type = %s and key = %s",
+    rows = db.query(_SELECT + " where app = %s and type = %s and key = %s",
                     (app, kind, key))
     return _row(rows[0]) if rows else None
 
 
-def listing(db, *, app: str | None = None, open_only: bool = True,
-            limit: int | None = 500) -> list:
-    """The rows, oldest first; `limit=None` reads them all (the notifier's
-    collection: a capped page would hide the newest alerts, #8344 B2)."""
+def _read(db, select, *, app: str | None = None, kind: str | None = None,
+          open_only: bool = True, after=None, limit: int | None = 500) -> list:
     where, params = [], []
     if open_only:
         where.append("resolved_at is null")
     if app:
         where.append("app = %s")
         params.append(app)
-    sql = _COLUMNS + (" where " + " and ".join(where) if where else "")
+    if kind:
+        where.append("type = %s")
+        params.append(kind)
+    if after is not None:
+        # #10024: keyset on the full ordering tuple; a row resolved between
+        # two pages simply leaves the set, without opening a hole
+        position, after_app, after_kind, after_key = after
+        where.append("(raised_at, app, type, key) >"
+                     " (timestamptz 'epoch' + (%s::bigint * interval '1 microsecond'),"
+                     " %s, %s, %s)")
+        params.extend((int(position), after_app, after_kind, after_key))
+    sql = select + (" where " + " and ".join(where) if where else "")
     sql += " order by raised_at, app, type, key"
     if limit is not None:
         sql += " limit %s"
         params.append(int(limit))
     return [_row(row) for row in db.query(sql, tuple(params))]
+
+
+def listing(db, *, app: str | None = None, kind: str | None = None,
+            open_only: bool = True, limit: int | None = 500) -> list:
+    """The rows, oldest first; `limit=None` reads them all (the notifier's
+    collection: a capped page would hide the newest alerts, #8344 B2).
+
+    `kind` filters one alert type (the CLI's `--type`, #10024); `page` adds
+    the bounded continuation."""
+    return _read(db, _SELECT, app=app, kind=kind, open_only=open_only,
+                 limit=limit)
+
+
+def _encode_cursor(row: dict) -> str:
+    import base64
+    import json
+    payload = [int(row["raised_us"]), str(row["app"]), str(row["type"]),
+               str(row["key"])]
+    raw = json.dumps(payload, ensure_ascii=False,
+                     separators=(",", ":")).encode("utf-8")
+    return _CURSOR_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor) -> tuple:
+    """`(raised_us, app, type, key)` of an opaque continuation token.
+
+    Raises `ValueError` (the CLI answers code 2) for anything else: a cursor
+    is only ever the bounded token `page` returned, never a caller's SQL
+    fragment. The position is exact microseconds, so the keyset neither skips
+    nor repeats a row on the boundary."""
+    import base64
+    import binascii
+    import json
+    invalid = ValueError("--cursor: a continuation token from "
+                         "`ameesh notify list --json` expected")
+    text = "" if cursor is None else str(cursor)
+    if not text.startswith(_CURSOR_PREFIX) or len(text) > CURSOR_MAX:
+        raise invalid
+    token = text[len(_CURSOR_PREFIX):]
+    try:
+        raw = base64.b64decode(token + "=" * (-len(token) % 4),
+                               altchars=b"-_", validate=True)
+        payload = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, UnicodeError, ValueError):
+        raise invalid from None
+    if not isinstance(payload, list) or len(payload) != 4:
+        raise invalid
+    position, app, kind, key = payload
+    if isinstance(position, bool) or not isinstance(position, int) \
+            or not 0 <= position < 2 ** 62:
+        raise invalid
+    if any(not isinstance(value, str) or not value or len(value) > KEY_MAX
+           or not value.isprintable() for value in (app, kind, key)):
+        raise invalid
+    return position, app, kind, key
+
+
+def page(db, *, app: str | None = None, kind: str | None = None,
+         open_only: bool = True, limit: int = PAGE_DEFAULT,
+         cursor=None) -> dict:
+    """One bounded page of the application alerts, oldest first (#10024).
+
+    `complete` says no alert follows this page; otherwise `next_cursor` is
+    the opaque continuation to pass back as `cursor`. The continuation is a
+    keyset on `(raised_at, app, type, key)`: an alert resolved between two
+    pages disappears without hiding or duplicating the following ones, and a
+    new episode raised after the boundary shows up in a later page. Read
+    only: nothing is delivered, resolved nor written."""
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or limit < 1 or limit > PAGE_MAX:
+        raise ValueError("--limit: between 1 and %d" % PAGE_MAX)
+    after = None if cursor is None else decode_cursor(cursor)
+    rows = _read(db, _POSITION_SELECT, app=app, kind=kind, open_only=open_only,
+                 after=after, limit=limit + 1)
+    complete = len(rows) <= limit
+    rows = rows[:limit]
+    next_cursor = None
+    if not complete and rows:
+        next_cursor = _encode_cursor(rows[-1])
+    for row in rows:
+        row.pop("raised_us", None)
+    return {"alerts": rows, "complete": complete, "next_cursor": next_cursor,
+            "limit": limit}
 
 
 def alerts(db) -> list:
@@ -549,7 +662,16 @@ def build_parser():
     common(p)
     p = sub.add_parser("list", help="the application alerts")
     p.add_argument("--app", default=None)
+    p.add_argument("--type", dest="kind", default=None,
+                   help="only this alert type (`alerts.types` of the card)")
     p.add_argument("--all", action="store_true", help="resolved ones too")
+    p.add_argument("--limit", type=int, default=None, metavar="N",
+                   help="bounded page, 1 to %d (default %d); with --json it "
+                        "returns {alerts, complete, next_cursor, limit}"
+                        % (PAGE_MAX, PAGE_DEFAULT))
+    p.add_argument("--cursor", default=None, metavar="TOKEN",
+                   help="opaque continuation from a previous page's "
+                        "next_cursor")
     p.add_argument("--json", action="store_true")
     return parser
 
@@ -587,14 +709,39 @@ def main(argv: list) -> int:
         return 1
     try:
         if args.command == "list":
-            rows = listing(db, app=args.app, open_only=not args.all)
+            if args.limit is None and args.cursor is None:
+                # défaut historique : la liste nue, 500 lignes au plus
+                rows = listing(db, app=args.app, kind=args.kind,
+                               open_only=not args.all)
+                if args.json:
+                    print(json.dumps(rows, ensure_ascii=False))
+                else:
+                    for row in rows:
+                        print(_line(row))
+                    if not rows:
+                        print("no application alert")
+                return 0
+            try:
+                result = page(db, app=args.app, kind=args.kind,
+                              open_only=not args.all,
+                              limit=PAGE_DEFAULT if args.limit is None else args.limit,
+                              cursor=args.cursor)
+            except ValueError as exc:
+                print("ameesh notify list: %s" % exc, file=sys.stderr)
+                return 2
             if args.json:
-                print(json.dumps(rows, ensure_ascii=False))
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+            for row in result["alerts"]:
+                print(_line(row))
+            if not result["alerts"]:
+                print("no application alert")
+            elif result["complete"]:
+                print("complete: %d application alert(s)" % len(result["alerts"]))
             else:
-                for row in rows:
-                    print(_line(row))
-                if not rows:
-                    print("no application alert")
+                print("truncated: %d application alert(s) on this page;"
+                      " continue with --cursor %s"
+                      % (len(result["alerts"]), result["next_cursor"]))
             return 0
         if args.command == "raise":
             text = sys.stdin.read() if args.text == "-" else args.text

@@ -77,7 +77,7 @@ import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from . import config, db as db_mod, election, host_idle, host_lifecycle, host_release, storage
+from . import ci_transition_cycle, config, db as db_mod, election, host_idle, host_lifecycle, host_release, storage
 from .storage.postgres.vm_adapter import IDLE_IN_TRANSACTION_S, Queue
 
 
@@ -1904,6 +1904,9 @@ def failure_cause(error):
     if isinstance(error, Refused):
         # Fixed literals, except #7799's bounded list of placed agent names
         # added by `release_blocker` (registry names, no secret).
+        return str(error)
+    if isinstance(error, ci_transition_cycle.Refused):
+        # #10023: the cycle raises fixed literals only (guarded by test).
         return str(error)
     cause = type(error).__name__
     if isinstance(error, KeyError) and len(error.args) == 1:

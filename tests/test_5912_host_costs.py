@@ -212,7 +212,9 @@ class JournalTest(unittest.TestCase):
 
     def test_notifier_pass_writes_events_and_survives_a_failure(self):
         logs = []
-        fake = NS(dry_run=False, _delivery_open=lambda: True, state={},
+        #: #9994 : la tenue du journal passe par la garde d'effets.
+        fake = NS(dry_run=False, _delivery_open=lambda: True,
+                  _effects_open=lambda: True, state={},
                   ncfg=NS(types=['dead_runner']), log=logs.append)
         with mock.patch('ameesh.events.record') as record:
             notify.Notifier._journal_capacity(fake, object(), [idle_alert('vm')], 10.0)

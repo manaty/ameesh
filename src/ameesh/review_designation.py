@@ -896,7 +896,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     Un siège manuel ou automatique de la famille d'un auteur d'un **autre**
     delta reste valable : il couvre les deltas que sa famille n'a pas écrits.
     Seule une famille qui a écrit **tous** les deltas (ou une famille globale,
-    #7324) ne couvre rien. Les noms restent exclus partout : un auteur
+    #2924) ne couvre rien. Les noms restent exclus partout : un auteur
     ou un correcteur de la tête ne relit aucun de ses commits (#2888).
     """
     from . import review_deltas
@@ -1140,9 +1140,10 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       élément porte les familles d'auteur d'un commit contigu (`review_deltas.
       delta_families`). Une famille n'est alors exclue que du delta qu'elle a
       écrit ; `required + 1` familles peuvent couvrir une tête à deux familles
-      d'auteurs. `global_families` (commit réattribué #7324 sans reçu exact,
-      auteur reporté dont le contenu subsiste #2924) reste exclue de tous les
-      deltas ; #9758 : la famille historique de la référence ne s'attache pas
+      d'auteurs. `global_families` (auteur reporté dont le contenu subsiste
+      #2924) reste exclue de tous les deltas ; #10006 : le doute #7324 sur la
+      famille du gel est porté par les commits de repli, donc par leur delta.
+      #9758 : la famille historique de la référence ne s'attache pas
       au commit courant qui porte sa propre famille (avis cx2). Sans `deltas`
       (provenance illisible), la règle historique s'applique : la famille de
       tout auteur de la tête est exclue.

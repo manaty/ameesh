@@ -9,8 +9,9 @@ Témoins du lot, sur une vraie plage gelée et une vraie lecture de provenance :
 (2) si un delta n'a qu'un avis d'une autre famille, la porte refuse et nomme
     le commit fautif — un avis d'une famille d'auteur d'un **autre** delta est
     retenu, jamais écarté en bloc ;
-(3) un commit réattribué (#7324) garde la famille prouvée du gel comme famille
-    globale : elle ne couvre **aucun** delta, même avec trois familles.
+(3) un commit réattribué (#7324) porte la famille prouvée du gel sur son delta
+    de repli (#10006) : elle ne couvre **aucun** de ses avis, même avec trois
+    familles.
 """
 from __future__ import annotations
 
@@ -148,7 +149,7 @@ class TwoAuthorFamiliesTest(_Fixture):
 
 
 class ReassignedCommitTest(_Fixture):
-    """Témoin (3) : #7324, la famille du gel reste globale, donc interdite partout."""
+    """Témoin (3) : #7324, la famille du gel ferme le delta de repli (#10006)."""
 
     def setUp(self):
         super().setUp()

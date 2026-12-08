@@ -157,6 +157,8 @@ class LiveInputsTest(unittest.TestCase):
         notifier.cfg = SimpleNamespace(github={}, project_planning={})
         notifier.dry_run = False
         notifier.log = Mock()
+        #: #9994 : la passe des issues consulte le guetteur de hold.
+        notifier.hold_watch = None
         with patch.object(replan, "tick") as tick:
             notifier._github_issues(Mock(), 1800000000)
         tick.assert_called_once()

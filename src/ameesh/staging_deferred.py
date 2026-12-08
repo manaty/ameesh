@@ -16,6 +16,12 @@ attestation names each reported host except the workstation, its reason and
 the last tag that proved it, and mails the pilot and the avatar once per
 release. The gesture is declared after each cutoff instead of being forgotten.
 
+#10017: when the same commit's « Staging actif » courier was already emitted
+to a recipient, it carried those reported hosts and the server's catch-up
+gesture; this guard does not mail that recipient a second time (the 12-50 s
+duplicate the auditor measured). The dedicated alert stays the fallback when
+no such courier was emitted.
+
 A workstation report is normal and is never alerted. No readable attestation,
 no tag, an unreadable state: nothing is concluded, no mail is sent.
 
@@ -617,9 +623,40 @@ def _text(project, tag, data, deferred, proofs, declarations=None, rights=None) 
     return "\n".join(lines)
 
 
+def _actif_covered(db, sha, target, hosts) -> bool:
+    """#10017 : le courrier « Staging actif » de ce commit a-t-il deja ete
+    remis a ce destinataire en y nommant ces hotes reportes ?
+
+    Ce courrier porte les hotes reportes et, pour le serveur sans acces root,
+    son geste de rattrapage. En renvoyer un second 12 a 50 s apres est le
+    doublon releve par l'auditeur. La couverture se lit sur la charge exacte
+    du courrier : un courrier du meme commit qui ne nommait pas encore cet
+    hote ne couvre rien. Une lecture impossible ne prouve pas la couverture :
+    on garde alors l'alerte dediee (le doute ne tait pas)."""
+    from . import mail, storage, work
+    key = "%s:%s" % (str(sha or "")[:12], target)
+    try:
+        message_id = mail.staging_emission(db, target, work.SYSTEM_SENDER, key)
+        if message_id is None:
+            return False
+        row = storage.of(db).mailbox.get(message_id)
+        charge = ((row or {}).get("payload") or {}).get("staging_actif") or {}
+        reportes = charge.get("reportes")
+        if not isinstance(reportes, list):
+            return False
+        return {str(host) for host in hosts} <= {str(host) for host in reportes}
+    except Exception:  # noqa: BLE001 — couverture non prouvee, alerte gardee
+        return False
+
+
 def tick(cfg, db, project, today=None) -> dict:
     """Alert the pilot and the avatar once per release whose staging reported
-    a server. Never blocks a release: an unreadable input concludes nothing."""
+    a server. Never blocks a release: an unreadable input concludes nothing.
+
+    #10017: a recipient already served by this commit's « Staging actif »
+    courier is not mailed again; that courier names the reported hosts and
+    the server's catch-up gesture. The dedicated alert remains the fallback
+    when no such courier was emitted (failed emission, other project)."""
     from . import release_cutoff as rc
     project = rc.with_staging_topology(cfg, project)
     report = {"schema": SCHEMA, "project": project.name, "result": "none"}
@@ -658,6 +695,14 @@ def tick(cfg, db, project, today=None) -> dict:
                    if sent.get(name) != key]
         if not targets:
             report["result"] = "already-sent"
+            return report
+        covered = [name for name in targets
+                   if _actif_covered(db, data.get("sha"), name, deferred)]
+        if covered:
+            report["covered_by_actif"] = covered
+            targets = [name for name in targets if name not in covered]
+        if not targets:
+            report["result"] = "covered-by-actif"
             return report
         text = _text(project, tag, data, deferred, proofs, declared, rights)
         from . import mail, staging_pending, storage, work
