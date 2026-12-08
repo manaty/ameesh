@@ -393,7 +393,8 @@ def reconcile_fenced_ci_halt(cfg, db, policy, host, provider, read):
             control = queue.control(host)
             try:
                 allowed = (control and ci_halt_intent_current(cfg, db, policy, host, provider, control,
-                                                               proof_after=slot.get('proof_after'))
+                                                               proof_after=slot.get('proof_after'),
+                                                               window_s=ci_intent_window_s(policy))
                            and ci_transition_guard.after_drain(
                                read, settings['repo'], set(settings['runner_names'])))
             except Exception:

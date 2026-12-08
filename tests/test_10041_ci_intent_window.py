@@ -73,6 +73,35 @@ class IntentWindowTest(halt.HaltTest):
         self.probe.assert_not_called()
         self.provider.action.assert_not_called()
 
+    def reconcile(self, age):
+        """The next tick's reconcile of a `halt_authorized` slot while the VM
+        is still running (B of ameesh-dev3 on cbecd29f909a)."""
+        self.prepared(age)
+        since = self.q.result_since(self.stop(), vm.STOP_PREPARED)
+        lease = mock.Mock()
+        lease.current.return_value = {'host': 'burst', 'phase': 'halt_authorized',
+                                      'return_requested': False, 'proof_after': since}
+        self.provider.state.return_value = 'running'
+        with mock.patch('ameesh.vm_adapter.storage.of', return_value=self.store), \
+             mock.patch('ameesh.vm_adapter.ci_stop_evidence', side_effect=rest), \
+             mock.patch.object(vm, 'ci_transition_settings',
+                               return_value={'repo': 'o/r', 'runner_names': ['ci-3']}), \
+             mock.patch('ameesh.ci_transition_lease.Lease', return_value=lease), \
+             mock.patch('ameesh.ci_transition_guard.after_drain', return_value=True), \
+             mock.patch('ameesh.ci_transition_reconcile.reconcile',
+                        return_value='reconciled') as reconcile:
+            self.assertEqual(vm.reconcile_fenced_ci_halt(self.cfg, self.db, ci_policy(), 'burst',
+                                                         self.provider, object()), 'reconciled')
+        reconcile.assert_called_once()
+
+    def test_reconcile_keeps_a_halt_in_progress_inside_the_window(self):
+        self.reconcile(630)
+        self.assertIsNone(self.q.control('burst')['return_requested_ts'])
+
+    def test_reconcile_returns_the_host_past_the_window(self):
+        self.reconcile(vm.CI_INTENT_WINDOW_S + 5)
+        self.assertIsNotNone(self.q.control('burst')['return_requested_ts'])
+
 
 def load_tests(loader, tests, pattern):
     names = sorted(n for n in vars(IntentWindowTest) if n.startswith('test_'))
