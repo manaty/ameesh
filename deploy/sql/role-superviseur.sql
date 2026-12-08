@@ -688,9 +688,10 @@ INSERT INTO pg_temp.ameesh_contrat (rel, cols) VALUES
     ('account_holds', ARRAY[
         'host', 'harness', 'account', 'until_ts', 'reason', 'created_at'
     ]),
-    -- #254 (0392) : pause d'un hôte voulue par le propriétaire
+    -- #254 (0392) : pause d'un hôte voulue par le propriétaire ;
+    -- #10012 : le lot lié est un identifiant (état), pas un contenu.
     ('host_holds', ARRAY[
-        'host', 'reason', 'author', 'created_at', 'until'
+        'host', 'reason', 'author', 'created_at', 'until', 'work_id'
     ]),
     ('host_hold_events', ARRAY[
         'id', 'host', 'action', 'author', 'reason', 'until', 'at'
