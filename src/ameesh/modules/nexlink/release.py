@@ -536,8 +536,23 @@ def plan(cfg, project, *, now, version=None, state=None):
                             pending.get("version"),
                             pending.get("label") or label))
     value = skipped or choose_version(project, version)
+    fresh_empty = (not skipped and (pending is None or bool(settling))
+                   and rc.same_tree(project.repo, base, previous)
+                   and rc.is_ancestor(project.repo, main, base))
+    if fresh_empty:
+        # #10051: the tick skips a fresh empty candidate before any branch
+        # (`_cut`). Only when it reaches a new cut: a pending it does not
+        # settle (active, or carrying its own tag) is resumed, never skipped
+        # (B of ameesh-cx2). Only when main is already in base is the merged
+        # tree base's own; otherwise the merge may bring a fix from main, and
+        # only the tick's merged tree decides.
+        skipped, skipped_empty = value, True
     notes = "Merge develop %s + main %s; final-tree CI pending." % (base, main)
-    if skipped:
+    if fresh_empty:
+        notes = ("Créneau sauté : coupe vide, develop %s n'apporte rien depuis la "
+                 "release précédente ; release-%s non posée, aucune branche ni CI."
+                 % (base, value))
+    elif skipped:
         if skipped_empty:
             notes = ("Créneau sauté : le candidat figé release-%s est vide, aucun "
                      "contenu nouveau à publier ; aucun tag, aucune branche." % skipped)
@@ -574,7 +589,8 @@ def plan_text(plan):
                 "aucun tag ni branche" % (plan.skipped, plan.base[:12]))
     return ("Nexlink %s — develop %s + main %s ; CI arbre final à produire%s"
             % (plan.version, plan.base[:12], plan.previous["commit"][:12],
-               " ; delta vide : branche créée sans staging" if plan.empty else ""))
+               " ; develop sans delta : le tick saute si l'arbre fusionné avec main "
+               "l'est aussi" if plan.empty else ""))
 
 
 def merge_candidate(project, base, main, *, version="", cutoff_at=None):
@@ -2163,6 +2179,15 @@ def _cut(cfg, db, project, slot, state, rules, source, *, now, at, label, force,
                                 now, save, version=skipped, head=head, base=base)
         value = choose_version(project, version)
         sha = merge_candidate(project, base, main, version=value, cutoff_at=at)
+        if rc.same_tree(project.repo, previous, sha):
+            # #10051: an empty candidate is skipped here, before its
+            # integration branch is pushed or any CI part dispatched. Frozen,
+            # the next tick settled it (`pending_already_cut`) and deleted the
+            # branch while its runs were still to fetch it (11cu, 11df:
+            # "couldn't find remote ref", red runs pausing the train).
+            return _skip_cutoff(cfg, db, project, slot, at, label, source,
+                                now, save, version=value, head=head, base=base,
+                                empty=True)
         pending = slot["pending_nexlink"] = dict(
             schema=rc.SCHEMA, project=project.name,
             version=value, tag=TAG_PREFIX + value, integration="integration/release-" + value,
