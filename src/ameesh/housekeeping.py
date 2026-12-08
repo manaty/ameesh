@@ -4137,7 +4137,8 @@ def lot_of_worktree(db, agent: str, path: str, branch: str = "",
     return None
 
 
-def worktree_holders(path: str, allow=(), agent: str = "") -> tuple[bool, str]:
+def worktree_holders(path: str, allow=(), agent: str = "",
+                     resolve=None) -> tuple[bool, str]:
     """(tenu, détail) d'un worktree : un détenteur CONSTATÉ, ou le doute qui
     nomme les processus illisibles (#3396).
 
@@ -4149,12 +4150,14 @@ def worktree_holders(path: str, allow=(), agent: str = "") -> tuple[bool, str]:
     choix de l'hôte, vide par défaut ; un détenteur CONSTATÉ reste rapporté.
 
     `agent` (#10019) : le worktree appartient à cet agent. Un processus
-    illisible d'un AUTRE agent (son service de runner vérifié, `_runner_agent`)
+    PROUVÉ d'un AUTRE agent (son service de runner vérifié, `_runner_agent`)
     n'est pas un doute ici ; un processus hors service de runner, un agent
-    inconnu ou le même agent gardent le doute global. Un détenteur CONSTATÉ
-    reste rapporté quel que soit son agent."""
+    inconnu, une résolution impossible ou le même agent gardent le doute
+    global. `resolve` est le résolveur d'alias du registre qui établit cette
+    preuve. Un détenteur CONSTATÉ reste rapporté quel que soit son agent."""
     try:
-        found = platform.holders(_real(path), allow=allow, agent=agent)
+        found = platform.holders(_real(path), allow=allow, agent=agent,
+                                 resolve=resolve)
     except platform.NotAvailable as exc:
         names = getattr(exc, "holders", None)
         if names:
@@ -4168,11 +4171,13 @@ def worktree_holders(path: str, allow=(), agent: str = "") -> tuple[bool, str]:
         "%s %s" % (holder.get("pid"), holder_name(holder)) for holder in found[:3])
 
 
-def worktree_in_use(path: str, allow=(), agent: str = "") -> bool:
+def worktree_in_use(path: str, allow=(), agent: str = "",
+                    resolve=None) -> bool:
     """Un processus de l'hôte travaille-t-il dans ce worktree ? Fail-closed :
     un doute répond OUI. `worktree_holders` dit lequel des deux (#3396), et
-    `agent` restreint le doute à cet agent (#10019)."""
-    return worktree_holders(path, allow=allow, agent=agent)[0]
+    `agent` restreint le doute à cet agent (#10019) une fois les alias
+    résolus par `resolve`."""
+    return worktree_holders(path, allow=allow, agent=agent, resolve=resolve)[0]
 
 
 def _blocked_by_holders(blocked: dict, detail: str) -> None:
@@ -4821,7 +4826,7 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
                             lock_path, journal_path, skip_roots,
                             held: str = "modified or untracked files",
                             orphan: bool = False, opaque: bool = False,
-                            host: str = "", agent: str = "",
+                            host: str = "", agent: str = "", resolve=None,
                             budget: PassBudget | None = None,
                             reserve_s: float = 0.0) -> dict:
     """#3728 : archive puis retrait d'un worktree gardé pour des fichiers
@@ -4891,7 +4896,7 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
         idle_before=now - due_after,
         idle_note="worktree active within %s" % fmt_idle(due_after),
         archive=keep_archive, opaque=opaque, verify=verify_head,
-        agent=agent, budget=budget, reserve_s=reserve_s)
+        agent=agent, resolve=resolve, budget=budget, reserve_s=reserve_s)
     entries = [dict(base, kind="artifact", detail="%s; %s" % (why, b.pop("detail")), **b)
                for b in built]
     if made.get("offsite"):
@@ -4931,6 +4936,31 @@ def _archive_dirty_worktree(path: str, repo: str, base: dict, *, why: str, st: d
         "retain_until_ts": made.get("retain_until_ts"), "outcome": outcome}))
     return {"plan": dict(base, action="retrait", bytes=freed, detail=detail),
             "entries": entries, "removed": True}
+
+
+def _worktree_agent_resolver(db):
+    """#10019: resolve a runner unit spelling (possibly an old alias) to the
+    registry primary for the worktree pass.
+
+    `agent_names.resolve` leaves an unknown spelling unchanged, so a real
+    primary is checked once with `get_exact`; anything else raises. The
+    platform keeps the global doubt when this resolver cannot prove an
+    identity (fail-closed). Results are cached for the pass."""
+    from .agent_names import resolve as resolve_agent_name
+    cache: dict[str, str] = {}
+
+    def resolve(name: str) -> str:
+        key = str(name or "")
+        if key in cache:
+            return cache[key]
+        primary = resolve_agent_name(key, db=db,
+                                     operation="housekeeping.worktree_agent")
+        if primary == key and storage.of(db).agents.get_exact(key) is None:
+            raise LookupError("unknown agent spelling: %s" % key)
+        cache[key] = primary
+        return primary
+
+    return resolve
 
 
 def _worktree_pass(db, host: str, *, dry_run: bool,
@@ -5002,6 +5032,10 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
     blocked = blocked if blocked is not None else {}
     running = set(running or ())
     store = storage.of(db).housekeeping
+    # #10019: a runner unit can carry an old agent spelling; comparisons with
+    # the worktree's primary agent resolve both names first (global doubt when
+    # the resolver cannot prove another identity).
+    resolve_agent = _worktree_agent_resolver(db)
     # #2174: every tracked worktree — with the 500 oldest stuck, a capped
     # read never reached the newer ones (17/10: 822 on agents-1, 789 on
     # agents-2, 1 309 on the workstation)
@@ -5074,7 +5108,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
             # Un processus dans le worktree : inutile de lire Git, on attend
             # (le test #2167 exige qu'aucune lecture Git ne soit faite).
             in_use, holder_detail = worktree_holders(path, allow=allow,
-                                                      agent=row["agent"])
+                                                      agent=row["agent"],
+                                                      resolve=resolve_agent)
             if in_use:
                 plan.append(dict(base, action="attend", detail=holder_detail))
                 continue
@@ -5179,7 +5214,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
         # #2167: holders (including unreadable processes) can retain the
         # whole host's worktrees; do not pay for Git before that decision.
         in_use, holder_detail = worktree_holders(path, allow=allow,
-                                                  agent=row["agent"])
+                                                  agent=row["agent"],
+                                                  resolve=resolve_agent)
         if in_use:
             if ended:
                 _blocked_by_holders(blocked, holder_detail)
@@ -5270,7 +5306,8 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                      "directory present; kept" % why)))
             continue
         in_use, holder_detail = worktree_holders(path, allow=allow,
-                                                  agent=row["agent"])
+                                                  agent=row["agent"],
+                                                  resolve=resolve_agent)
         if in_use:
             if ended:
                 _blocked_by_holders(blocked, holder_detail)
@@ -5324,7 +5361,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 hold = "%d ignored file(s) outside build artifacts (%s)" % (
                     len(leftovers), leftovers[0])
             else:
-                procs = platform.user_paths(allow=allow)
+                procs = platform.user_paths(allow=allow, resolve=resolve_agent)
                 held = procs.holders(path)
                 doubt = procs.doubt(agent=row["agent"])
                 if doubt:
@@ -5343,7 +5380,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                     archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                     allow=allow, lock_path=lock_path, journal_path=journal_path,
                     skip_roots=skip_roots, held="ignored files only",
-                    host=host, agent=row["agent"],
+                    host=host, agent=row["agent"], resolve=resolve_agent,
                     budget=budget, reserve_s=reserve_s)
                 entries += done["entries"]
                 plan.append(done["plan"])
@@ -5374,7 +5411,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 allow=allow,
                 lock_path=lock_path, journal_path=journal_path, skip_roots=skip_roots,
                 idle_before=idle_before, verify=verify_original_head,
-                agent=row["agent"],
+                agent=row["agent"], resolve=resolve_agent,
                 budget=budget, reserve_s=reserve_s)
             entries += [dict(base, kind="artifact", detail="%s; %s" % (why, b.pop("detail")),
                              **b) for b in built]
@@ -5426,7 +5463,7 @@ def _worktree_pass(db, host: str, *, dry_run: bool,
                 archive=archive, now=now, dry_run=dry_run, artifacts=artifacts,
                 allow=allow, lock_path=lock_path, journal_path=journal_path,
                 skip_roots=skip_roots, held=held, orphan=orphan, opaque=opaque,
-                host=host, agent=row["agent"],
+                host=host, agent=row["agent"], resolve=resolve_agent,
                 budget=budget, reserve_s=reserve_s)
             entries += done["entries"]
             if done["plan"]["action"] != "garde":
@@ -5538,6 +5575,7 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
                           journal_path, skip_roots=(), idle_before: float | None = None,
                           idle_note: str = "worktree active within 24 h", archive=None,
                           opaque: bool = False, verify=None, agent: str = "",
+                          resolve=None,
                           budget: PassBudget | None = None, reserve_s: float = 0.0
                           ) -> tuple[str, int, str, list]:
     """L230/#1665: removal of a kept worktree (lot merged, or orphan), under the
@@ -5590,7 +5628,7 @@ def _remove_kept_worktree(path: str, repo: str, gitdir: str, *, artifacts, allow
         def check() -> str:
             # read again right before each rename: a process may have come in,
             # `git worktree lock` or a submodule may have been done meanwhile
-            again = platform.user_paths(allow=allow)
+            again = platform.user_paths(allow=allow, resolve=resolve)
             held = again.holders(path)
             refusal = again.doubt(agent=agent) or ("processus dedans (%s)" % ", ".join(held[:3])
                                                    if held else "")

@@ -776,7 +776,7 @@ def _inside(target: str, real: str | None, is_dir: bool) -> bool:
 
 def holders(path: str | None, needle: str | None = None, exclude=(), *,
             mapped: bool = False, session: bool = False, allow=(),
-            agent="") -> list[dict]:
+            agent="", resolve=None) -> list[dict]:
     """Les processus qui tiennent `path` : fichier ouvert (dans le dossier,
     si `path` en est un), dossier courant dans `path` (dossier seulement), ou
     `needle` sur la ligne de commande (hors argv[0] et hors les PID de
@@ -809,10 +809,12 @@ def holders(path: str | None, needle: str | None = None, exclude=(), *,
     jamais une observation.
 
     `agent` (#10019) : le doute d'un processus illisible n'est porté que par
-    l'agent de son service de runner VÉRIFIÉ ; un processus d'un autre agent
-    ne retient pas la réponse. Un détenteur constaté de cet autre agent reste
-    rapporté ; un processus hors runner, ou de la même chaîne non vérifiée,
-    reste un doute."""
+    l'agent de son service de runner VÉRIFIÉ ; un processus PROUVÉ d'un autre
+    agent ne retient pas la réponse. `resolve` (alias du registre) est appelé
+    sur les deux noms avant comparaison ; sans lui, ou si la résolution
+    échoue, le doute reste global. Un détenteur constaté de cet autre agent
+    reste rapporté ; un processus hors runner, ou de la même chaîne non
+    vérifiée, reste un doute."""
     real = os.path.realpath(path) if path else None
     is_dir = bool(real) and os.path.isdir(real)
     exclude = set(int(p) for p in exclude)
@@ -820,10 +822,12 @@ def holders(path: str | None, needle: str | None = None, exclude=(), *,
     ps = _psutil()
     if ps is not None:
         return _holders_psutil(ps, real, is_dir, needle, exclude, mapped,
-                               session=session, allow=allow, agent=agent)
+                               session=session, allow=allow, agent=agent,
+                               resolve=resolve)
     if _proc_ok():
         return _holders_proc(real, is_dir, needle, exclude, mapped,
-                             session=session, allow=allow, agent=agent)
+                             session=session, allow=allow, agent=agent,
+                             resolve=resolve)
     raise NotAvailable("file holders",
                        "neither psutil nor /proc to list open files")
 
@@ -1186,8 +1190,28 @@ def _snapshot_detail(detail: str, pid) -> str:
     return "%s [%s]" % (detail, snapshot) if snapshot else detail
 
 
+def _same_agent(owner: str, agent: str, resolve=None) -> bool | None:
+    """#10019: does runner spelling `owner` designate the same registry identity
+    as `agent`?
+
+    True when both resolve to the same primary, False only when they are
+    PROVEN different. A missing spelling, a resolver that cannot answer (no
+    database, unknown name, error) or no resolver at all returns None: the
+    caller keeps the global doubt instead of treating it as another agent."""
+    if not owner or not agent:
+        return None
+    if owner == agent:
+        return True
+    if resolve is None:
+        return None
+    try:
+        return resolve(owner) == resolve(agent)
+    except Exception:  # unresolved identity: the caller keeps the global doubt
+        return None
+
+
 def _doubt_proc(pid, uid: int, managers, allow=(), executors=None,
-                agent="") -> str | None:
+                agent="", resolve=None) -> str | None:
     """L63b: why a process whose open files were denied leaves the answer
     unknown, read on /proc; None when it cannot hold anything of the user's:
     gone, a zombie (no files left), running as another user (effective uid:
@@ -1203,8 +1227,10 @@ def _doubt_proc(pid, uid: int, managers, allow=(), executors=None,
     belongs to a VERIFIED runner service of another agent (`_verified_runner_agent`)
     cannot be working for this agent's worktrees: it is not a doubt here,
     although an observed holder of it still is (the observation is recorded
-    before the refusal). An unknown chain, another cgroup, or the same agent
-    keeps the doubt."""
+    before the refusal). The runner unit may carry an old spelling (alias) of
+    the agent, so both names are resolved before comparing (`_same_agent`);
+    an unknown chain, another cgroup, the same agent or a resolution that
+    cannot prove another identity keeps the doubt."""
     try:
         status = _proc_status(pid)
     except OSError as exc:
@@ -1223,7 +1249,7 @@ def _doubt_proc(pid, uid: int, managers, allow=(), executors=None,
         return None
     if agent:
         owner = _verified_runner_agent(pid, executors)
-        if owner and owner != agent:
+        if owner and _same_agent(owner, agent, resolve) is False:
             return None
     return _snapshot_detail("%s %s" % (pid, " ".join(status.get("Name") or ["?"])), pid)
 
@@ -1416,7 +1442,8 @@ def _verdict(pid: int, hit: str, argv: list[str], needle, exclude,
 
 
 def _holders_psutil(ps, real, is_dir, needle, exclude, mapped=False,
-                    session=False, allow=(), agent="") -> list[dict]:
+                    session=False, allow=(), agent="",
+                    resolve=None) -> list[dict]:
     me = os.getpid()
     try:
         ps.Process(me).open_files()
@@ -1428,7 +1455,8 @@ def _holders_psutil(ps, real, is_dir, needle, exclude, mapped=False,
         # there remains NotAvailable; never infer an empty holder list.
         if _proc_ok():
             return _holders_proc(real, is_dir, needle, exclude, mapped,
-                                 session=session, allow=allow, agent=agent)
+                                 session=session, allow=allow, agent=agent,
+                                 resolve=resolve)
         raise NotAvailable("file holders",
                            "open files unreadable even for this process (AccessDenied)") from None
     except Exception as exc:
@@ -1440,7 +1468,8 @@ def _holders_psutil(ps, real, is_dir, needle, exclude, mapped=False,
         executors = _once(executor_processes)
 
         def doubt(pid):
-            return _doubt_proc(pid, uid, managers, allow, executors, agent)
+            return _doubt_proc(pid, uid, managers, allow, executors, agent,
+                               resolve)
     else:
         def doubt(pid):
             return _doubt_psutil(ps, pid, user, allow)
@@ -1531,7 +1560,7 @@ def _mapped_proc(pid: str, real: str, is_dir: bool) -> str:
 
 
 def _holders_proc(real, is_dir, needle, exclude, mapped=False, session=False,
-                  allow=(), agent="") -> list[dict]:
+                  allow=(), agent="", resolve=None) -> list[dict]:
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
     except OSError as exc:
@@ -1586,14 +1615,15 @@ def _holders_proc(real, is_dir, needle, exclude, mapped=False, session=False,
         if row:
             found.append(row)
         elif refused:
-            who = _doubt_proc(int(pid), uid, managers, allow, executors, agent)
+            who = _doubt_proc(int(pid), uid, managers, allow, executors, agent,
+                              resolve)
             if who:
                 doubts[pid] = who
     # L63b : même règle que la voie psutil — un détenteur vérifié ne se jette
     # pas parce qu'un tiers du même utilisateur refuse ses fichiers ouverts.
     if not found:
         _settle(doubts, lambda pid: _doubt_proc(pid, uid, managers, allow,
-                                                executors, agent))
+                                                executors, agent, resolve))
     return found
 
 
@@ -1616,7 +1646,7 @@ class UserPaths:
     could be read at all (`available`), and the Docker socket's own refusal
     (`docker`, #9727), which leaves every container mount unknown."""
 
-    def __init__(self, available: bool = True):
+    def __init__(self, available: bool = True, resolve=None):
         self.paths: dict = {}
         self.mounts: dict = {}
         self.unreadable: list = []
@@ -1626,14 +1656,19 @@ class UserPaths:
         self.allowed: list = []
         self.docker = ""
         self.available = available
+        #: #10019: registry alias resolver used by `doubt` before comparing an
+        #: unreadable process's runner spelling to the worktree's agent.
+        self._resolve = resolve
 
     def doubt(self, agent: str = "") -> str:
         """Why nothing can be judged free of processes, or ''.
 
         `agent` (#10019) restricts the unreadable-process doubt to that
-        agent's verified runner: an unreadable process of another agent's
-        runner does not hold this agent's worktrees. Without `agent` (or
-        when the process's runner is unknown) the doubt is global, as before.
+        agent's verified runner: an unreadable process PROVEN to belong to
+        another agent's runner does not hold this agent's worktrees. The runner
+        unit can carry an old spelling (alias) of the agent, so both names are
+        resolved before comparing; without a resolver, or when the resolution
+        cannot prove another identity, the doubt stays global, as before.
         An observed path stays in `paths` for every process, so a holder that
         could be observed still blocks whatever agent owns the path."""
         if not self.available:
@@ -1641,9 +1676,10 @@ class UserPaths:
         if self.unreadable:
             rows = self.unreadable
             if agent and len(self.unreadable_agents) == len(self.unreadable):
-                rows = [detail for owner, detail in zip(self.unreadable_agents,
-                                                        self.unreadable)
-                        if owner in ("", agent)]
+                rows = []
+                for owner, detail in zip(self.unreadable_agents, self.unreadable):
+                    if _same_agent(owner, agent, self._resolve) is not False:
+                        rows.append(detail)
             if rows:
                 return "process(es) of the user unreadable: %s" % ", ".join(rows[:5])
         if self.docker:
@@ -2016,7 +2052,7 @@ def docker_containers(uid: int | None = None) -> list[dict] | None:
     return out
 
 
-def user_paths(uid: int | None = None, allow=()) -> UserPaths:
+def user_paths(uid: int | None = None, allow=(), resolve=None) -> UserPaths:
     """Where the processes of `uid` (default: this user) are, from `/proc`.
 
     A process gone meanwhile is ignored, and so is a zombie (`_zombie`, #1678):
@@ -2050,12 +2086,17 @@ def user_paths(uid: int | None = None, allow=()) -> UserPaths:
     An unreadable process that remains a doubt carries what still reads
     without root (comm, ppid, starttime, cgroup, directory uid) in the
     report and the `housekeeping` event, so the next blockage can be
-    identified after the fact (`_unreadable_snapshot`)."""
+    identified after the fact (`_unreadable_snapshot`).
+
+    `resolve` (#10019): registry alias resolver kept on the snapshot, used by
+    `UserPaths.doubt` before comparing an unreadable process's runner spelling
+    to the agent of a worktree. Without it, or when it cannot answer, the
+    doubt stays global."""
     if not _proc_ok():
         return UserPaths(available=False)
     uid = os.getuid() if uid is None else uid
     allow = SERVICE_MANAGER | set(allow or ())
-    out = UserPaths()
+    out = UserPaths(resolve=resolve)
     own = os.getpid()
     executors = _once(executor_processes)
     candidates = []   # #9727: (pid, name) unreadable, judged after the scan

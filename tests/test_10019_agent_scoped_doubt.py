@@ -7,7 +7,9 @@ pour l'agent dont le runner est le parent vérifié ; un processus illisible
 d'un AUTRE agent ne retient plus le worktree jugé. Un détenteur
 constaté (cwd, fd) reste rapporté quel que soit son agent ; un processus hors
 service de runner, ou dont la chaîne de parents ne rejoint pas le MainPID
-vérifié, reste un doute global.
+vérifié, reste un doute global. L'unité d'exécuteur peut porter un ancien nom
+(alias du registre) : les deux noms sont résolus avant comparaison, et une
+résolution impossible garde le doute global (fail-closed).
 """
 from __future__ import annotations
 
@@ -61,6 +63,18 @@ class ProcTree:
 
 def _identity(pid: int, group: str):
     return P._executor_identity(pid, group)
+
+
+def _resolver(mapping=None):
+    """Un résolveur d'alias de test ; un nom hors table est intraduisible."""
+    table = dict(mapping or {"alpha": "alpha", "beta": "beta"})
+
+    def resolve(name):
+        if name not in table:
+            raise LookupError("unknown agent spelling: %s" % name)
+        return table[name]
+
+    return resolve
 
 
 class RunnerAgentTest(unittest.TestCase):
@@ -161,12 +175,50 @@ class HoldersAgentScopeTest(unittest.TestCase):
         mock.patch.object(P.os, "readlink", side_effect=readlink).start()
 
     def test_another_agents_unreadable_process_is_not_a_doubt(self):
-        self.assertEqual(P.holders(str(self.worktree), agent="beta"), [])
+        self.assertEqual(P.holders(str(self.worktree), agent="beta",
+                                   resolve=_resolver()), [])
 
     def test_the_same_agent_keeps_the_fail_closed_doubt(self):
         with self.assertRaises(P.HoldersUnreadable) as caught:
-            P.holders(str(self.worktree), agent="alpha")
+            P.holders(str(self.worktree), agent="alpha", resolve=_resolver())
         self.assertIn("92", str(caught.exception))
+
+    def test_without_a_resolver_an_other_agent_stays_a_global_doubt(self):
+        # #10019 B (#52131) : sans résolution, on ne peut pas prouver que le
+        # processus appartient à un autre agent ; le doute reste global.
+        with self.assertRaises(P.HoldersUnreadable):
+            P.holders(str(self.worktree), agent="beta")
+
+    def test_an_alias_unit_belongs_to_the_same_agent_and_its_other_agent(self):
+        # L'unité d'exécuteur porte un ancien nom (alias du registre) ;
+        # comparer les noms bruts ferait passer le propre exécuteur de l'agent
+        # pour celui d'un autre et lèverait le doute (fail-open).
+        alias = self.group.replace("@alpha.service", "@ameesh-dev2.service")
+        for pid in ("91", "92"):
+            (Path(P.PROC) / pid / "cgroup").write_text("0::%s\n" % alias)
+        identities = {91: _identity(91, alias)}
+        self.assertIsNotNone(identities[91])
+        resolve = _resolver({"ameesh-dev2": "alpha", "alpha": "alpha",
+                             "beta": "beta"})
+        with mock.patch.object(P, "executor_processes", return_value=identities):
+            with self.assertRaises(P.HoldersUnreadable):
+                P.holders(str(self.worktree), agent="alpha", resolve=resolve)
+            self.assertEqual(P.holders(str(self.worktree), agent="beta",
+                                       resolve=resolve), [])
+
+    def test_an_unresolvable_alias_keeps_the_global_doubt(self):
+        alias = self.group.replace("@alpha.service", "@ameesh-dev2.service")
+        for pid in ("91", "92"):
+            (Path(P.PROC) / pid / "cgroup").write_text("0::%s\n" % alias)
+        identities = {91: _identity(91, alias)}
+        self.assertIsNotNone(identities[91])
+
+        def broken(name):
+            raise RuntimeError("registry unreadable")
+
+        with mock.patch.object(P, "executor_processes", return_value=identities):
+            with self.assertRaises(P.HoldersUnreadable):
+                P.holders(str(self.worktree), agent="beta", resolve=broken)
 
     def test_an_unknown_agent_keeps_the_global_doubt(self):
         with self.assertRaises(P.HoldersUnreadable):
@@ -181,7 +233,8 @@ class HoldersAgentScopeTest(unittest.TestCase):
             raise PermissionError("non-dumpable")
 
         with mock.patch.object(P.os, "readlink", side_effect=readlink):
-            found = P.holders(str(self.worktree), agent="beta")
+            found = P.holders(str(self.worktree), agent="beta",
+                              resolve=_resolver())
         self.assertEqual([row["why"] for row in found], ["working directory"])
 
     def test_the_psutil_fallback_keeps_the_agent_scope(self):
@@ -196,9 +249,11 @@ class HoldersAgentScopeTest(unittest.TestCase):
                 raise self.AccessDenied("protected executor")
 
         with mock.patch.object(P, "_psutil", return_value=Denied()):
-            self.assertEqual(P.holders(str(self.worktree), agent="beta"), [])
+            self.assertEqual(P.holders(str(self.worktree), agent="beta",
+                                       resolve=_resolver()), [])
             with self.assertRaises(P.HoldersUnreadable):
-                P.holders(str(self.worktree), agent="alpha")
+                P.holders(str(self.worktree), agent="alpha",
+                          resolve=_resolver())
 
     def test_the_user_paths_scan_carries_the_agent_of_each_doubt(self):
         with mock.patch.object(P, "_zombie", return_value=False), \
@@ -206,12 +261,28 @@ class HoldersAgentScopeTest(unittest.TestCase):
                 mock.patch.object(P, "docker_containers", return_value=None), \
                 mock.patch.object(P.os, "lstat",
                                   return_value=mock.Mock(st_uid=os.getuid())):
-            scan = P.user_paths()
+            scan = P.user_paths(resolve=_resolver())
+            global_scan = P.user_paths()
         self.assertEqual(len(scan.unreadable), 1)
         self.assertEqual(scan.unreadable_agents, ["alpha"])
         self.assertIn("92", scan.doubt("alpha"))
         self.assertEqual(scan.doubt("beta"), "")
         self.assertIn("92", scan.doubt())
+        # sans résolveur, un autre agent ne se blanchit pas : doute global
+        self.assertIn("92", global_scan.doubt("beta"))
+
+    def test_an_alias_spelling_in_the_scan_stays_with_its_agent(self):
+        scan = P.UserPaths(resolve=_resolver({"ameesh-dev2": "alpha",
+                                              "alpha": "alpha", "beta": "beta"}))
+        scan.unreadable.append("92 git")
+        scan.unreadable_agents.append("ameesh-dev2")
+        self.assertIn("92", scan.doubt("alpha"))
+        self.assertEqual(scan.doubt("beta"), "")
+        # alias intraduisible : le doute redevient global
+        unknown = P.UserPaths()
+        unknown.unreadable.append("92 git")
+        unknown.unreadable_agents.append("ameesh-dev2")
+        self.assertIn("92", unknown.doubt("alpha"))
 
     def test_an_unaligned_scan_keeps_the_global_doubt(self):
         # un relevé dont la liste des agents ne suit pas `unreadable` (bâti à
@@ -223,7 +294,7 @@ class HoldersAgentScopeTest(unittest.TestCase):
     def test_the_worktree_pass_names_the_worktrees_agent(self):
         seen = []
 
-        def holders(path, allow=(), agent=""):
+        def holders(path, allow=(), agent="", resolve=None):
             seen.append((os.path.basename(path), agent))
             return (agent == "alpha", hk.HOLDERS_UNREADABLE if agent == "alpha" else "")
 
@@ -279,12 +350,24 @@ class AgentScopedHousekeepingTest(PgTestCase):
         _age_tree(path, 3 * 86400)
         return path
 
+    def test_the_resolver_reads_a_registry_alias(self):
+        # L'unité d'exécuteur porte l'ancien nom ; le résolveur du passage le
+        # ramène au primaire, et refuse un nom absent du registre.
+        self.db.execute("UPDATE agent_registry SET aliases = ARRAY['ameesh-dev2']"
+                        " WHERE name = 'alpha'")
+        resolve = hk._worktree_agent_resolver(self.db)
+        self.assertEqual(resolve("ameesh-dev2"), "alpha")
+        self.assertEqual(resolve("alpha"), "alpha")
+        self.assertEqual(resolve("beta"), "beta")
+        with self.assertRaises(LookupError):
+            resolve("ameesh-unknown")
+
     def test_another_agents_runner_doubt_does_not_block_this_lot(self):
         alpha = self._ended_worktree("alpha")
         beta = self._ended_worktree("beta")
         doubt = hk.HOLDERS_UNREADABLE + ": 92 git"
 
-        def holders(path, allow=(), agent=""):
+        def holders(path, allow=(), agent="", resolve=None):
             return (True, doubt) if agent == "alpha" else (False, "")
 
         with mock.patch.object(hk, "worktree_holders", side_effect=holders):
