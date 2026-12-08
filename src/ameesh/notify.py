@@ -3217,7 +3217,10 @@ _KEPT = ("module", "rule", "project", "declaration_id", "subject", "action",
          # #8344 : l'identité d'une alerte d'application et sa route
          "app", "app_type", "app_key", "app_episode", "app_revision", "route",
          # #9789 : ce que la levée a lu au canon (livreur sans canon)
-         "route_channels", "avatar")
+         "route_channels", "avatar",
+         # #10016 : la note `packet:` du pilote datée, lue à la remise pour
+         # décider du mode (info tant qu'elle a moins d'une heure)
+         "packet_note_ts")
 
 
 # --------------------------------------------------------------------------
@@ -5434,7 +5437,7 @@ class Notifier:
             quiet = alert_briefs.quiet_modes(
                 alert, briefs, by_name,
                 avatar_names=(avatar,) if avatar else (),
-                desk_names=route_names)
+                desk_names=route_names, now=now)
             for name, text in sorted(briefs.items()):
                 if not self._effects_open():
                     break
