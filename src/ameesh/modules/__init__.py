@@ -42,6 +42,8 @@ import sys
 from collections import Counter
 from dataclasses import dataclass
 from importlib import metadata
+from pathlib import Path
+from threading import Lock
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -157,6 +159,35 @@ def _check_types(name, module, descriptor):
                          % name)
 
 
+# A later entry-point scan reads the current installation. It can return a
+# provider that Python has kept in memory since before a package upgrade.
+_loaded_providers = {}
+_loaded_providers_lock = Lock()
+
+
+def loaded_external_modules():
+    """Point-in-time receipts from this process, without discovering or importing providers."""
+    with _loaded_providers_lock:
+        return [{"name": name, "version": version}
+                for name, (_, version) in sorted(_loaded_providers.items())]
+
+
+def _provider_version(entry, target, observed_version):
+    """A provider shadowed on the import path cannot attest the installed wheel."""
+    if not observed_version:
+        return None
+    try:
+        origin = Path(sys.modules[target].__spec__.origin).resolve()
+        base = Path(entry.dist.locate_file("")).resolve()
+        relative = origin.relative_to(base).as_posix()
+        if (observed_version == _distribution(entry)[1]
+                and any(str(path) == relative for path in entry.dist.files or ())):
+            return observed_version
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        pass  # Namespace, editable or unrecorded installation: unknown version.
+    return None
+
+
 def _external(entry):
     """Load and validate one external entry point; any failure is a refusal."""
     name = getattr(entry, "name", None)
@@ -165,6 +196,13 @@ def _external(entry):
     if name in RESERVED_NAMES:
         raise ValueError("external module %r: reserved module name (the `ameesh "
                          "module` wrapper keeps `list`)" % name)
+    try:
+        target = getattr(entry, "module", None)
+        fresh = bool(target and target not in sys.modules)
+        observed_version = _distribution(entry)[1] if fresh else None
+    except (AttributeError, TypeError, ValueError, OSError):
+        # Distribution evidence is optional and cannot prevent normal loading.
+        target, observed_version = None, None
     try:
         module = entry.load()
     except Exception as exc:  # installed code: its failure is a closed refusal
@@ -195,6 +233,11 @@ def _external(entry):
     module_metadata(name, module)
     from .registry import _action_declarations
     _action_declarations({name: module})
+    version = _provider_version(entry, target, observed_version)
+    with _loaded_providers_lock:
+        previous = _loaded_providers.get(name)
+        if previous is None or previous[0] is not module or previous[1] is None:
+            _loaded_providers[name] = (module, version)
     return module, compiled
 
 
