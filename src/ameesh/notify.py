@@ -2,7 +2,7 @@
 """Alerts pushed to the responsible human (lot L38, decision 0030 point 4).
 
   ameesh notify [--once] [--dry-run] [--json] [--interval S]
-                [--hold-file PATH | --probe]
+                [--hold-file PATH] [--hold-strict | --probe]
                 [--only alerts|take|issues|github-watch|ci|fingerprints|coherence]
                 [--skip issues|github-watch|ci|alerts] [--long-turn S]
                 [--idle-mail S] [--dead-grace S]
@@ -103,6 +103,22 @@ external writer-freeze format) is honoured; an unreadable or invalid file
 holds (fail closed). `--probe` reads that liveness proof, without the database,
 and answers `running`, `held` or `dead`; a `--once` pass never writes it.
 
+#9994 strict hold (opt-in, `--hold-strict` or `AMEESH_NOTIFY_HOLD_STRICT`): a
+configured but missing file also holds, and a thaw (`frozen: false`) only
+releases when it carries its audit — nonblank `actor` and `reason`, parseable
+`changed_at` (ISO 8601, `Z` accepted, or a finite epoch). A `frozen: true`
+freeze still holds without them (a freeze fails closed). While a pass runs, a
+watcher re-reads the file at most every second; a freeze seen there stops new
+deliveries and application writes at the next effect boundary, then the
+service releases its lease and publishes `held` with `quiescent: false` until
+settlement, `quiescent: true` after it. A failed release (database unreachable)
+keeps `quiescent: false` and is retried until the server answers that the lease
+is released or already gone; the local expiry proves nothing (it is anchored
+before the server call, and a renewal whose answer was lost can outlive it).
+The probe exposes `quiescent`. A valid thaw resumes delivery on
+the next pass. The historical deletion-to-release contract remains the
+default.
+
 Channels: `desktop`, `ntfy`, `slack`, `app`, and the kinds a built-in module
 declares (the `nexlink` module provides `nexlink`; #7793). L66 — the `desktop`
 channel follows the OS through `ameesh.platform.notify`: `notify-send` on
@@ -131,6 +147,7 @@ import base64
 import errno
 import http.client
 import json
+import math
 import os
 import re
 import stat
@@ -143,6 +160,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 
 from . import migrations
 from . import config as config_mod
@@ -1955,8 +1973,16 @@ def liveness_path(cfg: Config) -> str:
 
 #: #9677 : chemin du hold de maintenance, par `--hold-file` ou cet environnement.
 HOLD_ENV = "AMEESH_NOTIFY_HOLD_FILE"
+#: #9994 : mode strict, opt-in, pour les déploiements qui projettent leur
+#: propre gel d'écriture audité (`--hold-strict` ou cet environnement).
+HOLD_STRICT_ENV = "AMEESH_NOTIFY_HOLD_STRICT"
+_HOLD_STRICT_TRUE = ("1", "true", "yes", "on")
 #: un hold plus gros qu'un document de configuration n'est pas lu : tenu.
 _HOLD_MAX_BYTES = 64 * 1024
+#: #9994 : le gel est relu environ une fois par seconde pendant une passe.
+HOLD_POLL_S = 1.0
+#: #9994 : une passe longue rafraîchit sa preuve de vie sans attendre la fin.
+LIVENESS_REFRESH_S = 15.0
 
 
 def hold_path(args=None) -> str | None:
@@ -1971,6 +1997,18 @@ def hold_path(args=None) -> str | None:
     return raw or None
 
 
+def hold_strict(args=None) -> bool:
+    """#9994 : le contrat strict est-il demandé ?
+
+    L'option `--hold-strict` prime ; sinon `AMEESH_NOTIFY_HOLD_STRICT`
+    (`1`, `true`, `yes`, `on`). Le mode historique reste le défaut.
+    """
+    raw = getattr(args, "hold_strict", None) if args is not None else None
+    if raw is not None:
+        return bool(raw)
+    return str(os.environ.get(HOLD_STRICT_ENV, "")).strip().lower() in _HOLD_STRICT_TRUE
+
+
 def _hold_detail(data: dict) -> str:
     """Le motif lisible d'un hold JSON, sur une ligne et borné."""
     parts = []
@@ -1981,21 +2019,59 @@ def _hold_detail(data: dict) -> str:
     return "; ".join(parts)
 
 
-def read_hold(path: str | None) -> tuple[bool, str]:
+def _hold_instant(value) -> bool:
+    """#9994 : `changed_at` parsable — ISO 8601 (`Z` admis) ou epoch fini."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value))
+    if not isinstance(value, str) or not value.strip():
+        return False
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _hold_thaw_valid(data: dict) -> bool:
+    """#9994 : en mode strict, un thaw ne lève qu'avec son audit complet :
+    `frozen` booléen faux, `actor` et `reason` non vides, `changed_at`
+    parsable. Le gel lui-même n'exige pas ces champs : geler échoue fermé."""
+    return (data.get("frozen") is False
+            and isinstance(data.get("actor"), str) and bool(data["actor"].strip())
+            and isinstance(data.get("reason"), str) and bool(data["reason"].strip())
+            and _hold_instant(data.get("changed_at")))
+
+
+def read_hold(path: str | None, *, strict: bool = False) -> tuple[bool, str]:
     """Le hold est-il posé ? (tenu, motif lisible).
 
-    Fichier absent = pas de hold (le geste de levée est de le retirer). Fichier
-    vide, texte, JSON avec `frozen: true` = tenu. Un JSON `{"frozen": false}`,
-    le format d'un gel d'écriture externe, lève le hold sans retirer le fichier.
-    Fichier illisible, trop gros ou invalide = tenu : un gel d'écriture échoue
-    fermé, jamais ouvert par une lecture ratée. Le motif ne contient ni secret
-    ni contenu brut : seuls `reason` et `actor` d'un objet JSON sont repris.
+    Mode historique (défaut) : fichier absent = pas de hold (le geste de levée
+    est de le retirer). Fichier vide, texte, JSON avec `frozen: true` = tenu.
+    Un JSON `{"frozen": false}`, le format d'un gel d'écriture externe, lève le
+    hold sans retirer le fichier.
+
+    #9994, mode `strict` (opt-in) : un fichier configuré mais absent tient la
+    livraison ; un thaw ne lève que s'il porte son audit (`frozen` booléen
+    faux, `actor` et `reason` non vides, `changed_at` parsable). Un gel
+    (`frozen: true`) n'exige pas ces champs : il tient de toute façon.
+
+    Dans les deux modes, un fichier illisible, trop gros ou invalide est tenu :
+    un gel d'écriture échoue fermé, jamais ouvert par une lecture ratée. Le
+    motif ne contient ni secret ni contenu brut : seuls `reason` et `actor`
+    d'un objet JSON sont repris.
     """
     if not path:
         return False, ""
     try:
         info = os.stat(path)
     except FileNotFoundError:
+        if strict:
+            return True, "strict hold: configured hold file is missing"
         return False, ""
     except OSError as exc:
         return True, "unreadable hold file (%s)" % type(exc).__name__
@@ -2008,6 +2084,8 @@ def read_hold(path: str | None) -> tuple[bool, str]:
         with open(path, "rb") as fh:
             raw = fh.read(_HOLD_MAX_BYTES + 1)
     except FileNotFoundError:
+        if strict:
+            return True, "strict hold: configured hold file is missing"
         return False, ""
     except OSError as exc:
         return True, "unreadable hold file (%s)" % type(exc).__name__
@@ -2026,7 +2104,12 @@ def read_hold(path: str | None) -> tuple[bool, str]:
         frozen = data.get("frozen")
         if not isinstance(frozen, bool):
             return True, "hold file without a boolean `frozen` (held, fail closed)"
-        return frozen, _hold_detail(data) if frozen else ""
+        if not frozen:
+            if strict and not _hold_thaw_valid(data):
+                return True, ("strict hold: incomplete thaw (actor, reason and "
+                              "a parseable changed_at are required)")
+            return False, ""
+        return True, _hold_detail(data)
     return True, _clean(text.splitlines()[0], 160)
 
 
@@ -2040,6 +2123,155 @@ def hold_log(verb: str, path: str, detail: str = "") -> str:
     else:
         line += " — delivery resumes"
     return line
+
+
+class HoldWatch:
+    """#9994 : détecte un gel PENDANT une passe longue.
+
+    Le hold était lu une fois avant la passe : un gel apparu ensuite n'était
+    vu qu'au tour suivant, après la fin de la partie partagée. Ce guetteur
+    relit le fichier dans un fil, au plus une fois par seconde ; au premier
+    gel il publie aussitôt la preuve de vie `held` / `quiescent: false` puis
+    se tait. Le service, lui, coupe les nouvelles livraisons et écritures aux
+    points de passage (`Notifier._effects_open`), rend le bail, puis republie
+    `held` / `quiescent: true` : la quiescence n'est annoncée qu'après le
+    règlement. `reset()` réarme le guetteur après un thaw valide.
+
+    Un `--once` et un `--dry-run` ne publient pas de preuve de vie (`cfg`
+    nul) mais gardent la détection.
+    """
+
+    def __init__(self, path: str | None, *, strict: bool = False, cfg=None,
+                 since: float | None = None, log=None, poll_s: float | None = None,
+                 refresh_s: float | None = None):
+        self.path = path
+        self.strict = bool(strict)
+        self.cfg = cfg
+        self.since = time.time() if since is None else float(since)
+        self.log = log or (lambda text: None)
+        self.poll_s = max(0.05, float(HOLD_POLL_S if poll_s is None else poll_s))
+        self.refresh_s = max(self.poll_s, float(
+            LIVENESS_REFRESH_S if refresh_s is None else refresh_s))
+        self._stop = threading.Event()
+        self._hit = threading.Event()
+        self._detail = ""
+        self._thread: threading.Thread | None = None
+        #: sérialise la publication du gel et du règlement, et empêche qu'un
+        #: `trip` tardif réécrive `quiescent: false` après le règlement.
+        self._lock = threading.Lock()
+        self._settled = False
+
+    # -- lecture ---------------------------------------------------------------
+    def tripped(self) -> bool:
+        return self._hit.is_set()
+
+    def detail(self) -> str:
+        return self._detail
+
+    def _read(self) -> tuple[bool, str]:
+        return read_hold(self.path, strict=self.strict)
+
+    # -- publication -----------------------------------------------------------
+    def publish(self, state: str, *, quiescent) -> None:
+        """Publie la preuve de vie du service (aucune pour `--once`/à blanc)."""
+        if self.cfg is None:
+            return
+        write_liveness(self.cfg, state, hold_file=self.path,
+                       hold_reason=self._detail, since=self.since,
+                       quiescent=quiescent, log=self.log)
+
+    def publish_running(self) -> None:
+        """Publie `running`, sauf si un gel a été vu entre-temps.
+
+        Même verrou que `trip` : la preuve de vie ne peut pas repasser à
+        `running` après la publication d'un `held` (une passe longue ne doit
+        pas effacer le gel qu'elle vient de voir).
+        """
+        with self._lock:
+            if self._hit.is_set() or self._settled:
+                return
+            self.publish("running", quiescent=True)
+
+    def trip(self, detail: str = "") -> None:
+        """Le gel est là : une seule transition, la plus prompte possible.
+
+        La preuve de vie est publiée AVANT que `tripped()` ne devienne vrai :
+        un lecteur qui voit le gel peut déjà lire `quiescent: false`, jamais
+        l'ancien `running`. Un trip tardif après le règlement ne réécrit pas
+        `quiescent: false` : le service a déjà annoncé sa quiescence.
+        """
+        with self._lock:
+            if self._hit.is_set():
+                return
+            self._detail = detail
+            if not self._settled:
+                self.publish("held", quiescent=False)
+            self._hit.set()
+
+    def pending(self, detail: str = "") -> None:
+        """Le gel tient, mais le bail/verrou n'est pas encore rendu.
+
+        #9994 B2 : publie `held` / `quiescent: false` sans marquer le
+        règlement. `settle()` ne viendra qu'une fois la libération prouvée
+        (rendu réussi) ou le bail expiré ; d'ici là, la preuve ne doit pas
+        annoncer une quiescence qui n'est pas établie.
+        """
+        with self._lock:
+            if detail:
+                self._detail = detail
+            self.publish("held", quiescent=False)
+
+    def settle(self, detail: str | None = None) -> None:
+        """Le bail/verrou est rendu : la quiescence peut être annoncée.
+
+        Appelé même quand le fil n'a pas encore vu le gel (fichier déjà posé
+        au démarrage) : c'est le service qui fait foi sur son propre
+        règlement, et le fil ne pourra plus publier un `held` non réglé.
+        """
+        with self._lock:
+            if detail is not None:
+                self._detail = detail
+            self._settled = True
+            self.publish("held", quiescent=True)
+
+    # -- fil -------------------------------------------------------------------
+    def _run(self, stop: threading.Event) -> None:
+        last_refresh = time.monotonic()
+        while not stop.wait(self.poll_s):
+            held, detail = self._read()
+            if held:
+                self.trip(detail)
+                return
+            # Une passe longue ne doit pas ressembler à un service mort : la
+            # preuve de vie est rafraîchie, sans écrire à chaque seconde.
+            if time.monotonic() - last_refresh >= self.refresh_s:
+                last_refresh = time.monotonic()
+                self.publish_running()
+
+    def start(self) -> None:
+        if not self.path or self._thread is not None:
+            return
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(self._stop,),
+                                        daemon=True, name="notify-hold-watch")
+        self._thread.start()
+
+    def ensure_started(self) -> None:
+        self.start()
+
+    def reset(self) -> None:
+        """Réarme après un thaw valide : le prochain gel doit être vu."""
+        with self._lock:
+            self._stop.set()
+            self._hit.clear()
+            self._detail = ""
+            self._settled = False
+            self._thread = None
+        self.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread = None
 
 
 def empty_state() -> dict:
@@ -2184,27 +2416,40 @@ def read_liveness(cfg: Config) -> dict | None:
     return data
 
 
+#: #9994 : le guetteur et la boucle écrivent tous deux la preuve de vie ; le
+#: fichier temporaire de `_write_json` est unique par PID, pas par fil.
+_LIVENESS_WRITE_LOCK = threading.Lock()
+
+
 def write_liveness(cfg: Config, state: str, *, hold_file: str | None = None,
                    hold_reason: str = "", since: float | None = None,
-                   now: float | None = None, log=None) -> bool:
+                   now: float | None = None, quiescent: bool | None = None,
+                   log=None) -> bool:
     """#9677 : la preuve de vie du SEUL service de longue durée.
 
     Un `--once` ne l'écrit pas : un passage récent ne doit pas faire croire
     qu'un service tourne. Elle porte le PID, l'hôte et le jeton de run, pour
     que la sonde distingue un service vivant d'un processus mort laissé
-    frais. Best-effort : un état illisible est journalisé, jamais fatal au
-    passage (le service a d'autres preuves à produire).
+    frais. #9994 : `quiescent` dit, sous hold, si le bail/verrou est rendu
+    (`true`) ou si le règlement est encore en cours (`false`) — la sonde ne
+    signale la quiescence qu'une fois le service arrêté proprement. Un état
+    `running` est quiescent par construction. Best-effort : un état illisible
+    est journalisé, jamais fatal au passage (le service a d'autres preuves à
+    produire).
     """
     now = time.time() if now is None else float(now)
+    quiet = (state == "running") if quiescent is None else bool(quiescent)
     doc = {"schema": PROBE_SCHEMA, "state": state,
            "pid": os.getpid(),
            "host": str(getattr(cfg, "host", None) or ""),
            "run": _STATE_RUN,
            "since": float(now if since is None else since),
            "updated_at": now,
-           "hold": hold_file, "hold_reason": hold_reason}
+           "hold": hold_file, "hold_reason": hold_reason,
+           "quiescent": quiet}
     try:
-        _write_json(liveness_path(cfg), doc)
+        with _LIVENESS_WRITE_LOCK:
+            _write_json(liveness_path(cfg), doc)
     except OSError as exc:
         if log:
             log("liveness state unwritable (%s): the probe may report dead" % exc)
@@ -2446,7 +2691,9 @@ def probe(cfg: Config, *, now: float | None = None,
     frais dont le PID est mort vaut `dead`. `running` (le service passe),
     `held` (il est tenu par un hold) et `dead` (aucune preuve fraîche, ou
     processus disparu) sont donc distincts ; un `--once` récent ne fait pas
-    croire qu'un service tourne.
+    croire qu'un service tourne. #9994 : sous `held`, `quiescent` vaut `false`
+    tant que le bail/verrou n'est pas rendu (service vivant, règlement en
+    cours) et `true` une fois le service arrêté proprement.
     """
     now = time.time() if now is None else float(now)
     path = liveness_path(cfg)
@@ -2455,6 +2702,9 @@ def probe(cfg: Config, *, now: float | None = None,
     except OSError:
         age = None
     doc = read_liveness(cfg)
+    quiescent = None if doc is None else doc.get("quiescent")
+    if not isinstance(quiescent, bool):
+        quiescent = None
     state = "dead"
     if doc is not None and age is not None and age <= float(stale_s):
         pid = doc.get("pid")
@@ -2473,7 +2723,8 @@ def probe(cfg: Config, *, now: float | None = None,
             "pid": None if doc is None else doc.get("pid"),
             "host": None if doc is None else doc.get("host"),
             "hold": None if doc is None else doc.get("hold"),
-            "hold_reason": "" if doc is None else str(doc.get("hold_reason") or "")}
+            "hold_reason": "" if doc is None else str(doc.get("hold_reason") or ""),
+            "quiescent": quiescent}
 
 
 def probe_interval(cfg: Config, args) -> float:
@@ -2510,6 +2761,10 @@ def cmd_probe(cfg: Config, args) -> int:
             line += " (last pass %ds ago" % int(result["age_s"])
             if result["state"] == "held" and result.get("hold_reason"):
                 line += "; %s" % result["hold_reason"]
+            if result["state"] == "held" and result.get("quiescent") is False:
+                line += "; settlement in progress"
+            elif result["state"] == "held" and result.get("quiescent") is True:
+                line += "; quiescent"
             line += ")"
         print(line)
     return 0 if result["state"] != "dead" else 1
@@ -2557,12 +2812,19 @@ def reclaim_dead_local_state(db, cfg: Config, *, log=None) -> dict | None:
 
 def release_shared_state(db, lease, *, cfg: Config | None = None,
                          log=None) -> bool:
-    """Rend le bail, au mieux, même si la connexion de la passe est morte.
+    """Rend le bail ; True seulement quand le serveur a répondu (#9994 B2).
 
     #3913 : le rendu de la boucle `main` passait par la connexion qui venait
     de tomber (redémarrage de la base) ; l'échec était avalé et le bail restait
     orphelin jusqu'à son expiration. Une connexion NEUVE, ouverte seulement
     pour ce geste, rend le bail tout de suite quand la base est revenue.
+
+    #9994 B1 : le booléen est une **preuve serveur**, pas le succès de cette
+    tentative. `release_state` rend `False` quand le bail n'est plus le nôtre
+    (déjà rendu, ou perdu au profit d'un autre epoch) : le serveur a répondu,
+    on ne le tient plus, donc la libération est acquise. `False` est réservé à
+    l'absence de réponse — exception sur la connexion de la passe ET sur la
+    connexion neuve — où rien ne prouve la libération.
     """
     if lease is None:
         return True
@@ -2570,10 +2832,17 @@ def release_shared_state(db, lease, *, cfg: Config | None = None,
     if stop is not None:
         stop()
     owner, epoch = lease
+
+    def answered(conn) -> bool:
+        # Un `False` de `release_state` est une réponse, pas un échec : le
+        # serveur ne connaît plus ce bail à cet epoch (déjà rendu, ou
+        # remplacé). Seule une exception laisse la libération non prouvée.
+        storage.of(conn).notify_liveness.release_state(STATE_SCOPE, owner, epoch)
+        return True
+
     first: Exception | None = None
     try:
-        return storage.of(db).notify_liveness.release_state(
-            STATE_SCOPE, owner, epoch)
+        return answered(db)
     except Exception as exc:  # noqa: BLE001 — la connexion de la passe est morte
         first = exc
     if cfg is None:
@@ -2581,8 +2850,7 @@ def release_shared_state(db, lease, *, cfg: Config | None = None,
     fresh = None
     try:
         fresh = db_mod.connect(cfg)
-        released = storage.of(fresh).notify_liveness.release_state(
-            STATE_SCOPE, owner, epoch)
+        answered(fresh)
     except Exception:  # noqa: BLE001 — la base peut être encore en redémarrage
         return False
     finally:
@@ -2591,10 +2859,29 @@ def release_shared_state(db, lease, *, cfg: Config | None = None,
                 fresh.close()
             except Exception:
                 pass
-    if released and log:
-        log("shared delivery state lease released on a new connection (%s)"
-            % first)
-    return released
+    if log:
+        log("shared delivery state lease released or already gone on a new "
+            "connection (%s)" % first)
+    return True
+
+
+def release_for_hold(db, lease, *, cfg: Config | None = None, log=None):
+    """#9994 B2 : rend le bail avant d'annoncer la quiescence.
+
+    `None` seulement sur preuve serveur : `release_shared_state` a obtenu une
+    réponse (bail rendu, ou bail déjà absent à cet epoch). Une base
+    injoignable ne prouve rien : le bail est rendu à l'appelant pour un nouvel
+    essai, sans limite. L'échéance locale n'est **pas** une preuve : elle est
+    ancrée avant l'appel d'acquisition/renouvellement, donc elle précède
+    l'expiration serveur, et un renouvellement appliqué côté serveur dont la
+    réponse s'est perdue peut prolonger le bail sans avancer cette échéance
+    (#3913, relecture cx2 #9994 B1).
+    """
+    if lease is None:
+        return None
+    if release_shared_state(db, lease, cfg=cfg, log=log):
+        return None
+    return lease
 
 
 def enter_shared_state(db, notifier, cfg: Config, *, dry_run: bool = False,
@@ -2614,6 +2901,12 @@ def enter_shared_state(db, notifier, cfg: Config, *, dry_run: bool = False,
     interval = STATE_RENEW_S if renew_s is None else float(renew_s)
     #: aucun bail périmé d'un appel antérieur ne doit autoriser la suite
     notifier.lease = None
+    #: #9994 : ne pas prendre le bail (une écriture) si un gel a été vu entre
+    #: le dernier point de passage et cet appel.
+    watch = getattr(notifier, "hold_watch", None)
+    if watch is not None and watch.tripped():
+        log("maintenance hold raised before the shared state lease: standing by")
+        return None, False
     if dry_run:
         shared = load_shared_state(db)
         if shared is not None:
@@ -3014,6 +3307,26 @@ class Notifier:
         #: #9928 : la base de la passe courante, pour marquer un avis livré
         #: dès qu'un canal direct a livré (jamais pendant `--dry-run`).
         self._run_db = None
+        #: #9994 : guetteur du hold pendant une passe (`cmd_notify` le pose) ;
+        #: quand il a vu un gel, plus aucune nouvelle livraison ni écriture
+        #: applicative : `_effects_open` ferme tous les chemins d'effet.
+        self.hold_watch = None
+
+    def _hold_tripped(self) -> bool:
+        """Un gel a-t-il été vu PENDANT la passe en cours ? (#9994)"""
+        watch = self.hold_watch
+        return bool(watch is not None and watch.tripped())
+
+    def _effects_open(self) -> bool:
+        """Un effet (envoi, écriture, dépôt) est-il encore permis ?
+
+        #3913 : le bail partagé doit être vivant. #9994 : un gel apparu
+        pendant la passe ferme aussi les effets, sans attendre le tour
+        suivant. La coupure est consommée aux points de passage (avant un
+        envoi, avant une passe mécanique, entre deux alertes) : le bail et
+        les verrous se règlent ensuite, hors de ces chemins.
+        """
+        return not self._hold_tripped() and self._delivery_open()
 
     def _quiet_state(self, human: str, now: float) -> quiet_mod.State:
         """L'état d'heures calmes de `human`, calculé une fois par passe."""
@@ -3160,6 +3473,13 @@ class Notifier:
         # auditeur, #3202).
         if selected is not None and "alerts" not in selected:
             return self._run_tail(db, now, selected)
+        # #9994 : un gel vu pendant le calcul des alertes arrête la passe
+        # avant toute nouvelle livraison ou écriture applicative ; aucune
+        # passe mécanique ne prend le relais.
+        if self._hold_tripped():
+            self.log("maintenance hold raised during the pass: no new delivery, "
+                     "no application write")
+            return []
         # #3913 B1 : le bail peut s'être perdu ENTRE la prise et ce passage
         # (passe retardée, base tombée). Ne rien battre ni pousser : le
         # nouveau détenteur livre et son état fait foi ; les passes
@@ -3226,6 +3546,11 @@ class Notifier:
         # la première écriture (les accusés) et la première poussée, on
         # reprend le verdict : un détenteur périmé se tait, même si son
         # échéance locale n'a pas encore été vue par le fil de renouvellement.
+        # #9994 : un gel apparu pendant cette lecture arrête ici aussi.
+        if self._hold_tripped():
+            self.log("maintenance hold raised during the pass: no new delivery, "
+                     "no application write")
+            return []
         if not self._delivery_open():
             return self._tail_without_alerts(db, now, selected)
         records: list = []
@@ -3323,6 +3648,13 @@ class Notifier:
             self._resolved(key, entry, now, db=db)
             self._event(db, "alert.resolved", key, entry["alert"])
         for key, alert in wanted.items():
+            # #9994 : un gel apparu pendant la passe arrête la boucle avant
+            # la prochaine levée ou le prochain envoi ; l'état de cette passe
+            # n'est pas enregistré (aucune écriture applicative).
+            if self._hold_tripped():
+                self.log("maintenance hold raised during the pass: alert delivery "
+                         "stopped, nothing new sent")
+                return records
             entry = active.get(key)
             subjects = subjects_by_key[key]
             human, _ = (routes[id(alert)] if id(alert) in routes
@@ -3462,7 +3794,9 @@ class Notifier:
         """
         records: list = []
         self._records = records
-        if "take" in selected:
+        # #9994 : un gel vu avant ou entre deux passes mécaniques ferme la
+        # suite : aucune nouvelle écriture applicative ne commence.
+        if "take" in selected and not self._hold_tripped():
             from . import alert_ack
             thresholds = alert_ack.default_thresholds()
             gate_cache = self.state.get("gates")
@@ -3477,23 +3811,27 @@ class Notifier:
                     self.cfg, db, now=now, local_pool=False,
                     gate_cache=gate_cache, disk_episodes=disk_episodes,
                     **thresholds)
-            if self.handoff:
+            if self.handoff and not self._hold_tripped():
                 self._budget_handoff(db, now)
-            if self.take:
+            if self.take and not self._hold_tripped():
                 self._auto_take(db, current, now)
-                self._queue_fill(db, now)
-            if self.wip:
+                if not self._hold_tripped():
+                    self._queue_fill(db, now)
+            if self.wip and not self._hold_tripped():
                 self._wip_sweep(db, now)
-        if "issues" in selected:
+        if "issues" in selected and not self._hold_tripped():
             self._github_issues(db, now)
-        if "github-watch" in selected:
+        if "github-watch" in selected and not self._hold_tripped():
             self._github_inputs(db, now)
-        if "ci" in selected:
+        if "ci" in selected and not self._hold_tripped():
             self._ci_failures(db)
-        if "fingerprints" in selected:
+        if "fingerprints" in selected and not self._hold_tripped():
             self._fingerprints(db, now)
-        if "coherence" in selected:
+        if "coherence" in selected and not self._hold_tripped():
             self._coherence(db, now)
+        if self._hold_tripped():
+            self.log("maintenance hold raised during the pass: no new delivery, "
+                     "no application write")
         return records
 
     def run_local_pass(self, now: float | None = None) -> list:
@@ -3519,6 +3857,11 @@ class Notifier:
         self._run_db = None
         self._quiet_members = None
         self._quiet_states = {}
+        # #9994 : un gel vu avant le passage local le coupe avant ses trois
+        # sources (console du pool, bases secondaires, santé).
+        if self._hold_tripped():
+            self.log("maintenance hold raised before the local pass: no source read")
+            return records
         from . import db_sante, migration_alerts, pgbouncer_local
         unobserved: set[str] = set()
         try:
@@ -3552,6 +3895,12 @@ class Notifier:
         wanted = {key_of(a): a for a in current if a.get("type") in self.ncfg.types}
         active = self.state["active"]
         for key, alert in wanted.items():
+            # #9994 : le gel apparu pendant la lecture locale arrête la
+            # livraison avant le prochain envoi.
+            if self._hold_tripped():
+                self.log("maintenance hold raised during the pass: local delivery "
+                         "stopped, nothing new sent")
+                return records
             # Une source qui represse la même clé annule le tombstone de
             # résolution en attente de fusion (#3576, relecture dev4).
             self.local_resolved_keys.discard(key)
@@ -3719,6 +4068,9 @@ class Notifier:
         (`plan_github.Projector`). Sans cette clé, seule la capacité passe ;
         une erreur (GitHub,
         `gh`, base) est journalisée et ne touche jamais aux alertes."""
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
         from . import capacity_replan
         capacity_replan.tick(self.cfg, db, now=now, dry_run=self.dry_run, log=self.log)
         if not getattr(self.cfg, "github", None):
@@ -3741,6 +4093,9 @@ class Notifier:
         absent (#3327). The watcher's own host gate (``role_run``) decides
         whether this host may run.
         """
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
         from . import github_watch
         try:
             if self._github_watcher is None:
@@ -3754,6 +4109,9 @@ class Notifier:
     def _ci_failures(self, db) -> None:
         """Le relevé de la CI (`ci.Watcher`), sur le même hôte désigné que les
         issues (`github.host`). Une erreur est journalisée, jamais fatale."""
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
         if not getattr(self.cfg, "github", None):
             return
         from . import ci
@@ -3776,6 +4134,9 @@ class Notifier:
         complet ne la lance jamais : elle n'est admise que sous `ameesh role
         run`, où le bail désigne un seul hôte.
         """
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
         from . import backlog_coherence
         if not (os.environ.get("AMEESH_ROLE") or "").strip():
             raise backlog_coherence.CoherenceError(
@@ -3798,6 +4159,9 @@ class Notifier:
         l'exécute jamais ; un `--only fingerprints` lancé hors du rôle refuse
         explicitement, comme une source sans jeton.
         """
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
         from . import fingerprints
         if not (os.environ.get("AMEESH_ROLE") or "").strip():
             raise fingerprints.FingerprintError(
@@ -3813,6 +4177,8 @@ class Notifier:
 
     # -- prise automatique (L119, décision 0037) ------------------------------
     def _auto_take(self, db, current: list, now: float) -> None:
+        if self._hold_tripped():
+            return
         from . import backlog, planned_waits
         try:
             # #7940 N2 : une seule lecture des routes humaines pour la passe.
@@ -3852,6 +4218,9 @@ class Notifier:
     def _queue_fill(self, db, now: float) -> None:
         """#3256 A : le lot de découpage d'un projet dont la file est vide alors
         que la capacité est là ; repli de l'auditeur, sommeil et réveil."""
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
         from . import file_decoupage
         try:
             gestures = file_decoupage.run(self.cfg, db, now=now, state=self.state,
@@ -3873,6 +4242,9 @@ class Notifier:
         """Rend à la file le surplus des agents au-dessus du plafond (§4).
         Sans `--wip-apply` — et sous le `--dry-run` global — le passage ne rend
         rien : il ne fait que relever (`a_blanc`)."""
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
         from . import wip as wip_mod
         dry = bool(self.dry_run or not self.wip.get("apply"))
         try:
@@ -3891,6 +4263,8 @@ class Notifier:
             self._record("wip_return", entry, "a_blanc" if dry else "rendu", {})
 
     def _budget_handoff(self, db, now: float) -> None:
+        if self._hold_tripped():
+            return
         from . import handoff
         try:
             moved = handoff.budget_handoff(self.cfg, db, now=now, dry_run=self.dry_run,
@@ -3958,7 +4332,7 @@ class Notifier:
     def _event(self, db, kind: str, key: str, alert: dict) -> None:
         """L85: the alert in the event log (`GET /api/v1/events`); a base
         error is said, never fatal to the pass."""
-        if self.dry_run or db is None or not self._delivery_open():
+        if self.dry_run or db is None or not self._effects_open():
             return
         from . import events
         data = {name: alert.get(name) for name in ("agent", "lot", "host")
@@ -3973,7 +4347,7 @@ class Notifier:
     def _journal_capacity(self, db, current: list, now: float) -> None:
         """#5912: reserved-capacity alerts journaled although they are not in
         `notify.types` (`host_capacity_alerts.journal`); never fatal."""
-        if self.dry_run or db is None or not self._delivery_open():
+        if self.dry_run or db is None or not self._effects_open():
             return
         from . import events, host_capacity_alerts
 
@@ -4181,7 +4555,7 @@ class Notifier:
         self._raise_direct(entry, entry.get("human"), now, first=False)
 
     def _raise(self, entry: dict, router: Router, now: float, db=None) -> None:
-        if not self._delivery_open():
+        if not self._effects_open():
             return
         alert = entry["alert"]
         first = entry["status"] == "nouvelle"
@@ -4283,7 +4657,10 @@ class Notifier:
         seen again (delivered by another notifier or pruned) leaves the state
         without a resolution: a notice has no open state to close.
         """
-        if db is None or not self._delivery_open():
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
+        if db is None or not self._effects_open():
             return
         if not self.dry_run:
             try:
@@ -4361,7 +4738,10 @@ class Notifier:
         leaving it waiting forever. The DB mark is conditional on `pending`,
         so a row delivered by another notifier is never overwritten.
         """
-        if db is None or self.dry_run or not self._delivery_open():
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
+        if db is None or self.dry_run or not self._effects_open():
             return
         notices = self.state.get("notices")
         if not isinstance(notices, dict):
@@ -4439,7 +4819,10 @@ class Notifier:
         (`pause_notices_unrouted`, #8431) ; la passe suivante réessaie quand
         même. Jamais fatal au passage.
         """
-        if db is None or not self._delivery_open() or self.dry_run:
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
+        if db is None or not self._effects_open() or self.dry_run:
             return
         try:
             listing = storage.of(db).operations.listing()
@@ -4522,7 +4905,10 @@ class Notifier:
         d'une passe (perte projetée qui oscille autour du seuil) ne refait pas
         briefer la même fenêtre avant la relance de 6 h. Indépendant de
         `notify.types` (qui ne règle que l'humain). Jamais fatal au passage."""
-        if not self._delivery_open():
+        # #9994 : un gel vu avant cette passe mécanique la coupe.
+        if self._hold_tripped():
+            return
+        if not self._effects_open():
             return
         sent = self.state["briefs"]
         # #3007 : le brief de `notify_undeliverable` dépend de la vie de CE
@@ -5050,7 +5436,7 @@ class Notifier:
                 avatar_names=(avatar,) if avatar else (),
                 desk_names=route_names)
             for name, text in sorted(briefs.items()):
-                if not self._delivery_open():
+                if not self._effects_open():
                     break
                 if self.dry_run:
                     self.log("[%s] mail to %s (dry run): %s" % (kind, name, text))
@@ -5273,7 +5659,7 @@ class Notifier:
         self._record("resolved", entry, "avatar", {})
 
     def _resolved(self, key: str, entry: dict, now: float, db=None) -> None:
-        if not self._delivery_open():
+        if not self._effects_open():
             return
         alert, human = entry["alert"], entry.get("human")
         status = entry.get("status")
@@ -5346,7 +5732,7 @@ class Notifier:
                 if not st.get("ok") and st.get("attempts", 0) < self.ncfg.max_attempts]
 
     def _retry(self, entry: dict, event: str, now: float, db=None) -> None:
-        if not self._delivery_open():
+        if not self._effects_open():
             return
         if event == "raised" and entry.get("status") == "avatar":
             self._avatar_followup(entry, now, db)
@@ -5355,7 +5741,7 @@ class Notifier:
             self._attempt(entry, event, now)
 
     def _attempt(self, entry: dict, event: str, now: float) -> None:
-        if not self._delivery_open():
+        if not self._effects_open():
             return
         message = render(entry["alert"], event, now, raised_ts=entry.get("raised_ts"))
         # #3536 : l'identité que porte un canal qui en a besoin — le registre
@@ -5471,7 +5857,7 @@ class Notifier:
     def _attempt_fallback(self, entry: dict, name: str, message: Message,
                           now: float) -> str | None:
         """Envoie (ou annule) un repli en attente ; rend le résultat du journal."""
-        if not self._delivery_open():
+        if not self._effects_open():
             return None
         st = entry["channels"][name]
         if st.get("ok"):
@@ -5514,9 +5900,12 @@ class Notifier:
         return "failed: %s" % failure
 
     def _send(self, channel: Channel, message: Message) -> tuple:
-        if not self._delivery_open():
+        if not self._effects_open():
             # Dernier verrou : un chemin d'envoi ajouté plus tard ne peut pas
-            # pousser depuis un détenteur périmé, même s'il a oublié son garde.
+            # pousser depuis un détenteur périmé, même s'il a oublié son garde ;
+            # #9994 : ni depuis une passe où un gel vient d'être vu.
+            if self._hold_tripped():
+                return False, ChannelError("maintenance hold")
             return False, ChannelError("alerts delivery lease lost")
         try:
             self.sender.send(channel, message)
@@ -5894,7 +6283,7 @@ class Notifier:
         self._summary_clear_episode(bucket)
 
     def _summaries(self, now: float) -> None:
-        if not self._delivery_open():
+        if not self._effects_open():
             return
         for human in list(self.state["summary"]):
             bucket = self._bucket(human)
@@ -6171,6 +6560,16 @@ def build_parser() -> argparse.ArgumentParser:
                              "pass runs and nothing is written to the database, "
                              "the process stays alive and its liveness state is "
                              "refreshed (default: $%s)" % HOLD_ENV)
+    parser.add_argument("--hold-strict", action="store_true", default=None,
+                        help="#9994: strict maintenance hold (opt-in). A configured "
+                             "but missing or unreadable file, a malformed payload or "
+                             "an incomplete thaw keeps notification held; only a valid "
+                             "thaw (boolean `frozen`, nonblank `actor` and `reason`, "
+                             "parseable `changed_at`) releases. A valid freeze during a "
+                             "pass stops new delivery and application writes, and the "
+                             "probe signals quiescence only after lease settlement. "
+                             "Off by default: deleting the file still releases "
+                             "(default: $%s)" % HOLD_STRICT_ENV)
     parser.add_argument("--probe", action="store_true",
                         help="#9677: read-only liveness state (`running`, "
                              "`held` or `dead`); exit 0 when alive, 1 when dead")
@@ -6390,6 +6789,15 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
     if alerts_pass and not ncfg.configured:
         _stderr_log("no channel configured (`notify` key of the host configuration: "
                     "routes, default): alerts will be logged, not sent")
+    # #9994 : le contrat strict est opt-in et n'a de sens qu'avec un chemin
+    # configuré ; sans chemin il ne protégerait rien, on refuse plutôt que de
+    # laisser un déploiement croire qu'il est tenu.
+    strict = hold_strict(args)
+    hold_file = hold_path(args)
+    if strict and not hold_file:
+        print("ameesh notify: --hold-strict requires --hold-file or %s"
+              % HOLD_ENV, file=sys.stderr)
+        return 2
     path = state_path(cfg)
     lock = None
     if alerts_pass and not args.dry_run:
@@ -6412,72 +6820,128 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                         wip=wip_settings(args), only=only, skip=skip)
     seuils = exploitation.thresholds(args)
     interval = _interval(args, ncfg)
-    hold_file = hold_path(args)
     holding = False
     db = None
     lease = None
     # #9677 : la preuve de vie porte l'origine du service, pas du passage.
     liveness_since = time.time()
+    # #9994 : le guetteur relit le hold pendant une passe ; un `--once` ou un
+    # `--dry-run` le garde pour la coupure mais ne publie pas de preuve de vie.
+    watch = HoldWatch(hold_file, strict=strict,
+                      cfg=None if (args.once or args.dry_run) else cfg,
+                      since=liveness_since, log=_stderr_log)
+    notifier.hold_watch = watch
 
-    def publish_liveness(state, hold_detail=""):
-        # Seul le service de longue durée prouve sa vie : un `--once` récent
-        # ne doit pas faire croire qu'un service tourne, et `--dry-run`
-        # n'écrit rien.
-        if args.once or args.dry_run:
-            return
-        write_liveness(cfg, state, hold_file=hold_file,
-                       hold_reason=hold_detail, since=liveness_since,
-                       log=_stderr_log)
+    def enter_hold(detail=""):
+        """Pose l'état tenu APRÈS le règlement du bail et de la connexion.
+
+        #9994 B2 : un rendu de bail qui échoue (base indisponible) n'autorise
+        # pas la quiescence. Le bail est conservé et retenté au tour suivant ;
+        `quiescent: false` reste publié jusqu'à un rendu réussi ou l'expiration
+        locale du bail. Rend `True` quand le règlement est établi.
+        """
+        nonlocal holding, db, lease
+        if not holding:
+            _stderr_log(hold_log("set", hold_file or "", detail))
+            holding = True
+        if lease is not None:
+            notifier.lease = None
+            lease = release_for_hold(db, lease, cfg=cfg, log=_stderr_log)
+            if lease is not None:
+                _stderr_log("maintenance hold: shared lease not released yet "
+                            "(database unavailable); quiescent stays false")
+        if db is not None:
+            # Rien ne sera lu ni écrit avant la levée : rendre la connexion,
+            # le premier passage après la levée en rouvrira une. Une base
+            # redémarrée pendant le hold ne laisse donc pas une connexion
+            # morte à réutiliser.
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001 — fermer ne fait pas le hold
+                pass
+            db = None
+        if lease is not None:
+            # #9994 B2 : la preuve annonce le règlement en cours, jamais une
+            # quiescence non prouvée ; le prochain tour retente le rendu.
+            watch.pending(detail)
+            return False
+        # #9994 : la quiescence n'est annoncée qu'ici, une fois le bail rendu
+        # (ou expiré) ; le guetteur ne peut plus republier un « non réglé ».
+        watch.settle(detail)
+        return True
 
     try:
+        # #9994 : le guetteur tourne aussi pour `--once` (il peut couper une
+        # passe longue) ; seul son témoin de vie est alors muet.
+        watch.start()
         while True:
             # #9677 : le hold se lit AVANT toute passe, la console locale
             # comprise : celle-ci ouvre les connexions secondaires de
             # `migration_alerts`/`pgbouncer` et peut livrer. Tenu, le service
             # ne touche ni la base ni l'état de livraison ; il reste vivant et
             # sa preuve de vie le dit, ce qui distingue « tenu » de « mort ».
-            # Un bail encore détenu (passage interrompu) est rendu proprement.
-            held, hold_detail = read_hold(hold_file)
+            held, hold_detail = read_hold(hold_file, strict=strict)
             if held:
-                if not holding:
-                    _stderr_log(hold_log("set", hold_file or "", hold_detail))
-                    holding = True
-                publish_liveness("held", hold_detail)
-                if lease is not None:
-                    notifier.lease = None
-                    release_shared_state(db, lease, cfg=cfg, log=_stderr_log)
-                    lease = None
-                if db is not None:
-                    # Rien ne sera lu ni écrit avant la levée : rendre la
-                    # connexion, le premier passage après la levée en rouvrira
-                    # une. Une base redémarrée pendant le hold ne laisse donc
-                    # pas une connexion morte à réutiliser.
-                    try:
-                        db.close()
-                    except Exception:  # noqa: BLE001 — fermer ne fait pas le hold
-                        pass
-                    db = None
+                enter_hold(hold_detail)
                 if args.once:
                     return 0
-                time.sleep(interval)
+                time.sleep(min(interval, HOLD_POLL_S))
                 continue
-            if holding:
+            if watch.tripped():
+                # #9994 : un gel vu pendant un passage et déjà levé (thaw
+                # valide) : régler ce qui restait, puis reprendre sans
+                # attendre le tour suivant.
+                if not enter_hold(watch.detail()):
+                    # #9994 B2 : rendu du bail non prouvé — rester tenu et
+                    # retenter, ne pas reprendre la livraison.
+                    if args.once:
+                        return 0
+                    time.sleep(min(interval, HOLD_POLL_S))
+                    continue
                 _stderr_log(hold_log("lifted", hold_file or ""))
                 holding = False
-            publish_liveness("running")
+                watch.reset()
+            elif holding:
+                if not enter_hold(""):
+                    if args.once:
+                        return 0
+                    time.sleep(min(interval, HOLD_POLL_S))
+                    continue
+                _stderr_log(hold_log("lifted", hold_file or ""))
+                holding = False
+                watch.reset()
+            watch.publish_running()
             # #532 : la console du pool local se lit depuis `cfg` seule, avant
             # la base — c'est ce qui fait survivre l'alerte au refus qu'elle
             # signale, puisque la base passe par ce même pool.
             if alerts_pass:
                 notifier.run_local_pass()
-                if not args.dry_run:
+                if not args.dry_run and not watch.tripped():
                     save_state(path, notifier.state)
+            if watch.tripped():
+                # #9994 : gel apparu pendant la partie locale — la partie
+                # partagée de la MÊME passe ne s'exécute pas ; aucune écriture
+                # de l'état local non plus.
+                enter_hold(watch.detail())
+                if args.once:
+                    return 0
+                time.sleep(min(interval, HOLD_POLL_S))
+                continue
             try:
                 if db is None:
                     db = db_mod.connect(cfg)
                     db_mod.require_schema(db)
                 migrations.require_compatible_writer(db)
                 if alerts_pass:
+                    # #9994 : ne pas prendre le bail si un gel est déjà vu
+                    # dans cette fenêtre (le prendre serait une écriture
+                    # applicative de plus).
+                    if watch.tripped():
+                        enter_hold(watch.detail())
+                        if args.once:
+                            return 0
+                        time.sleep(min(interval, HOLD_POLL_S))
+                        continue
                     # #3576 : l'état de livraison est partagé et un seul hôte
                     # livre. Sans le bail, ce passage se met en veille sans
                     # rien pousser ni écrire (l'autre hôte le fait).
@@ -6491,16 +6955,24 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                             rest = frozenset(only) - {"alerts"}
                         else:
                             rest = frozenset(ONLY_PASSES) - {"alerts"} - set(skip or ())
-                        if rest:
+                        if rest and not watch.tripped():
                             notifier.run_pass(db, thresholds=seuils, only=rest)
+                        if watch.tripped():
+                            enter_hold(watch.detail())
                         if args.once:
                             return 0
-                        time.sleep(interval)
+                        time.sleep(min(interval, HOLD_POLL_S) if watch.tripped()
+                                   else interval)
                         continue
-                notifier.run_pass(db, thresholds=seuils)
-                if alerts_pass and not args.dry_run:
+                if not watch.tripped():
+                    notifier.run_pass(db, thresholds=seuils)
+                if not watch.tripped() and alerts_pass and not args.dry_run:
                     # #3576 : le document partagé d'abord (le bail peut
                     # expirer), le miroir local ensuite quoi qu'il arrive.
+                    # #9994 : une passe coupée par un gel n'écrit pas le
+                    # document ; son bail est réglé par `enter_hold` plus bas,
+                    # qui ne publie pas la quiescence avant un rendu prouvé
+                    # (B2).
                     try:
                         leave_shared_state(db, notifier, lease, cfg=cfg)
                     finally:
@@ -6513,8 +6985,14 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                     # #3913 : la connexion de la passe vient de tomber ; le
                     # rendu tente une connexion neuve au lieu d'avaler l'échec.
                     notifier.lease = None
-                    release_shared_state(db, lease, cfg=cfg, log=_stderr_log)
-                    lease = None
+                    lease = release_for_hold(db, lease, cfg=cfg,
+                                             log=_stderr_log)
+                    if lease is not None and not watch.tripped():
+                        # Hors gel, un bail non rendu expirera ; la boucle
+                        # reprend un passage et réacquiert. Sous gel, il est
+                        # conservé pour `enter_hold` ci-dessous, qui retentera
+                        # avant d'annoncer la quiescence (B2).
+                        lease = None
                 if args.once:
                     raise
                 _stderr_log("database unavailable (%s): retrying in %ds" % (exc, interval))
@@ -6524,12 +7002,19 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                     except Exception:
                         pass
                     db = None
+            if watch.tripped():
+                enter_hold(watch.detail())
+                if args.once:
+                    return 0
+                time.sleep(min(interval, HOLD_POLL_S))
+                continue
             if args.once:
                 return 0
             time.sleep(interval)
     except KeyboardInterrupt:
         return 0
     finally:
+        watch.close()
         if lease is not None:
             notifier.lease = None
             release_shared_state(db, lease, cfg=cfg, log=_stderr_log)
