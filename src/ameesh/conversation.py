@@ -124,19 +124,22 @@ class Log:
         """At-least-once delivery; a failed post remains pending past detail
         retention, until thread retention (`prune`).
 
-        A private log (no project) publishes nothing: pending copies left by
-        an earlier, project-bound writer are acknowledged without a post, so
-        they are never replayed into a project feed (#7668)."""
-        if self.project is None:
-            with self.db.transaction() as tx:
-                store = storage.of(tx).conversations
-                for row in store.pending_threads(self.agent, limit=limit):
-                    store.thread_delivered(self.agent, int(row["seq"]), "")
-            return 0
+        For a private conversation, decide each pending copy by its own lot:
+        an old project-bound writer may have queued out-of-lot copies before
+        this reader opened a valid lot, or vice versa."""
         done = 0
         with self.db.transaction() as tx:
             store = storage.of(tx).conversations
-            for row in store.pending_threads(self.agent, limit=limit):
+            pending = store.pending_threads(self.agent, limit=limit)
+            private = self.project is None
+            if self.lot and pending and not private:
+                from . import registry
+                private = fil.private_conversation(registry.get(tx, self.agent), self.cfg)
+            for row in pending:
+                if private and (not row["lot"]
+                                or fil.lot_project(tx, row["lot"], require_read=True) != row["project"]):
+                    store.thread_delivered(self.agent, int(row["seq"]), "")
+                    continue
                 entry = fil.record(
                     self.cfg, tx, sender=row["author"],
                     recipients=[self.agent] if row["kind"] == "human_message" else [],
