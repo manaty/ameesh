@@ -11,14 +11,15 @@ Cause : `_planned_halt_until` (#8386/#9640) ne taisait qu'une VM lue arrêtée
 (`PLANNED_HALT_PROVIDER`). La branche « réveil » exige un `hook_state busy` ou
 une demande de retour (`return_requested_ts`), or le réveil demandé par
 l'adaptateur laisse `hook_state` à `idle-drained` et ne pose qu'une attente
-`busy` (`wait_state busy`, `updated_ts` réécrit) : la VM qui démarre tombait
-entre les deux branches, `_planned_halt_until` rendait None et l'alerte partait.
+`busy` (`wait_state busy`) : la VM qui démarre tombait entre les deux
+branches, `_planned_halt_until` rendait None et l'alerte partait.
 
 Témoins : sous release automatique, une VM lue `starting`/`running` (réveil en
-cours) ou `stopping` se tait, bornée par la dernière transition plus
-`host_release_boot_grace` ; passé la borne, l'alerte revient (le doute alerte).
-Une VM lue `stopped`/`stopped in place` reste tue sans échéance (#9640), et un
-état fournisseur illisible alerte.
+cours) ou `stopping` se tait, bornée par le début de l'attente (`hook_wait_ts`,
+à défaut la dernière transition `updated_ts`) plus `host_release_boot_grace` ;
+passé la borne, l'alerte revient (le doute alerte). Une VM lue
+`stopped`/`stopped in place` reste tue sans échéance (#9640), et un état
+fournisseur illisible alerte.
 """
 from __future__ import annotations
 
@@ -40,15 +41,16 @@ def control(**extra) -> dict:
     """La ligne de l'hôte à 19:01Z.
 
     Release automatique acquittée `idle-drained` à 18:58Z, aucun retour daté
-    ni demandé, et l'attente `busy` du réveil demandé par l'adaptateur : la
-    dernière transition (`updated_ts`, réécrit par `begin_transition` puis
-    `wait_transition`) date de 19:00Z.
+    ni demandé, et l'attente `busy` du réveil demandé par l'adaptateur, dont
+    le début (`hook_wait_ts`) et la dernière écriture (`updated_ts`) datent de
+    19:00Z. Les reprises de l'attente ne déplacent que `updated_ts`.
     """
     row = {"host": HOST, "mode": "draining", "release_state": "idle-drained",
            "hook_state": "idle-drained", "hook_wait_state": "busy",
            "claims_open": False, "automatic": True,
            "return_ts": None, "return_requested_ts": None,
            "released_ts": READING + 480.0,   # 18:58Z
+           "hook_wait_ts": READING + 600.0,  # 19:00Z, début de l'attente
            "updated_ts": READING + 600.0}    # 19:00Z, dernière transition
     row.update(extra)
     return row
@@ -123,10 +125,29 @@ class AutoWakeUnsampledTest(unittest.TestCase):
                          ["host_unsampled"])
 
     def test_a_transition_without_a_last_transition_alerts(self):
-        # Une transition sans instant ne borne rien : le doute alerte.
+        # Une transition sans début d'attente ni dernière transition ne borne
+        # rien : le doute alerte.
         self.assertEqual(
-            self.types(controls=[control(updated_ts=None)],
+            self.types(controls=[control(updated_ts=None, hook_wait_ts=None)],
                        provider="starting"), ["host_unsampled"])
+
+    def test_a_retried_wait_is_bounded_by_its_start(self):
+        # B de auditeur sur 039b24191 : chaque reprise de l'attente réécrit
+        # `updated_ts` (`begin_transition` puis `wait_transition`, retry 300 s
+        # sous une borne de 900 s) ; le début de l'attente (`hook_wait_ts`)
+        # est gardé d'une reprise à l'autre. Une VM toujours lue en transition
+        # au-delà de ce début plus la borne alerte, même quand la dernière
+        # reprise est récente ; en deçà, le silence tient.
+        wait_start = READING + 600.0
+        late = wait_start + 3600.0
+        retried = control(hook_wait_ts=wait_start, updated_ts=late - 60.0)
+        self.assertEqual(
+            self.types(now=late, controls=[retried], provider="running"),
+            ["host_unsampled"])
+        self.assertEqual(
+            self.types(now=wait_start + 900.0,
+                       controls=[control(hook_wait_ts=wait_start)],
+                       provider="running"), [])
 
     def test_the_window_before_the_release_is_sold_is_not_stale(self):
         # 18:57Z : la VM est déjà lue arrêtée mais la release n'est pas encore
