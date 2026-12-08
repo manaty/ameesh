@@ -5,9 +5,14 @@ Claude Code exécute un hook déclaré `asyncRewake` en tâche de fond et rouvre
 un tour quand ce hook sort en **code 2** ; son stderr est remis au modèle
 comme rappel système (qualifié sur 2.1.304 et 2.1.309, PTY, API simulée).
 `agent-mail wait` est une veille en **lecture seule** : elle sort 2 à
-l'arrivée d'un courrier non passif (`mail.passive_reason`), sans jamais
+l'arrivée d'un courrier non passif (`mail.passive_reason`) ou quand un
+lot assigné à l’avatar atteint une échéance admissible, sans jamais
 réserver ni marquer lu. Le hook agent-mail ordinaire reste donc le seul
 chemin d'acquittement, et aucune double remise n'est possible.
+
+Le bail, le lot et son échéance identifient le rappel enregistré sous le
+verrou du veilleur. Seul le hook ordinaire livre le lot et inscrit le reçu,
+au début de session, à la soumission d’un prompt ou au Stop.
 
 La veille ne réveille que le courrier **arrivé après son démarrage** : un
 message encore non lu au démarrage est déjà à la charge du hook ordinaire ;

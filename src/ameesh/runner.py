@@ -64,7 +64,7 @@ import time
 import uuid
 
 from . import account_budget, account_rotation, account_turn, adapters, admission_lock, auth_failure, canon as canon_mod, canon_sync
-from . import agent_names
+from . import agent_names, planned_waits
 from . import cost as cost_mod
 from . import cost_attribution
 from . import context_metrics, context_profile
@@ -793,27 +793,6 @@ def agent_adapter(harness: str, harness_bin: str | None,
 #: de tour, le relevé des vivants, les places tenues, la décision et
 #: l'écriture des réservations ; pris AVANT `Runner.lock`, jamais l'inverse.
 _SLOT_RESERVATIONS_LOCK = threading.Lock()
-
-#: #6134 : ce qui, dans le journal d'un lot, dit qu'une note a armé le réveil
-#: courant — `--wake-at` ajoute `[réveil programmé: …]` à sa note et
-#: `ameesh work wake` écrit `wake: … (due …)`. Une délivrance ou une annulation
-#: n'arme rien.
-_WAKE_ARM_MARK = "[réveil programmé:"
-_WAKE_ARM_PREFIX = "wake: "
-_WAKE_DONE_PREFIXES = ("wake: scheduled wake delivered", "wake: cancelled")
-
-
-def _wake_arming_event(events) -> dict | None:
-    """#6134 : le dernier événement qui a armé le réveil du lot, ou None."""
-    for event in events or ():
-        note = str(event.get("note") or "").strip()
-        if note.startswith(_WAKE_DONE_PREFIXES):
-            continue
-        if _WAKE_ARM_MARK in note.lower() or (
-                note.startswith(_WAKE_ARM_PREFIX) and "(due " in note):
-            return event
-    return None
-
 
 def _move_unsupported(worker) -> bool:
     """#7050 (B3) : l'exécuteur médié (L109) n'a pas `conversation_moves` à
@@ -8481,10 +8460,10 @@ class AgentWorker(threading.Thread):
     WAKE_CLAIM_RENEW_S = WAKE_CLAIM_TTL / 4.0
     #: #8285 : relecture d'un réveil reporté sur une demande humaine ouverte
     #: (et non toutes les 10 s du choix de tour)
-    FROZEN_WAKE_RECHECK_S = 60.0
+    FROZEN_WAKE_RECHECK_S = planned_waits.FROZEN_WAKE_RECHECK_S
     #: #8285 : un réveil reporté part au plus tard ce délai après son échéance,
     #: même si la demande reste ouverte sans échéance (filet, un tour par jour)
-    FROZEN_WAKE_MAX_DEFER_S = 24 * 3600.0
+    FROZEN_WAKE_MAX_DEFER_S = planned_waits.FROZEN_WAKE_MAX_DEFER_S
 
     def _hold_wake_claim(self, taken: dict) -> None:
         """#2614 : tient le bail du réveil réclamé, jusqu'à son oubli.
@@ -8556,25 +8535,12 @@ class AgentWorker(threading.Thread):
         le réveil reste délivré et l'annulation y est un suivi."""
         if getattr(self.runner, "mediated", False):
             return "", None  # le journal du lot n'est pas au contrat médié
-        from . import planned_waits
         try:
-            arm = _wake_arming_event(
-                storage.of(self.db).work.events(int(lot), 200))
-            if arm is None or not planned_waits.is_hold_note(arm.get("note")):
-                return "", None
-            holds = planned_waits.active_holds(
-                self.db,
-                storage.of(self.db).progress.lot_hold_events(
-                    [int(lot)], planned_waits.HOLD_NOTE_PATTERNS),
-                cfg=self.cfg)
+            return planned_waits.abandoned_wake_hold(self.db, lot, cfg=self.cfg)
         except (db_mod.DbError, AttributeError) as exc:
             log_async("[%s] wake arming note unreadable for lot #%s (%s)"
                       % (self.name, lot, exc))
             return "", None
-        if (holds.get(int(lot)) or {}).get(str(arm.get("actor") or "")):
-            return "", None
-        return ("the hold note that armed it (%s) was lifted before delivery"
-                % (arm.get("actor") or "unknown author"), arm.get("id"))
 
     def _wake_frozen_on_human(self, lot: int, wake_ts: float, now: float) -> str:
         """#8285 : le réveil échu porte-t-il sur une situation figée ?
@@ -20836,6 +20802,12 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
             argv = [*argv[:offset], *avatar_applied.args, *argv[offset:]]
         env = _attach_env(cfg, name, lease_owner, epoch,
                           agent.get("harness") or "", human=human)
+        # Resolve the avatar once at attach time, outside latency-sensitive hooks.
+        from . import avatars
+        attach_canons = avatars.canons(cfg)
+        avatar = avatars.is_avatar_in(attach_canons, name,
+                                     row_canon=agent.get("canon"))
+        env["AMEESH_ATTACHED_AVATAR"] = "1" if avatar else "0"
         if avatar_applied is not None:
             # #7859: same read journal as a driven turn; the attach wake hook
             # below adds its own SessionStart/Stop settings.
@@ -20913,17 +20885,17 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
         else:
             log_async("[%s] native wake hook skipped: %s" % (name, wake.reason))
         log_async("[%s] interactive session: %s" % (name, " ".join(argv)))
-        from . import auditor as auditor_mod, canon as canon_mod
+        from . import auditor as auditor_mod
         from .platform import child_environment
         # #6287 : l'agent dont la fiche du canon propriétaire déclare le rôle
         # auditeur reçoit son propre DSN en lecture seule ; la variable n'existe
-        # que sur l'unité qui la pose, et le canon n'est chargé que dans ce cas.
+        # que sur l'unité qui la pose.
         # #7661 : le nom de la persona ne suffit plus, seule la fiche décide ;
         # sans canon chargé, la projection `roles` du registre fait foi.
         dsn_name = next(iter(child_environment.AUDITOR_CREDENTIALS), "")
         auditor = bool(dsn_name and os.environ.get(dsn_name)) \
             and auditor_mod.is_auditor(
-                db, name, canon_mod.load_configured(cfg), agent)
+                db, name, attach_canons, agent)
         try:
             avatar_tools.record(db, name, avatar_applied, "attach")
         except (db_mod.DbError, spawn_policy.SpawnToolsError) as exc:
