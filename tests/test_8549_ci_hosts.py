@@ -227,7 +227,12 @@ class HostsFileTest(unittest.TestCase):
         self.assertEqual(len(slots), 24)
         self.assertEqual({host for host, _ in slots},
                          {"ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"})
-        self.assertEqual({speed for _, speed in slots}, {1.0})
+        # #10055 : le 8/12, ci-2 est sur un EPYC 7401P, deux fois plus lent
+        # que les EPYC 7402P de ci-1/ci-3 ; ces valeurs sont remesurées quand
+        # le placement des VM change (voir docs/EXPLOITATION.md).
+        expected = {"ameesh-ci-1": 1.0, "ameesh-ci-2": 0.5, "ameesh-ci-3": 1.0}
+        for host, speed in slots:
+            self.assertEqual(speed, expected[host])
 
     def test_missing_or_unreadable_file_never_routes(self):
         self.assertEqual(plan.hosts_from_file("/nonexistent/hotes.json"), ("", ""))
