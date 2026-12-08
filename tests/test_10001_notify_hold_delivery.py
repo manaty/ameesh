@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10001 : un gel en cours de passe ne renvoie pas les alertes déjà livrées.
+
+Le gel de #9994 coupe une passe au point de passage suivant : les envois déjà
+partis sont bien dans `Notifier.state`, mais la passe n'atteint plus
+`leave_shared_state`. Au thaw, l'état partagé ne connaît donc pas ces
+livraisons et l'alerte repart. Témoins :
+
+* une livraison faite avant le gel est écrite dans l'état partagé (registre
+  `notified`, canaux du document `active`) avant le rendu du bail, et le
+  miroir local la porte aussi ;
+* après un thaw valide, la passe suivante recharge cet état et ne renvoie
+  pas l'alerte (`_already_notified`, `_retry` sans canal en attente) ;
+* même chose pour une alerte locale coupée pendant la partie locale : le
+  miroir local suffit, sans connexion à la base ;
+* l'écriture de règlement n'est pas une nouvelle action : sans livraison,
+  aucune écriture n'est ajoutée par le gel (couvert aussi par #9994).
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import json
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from ameesh import notify
+
+from .support import PgTestCase
+
+
+def ncfg():
+    return notify.parse_config({
+        "routes": {"human:owner": ["ntfy"]},
+        "channels": {"ntfy": {"url": "https://ntfy.example", "topic": "t"}},
+    })
+
+
+def freeze_payload():
+    return {"frozen": True, "actor": "smichea", "reason": "schema cut-over",
+            "changed_at": "2026-12-07T22:00:00Z"}
+
+
+def thaw_payload():
+    return {"frozen": False, "actor": "smichea", "reason": "cut-over done",
+            "changed_at": "2026-12-07T22:30:00Z"}
+
+
+def write_json(path, payload):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+
+
+_REAL_SLEEP = time.sleep
+
+
+def wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        _REAL_SLEEP(0.01)
+    return False
+
+
+ALERT = {"type": "dead_runner", "agent": "mty-amh-impl-03",
+         "host": "ameesh-agents-1", "since": 1796000000,
+         "detail": "runner lost"}
+
+
+class FakeSender:
+    """Un canal qui livrerait sans réseau ; il garde les envois observés."""
+
+    def __init__(self, sent):
+        self.sent = sent
+
+    def send(self, channel, message):
+        self.sent.append((channel.name, message))
+
+
+def entry(key, now):
+    return {"alert": dict(ALERT), "key": key, "raised_ts": now,
+            "human": "human:owner", "source": "test", "status": "envoi",
+            "channels": {"ntfy": {"ok": False, "attempts": 0, "error": None}}}
+
+
+class HoldDeliveryStateTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE notify_state")
+        self.dir = tempfile.mkdtemp(prefix="10001-", dir=self.tmp)
+        self.cfg = dataclasses.replace(self.cfg, host="agents-10001",
+                                       state_dir=self.dir)
+        self.hold = os.path.join(self.tmp, "writer-freeze")
+        self.path = notify.state_path(self.cfg)
+        self.key = notify.key_of(ALERT)
+
+    @contextlib.contextmanager
+    def patched(self, *, connect=True, run_pass=None, run_local=None):
+        patches = [
+            mock.patch.object(notify.Notifier, "run_pass",
+                              mock.Mock(return_value=[]) if run_pass is None
+                              else run_pass),
+            mock.patch.object(notify.Notifier, "run_local_pass",
+                              mock.Mock(return_value=[]) if run_local is None
+                              else run_local),
+            mock.patch.object(notify.db_mod, "require_schema"),
+            mock.patch.object(notify.migrations, "require_compatible_writer"),
+        ]
+        if connect:
+            patches.append(mock.patch.object(notify.db_mod, "connect",
+                                             return_value=self.db))
+        else:
+            patches.append(mock.patch.object(
+                notify.db_mod, "connect",
+                side_effect=AssertionError("database access during the cut")))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            yield
+
+    def once(self):
+        return notify.cmd_notify(self.cfg, ncfg(), notify.build_parser().parse_args(
+            ["--once", "--hold-file", self.hold, "--hold-strict"]))
+
+    def test_a_delivery_before_the_freeze_is_saved_and_not_resent(self):
+        write_json(self.hold, thaw_payload())
+        sent = []
+        seen = {}
+
+        def first_pass(notifier, db, current=None, thresholds=None, only=None):
+            seen["notifier"] = notifier
+            notifier.sender = FakeSender(sent)
+            item = entry(self.key, time.time())
+            notifier.state["active"][self.key] = item
+            notifier._attempt(item, "raised", time.time())
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(notifier.delivery_dirty)
+            write_json(self.hold, freeze_payload())
+            self.assertTrue(wait_until(notifier.hold_watch.tripped))
+            return []
+
+        with self.patched(run_pass=first_pass):
+            self.assertEqual(self.once(), 0)
+        self.assertEqual(len(sent), 1)
+        # Le gel a écrit l'état acquis avant de rendre le bail.
+        shared = notify.load_shared_state(self.db)
+        self.assertIsNotNone(shared)
+        self.assertTrue(shared["notified"])
+        self.assertTrue(shared["active"][self.key]["channels"]["ntfy"]["ok"])
+        local = notify.load_state(self.path)
+        self.assertTrue(local["notified"])
+        self.assertTrue(local["active"][self.key]["channels"]["ntfy"]["ok"])
+        # L'écriture a précédé le rendu : le bail est déjà rendu, la preuve
+        # de vie peut annoncer la quiescence.
+        self.assertIsNone(
+            notify.storage.of(self.db).notify_liveness.state_lease("alerts"))
+        self.assertFalse(seen["notifier"].delivery_dirty)
+
+        # Après thaw, la passe recharge cet état et ne renvoie pas l'alerte.
+        def second_pass(notifier, db, current=None, thresholds=None, only=None):
+            notifier.sender = FakeSender(sent)
+            item = notifier.state["active"][self.key]
+            self.assertTrue(notifier._already_notified(item, "human:owner"))
+            notifier._retry(item, "raised", time.time())
+            return []
+
+        write_json(self.hold, thaw_payload())
+        with self.patched(run_pass=second_pass):
+            self.assertEqual(self.once(), 0)
+        self.assertEqual(len(sent), 1)
+
+    def test_a_local_delivery_before_the_freeze_is_saved_and_not_resent(self):
+        write_json(self.hold, thaw_payload())
+        sent = []
+
+        def first_local(notifier):
+            notifier.sender = FakeSender(sent)
+            item = entry(self.key, time.time())
+            notifier.state["active"][self.key] = item
+            notifier._attempt(item, "raised", time.time())
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(notifier.delivery_dirty)
+            write_json(self.hold, freeze_payload())
+            self.assertTrue(wait_until(notifier.hold_watch.tripped))
+            return []
+
+        def shared_forbidden(notifier, db, current=None, thresholds=None, only=None):
+            self.fail("the shared part must not run after a local freeze")
+
+        with self.patched(connect=False, run_pass=shared_forbidden,
+                          run_local=first_local):
+            self.assertEqual(self.once(), 0)
+        self.assertEqual(len(sent), 1)
+        # Aucune connexion : le miroir local est la preuve qui survit au thaw.
+        local = notify.load_state(self.path)
+        self.assertTrue(local["notified"])
+        self.assertTrue(local["active"][self.key]["channels"]["ntfy"]["ok"])
+
+        def second_local(notifier):
+            notifier.sender = FakeSender(sent)
+            item = notifier.state["active"][self.key]
+            self.assertTrue(notifier._already_notified(item, "human:owner"))
+            notifier._retry(item, "raised", time.time())
+            return []
+
+        write_json(self.hold, thaw_payload())
+        with self.patched(run_pass=mock.Mock(return_value=[]),
+                          run_local=second_local):
+            self.assertEqual(self.once(), 0)
+        self.assertEqual(len(sent), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
