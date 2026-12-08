@@ -431,6 +431,11 @@ class Config:
     #: conception et auditeur du canon) : jamais en pause budget tant qu'un
     #: compte a de la marge (voir docs/COMPTES.md § 7)
     critical_agents: tuple[str, ...] = ()
+    #: #7291 : un agent critique attaché dont des entrées attendent ce délai
+    #: (secondes) sans activité humaine rend le bail à l'exécuteur ; 0 = jamais.
+    #: L'activité humaine est lue au journal A0 (`attach_journal`), jamais dans
+    #: la TUI du harnais.
+    attach_critical_idle_s: float = 20 * 60.0
     #: #4150: read-only host idle window and protected baseline size.
     idle_after_s: float = 1800.0
     #: #8421 (owner decision of 21/11, « hub seul au repos »): 0 = no agent
@@ -1381,6 +1386,8 @@ def load(env: dict | None = None, *, register_credentials: bool = True) -> Confi
             n.strip() for n in (cfg.critical_agents.split(",")
                                 if isinstance(cfg.critical_agents, str)
                                 else cfg.critical_agents or ()) if str(n).strip()),
+        attach_critical_idle_s=_as_seconds(
+            pick("AMEESH_ATTACH_CRITICAL_IDLE_S"), cfg.attach_critical_idle_s),
         critical_fallback_harnesses=_as_names(pick("AMEESH_CRITICAL_FALLBACK_HARNESSES"))
         or tuple(n.strip() for n in (cfg.critical_fallback_harnesses.split(",")
                                      if isinstance(cfg.critical_fallback_harnesses, str)
