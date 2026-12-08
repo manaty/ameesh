@@ -270,15 +270,24 @@ RECENT_FAILURE_DAYS = 7
 #: part psql 5/12 31 min 34 s ; la cible §6 manque de 2,8 min. La cause n'est
 #: pas le nombre de parts : les estimations psql de la table du 05/12 avaient
 #: dérivé (test_1467_train_runner, alourdi par #10048 : 1 602 s dans la table
-#: contre 4 057 s mesurées ; test_789 : 6 671 contre 4 380), et le 0,5 de
-#: ci-2 (#10055) compensait ce déséquilibre en donnant à ci-2 la moitié du
-#: travail estimé. 13 psql + 11 psycopg est écarté : les 24 places donnent
-#: alors 4 + 4 à ci-1, 5 psql + 3 psycopg à ci-3 et 4 + 4 à ci-2 ; les parts
-#: psycopg coûtant ~1,5 fois plus de mur par seconde estimée que les psql,
-#: ci-3 devient le mur par psycopg. `PARTS` reste 12 + 12 ; `psql` est
-#: remesuré sur le run (#10060, tests/parts/durees.json) et les vitesses
-#: d'hôte reviennent à 1,0 / 0,95 / 1,0 (tests/parts/hotes.json), le débit des
-#: trois hôtes étant le même à ~2 % près. Critère : deux paquets consécutifs
+#: contre 4 057 s mesurées ; test_789 : 6 671 contre 4 380). 13 psql + 11
+#: psycopg est écarté : les 24 places donnent alors 4 + 4 à ci-1, 5 psql + 3
+#: psycopg à ci-3 et 4 + 4 à ci-2 ; les parts psycopg coûtant ~1,5 fois plus
+#: de mur par seconde estimée que les psql, ci-3 devient le mur par psycopg.
+#: `PARTS` reste 12 + 12 ; `psql` est remesuré sur le run (tests/parts/
+#: durees.json).
+#:
+#: #10064 (08/12) : le 0,95 de #10060 était faux. Son quotient « secondes de
+#: tests / mur » (24,4 / 23,8 / 23,9) ne mesure pas la vitesse : les tests
+#: ralentissent avec l'hôte, le quotient s'annule ; et ce run tournait déjà à
+#: 0,5, ci-2 y recevait des parts plus légères. Le paquet h-13 (run
+#: 48159552730, 24 parts vertes) le montre à 0,95 : les parts de ci-2 (5 094 s
+#: psql et 3 002 s psycopg estimées contre 5 362 et 3 160, soit 5 % de moins)
+#: durent 31,8-38,1 min contre 16,8-25,8. ci-2 est sur un EPYC 7401P (PSI cpu
+#: 75,5 %) quand ci-1/ci-3 sont sur 7402P (67,0 et 48,2 %) : vitesse relative
+#: 0,5, valeur de #10055 confirmée par h-13, que `tests/parts/hotes.json`
+#: reprend. La part psql 5/12 de ci-3, 31,6 min au h-11, dure 22,1 min dans
+#: h-13 avec la table remesurée. Critère inchangé : deux paquets consécutifs
 #: sous 30 min, part max mesurée.
 PARTS = {"psycopg": (4, 12), "psql": (3, 12)}
 #: #8291 : le nocturne psql dimensionne ses parts sur le plafond, comme la
