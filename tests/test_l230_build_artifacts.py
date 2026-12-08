@@ -507,11 +507,11 @@ class RunTest(_Base):
         real = platform.user_paths
         calls = []
 
-        def scan(allow=()):
+        def scan(allow=(), resolve=None):
             calls.append(1)
             if len(calls) == 2:
                 self.fake_process(40, cwd=wt, comm="npm")
-            return real(allow=allow)
+            return real(allow=allow, resolve=resolve)
 
         with mock.patch.object(platform, "user_paths", side_effect=scan):
             out = self.go(wt)
@@ -964,11 +964,11 @@ class MergedKeptTest(_Repo):
         real = platform.user_paths
         calls = []
 
-        def scan(allow=()):   # a process comes in once the build output is gone
+        def scan(allow=(), resolve=None):   # a process comes in once the build output is gone
             calls.append(1)
             if not os.path.exists(os.path.join(wt, "node_modules")):
                 self.fake_process(60, cwd=wt, comm="claude")
-            return real(allow=allow)
+            return real(allow=allow, resolve=resolve)
 
         with mock.patch.object(platform, "user_paths", side_effect=scan):
             store, _e, plan = self.run_pass(rows(), {12: "merged"})
@@ -1034,11 +1034,11 @@ class MergedKeptTest(_Repo):
         _write(os.path.join(wt, "node_modules", "a.js"))
         real = platform.user_paths
 
-        def scan(allow=()):
+        def scan(allow=(), resolve=None):
             if not os.path.exists(os.path.join(wt, "node_modules")) \
                     and "locked" not in _git("worktree", "list", "--porcelain", cwd=self.main):
                 _git("worktree", "lock", wt, cwd=self.main)
-            return real(allow=allow)
+            return real(allow=allow, resolve=resolve)
 
         with mock.patch.object(platform, "user_paths", side_effect=scan):
             store, _e, plan = self.run_pass([self.row(wt, checked_ago=2 * DAY, lot="14")],
