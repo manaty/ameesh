@@ -826,7 +826,9 @@ class TickTest(PgTestCase):
         self.assertIn("fingerprints pass refused", proc.stderr)
 
     def test_the_notifier_refuses_fingerprints_outside_role_run(self):
-        fake = types.SimpleNamespace(cfg=self.cfg, log=lambda _text: None)
+        #: #9994 : la passe des empreintes consulte le guetteur de hold.
+        fake = types.SimpleNamespace(cfg=self.cfg, log=lambda _text: None,
+                                     _hold_tripped=lambda: False)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("AMEESH_ROLE", None)
             with self.assertRaisesRegex(fingerprints.FingerprintError, "role"):
