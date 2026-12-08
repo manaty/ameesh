@@ -353,9 +353,9 @@ class FixtureDatabaseTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, json.dumps(report, indent=1)[-3000:])
         self.assertTrue(report.get("ok"), report.get("error"))
         self.assertEqual(report["schema"], "ameesh-public-fixture-witness/1")
-        self.assertEqual(report["checks"], ["fixture", "canon", "process", "usage",
-                                            "mail", "connect", "states", "views",
-                                            "teardown"])
+        self.assertEqual(report["checks"], ["fixture", "canon", "process", "process_lot",
+                                            "usage", "mail", "connect", "states",
+                                            "views", "teardown"])
         self.assertTrue(DATABASE_NAME.match(database), database)
         self.assertNotEqual(database, admin_database)
         self.assertEqual(report["teardown"], {"database": database, "closed": True})
@@ -367,6 +367,14 @@ class FixtureDatabaseTest(unittest.TestCase):
         self.assertEqual(report["process"]["stage"], "review")
         self.assertTrue(report["process"]["admitted"])
         self.assertTrue(report["process"]["refused"])
+        # #10058: a lot prepared at a non-initial stage by the fixture keeps
+        # its state on a refusal, takes a real transition and replays it.
+        self.assertEqual(report["process_lot"]["prepared"], "review")
+        self.assertEqual(report["process_lot"]["refused"],
+                         {"stage": "review", "unchanged": True})
+        self.assertEqual(report["process_lot"]["accepted"],
+                         {"stage": "stopped", "state": "closed"})
+        self.assertTrue(report["process_lot"]["replayed"])
         self.assertEqual(set(report["mail"]["refusals"]),
                          {"reserved_actor", "unknown_recipient", "idempotency_conflict"})
         self.assertEqual(report["mail"]["refusals"]["reserved_actor"]["code"], "refused")

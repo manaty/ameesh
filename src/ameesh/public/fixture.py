@@ -24,7 +24,11 @@ hands back:
 * ``agent()`` / ``agent_state()`` (1.7, #8341) — a registered agent put into a
   named qualification state (lease, canon, placement, spend marker,
   reservation, cost) through the core's own code, so a module test never
-  writes a core table itself.
+  writes a core table itself;
+* ``process_lot()`` (#10058) — a lot created and pinned by the documented
+  public sequence (``work add``, ``module <name> adopt``), optionally placed at
+  a non-initial stage of its card, so a module test reaches a Process stage
+  without SQL on a core table or a replacement verifier.
 
 The database name is always ``ameesh_fixture_<random>``.  Only the instance
 that created a database drops it; ``close()`` is idempotent and ``keep=True``
@@ -45,10 +49,15 @@ from typing import Mapping, Optional, Sequence
 from .. import config as config_mod
 from .. import db as db_mod
 from .. import dsn as dsn_mod
+from . import _fixture_process as process_mod
 from . import _fixture_states as states_mod
 
 #: the qualification states :meth:`Fixture.agent_state` reaches (1.7, #8341)
 AGENT_STATES = states_mod.AGENT_STATES
+
+#: schema of the report :meth:`Fixture.process_lot` returns (#10058); its
+#: presence is the feature probe of the helper
+PROCESS_LOT_SCHEMA = process_mod.REPORT_SCHEMA
 
 #: revision of the written contract served by this module
 CONTRACT_VERSION = "1.7"
@@ -74,6 +83,9 @@ _MAX_DB_NAME = 63
 _NAME_TOKEN_BYTES = 8
 #: database names the fixture is willing to create and drop
 _DB_NAME = re.compile(r"^ameesh_fixture_[a-z0-9_]{4,64}$")
+
+#: a Process stage or a lot type name (never a SQL fragment or an option)
+_STAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 #: default timeout, in seconds, of one installed command
 DEFAULT_TIMEOUT = 120
@@ -447,6 +459,47 @@ class Fixture:
         return self._state_call(lambda db: states_mod.reach(
             self, db, name, state, options))
 
+    # -- Process lots (#10058) ------------------------------------------
+    def process_lot(self, module: str, *, project: str, assignee: str, lot_type: str,
+                    stage: Optional[str] = None,
+                    title: str = "fixture process lot") -> dict:
+        """Create a lot pinned on the Pipeline ``module`` and return its report.
+
+        The lot is created and pinned by the documented public sequence, run
+        as the installed executables: ``ameesh work add`` (``project``,
+        ``assignee``, ``lot_type``, ``title``), then ``ameesh module <module>
+        adopt`` signed by ``assignee`` — the first pin, at the card's
+        ``initial`` stage, with no approval and no revision transfer.  The
+        canon must already activate ``module`` for ``project`` (``canon()``
+        then ``canon sync``), ``assignee`` must be registered, and
+        ``lot_type`` must be one of the card's ``types``.
+
+        With ``stage`` other than the initial one, the pinned lot is then moved
+        to that stage and to the core it projects, on this fixture's database
+        only, with one journal line that is not a receipt; the next command is
+        the consumer's own, through ``ameesh module <module> advance``.  A
+        stage whose core releases the lot (merged, promoted, delivered,
+        closed) is refused: a real transition writes those.  No verifier is
+        installed or replaced.  The report carries ``schema``
+        (:data:`PROCESS_LOT_SCHEMA`), ``lot``, ``module``, ``project``,
+        ``assignee``, ``type``, ``initial``, ``prepared`` and the registry
+        state: ``work_item_id``, ``state``, ``workflow_ref``,
+        ``workflow_stage``, ``workflow_version``, ``version`` (the journal's
+        optimistic version) and ``receipts``.
+        """
+        module = _plain(module, "module", config_mod.NAME_RE)
+        project = _plain(project, "project", config_mod.NAME_RE)
+        assignee = _agent_name(assignee)
+        lot_type = _plain(lot_type, "lot_type", _STAGE)
+        if stage is not None:
+            stage = _plain(stage, "stage", _STAGE)
+        if (not isinstance(title, str) or not title.strip() or "\n" in title
+                or title.startswith("-")):
+            raise FixtureRefused("title must be a non-empty single line, not an option")
+        return self._state_call(lambda db: process_mod.prepare(
+            self, db, module, project=project, assignee=assignee,
+            lot_type=lot_type, stage=stage, title=title))
+
     def _state_call(self, call):
         if not self._created:
             raise FixtureRefused("fixture not created")
@@ -566,6 +619,13 @@ def _agent_name(name: str) -> str:
     if not isinstance(name, str) or not config_mod.NAME_RE.match(name):
         raise FixtureRefused("agent name must be a plain registry name: %r" % (name,))
     return name
+
+
+def _plain(value, what: str, pattern) -> str:
+    """A plain name for a Process lot option."""
+    if not isinstance(value, str) or not pattern.match(value):
+        raise FixtureRefused("%s must be a plain name: %r" % (what, value))
+    return value
 
 
 def _relative(relative: str) -> str:

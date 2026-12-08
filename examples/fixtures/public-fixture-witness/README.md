@@ -21,6 +21,10 @@ and then, on that database only:
   card with its named reason (`edge-undeclared`), adopts a Pipeline module and
   observes the verifier refusal (`verifier-refused`) and acceptance
   (`planning`) plus the resulting `ameesh work show` journal;
+- prepares a lot at the card's non-initial `review` stage with
+  `Fixture.process_lot()` (#10058), sees a refused `work_completed` leave its
+  state and version unchanged, takes the real `stop_work` transition and
+  replays it from another process with the same command key;
 - reads native usage and accounting (`ameesh cost turns`, `ameesh budget`);
 - submits, finds and reads mail through `ameesh.public.mail`, including the
   reserved-actor, unknown-recipient and idempotency-conflict refusals, one
