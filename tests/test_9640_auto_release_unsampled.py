@@ -9,7 +9,9 @@ redémarrer son exécuteur. #8386 n'excusait l'arrêt que si le retour était da
 « drainé, rendu, rallumé à la demande »). Témoins : sans retour daté et avec la
 VM lue arrêtée, le silence est voulu sans échéance ; il redevient une alerte
 si l'état d'adaptateur est illisible, si la VM n'est pas arrêtée, ou si un
-retour demandé dépasse la borne de démarrage.
+retour demandé dépasse la borne de démarrage. #10059 : une VM lue
+`starting`/`running` (réveil demandé) ou `stopping` est tue jusqu'à la
+dernière transition plus la borne de démarrage, puis l'alerte revient.
 """
 from __future__ import annotations
 
@@ -81,11 +83,20 @@ class AutoReleaseUnsampledTest(unittest.TestCase):
         self.assertEqual(self.types(controls=[control()], orphans=[orphan]), [])
 
     def test_the_alert_returns_when_the_vm_is_not_stopped(self):
-        for provider in ("running", "starting", None):
+        # #10059 : une VM lue `starting`/`running` n'est plus une panne : le
+        # réveil demandé par l'adaptateur est tu le temps du démarrage, borné
+        # par la dernière transition plus la borne de démarrage ; passé la
+        # borne, l'alerte revient. Un état illisible, lui, alerte.
+        for provider in ("running", "starting"):
             with self.subTest(provider=provider):
                 self.assertEqual(self.types(controls=[control()],
+                                            provider=provider), [])
+                self.assertEqual(self.types(now=NOW + 400.0,
+                                            controls=[control()],
                                             provider=provider),
                                  ["host_unsampled"])
+        self.assertEqual(self.types(controls=[control()], provider=None),
+                         ["host_unsampled"])
 
     def test_the_provider_read_is_bounded_by_the_adapter_stall_bound(self):
         read = mock.Mock(return_value="stopped")
