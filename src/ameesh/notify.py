@@ -116,8 +116,12 @@ keeps `quiescent: false` and is retried until the server answers that the lease
 is released or already gone; the local expiry proves nothing (it is anchored
 before the server call, and a renewal whose answer was lost can outlive it).
 The probe exposes `quiescent`. A valid thaw resumes delivery on
-the next pass. The historical deletion-to-release contract remains the
-default.
+the next pass. #10001: a pass cut by a freeze first settles what already left
+— delivered channels, the `notified` ledger, avatar and brief mail — by
+writing the delivery state before releasing the lease; that is the receipt of
+effects already performed, never a new delivery or gesture, and it stops the
+thaw from sending them again. The historical deletion-to-release contract
+remains the default.
 
 Channels: `desktop`, `ntfy`, `slack`, `app`, and the kinds a built-in module
 declares (the `nexlink` module provides `nexlink`; #7793). L66 — the `desktop`
@@ -713,6 +717,16 @@ class ChannelError(RuntimeError):
         self.permanent = permanent
         self.status = status
         self.body = body
+
+
+class HoldRefused(ChannelError):
+    """#10001 : envoi refusé par un gel vu en cours de passe, pas un échec.
+
+    L'état d'une passe coupée est désormais persisté : compter ce refus comme
+    un essai userait le canal (jusqu'à l'abandon définitif) ou ouvrirait un
+    repli alors que le primaire n'a jamais échoué. Les chemins d'envoi
+    s'arrêtent sans rien compter quand ils reçoivent cette erreur.
+    """
 
 
 # --------------------------------------------------------------------------
@@ -3324,6 +3338,11 @@ class Notifier:
         #: quand il a vu un gel, plus aucune nouvelle livraison ni écriture
         #: applicative : `_effects_open` ferme tous les chemins d'effet.
         self.hold_watch = None
+        #: #10001 : au moins un effet externe (canal, dépôt de courrier) a
+        #: quitté cette passe et son état n'est pas encore durable. Un gel qui
+        #: coupe la passe le persiste avant de rendre le bail, sinon le thaw
+        #: renverrait une alerte déjà livrée.
+        self.delivery_dirty = False
 
     def _hold_tripped(self) -> bool:
         """Un gel a-t-il été vu PENDANT la passe en cours ? (#9994)"""
@@ -3476,6 +3495,9 @@ class Notifier:
             selected = frozenset(ONLY_PASSES) - self.skip
         now = float(self.clock())
         self._run_db = None if self.dry_run else db
+        # #10001 : ce passage repart d'un état livré ; seule une livraison de
+        # CE passage rend l'état « à persister ».
+        self.delivery_dirty = False
         self._app_routes = None
         self._quiet_members = None
         self._quiet_states = {}
@@ -3868,6 +3890,8 @@ class Notifier:
         records: list = []
         self._records = records
         self._run_db = None
+        # #10001 : même règle que `run_pass`, pour la partie locale.
+        self.delivery_dirty = False
         self._quiet_members = None
         self._quiet_states = {}
         # #9994 : un gel vu avant le passage local le coupe avant ses trois
@@ -4487,6 +4511,10 @@ class Notifier:
                          % (alert.get("type"), avatar,
                             _clean(_scrub(exc, ()), 160)))
                 return False
+            # #10001 : le courrier est déposé ; la marque de remise doit
+            # survivre à une coupure de la passe.
+            if not self.dry_run:
+                self.delivery_dirty = True
         entry.pop("signal_ts", None)
         entry.update(status="avatar", avatar=avatar, avatar_sent_ts=now,
                      avatar_fallback=False, channels={})
@@ -4522,12 +4550,19 @@ class Notifier:
                           body="Une alerte attend dans la boîte de ton avatar.",
                           urgent=urgent, event="raised", kind="signal")
         results = {}
+        refused = False
         for channel in channels:
             ok, error = self._send(channel, message)
+            if not ok and isinstance(error, HoldRefused):
+                refused = True
+                break
             results[channel.name] = "ok" if ok else "failed: %s" % error
             if not ok:
                 self.log("[%s] avatar signal → %s, channel %s: %s"
                          % (entry["alert"].get("type"), human, channel.name, error))
+        if refused and "ok" not in results.values():
+            # #10001 : aucun signal n'est parti ; le thaw le reprend.
+            return
         entry["signal_ts"] = now
         self._record("raised", entry, "signal", results)
 
@@ -4896,6 +4931,8 @@ class Notifier:
             except Exception as exc:  # noqa: BLE001 - la passe suivante réessaie
                 self.log("pause notice for host %s not delivered (%s)" % (host, exc))
                 continue
+            # #10001 : l'avis est parti ; sa marque doit survivre au gel.
+            self.delivery_dirty = True
             state[host] = {"since": notice.get("since"), "until": notice.get("until"),
                            "agents": list(notice.get("agents") or ()), "sent_ts": now}
             unrouted.pop(host, None)
@@ -5500,6 +5537,10 @@ class Notifier:
                                                    int(mail.REPORT_REMIND_S // 3600)))
                             continue
                     delivered.append(name)
+                    # #10001 : un courrier de brief a quitté ; l'état qui
+                    # empêche sa relance doit survivre à une coupure.
+                    if not self.dry_run:
+                        self.delivery_dirty = True
                     if (kind == "slo_breach" and mode != "wake"
                             and alert_briefs.slo_vehicle_wait(alert, name)):
                         vehicle_passive.add(name)
@@ -5642,6 +5683,8 @@ class Notifier:
         if message_id is None:
             # #7625 : le même compte rendu est déjà dans sa boîte.
             return True
+        # #10001 : le courrier du module a quitté.
+        self.delivery_dirty = True
         fil.record(self.cfg, db, sender=work.SYSTEM_SENDER, recipients=[name], text=text,
                    project=project, mailbox_ids=[message_id], meta={"kind": "event"})
         return True
@@ -5669,10 +5712,18 @@ class Notifier:
                         _clean(_scrub(exc, ()), 160)))
             self._record("resolved", entry, "abandonnee", {})
             return
+        # #10001 : la résolution a quitté ; son état doit survivre au gel.
+        self.delivery_dirty = True
         self._record("resolved", entry, "avatar", {})
 
     def _resolved(self, key: str, entry: dict, now: float, db=None) -> None:
         if not self._effects_open():
+            # #10001 B (relecture auditeur) : l'appelant a déjà retiré
+            # l'entrée de `active`. L'état coupé par le gel étant désormais
+            # écrit, la résolution qui n'est pas partie serait perdue avec
+            # elle ; on remet l'entrée en place pour la passe suivante.
+            self.state["active"].setdefault(key, entry)
+            self.local_resolved_keys.discard(key)
             return
         alert, human = entry["alert"], entry.get("human")
         status = entry.get("status")
@@ -5786,6 +5837,9 @@ class Notifier:
                 st.update(attempts=self.ncfg.max_attempts, error="channel removed")
                 continue
             ok, error = self._send(channel, message)
+            if not ok and isinstance(error, HoldRefused):
+                # #10001 : le gel a coupé l'envoi ; l'essai n'a pas eu lieu.
+                break
             st["attempts"] = st.get("attempts", 0) + 1
             if ok:
                 st.update(ok=True, error=None, ts=round(now, 3))
@@ -5890,6 +5944,9 @@ class Notifier:
         fallback = replace(message, title="[repli] " + message.title,
                            body=prefix + message.body)
         ok, failure = self._send(target, fallback)
+        if not ok and isinstance(failure, HoldRefused):
+            # #10001 : le gel a coupé le repli ; aucun essai n'est consommé.
+            return None
         st["attempts"] = st.get("attempts", 0) + 1
         if ok:
             st.update(ok=True, error=None, ts=round(now, 3))
@@ -5918,10 +5975,16 @@ class Notifier:
             # pousser depuis un détenteur périmé, même s'il a oublié son garde ;
             # #9994 : ni depuis une passe où un gel vient d'être vu.
             if self._hold_tripped():
-                return False, ChannelError("maintenance hold")
+                # #10001 : refus distingué d'un échec de canal ; les appelants
+                # ne le comptent pas comme un essai.
+                return False, HoldRefused("maintenance hold")
             return False, ChannelError("alerts delivery lease lost")
         try:
             self.sender.send(channel, message)
+            # #10001 : l'effet a quitté ; son état doit survivre à une
+            # coupure de la passe (gel, arrêt) ou l'alerte repartirait.
+            if not self.dry_run:
+                self.delivery_dirty = True
             return True, None
         except ChannelError as exc:
             return False, exc
@@ -6345,12 +6408,17 @@ class Notifier:
                      "source": "debit", "channels": states}
             results, fallbacks = {}, {}
             primary_ok = False
+            refused = False
             for channel in channels:
                 state = states[channel.name]
                 if (state.get("fallback_of") or state.get("ok")
                         or int(state.get("attempts") or 0) >= self.ncfg.max_attempts):
                     continue
                 sent, error = self._send(channel, message)
+                if not sent and isinstance(error, HoldRefused):
+                    # #10001 : le gel a coupé le résumé ; aucun essai compté.
+                    refused = True
+                    break
                 state["attempts"] = int(state.get("attempts") or 0) + 1
                 if sent:
                     state.update(ok=True, error=None, ts=round(now, 3))
@@ -6379,6 +6447,9 @@ class Notifier:
                 if result is not None:
                     results[name] = result
                     fallbacks[state.get("target") or name] = result
+            if refused and not primary_ok:
+                # #10001 : rien n'est parti ; ni débit, ni essai du résumé.
+                continue
             # Un primaire épuisé ne bloque plus le repli ; un repli en échec
             # temporaire est retenté même quand tous les primaires ont donné.
             primary_pending = any(
@@ -6845,6 +6916,87 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                       since=liveness_since, log=_stderr_log)
     notifier.hold_watch = watch
 
+    def persist_hold_delivery_state():
+        """#10001 : écrit l'état de livraison déjà acquis, avant le règlement.
+
+        Un gel coupe une passe au point de passage suivant : les envois déjà
+        partis sont dans `notifier.state`, mais la passe ne va pas jusqu'à
+        `leave_shared_state`. Les oublier ferait repartir ces alertes au thaw.
+        On écrit donc ici ce que la passe a déjà acquis — canaux livrés,
+        registre `notified`, dépôts chez l'avatar, courriers de brief — pas
+        une nouvelle action : aucun envoi, aucun geste applicatif n'est
+        commencé. Rend `True` quand cet état est durable (ou qu'il n'y avait
+        rien à écrire), `False` quand rien ne le prouve : le bail est alors
+        conservé et le règlement retenté, comme #9994 B2.
+        """
+        if args.dry_run or not notifier.delivery_dirty:
+            return True
+        # L'état partagé d'abord : s'il est écrit, il fait foi pour tous les
+        # hôtes. Pas de pré-test sur `lease.expired()` (#9994 B2 : l'échéance
+        # locale n'est pas une preuve serveur — un renouvellement dont la
+        # réponse s'est perdue peut avoir prolongé le bail) ; c'est la base
+        # qui refuse l'écriture si le bail n'est plus le nôtre.
+        shared = "none"
+        if lease is not None:
+            owner, epoch = lease
+            first: Exception | None = None
+            saved = False
+            try:
+                saved = save_shared_state(db, notifier.state, owner=owner,
+                                          epoch=epoch)
+            except Exception as exc:  # noqa: BLE001 — la connexion de la passe est morte
+                first = exc
+            if saved:
+                shared = "saved"
+            elif first is not None and cfg is not None:
+                # #3913 : une connexion neuve, ouverte seulement pour ce
+                # geste, écrit l'état sous le bail encore vivant.
+                fresh = None
+                try:
+                    fresh = db_mod.connect(cfg)
+                    saved = save_shared_state(fresh, notifier.state,
+                                              owner=owner, epoch=epoch)
+                except Exception as exc:  # noqa: BLE001 — rien ne prouve l'écriture
+                    _stderr_log("maintenance hold: shared delivery state not "
+                                "saved (%s); settlement pending"
+                                % type(exc).__name__)
+                    shared = "unreachable"
+                else:
+                    if saved:
+                        shared = "saved"
+                        _stderr_log("maintenance hold: delivery state saved on a "
+                                    "new connection (%s)" % first)
+                    else:
+                        shared = "lost"
+                finally:
+                    if fresh is not None:
+                        try:
+                            fresh.close()
+                        except Exception:  # noqa: BLE001 — fermer ne prouve rien
+                            pass
+            else:
+                shared = "lost"
+        # Le miroir local ensuite : 0600, atomique, il survit au thaw sur cet
+        # hôte même si la base est encore indisponible.
+        local_ok = True
+        try:
+            save_state(path, notifier.state)
+        except OSError as exc:
+            local_ok = False
+            _stderr_log("maintenance hold: local delivery state not saved (%s)"
+                        % exc)
+        if shared == "unreachable" or not local_ok:
+            # Rien ne prouve l'écriture : garder le bail et le drapeau,
+            # retenter au tour suivant.
+            return False
+        if shared == "lost":
+            # `save_shared_state` a répondu False : le bail n'est plus le
+            # nôtre, un autre détenteur peut avoir lu l'ancien état.
+            _stderr_log("maintenance hold: shared delivery state not saved "
+                        "(lease lost); the next holder may re-push")
+        notifier.delivery_dirty = False
+        return True
+
     def enter_hold(detail=""):
         """Pose l'état tenu APRÈS le règlement du bail et de la connexion.
 
@@ -6857,6 +7009,21 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
         if not holding:
             _stderr_log(hold_log("set", hold_file or "", detail))
             holding = True
+        # #10001 : ce qui a quitté avant le gel doit survivre au thaw ; si
+        # l'état n'est pas durable, rester en règlement plutôt que rendre un
+        # bail qui laisserait relivrer.
+        if (lease is not None or notifier.delivery_dirty) \
+                and not persist_hold_delivery_state():
+            # La connexion de la passe n'a pas répondu : la rendre et laisser
+            # le prochain tour en ouvrir une neuve pour le règlement.
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:  # noqa: BLE001 — fermer ne fait pas le hold
+                    pass
+                db = None
+            watch.pending(detail)
+            return False
         if lease is not None:
             notifier.lease = None
             lease = release_for_hold(db, lease, cfg=cfg, log=_stderr_log)
@@ -6931,6 +7098,7 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                 notifier.run_local_pass()
                 if not args.dry_run and not watch.tripped():
                     save_state(path, notifier.state)
+                    notifier.delivery_dirty = False
             if watch.tripped():
                 # #9994 : gel apparu pendant la partie locale — la partie
                 # partagée de la MÊME passe ne s'exécute pas ; aucune écriture
@@ -6991,6 +7159,7 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                     finally:
                         lease = None
                         save_state(path, notifier.state)
+                        notifier.delivery_dirty = False
             except db_mod.SchemaMissing:
                 raise
             except db_mod.DbError as exc:
