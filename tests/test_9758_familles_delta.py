@@ -213,16 +213,20 @@ class MultiFamilyAuthorDeltaTest(_FamiliesFixture, PgTestCase):
                          {"codex", "deepseek"})
         self.assertEqual(inputs.global_families, set())
 
-    def test_the_freeze_refuses_a_head_its_two_families_leave_unreviewable(self):
-        # codex et deepseek ont écrit ces commits : chaque delta n'a plus que
-        # claude pour le relire, et il en faut deux. La règle de #3584 est
-        # appliquée : les deux familles prouvées ferment leurs commits.
-        with self.assertRaises(work.WorkError) as caught:
-            self.freeze()
-        text = str(caught.exception)
-        self.assertIn("freeze refused (author-families)", text)
-        self.assertIn("multi (codex, deepseek)", text)
-        self.assertIn("forbidden for every delta: deepseek", text)
+    def test_the_freeze_designates_the_families_left_by_the_two_authors(self):
+        # codex et deepseek ont écrit les deux commits du haut : chacun de ces
+        # deltas n'a plus que claude pour le relire. #10062 : un delta à
+        # plusieurs familles d'auteurs n'exige qu'un avis quand la politique
+        # n'en laisse qu'une éligible ; le gel ne bloque plus sur un second
+        # avis impossible. Le delta du bas, écrit sous deepseek seul, garde
+        # deux avis : codex y reste recevable et complète claude. La règle de
+        # #3584 reste appliquée : les deux familles prouvées ferment les
+        # commits de multi.
+        _mark, out = self.freeze()
+        self.assertEqual(out.get("state"), rd.DESIGNATED, out)
+        families = [row["family"] for row in out["reviewers"]]
+        self.assertEqual(sorted(families), ["claude", "codex"])
+        self.assertNotIn("deepseek", families)
 
 
 class HistoricalReferenceFamilyTest(_FamiliesFixture, PgTestCase):
@@ -254,12 +258,14 @@ class HistoricalReferenceFamilyTest(_FamiliesFixture, PgTestCase):
                          {"deepseek", "codex"})
         self.assertEqual(inputs.global_families, set())
         out = self.designation(inputs)
-        # Les deux deltas n'ont plus que claude : la désignation attend le
-        # second avis au lieu de désigner un relecteur de la famille de
-        # l'auteur.
+        # Les deux deltas portent les deux familles prouvées : ni deepseek ni
+        # codex ne peut les relire. #10062 : il ne reste que claude, et un
+        # seul avis suffit par delta mixte ; la désignation aboutit au lieu
+        # d'attendre un second avis impossible.
         self.assertNotIn("ds-reviewer", self.reviewer_names(out))
         self.assertNotIn("cx-reviewer", self.reviewer_names(out))
-        self.assertEqual(out["state"], rd.WAITING)
+        self.assertEqual(out["state"], rd.DESIGNATED, out)
+        self.assertEqual(self.reviewer_names(out), {"impl2"})
 
 
 class HistoricalReferenceOnlyTest(_FamiliesFixture, PgTestCase):
