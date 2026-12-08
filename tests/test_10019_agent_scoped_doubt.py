@@ -184,6 +184,22 @@ class HoldersAgentScopeTest(unittest.TestCase):
             found = P.holders(str(self.worktree), agent="beta")
         self.assertEqual([row["why"] for row in found], ["working directory"])
 
+    def test_the_psutil_fallback_keeps_the_agent_scope(self):
+        # #5185 : dans l'exécuteur protégé, psutil refuse sa propre sonde et
+        # `holders` repasse par /proc ; le repli doit garder l'agent, sinon le
+        # processus Codex non dumpable rebloque tous les worktrees.
+        class Denied:
+            class AccessDenied(Exception):
+                pass
+
+            def Process(self, pid):
+                raise self.AccessDenied("protected executor")
+
+        with mock.patch.object(P, "_psutil", return_value=Denied()):
+            self.assertEqual(P.holders(str(self.worktree), agent="beta"), [])
+            with self.assertRaises(P.HoldersUnreadable):
+                P.holders(str(self.worktree), agent="alpha")
+
     def test_the_user_paths_scan_carries_the_agent_of_each_doubt(self):
         with mock.patch.object(P, "_zombie", return_value=False), \
                 mock.patch.object(P, "_link", side_effect=PermissionError("x")), \

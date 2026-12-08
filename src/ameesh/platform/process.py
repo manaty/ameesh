@@ -1428,7 +1428,7 @@ def _holders_psutil(ps, real, is_dir, needle, exclude, mapped=False,
         # there remains NotAvailable; never infer an empty holder list.
         if _proc_ok():
             return _holders_proc(real, is_dir, needle, exclude, mapped,
-                                 session=session, allow=allow)
+                                 session=session, allow=allow, agent=agent)
         raise NotAvailable("file holders",
                            "open files unreadable even for this process (AccessDenied)") from None
     except Exception as exc:
