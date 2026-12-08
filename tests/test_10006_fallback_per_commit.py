@@ -148,3 +148,72 @@ class DanglingReemissionKeepsItsAuthorTest(_CrossFixture):
         self.assertTrue(out["ok"], out)
         self.assertEqual({row["actor"] for row in out["accepted"]},
                          {"claude-r", "codex-r", "deepseek-r"})
+
+
+class CarriedFreezerFamilyStaysGlobalTest(_Fixture):
+    """B (#52103) : la famille reportée de l'acteur du gel reste globale.
+
+    L'acteur du gel claude est aussi l'auteur d'un gel antérieur dont le
+    contenu survit à l'identique, sans commit à lui dans la plage courante.
+    Sa famille reportée ne se lave pas en la rattachant aux seuls commits de
+    repli : #2924 la garde globale, donc interdite sur tous les deltas.
+    """
+
+    def setUp(self):
+        super().setUp()
+        for name, harness in (("claude-author", "claude"),
+                              ("codex-author", "codex"),
+                              ("claude-r", "claude"),
+                              ("codex-r", "codex"),
+                              ("deepseek-r", "deepseek")):
+            self.agent(name, harness)
+        self.open_lot("codex-author")
+        # Gel antérieur : un contenu claude qui survit à l'identique.
+        self.repo.write(CRITICAL, "claude carried line\n")
+        self.carried = self.repo.commit("claude carried", agent="claude-author")
+        self.receipt("commit:" + self.carried, sha=self.carried,
+                     actor="claude-author", harness="claude")
+        self.prior = work.milestone(self.db, self.lot, "frozen",
+                                    sha=self.carried, actor="claude-author",
+                                    defer_designation=True)
+        self.receipt("milestone:%d" % int(self.prior["id"]),
+                     sha=self.carried, actor="claude-author", harness="claude")
+        # Tête courante : un delta codex reçu, puis la reprise du contenu
+        # claude, sans reçu, sous la signature de codex (#2924).
+        self.repo.git("reset", "--hard", self.base)
+        self.repo.write(CRITICAL, "codex delta line\n")
+        self.codex = self.repo.commit("codex delta", agent="codex-author")
+        self.receipt("commit:" + self.codex, sha=self.codex,
+                     actor="codex-author", harness="codex")
+        tree = self.repo.git("rev-parse", self.carried + "^{tree}")
+        env = dict(self.repo.dry,
+                   GIT_AUTHOR_NAME="codex-author",
+                   GIT_AUTHOR_EMAIL="codex-author@ameesh.invalid",
+                   GIT_COMMITTER_NAME="codex-author",
+                   GIT_COMMITTER_EMAIL="codex-author@ameesh.invalid")
+        self.frozen = self.repo.git("commit-tree", tree, "-p", self.codex,
+                                    "-m", "codex: reprise identique", env=env)
+        self.repo.git("reset", "--hard", self.frozen)
+        # Le gel est signé par claude-author : l'acteur du gel est aussi
+        # l'auteur reporté, sans commit à lui dans la plage courante.
+        mark = work.milestone(self.db, self.lot, "frozen", sha=self.frozen,
+                              actor="claude-author", defer_designation=True)
+        self.receipt("milestone:%d" % int(mark["id"]), sha=self.frozen,
+                     actor="claude-author", harness="claude")
+
+    def families(self, out):
+        return {row["sha"]: row["families"] for row in out["deltas"]}
+
+    def test_the_carried_family_of_the_freezer_stays_global(self):
+        self.verdict("claude-r", "claude")
+        self.verdict("codex-r", "codex")
+        self.verdict("deepseek-r", "deepseek")
+        out = self.gate()
+        self.assertIn("deltas", out, out)
+        families = self.families(out)
+        self.assertEqual(families[self.codex], ["claude", "codex"], out)
+        self.assertEqual(families[self.frozen], ["claude", "codex"], out)
+        rows = {row["sha"]: row for row in out["deltas"]}
+        self.assertEqual(rows[self.codex]["eligible"], ["deepseek"], out)
+        self.assertEqual({row["actor"] for row in out["accepted"]},
+                         {"deepseek-r"}, out)

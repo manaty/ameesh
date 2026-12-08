@@ -6897,6 +6897,11 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
             values = commits_out.setdefault(key, [])
             values.extend(sha for sha in shas if sha not in values)
     unknown.extend(carried_unknown)
+    #: #10006 (B #52103) : les familles reportées d'un gel antérieur, par
+    #: acteur. Elles ne viennent pas du reçu du gel courant : même quand
+    #: l'acteur du gel en porte une de même valeur, son contenu subsiste et
+    #: sa famille reste globale (#2924).
+    carried_families: dict[str, set[str]] = {}
     for row in carried:
         values = row.get("families")
         if values is None:
@@ -6904,8 +6909,10 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
         # #2924 B6 : fusionner toutes les familles prouvées, y compris quand
         # l'acteur a aussi une preuve courante ; la réduction ambiguë à "" ne
         # doit jamais effacer l'autre famille.
-        by_name.setdefault(str(row["name"]), set()).update(
-            str(value) for value in values if str(value or "").strip())
+        name = str(row["name"])
+        proven = {str(value) for value in values if str(value or "").strip()}
+        by_name.setdefault(name, set()).update(proven)
+        carried_families.setdefault(name.casefold(), set()).update(proven)
     if author_name:
         # #9758 : la famille reportée d'un commit antérieur de la référence
         # s'attache à CE commit, pas à toutes les preuves de son nom.
@@ -7053,10 +7060,22 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
         attached = set(authoring)
         glob: set[str] = set()
         for actor, proven in by_name.items():
-            if (str(actor).casefold() not in attached
-                    and str(actor).casefold() != freezer_name):
-                glob.update(str(value).strip().lower() for value in proven
-                            if str(value).strip())
+            key = str(actor).casefold()
+            if key in attached:
+                continue
+            values = {str(value).strip().lower() for value in proven
+                      if str(value).strip()}
+            if key == freezer_name:
+                # #10006 (B #52103) : n'exempter que la famille qui vient du
+                # reçu du gel ; les familles reportées d'un gel antérieur
+                # (#2924) ne se lavent pas en les rattachant aux seuls commits
+                # de repli. Leur contenu subsiste, elles restent globales —
+                # même quand leur valeur est aussi celle du reçu.
+                values.discard(freezer_family)
+                values.update(str(value).strip().lower()
+                              for value in carried_families.get(key, ())
+                              if str(value).strip())
+            glob.update(values)
         # #9758 : une famille prouvée par un commit de la référence hors de la
         # plage courante (#2924) reste globale : son contenu subsiste et aucun
         # commit de la plage ne la porte. La trace historique n'entre pas dans
