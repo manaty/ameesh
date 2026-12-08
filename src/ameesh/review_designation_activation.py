@@ -261,11 +261,12 @@ class Inputs:
     #: (confidentialité). Jamais désignées, leurs sièges ne couvrent aucun
     #: avis ; le compte requis n'est pas abaissé pour autant.
     excluded_families: frozenset = frozenset()
-    #: #7745 : familles qu'aucun commit de la tête ne porte (commit réattribué
-    #: #7324 sans reçu exact, auteur reporté dont le contenu subsiste #2924) ;
-    #: exclues de tous les deltas, elles ne se lavent pas par un découpage de
-    #: la tête. #9758 : la famille historique de la référence ne s'y attache
-    #: pas quand son commit courant porte sa propre famille (avis cx2).
+    #: #7745 : familles qu'aucun commit de la tête ne porte (auteur reporté
+    #: dont le contenu subsiste #2924) ; exclues de tous les deltas, elles ne
+    #: se lavent pas par un découpage de la tête. #10006 : le doute #7324 n'y
+    #: entre plus — il s'attache aux seuls commits sans reçu exact, dans
+    #: `commit_families`. #9758 : la famille historique de la référence ne s'y
+    #: attache pas quand son commit courant porte sa propre famille (avis cx2).
     global_families: set = field(default_factory=set)
     #: #3948 : marques de charge illisibles, lues avec les entrées. La note
     #: est écrite dans la transaction du gel (hors de la lecture préalable),
@@ -1837,7 +1838,7 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     deltas = _delta_reading(commit_families, global_families)
     if deltas is not None:
         # #7745 : seule une famille qui a écrit **tous** les deltas (ou une
-        # famille globale, #7324) ne couvre aucun avis. La famille d'un
+        # famille globale, #2924) ne couvre aucun avis. La famille d'un
         # auteur d'un autre delta reste recevable pour celui-ci.
         forbidden_families = set(deltas[0]) if deltas else set()
         for delta in deltas[1:]:

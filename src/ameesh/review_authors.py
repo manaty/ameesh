@@ -96,8 +96,9 @@ auteurs, avec les mêmes exceptions du canon §2 :
   (nexlink #7272 : sept commits signés au nom de l'assigné en pause). Quand la
   plage en contient, l'acteur prouvé par le reçu exact du **gel** est auteur
   lui aussi s'il n'est pas la référence ; sans famille prouvée, la tête reste
-  inconnue. Coût assumé : un pilote qui regèle une telle plage voit sa famille
-  exclue (le doute conserve).
+  inconnue. #10006 : sa famille s'attache aux **commits de repli** qu'il a pu
+  réattribuer, jamais à toute la tête ; les autres deltas restent relisibles.
+  Coût assumé : le commit de repli voit sa famille exclue (le doute conserve).
 
 Le module ne devine jamais une famille depuis un nom Git seul : le committer
 et l'auteur Git doivent porter l'adresse d'agent (`<nom>@ameesh.invalid`),
@@ -756,16 +757,38 @@ def _receipt_search_heads(db, item: Mapping, repo: str) -> list:
 
 
 def _same_patch_candidates(db, item: Mapping, repo: str, email: str,
-                           cache: Optional[dict] = None) -> list:
+                           cache: Optional[dict] = None, *,
+                           stamp: float = 0.0,
+                           dangling: bool = True) -> list:
     """`[(sha, author_stamp)]` des commits non-fusions du même auteur Git.
 
     `--all` couvre les refs du clone ; les gels antérieurs du lot, souvent
     détachés après un force-push, sont ajoutés comme point de départ quand
     leur objet est encore lisible. Le résultat est mis en cache par appelant :
     une plage rebasée peut contenir plusieurs copies du même auteur.
+
+    #10006 : une réémission peut aussi avoir été poussée puis forcée hors de
+    toute ref (nexlink #6625 : la copie d'origine, 93fbfe0f, ne vit plus que
+    comme objet pendant). Le reçu exact, lui, ne disparaît pas : les commits de
+    cet acteur sont relus dans le registre de provenance et gardés quand leur
+    identité Git est celle cherchée ; l'appelant filtre l'instant d'auteur et
+    le patch. Le registre est lu en entier pour l'acteur : l'instant d'écriture
+    du reçu peut être bien postérieur à la date d'auteur recopiée par un
+    rebase, une fenêtre autour de cette date manquerait la copie. Les objets
+    absents localement sont écartés en une sonde groupée ; les métadonnées des
+    autres se lisent en un seul `git log --no-walk`. Sans cette lecture, le
+    repli #3805 attribuait la réémission au committer **et** à l'auteur Git,
+    donc à deux familles sur le même delta.
+
+    `dangling` limite cette lecture au cas où le repli a précisément cette
+    ambiguïté (committer et auteur Git d'acteurs différents) : une copie dont
+    le committer est l'auteur n'a qu'une famille, et le repli du journal y
+    reste la trace attendue (#2721).
     """
-    if cache is not None and email in cache:
-        return cache[email]
+    actor = _agent_of_email(db, email, stamp) if db is not None and stamp else ""
+    key = (email, actor, dangling) if stamp else email
+    if cache is not None and key in cache:
+        return cache[key]
     args = ["log", "--all", "--no-merges",
             "--format=%H%x1f%ae%x1f%at%x1f%P", "--author=" + email]
     args.extend(_receipt_search_heads(db, item, repo))
@@ -774,6 +797,7 @@ def _same_patch_candidates(db, item: Mapping, repo: str, email: str,
     except Exception:  # noqa: BLE001 - recherche impossible : pas de reçu
         log = None
     candidates = []
+    seen: set = set()
     for line in str(log or "").splitlines():
         parts = line.split("\x1f")
         if len(parts) != 4:
@@ -783,23 +807,55 @@ def _same_patch_candidates(db, item: Mapping, repo: str, email: str,
         if candidate_email.lower() != email or len(parents.split()) > 1:
             continue
         try:
-            stamp = float(raw_stamp)
+            stamp_value = float(raw_stamp)
         except ValueError:
             continue
-        candidates.append((candidate, stamp))
+        candidates.append((candidate, stamp_value))
+        seen.add(candidate.lower())
+    if dangling and actor and _registered(db, actor):
+        try:
+            receipts = storage.of(db).provenance.commits(actor)
+        except Exception:  # noqa: BLE001 - registre illisible : pas de reçu
+            receipts = []
+        pending: list = []
+        for row in receipts or ():
+            candidate = str((row or {}).get("sha") or "").strip().lower()
+            if candidate and candidate not in seen:
+                pending.append(candidate)
+                seen.add(candidate)
+        present = _present_commits(repo, pending) if pending else {}
+        revs = [present[sha] for sha in pending if present and sha in present]
+        text = _read_out(repo, "log", "--no-walk",
+                         "--format=%H%x1f%ae%x1f%at%x1f%P", *revs) if revs else ""
+        for line in str(text or "").splitlines():
+            parts = line.split("\x1f")
+            if len(parts) != 4:
+                continue
+            candidate, candidate_email, raw_stamp, parents = (
+                part.strip() for part in parts)
+            if candidate_email.lower() != email or len(parents.split()) > 1:
+                continue
+            try:
+                stamp_value = float(raw_stamp)
+            except ValueError:
+                continue
+            candidates.append((candidate.lower(), stamp_value))
     if cache is not None:
-        cache[email] = candidates
+        cache[key] = candidates
     return candidates
 
 
 def _same_patch_receipts(db, item: Mapping, repo: str, sha: str, *,
-                         provider=None, cache: Optional[dict] = None
+                         provider=None, cache: Optional[dict] = None,
+                         dangling: bool = True
                          ) -> list:
     """Les reçus exacts des réémissions à patch-id verbatim identique (#3805).
 
-    Le rebase conserve l'auteur Git et sa date ; on cherche, parmi les refs et
-    les gels antérieurs du lot, les commits du même auteur au même instant dont
-    le patch est identique et qui portent un reçu exact. **Tous** les reçus
+    Le rebase conserve l'auteur Git et sa date ; on cherche, parmi les refs,
+    les gels antérieurs du lot et — quand `dangling`, une identité réécrite par
+    un committer différent — les reçus de l'acteur (#10006, une copie forcée
+    hors de toute ref), les commits du même auteur au même instant dont le
+    patch est identique et qui portent un reçu exact. **Tous** les reçus
     retenus comptent : deux réémissions du même contenu peuvent avoir été
     reçues sous des harnais différents, et en garder un seul ferait disparaître
     une famille selon l'ordre de `git log` (relecture cx1, #3805). L'appelant
@@ -828,7 +884,8 @@ def _same_patch_receipts(db, item: Mapping, repo: str, sha: str, *,
     if not actor or not _registered(db, actor):
         return []
     candidates = [candidate for candidate, candidate_stamp
-                  in _same_patch_candidates(db, item, repo, email, cache)
+                  in _same_patch_candidates(db, item, repo, email, cache,
+                                            stamp=stamp, dangling=dangling)
                   if candidate != sha and candidate_stamp == stamp]
     if not candidates:
         return []
@@ -917,7 +974,9 @@ def _unreceived_authors(db, item: Mapping, repo: str, sha: str, *,
     Chaque ligne est `{name, family, role, proof}` ; `role` vaut `reference`,
     `reviewer` ou `third`, et `proof` dit que la famille vient du journal des
     tours (trace de la désignation). Un reçu porté par une réémission
-    identique prime sur le committer. Sinon le committer et l'auteur Git
+    identique prime sur le committer quand celui-ci diffère de l'auteur Git
+    (#10006) : une identité réécrite sur une copie forcée hors des refs peut
+    retrouver son reçu au registre. Sinon le committer et l'auteur Git
     d'agent, quand ils diffèrent, sont **tous deux** auteurs du contenu : le
     doute conserve les deux familles (#2924). Un tiers sans famille prouvée
     reste inconnu, et un nom Git hors registre n'est jamais lu.
@@ -931,6 +990,12 @@ def _unreceived_authors(db, item: Mapping, repo: str, sha: str, *,
     """
     committer, committer_stamp = commit_actor(repo, sha, db)
     git_author, author_stamp = commit_author(repo, sha, db)
+    # #10006 : quand le committer diffère de l'auteur Git, le repli #3805
+    # attribuerait deux familles au même delta. Une copie forcée hors de toute
+    # ref peut alors garder son reçu exact au registre : le chercher tranche
+    # l'ambiguïté. Sinon, le repli du journal reste la trace attendue (#2721).
+    ambiguous_identity = bool(committer and git_author
+                              and committer.casefold() != git_author.casefold())
     # #3301 : un objet créé hors d'un tour d'agent (committer hors registre)
     # n'achète pas le reçu d'une copie : le reçu ne vaut que pour une
     # réémission faite par un agent. #3805 : un rebase d'agent en est une.
@@ -938,7 +1003,8 @@ def _unreceived_authors(db, item: Mapping, repo: str, sha: str, *,
         (author_name and committer.casefold() == str(author_name).strip().casefold())
         or _registered(db, committer))
     receipts = (_same_patch_receipts(db, item, repo, sha, provider=provider,
-                                     cache=cache)
+                                     cache=cache,
+                                     dangling=ambiguous_identity)
                 if agent_made and carry_receipts else [])
     if receipts:
         actor = str(receipts[0].get("actor") or "").strip()
@@ -6376,12 +6442,15 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     antérieur, tour) n'est pas une preuve de commit ; seules comptent les
     preuves de ses commits de la plage, et la trace historique ne complète
     qu'un commit attribué sans aucune preuve courante (avis cx2/auditeur). `global_families_out` reçoit
-    les familles qu'aucun commit de la tête ne porte : celle du gel quand un
-    commit sans reçu exact a été réattribué (#7324), et celles des auteurs
+    les familles qu'aucun commit de la tête ne porte : celles des auteurs
     reportés d'un gel antérieur dont le contenu subsiste (#2924). Ces familles
     restent exclues de **tous** les deltas : on ne lave pas une provenance en
-    découpant la tête. Un commit de la plage que cette lecture n'attribue pas
-    devient un inconnu : la porte échoue fermé, la désignation attend.
+    découpant la tête. #10006 : le doute #7324 sur la famille du gel s'attache
+    aux seuls commits attribués sans reçu exact (`commit_families_out`), pas à
+    la tête entière ; un appelant qui ne demande pas cette lecture par commit
+    le reçoit global, faute de pouvoir le porter par delta. Un commit de la
+    plage que cette lecture n'attribue pas devient un inconnu : la porte
+    échoue fermé, la désignation attend.
 
     Un commit sans reçu est attribué au committer d'adresse d'agent : un commit
     du titulaire de référence reste le sien ; un relecteur désigné reste
@@ -6573,7 +6642,12 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     #: la plage.
     authoring: dict[str, set[str]] = {}
     skipped: set[str] = set()
-    freezer_global: set[str] = set()
+    #: #10006 : les commits de la plage attribués sans reçu exact (repli du
+    #: journal). Le doute #7324 sur l'acteur du gel ne vaut que pour eux : la
+    #: famille du gel s'attache à ces commits, jamais à toute la tête.
+    fallback_commits: set[str] = set()
+    freezer_family = ""
+    freezer_name = ""
 
     def record_actor(actor: str, sha: str) -> None:
         """#7745 : le commit est attribué à cet acteur, famille encore inconnue."""
@@ -6643,6 +6717,7 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                     record_commit(actor, sha)
                 if row["proof"]:
                     proofs.setdefault(actor, set()).add(sha[:12])
+                    fallback_commits.add(sha)
             continue
         actor = str(receipt.get("actor") or "").strip()
         if not actor:
@@ -6668,8 +6743,9 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     # Git, que celui qui la réécrit choisit (nexlink #7272 : deepseek4 a signé
     # sept commits au nom de claude1). Le reçu exact du jalon de gel, lui, ne
     # se réécrit pas : quand la plage a de tels commits et que l'acteur prouvé
-    # du gel n'est pas la référence, sa famille est auteur aussi. Sans famille
-    # prouvée pour cet acteur, la tête reste inconnue.
+    # du gel n'est pas la référence, sa famille est auteur aussi, sur ces
+    # commits de repli seulement (#10006). Sans famille prouvée pour cet
+    # acteur, la tête reste inconnue.
     if proofs and not packet:
         freezer = _freeze_actor(db, milestone, milestone_proof, families,
                                 provider=provider, strict=strict)
@@ -6681,12 +6757,17 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                     # sa famille vient du reçu du gel, pas du repli #2721 :
                     # aucune trace `proof: turn-journal` pour lui.
                     by_name.setdefault(name, set()).add(family)
-                    # #7745 : la famille du gel ne se rattache à aucun commit
-                    # précis (celui qui a réécrit l'identité a pu choisir
-                    # n'importe quel nom) : elle reste exclue de tous les
-                    # deltas, sinon un relecteur de sa famille couvrirait le
-                    # commit réattribué.
-                    freezer_global.add(str(family).strip().lower())
+                    # #10006 : le doute ne vaut que pour les commits sans
+                    # reçu exact — ceux dont l'identité Git a pu être
+                    # réécrite. Il s'attache à **ces** commits dans la lecture
+                    # par delta, jamais à toute la tête : le gel #6625 avait
+                    # ainsi rendu les 292 deltas claude+codex. Le gel n'est
+                    # pas rattaché à un commit précis, donc chaque commit de
+                    # repli le porte (doute conservé, #7324).
+                    freezer_family = str(family).strip().lower()
+                    # le doute ne le rend pas auteur global : sa famille ne
+                    # doit pas retomber dans le seau des auteurs sans commit.
+                    freezer_name = str(name).casefold()
                 else:
                     head_sha = str(head or (milestone or {}).get("sha") or "")
                     if head_sha[:12] and head_sha[:12] not in unknown:
@@ -6919,9 +7000,9 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
     # celle que la plage courante prouve pour ses acteurs (correcteurs promus
     # compris), unie par acteur (#3584) ; #9758 : la famille historique de la
     # référence n'est pas une preuve de commit, elle ne complète qu'un commit
-    # attribué sans preuve courante. Restent globales la famille du gel d'un
-    # commit réattribué (#7324) et celle d'un auteur reporté dont le contenu
-    # subsiste (#2924).
+    # attribué sans preuve courante. Reste globale la famille d'un auteur
+    # reporté dont le contenu subsiste (#2924) ; le doute #7324, lui, s'attache
+    # aux commits de repli (#10006).
     if commit_families_out is not None or global_families_out is not None:
         # L'ordre de `commits` est celui de la tête : la porte en dérive les
         # deltas contigus, un ensemble le rendrait non déterministe.
@@ -6966,12 +7047,14 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                     delta_proven[actor] = set(reference_families)
         # #7745/#2924 : une famille portée par un acteur sans commit de la
         # plage reste globale — son contenu survit (#2924), on ne lave pas sa
-        # provenance en découpant la tête ; son nom reste exclu.
+        # provenance en découpant la tête ; son nom reste exclu. #10006 :
+        # l'acteur du gel (#7324) n'entre pas dans ce seau : sa famille est
+        # portée par les commits de repli, jamais par toute la tête.
         attached = set(authoring)
-        glob = {str(value).strip().lower() for value in freezer_global
-                if str(value).strip()}
+        glob: set[str] = set()
         for actor, proven in by_name.items():
-            if str(actor).casefold() not in attached:
+            if (str(actor).casefold() not in attached
+                    and str(actor).casefold() != freezer_name):
                 glob.update(str(value).strip().lower() for value in proven
                             if str(value).strip())
         # #9758 : une famille prouvée par un commit de la référence hors de la
@@ -6987,6 +7070,11 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
             for values in reference_current.values()
             for value in values if str(value).strip()}
         glob.update(ref_commit_families - ref_attached)
+        # #10006 : un appelant qui ne demande pas la lecture par commit ne peut
+        # pas porter le doute #7324 par delta ; la famille du gel reste alors
+        # globale (doute conservé, jamais élargi aux appelants qui la demandent).
+        if freezer_family and commit_families_out is None:
+            glob.add(freezer_family)
         if commit_families_out is not None:
             for sha in current:
                 if sha in skipped:
@@ -6996,6 +7084,11 @@ def reading(db, item: Mapping, milestone: Optional[Mapping],
                     values.update(str(value) for value in
                                   delta_proven.get(actor, ())
                                   if str(value).strip())
+                # #10006 : le doute #7324 (le gel a pu réécrire l'identité
+                # d'un commit sans reçu) tient au commit, pas à la tête : il
+                # ne ferme que les commits de repli qu'il couvre.
+                if freezer_family and sha in fallback_commits:
+                    values.add(freezer_family)
                 commit_families_out[sha] = values
         if global_families_out is not None:
             global_families_out.update(glob)

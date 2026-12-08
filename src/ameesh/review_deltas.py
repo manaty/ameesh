@@ -13,10 +13,11 @@ désignation (`review_designation.select`) et la porte de fusion
 (`merge_queue.review_gate`). Il ne lit ni base ni dépôt : les familles par
 commit viennent de `review_authors.reading` (`commit_families_out`), les
 familles « globales » sont celles qu'aucun commit de la tête ne porte : un
-commit réattribué sans reçu exact (#7324) ou un auteur reporté d'un gel
-antérieur dont le contenu subsiste (#2924). Elles restent interdites pour
-**tous** les deltas. #9758 : la famille **historique de la référence** ne
-s'attache pas au commit courant qui porte sa propre famille (avis cx2).
+auteur reporté d'un gel antérieur dont le contenu subsiste (#2924). Elles
+restent interdites pour **tous** les deltas. #10006 : le doute #7324 sur la
+famille du gel est porté par les seuls commits de repli, dans leur delta.
+#9758 : la famille **historique de la référence** ne s'attache pas au commit
+courant qui porte sa propre famille (avis cx2).
 
 Aucun nombre n'est en dur : `required` est le compte lu dans la politique
 compilée, les familles sont celles qu'elle déclare.
@@ -44,10 +45,11 @@ def delta_families(commits: Iterable, by_commit, global_families: Iterable = ())
     """Les familles d'auteur de chaque commit gelé, dans l'ordre de la tête.
 
     `by_commit` est la lecture de `review_authors.reading` :
-    `{sha: {famille, ...}}`. Une famille **globale** (un commit réattribué que
-    la provenance ne rattache à aucun commit, #7324, ou un auteur de gel
+    `{sha: {famille, ...}}`. Une famille **globale** (un auteur de gel
     antérieur dont le contenu survit sous une autre écriture, #2924) s'ajoute à
-    chaque delta : elle ne se lave pas par un découpage de la tête.
+    chaque delta : elle ne se lave pas par un découpage de la tête. #10006 : la
+    famille du gel d'un commit réattribué (#7324) est déjà portée par ses
+    commits de repli dans `by_commit`, donc par leur delta seul.
 
     Rend `None` quand un commit de la tête n'a pas de lecture : l'appelant
     échoue fermé, il ne suppose jamais une famille (canon §2). Un commit sans

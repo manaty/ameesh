@@ -36,12 +36,12 @@ La lecture est prudente :
   gelée précède celle du lot sont hors de la lecture d'auteurs (#4343) : ils
   sont relus dans le parent, et leur provenance inconnue ne bloque pas
   l'enfant ;
-* une famille **globale** — un commit réattribué (#7324) dont l'identité ne
-  dit pas lequel des commits du delta porte la famille, ou un auteur reporté
-  d'un gel antérieur dont le contenu subsiste (#2924) — reste interdite pour
-  tous les deltas : on ne lave pas une provenance en découpant la tête. #9758 :
-  la famille **historique de la référence** ne s'attache pas au commit courant
-  qui porte sa propre famille (avis cx2) ;
+* une famille **globale** — un auteur reporté d'un gel antérieur dont le
+  contenu subsiste (#2924) — reste interdite pour tous les deltas : on ne lave
+  pas une provenance en découpant la tête. #10006 : la famille du gel d'un
+  commit réattribué (#7324) est portée par les commits de repli, donc par leur
+  delta seul. #9758 : la famille **historique de la référence** ne s'attache
+  pas au commit courant qui porte sa propre famille (avis cx2) ;
 * une dispense `-none` (`waiver`) ou un gel reporté (#2487) ne passe pas ici :
   la désignation du gel garde son cours, comme avant.
 
