@@ -172,18 +172,22 @@ def loaded_external_modules():
                 for name, (_, version) in sorted(_loaded_providers.items())]
 
 
-def _provider_version(entry, target, observed_version):
+def _provider_version(entry, target, provider, observed_version):
     """A provider shadowed on the import path cannot attest the installed wheel."""
     if not observed_version:
         return None
     try:
-        origin = Path(sys.modules[target].__spec__.origin).resolve()
+        imported = sys.modules[target]
+        # An entry point can re-export an object from an older, cached module.
+        if provider is not imported and getattr(provider, "__module__", None) != target:
+            return None
+        origin = Path(imported.__spec__.origin).resolve()
         base = Path(entry.dist.locate_file("")).resolve()
         relative = origin.relative_to(base).as_posix()
         if (observed_version == _distribution(entry)[1]
                 and any(str(path) == relative for path in entry.dist.files or ())):
             return observed_version
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         pass  # Namespace, editable or unrecorded installation: unknown version.
     return None
 
@@ -233,7 +237,7 @@ def _external(entry):
     module_metadata(name, module)
     from .registry import _action_declarations
     _action_declarations({name: module})
-    version = _provider_version(entry, target, observed_version)
+    version = _provider_version(entry, target, module, observed_version)
     with _loaded_providers_lock:
         previous = _loaded_providers.get(name)
         if previous is None or previous[0] is not module or previous[1] is None:

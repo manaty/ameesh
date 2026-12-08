@@ -83,6 +83,18 @@ class LoadedModulesTest(unittest.TestCase):
         self.assertEqual(modules.loaded_external_modules(),
                          [{"name": "fixture-device", "version": None}])
 
+    def test_entry_point_reexporting_a_cached_provider_keeps_version_unknown(self):
+        importlib.import_module(self.name)
+        shim = "fixture_device_reexport"
+        self.addCleanup(sys.modules.pop, shim, None)
+        (self.root / (shim + ".py")).write_text(f"import {self.name} as provider\n")
+        (self.metadata / "RECORD").write_text(shim + ".py,,\n")
+        (self.metadata / "entry_points.txt").write_text(
+            "[ameesh.modules]\nfixture-device = fixture_device_reexport:provider\n")
+        modules._external(self.install("2.0"))
+        self.assertEqual(modules.loaded_external_modules(),
+                         [{"name": "fixture-device", "version": None}])
+
     def test_refused_provider_has_no_receipt(self):
         self.provider.write_text("NAME = 'other'\n")
         with self.assertRaisesRegex(ValueError, "declares NAME"):
