@@ -709,6 +709,16 @@ class ChannelError(RuntimeError):
         self.body = body
 
 
+class HoldRefused(ChannelError):
+    """#10001 : envoi refusé par un gel vu en cours de passe, pas un échec.
+
+    L'état d'une passe coupée est désormais persisté : compter ce refus comme
+    un essai userait le canal (jusqu'à l'abandon définitif) ou ouvrirait un
+    repli alors que le primaire n'a jamais échoué. Les chemins d'envoi
+    s'arrêtent sans rien compter quand ils reçoivent cette erreur.
+    """
+
+
 # --------------------------------------------------------------------------
 # configuration
 # --------------------------------------------------------------------------
@@ -4530,12 +4540,19 @@ class Notifier:
                           body="Une alerte attend dans la boîte de ton avatar.",
                           urgent=urgent, event="raised", kind="signal")
         results = {}
+        refused = False
         for channel in channels:
             ok, error = self._send(channel, message)
+            if not ok and isinstance(error, HoldRefused):
+                refused = True
+                break
             results[channel.name] = "ok" if ok else "failed: %s" % error
             if not ok:
                 self.log("[%s] avatar signal → %s, channel %s: %s"
                          % (entry["alert"].get("type"), human, channel.name, error))
+        if refused and "ok" not in results.values():
+            # #10001 : aucun signal n'est parti ; le thaw le reprend.
+            return
         entry["signal_ts"] = now
         self._record("raised", entry, "signal", results)
 
@@ -5810,6 +5827,9 @@ class Notifier:
                 st.update(attempts=self.ncfg.max_attempts, error="channel removed")
                 continue
             ok, error = self._send(channel, message)
+            if not ok and isinstance(error, HoldRefused):
+                # #10001 : le gel a coupé l'envoi ; l'essai n'a pas eu lieu.
+                break
             st["attempts"] = st.get("attempts", 0) + 1
             if ok:
                 st.update(ok=True, error=None, ts=round(now, 3))
@@ -5914,6 +5934,9 @@ class Notifier:
         fallback = replace(message, title="[repli] " + message.title,
                            body=prefix + message.body)
         ok, failure = self._send(target, fallback)
+        if not ok and isinstance(failure, HoldRefused):
+            # #10001 : le gel a coupé le repli ; aucun essai n'est consommé.
+            return None
         st["attempts"] = st.get("attempts", 0) + 1
         if ok:
             st.update(ok=True, error=None, ts=round(now, 3))
@@ -5942,7 +5965,9 @@ class Notifier:
             # pousser depuis un détenteur périmé, même s'il a oublié son garde ;
             # #9994 : ni depuis une passe où un gel vient d'être vu.
             if self._hold_tripped():
-                return False, ChannelError("maintenance hold")
+                # #10001 : refus distingué d'un échec de canal ; les appelants
+                # ne le comptent pas comme un essai.
+                return False, HoldRefused("maintenance hold")
             return False, ChannelError("alerts delivery lease lost")
         try:
             self.sender.send(channel, message)
@@ -6373,12 +6398,17 @@ class Notifier:
                      "source": "debit", "channels": states}
             results, fallbacks = {}, {}
             primary_ok = False
+            refused = False
             for channel in channels:
                 state = states[channel.name]
                 if (state.get("fallback_of") or state.get("ok")
                         or int(state.get("attempts") or 0) >= self.ncfg.max_attempts):
                     continue
                 sent, error = self._send(channel, message)
+                if not sent and isinstance(error, HoldRefused):
+                    # #10001 : le gel a coupé le résumé ; aucun essai compté.
+                    refused = True
+                    break
                 state["attempts"] = int(state.get("attempts") or 0) + 1
                 if sent:
                     state.update(ok=True, error=None, ts=round(now, 3))
@@ -6407,6 +6437,9 @@ class Notifier:
                 if result is not None:
                     results[name] = result
                     fallbacks[state.get("target") or name] = result
+            if refused and not primary_ok:
+                # #10001 : rien n'est parti ; ni débit, ni essai du résumé.
+                continue
             # Un primaire épuisé ne bloque plus le repli ; un repli en échec
             # temporaire est retenté même quand tous les primaires ont donné.
             primary_pending = any(

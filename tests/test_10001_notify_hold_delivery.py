@@ -39,6 +39,13 @@ def ncfg():
     })
 
 
+def ncfg_two_channels():
+    return notify.parse_config({
+        "routes": {"human:owner": ["ntfy", "desktop"]},
+        "channels": {"ntfy": {"url": "https://ntfy.example", "topic": "t"}},
+    })
+
+
 def freeze_payload():
     return {"frozen": True, "actor": "smichea", "reason": "schema cut-over",
             "changed_at": "2026-12-07T22:00:00Z"}
@@ -275,6 +282,70 @@ class CutResolutionTest(unittest.TestCase):
         notifier._resolved(second_key, items[second_key], now + 1)
         self.assertEqual(len(sent), 2)
         self.assertIn(second_key, notifier.state["resolved"])
+
+
+class TrippingSender:
+    """Livre le premier envoi puis fait tomber le gel : le suivant est refusé."""
+
+    def __init__(self, sent, watch):
+        self.sent = sent
+        self.watch = watch
+
+    def send(self, channel, message):
+        self.sent.append((channel.name, message))
+        self.watch.value = True
+
+
+class HoldRefusedTest(unittest.TestCase):
+    """#10001 B : un envoi refusé par le gel n'est pas un essai.
+
+    `_send` refuse le canal suivant quand le gel tombe pendant la passe. Cet
+    état coupé est désormais persisté : compter ce refus userait le canal
+    (abandon au dernier essai), ouvrirait un repli sans échec réel, et
+    marquerait parti un signal avatar qui n'est jamais sorti.
+    """
+
+    def test_a_send_refused_by_the_freeze_does_not_consume_an_attempt(self):
+        sent = []
+        notifier = notify.Notifier(mock.Mock(host="agents-10001"),
+                                   ncfg_two_channels())
+        watch = FreezeWatch()
+        notifier.hold_watch = watch
+        notifier.sender = TrippingSender(sent, watch)
+        now = time.time()
+        key = notify.key_of(ALERT)
+        item = entry(key, now)
+        item["channels"] = {
+            "ntfy": {"ok": False, "attempts": 0, "error": None},
+            "desktop": {"ok": False, "attempts": 0, "error": None},
+        }
+        notifier.state["active"][key] = item
+
+        notifier._attempt(item, "raised", now)
+
+        # Le premier canal a livré ; le second a été refusé par le gel, sans
+        # essai consommé ni erreur enregistrée.
+        self.assertEqual([name for name, _ in sent], ["ntfy"])
+        self.assertTrue(item["channels"]["ntfy"]["ok"])
+        self.assertEqual(item["channels"]["desktop"]["attempts"], 0)
+        self.assertIsNone(item["channels"]["desktop"].get("error"))
+        self.assertTrue(notifier.delivery_dirty)
+
+    def test_the_avatar_signal_refused_by_the_freeze_is_not_marked_sent(self):
+        sent = []
+        notifier = notify.Notifier(mock.Mock(host="agents-10001"), ncfg(),
+                                   sender=FakeSender(sent))
+        watch = FreezeWatch()
+        notifier.hold_watch = watch
+        watch.value = True
+        now = time.time()
+        item = entry(notify.key_of(ALERT), now)
+        item.update(status="avatar", signal_ts=None)
+
+        notifier._signal_direct(item, "human:owner", now)
+
+        self.assertIsNone(item.get("signal_ts"))
+        self.assertEqual(sent, [])
 
 
 if __name__ == "__main__":
