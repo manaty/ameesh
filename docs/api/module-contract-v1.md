@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.22, 6 December 2026**. Scope: an
+Contract revision: **1.23, 8 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -99,6 +99,12 @@ manaty/ameesh#7221). It carries `minutes` (the estimate in force, as
 of the estimate in force, and the latest module estimate in `module`. The
 field is additive to 1.21, and a read-only application now needs SELECT
 on `work_item_estimates`.
+Revision 1.23 adds an additive `applied` block in `ameesh-migrate-dry-run/1` (#10047,
+manaty/ameesh#7292): the applied high-water version of the core namespace and of
+each module namespace, so a consumer tells a pending backport from the next
+sequential migration without reading the migration ledger. It is additive to
+1.22 and changes no pending entry, exit code, ordering or module-local
+numbering.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
