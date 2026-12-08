@@ -304,3 +304,27 @@ dates pinned by a person and manual delivery dates remain intact. The journal
 and forecast still expose the computed ETA when a manual date is retained. This
 pass publishes forecasts and does not change dispatch admission; live
 reservations are enforced by the runner (above).
+
+### Several projects in one invocation (#10057)
+
+Repeat `--project` to read several plans in one process and one database
+connection:
+
+```sh
+ameesh work plan --project acme --project globex [--executor NAME] --json
+```
+
+The output has schema `ameesh-project-plans/1`: `executor`, `projects` (one
+entry per distinct name, in command-line order; a repeated name is read once)
+and `failed` (the names in error). A read project is
+`{"project": P, "ok": true, "plan": {...}}` where `plan` is exactly the
+single-project payload (`ameesh-project-plan/1`, `capacity_forecast` included
+when a forecast is recorded). A project the mesh does not know (neither a
+configured canon's, nor `github.projects`, nor a lot's project), an empty name
+or a read failure is `{"project": P, "ok": false, "error": {"code", "message"}}`
+with code `unknown-project`, `invalid-project` or `read-error`, never an empty
+`lots` list; the other projects are still served and the exit code is 1.
+`--executor` applies to every project. At most 64 distinct projects are read
+per invocation (`plan_cli.MAX_PLAN_PROJECTS`); more is refused before any
+read. `--capacity-plan` still takes a single `--project`. With a single
+`--project`, output and exit code are unchanged.
