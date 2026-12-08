@@ -167,6 +167,12 @@ def linked_alerts(db, now: float) -> list[dict]:
     stable (the end, or the start of the reminder window) so a continuing
     situation does not refresh the alert key; `until`, the author and the
     reason qualify it, and `project` routes the brief to the lot's project.
+
+    A human author (`human:…`) is the alert's `responsible`, so the push
+    reaches them directly (both types are in `notify.MANDATORY_TYPES`: an
+    explicit `notify.types` cannot silence them); an agent author gets the
+    brief, as usual. The reminder's text counts minutes from the remaining
+    seconds, never seconds read as minutes.
     """
     from .exploitation import _alert
     from .work_lifecycle import COMPLETED
@@ -184,6 +190,8 @@ def linked_alerts(db, now: float) -> list[dict]:
         author = hold.get("author")
         reason = hold.get("reason")
         project = hold.get("project")
+        # a human author is the push's recipient; an agent author is briefed
+        responsible = str(author) if str(author or "").startswith("human:") else None
         if now >= until:
             out.append(_alert(
                 "host_hold_expired_cause_open", None, until, int(now - until), 0,
@@ -194,8 +202,9 @@ def linked_alerts(db, now: float) -> list[dict]:
                 "blocker, or close the lot." % (
                     host, when, author, reason, label, state, host, lot),
                 host=host, until=round(until, 3), author=author, reason=reason,
-                lot=lot, lot_state=state, project=project))
+                lot=lot, lot_state=state, project=project, responsible=responsible))
         elif now >= until - REMIND_BEFORE_S:
+            minutes = max(1, int(round((until - now) / 60.0)))
             out.append(_alert(
                 "host_hold_expiring", None, until - REMIND_BEFORE_S, int(until - now),
                 int(REMIND_BEFORE_S),
@@ -204,8 +213,8 @@ def linked_alerts(db, now: float) -> list[dict]:
                 "and automatic effects come back while the reason for the hold "
                 "remains: extend it (`ameesh hosts %s --hold --until … --reason … "
                 "--lot %d`) or release it if the lot is done." % (
-                    host, when, int(until - now), author, reason, label, state,
+                    host, when, minutes, author, reason, label, state,
                     host, lot),
                 host=host, until=round(until, 3), author=author, reason=reason,
-                lot=lot, lot_state=state, project=project))
+                lot=lot, lot_state=state, project=project, responsible=responsible))
     return out

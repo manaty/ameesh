@@ -108,8 +108,9 @@ BRIEFED_TYPES = ("host_disk_soon_full", "host_unsampled", "staging_interrupted",
                  # oubliée) ; les orchestrateurs la lèvent ou la confirment
                  "operator_pause_long", "operator_pause_host",
                  # #10012 : un hold lié à un lot — le rappel avant l'échéance
-                 # et l'échéance passée vont à l'auteur du hold et au pilote
-                 # du projet du lot
+                 # et l'échéance passée vont à l'auteur du hold (agent :
+                 # brief ; humain : `responsible` de l'alerte, poussé par
+                 # défaut) et au pilote du projet du lot
                  "host_hold_expiring", "host_hold_expired_cause_open",
                  # #3036 : le courrier en souffrance part aux orchestrateurs
                  # VIVANTS ; le brief est ainsi suivi et re-tenté comme les
@@ -2114,9 +2115,11 @@ def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
             text = alert["detail"]
             teams = {alert["project"]} if alert.get("project") else set()
         elif kind in ("host_hold_expiring", "host_hold_expired_cause_open"):
-            # #10012 : à l'auteur du hold d'abord (il peut l'étendre ou le
-            # lever), et au pilote du projet du lot ; sans projet lisible, le
-            # repli commun garde le geste visible.
+            # #10012 : à l'auteur du hold s'il est un agent (il peut l'étendre
+            # ou le lever) — un auteur humain est le `responsible` de l'alerte
+            # et reçoit la poussée, sans passer par le registre des agents —
+            # et au pilote du projet du lot ; sans projet lisible, le repli
+            # commun garde le geste visible.
             text = alert["detail"]
             teams = {alert["project"]} if alert.get("project") else set()
             author = str(alert.get("author") or "")

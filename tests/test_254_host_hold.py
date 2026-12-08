@@ -424,6 +424,9 @@ class LinkedHoldTest(_Base):
                          ("pc", lot, "human:proprio"))
         self.assertEqual(out[0]["lot_state"], "build")
         self.assertAlmostEqual(out[0]["value"], 1800, delta=90)
+        # the remaining seconds are rendered as minutes, not as seconds
+        self.assertIn("(in 30 min)", out[0]["detail"])
+        self.assertNotIn("1800 min", out[0]["detail"])
         # the end passing replaces the reminder with the expiry alert
         self.expire()
         self.assertEqual(self.linked("host_hold_expiring"), [])
@@ -479,7 +482,28 @@ class LinkedHoldTest(_Base):
         self.db.execute("UPDATE host_holds SET until = now() + interval '30 minutes'")
         alerts = self.linked("host_hold_expiring")
         self.assertEqual(len(alerts), 1)
+        self.assertIsNone(alerts[0].get("responsible"))   # an agent: the brief
         listing = storage.of(self.db).operations.listing()
         briefs = alert_briefs.briefs(alerts[0], listing)
         self.assertIn("holder", briefs)
         self.assertIn("hold expires", briefs["holder"])
+
+    def test_a_human_author_is_the_push_recipient(self):
+        from ameesh import notify
+        # the two types are mandatory (MANDATORY_TYPES), so an explicit
+        # `notify.types` cannot silence them; the human author is the alert's
+        # `responsible`, so the reminder does not depend on the agent registry
+        # to reach them.
+        self.assertIn("host_hold_expiring", notify.MANDATORY_TYPES)
+        self.assertIn("host_hold_expired_cause_open", notify.MANDATORY_TYPES)
+        lot = self.a_lot()
+        self.hold(lot, author="human:proprio")
+        self.db.execute("UPDATE host_holds SET until = now() + interval '30 minutes'")
+        alert = self.linked("host_hold_expiring")[0]
+        self.assertEqual(alert.get("responsible"), "human:proprio")
+        router = notify.Router(self.cfg, self.db,
+                               notify.NotifyConfig(default_human="human:defaut"))
+        self.assertEqual(router.resolve(alert), ("human:proprio", "alerte"))
+        self.expire()
+        expired = self.linked("host_hold_expired_cause_open")[0]
+        self.assertEqual(expired.get("responsible"), "human:proprio")

@@ -579,7 +579,9 @@ TYPE_LABELS = {
     # #254: not pushed by default (add it to `notify.types`)
     "host_hold": "host on hold",
     # #10012: the hold linked to a lot — reminded before its end, then
-    # expired while the lot is still open; not pushed by default
+    # expired while the lot is still open; mandatory (MANDATORY_TYPES) so a
+    # human author receives it at the alert's `responsible` even when
+    # `notify.types` omits them; an agent author is briefed
     "host_hold_expiring": "host hold linked to a lot is about to expire",
     "host_hold_expired_cause_open": "host hold expired while its lot is still open",
     "budget_drift": "counted spend strays from the provider balance",
@@ -649,16 +651,20 @@ def alert_urgent(alert: dict | None) -> bool:
     return False
 
 
-#: #8180 : ces alertes d'identifiant ne peuvent pas être retirées par
+#: #8180/#10012 : ces alertes d'échéance ne peuvent pas être retirées par
 #: `notify.types`. C'est le défaut de l'incident du 23/11 : le login expiré de
 #: `secondaire` existait dans `ameesh alerts`, mais le notifieur le filtrait et
 #: l'owner ne l'a jamais reçu (`auth_blocked` pour l'agent arrêté,
 #: `credential_failing`/`credential_expiring` pour le compte,
 #: `credential_probe_stale` quand la sonde se tait — sans elle, une échéance
-#: n'est plus vue du tout). Elles restent livrées à leur responsable, sur ses
-#: canaux ; `notify.types` continue de régler les autres types.
+#: n'est plus vue du tout). #10012 ajoute la même règle au hold lié à un lot :
+#: son échéance ne doit pas être tue comme celle de la nuit du 07/12, où trois
+#: VM ont repris leurs effets sans un mot. Elles restent livrées à leur
+#: responsable (l'auteur humain du hold), sur ses canaux ; `notify.types`
+#: continue de régler les autres types.
 MANDATORY_TYPES = ("auth_blocked", "credential_failing",
-                   "credential_expiring", "credential_probe_stale")
+                   "credential_expiring", "credential_probe_stale",
+                   "host_hold_expiring", "host_hold_expired_cause_open")
 
 #: L124 : types dont la résolution n'est pas envoyée — une décision se résout
 #: parce que l'humain y a répondu (ou que le demandeur l'a retirée) : le lui
