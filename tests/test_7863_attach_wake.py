@@ -23,6 +23,8 @@ import sys
 import tempfile
 import time
 import unittest
+import venv
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -55,6 +57,41 @@ class DocumentTest(unittest.TestCase):
         os.chmod(path, 0o755)
         return path
 
+    def test_watcher_uses_its_own_venv_when_another_mesh_is_first_in_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            install = root / "mesh A"
+            venv.EnvBuilder(with_pip=False, symlinks=True).create(install)
+            other = root / "mesh B"
+            other.mkdir()
+            for scripts, label in ((install / "bin", "attached"), (other, "other")):
+                mail_cli = scripts / "agent-mail"
+                mail_cli.write_text("#!/bin/sh\necho %s\n" % label, encoding="utf-8")
+                mail_cli.chmod(0o755)
+            binary = self._binary(directory, "2.1.304")
+            # Start the installer with the venv's Python without activating it.
+            # Its PATH and the session's PATH both name the other mesh first.
+            script = """
+import os
+import sys
+from types import SimpleNamespace
+from ameesh import attach_wake
+cfg = SimpleNamespace(agent_dir=lambda name: sys.argv[1])
+wake = attach_wake.prepare(cfg, "fixture", harness="claude", binary=sys.argv[2],
+                           env=os.environ.copy(), seconds=5, tag="1")
+print(wake.path)
+"""
+            env = {"PATH": str(other),
+                   "PYTHONPATH": str(Path(attach_wake.__file__).resolve().parents[1])}
+            result = subprocess.run([install / "bin/python", "-c", script, root, binary],
+                                    env=env, cwd=root, text=True, capture_output=True, check=True)
+            hooks = json.loads(Path(result.stdout.strip()).read_text(encoding="utf-8"))["hooks"]
+            for event in ("SessionStart", "Stop"):
+                command = shlex.split(hooks[event][0]["hooks"][0]["command"])
+                result = subprocess.run(command, env=env, cwd=root, capture_output=True,
+                                        text=True, check=True)
+                self.assertEqual(result.stdout.strip(), "attached", event)
+
     def test_old_version_gets_no_wake_hook(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = self._binary(directory, "2.1.9")
@@ -71,8 +108,8 @@ class DocumentTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             binary = self._binary(directory, "2.1.304")
             cfg = SimpleNamespace(agent_dir=lambda _name: directory)
-            with mock.patch("ameesh.attach_wake.shutil.which",
-                            return_value="/opt/bin/agent-mail"):
+            with mock.patch("ameesh.attach_wake.sys.prefix", sys.base_prefix), mock.patch(
+                    "ameesh.attach_wake.shutil.which", return_value="/opt/bin/agent-mail"):
                 wake = attach_wake.prepare(
                     cfg, "alpha", harness="claude", binary=binary,
                     env=os.environ.copy(), seconds=60, tag="7")
