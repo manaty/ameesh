@@ -20836,7 +20836,7 @@ def _run_attach(cfg: Config, db: db_mod.Db, name: str, *, wait: bool,
                             "with no human activity for %s; ending the session and "
                             "returning the lease to the runner"
                             % (name, attach_mod.duration_text(waited),
-                               attach_mod.duration_text(now - last_human)))
+                               attach_mod.duration_text(now - activite[0])))
                         try:
                             ok, reason = attach_mail.notify_idle(name, waited)
                         except Exception as exc:  # noqa: BLE001 — le bail prime
