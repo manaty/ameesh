@@ -204,10 +204,15 @@ def add_parsers(work_sub, func) -> None:
     p_plan = work_sub.add_parser(
         "plan", help="planned dates of a task or a WorkPackage (L96)")
     p_plan.add_argument("target", nargs="?", help="task number, or package id")
-    p_plan.add_argument("--project", help="read the project dispatch plan and waiting reasons")
+    p_plan.add_argument("--project", action="append", metavar="PROJECT",
+                        help="read the project dispatch plan and waiting reasons; #10057: "
+                             "repeat it to read up to %d projects in one invocation "
+                             "(schema ameesh-project-plans/1, one entry per project, "
+                             "an unknown or unreadable project is an error entry and "
+                             "the exit code is 1)" % MAX_PLAN_PROJECTS)
     p_plan.add_argument("--executor", metavar="NAME",
                         help="#6043: with --project, the lots reserved to this external "
-                             "executor count as ready for it")
+                             "executor count as ready for it (every project read)")
     p_plan.add_argument("--capacity-plan", metavar="JSON", help="forecast a capacity/graph snapshot: p50/p80, human calendars, budget, milestones (#4201, #9791)")
     p_plan.add_argument("--previous-plan", metavar="JSON", help="previous capacity forecast; report moved lots")
     p_plan.add_argument("--start", dest="debut", default=None,
@@ -474,6 +479,90 @@ def _pin(db, args: argparse.Namespace) -> int:
     return 0
 
 
+#: #10057 : borne des projets lus en une invocation de `work plan --project`.
+MAX_PLAN_PROJECTS = 64
+PLANS_SCHEMA = "ameesh-project-plans/1"
+
+
+def _project_plan(db, project: str, executor=None) -> dict:
+    """Le plan d'un projet (`ameesh-project-plan/1`) et sa prévision de
+    capacité enregistrée ; le même pour une ou plusieurs lectures (#10057)."""
+    from . import capacity_replan, project_plan
+    out = project_plan.report(db, project, executor=executor)
+    saved = capacity_replan.latest(db, project)
+    if saved:
+        out["capacity_forecast"] = saved["forecast"]
+    return out
+
+
+def _print_project_plan(project: str, out: dict) -> None:
+    print("%s: %s" % (project, out["phase"]))
+    forecast = out.get("capacity_forecast")
+    if forecast:
+        print("capacity forecast: p50 %s · p80 %s" % (
+            forecast.get("end"), forecast.get("p80_end") or forecast.get("end")))
+        for milestone in forecast.get("milestones", []):
+            p50 = (milestone.get("p50") or {}).get("date") or "—"
+            p80 = (milestone.get("p80") or {}).get("date") or "—"
+            print("  milestone %s: p50 %s · p80 %s%s" % (
+                milestone.get("id"), p50, p80,
+                " (reference table missing)" if forecast.get("reference", {}).get("published") is False else ""))
+    projected = {r["id"]: r for r in forecast["lots"]} if forecast else {}
+    for row in out["lots"]:
+        dates = " · ".join("%s %s" % (label, row[key]) for label, key in
+            (("start", "planned_start"), ("end", "planned_end"),
+             ("delivery", "planned_delivery")) if row.get(key))
+        print("#%s %s: %s%s" % (row["id"], row["title"],
+              "ready" if row["ready"] else "; ".join(row["waiting"]),
+              " · " + dates if dates else ""))
+        if row["id"] in projected:
+            eta = projected[row["id"]]
+            print("  capacity: %s → %s" % (eta["start"], eta["end"]))
+
+
+def _project_plans(db, names, executor, as_json: bool, cfg=None) -> int:
+    """#10057 : plusieurs projets en une invocation, une connexion. Chaque
+    projet lu porte le payload mono-projet ; un projet inconnu ou illisible
+    est une entrée d'erreur (jamais un plan vide) et le code de sortie vaut 1.
+    Doublons : première occurrence gardée, ordre de la ligne de commande."""
+    from . import work_projects
+    projects = list(dict.fromkeys(str(name).strip() for name in names))
+    if len(projects) > MAX_PLAN_PROJECTS:
+        raise work.WorkError("work plan reads at most %d projects per invocation (%d given)"
+                             % (MAX_PLAN_PROJECTS, len(projects)))
+    known = work_projects.known_projects(cfg if cfg is not None else getattr(db, "cfg", None),
+                                         db)
+    entries = []
+    for project in projects:
+        if not project:
+            error = {"code": "invalid-project", "message": "empty project name"}
+        elif project not in known:
+            error = {"code": "unknown-project",
+                     "message": "unknown project %r: neither a configured canon's nor "
+                                "`github.projects` nor a lot's project" % project}
+        else:
+            try:
+                entries.append({"project": project, "ok": True,
+                                "plan": _project_plan(db, project, executor)})
+                continue
+            except Exception as exc:  # un projet illisible n'arrête pas les autres
+                error = {"code": "read-error", "message": "%s: %s" % (type(exc).__name__, exc)}
+        entries.append({"project": project, "ok": False, "error": error})
+    failed = [e["project"] for e in entries if not e["ok"]]
+    if as_json:
+        print(json.dumps({"schema": PLANS_SCHEMA, "executor": executor,
+                          "projects": entries, "failed": failed},
+                         ensure_ascii=False, indent=2, default=str))
+    else:
+        for entry in entries:
+            if entry["ok"]:
+                _print_project_plan(entry["project"], entry["plan"])
+            else:
+                print("%s: error %s: %s" % (entry["project"], entry["error"]["code"],
+                                            entry["error"]["message"]))
+    return 1 if failed else 0
+
+
 def _plan(db, args: argparse.Namespace, cfg=None) -> int:
     """L96 : dates prévues d'une tâche ou d'une fiche WorkPackage ; L157 :
     durée estimée d'une tâche (`--estimate`) ; #9899 : effacer l'estimation
@@ -490,7 +579,10 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
                         "estimate_source"))):
             raise work.WorkError("--capacity-plan cannot edit dates or estimates")
         from . import canon, capacity_plan
-        project = getattr(args, "project", None)
+        projects = getattr(args, "project", None) or []
+        if len(projects) > 1:
+            raise work.WorkError("--capacity-plan takes a single --project")
+        project = projects[0] if projects else None
         # #5601 : les réservations des fiches Host, celles de l'admission live
         canons = canon.load_configured(cfg) if project and cfg is not None else None
         try:
@@ -500,44 +592,21 @@ def _plan(db, args: argparse.Namespace, cfg=None) -> int:
             raise work.WorkError("invalid capacity plan: %s" % exc) from exc
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
-    project = getattr(args, "project", None)
-    if project:
+    projects = getattr(args, "project", None) or []
+    if projects:
         if (args.target is not None or getattr(args, "estimate_clear", False)
                 or any(getattr(args, k, None) is not None for k in
                        ("debut", "fin", "livraison", "estimate", "source",
                         "estimate_source"))):
             raise work.WorkError("--project is read-only; use work plan <id> to edit dates")
-        from . import project_plan
-        out = project_plan.report(db, project, executor=getattr(args, "executor", None))
-        from . import capacity_replan
-        saved = capacity_replan.latest(db, project)
-        if saved:
-            out["capacity_forecast"] = saved["forecast"]
+        executor = getattr(args, "executor", None)
+        if len(projects) > 1:
+            return _project_plans(db, projects, executor, args.json, cfg)
+        out = _project_plan(db, projects[0], executor)
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
         else:
-            print("%s: %s" % (project, out["phase"]))
-            if saved:
-                forecast = saved["forecast"]
-                print("capacity forecast: p50 %s · p80 %s" % (
-                    forecast.get("end"), forecast.get("p80_end") or forecast.get("end")))
-                for milestone in forecast.get("milestones", []):
-                    p50 = (milestone.get("p50") or {}).get("date") or "—"
-                    p80 = (milestone.get("p80") or {}).get("date") or "—"
-                    print("  milestone %s: p50 %s · p80 %s%s" % (
-                        milestone.get("id"), p50, p80,
-                        " (reference table missing)" if forecast.get("reference", {}).get("published") is False else ""))
-            projected = {r["id"]: r for r in saved["forecast"]["lots"]} if saved else {}
-            for row in out["lots"]:
-                dates = " · ".join("%s %s" % (label, row[key]) for label, key in
-                    (("start", "planned_start"), ("end", "planned_end"),
-                     ("delivery", "planned_delivery")) if row.get(key))
-                print("#%s %s: %s%s" % (row["id"], row["title"],
-                      "ready" if row["ready"] else "; ".join(row["waiting"]),
-                      " · " + dates if dates else ""))
-                if row["id"] in projected:
-                    eta = projected[row["id"]]
-                    print("  capacity: %s → %s" % (eta["start"], eta["end"]))
+            _print_project_plan(projects[0], out)
         return 0
     if getattr(args, "executor", None):
         raise work.WorkError("--executor goes with --project P")
