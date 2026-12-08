@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from ameesh import alert_briefs, events, exploitation, notify, staging_watch, vm_adapter
@@ -13,6 +14,11 @@ from tests.test_1323_actif import charger_actif
 
 NOW = 10000
 SHA = 'a' * 40
+#: #10000 : R3 est bornée à la fin du 12/12/2026 UTC ; le helper refuse dès
+#: le 13/12 00:00 UTC.
+R3_LAST_SECOND = datetime(2026, 12, 12, 23, 59, 59,
+                          tzinfo=timezone.utc).timestamp()
+R3_EXPIRED = datetime(2026, 12, 13, tzinfo=timezone.utc).timestamp()
 
 
 def tick(**data):
@@ -22,9 +28,9 @@ def tick(**data):
 
 
 class WorkerDriftTest(unittest.TestCase):
-    def findings(self, evidence, **kwargs):
+    def findings(self, evidence, *, now=NOW, **kwargs):
         return staging_watch.vm_adapter_findings(
-            evidence, [{'id': 1, 'data': {'sha': SHA}}], 'same', now=NOW, **kwargs)
+            evidence, [{'id': 1, 'data': {'sha': SHA}}], 'same', now=now, **kwargs)
 
     def test_event_type_passes_record_validation(self):
         store = mock.Mock()
@@ -125,6 +131,29 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', alert['detail'])
         self.assertNotIn('ameesh-vm-adapter-catchup', alert['detail'])
         self.assertNotIn('attend tag', alert['detail'])
+
+    def test_tagged_staging_after_r3_expiry_names_the_owner_fallback(self):
+        # #10000 : après le 12/12, ne jamais prescrire le helper R3 expiré ;
+        # le repli est la réinstallation root par l'owner en séance.
+        alert, = self.findings(tick(canon_ref='old'), tag='v2.5.1',
+                               now=R3_EXPIRED)
+        self.assertIn('taguée v2.5.1', alert['detail'])
+        self.assertIn('R3 a expiré à la fin du 12/12/2026', alert['detail'])
+        self.assertIn('#221906', alert['detail'])
+        self.assertIn("réinstallation root par l'owner en séance", alert['detail'])
+        self.assertNotIn('ameesh-vm-adapter-reinstall', alert['detail'])
+        self.assertNotIn('deploy/vm-adapter/remote/R3.md', alert['detail'])
+        self.assertNotIn('ameesh-vm-adapter-catchup', alert['detail'])
+
+    def test_r3_guidance_changes_at_the_deadline(self):
+        before = vm_adapter.r3_reinstall_guidance('v2.5.1', now=R3_LAST_SECOND)
+        self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', before)
+        self.assertNotIn('expiré', before)
+        after = vm_adapter.r3_reinstall_guidance('v2.5.1', now=R3_EXPIRED)
+        self.assertIn('R3 a expiré à la fin du 12/12/2026', after)
+        self.assertIn('#221906', after)
+        self.assertNotIn('ameesh-vm-adapter-reinstall', after)
+        self.assertNotIn('R3.md', after)
 
     def test_untagged_staging_waits_for_a_tag(self):
         alert, = self.findings(tick(canon_ref='old'))
@@ -255,14 +284,31 @@ class WorkerDriftTest(unittest.TestCase):
         attestation = dict(sha=SHA, hotes={}, reportes={}, lots=[], journal='journal',
                            vm_adapter=report)
         self.assertEqual(report, actif.attestation_partagee(attestation)['vm_adapter'])
-        self.assertIn('RATTRAPE', actif.corps_courrier(attestation, 'proof'))
+        self.assertIn('RATTRAPE', actif.corps_courrier(attestation, 'proof',
+                                                       now=NOW))
         report['state'] = 'reporte'
-        corps = actif.corps_courrier(attestation, 'proof')
+        corps = actif.corps_courrier(attestation, 'proof', now=NOW)
         self.assertIn('en retard, attend tag', corps)
         self.assertNotIn('ameesh-vm-adapter-catchup', corps)
         report['tag'] = 'v2.5.1'
-        corps = actif.corps_courrier(attestation, 'proof')
+        corps = actif.corps_courrier(attestation, 'proof', now=NOW)
         self.assertIn('taguée v2.5.1', corps)
         self.assertIn('ameesh-vm-adapter-reinstall v2.5.1', corps)
         self.assertNotIn('ameesh-vm-adapter-catchup', corps)
         self.assertNotIn('attend tag', corps)
+
+    def test_staging_mail_after_r3_expiry_names_the_owner_fallback(self):
+        # #10000 : le courrier de staging suit la même échéance que l'alerte.
+        actif = charger_actif()
+        report = staging_watch.vm_adapter_status(
+            tick(), SHA, 'same', now=NOW, tag='v2.5.1')
+        report['state'] = 'reporte'
+        attestation = dict(sha=SHA, hotes={}, reportes={}, lots=[], journal='journal',
+                           vm_adapter=report)
+        corps = actif.corps_courrier(attestation, 'proof', now=R3_EXPIRED)
+        self.assertIn('taguée v2.5.1', corps)
+        self.assertIn('R3 a expiré à la fin du 12/12/2026', corps)
+        self.assertIn('#221906', corps)
+        self.assertIn("réinstallation root par l'owner en séance", corps)
+        self.assertNotIn('ameesh-vm-adapter-reinstall', corps)
+        self.assertNotIn('deploy/vm-adapter/remote/R3.md', corps)

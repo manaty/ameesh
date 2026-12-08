@@ -90,7 +90,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ameesh import config, db as db_mod, mail, storage, work
+from ameesh import config, db as db_mod, mail, storage, vm_adapter, work
 
 SCHEMA = "ameesh-staging-actif/1"
 #: #3981 : type de l'evenement partage dans `ameesh_events` ; le journal est
@@ -806,7 +806,7 @@ def rapport_worker(sha):
                 pass
 
 
-def corps_courrier(attestation: dict, chemin: Path) -> str:
+def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
     reportes = attestation.get("reportes") or {}
     entete = "Staging actif : commit %s, installe ET actif sur %d hotes." % (
         attestation["sha"][:9], len(attestation["hotes"]))
@@ -853,10 +853,11 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
             if tag:
                 # #9987 : le geste disponible au bureau est R3, pas l'outil
                 # de rattrapage tant qu'il n'est pas posé.
-                lignes.append("  taguée %s : rattrapage dû au bureau, R3 : "
-                              "sudo -n /usr/local/sbin/ameesh-vm-adapter-reinstall "
-                              "%s (deploy/vm-adapter/remote/R3.md) ; jamais en dessous."
-                              % (tag, tag))
+                # #10000 : R3 expire le 12/12/2026 ; après, nommer le repli
+                # (feu root de l'owner en séance), jamais un geste expiré.
+                lignes.append("  taguée %s : rattrapage dû au bureau, %s ; "
+                              "jamais en dessous."
+                              % (tag, vm_adapter.r3_reinstall_guidance(tag, now=now)))
             else:
                 lignes.append("  Rattrapage au bureau par mecanisme autorise ; "
                               "sans tag : en retard, attend tag ; jamais en dessous.")
@@ -1100,7 +1101,8 @@ def main(argv: list[str] | None = None) -> int:
             emissions.pop(nom, None)
             continue
         try:
-            message = envoyer(nom, corps_courrier(attestation, chemin),
+            message = envoyer(nom, corps_courrier(attestation, chemin,
+                                                  now=time.time()),
                               {"sha": sha, "hotes": sorted(preuve),
                                "reportes": sorted(reportes),
                                "lots": attestation["lots"], "emission": cle})
