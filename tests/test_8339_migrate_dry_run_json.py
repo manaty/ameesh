@@ -52,6 +52,10 @@ class MigrateDryRunJsonTest(PgTestCase):
         self.assertEqual(document["pending"], [])
         self.assertEqual(document["modified"], [])
         self.assertEqual(document["unknown"], [])
+        # #10047 : le high-water appliqué est la version la plus haute posée.
+        self.assertEqual(document["applied"]["core"],
+                         max(migration.version for migration in migrations.discover()))
+        self.assertIsInstance(document["applied"]["modules"], dict)
 
     def test_a_missing_additive_migration_is_data(self):
         last = next(m for m in migrations.discover() if m.version == 51)
@@ -149,6 +153,98 @@ class MigrateDryRunJsonTest(PgTestCase):
         self.assertEqual(entry["applied_checksum"], "deadbeef")
         self.assertEqual([row for row in document["pending"]
                           if row["module"] == "dev"], [])
+
+    # -- #10047 : version appliquée par espace de noms ---------------------
+
+    def _migration_directory(self, stem: str, versions) -> str:
+        """Un dossier de migrations synthétiques, hors du noyau installé."""
+        directory = tempfile.mkdtemp(dir=self.tmp)
+        for version in versions:
+            with open(os.path.join(directory, "%04d_%s.sql" % (version, stem)), "w",
+                      encoding="utf-8") as stream:
+                stream.write("select %d;\n" % version)
+        return directory
+
+    def _registry_schema(self, applied):
+        """Schéma annexe neuf : le seul registre noyau, avec `applied` posé."""
+        schema = self.schema + "_applied"
+        self.create_schema(schema)
+        self.addCleanup(self.db.execute,
+                        'DROP SCHEMA IF EXISTS "%s" CASCADE' % schema)
+        db = self.connect(schema)
+        self.addCleanup(db.close)
+        db.execute(
+            "CREATE TABLE schema_migrations ("
+            "version integer primary key, name text not null, checksum text not null, "
+            "applied_at timestamptz not null default now())")
+        for migration in applied:
+            db.execute(
+                "INSERT INTO schema_migrations (version, name, checksum) "
+                "VALUES (%s, %s, %s)",
+                (migration.version, migration.name, migration.checksum))
+        return schema, db
+
+    def test_applied_high_water_distinguishes_a_backport_from_the_sequence(self):
+        # Noyau 1, 2, 4 appliqués ; le code connu va de 1 à 5 : 3 est un
+        # rétroportage, 5 la suite. Aucune lecture privée du registre.
+        directory = self._migration_directory("etape", (1, 2, 3, 4, 5))
+        known = {migration.version: migration
+                 for migration in migrations.discover(directory)}
+        schema, db = self._registry_schema([known[version] for version in (1, 2, 4)])
+        report = migrations.dry_run(db, directory=directory, modules=[],
+                                    core_schema=schema)
+        document = report.as_dict()
+        self.assertEqual(document["schema"], SCHEMA)
+        self.assertTrue(document["dry_run"])
+        self.assertFalse(document["additive_only"])
+        self.assertEqual([row["version"] for row in document["pending"]], [3, 5])
+        self.assertEqual(document["modified"], [])
+        self.assertEqual(document["unknown"], [])
+        self.assertEqual(document["applied"], {"core": 4, "modules": {}})
+        backport = next(row for row in document["pending"] if row["version"] == 3)
+        sequence = next(row for row in document["pending"] if row["version"] == 5)
+        self.assertLess(backport["version"], document["applied"]["core"])
+        self.assertGreater(sequence["version"], document["applied"]["core"])
+        # Lecture seule : ni registre de module créé, ni ligne déplacée.
+        self.assertFalse(db.query(
+            "SELECT to_regclass('module_schemas') IS NOT NULL AS ok")[0]["ok"])
+        self.assertEqual(db.query(
+            "SELECT count(*) AS n FROM schema_migrations")[0]["n"], 3)
+
+    def test_module_high_water_stays_scoped_to_its_namespace(self):
+        # Un module à sa version 20 ne doit ni fixer le high-water du noyau ni
+        # se confondre avec lui : 19, sous 20, est son propre rétroportage.
+        core_directory = self._migration_directory("etape", (1, 2, 3, 4, 5))
+        core = {migration.version: migration
+                for migration in migrations.discover(core_directory)}
+        module_directory = self._migration_directory("module", (19, 20))
+        module = registry.Module(
+            name="dev", version="test", source="external", capabilities=(),
+            cli=None, storage=(), schema="dev",
+            migrations=tuple(migrations.discover(module_directory, module="dev")),
+            requires=())
+        schema, db = self._registry_schema([core[version] for version in (1, 2, 4)])
+        db.execute(
+            "CREATE TABLE module_schema_migrations ("
+            "module text not null, version integer not null, name text not null, "
+            "checksum text not null, applied_at timestamptz not null default now(), "
+            "primary key (module, version))")
+        applied = module.migrations[-1]
+        self.assertEqual(applied.version, 20)
+        db.execute(
+            "INSERT INTO module_schema_migrations (module, version, name, checksum) "
+            "VALUES (%s, %s, %s, %s)",
+            (module.name, applied.version, applied.name, applied.checksum))
+        report = migrations.dry_run(db, directory=core_directory, modules=[module],
+                                    core_schema=schema)
+        document = report.as_dict()
+        self.assertEqual(document["applied"], {"core": 4, "modules": {"dev": 20}})
+        self.assertEqual([row["version"] for row in document["pending"]
+                          if row["module"] is None], [3, 5])
+        entry = next(row for row in document["pending"] if row["module"] == "dev")
+        self.assertEqual(entry["version"], 19)
+        self.assertLess(entry["version"],
+                        document["applied"]["modules"]["dev"])
 
     def test_a_fresh_schema_lists_everything_and_creates_no_registry(self):
         schema = self.schema + "_jsonvide"
