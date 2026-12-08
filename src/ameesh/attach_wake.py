@@ -32,6 +32,8 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
+import sysconfig
 
 from . import harness_versions
 
@@ -138,7 +140,16 @@ def prepare(cfg, name: str, *, harness: str, binary: str, env: dict,
         return Wake(version=version,
                     reason="claude %s < %s: no asyncRewake (fallback #7861)"
                     % (version, MIN_VERSION))
-    executable = shutil.which("agent-mail", path=env.get("PATH")) or ""
+    # An absolute venv launcher does not activate that venv. Its run-time PATH
+    # can still point to another mesh's agent-mail. Prefer the co-installed
+    # console script and pin its path for this attachment.
+    executable = None
+    if sys.prefix != sys.base_prefix:
+        sibling = os.path.join(sysconfig.get_path("scripts"), "agent-mail")
+        if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+            executable = os.path.realpath(sibling)
+    if not executable:
+        executable = shutil.which("agent-mail", path=env.get("PATH"))
     if not executable:
         return Wake(version=version,
                     reason="agent-mail not in PATH: no wake hook (fallback #7861)")
