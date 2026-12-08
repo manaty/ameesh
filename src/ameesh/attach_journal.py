@@ -14,8 +14,9 @@ prompt (its millisecond timestamp, so a lost state file never reuses an id
 of an earlier turn), `<seq>` counts the entries of that turn (1 = prompt,
 then one per `Stop`: a `Stop` that delivers mail continues the turn).
 
-Never blocking: any failure (database, transcript, state file) is reported
-on stderr and the hook goes on with mail delivery.
+The hook records the journal entry before trying its readable thread copy.
+Contention leaves that copy in the outbox for a later drain. Database,
+transcript and state-file exceptions are reported on stderr.
 """
 from __future__ import annotations
 
@@ -31,6 +32,9 @@ STATE_FILE = "attach-conversation.json"
 #: the tail of a transcript read to find the final answer
 TRANSCRIPT_TAIL = 2 * 1024 * 1024
 EVENTS = ("UserPromptSubmit", "Stop")
+# Leave the rest of the harness hook for mailbox delivery. Check between
+# posts; an individual filesystem operation is never interrupted mid-write.
+THREAD_CATCHUP_SECONDS = 1.0
 
 
 def wanted(event: str, binding) -> bool:
@@ -186,7 +190,10 @@ def capture(cfg, db, binding, event: str, data: dict) -> dict | None:
         entry = log.append("turn_end", text, session=session, turn=turn_ref,
                            event_id=event_id, meta={"status": "completed"},
                            thread_text=text if text.strip() else None)
-    log.drain_threads()
+    # The journal and its R12 outbox are already durable. A reader or writer
+    # holding the thread must not hold up mailbox delivery in the harness hook.
+    log.drain_threads(transport=fil.transport_for(cfg, wait_for_lock=False),
+                      deadline=time.monotonic() + THREAD_CATCHUP_SECONDS)
     if event == "UserPromptSubmit":
         _copy_to_parent(db, cfg, name, human, text, entry)
     return entry

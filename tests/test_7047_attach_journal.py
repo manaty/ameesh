@@ -5,6 +5,7 @@ its hooks; a driven turn keeps its Recorder and the hook abstains; the hook
 never blocks on a database failure. Postgres réel."""
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -13,7 +14,7 @@ import unittest
 from contextlib import redirect_stderr
 from unittest import mock
 
-from ameesh import attach_journal as A, registry
+from ameesh import attach_journal as A, conversation, fil, mail, registry
 from ameesh.identity import Binding
 
 from .support import PgTestCase
@@ -66,6 +67,38 @@ class AttachJournalTest(PgTestCase):
             dict(payload, hook_event_name=event, session_id=SID, cwd=self.tmp)))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc
+
+    def test_busy_thread_defers_readable_copy_and_delivers_mail(self):
+        epoch = registry.attach_claim(self.db, "avatar", OWNER, 300)["lease_epoch"]
+        self._hook("UserPromptSubmit", OWNER, epoch, prompt="First entry")
+        transport = fil.transport_for(self.cfg)
+        thread = fil.ThreadRef("persona-proj", None)
+        mail.send(self.db, "sender", "avatar", "Pending synthetic message")
+        with open(transport.location(thread), "rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result = self.cli("hook", "claude",
+                              env=self.env(AGENT_MAIL_NAME="avatar", AMEESH_RUNNER_ID=OWNER,
+                                           AMEESH_LEASE_EPOCH=str(epoch), AMEESH_ATTACH="1"),
+                              stdin=json.dumps(dict(hook_event_name="UserPromptSubmit",
+                                                    session_id=SID, cwd=self.tmp, prompt="Second entry")),
+                              timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Pending synthetic message",
+                          json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+            self.assertIsNone(self._entries()[-1]["thread_entry"])
+        self._hook("Stop", OWNER, epoch, last_assistant_message="Final answer")
+        entries = self._entries()
+        self.assertEqual([r["text"] for r in entries], ["First entry", "Second entry", "Final answer"])
+        self.assertTrue(all(r["thread_entry"] for r in entries))
+
+    def test_expired_catchup_budget_commits_the_oldest_copy(self):
+        log = conversation.Log(self.db, self.cfg, agent="avatar", project="persona-proj")
+        for text in ("first", "second", "third"):
+            log.append("human_message", text, author="human:fixture")
+        self.assertEqual(log.drain_threads(deadline=0), 1)
+        self.assertEqual([bool(r["thread_entry"]) for r in self._entries()], [True, False, False])
+        self.assertEqual(log.drain_threads(), 2)
+        self.assertTrue(all(r["thread_entry"] for r in self._entries()))
 
     def test_attach_exchange_in_journal_and_thread(self):
         epoch = registry.attach_claim(self.db, "avatar", OWNER, 300)["lease_epoch"]
