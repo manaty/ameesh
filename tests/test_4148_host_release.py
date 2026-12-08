@@ -310,6 +310,36 @@ class HostReleaseTest(PgTestCase):
     def control(self, host="vm"):
         return self.api.host_lifecycle.get(host)
 
+    def test_a_running_staging_sequence_refuses_the_automatic_drain(self):
+        """#10031: the hold already refuses the halt; it also refuses the drain
+        start that would close the claims under a rolling restart."""
+        self.add_agent()
+        self.quiet_history()
+        now = time.time()
+        active = {"state": "active", "run": "run-10031", "sha": "a" * 40}
+        with mock.patch("ameesh.staging_watch.active_run",
+                        return_value=active):
+            self.once(local_host="vm", now=now)
+        self.assertIsNone(self.control())
+        self.assertEqual(self.states(), [])
+
+    def test_a_pending_staging_request_refuses_the_automatic_drain(self):
+        """#10031: before the first sequence snapshot the host is only
+        `draining`, which `staging-off` does not report: the drain would leave
+        the sequence a host with closed claims for its rolling restart."""
+        self.add_agent()
+        self.quiet_history()
+        now = time.time()
+        pending = {"state": "active", "kind": "pending", "run": "req-10031",
+                   "sha": "a" * 40}
+        with mock.patch("ameesh.staging_watch.active_run",
+                        return_value={"state": "idle"}), \
+                mock.patch("ameesh.staging_watch.active_request",
+                           return_value=pending):
+            self.once(local_host="vm", now=now)
+        self.assertIsNone(self.control())
+        self.assertEqual(self.states(), [])
+
     def test_idle_burst_is_drained_then_released_and_claims_stay_closed(self):
         self.add_agent()
         self.quiet_history()
