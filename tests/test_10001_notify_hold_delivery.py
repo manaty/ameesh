@@ -214,5 +214,68 @@ class HoldDeliveryStateTest(PgTestCase):
         self.assertEqual(len(sent), 1)
 
 
+class FreezeWatch:
+    """Guetteur de gel pilotable par le test (#10001 B)."""
+
+    def __init__(self):
+        self.value = False
+
+    def tripped(self):
+        return self.value
+
+
+class CutResolutionTest(unittest.TestCase):
+    """#10001 B : deux résolutions dans la même passe, un gel entre les deux.
+
+    Les boucles de résolution (`run_pass`, `_local_resolutions`) retirent
+    l'entrée de `active` avant `_resolved`, qui se tait quand le gel est vu.
+    Depuis #10001, l'état coupé est écrit au gel : sans ce retour, la seconde
+    résolution serait effacée de l'état persisté et ne partirait jamais après
+    le thaw.
+    """
+
+    def test_the_second_resolution_cut_by_the_freeze_survives(self):
+        sent = []
+        notifier = notify.Notifier(mock.Mock(host="agents-10001"), ncfg(),
+                                   sender=FakeSender(sent))
+        watch = FreezeWatch()
+        notifier.hold_watch = watch
+        now = time.time()
+        first_key, second_key = "cut-first", "cut-second"
+        items = {}
+        for key in (first_key, second_key):
+            item = entry(key, now)
+            item["channels"]["ntfy"].update(ok=True, attempts=1)
+            items[key] = item
+            notifier.state["active"][key] = item
+        # Comme `_local_resolutions` : la clé retirée est un tombstone de fusion.
+        notifier.local_resolved_keys.add(second_key)
+
+        # Première résolution : elle part. Le gel tombe avant la seconde.
+        del notifier.state["active"][first_key]
+        notifier._resolved(first_key, items[first_key], now)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(notifier.delivery_dirty)
+        watch.value = True
+        del notifier.state["active"][second_key]
+        notifier._resolved(second_key, items[second_key], now)
+
+        # La seconde n'est pas partie ; elle reste dans l'état coupé que le
+        # gel vient d'écrire (document partagé et miroir local).
+        self.assertEqual(len(sent), 1)
+        self.assertIs(notifier.state["active"].get(second_key), items[second_key])
+        self.assertNotIn(second_key, notifier.state["resolved"])
+        self.assertNotIn(second_key, notifier.local_resolved_keys)
+        persisted = json.loads(json.dumps(notifier.state))
+        self.assertIn(second_key, persisted["active"])
+
+        # Thaw : la passe suivante la résout, une seule fois.
+        watch.value = False
+        del notifier.state["active"][second_key]
+        notifier._resolved(second_key, items[second_key], now + 1)
+        self.assertEqual(len(sent), 2)
+        self.assertIn(second_key, notifier.state["resolved"])
+
+
 if __name__ == "__main__":
     unittest.main()

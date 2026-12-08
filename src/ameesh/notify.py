@@ -5691,6 +5691,12 @@ class Notifier:
 
     def _resolved(self, key: str, entry: dict, now: float, db=None) -> None:
         if not self._effects_open():
+            # #10001 B (relecture auditeur) : l'appelant a déjà retiré
+            # l'entrée de `active`. L'état coupé par le gel étant désormais
+            # écrit, la résolution qui n'est pas partie serait perdue avec
+            # elle ; on remet l'entrée en place pour la passe suivante.
+            self.state["active"].setdefault(key, entry)
+            self.local_resolved_keys.discard(key)
             return
         alert, human = entry["alert"], entry.get("human")
         status = entry.get("status")
