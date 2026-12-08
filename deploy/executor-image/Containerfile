@@ -45,6 +45,7 @@ COPY src ./src
 COPY deploy/mise-a-jour ./deploy/mise-a-jour
 COPY deploy/postgres ./deploy/postgres
 COPY deploy/sql ./deploy/sql
+COPY extras/claude-gallery ./extras/claude-gallery
 RUN set -eux; \
     python3 -m venv /opt/build; \
     /opt/build/bin/pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .

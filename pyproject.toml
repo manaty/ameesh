@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ameesh"
-version = "2.8.1"
+version = "2.10.1"
 description = "Coordination d'équipes mixtes humains et agents IA : exécuteur multi-harnais, canon OKF, fil lisible, actions sous porte et approbations signées."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -66,6 +66,15 @@ ameesh = ["migrations/*.sql", "progress_page.html", "harness_descriptors/*.json"
 
 # H7: keep the pinned factory and its complete relative import chain in wheels.
 [tool.setuptools.data-files]
+"share/ameesh/claude-gallery" = ["extras/claude-gallery/README.md"]
+"share/ameesh/claude-gallery/.claude-plugin" = [
+    "extras/claude-gallery/.claude-plugin/plugin.json",
+]
+"share/ameesh/claude-gallery/hooks" = [
+    "extras/claude-gallery/hooks/hooks.json",
+    "extras/claude-gallery/hooks/register.js",
+]
+
 "share/ameesh/mise-a-jour" = [
     "deploy/mise-a-jour/canari-handoff.py",
     "deploy/mise-a-jour/dispatch-local-handoff.py",

@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from ameesh import vm_adapter
+
 
 ROOT = Path(__file__).resolve().parents[1]
 REMOTE = ROOT / 'deploy/vm-adapter/remote'
@@ -21,6 +23,14 @@ SPEC.loader.exec_module(r3)
 TAG = 'v1.58.0'
 SHA = '02dff619c640' + 'a' * 28
 NOW = dt.datetime(2026, 11, 16, tzinfo=dt.timezone.utc)
+
+
+class AlertDeadlineTest(unittest.TestCase):
+    def test_alert_and_helper_share_the_r3_deadline(self):
+        # #10000 : l'alerte et le courrier de staging ne doivent pas
+        # prescrire le helper après son refus ; les deux échéances sont
+        # écrites séparément (le helper root n'importe pas le cœur).
+        self.assertEqual(vm_adapter.R3_EXPIRES, r3.EXPIRES)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"),

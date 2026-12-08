@@ -971,6 +971,11 @@ tests) :
   tienne) ;
   `docker save -o "$TMPDIR/image.tar"`, `git clone … "$TMPDIR/relecture"`,
   `jest --cacheDirectory "$TMPDIR/jest"` ;
+* **il peut être vidé au premier tour d'une session neuve** (démarrage,
+  changement de lot, `restart`, brief `ameesh` qui ne continue pas la
+  session ; une rotation qui reprend un travail en cours le garde, #2610) :
+  ce qui doit survivre se committe, ou se range sous le dossier `work/` de
+  l'agent (#9995) ;
 * **rien de plus de 500 Mo dans `/tmp`** : sur un poste, `/tmp` est souvent en
   mémoire (tmpfs) et partagé par tous les agents de l'hôte ; `/dev/shm` aussi.
 

@@ -75,9 +75,13 @@ class FixtureFillTest(PgTestCase):
         if not isinstance(self.db, db_mod.PsycopgDriver):
             self.skipTest("psql : un processus par instruction, le délai de "
                           "session ne se règle pas entre deux appels")
+        # #9998 : le délai ne couvre que le remplissage mesuré. Créer le lot
+        # après l'avoir posé faisait entrer dans la mesure le trigger des jalons
+        # (`ameesh_agent_spelling` → verrou key share sur `agent_registry`),
+        # qui peut attendre une autre part de la CI : le test en dépendait.
+        lot = self._lot()
         self.db.execute("SET statement_timeout = '200ms'")
         self.addCleanup(self.db.execute, "RESET statement_timeout")
-        lot = self._lot()
         self.fill("INSERT INTO work_item_events (work_item_id, state, note, actor)"
                   " SELECT %s, 'build', 'lent', 'agent' FROM pg_sleep(0.5)", (lot,))
         self.assertEqual(self.db.query("SHOW statement_timeout")[0]["statement_timeout"],

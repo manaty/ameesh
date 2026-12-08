@@ -498,7 +498,7 @@ def _topology_targets(env, options, topology=None):
     return effective, absent, ssh, None
 
 
-def quiescence_access_problem(env, options, topology=None) -> str | None:
+def quiescence_access_problem(env, options, topology=None, off=None) -> str | None:
     """#6761: the quiescence probe will reach every staging target, or refuse.
 
     A candidate that cannot deploy, or cannot prove a previous execution
@@ -508,14 +508,18 @@ def quiescence_access_problem(env, options, topology=None) -> str | None:
     sequence never touches (`QUIESCENCE_ABSENTS`) and the workstation without
     a target are not blocking, exactly as in the proof itself. #7662: the
     workstation is the canon's `workstation`, never a compiled host name.
+    #9984: `off` maps a burst host the VM adapter really stopped to the proof
+    reason; such a host is unreachable by design and is not a refusal, while
+    every other unreachable host still is.
     """
     targets, absent, ssh, problem = _topology_targets(env, options, topology)
     if problem:
         return "quiescence access: " + problem
     workstation = topology.workstation if topology is not None else None
+    off = off or {}
     to_check = [(host, target) for host, target in targets
-                if host not in absent and host != workstation
-                and target not in ("poste", "local")]
+                if host not in absent and host not in off
+                and host != workstation and target not in ("poste", "local")]
     if not to_check:
         return None
     # #5500: the preparation runs only a program no other account can rewrite.
@@ -542,6 +546,24 @@ def quiescence_access_problem(env, options, topology=None) -> str | None:
                     % (host, done.returncode,
                        (": " + detail) if detail else ""))
     return None
+
+
+def staging_off_hosts(db, canons, topology) -> dict:
+    """#9984: {host: reason} of the burst agent VMs the adapter stopped.
+
+    Only the canon's agent VMs are considered; `staging_off_reason` keeps
+    every doubt on the required side. A read failure returns {}: the caller
+    then checks the targets and refuses as before."""
+    from . import host_release
+    out = {}
+    for host in getattr(topology, "agents", ()):
+        try:
+            reason = host_release.staging_off_reason(None, db, host, canons=canons)
+        except Exception:  # noqa: BLE001 - doubt is not a proof
+            reason = None
+        if reason:
+            out[host] = reason
+    return out
 
 
 def sequence_problem(cfg, env, options=None) -> str | None:
@@ -581,18 +603,20 @@ def sequence_problem(cfg, env, options=None) -> str | None:
         connection = db_mod.connect(resolved, writer=False)
         try:
             connection.query("select 1 as sequence_probe")
+            if options is None:
+                return None
+            try:
+                canons = canon_mod.load_configured(resolved)
+                topology = canon_mod.staging_topology(canons[:1])
+            except Exception:  # noqa: BLE001 - an unreadable canon declares no host
+                canons = ()
+                topology = canon_mod.StagingTopology()
+            off = staging_off_hosts(connection, canons, topology) if topology else {}
+            return quiescence_access_problem(env, options, topology, off)
         finally:
             connection.close()
     except Exception as exc:  # noqa: BLE001 - unreachable is a refusal
         return "unreachable (%s)" % public_reason(db_mod.explain(exc), 200)
-    if options is not None:
-        try:
-            canons = canon_mod.load_configured(resolved)
-            topology = canon_mod.staging_topology(canons[:1])
-        except Exception:  # noqa: BLE001 - an unreadable canon declares no host
-            topology = canon_mod.StagingTopology()
-        return quiescence_access_problem(env, options, topology)
-    return None
 
 
 def publish_sequence_readiness(db, cfg, options, problem, descriptor, *,

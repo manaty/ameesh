@@ -63,6 +63,18 @@ class RecoveredTransitionTest(halt.HaltTest):
         self.provider.state.return_value = 'stopped in place'
         self.assertEqual(self.tick(), 'halt proven')
 
+    def test_a_prepared_stop_lost_to_busy_runners_returns_the_host(self):
+        # #9989: no halt was authorized yet. A rest proof lost after the stop
+        # intent must revoke it, not keep the CI VM drained and billed.
+        self.q.finish(self.stop(), 'pending', vm.STOP_PREPARED)
+        with mock.patch('ameesh.vm_adapter.ci_stop_evidence',
+                        side_effect=vm.Refused('CI runner busy: ameesh-ci-3-1')):
+            self.assertEqual(self.tick(), 'CI rest lost; return requested')
+        self.assertEqual(self.stop()['status'], 'obsolete')
+        self.assertIsNotNone(self.q.control('burst')['return_requested_ts'])
+        self.probe.assert_not_called()
+        self.provider.action.assert_not_called()
+
 
 def load_tests(loader, tests, pattern):
     # The #6074 fixture alone: its own tests are not repeated for a CI target.

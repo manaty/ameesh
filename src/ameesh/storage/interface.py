@@ -7425,6 +7425,12 @@ class CiResults(Domain):
         """Les exécutions d'un lot, de la plus récente à la plus ancienne."""
 
     @abc.abstractmethod
+    def at_heads(self, work_item_ids: Sequence[int]) -> list[dict]:
+        """#9982 : par lot, dépôt et workflow, l'exécution non remplacée la
+        plus récente sur la tête de branche enregistrée du lot
+        (`work_item_id`, `workflow`, `status`)."""
+
+    @abc.abstractmethod
     def latest_concluded(self, branches: Sequence[str]) -> list[dict]:
         """Par dépôt, branche et workflow, sur la dernière tête conclue de la
         branche, l'exécution conclue verte ou rouge la plus récente. #3686 :

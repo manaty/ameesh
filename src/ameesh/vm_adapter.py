@@ -52,7 +52,10 @@ that started after the evidence read is seen, and no start can slip between
 that read and the effect. The stop waits for the next tick once the sequence
 ends. Symmetrically, a staging start refuses while the halt command may run:
 `halt intent` is committed before the command, so a crash after the effect
-still leaves a durable blocker.
+still leaves a durable blocker. #9984: a power-on effect takes the same lock
+and refuses while a sequence runs, and `poweron_at` is committed before the
+provider command, so a staging start that follows sees an unconfirmed wake as
+doubt instead of an off host.
 """
 from __future__ import annotations
 
@@ -71,6 +74,7 @@ import subprocess
 import time
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from . import config, db as db_mod, election, host_idle, host_lifecycle, host_release, storage
@@ -84,6 +88,34 @@ class Refused(ValueError):
 WORKER_TICK_EVENT = 'vmadapter.worker'
 # Snapshot before an installation link can move while this tick is running.
 RUNNING_VENV = os.path.basename(os.path.realpath(sys.prefix))
+
+#: #10000 : R3 (décision owner #221906 b) est bornée à la fin du 12/12/2026
+#: UTC ; le helper root refuse dès le 13/12 00:00 UTC
+#: (deploy/vm-adapter/remote/adapter-reinstall.py). L'alerte et le courrier
+#: de staging partagent cette échéance pour ne jamais prescrire un geste
+#: root expiré.
+R3_EXPIRES = datetime(2026, 12, 13, tzinfo=timezone.utc)
+
+
+def r3_reinstall_guidance(tag, *, now=None):
+    """#9987/#10000 : nommer le geste de rattrapage réellement praticable.
+
+    Avant l'échéance, le helper R3 préparé par le bureau est le geste. Après,
+    le helper refuse et la règle root n'existe plus : prescrire encore R3
+    enverrait le bureau sur un geste expiré. Le repli est la réinstallation
+    root par l'owner en séance (la part root de l'hôte reste à l'owner,
+    décision #221906), sur commandes préparées et vérifiées.
+
+    `now` est un temps epoch, comme dans `staging_watch` ; None = maintenant.
+    """
+    moment = (datetime.fromtimestamp(float(now), timezone.utc)
+              if now is not None else datetime.now(timezone.utc))
+    if moment < R3_EXPIRES:
+        return ('R3 : sudo -n /usr/local/sbin/ameesh-vm-adapter-reinstall %s '
+                '(deploy/vm-adapter/remote/R3.md)' % tag)
+    return ("R3 a expiré à la fin du 12/12/2026 : ne plus jouer le helper ; "
+            "repli : réinstallation root par l'owner en séance (décision "
+            "#221906), sur commandes préparées et vérifiées avant la séance")
 
 
 def publish_worker_tick(cfg, db, results, *, failure=None):
@@ -116,6 +148,11 @@ PHASES = (STOP_PREPARED, POWEROFF_SENT) + HALTING
 # server GET did not allow `poweron`; committed once, so the row ages from the
 # first refusal and host_release names the host past the stall bound.
 POWERON_REFUSED = 'poweron refused'
+# #9984 B (ameesh-cx2, #51971): durable wake intent. It is committed in the
+# tick's transaction, which ends before the provider call: a worker killed
+# after the provider accepted cannot roll the intent (nor `poweron_at`, nor
+# the return request) back. `poweron sent` journals the accepted call.
+POWERON_INTENT = 'poweron intent'
 POWERON_SENT = 'poweron sent'
 # Leave time for a candidate to start before also requesting its successor.
 # Election itself remains the authority that chooses the holder.
@@ -1093,6 +1130,28 @@ def prepare_elected_wake(db, policy, host, listing, lots, controls, holds, *, re
                 return
 
 
+def run_poweron_effects(db, policy, effects, provider):
+    """#9984 B (ameesh-cx2, #51971): run committed wake intents after their commit.
+
+    `_tick_host` commits the intent in its transaction (`poweron_at`, the
+    return request and the `poweron intent` marker) and hands the provider call
+    here: the effect never shares that transaction, so a worker killed after
+    the provider accepted cannot roll the proof back. The second transaction
+    only journals the accepted call; losing it leaves the durable intent,
+    which still forbids reading the host as off for staging.
+    """
+    for host, request in effects:
+        provider.action(policy['targets'][host], 'poweron')
+        with db.transaction() as tx:
+            q = Queue(tx)
+            control = q.control(host)
+            pending = q.pending(host)
+            if (control and pending and current(control, pending[0])
+                    and pending[0]['state'] == 'busy'
+                    and pending[0]['result'] == POWERON_INTENT):
+                q.finish(pending[0], 'pending', POWERON_SENT)
+
+
 def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None):
     """One bounded operator tick; never opens native claims itself.
 
@@ -1111,9 +1170,17 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
                     if policy['targets'][host].get('kind') == 'ci'
                     else stop_evidence)
     tick_state = []
+    effects = []
     try:
         result = _tick_host(cfg, db, policy, host, provider, probe=probe,
-                            evidence=evidence, tick_state=tick_state)
+                            evidence=evidence, tick_state=tick_state,
+                            effects=effects)
+        if result == POWERON_INTENT:
+            # The tick's transaction is committed: the wake intent is durable
+            # before the provider call. The call is replayed every tick until
+            # the provider reports the VM out of `stopped`.
+            run_poweron_effects(db, policy, effects, provider)
+            result = 'starting'
     except Exception:
         if tick_state:
             try:
@@ -1144,6 +1211,29 @@ def tick_host(cfg, db, policy, host, provider, *, probe=run_probe, evidence=None
                      or control.get('standby_exit_failed_ts') is not None)):
             return standby_exit(db, policy, host, probe, prefix='inactive')
     return result
+
+
+def ci_draining_without_evidence(queue, host, control, slot):
+    """#9989: a closed CI host outside an active transition must return when
+    the reservation read is unavailable.
+
+    The GitHub reservation evidence gates a new stop. It must not keep a host
+    drained: with no transition slot held, no halt can be in flight, so the
+    durable stop intent is settled as a return. An open host stays open (a stop
+    never starts on doubt), a manual drain keeps its operator intent, and a
+    held slot keeps the strict gate (a halt may still be in flight and is
+    reconciled, not overridden). A halted VM keeps its drained control with
+    no pending stop: it is not a stop intent and waits for a real reservation.
+    """
+    if not (bool(control) and control.get('automatic')
+            and not control['claims_open']
+            and control['mode'] in ('draining', 'returning')
+            and slot.get('host') != host):
+        return False
+    pending = queue.pending(host)
+    return bool(pending and pending[0]['state'] == 'idle-drained'
+                and pending[0].get('result') in (None, STOP_PREPARED)
+                and current(control, pending[0]))
 
 
 def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
@@ -1177,7 +1267,10 @@ def tick_target(cfg, db, policy, host, provider, *, probe=run_probe,
                 db, cfg, host, ci_read, now=queue.now(), ttl_s=settings['reservation_ttl_s'])
         except Exception:
             if not control or control.get('return_requested_ts') is None:
-                return 'CI reservation evidence unavailable'
+                if not ci_draining_without_evidence(queue, host, control, slot):
+                    return 'CI reservation evidence unavailable'
+                queue.return_intent(host, reason='CI reservation evidence unavailable')
+                control = queue.control(host)
             observation = {'waiting': None}
         if observation['waiting']:
             if control and control['mode'] in ('draining', 'returning'):
@@ -1393,7 +1486,8 @@ def ci_ready(q, db, host, control, request, *, after, now):
     return 'ready'
 
 
-def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
+def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
+               effects):
     target = policy['targets'][host]
     store = storage.of(db)
     controls = {c['host']: c for c in store.host_lifecycle.listing()}
@@ -1626,6 +1720,14 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                     fp = evidence(cfg, tx, host, control, now=now,
                                   quiet_s=quiet_s, on_ts=observed['on_ts'])
             except Refused as exc:
+                if (result == STOP_PREPARED and target.get('kind') == 'ci'
+                        and target.get('ci_transition')):
+                    # #9989: no halt was authorized. A rest proof lost before
+                    # the halt revokes the intent instead of keeping the VM
+                    # drained; the next idle window opens a fresh drain.
+                    q.finish(request, 'obsolete', 'CI rest lost before halt')
+                    q.return_intent(host, reason='CI rest lost before halt')
+                    return 'CI rest lost; return requested'
                 # #8126: each canon refusal keeps its own durable marker, so
                 # the alert names the right cause; any other refusal still
                 # escapes this tick.
@@ -1699,17 +1801,31 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state):
                 if request.get('result') != POWERON_REFUSED:
                     q.finish(request, 'pending', POWERON_REFUSED)
                 return 'poweron not allowed'
+            # #9984 B (ameesh-cx2, #51971): the wake intent is committed by
+            # this tick's transaction; the provider call runs after that
+            # commit (`run_poweron_effects`). `poweron_at` stays durable until
+            # `healthy`, so the staging proof never reads this host as off
+            # once the wake is committed, even if the worker dies between the
+            # provider call and the next commit.
+            refusal = staging_hold(tx)
+            if refusal:
+                return refusal
             q.started(host)
-            provider.action(target, 'poweron')
-            if request.get('result') == POWERON_REFUSED:
-                q.finish(request, 'pending', POWERON_SENT)
-            return 'starting'
+            q.finish(request, 'pending', POWERON_INTENT)
+            effects.append((host, dict(request)))
+            return POWERON_INTENT
         if state == 'stopped':
             if observed['off_ts'] is None or now - observed['off_ts'] < policy['min_off_s']:
                 return 'off hysteresis'
+            refusal = staging_hold(tx)
+            if refusal:
+                return refusal
+            # Same split as `stopped in place`: durable intent first, effect
+            # after the commit (#9984 B, #51971).
             q.started(host)
-            provider.action(target, 'poweron')
-            return 'starting'
+            q.finish(request, 'pending', POWERON_INTENT)
+            effects.append((host, dict(request)))
+            return POWERON_INTENT
         if state != 'running':
             return 'provider transition'
         after = max(observed['on_ts'] or now, observed['poweron_ts'] or 0, control['requested_ts'])
