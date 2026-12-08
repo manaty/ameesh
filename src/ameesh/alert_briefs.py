@@ -1350,6 +1350,47 @@ def slo_vehicle_wait(alert: dict, name: str | None = None) -> bool:
     return True
 
 
+#: #10016 : durée pendant laquelle une note `packet:` du pilote sur un lot
+#: validé passe la remise SLO de niveau 2/3 en information passive. Le pilote
+#: vient de dire lui-même pourquoi le lot attend ; rien de neuf ne l'attend
+#: pendant cette heure. Au-delà, l'escalade reprend : le silence ne dure pas.
+SLO_PACKET_NOTE_INFO_S = 3600.0
+
+
+def slo_packet_note_wait(alert: dict, *, now: float | None = None) -> bool:
+    """#10016 : un lot validé noté `packet:` par le pilote il y a moins d'une heure.
+
+    Les niveaux 2 et 3 relançaient des lots validés que le pilote venait
+    d'expliquer dans une note `packet:` (49 remises, 26 tours, 7,55 $ le
+    07/12). La note est un fait daté porté par l'alerte (`packet_note_ts`,
+    lue dans le journal du lot avec l'autorité de pilote) : sa fraîcheur se
+    juge **à la remise**, pas à la construction de l'alerte, pour que
+    l'escalade reprenne dès que l'heure est passée.
+
+    Seuls les paliers 2/3 ordinaires d'un lot validé sont couverts. Un P1
+    (`urgent`/`critical`) garde le réveil : la règle ne couvre jamais une
+    urgence. Une date illisible ne tait rien (`False`).
+    """
+    if alert.get("type") != "slo_breach":
+        return False
+    if int(alert.get("level") or 0) < 2:
+        return False
+    if alert.get("lot_state") != "validated":
+        return False
+    if alert.get("step") != "verdict_merge":
+        return False
+    if alert.get("urgent") or alert.get("critical"):
+        return False
+    note_ts = alert.get("packet_note_ts")
+    if note_ts is None:
+        return False
+    try:
+        moment = time.time() if now is None else float(now)
+        return moment - float(note_ts) < SLO_PACKET_NOTE_INFO_S
+    except (TypeError, ValueError):
+        return False
+
+
 #: #8117 : alertes dont le geste revient à un opérateur (relivrer, relancer
 #: un agent arrêté) : le courrier d'agent part en `info`, sans réveil, sauf
 #: alerte critique ou urgente (P1).
@@ -1357,7 +1398,7 @@ OPERATOR_GESTURE_TYPES = ("mail_undeliverable",)
 
 
 def quiet_modes(alert: dict, names, by_name: dict, *,
-                avatar_names=(), desk_names=()) -> dict:
+                avatar_names=(), desk_names=(), now: float | None = None) -> dict:
     """#7443 : par destinataire, le mode de son courrier et la raison du choix.
 
     Rend `{nom: {"payload": {...}, "reason": "..."}}`. Le mode se lit dans le
@@ -1384,6 +1425,10 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
 
     #8117 : une alerte de `OPERATOR_GESTURE_TYPES` non critique part en
     `info` à tous ses destinataires.
+
+    #10016 : un lot validé portant une note `packet:` du pilote de moins
+    d'une heure passe la remise de niveau 2/3 en `info` — le pilote vient
+    d'expliquer l'attente ; passé l'heure, l'escalade reprend.
 
     #9760 : une alerte de capacité facturée ne réveille qu'un pilote ; les
     autres destinataires (l'autre pilote, l'auditeur) la lisent en copie
@@ -1454,6 +1499,18 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
         return {name: {"payload": {"info": True, "urgent": False},
                        "reason": "operator gesture: no wake unless critical"}
                 for name in names}
+    # #10016 : le pilote vient de noter `packet:` sur ce lot validé ; la
+    # relance de niveau 2/3 n'a rien de neuf à lui apprendre pendant l'heure
+    # qui suit. La fraîcheur se relit ici, à la remise, pas à la construction
+    # de l'alerte : passé l'heure, l'escalade reprend (une escalade de secours
+    # #3036 garde son réveil, comme pour le véhicule de fusion).
+    noted = {name for name in names
+             if name not in escalated and slo_packet_note_wait(alert, now=now)}
+    if noted:
+        return {name: {"payload": {"info": True},
+                       "reason": "validated lot noted `packet:` by the pilot "
+                                 "less than an hour ago: no action due"}
+                for name in noted}
     # #7308/#7443 : les constats sans geste immédiat restent lisibles au tour
     # suivant.
     if not alert.get("critical") and kind in ("idle_capacity", "plan_underused"):
