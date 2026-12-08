@@ -271,6 +271,12 @@ class ActifTest(unittest.TestCase):
         self.worker = patcheur.start(); self.addCleanup(patcheur.stop)
         #: la reconciliation reelle, pour les temoins qui exercent la recherche
         self.deja_emis_reel = self.actif.deja_emis
+        #: #10017 : les porteurs de lots se lisent en base ; le banc les
+        #: remplace par defaut par personne (aucune urgence).
+        self.porteurs_actifs_reel = self.actif.porteurs_actifs
+        patcheur = mock.patch.object(self.actif, 'porteurs_actifs',
+                                     return_value=set())
+        self.porteurs = patcheur.start(); self.addCleanup(patcheur.stop)
         self.envois = []
         #: double du transport : un envoi depose vraiment la cle, comme la base
         self.deposes = {}
@@ -286,8 +292,9 @@ class ActifTest(unittest.TestCase):
         patcheur = mock.patch.object(self.actif, 'enregistrer_attestation')
         self.enregistre = patcheur.start(); self.addCleanup(patcheur.stop)
 
-    def faux_envoi(self, dest, corps, charge):
-        self.envois.append({'dest': dest, 'corps': corps, 'charge': charge})
+    def faux_envoi(self, dest, corps, charge, *, urgent=True):
+        self.envois.append({'dest': dest, 'corps': corps, 'charge': charge,
+                            'urgent': urgent})
         self.deposes[charge['emission']] = 4242
         return 4242
 
@@ -407,6 +414,64 @@ class ActifTest(unittest.TestCase):
         self.assertEqual(code, 0, erreur)
         self.assertEqual(len(self.envois), 1)
         self.assertEqual(len(self.attestations()), 1)
+
+    def test_urgence_seulement_pour_les_porteurs_d_un_lot_actif(self):
+        """#10017 : le porteur d'un lot atteste est reveille ; un rapporteur
+        sans lot le lit en info, sans fenetre de reveil."""
+        self.ecrire(journal_complet())
+        self.porteurs.return_value = {'docs02'}
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '917',
+                                      '--rapporteur', 'docs01',
+                                      '--rapporteur', 'docs02')
+        self.assertEqual(code, 0, erreur)
+        self.porteurs.assert_called_once_with(['917'])
+        modes = {envoi['dest']: envoi['urgent'] for envoi in self.envois}
+        self.assertEqual(modes, {'docs01': False, 'docs02': True})
+
+    def test_sans_porteur_aucune_urgence(self):
+        """#10017 : sans porteur actif, le courrier reste lisible au tour
+        suivant : aucune urgence, aucun reveil."""
+        self.ecrire(journal_complet())
+        self.porteurs.return_value = set()
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '917',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(code, 0, erreur)
+        self.assertFalse(self.envois[0]['urgent'])
+
+    def test_porteurs_actifs_ignore_promu_ferme_et_lot_absent(self):
+        """#10017 : un lot promu ou ferme n'attend plus le staging ; un lot
+        absent ou sans porteur ne reveille personne."""
+        lots = {
+            '917': {'state': 'delivered', 'legacy_state': 'merged',
+                    'assignee': 'docs01'},
+            '918': {'state': 'delivered', 'legacy_state': 'promoted',
+                    'assignee': 'docs02'},
+            '919': {'state': 'closed', 'legacy_state': 'closed',
+                    'assignee': 'docs03'},
+            '920': None,
+        }
+        con = mock.MagicMock()
+        with mock.patch.object(self.actif.db_mod, 'connect', return_value=con), \
+             mock.patch.object(self.actif.config, 'load', return_value=object()), \
+             mock.patch.object(self.actif.work, 'get_brief',
+                               side_effect=lambda conn, lot: lots.get(str(lot))):
+            self.assertEqual(self.porteurs_actifs_reel(
+                ['917', '918', '919', '920']), {'docs01'})
+        con.close.assert_called_once()
+        with mock.patch.object(self.actif.db_mod, 'connect') as connect:
+            self.assertEqual(self.porteurs_actifs_reel([]), set())
+        connect.assert_not_called()
+
+    def test_porteurs_illisibles_gardent_l_urgence(self):
+        """#10017 : une base de lots illisible ne doit pas eteindre le geste ;
+        le repli est l'urgence d'avant, et l'ecart est dit."""
+        self.ecrire(journal_complet())
+        self.porteurs.side_effect = RuntimeError('base injoignable')
+        code, _, erreur = self.lancer(*self.hotes(), '--lot', '917',
+                                      '--rapporteur', 'docs01')
+        self.assertEqual(code, 0, erreur)
+        self.assertTrue(self.envois[0]['urgent'])
+        self.assertIn('porteurs de lots illisibles', erreur)
 
     def test_worker_probe_is_in_the_report_without_gating_activation(self):
         self.ecrire(journal_complet())
@@ -870,6 +935,7 @@ class ActifTest(unittest.TestCase):
         self.assertIn('pc-smichea : REPORTE', corps)
         self.assertIn(raison, corps)
         self.assertIn('mise a jour a son retour', corps)
+        self.assertNotIn('Serveur sans acces root', corps)
         self.assertEqual(self.envois[0]['charge']['reportes'], ['pc-smichea'])
 
     def test_serveur_absent_atteste_les_trois_vm_et_le_mentionne(self):
@@ -893,6 +959,10 @@ class ActifTest(unittest.TestCase):
         corps = self.envois[0]['corps']
         self.assertIn('manaty-mesh-1 : REPORTE', corps)
         self.assertIn('sans-acces', corps)
+        # #10017 : ce courrier est le seul du staging, il porte le geste de
+        # rattrapage du serveur sans acces root.
+        self.assertIn('Serveur sans acces root (manaty-mesh-1)', corps)
+        self.assertIn('ameesh release catchup', corps)
 
     def test_serveur_absent_sans_trace_refuse(self):
         self.ecrire([e for e in journal_deux_vm_absents()
