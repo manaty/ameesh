@@ -1521,8 +1521,12 @@ def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None,
     if tag:
         # #9941/#7660 : le cœur ne nomme pas le rôle qui porte le geste root ;
         # le courrier de staging (deploy/mise-a-jour/actif.py) le nomme.
-        following = ('taguée %s : rattrapage dû au geste root, '
-                     'ameesh-vm-adapter-catchup. Jamais en dessous.' % tag)
+        # #9987 : nommer le geste réellement posé (R3), pas l'outil de
+        # rattrapage, absent tant que sa pose root n'est pas faite.
+        following = ('taguée %s : rattrapage dû au geste root R3, '
+                     'sudo -n /usr/local/sbin/ameesh-vm-adapter-reinstall %s '
+                     '(deploy/vm-adapter/remote/R3.md). Jamais en dessous.'
+                     % (tag, tag))
     else:
         following = 'sans tag: en retard, attend tag. Jamais en dessous.'
     return [dict(schema='ameesh-alert/1', type='vm_adapter_drift', agent=None,

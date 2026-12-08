@@ -851,9 +851,12 @@ def corps_courrier(attestation: dict, chemin: Path) -> str:
             # « attend tag » ne vaut que pour une tete non etiquetee.
             tag = worker.get("tag")
             if tag:
-                lignes.append("  taguée %s : rattrapage dû au bureau, "
-                              "ameesh-vm-adapter-catchup ; jamais en dessous."
-                              % tag)
+                # #9987 : le geste disponible au bureau est R3, pas l'outil
+                # de rattrapage tant qu'il n'est pas posé.
+                lignes.append("  taguée %s : rattrapage dû au bureau, R3 : "
+                              "sudo -n /usr/local/sbin/ameesh-vm-adapter-reinstall "
+                              "%s (deploy/vm-adapter/remote/R3.md) ; jamais en dessous."
+                              % (tag, tag))
             else:
                 lignes.append("  Rattrapage au bureau par mecanisme autorise ; "
                               "sans tag : en retard, attend tag ; jamais en dessous.")
