@@ -4,7 +4,12 @@
 alerts that would advise waking, resuming or reassigning its agents stay
 quiet — one `host_hold` line says what was muted — and the hold always ends
 (`--until`, 24 h at most). Independently, `idle_capacity` never suggests the
-idle agents of a host under pressure."""
+idle agents of a host under pressure.
+
+#10012: a hold can name the lot it waits on (`--lot N`, `work_id`, 0652):
+`host_hold_expiring` from one hour before its end, then
+`host_hold_expired_cause_open` when the end passes while the lot is still
+neither delivered nor closed."""
 from __future__ import annotations
 
 import json
@@ -345,3 +350,160 @@ class HoldMigrationTest(_Base):
         hosts = storage.of(self.db).hosts
         self.assertTrue(hosts.release("pc", author="human:proprio"))
         self.assertEqual([e["action"] for e in hosts.hold_events()], ["release"])
+
+
+class LinkedHoldTest(_Base):
+    """#10012: a hold tied to a lot — reminder before its end, alert after it
+    while the lot is still open."""
+
+    TYPES = ("host_hold_expiring", "host_hold_expired_cause_open")
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE host_holds, host_hold_events")
+        self.hosts = storage.of(self.db).hosts
+
+    def a_lot(self, state="build"):
+        item = work.add(self.db, title="The lot the hold waits on", app="p",
+                        source="test-10012")
+        if state != "intake":
+            work.move(self.db, item["id"], state)
+        return item["id"]
+
+    def hold(self, lot, *, host="pc", hours=2.0, author="human:proprio"):
+        return self.hosts.hold(host, seconds=hours * HEURE,
+                               reason="waiting for the lot", author=author,
+                               work_id=lot)
+
+    def expire(self):
+        self.db.execute("UPDATE host_holds SET created_at = now() - interval '2 hours', "
+                        "until = now() - interval '1 second'")
+
+    def alerts(self):
+        return exploitation.alerts(self.cfg, self.db, now=time.time(), **_seuils())
+
+    def linked(self, kind):
+        return [a for a in self.alerts() if a["type"] == kind]
+
+    def test_tied_hold_expired_with_an_open_lot_alerts(self):
+        lot = self.a_lot()
+        self.assertIsNotNone(self.hold(lot))
+        self.expire()
+        out = self.linked("host_hold_expired_cause_open")
+        self.assertEqual(len(out), 1)
+        alert = out[0]
+        self.assertEqual((alert["host"], alert["lot"], alert["author"]),
+                         ("pc", lot, "human:proprio"))
+        self.assertEqual(alert["lot_state"], "build")
+        self.assertIn("still build", alert["detail"])
+        self.assertIn("--lot %d" % lot, alert["detail"])
+        self.assertIn("ameesh hosts pc --hold", alert["detail"])
+
+    def test_a_delivered_or_closed_lot_raises_nothing(self):
+        lot = self.a_lot()
+        self.hold(lot)
+        self.expire()
+        self.assertEqual(len(self.linked("host_hold_expired_cause_open")), 1)
+        # "merged" is the pre-0518 spelling: the trigger records the
+        # development delivery stage and persists `delivered`.
+        self.db.execute("UPDATE work_items SET state = 'merged' WHERE id = %s", (lot,))
+        self.assertEqual(self.linked("host_hold_expired_cause_open"), [])
+        self.db.execute("UPDATE work_items SET state = 'closed', close_reason = 'done' "
+                        "WHERE id = %s", (lot,))
+        self.assertEqual(self.linked("host_hold_expired_cause_open"), [])
+
+    def test_only_the_last_hour_before_the_end_reminds(self):
+        lot = self.a_lot()
+        self.hold(lot)
+        self.db.execute("UPDATE host_holds SET until = now() + interval '2 hours'")
+        self.assertEqual(self.linked("host_hold_expiring"), [])
+        self.db.execute("UPDATE host_holds SET until = now() + interval '30 minutes'")
+        out = self.linked("host_hold_expiring")
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]["host"], out[0]["lot"], out[0]["author"]),
+                         ("pc", lot, "human:proprio"))
+        self.assertEqual(out[0]["lot_state"], "build")
+        self.assertAlmostEqual(out[0]["value"], 1800, delta=90)
+        # the remaining seconds are rendered as minutes, not as seconds
+        self.assertIn("(in 30 min)", out[0]["detail"])
+        self.assertNotIn("1800 min", out[0]["detail"])
+        # the end passing replaces the reminder with the expiry alert
+        self.expire()
+        self.assertEqual(self.linked("host_hold_expiring"), [])
+        self.assertEqual(len(self.linked("host_hold_expired_cause_open")), 1)
+
+    def test_a_hold_without_a_lot_is_unchanged(self):
+        self.hosts.hold("pc", seconds=HEURE, reason="r", author="human:proprio")
+        self.assertIsNone(host_holds.live(self.db)["pc"]["work_id"])
+        self.expire()
+        types = {a["type"] for a in self.alerts()}
+        for kind in self.TYPES:
+            self.assertNotIn(kind, types)
+
+    def test_the_previous_writer_still_writes_and_the_link_stays_null(self):
+        # 0652 adds a nullable column: the N-1 writer (which never names it)
+        # is accepted, the new reader keeps that hold and does not alert.
+        self.previous_write(
+            "INSERT INTO host_holds (host, reason, author, until) VALUES "
+            "('vm', 'old writer', 'human:x', now() + interval '2 hours')",
+            added=("work_id",))
+        self.assertIsNone(host_holds.live(self.db)["vm"]["work_id"])
+        self.assertEqual(storage.of(self.db).hosts.linked_holds(), [])
+        self.assertEqual([a for a in self.alerts() if a["type"] in self.TYPES], [])
+
+    def test_cli_links_a_lot(self):
+        self.agent("pc1", host="pc")            # known host: canon or registry
+        lot = self.a_lot()
+        proc = self.mesh("hosts", "pc", "--hold", "--until", "2h", "--reason", "r",
+                         "--lot", str(lot), "--actor", "human:proprio")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("tied to lot #%d" % lot, proc.stdout)
+        hold = host_holds.live(self.db)["pc"]
+        self.assertEqual(hold["work_id"], lot)
+        self.assertIn("lot #%d" % lot, self.mesh("hosts", "pc").stdout)
+        # an unknown lot is refused, nothing is held
+        proc = self.mesh("hosts", "pc", "--hold", "--until", "2h", "--reason", "r",
+                         "--lot", "999999999", "--actor", "human:proprio")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("no lot #999999999", proc.stderr)
+        self.assertEqual(host_holds.live(self.db)["pc"]["work_id"], lot)
+        # --lot goes with --hold, never with --release or alone
+        for args in (("pc", "--release", "--actor", "human:proprio", "--lot", str(lot)),
+                     ("pc", "--lot", str(lot))):
+            proc = self.mesh("hosts", *args)
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertIn("with --hold", proc.stderr)
+
+    def test_the_brief_reaches_the_hold_author(self):
+        from ameesh import alert_briefs
+        lot = self.a_lot()
+        self.agent("holder", host="pc")
+        self.hold(lot, author="holder")
+        self.db.execute("UPDATE host_holds SET until = now() + interval '30 minutes'")
+        alerts = self.linked("host_hold_expiring")
+        self.assertEqual(len(alerts), 1)
+        self.assertIsNone(alerts[0].get("responsible"))   # an agent: the brief
+        listing = storage.of(self.db).operations.listing()
+        briefs = alert_briefs.briefs(alerts[0], listing)
+        self.assertIn("holder", briefs)
+        self.assertIn("hold expires", briefs["holder"])
+
+    def test_a_human_author_is_the_push_recipient(self):
+        from ameesh import notify
+        # the two types are mandatory (MANDATORY_TYPES), so an explicit
+        # `notify.types` cannot silence them; the human author is the alert's
+        # `responsible`, so the reminder does not depend on the agent registry
+        # to reach them.
+        self.assertIn("host_hold_expiring", notify.MANDATORY_TYPES)
+        self.assertIn("host_hold_expired_cause_open", notify.MANDATORY_TYPES)
+        lot = self.a_lot()
+        self.hold(lot, author="human:proprio")
+        self.db.execute("UPDATE host_holds SET until = now() + interval '30 minutes'")
+        alert = self.linked("host_hold_expiring")[0]
+        self.assertEqual(alert.get("responsible"), "human:proprio")
+        router = notify.Router(self.cfg, self.db,
+                               notify.NotifyConfig(default_human="human:defaut"))
+        self.assertEqual(router.resolve(alert), ("human:proprio", "alerte"))
+        self.expire()
+        expired = self.linked("host_hold_expired_cause_open")[0]
+        self.assertEqual(expired.get("responsible"), "human:proprio")

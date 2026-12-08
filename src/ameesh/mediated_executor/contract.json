@@ -5190,6 +5190,7 @@
     "hold_events",
     "holds",
     "lend_basis",
+    "linked_holds",
     "record_harness_version",
     "release",
     "runners",

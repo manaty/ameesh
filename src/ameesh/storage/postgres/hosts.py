@@ -133,8 +133,17 @@ TURN_COLUMNS = (
 )
 
 
-_HOLD_COLUMNS = ("host, reason, author, extract(epoch from created_at)::float8 AS created_ts, "
+_HOLD_COLUMNS = ("host, reason, author, work_id, "
+                 "extract(epoch from created_at)::float8 AS created_ts, "
                  "extract(epoch from until)::float8 AS until_ts")
+
+#: #10012: the linked lot, read with the hold; an absent row (N-1 writer,
+#: deleted lot) leaves the work columns NULL and the alert family skips it.
+_LINKED_HOLD_COLUMNS = (
+    "h.host, h.reason, h.author, h.work_id, "
+    "extract(epoch from h.created_at)::float8 AS created_ts, "
+    "extract(epoch from h.until)::float8 AS until_ts, "
+    "w.state AS work_state, w.title AS work_title, w.app AS project")
 
 
 class Hosts(interface.HostResources):
@@ -143,23 +152,33 @@ class Hosts(interface.HostResources):
         return self.db.query("SELECT " + _HOLD_COLUMNS + " FROM host_holds "
                              "WHERE until > now() ORDER BY host")
 
-    def hold(self, host, *, reason, author, seconds=None, until_ts=None) -> dict | None:
+    def linked_holds(self) -> list[dict]:
+        return self.db.query(
+            "SELECT " + _LINKED_HOLD_COLUMNS + " FROM host_holds h "
+            "LEFT JOIN work_items w ON w.id = h.work_id "
+            "WHERE h.work_id IS NOT NULL ORDER BY h.host")
+
+    def hold(self, host, *, reason, author, seconds=None, until_ts=None,
+             work_id=None) -> dict | None:
         # #254 r2: the end is computed and bounded on database time, and the
-        # history row is written in the same transaction
+        # history row is written in the same transaction.
+        # #10012: `work_id` is the lot the hold waits on (NULL: no link).
         with self.db.transaction() as tx:
             rows = tx.query(
                 """
-                INSERT INTO host_holds (host, reason, author, created_at, until)
-                SELECT %s, %s, %s, t.at, t.until
+                INSERT INTO host_holds (host, reason, author, work_id, created_at, until)
+                SELECT %s, %s, %s, %s, t.at, t.until
                   FROM (SELECT now() AS at,
                                coalesce(now() + make_interval(secs => %s::float8),
                                         to_timestamp(%s::float8)) AS until) AS t
                  WHERE t.until > t.at AND t.until <= t.at + interval '24 hours'
                 ON CONFLICT (host) DO UPDATE SET
                     reason = excluded.reason, author = excluded.author,
+                    work_id = excluded.work_id,
                     created_at = excluded.created_at, until = excluded.until
                 RETURNING """ + _HOLD_COLUMNS,
-                (host, reason, author, None if seconds is None else float(seconds),
+                (host, reason, author, work_id,
+                 None if seconds is None else float(seconds),
                  None if until_ts is None else float(until_ts)))
             if rows:
                 tx.execute("INSERT INTO host_hold_events (host, action, author, reason, until) "

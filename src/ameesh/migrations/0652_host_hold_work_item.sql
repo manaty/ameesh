@@ -1,0 +1,16 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- 0652_host_hold_work_item — #10012 : a host hold can name the lot it waits on.
+--
+-- The night of 2026-12-07: the holds on the three CI VMs expired while #9931
+-- was still open, and nothing said so — the next automatic stop then stalled.
+-- `work_id` is the optional link to that lot: a reminder is raised one hour
+-- before the end, and `host_hold_expired_cause_open` when the end passes and
+-- the lot is still neither delivered nor closed.
+--
+-- Additive and cheap: a nullable column on the small `host_holds` table, no
+-- foreign key — a key would lock the hot `work_items` table for the ALTER,
+-- and the link is only a reading aid (a missing or deleted lot simply raises
+-- nothing, and the CLI refuses an unknown lot before writing). A writer of
+-- the previous version never names the column, keeps working, and a hold
+-- without a lot keeps its exact behaviour.
+alter table host_holds add column if not exists work_id bigint;
