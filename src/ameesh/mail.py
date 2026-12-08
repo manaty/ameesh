@@ -165,7 +165,10 @@ def _canon_private(cfg, name: str):
             return _UNKNOWN_QUALIFICATION
         found = False
         for canon in canon_mod.from_config_all(cfg):
-            if not getattr(canon, "readable", True):
+            if (not getattr(canon, "readable", True)
+                    or getattr(canon, "federation_partial", False)
+                    or getattr(canon, "scope_unread", ())
+                    or any(f.code == "member-absent" for f in getattr(canon, "load_findings", ()))):
                 return _UNKNOWN_QUALIFICATION
             agent = canon.agent(name)
             if agent is not None:

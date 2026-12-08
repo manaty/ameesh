@@ -77,6 +77,8 @@ class HelperTest(unittest.TestCase):
                 mock.patch.object(canon_mod, "from_config_all", return_value=[canon]):
             self.assertTrue(mail._avatar_correspondence(db, "sender", "avatar"))
             self.assertFalse(mail._avatar_correspondence(db, "sender"))
+            canon.scope_unread = {"unavailable"}
+            self.assertTrue(mail._avatar_correspondence(db, "sender"))
 
     def test_a_mediated_contract_gap_without_canon_is_private(self):
         # Qualification inconnue : un canon non configuré ne dit pas « ce n'est
