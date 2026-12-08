@@ -163,9 +163,11 @@ class AncestorCandidateTest(unittest.TestCase):
                 mock.patch.object(
                     nx, "snapshot",
                     return_value=("h" * 40, self.develop, self.main, {}, None)), \
-                mock.patch.object(nx, "previous_release", return_value=self.develop), \
+                mock.patch.object(nx, "previous_release", return_value=self.main), \
                 mock.patch.object(nx, "choose_version", return_value="11bt"), \
                 mock.patch.object(nx, "ensure_ref"), \
+                mock.patch.object(nx, "migration_gate", return_value={}), \
+                mock.patch.object(nx, "workflow_step", return_value=True), \
                 mock.patch.object(nx, "ci_plan",
                                   return_value={"parts": [], "max_inflight": 1}), \
                 mock.patch.object(nx, "publish",
@@ -173,7 +175,9 @@ class AncestorCandidateTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GIT_AUTHOR_DATE": "@1005 +0000",
                                              "GIT_COMMITTER_DATE": "@1005 +0000"}):
             report = rc.execute(cfg, None, self.project, now=1100)
-        self.assertEqual(report["result"], "empty")
+        # #10051: the release carries `develop`'s content; an empty one is
+        # skipped before any candidate is frozen.
+        self.assertEqual(report["result"], "released")
         sha = report["sha"]
         self.assertNotEqual(sha, self.develop)
         self.assertEqual(self.git("show", "-s", "--format=%B", sha),

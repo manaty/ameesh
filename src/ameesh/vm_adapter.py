@@ -792,17 +792,22 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     so a lot waiting on someone else cannot cancel the drain."""
     if host in holds:
         return False
+    # #10053: a dated manual drain waits for its announced return; the CI
+    # queue and a prevalidation demand created by a packet do not cancel the
+    # operator's window (#8129 already defers ordinary mail). The scheduled
+    # return (`return_ts` within the horizon, below) and due work still wake.
+    manual_window = host_release._dated_manual_drain(control)
     # #8031: a job the measured CI queue holds on labels this host's runners
     # serve is work for a stopped CI VM. `ci` is the evidence read by
     # `host_release.ci_wake_evidence`; `unknown` never wakes (it only forbids a
     # stop, see `stop_evidence`).
-    if ci and ci.get('state') == 'waiting':
+    if not manual_window and ci and ci.get('state') == 'waiting':
         return True
     # #8537: a live `waiting-host` demand waits for the host the canon names
     # as its prevalidation host. `prevalidation` is the evidence read by
     # `host_release.prevalidation_wake_evidence`; `unknown` never wakes (it
     # only forbids a stop, like #8031).
-    if prevalidation and prevalidation.get('state') == 'waiting':
+    if not manual_window and prevalidation and prevalidation.get('state') == 'waiting':
         return True
     # #7769: `admitted_hosts` is declarative and nullable (0029). A row outside
     # `canon sync` carries NULL, which `get` returns as-is: NULL means no

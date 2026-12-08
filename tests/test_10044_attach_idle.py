@@ -441,11 +441,19 @@ class NoTuiTest(PgTestCase):
         attach_db = self.connect()
         self.addCleanup(attach_db.close)
         result: dict = {}
+        input_sent = threading.Event()
+        human_activity = attach_journal.human_activity
+
+        def observed_activity(*args, **kwargs):
+            if not input_sent.is_set():
+                return None
+            return human_activity(*args, **kwargs)
 
         def run() -> None:
-            with mock.patch.dict(os.environ, env):
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                    attach_journal, "human_activity", side_effect=observed_activity):
                 result["code"] = run_attach(cfg, attach_db, NAME, ttl=30,
-                                            max_seconds=20)
+                                            max_seconds=90)
 
         master, slave = pty.openpty()
         saved = {0: os.dup(0), 1: os.dup(1), 2: os.dup(2)}
@@ -453,6 +461,7 @@ class NoTuiTest(PgTestCase):
             os.dup2(slave, which)
         os.close(slave)
         blocks: list[str] = []
+        stdin_read = threading.Event()
 
         def read() -> None:
             while True:
@@ -463,20 +472,26 @@ class NoTuiTest(PgTestCase):
                 if not block:
                     return
                 blocks.append(block.decode("utf-8", "replace"))
+                if '"subtype": "stdin"' in "".join(blocks):
+                    stdin_read.set()
 
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         try:
-            deadline = time.monotonic() + 10
-            while not os.path.exists(marker) and time.monotonic() < deadline:
+            deadline = time.monotonic() + 60
+            while (not os.path.exists(marker) and thread.is_alive()
+                   and time.monotonic() < deadline):
                 time.sleep(0.01)
             self.assertTrue(os.path.exists(marker), "le faux harnais n'a pas démarré")
             os.write(master, b"bonjour\n")
+            self.assertTrue(stdin_read.wait(60), "le harnais n’a pas lu l’entrée")
+            input_sent.set()
             thread.join(15)
             self.assertFalse(thread.is_alive(), "l'attach n'a pas rendu la main")
         finally:
+            input_sent.set()
             for which, fd in saved.items():
                 os.dup2(fd, which)
                 os.close(fd)

@@ -31,7 +31,8 @@ class TrainAdmissionsTest(PgTestCase):
             train_admissions.Requirement(row["work_item_id"], base, row["frozen_sha"],
                                          "sensitive", 2, "c" * 40,
                                          files=({"path": "content", "class": "sensitive",
-                                                 "rule": ["content"]},)))
+                                                 "rule": ["content"]},),
+                                         target=str(row.get("target") or "")))
         self.admissions = train_admissions.Admissions(
             self.db, self.project, self.history, policy=self.requirement)
         registry.upsert(self.db, "author", harness="deepseek", host=self.cfg.host,
@@ -72,7 +73,8 @@ class TrainAdmissionsTest(PgTestCase):
             klass={"class": "sensitive",
                    "files": [{"path": "content", "class": "sensitive",
                               "rule": ["content"]}],
-                   "project": "", "train_reviews_paths": {},
+                   "project": "", "base_sha": BASE, "target": "main",
+                   "train_reviews_paths": {},
                    "train_reviews_wide": 0})
 
     def test_other_source_and_inactive_queue_rows_do_not_enter(self):
@@ -243,6 +245,19 @@ class TrainAdmissionsTest(PgTestCase):
                                   source=self.admissions.source, frozen_id=freeze["id"])
         receipts = {"commit:" + sha: dataclasses.asdict(author(sha, harness="deepseek"))
                     for sha in (first, head)}
+        # #10048 : la porte du train lit la provenance des commits dans la
+        # base, comme en production (le fournisseur du train n'est qu'un
+        # adaptateur de lecture) ; depuis que la classe porte la base gelée,
+        # son attribution par delta lit réellement ces reçus.
+        for sha in (first, head):
+            receipt = receipts["commit:" + sha]
+            self.db.execute(
+                "INSERT INTO provenance_receipts"
+                " (subject, sha, actor, session, turn, harness, work_item_id)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (subject) DO NOTHING",
+                (receipt["subject"], sha, receipt["actor"], receipt["session"],
+                 receipt["turn"], receipt["harness"], item))
         for reader, family in (reviewers if reviewed else ()):
             mark = self.ops.add_milestone(item, "verdict", sha=head, actor=reader, verdict="ok", note="")
             _, receipt = verdict(mark["id"], reader, family, commit=head)
