@@ -233,6 +233,26 @@ class HoldWatchTest(unittest.TestCase):
         self.watch.settle()
         self.assertIs(self.liveness_doc()["quiescent"], True)
 
+    def test_a_tripped_read_waits_for_the_published_proof(self):
+        # #10050 : `trip` publie la preuve `held` PUIS pose le drapeau, les
+        # deux sous `_lock`. Un consommateur qui a vu la preuve ne doit pas
+        # lire un `False` transitoire : `tripped()` lit sous le même verrou.
+        # On l'observe sur le drapeau lui-même, sans attente ni fil.
+        watch = self.watch
+        seen = []
+
+        class Flag:
+            def is_set(self):
+                taken = watch._lock.acquire(blocking=False)
+                seen.append(not taken)
+                if taken:
+                    watch._lock.release()
+                return True
+
+        watch._hit = Flag()
+        self.assertTrue(watch.tripped())
+        self.assertEqual(seen, [True])
+
     def test_a_valid_thaw_rearms_the_watcher(self):
         self.watch.start()
         write_json(self.path, freeze_payload())
