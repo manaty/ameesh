@@ -359,6 +359,9 @@ class ProbeTurnSelectionTest(ProbeMailBase):
             spec = worker.pick()
             self.assertEqual(spec['ids'], [probe])
             self.assertTrue(spec.get('probe_window'))
+            # #10086 : témoin du repli (cible en erreur, exécuteur médié…) —
+            # le tour de sonde part alors au harnais, sans `--resume`.
+            spec = dict(spec, executor_ack=False)
             self.assertTrue(worker.run_turn(spec))
             self.assertNotIn('--resume', self.turns()[-1]['argv'])
             # La session de la persona et son fichier n'ont pas bougé.
@@ -408,6 +411,8 @@ class ProbeTurnSelectionTest(ProbeMailBase):
             spec = worker.pick()
             self.assertEqual(spec['ids'], [probe])
             self.open_claims()
+            # #10086 : repli (cible en erreur) — le harnais sert la sonde.
+            spec = dict(spec, executor_ack=False)
             self.assertTrue(worker.run_turn(spec))
             self.assert_session_kept(worker)
 
@@ -418,7 +423,7 @@ class ProbeTurnSelectionTest(ProbeMailBase):
         _runner, worker = self.worker()
         self.probe()
         with self.pending_switch(worker):
-            spec = worker.pick()
+            spec = dict(worker.pick(), executor_ack=False)  # #10086 : repli harnais
             worker.session_turns, worker.session_tokens = 4, 12345.0
             worker.last_turn_seconds = 42.0
             worker.last_turn_context = 90000
@@ -446,6 +451,8 @@ class ProbeTurnSelectionTest(ProbeMailBase):
             worker._state_note('session_harness', 'codex')
             spec = worker.pick()
             self.assertTrue(spec.get('probe_window'))
+            # #10086 : repli harnais (compte/harnais en bascule).
+            spec = dict(spec, executor_ack=False)
             self.assertTrue(worker.run_turn(spec))
             self.assert_session_kept(worker)
         self.assertEqual(worker._state_read('session_harness'), 'codex')

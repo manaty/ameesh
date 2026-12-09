@@ -3005,19 +3005,23 @@ class SanteCourrierTest(unittest.TestCase):
         self.assertEqual(rapport['sonde']['destinataire'], 'cx1')
         self.assertEqual(rapport['sonde']['tour'], 'ok')
 
-    def sonde(self, etat, repond=False, attente=0.2, accuse_remis=False, lots=()):
+    def sonde(self, etat, repond=False, attente=0.2, accuse_remis=False, lots=(),
+              executeur=False):
         """La sonde sur faux courrier/registre (#1460) : remise a 100.0.
 
         ``lots`` : les lots ouverts de la cible (``work.open_lots``), pour le
-        verdict « travail en cours » (#4181)."""
-        envoye = {}
+        verdict « travail en cours » (#4181). ``executeur`` : l'accusé vient du
+        runner (payload ``executeur``) au lieu d'un harnais (#10086)."""
+        envoye = self.envoye = {}
 
         def send(db, sender, dest, corps, **kw):
             envoye['jeton'] = corps.split('--ack ')[1].split()[0]
+            envoye['payload'] = kw.get('payload')
             return 7
 
         def history(db, nom, **kw):
             return [{'sender': nom, 'body': envoye['jeton'],
+                     'payload': {'ack': True, 'executeur': executeur},
                      'delivered_ts': 102.0 if accuse_remis else None}] if repond else []
 
         def unread(db, nom):
@@ -3112,6 +3116,24 @@ class SanteCourrierTest(unittest.TestCase):
         out = self.sonde({'last_turn_ts': 100.5, 'status': 'idle'}, repond=True)
         self.assertEqual(out['tour'], 'ok')
         self.assertIsNotNone(out['delai_s'])
+
+    def test_probe_payload_carries_the_staging_token_for_the_executor(self):
+        # #10086 : le runner reconnaît la sonde à sa charge utile, sans lire
+        # la consigne ; le jeton reste dans le corps pour la personne.
+        self.sonde({'last_turn_ts': 100.5, 'status': 'idle'}, repond=True)
+        self.assertEqual(
+            self.envoye['payload']['sonde_staging']['jeton'],
+            self.envoye['jeton'])
+
+    def test_probe_names_an_executor_ack(self):
+        # #10086 : la preuve n'est pas la même qu'un tour de modèle ; le
+        # rapport le dit au lieu de laisser croire que le harnais a tourné.
+        out = self.sonde({'last_turn_ts': 100.5, 'status': 'idle'},
+                         repond=True, executeur=True)
+        self.assertEqual(out['tour'], 'ok')
+        self.assertTrue(out['accuse_executeur'])
+        out = self.sonde({'last_turn_ts': 100.5, 'status': 'idle'}, repond=True)
+        self.assertFalse(out['accuse_executeur'])
 
     def test_probe_ko_when_the_answer_is_seen_but_the_turn_never_ends(self):
         """#1460 : l'outil repond, puis le harnais reste bloque jusqu'au timeout."""

@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10086 : les sondes de santé se soldent sans tour de modèle.
+
+La sonde du retour VM (#6298) et la sonde staging (#1155) n'ont qu'un accusé
+à demander. L'exécuteur le dépose lui-même : message remis, accusé de la
+persona sur son hôte, ressource de tour terminée, `last_turn_ts` à jour, aucun
+`last_error`. Les faits que vérifient `vm_probe_receipt` et
+`sante-courrier.py` restent donc exactement ceux d'avant — sans lancer de
+harnais, donc sans coût de modèle.
+
+Un lot mixte (sonde + courrier ordinaire), un exécuteur médié ou une cible en
+erreur gardent le tour de modèle : l'accusé automatique ne masque jamais un
+message qu'il faudrait lire.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import unittest
+from unittest import mock
+
+from tests.support import FAKEBIN, PgTestCase
+from ameesh import mail, registry
+from ameesh.runner import AgentWorker, Runner
+
+HOST = 'sondes'
+PROBE = 'sondes-probe'
+NONCE = 'b' * 32
+JETON = 'sonde-staging-abcdef123456'
+
+
+def probe_body(nonce=NONCE):
+    return ('VM return health probe. Acknowledge this nonce with agent-mail '
+            'send %s --ack "VM-PROBE-ACK %s" then end this turn. No other '
+            'work is requested.' % (PROBE, nonce))
+
+
+def probe_payload(nonce=NONCE):
+    return {'vm_probe': {'host': HOST, 'probe_agent': PROBE, 'generation': 1,
+                         'release_epoch': 1, 'nonce': nonce},
+            'idempotency_key': 'vm-probe-' + nonce}
+
+
+def staging_body(jeton=JETON, nom=PROBE):
+    return ('Sonde de sante staging (#1155), hote %s, commit abcdef123.\n'
+            'Message automatique du systeme : il verifie qu\'un tour reel '
+            's\'execute sur cet\nhote, outils compris. Seule action attendue : '
+            'lance exactement la commande\nci-dessous (accuse sans reveil, a '
+            'toi-meme), puis termine ton tour sans rien\nfaire d\'autre :\n\n'
+            'agent-mail send %s --ack %s\n' % (HOST, nom, jeton))
+
+
+class SondeExecuteurTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db.execute('DELETE FROM host_lifecycle')
+        self.db.execute(
+            "INSERT INTO host_lifecycle(host,mode,actor,claims_open,"
+            "release_state,hook_state) VALUES (%s,'draining','tester',"
+            "false,'draining','draining')", (HOST,))
+        cwd = os.path.join(self.tmp, 'work', PROBE)
+        os.makedirs(cwd, exist_ok=True)
+        registry.upsert(self.db, PROBE, harness='claude', host=HOST, cwd=cwd,
+                        chantier='ameesh')
+
+    def returning(self):
+        self.db.execute("UPDATE host_lifecycle SET mode='returning',"
+                        "return_probe=%s WHERE host=%s", (PROBE, HOST))
+
+    def worker(self):
+        cfg = dataclasses.replace(self.cfg, host=HOST)
+        runner = Runner(cfg, self.db, once=True)
+        runner.mail_batch = 0.0
+        runner.event_coalesce = 0.0
+        lease = registry.claim(self.db, PROBE, runner.runner_id, 3600)
+        self.assertIsNotNone(lease)
+        worker = AgentWorker(runner, registry.get(self.db, PROBE), lease)
+        self.addCleanup(worker.watchdog_stop.set)
+        return runner, worker
+
+    def vm_probe(self):
+        self.db.execute(
+            "INSERT INTO agent_mailbox(sender,recipient,body,host,kind,payload,"
+            "created_at) VALUES ('vm-adapter',%s,%s,%s,'request',%s::jsonb,"
+            "clock_timestamp())",
+            (PROBE, probe_body(), HOST, json.dumps(probe_payload())))
+        return int(self.db.query(
+            "SELECT max(id) AS id FROM agent_mailbox WHERE sender='vm-adapter' "
+            "AND recipient=%s", (PROBE,))[0]['id'])
+
+    def staging_probe(self, *, payload=True):
+        charge = {"staging": {"hote": HOST, "sha": 'abcdef123',
+                              "destinataire_hote": HOST}}
+        if payload:
+            charge["sonde_staging"] = {"jeton": JETON}
+        message = mail.send(self.db, 'ameesh', PROBE, staging_body(),
+                            host=HOST, kind='event', payload=charge)
+        return int(message)
+
+    def turns(self):
+        if not os.path.exists(self.turns_log):
+            return []
+        with open(self.turns_log, encoding='utf-8') as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
+    def facts(self, probe, spec, attendu):
+        ligne = self.db.query(
+            "SELECT delivered_at IS NOT NULL AS delivered,"
+            " extract(epoch from delivered_at) AS ts,"
+            " meta->'consigne'->>'turn' AS turn"
+            " FROM agent_mailbox WHERE id=%s", (probe,))[0]
+        self.assertTrue(ligne['delivered'])
+        turn_id = ligne['turn']
+        if spec.get('turn_id'):
+            self.assertEqual(turn_id, spec['turn_id'])
+        ack = self.db.query(
+            "SELECT host, body, payload FROM agent_mailbox "
+            "WHERE sender=%s AND recipient=%s AND payload @> "
+            "'{\"ack\":true}'::jsonb"
+            " AND created_at >= (SELECT delivered_at FROM agent_mailbox WHERE id=%s)"
+            " ORDER BY id DESC LIMIT 1", (PROBE, PROBE, probe))[0]
+        self.assertIn(attendu, ack['body'])
+        self.assertTrue(ack['payload']['executeur'])
+        self.assertEqual(ack['host'], HOST)
+        ressource = self.db.query(
+            "SELECT agent, host, status, ended_at, pgid FROM turn_resources "
+            "WHERE turn_id=%s", (turn_id,))[0]
+        self.assertEqual((ressource['agent'], ressource['host']),
+                         (PROBE, HOST))
+        self.assertEqual(ressource['status'], 'done')
+        self.assertIsNotNone(ressource['ended_at'])
+        self.assertIsNone(ressource['pgid'])
+        etat = registry.get(self.db, PROBE)
+        self.assertEqual(etat['status'], 'idle')
+        self.assertIsNone(etat['last_error'])
+        self.assertGreaterEqual(float(etat['last_turn_ts']), float(ligne['ts']))
+        self.assertEqual(self.turns(), [])
+        return ack
+
+    def test_the_vm_return_probe_is_acknowledged_without_a_harness_turn(self):
+        self.returning()
+        probe = self.vm_probe()
+        runner, worker = self.worker()
+        spec = worker.pick()
+        self.assertEqual(spec['ids'], [probe])
+        self.assertTrue(spec.get('probe_window'))
+        self.assertTrue(spec.get('executor_ack'))
+        self.assertTrue(worker.run_turn(spec))
+        self.facts(probe, spec, 'VM-PROBE-ACK ' + NONCE)
+        # La sonde n'est plus non remise ; l'accusé passif attend un tour
+        # ordinaire, sans en ouvrir un.
+        non_lus = [int(row['id']) for row in mail.unread(self.db, PROBE)]
+        self.assertNotIn(probe, non_lus)
+        self.assertEqual(runner.turns, 0)
+
+    def normal_host(self):
+        # Pas de cycle de vie fermé : le runner réclame normalement la cible.
+        self.db.execute("DELETE FROM host_lifecycle")
+
+    def test_the_probe_turn_does_not_rotate_the_lot_session(self):
+        self.normal_host()
+        self.staging_probe()
+        _runner, worker = self.worker()
+        with mock.patch.object(worker, 'rotate_for_lot',
+                               side_effect=AssertionError('rotated')):
+            spec = worker._pick_for_turn()
+        self.assertTrue(spec.get('executor_ack'))
+
+    def test_the_staging_probe_is_acknowledged_without_a_harness_turn(self):
+        self.normal_host()
+        probe = self.staging_probe()
+        runner, worker = self.worker()
+        spec = worker.pick()
+        self.assertEqual(spec['ids'], [probe])
+        self.assertTrue(spec.get('executor_ack'))
+        self.assertTrue(worker.run_turn(spec))
+        ack = self.facts(probe, spec, JETON)
+        self.assertTrue(ack['payload']['executeur'])
+        self.assertEqual(runner.turns, 0)
+
+    def test_an_old_staging_probe_is_recognized_by_its_body(self):
+        self.normal_host()
+        probe = self.staging_probe(payload=False)
+        runner, worker = self.worker()
+        spec = worker.pick()
+        self.assertTrue(spec.get('executor_ack'))
+        self.assertTrue(worker.run_turn(spec))
+        self.facts(probe, spec, JETON)
+        self.assertEqual(runner.turns, 0)
+
+    def test_a_blocked_target_keeps_the_model_turn(self):
+        self.normal_host()
+        self.staging_probe()
+        _runner, worker = self.worker()
+        spec = dict(worker.pick(), turn_id='turn-10086-test')
+        self.db.execute("UPDATE agent_registry SET status='blocked',"
+                        " last_error='boom' WHERE name=%s", (PROBE,))
+        self.assertFalse(worker._sonde_sans_tour(spec))
+
+    def test_a_mixed_batch_keeps_the_model_turn(self):
+        self.normal_host()
+        probe = self.staging_probe()
+        ordinary = mail.send(self.db, 'dev1', PROBE,
+                             'relance du pilote sur le lot 10086', host=HOST)
+        runner, worker = self.worker()
+        spec = worker.pick()
+        self.assertFalse(spec.get('executor_ack'))
+        self.assertEqual(sorted(spec['ids']), sorted([probe, int(ordinary)]))
+        # Le harnais (factice) sert le lot : aucun accusé d'exécuteur déposé.
+        with mock.patch.dict(os.environ, {'AMEESH_BIN_DIR': FAKEBIN,
+                                         'AMEESH_TEST_LOG': self.turns_log},
+                            clear=False):
+            self.assertTrue(worker.run_turn(spec))
+        self.assertTrue(self.turns())
+        ack = self.db.query(
+            "SELECT count(*) AS n FROM agent_mailbox WHERE sender=%s AND "
+            "payload @> '{\"executeur\":true}'::jsonb", (PROBE,))[0]
+        self.assertEqual(int(ack['n']), 0)
+        self.assertEqual(runner.turns, 1)
+
+
+class ExecutorProbeReadTest(unittest.TestCase):
+    """La reconnaissance est exacte : une consigne citée n'est pas un accusé."""
+
+    def test_a_vm_probe_requires_the_adapter_and_a_valid_nonce(self):
+        row = {'sender': 'vm-adapter', 'recipient': PROBE,
+               'payload': {'vm_probe': {'nonce': NONCE}}}
+        self.assertEqual(mail.executor_probe(row, PROBE)['genre'], 'vm')
+        self.assertIsNone(mail.executor_probe(dict(row, sender='dev1'), PROBE))
+        self.assertIsNone(mail.executor_probe(
+            {'sender': 'vm-adapter', 'recipient': PROBE,
+             'payload': {'vm_probe': {'nonce': 'pas-un-nonce'}}}, PROBE))
+
+    def test_a_staging_probe_payload_requires_the_system_sender(self):
+        row = {'sender': 'ameesh', 'recipient': PROBE,
+               'payload': {'sonde_staging': {'jeton': JETON}}}
+        self.assertEqual(mail.executor_probe(row, PROBE)['jeton'], JETON)
+        self.assertIsNone(mail.executor_probe(dict(row, sender='dev1'), PROBE))
+
+    def test_a_quoted_probe_line_is_not_an_executor_probe(self):
+        row = {'sender': 'dev1', 'recipient': PROBE,
+               'body': 'the probe says:\nagent-mail send %s --ack %s\n'
+                       % (PROBE, JETON), 'payload': {}}
+        self.assertIsNone(mail.executor_probe(row, PROBE))
+        # Même expéditeur système, mais une autre cible : rien à accuser ici.
+        autre = {'sender': 'ameesh', 'recipient': PROBE,
+                 'body': staging_body(nom='autre'), 'payload': {}}
+        self.assertIsNone(mail.executor_probe(autre, PROBE))
+
+
+if __name__ == '__main__':
+    unittest.main()
