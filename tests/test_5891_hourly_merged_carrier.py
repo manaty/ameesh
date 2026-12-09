@@ -39,12 +39,14 @@ class HourlyMergedCarrierTest(Base):
         self.assertEqual(calls[0][calls[0].index("--target") + 1], "origin/main")
         self.assertEqual(len(self.shell.added), 1)
 
-    def test_pilot_hold_keeps_the_slot_reserved(self):
+    def test_pilot_hold_keeps_the_carrier_open_but_frees_the_target(self):
+        # #10140 : le hold garde le porteur fusionné ouvert (qa) ; la cible
+        # n'est plus réservée, le lot prêt part dans un nouveau porteur.
         self.held = True
-        self.assertIn("fusionné, rien à faire", ph.tick(self.ctx))
+        out = ph.tick(self.ctx)
+        self.assertIn("#3990 : fusionné, rien à faire", out)
         self.assertEqual(self.previous["state"], "qa")
-        self.assertEqual(self.shell.added, [])
-        self.assertEqual(self.shell.ran("ci", "run"), [])
+        self.assertEqual(len(self.shell.added), 1)
 
     def test_forge_note_without_ancestry_does_not_close(self):
         self.shell.ancestor = False

@@ -717,14 +717,28 @@ class MergedCarrierTest(HoraireBase):
         self.assertEqual(len(tried), 1)
 
     def test_tete_ancetre_de_la_cible_aucun_geste(self):
+        # #10140 : aucun geste sur le porteur fusionné tenu ouvert, mais il ne
+        # réserve plus la cible : sans lot prêt, rien n'est composé...
+        self.ready = []
         item = self.merged(self.ATTEMPT % HEAD)
         self.shell.ancestor = True
         out = ph.tick(self.ctx)
         self.assertIn("fusionné, rien à faire", out)
+        self.assertIn("aucun lot prêt", out)
         self.assertEqual(self.autos(), [])
         self.assertEqual(self.shell.ran("ci", "run"), [])
         tried = [n for n in ph.marks(item) if n.startswith(ph.MARK_ATTEMPT)]
         self.assertEqual(len(tried), 1)
+
+    def test_tete_ancetre_de_la_cible_compose_le_suivant(self):
+        # ... et avec un lot prêt, un nouveau porteur part (§11 bis).
+        self.merged(self.ATTEMPT % HEAD)
+        self.shell.ancestor = True
+        out = ph.tick(self.ctx)
+        self.assertIn("#4000 : fusionné, rien à faire", out)
+        self.assertEqual(len(self.shell.added), 1)
+        self.assertEqual(len(self.autos()), 1)
+        self.assertNotIn("--recompose", self.autos()[0])
 
 
 class PilotRecomposeTest(HoraireBase):

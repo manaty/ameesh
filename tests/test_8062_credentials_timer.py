@@ -399,14 +399,17 @@ class QuietHostsTest(unittest.TestCase):
                 self._quiet({"intermittent": False, "max_agents": 20},
                             [self.OFF], [control]), set())
 
-    def _alerts(self, rows, policy, readings, controls=()):
+    def _alerts(self, rows, policy, readings, controls=(), presence=(),
+                now=NOW):
         creds = mock.Mock()
         creds.listing.return_value = rows
         creds.probe_transition.return_value = (
             NOW - exploitation.PROBE_N1_TRANSITION_S - 1)
         store = SimpleNamespace(
             credentials=creds,
-            hosts=SimpleNamespace(current=mock.Mock(return_value=list(readings))),
+            hosts=SimpleNamespace(
+                current=mock.Mock(return_value=list(readings)),
+                presence_sessions=mock.Mock(return_value=list(presence))),
             host_lifecycle=SimpleNamespace(
                 listing=mock.Mock(return_value=list(controls))))
         with mock.patch("ameesh.canon.load_configured",
@@ -415,7 +418,7 @@ class QuietHostsTest(unittest.TestCase):
                                   return_value=3600), \
                 mock.patch.object(exploitation.storage, "of", return_value=store):
             return exploitation._credential_probe_alerts(
-                SimpleNamespace(), NOW, SimpleNamespace())
+                SimpleNamespace(), now, SimpleNamespace())
 
     def _stale_row(self):
         return {"host": self.HOST, "harness": "claude", "account": "a",
@@ -436,6 +439,56 @@ class QuietHostsTest(unittest.TestCase):
         [alert] = self._alerts(
             [self._stale_row()], {"intermittent": False, "max_agents": 20},
             [self.ON], [self._control()])
+        self.assertEqual(alert["type"], "credential_probe_stale")
+
+    def _returned_row(self, probed=NOW - LIMIT - 5):
+        row = self._stale_row()
+        row["probed_ts"] = probed
+        return row
+
+    def test_a_host_back_from_a_release_gets_one_probe_period(self):
+        # #10144 : premier relevé frais après la libération, `probed_at`
+        # antérieur au retour. La minuterie n'a pas encore eu une période
+        # pour tourner : aucune alerte à +60 s.
+        presence = [{"host": self.HOST, "connected_since_ts": NOW}]
+        policy = {"intermittent": False, "max_agents": 20}
+        reading = {"host": self.HOST, "sampled_ts": NOW}
+        self.assertEqual(
+            self._alerts([self._returned_row()], policy, [reading],
+                         [self._control()], presence=presence, now=NOW + 60), [])
+        # Trois périodes sans sonde : la minuterie est réellement arrêtée.
+        [alert] = self._alerts(
+            [self._returned_row()], policy, [reading], [self._control()],
+            presence=presence, now=NOW + 3 * PERIOD)
+        self.assertEqual(alert["type"], "credential_probe_stale")
+
+    def test_the_return_grace_ends_after_one_period_and_the_jitter(self):
+        # La grâce est bornée : une période plus le jitter de la minuterie.
+        presence = [{"host": self.HOST, "connected_since_ts": NOW}]
+        policy = {"intermittent": False, "max_agents": 20}
+        reading = {"host": self.HOST, "sampled_ts": NOW}
+        self.assertEqual(
+            self._alerts([self._returned_row()], policy, [reading],
+                         [self._control()], presence=presence,
+                         now=NOW + PERIOD + 29), [])
+        [alert] = self._alerts(
+            [self._returned_row()], policy, [reading], [self._control()],
+            presence=presence, now=NOW + PERIOD + 31)
+        self.assertEqual(alert["type"], "credential_probe_stale")
+
+    def test_a_probe_written_after_the_return_ages_normally(self):
+        # Seule une lecture antérieure au retour est couverte : une sonde qui
+        # a tourné après le retour vieillit et alerte sans grâce.
+        presence = [{"host": self.HOST, "connected_since_ts": NOW}]
+        policy = {"intermittent": False, "max_agents": 20}
+        reading = {"host": self.HOST, "sampled_ts": NOW}
+        row = self._returned_row(probed=NOW + 60)
+        self.assertEqual(
+            self._alerts([row], policy, [reading], [self._control()],
+                         presence=presence, now=NOW + 120), [])
+        [alert] = self._alerts(
+            [row], policy, [reading], [self._control()],
+            presence=presence, now=NOW + 60 + LIMIT)
         self.assertEqual(alert["type"], "credential_probe_stale")
 
     def test_the_alert_itself_is_silent_while_the_poste_is_off(self):

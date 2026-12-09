@@ -186,6 +186,11 @@ class Runtime:
                             % (row.get("work_item_id"), problem), row)
         raise MemberDeferred(row, reason)
 
+    def note_deferred(self, row, reason):
+        """#10143 : la trace d'un report d'avant publication, sur le lot."""
+        note = getattr(self.admissions, "note_deferred", None)
+        return note(row, reason) if callable(note) else ""
+
     def validate_transports(self, plan):
         self._belongs(plan)
         return self.repository.validate_transports(plan)

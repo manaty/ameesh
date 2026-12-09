@@ -44,9 +44,19 @@ class DrainingWithoutOutcomeTest(unittest.TestCase):
             return original(rows, base, mode)
 
         self.ports.qualify = changed
+        # #10143 : une référence lue absente termine désormais le plan dans
+        # la passe même du refus. La forge illisible à cet instant laisse le
+        # plan en `draining` ; c'est la passe suivante que ce banc éprouve.
+        published = self.ports.published
+
+        def unreadable(plan):
+            raise train.TrainError("forge unreadable")
+
+        self.ports.published = unreadable
         outcome = self.engine.step(3600)
         self.assertEqual(outcome["result"], "refused", outcome)
         self.ports.qualify = original
+        self.ports.published = published
         state = self.ports.document
         self.assertEqual(state["phase"], "draining")
         self.assertIsNone(state.get("fire"))
