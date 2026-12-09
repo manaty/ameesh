@@ -7,13 +7,20 @@
 # faite pour toute la base du mesh, qui est celle du serveur.
 #
 #   deploy/mise-a-jour/vm.sh <étape> [REF]
-#   deploy/mise-a-jour/vm.sh agents verifier|installer|timers|canon-executant|redemarrer|controler|retour [REF]
+#   deploy/mise-a-jour/vm.sh agents verifier|retour-recent|installer|timers|canon-executant|redemarrer|controler|retour [REF]
 #     ou `agents unites-desactivees` (une persona par ligne, voir plus bas)
 #     AGENTS_SSH=root@cible, HOTE_AGENTS=nom du registre dans BASCULE_ENV —
 #     un BASCULE_ENV par VM d'agents ; unités utilisateur sous ameesh, liste
 #     du registre lue sur la VM. Voir docs/DEPLOIEMENT-HOTE-AGENTS.md.
 #
 #   verifier     contrôles, rien n'est modifié
+#   retour-recent  #10116 : heure UTC (HH:MM) du retour de l'hôte si sa
+#                dernière transition de cycle de vie date de moins de
+#                STAGING_RETOUR_RECENT_S (900 s), que ses prises sont
+#                ouvertes et qu'il est `returning` ou `available` ; code 1
+#                sinon, 3 si la base est illisible. Lecture seule : le
+#                staging s'en sert pour réessayer un préflight tombé pendant
+#                que les exécuteurs d'un hôte tout juste revenu redémarrent.
 #   installer    code REF dans /opt/ameesh/src (détaché), venv versionné
 #                préparé à l'écart (dépendances psycopg et crypto, #3619) puis bascule
 #                atomique du venv (#1969) ; refuse tant que la base du mesh
@@ -109,8 +116,8 @@ if [ "${1:-}" = agents ]; then MODE=agents; shift; fi
 ACTION=${1:-}
 if [ "$MODE" = agents ]; then
   case "$ACTION" in
-    redemarrer|controler|verifier|installer|timers|canon-executant|retour|unites-desactivees) ;;
-    *) echo "mode agents : verifier, installer, timers, canon-executant, redemarrer, controler, unites-desactivees ou retour attendu" >&2; exit 2 ;;
+    redemarrer|controler|verifier|retour-recent|installer|timers|canon-executant|retour|unites-desactivees) ;;
+    *) echo "mode agents : verifier, retour-recent, installer, timers, canon-executant, redemarrer, controler, unites-desactivees ou retour attendu" >&2; exit 2 ;;
   esac
   : "${AGENTS_SSH:?AGENTS_SSH manquant dans $BASCULE_ENV}" "${HOTE_AGENTS:?HOTE_AGENTS manquant dans $BASCULE_ENV}"
   [[ $AGENTS_SSH =~ ^[a-zA-Z0-9_.@:-]+$ && $AGENTS_SSH != -* ]] || { echo "AGENTS_SSH invalide" >&2; exit 2; }
@@ -571,6 +578,45 @@ except Exception:
 finally:
     conn.close()' "$HOTE_AGENTS" "$1") || return 1
   [ "$etat" = fermees ]
+}
+# #10116 : un hôte d'agents tout juste revenu (VM réveillée par l'adaptateur)
+# rouvre ses prises avant que ses exécuteurs ne soient relancés ; le préflight
+# qui tombe dans cet intervalle dit « bail absent » sans dire pourquoi. Cette
+# lecture nomme le retour réel : `returning` prises ouvertes, ou `available`,
+# dont la dernière transition date de moins de STAGING_RETOUR_RECENT_S.
+# 0 et HH:MM (UTC) si le retour est récent ; 1 sinon ; 3 si la lecture échoue
+# (non concluant : jamais un retour récent supposé).
+retour_recent_agents() {
+  local seuil=${STAGING_RETOUR_RECENT_S:-900}
+  [[ $seuil =~ ^[0-9]+$ ]] && [ "$seuil" -gt 0 ] || seuil=900
+  python_agents -c 'import sys, time
+from ameesh import config, db
+conn = None
+try:
+    conn = db.connect(config.load())
+    lignes = conn.query(
+        "SELECT mode, claims_open,"
+        " extract(epoch FROM now() - updated_at)::float8 AS age_s,"
+        " extract(epoch FROM updated_at)::float8 AS updated_ts"
+        " FROM host_lifecycle WHERE host = %s", (sys.argv[1],))
+    if not lignes:
+        raise SystemExit(1)
+    mode = lignes[0].get("mode")
+    ouvert = lignes[0].get("claims_open")
+    age = lignes[0].get("age_s")
+    stamp = lignes[0].get("updated_ts")
+    if mode not in ("available", "returning") or ouvert is not True:
+        raise SystemExit(1)
+    if age is None or stamp is None or float(age) > float(sys.argv[2]):
+        raise SystemExit(1)
+    print(time.strftime("%H:%M", time.gmtime(float(stamp))))
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(3)
+finally:
+    if conn is not None:
+        conn.close()' "$HOTE_AGENTS" "$seuil"
 }
 heure_base() {
   if [ "$MODE" = agents ]; then
@@ -2919,6 +2965,7 @@ if [ "$MODE" = agents ]; then
       if [ "${FENETRE_NON_ADDITIVE:-0}" = 1 ]; then verifier_fenetre_agents
       else controler_agents; fi ;;
     controler) controler_agents ;;
+    retour-recent) retour_recent_agents ;;
     installer) installer_agents "${2:-HEAD}" ;;
     timers) timers_agents ;;
     canon-executant) canon_executant_agents ;;
