@@ -52,12 +52,29 @@ class SameMetricTest(unittest.TestCase):
         self.assertEqual(by["module"]["lots"], 3)
         self.assertEqual(by["orch"]["median"], 1.5)
         lot = next(l for l in rep["lots"] if l["id"] == 1)
-        self.assertEqual((lot["metric"], lot["actual_minutes"]), ("effort", 12.0))
-        # sans effort mesuré, le lot est écarté, pas comparé à sa durée
+        # `actual_minutes` reste la durée ; le réel comparé est l'effort
+        self.assertEqual((lot["metric"], lot["actual_minutes"], lot["measured_minutes"]),
+                         ("effort", 120.0, 12.0))
+        # sans effort mesuré, le lot n'est pas comparé à sa durée
+        lot = next(l for l in rep["lots"] if l["id"] == 4)
+        self.assertEqual((lot["actual_minutes"], lot["measured_minutes"], lot["ratio"]),
+                         (120.0, None, None))
         self.assertEqual(rep["excluded"]["no_effort"], 1)
         self.assertEqual(rep["excluded"]["no_effort_ids"], [4])
         self.assertIn("1 estimated in effort without a measured effort",
                       estimates.format_report(rep))
+
+    def test_capacity_calibration_keeps_the_duration(self):
+        # B de docs-01 : `calibrated_minutes` lit `actual_minutes` / estimé du
+        # rapport ; un lot du module estimé 10 min d'effort, livré en 2 h,
+        # ne ramène pas la durée planifiée à 10 min.
+        from ameesh import capacity_plan
+        history = estimates.build([_module(1, 12), _module(2, 12), _module(3)],
+                                  now=NOW)["lots"]
+        lot = {"id": 9, "type": "bug", "change_size": "s", "estimate_minutes": 10}
+        out = capacity_plan.calibrated_minutes(lot, history)
+        self.assertEqual((out["calibration_ratio"], out["calibration_samples"]), (12.0, 3))
+        self.assertEqual(out["duration_minutes"], 120.0)
 
     def test_reference_bias_compares_effort_to_effort(self):
         rows = [_module(i, 12) for i in range(1, 6)] + [_module(6)]
@@ -107,9 +124,11 @@ class ModuleEffortPgTest(PgTestCase):
         self.assertEqual((history[0]["estimate_minutes"], history[0]["estimate_source"],
                           history[0]["estimate_metric"]), (10, "module", "effort"))
 
-        # pas encore d'effort mesuré : écarté, jamais comparé à la durée
+        # pas encore d'effort mesuré : jamais comparé à la durée
         report = estimates.report(self.db, app="p")
-        self.assertEqual(report["lots"], [])
+        self.assertEqual((report["lots"][0]["measured_minutes"], report["lots"][0]["ratio"]),
+                         (None, None))
+        self.assertEqual(report["overall"]["lots"], 0)
         self.assertEqual(report["excluded"]["no_effort_ids"], [lot["id"]])
 
         st.save_measure(lot["id"], dict(started_ts=1000.0, merged_ts=8200.0,
@@ -117,7 +136,7 @@ class ModuleEffortPgTest(PgTestCase):
                                         ci_minutes=None, review_minutes=0.0,
                                         human_minutes=0.0, agent_source="turns"))
         report = estimates.report(self.db, app="p")
-        self.assertEqual(report["lots"][0]["actual_minutes"], 12.0)
+        self.assertEqual(report["lots"][0]["measured_minutes"], 12.0)
         self.assertEqual(report["lots"][0]["ratio"], 1.2)
 
     def test_human_estimate_has_no_metric(self):

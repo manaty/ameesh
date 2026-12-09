@@ -628,7 +628,7 @@ def _group(rows: list[dict], key) -> list[dict]:
         out.append({"key": name, "lots": len(members),
                     "median": quantile(ratios, 0.5), "p80": quantile(ratios, 0.8),
                     "estimated_minutes": sum(m["estimate_minutes"] for m in members),
-                    "actual_minutes": round(sum(m["actual_minutes"] for m in members), 1),
+                    "actual_minutes": round(sum(m["measured_minutes"] for m in members), 1),
                     "late": sum(1 for m in members if m["late"])})
     out.sort(key=lambda g: (-g["lots"], str(g["key"])))
     return out
@@ -648,10 +648,11 @@ def build(rows: list[dict], *, app: str | None = None, now: float | None = None)
             continue
         duration = max(0.0, float(row["merged_ts"]) - float(row["started_ts"])) / 60.0
         # #10087 : le réel de même nature que l'estimation (effort du module)
-        actual = measured(row, duration)
-        if actual is None:
+        # porte `measured_minutes` et `ratio` ; `actual_minutes` reste la
+        # durée, que lit la calibration du plan de capacité (B de docs-01).
+        real = measured(row, duration)
+        if real is None:
             no_effort.append(int(row["id"]))
-            continue
         estimate = int(row["estimate_minutes"])
         lots.append({
             "id": int(row["id"]), "title": row.get("title") or "",
@@ -659,11 +660,15 @@ def build(rows: list[dict], *, app: str | None = None, now: float | None = None)
             or None, "estimate_by": row.get("estimate_by") or work_mod.UNKNOWN_ACTOR,
             "estimate_source": row.get("estimate_source") or None,
             "metric": estimate_metric(row),
-            "estimate_minutes": estimate, "actual_minutes": round(actual, 1),
-            "ratio": round(actual / estimate, 3), "late": bool(row.get("late")),
+            "estimate_minutes": estimate, "actual_minutes": round(duration, 1),
+            "measured_minutes": round(real, 1) if real is not None else None,
+            "ratio": round(real / estimate, 3) if real is not None else None,
+            "late": bool(row.get("late")),
             "revisions": int(row.get("revisions") or 0),
             "merged_ts": round(float(row["merged_ts"]), 3)})
-    on_time = [l for l in lots if not l["late"]]
+    # les écarts ne comparent que des réels de même nature que l'estimation
+    compared = [l for l in lots if l["ratio"] is not None]
+    on_time = [l for l in compared if not l["late"]]
     overall = _group([dict(l, all="*") for l in on_time], lambda r: r["all"])
     return {
         "schema": SCHEMA, "generated_ts": round(now, 3), "app": app or None,
@@ -675,8 +680,8 @@ def build(rows: list[dict], *, app: str | None = None, now: float | None = None)
         "by_type": _group(on_time, lambda r: r["type"]),
         "by_author": _group(on_time, lambda r: r["estimate_by"]),
         # estimées après le début du travail : comptées à part
-        "late": _group(lots, lambda r: "tardive" if r["late"] else "au début")
-        if any(l["late"] for l in lots) else [],
+        "late": _group(compared, lambda r: "tardive" if r["late"] else "au début")
+        if any(l["late"] for l in compared) else [],
         "revised": sum(1 for l in lots if l["revisions"] > 1),
         "excluded": {"no_estimate": len(no_estimate), "no_start": len(no_start),
                      "no_effort": len(no_effort),
