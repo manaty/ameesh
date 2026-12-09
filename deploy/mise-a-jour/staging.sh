@@ -41,6 +41,15 @@
 # solde l'arret est reportee de meme (#9984, `burst idle-drained`), sans
 # bloquer la sequence ; toute autre VM d'agents reste requise.
 #
+# #10116 : un ko de `verifier` porte dans sa trace la cause relevee par vm.sh
+# (`echec_agent` : persona et raison, ou derniere etape), sous forme bornee et
+# expurgee. Un hote d'agents dont le retour date de moins de
+# STAGING_RETOUR_RECENT_S (900 s) et dont les prises sont rouvertes est
+# reessaye avant le ko, par pas de STAGING_PREFLIGHT_PAUSE_S (15 s) dans la
+# limite de STAGING_PREFLIGHT_REESSAI_S (300 s) : ses executeurs peuvent ne
+# pas etre encore relances. Un ko persistant le dit (« hote revenu a HH:MM,
+# executeurs pas encore rouverts »), avec la cause.
+#
 # Les outils python de la sequence (sonde de courrier, notification, et
 # actif.py en fin de sequence) tournent avec le venv du lanceur sur le poste et
 # les VM d'agents ; ailleurs (bureau-goal, sans venv ameesh ni route vers la
@@ -215,6 +224,22 @@ TRAVAIL_OUTILS="$HOME_OUTILS/.local/state/ameesh/mise-a-jour"
 DEPUIS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ATTENTE_COURRIER=${ATTENTE_COURRIER:-300}
 ATTENTE_CIBLE=${ATTENTE_CIBLE:-300}
+#: #10116 : retour recent d'un hote d'agents, essais de preflight bornes.
+#: Reglees ici et non dans BASCULE_ENV pour que le staging de test les pose
+#: par l'environnement ; elles sont transmises a vm.sh (retour-recent).
+STAGING_RETOUR_RECENT_S=${STAGING_RETOUR_RECENT_S:-900}
+STAGING_PREFLIGHT_REESSAI_S=${STAGING_PREFLIGHT_REESSAI_S:-300}
+STAGING_PREFLIGHT_PAUSE_S=${STAGING_PREFLIGHT_PAUSE_S:-15}
+[[ $STAGING_RETOUR_RECENT_S =~ ^[0-9]+$ ]] && [ "$STAGING_RETOUR_RECENT_S" -gt 0 ] \
+  || STAGING_RETOUR_RECENT_S=900
+[[ $STAGING_PREFLIGHT_REESSAI_S =~ ^[0-9]+$ ]] \
+  || STAGING_PREFLIGHT_REESSAI_S=300
+[[ $STAGING_PREFLIGHT_PAUSE_S =~ ^[0-9]+$ ]] && [ "$STAGING_PREFLIGHT_PAUSE_S" -gt 0 ] \
+  || STAGING_PREFLIGHT_PAUSE_S=15
+PREFLIGHT_ESSAIS=0
+if [ "$STAGING_PREFLIGHT_REESSAI_S" -gt 0 ]; then
+  PREFLIGHT_ESSAIS=$(( (10#$STAGING_PREFLIGHT_REESSAI_S + 10#$STAGING_PREFLIGHT_PAUSE_S - 1) / 10#$STAGING_PREFLIGHT_PAUSE_S ))
+fi
 #: hotes dont la sonde n'a pas conclu (#4126) : nommes en fin de sequence
 NON_CONCLUANTS=()
 #: #9946 : hotes dont la sonde est sans objet (en drainage ou sans persona
@@ -803,6 +828,7 @@ exec_hote() {  # nom action [args…]
     # #9909 : --sans-retour declare la fenetre non additive ; `agents verifier`
     # y prouve l'arret des executeurs au lieu de leur vie (sans base).
     agents) env BASCULE_ENV="${FICHIER_HOTE[$nom]}" STAGING_PROGRES="$SUIVI_PROGRES" \
+      STAGING_RETOUR_RECENT_S="$STAGING_RETOUR_RECENT_S" \
       FENETRE_NON_ADDITIVE="$SANS_RETOUR" "$VM_SH" agents "$@" ;;
     serveur) env BASCULE_ENV="${FICHIER_HOTE[$nom]}" STAGING_PROGRES="$SUIVI_PROGRES" "$VM_SH" "$@" ;;
   esac
@@ -858,6 +884,41 @@ precedent_retour() {  # commit que « retour » reinstalle reellement
 # commande ; le SHA est un commit deja resolu par git.
 DEPOT_VM=${DEPOT_VM:-/home/ameesh/work/ameesh-release}
 SNAP_VM=${SNAP_VM:-/home/ameesh/work}
+# #10116 : cause bornee d'un ko de `verifier` pour la trace. vm.sh nomme
+# chaque echec d'executant « persona : raison — journalctl … » (echec_agent) ;
+# sans echec_agent, la derniere etape et sa derniere ligne disent ou le
+# controle s'est arrete. Le texte est normalise, expurge et borne : il entre
+# dans le journal et dans l'alerte terminale (#6761).
+resume_preflight() {  # sortie combinee de vm.sh
+  printf '%s\n' "$1" | python3 -c '
+import re, sys
+lignes = [" ".join(l.split()) for l in sys.stdin.read().splitlines()]
+lignes = [l for l in lignes if l]
+echecs = []
+etapes = []
+for ligne in lignes:
+    m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,63}) : (.+?) — journalctl --user -u ",
+                 ligne)
+    if m:
+        echecs.append("%s : %s" % (m.group(1), m.group(2)))
+    elif ligne.startswith("== "):
+        etapes.append(ligne[3:].strip())
+autres = [l for l in lignes
+          if not l.startswith("== ") and l != "contrôles en échec"]
+if echecs:
+    detail = " ; ".join(echecs[:3])
+else:
+    detail = "etape %s" % etapes[-1] if etapes else ""
+    if autres:
+        detail = (detail + " : " if detail else "") + autres[-1]
+detail = " ".join(detail.split())
+detail = re.sub(r"\bpostgres(?:ql)?://\S+", "<dsn>", detail, flags=re.I)
+detail = re.sub(r"(?i)\b(password|passwd|pwd|secret|token|dsn|"
+                r"database_url|ameesh_dsn|agent_mesh_dsn)\s*[:=]\s*\S+",
+                r"\1=<secret>", detail)
+print(detail[:200])
+'
+}
 # #4050 : le clone de travail des migrations doit exister sur l'hote qui les
 # applique quand le poste est absent. Un hote neuf n'en a pas : le preflight le
 # constate avant sauvegarde, migration et tout arret de runner, nomme le geste
@@ -1715,8 +1776,46 @@ for nom in "${HOTES[@]}"; do
       exit 1
     fi
   fi
-  if ! exec_hote "$nom" verifier; then
-    trace "$nom" verifier ko "echec du preflight"
+  # #10116 : la sortie de vm.sh porte la cause du ko (echec_agent) ; elle est
+  # gardee pour la trace. Un hote d'agents tout juste revenu, prises
+  # rouvertes, peut n'avoir pas encore relance ses executeurs : le controle
+  # est reessaye dans un delai borne avant le ko.
+  preflight_rc=0
+  preflight_sortie=$(exec_hote "$nom" verifier 2>&1) || preflight_rc=$?
+  if [ "$preflight_rc" != 0 ]; then
+    printf '%s\n' "$preflight_sortie" >&2
+  else
+    printf '%s\n' "$preflight_sortie"
+  fi
+  preflight_retour=""
+  preflight_essais=0
+  if [ "$preflight_rc" != 0 ] && [ "$PREFLIGHT_ESSAIS" -gt 0 ] \
+     && [ "$(mode_de "$nom")" = agents ]; then
+    preflight_retour=$(exec_hote "$nom" retour-recent 2>/dev/null) || preflight_retour=""
+    [[ $preflight_retour =~ ^[0-9]{2}:[0-9]{2}$ ]] || preflight_retour=""
+  fi
+  while [ "$preflight_rc" != 0 ] && [ -n "$preflight_retour" ] \
+        && [ "$preflight_essais" -lt "$PREFLIGHT_ESSAIS" ]; do
+    preflight_essais=$((preflight_essais + 1))
+    etape "preflight de $nom : hôte revenu à $preflight_retour, exécuteurs pas encore rouverts — nouvelle tentative $preflight_essais/$PREFLIGHT_ESSAIS dans ${STAGING_PREFLIGHT_PAUSE_S}s"
+    sleep "$STAGING_PREFLIGHT_PAUSE_S"
+    preflight_rc=0
+    preflight_sortie=$(exec_hote "$nom" verifier 2>&1) || preflight_rc=$?
+    if [ "$preflight_rc" != 0 ]; then
+      printf '%s\n' "$preflight_sortie" >&2
+    else
+      printf '%s\n' "$preflight_sortie"
+    fi
+  done
+  if [ "$preflight_rc" != 0 ]; then
+    preflight_detail="echec du preflight"
+    preflight_cause=$(resume_preflight "$preflight_sortie")
+    [ -n "$preflight_cause" ] && preflight_detail="$preflight_detail : $preflight_cause"
+    if [ -n "$preflight_retour" ]; then
+      preflight_detail="$preflight_detail ; hôte revenu à $preflight_retour, exécuteurs pas encore rouverts"
+    fi
+    preflight_detail=${preflight_detail:0:300}
+    trace "$nom" verifier ko "$preflight_detail"
     echo "preflight en echec sur $nom : rien n'a ete modifie" >&2
     exit 1
   fi
