@@ -240,6 +240,29 @@ class ChangedSymbolsTest(unittest.TestCase):
         # `ameesh` est un composant du module : il nommerait toute la suite
         self.assertEqual(self.symbols(before, after), {"removed_one"})
 
+    def test_a_removed_end_of_body_names_its_function(self):
+        # #10094 : `+2,0` ne contient pas la ligne 3, hors de la fonction au SHA
+        before = "def review_gate():\n    a = 1\n    b = 2\n"
+        after = "def review_gate():\n    a = 1\n"
+        self.assertEqual(self.symbols(before, after), {"review_gate"})
+
+    def test_a_removed_module_line_after_a_function_names_nothing(self):
+        before = ("def review_gate():\n    a = 1\n\n\n"
+                  "LIMIT_ONE = 1\nLIMIT_TWO = 2\n")
+        after = "def review_gate():\n    a = 1\n\n\nLIMIT_ONE = 1\n"
+        self.assertEqual(self.symbols(before, after), set())
+
+    def test_a_removal_inside_a_method_names_class_and_method(self):
+        before = ("class Requirement:\n"
+                  "    def klass(self):\n"
+                  "        a = 1\n"
+                  "        return a\n"
+                  "\n"
+                  "    def other_method(self):\n"
+                  "        return 1\n")
+        after = before.replace("        return a\n", "", 1)
+        self.assertEqual(self.symbols(before, after), {"Requirement", "klass"})
+
 
 class PlayedLineTest(unittest.TestCase):
 
