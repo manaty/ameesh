@@ -76,6 +76,22 @@ SYSTEM_SENDER = "ameesh"
 MANUAL_REVIEW_START_RE = re.compile(r"^\s*R[12]\b", re.IGNORECASE)
 MANUAL_REVIEW_TITLE_RE = re.compile(r"^\s*R[12]\b[^:—–#]*#\s*(\d+)\b", re.IGNORECASE)
 MAX_QA_LOOPS = 2
+#: #10088 : un critère d'acceptation mesurable se déclare dans le corps du lot
+#: par une phrase « Critère : … » (ou « Critère inchangé : … »), au début d'une
+#: phrase. Tant qu'aucune note « critère vérifié : … » postérieure au dernier
+#: gel ne le constate, la fusion est connue mais la fermeture est retenue : un
+#: lot n'est pas livré sur la seule fusion qui précède son staging (canon §5).
+CRITERION_DECLARED_RE = re.compile(
+    r"(?:^|(?<=[.!?])\s+)(?:\*\*)?Critères?"
+    r"(?:\s+d[’']acceptation|\s+inchang[ée]e?|\s+mesurable)?"
+    r"(?:\*\*)?\s*:\s*(?:\*\*)?([^\n]+?)(?:[.!?](?=\s|$)|\s*$)",
+    re.IGNORECASE | re.MULTILINE)
+#: la note qui constate le critère, datée après le dernier gel ; « vérifié » au
+#: singulier ou au pluriel, accents acceptés ou non.
+CRITERION_VERIFIED_RE = re.compile(
+    r"(?:^|(?<=[.!?])\s+)(?:\*\*)?critères?\s+v[ée]rifi[ée]e?s?"
+    r"(?:\*\*)?\s*:",
+    re.IGNORECASE | re.MULTILINE)
 # The development module owns its stages and compatibility transitions.
 from .modules import registry as _module_registry
 
@@ -4128,6 +4144,75 @@ def _resume_review_after_merge(db, item_id, *, sha: str = "", pr_ref=None,
                     type(exc).__name__, str(exc)[:160])}
 
 
+def acceptance_criterion(body: str) -> str:
+    """#10088 : le critère d'acceptation déclaré dans le corps du lot, ou "".
+
+    La convention est une phrase qui commence par « Critère : » (ou « Critère
+    inchangé : », « Critère d'acceptation : ») ; les exemples de corps déjà
+    écrits (#10060, #10064) la suivent. Un corps sans cette phrase ne porte
+    aucun critère : la fusion y suffit, comme avant.
+    """
+    found = CRITERION_DECLARED_RE.search(str(body or ""))
+    if not found:
+        return ""
+    return " ".join(found.group(1).split()).strip(" .;")
+
+
+def criterion_retention(st, row: dict, *, since: float | None = None) -> dict | None:
+    """#10088 : la retenue qui empêche de fermer un lot au seul constat de fusion.
+
+    Un lot dont le corps déclare un critère d'acceptation (`acceptance_criterion`)
+    n'est fermé que si son journal porte une note « critère vérifié : … » après
+    le dernier gel (`since`, à défaut le gel lu sur la ligne) : une fusion qui
+    précède la mesure ne prouve pas le critère (canon §5). Rend la retenue
+    `{what, motif, by, since}`, `what: "unreadable"` si le journal ne peut pas
+    être lu (une erreur ne doit jamais autoriser une fermeture), ou None.
+
+    Lecture seule : `close_merged` l'appelle sous le verrou du lot ; les relevés
+    à blanc (`plan_git.dry_run_retention`) annoncent la même retenue.
+    """
+    row = row or {}
+    criterion = acceptance_criterion(row.get("body") or "")
+    if not criterion:
+        return None
+    try:
+        lot = int(row["id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if since is None:
+        since = row.get("frozen_at")
+        if since is None and "frozen_at" not in row:
+            try:
+                marks = st.work.milestones(lot, None)
+            except Exception as exc:  # noqa: BLE001 - une erreur retient
+                return {"what": "unreadable",
+                        "motif": "journal des critères illisible (%s: %s)"
+                                 % (type(exc).__name__, " ".join(str(exc).split())[:120]),
+                        "by": str(row.get("assignee") or ""), "since": None}
+            since = max((float(mark.get("at_ts") or 0.0)
+                         for mark in marks or () if mark.get("kind") == "frozen"),
+                        default=0.0)
+    since = float(since or 0.0)
+    try:
+        # Tout le journal : une note de vérification ancienne compte encore, et
+        # une borne basse laisserait un lot vérifié impossible à fermer.
+        events = st.work.events(lot, None)
+    except Exception as exc:  # noqa: BLE001 - une erreur retient
+        return {"what": "unreadable",
+                "motif": "journal des critères illisible (%s: %s)"
+                         % (type(exc).__name__, " ".join(str(exc).split())[:120]),
+                "by": str(row.get("assignee") or ""), "since": since or None}
+    for event in events or ():
+        created = event.get("created_ts")
+        if created is not None and float(created) < since:
+            continue
+        if CRITERION_VERIFIED_RE.search(str(event.get("note") or "")):
+            return None
+    return {"what": "criterion",
+            "motif": "critère d'acceptation non vérifié : %s" % criterion[:160],
+            "by": str(row.get("assignee") or ""), "since": since or None}
+
+
 def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source: str = "",
                  pr_ref: str | None = None, frozen_id: int | None = None,
                  declared: bool = False, extra: str = "", repo: str | None = None,
@@ -4156,6 +4241,12 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
     #3022 (canon §5) : sous le même verrou, un lot marqué `prod-gate:` n'est
     fermé que si son correctif est sur la branche de prod de son projet
     (`prod_gate.check`) ; sinon `withheld`, motif « en attente prod ».
+
+    #10088 (canon §5) : sous le même verrou, un lot dont le corps déclare un
+    critère d'acceptation (`acceptance_criterion`) n'est fermé que si une note
+    « critère vérifié : … » postérieure à son dernier gel le constate ; sinon
+    `withheld`, la fusion reste à faire constater après la vérification. Une
+    fusion qui précède la mesure ne prouve pas le critère.
 
     `content_guard` (#2744) : callable `(storage, row) -> retention | None`,
     appelé **sous le verrou de ligne du lot**, juste avant la fermeture ; une
@@ -4278,6 +4369,16 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
                             if gate["proof"] is not None:
                                 closure_note = "%s — %s" % (
                                     closure_note, prod_gate.proof_text(gate["proof"]))
+                        if retention is None or retention.get("lift"):
+                            # #10088 : un lot qui déclare un critère d'acceptation
+                            # n'est pas fermé sur la seule fusion ; la note de
+                            # vérification postérieure au dernier gel le libère.
+                            # Le gel se relit sous le verrou, pas dans l'item lu
+                            # avant : un gel glissé entre les deux ne doit pas
+                            # valider une note antérieure.
+                            criterion = criterion_retention(storage.of(tx), locked)
+                            if criterion is not None:
+                                retention = criterion
                         if retention is not None:
                             if retention.get("what") == "unreadable":
                                 return {"id": int(item_id), "result": "error",
