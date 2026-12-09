@@ -128,7 +128,9 @@ printf 'venv-python %s\n' "$*" >> "$state/calls.log"
 if [ "${1:-}" = "-" ]; then exit 0; fi   # notification
 # #9984 : arret solde d'une VM burst, sur scenario explicite seulement.
 if [ "${1:-}" = -m ] && [ "${2:-}" = ameesh.host_cli ]; then
-  if [ "${3:-}" = staging-off ]; then
+  # #10099 : la forme reelle du parseur, `host staging-off <hote>`.
+  if [ "${3:-}" = host ] && [ "${4:-}" = staging-off ]; then
+    set -- "$1" "$2" staging-off "$5"
     # #9984 B (ameesh-cx2) : preuve qui ne tient que N lectures, pour eprouver
     # la revalidation apres le verrou puis avant l'attestation.
     limite=$(sed -n "s/^burst-\([0-9][0-9]*\)=$4\$/\1/p" "$state/scenario" 2>/dev/null | head -1)
