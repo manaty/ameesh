@@ -191,10 +191,23 @@ class ResumePreflightTest(unittest.TestCase):
     def test_le_texte_est_expurge_et_borne(self):
         detail = self.resume(
             "== alpha\nbail absent — postgresql://u:secret@db/x refuse "
-            + "x" * 1000 + "\n")
+            "Bearer abc.def et Basic dXNlcjpwYXNz " + "x" * 1000 + "\n")
         self.assertIn("<dsn>", detail)
+        self.assertIn("<credentials>", detail)
         self.assertNotIn("secret", detail)
+        self.assertNotIn("abc.def", detail)
+        self.assertNotIn("dXNlcjpwYXNz", detail)
         self.assertLessEqual(len(detail), 200)
+
+    def test_l_expurgation_reprend_celle_de_public_reason(self):
+        # Mêmes règles que public_reason (#6761) : un identifiant porté par un
+        # en-tête d'autorisation ne doit pas survivre dans la trace.
+        for entete in ("Bearer eyJhbGciOi.eyJzdWIi.sig",
+                       "basic dXNlcjpwYXNz"):
+            with self.subTest(entete=entete):
+                detail = self.resume("== alpha\nbail absent — %s\n" % entete)
+                self.assertIn("<credentials>", detail)
+                self.assertNotIn(entete.split()[1], detail)
 
 
 class CablageTest(unittest.TestCase):
@@ -206,6 +219,10 @@ class CablageTest(unittest.TestCase):
                       texte)
         self.assertIn('[ "$(mode_de "$nom")" = agents ]', texte)
         self.assertIn('resume_preflight "$preflight_sortie"', texte)
+        # #10116 (B1) : la reprise est bornée par $SECONDS, jamais par un
+        # nombre d'essais calculé à l'avance.
+        self.assertIn('preflight_debut=$SECONDS', texte)
+        self.assertNotIn('PREFLIGHT_ESSAIS', texte)
 
     def test_vm_sh_dispatche_retour_recent(self):
         texte = VM.read_text(encoding="utf-8")

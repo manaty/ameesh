@@ -45,10 +45,12 @@
 # (`echec_agent` : persona et raison, ou derniere etape), sous forme bornee et
 # expurgee. Un hote d'agents dont le retour date de moins de
 # STAGING_RETOUR_RECENT_S (900 s) et dont les prises sont rouvertes est
-# reessaye avant le ko, par pas de STAGING_PREFLIGHT_PAUSE_S (15 s) dans la
-# limite de STAGING_PREFLIGHT_REESSAI_S (300 s) : ses executeurs peuvent ne
-# pas etre encore relances. Un ko persistant le dit (« hote revenu a HH:MM,
-# executeurs pas encore rouverts »), avec la cause.
+# reessaye avant le ko, par pas de STAGING_PREFLIGHT_PAUSE_S (15 s) dans une
+# echeance de STAGING_PREFLIGHT_REESSAI_S (300 s, chaque verifier consomme le
+# delai) : ses executeurs peuvent ne pas etre encore relances. Jamais en
+# fenetre non additive, ou `verifier` prouve l'arret des executeurs. Un ko
+# persistant le dit (« hote revenu a HH:MM, executeurs pas encore rouverts »),
+# avec la cause.
 #
 # Les outils python de la sequence (sonde de courrier, notification, et
 # actif.py en fin de sequence) tournent avec le venv du lanceur sur le poste et
@@ -224,9 +226,10 @@ TRAVAIL_OUTILS="$HOME_OUTILS/.local/state/ameesh/mise-a-jour"
 DEPUIS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ATTENTE_COURRIER=${ATTENTE_COURRIER:-300}
 ATTENTE_CIBLE=${ATTENTE_CIBLE:-300}
-#: #10116 : retour recent d'un hote d'agents, essais de preflight bornes.
-#: Reglees ici et non dans BASCULE_ENV pour que le staging de test les pose
-#: par l'environnement ; elles sont transmises a vm.sh (retour-recent).
+#: #10116 : retour recent d'un hote d'agents, reprise du preflight bornee par
+#: une echeance (jamais un nombre d'essais : un verifier lent doit consommer
+#: le delai). Reglees ici et non dans BASCULE_ENV pour que le staging de test
+#: les pose par l'environnement ; le seuil est transmis a vm.sh.
 STAGING_RETOUR_RECENT_S=${STAGING_RETOUR_RECENT_S:-900}
 STAGING_PREFLIGHT_REESSAI_S=${STAGING_PREFLIGHT_REESSAI_S:-300}
 STAGING_PREFLIGHT_PAUSE_S=${STAGING_PREFLIGHT_PAUSE_S:-15}
@@ -236,10 +239,6 @@ STAGING_PREFLIGHT_PAUSE_S=${STAGING_PREFLIGHT_PAUSE_S:-15}
   || STAGING_PREFLIGHT_REESSAI_S=300
 [[ $STAGING_PREFLIGHT_PAUSE_S =~ ^[0-9]+$ ]] && [ "$STAGING_PREFLIGHT_PAUSE_S" -gt 0 ] \
   || STAGING_PREFLIGHT_PAUSE_S=15
-PREFLIGHT_ESSAIS=0
-if [ "$STAGING_PREFLIGHT_REESSAI_S" -gt 0 ]; then
-  PREFLIGHT_ESSAIS=$(( (10#$STAGING_PREFLIGHT_REESSAI_S + 10#$STAGING_PREFLIGHT_PAUSE_S - 1) / 10#$STAGING_PREFLIGHT_PAUSE_S ))
-fi
 #: hotes dont la sonde n'a pas conclu (#4126) : nommes en fin de sequence
 NON_CONCLUANTS=()
 #: #9946 : hotes dont la sonde est sans objet (en drainage ou sans persona
@@ -912,7 +911,10 @@ else:
     if autres:
         detail = (detail + " : " if detail else "") + autres[-1]
 detail = " ".join(detail.split())
+# Memes regles de nettoyage que public_reason (#6761), y compris les
+# identifiants portes par un en-tete Authorization.
 detail = re.sub(r"\bpostgres(?:ql)?://\S+", "<dsn>", detail, flags=re.I)
+detail = re.sub(r"\b(?:bearer|basic)\s+\S+", "<credentials>", detail, flags=re.I)
 detail = re.sub(r"(?i)\b(password|passwd|pwd|secret|token|dsn|"
                 r"database_url|ameesh_dsn|agent_mesh_dsn)\s*[:=]\s*\S+",
                 r"\1=<secret>", detail)
@@ -1779,7 +1781,11 @@ for nom in "${HOTES[@]}"; do
   # #10116 : la sortie de vm.sh porte la cause du ko (echec_agent) ; elle est
   # gardee pour la trace. Un hote d'agents tout juste revenu, prises
   # rouvertes, peut n'avoir pas encore relance ses executeurs : le controle
-  # est reessaye dans un delai borne avant le ko.
+  # est reessaye dans une echeance ($SECONDS), chaque pause et chaque verifier
+  # consommant ce delai, jamais un nombre d'essais. En fenetre non additive,
+  # verifier prouve l'arret des executeurs : attendre leur reprise n'a pas de
+  # sens, aucune reprise n'est tentee.
+  preflight_debut=$SECONDS
   preflight_rc=0
   preflight_sortie=$(exec_hote "$nom" verifier 2>&1) || preflight_rc=$?
   if [ "$preflight_rc" != 0 ]; then
@@ -1789,16 +1795,21 @@ for nom in "${HOTES[@]}"; do
   fi
   preflight_retour=""
   preflight_essais=0
-  if [ "$preflight_rc" != 0 ] && [ "$PREFLIGHT_ESSAIS" -gt 0 ] \
+  if [ "$preflight_rc" != 0 ] && [ "$SANS_RETOUR" != 1 ] \
+     && [ "$STAGING_PREFLIGHT_REESSAI_S" -gt 0 ] \
      && [ "$(mode_de "$nom")" = agents ]; then
     preflight_retour=$(exec_hote "$nom" retour-recent 2>/dev/null) || preflight_retour=""
     [[ $preflight_retour =~ ^[0-9]{2}:[0-9]{2}$ ]] || preflight_retour=""
   fi
   while [ "$preflight_rc" != 0 ] && [ -n "$preflight_retour" ] \
-        && [ "$preflight_essais" -lt "$PREFLIGHT_ESSAIS" ]; do
+        && [ $((SECONDS - preflight_debut)) -lt "$STAGING_PREFLIGHT_REESSAI_S" ]; do
+    preflight_reste=$((STAGING_PREFLIGHT_REESSAI_S - (SECONDS - preflight_debut)))
+    preflight_pause=$STAGING_PREFLIGHT_PAUSE_S
+    [ "$preflight_pause" -gt "$preflight_reste" ] && preflight_pause=$preflight_reste
+    [ "$preflight_pause" -ge 1 ] || preflight_pause=1
     preflight_essais=$((preflight_essais + 1))
-    etape "preflight de $nom : hôte revenu à $preflight_retour, exécuteurs pas encore rouverts — nouvelle tentative $preflight_essais/$PREFLIGHT_ESSAIS dans ${STAGING_PREFLIGHT_PAUSE_S}s"
-    sleep "$STAGING_PREFLIGHT_PAUSE_S"
+    etape "preflight de $nom : hôte revenu à $preflight_retour, exécuteurs pas encore rouverts — nouvelle tentative $preflight_essais dans ${preflight_pause}s (échéance ${STAGING_PREFLIGHT_REESSAI_S}s)"
+    sleep "$preflight_pause"
     preflight_rc=0
     preflight_sortie=$(exec_hote "$nom" verifier 2>&1) || preflight_rc=$?
     if [ "$preflight_rc" != 0 ]; then
@@ -1811,8 +1822,10 @@ for nom in "${HOTES[@]}"; do
     preflight_detail="echec du preflight"
     preflight_cause=$(resume_preflight "$preflight_sortie")
     [ -n "$preflight_cause" ] && preflight_detail="$preflight_detail : $preflight_cause"
-    if [ -n "$preflight_retour" ]; then
+    if [ -n "$preflight_retour" ] && [ "$preflight_essais" -gt 0 ]; then
       preflight_detail="$preflight_detail ; hôte revenu à $preflight_retour, exécuteurs pas encore rouverts"
+    elif [ -n "$preflight_retour" ]; then
+      preflight_detail="$preflight_detail ; hôte revenu à $preflight_retour, échéance de reprise (${STAGING_PREFLIGHT_REESSAI_S}s) épuisée"
     fi
     preflight_detail=${preflight_detail:0:300}
     trace "$nom" verifier ko "$preflight_detail"

@@ -12,12 +12,13 @@ Depuis #10116, un `ko` de `agents verifier` au préflight de staging porte dans
 sa trace la cause nommée par `vm.sh` (`echec_agent` : persona et raison, sinon
 dernière étape), bornée et expurgée. Un hôte d’agents dont le retour date de
 moins de `STAGING_RETOUR_RECENT_S` (900 s) et dont les prises sont rouvertes
-est réessayé, par pas de `STAGING_PREFLIGHT_PAUSE_S` (15 s) pendant au plus
-`STAGING_PREFLIGHT_REESSAI_S` (300 s) : ses exécuteurs peuvent n’être pas
-encore relancés. Le `ko` persistant le dit (« hôte revenu à HH:MM, exécuteurs
-pas encore rouverts »), avec la raison de `vm.sh`. La lecture du retour est
-`vm.sh agents retour-recent`, qui lit `host_lifecycle` sans rien modifier.
-
+est réessayé, par pas de `STAGING_PREFLIGHT_PAUSE_S` (15 s), dans une échéance
+de `STAGING_PREFLIGHT_REESSAI_S` (300 s) : ses exécuteurs peuvent n’être pas
+encore relancés, et chaque `verifier` consomme le délai, si bien qu’un
+`verifier` lent ne multiplie pas la durée. Aucune reprise en fenêtre non
+additive, où `verifier` prouve au contraire l’arrêt des exécuteurs. Le `ko`
+persistant le dit (« hôte revenu à HH:MM, exécuteurs pas encore rouverts »),
+avec la raison de `vm.sh`. La lecture du retour est `vm.sh agents retour-recent`, qui lit `host_lifecycle` sans rien modifier.
 `agents controler` prouve aussi que **chaque exécuteur vivant tourne sur le
 venv installé** : le lanceur `ExecStart` est stable (#1969) et résout
 `venv-courant` au démarrage, si bien qu'un processus déjà lancé garde l'ancien

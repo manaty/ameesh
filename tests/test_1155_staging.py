@@ -1580,7 +1580,7 @@ class StagingTest(unittest.TestCase):
             'retour-recent=ameesh-agents-1=05:31\n'
             'ko=ameesh-agents-1:verifier\n')
         env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
-                   STAGING_PREFLIGHT_REESSAI_S='1',
+                   STAGING_PREFLIGHT_REESSAI_S='3',
                    STAGING_PREFLIGHT_PAUSE_S='1')
         p = self.run_staging(env=env)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
@@ -1603,8 +1603,8 @@ class StagingTest(unittest.TestCase):
             'retour-recent=ameesh-agents-1=05:31\n'
             'ko-toujours=ameesh-agents-1:verifier\n')
         env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
-                   STAGING_PREFLIGHT_REESSAI_S='1',
-                   STAGING_PREFLIGHT_PAUSE_S='1')
+                   STAGING_PREFLIGHT_REESSAI_S='3',
+                   STAGING_PREFLIGHT_PAUSE_S='3')
         p = self.run_staging(env=env)
         self.assertEqual(p.returncode, 1)
         actions = self.actions()
@@ -1618,6 +1618,51 @@ class StagingTest(unittest.TestCase):
         self.assertIn('exécuteurs pas encore rouverts', trace['detail'])
         self.assertNotIn('journalctl', trace['detail'])
         self.assertLessEqual(len(trace['detail']), 300)
+
+    def test_slow_verifier_consumes_the_retry_deadline(self):
+        """#10116 : la reprise est bornée par une échéance, pas par un nombre
+        d'essais ; un `verifier` lent consomme le délai et ne multiplie pas la
+        durée (l'ancien comptage en aurait lancé quatre)."""
+        (self.state / 'scenario').write_text(
+            'retour-recent=ameesh-agents-1=05:31\n'
+            'ko-toujours=ameesh-agents-1:verifier\n'
+            'lent=ameesh-agents-1:verifier\n')
+        env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
+                   STAGING_PREFLIGHT_REESSAI_S='4',
+                   STAGING_PREFLIGHT_PAUSE_S='1',
+                   DUREE_LENT='2')
+        p = self.run_staging(env=env)
+        self.assertEqual(p.returncode, 1)
+        actions = self.actions()
+        self.assertEqual(actions.count(('ameesh-agents-1', 'verifier')), 2)
+        self.assertEqual(actions.count(('ameesh-agents-1', 'retour-recent')), 1)
+        trace = next(t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1' and t['etape'] == 'verifier')
+        self.assertEqual(trace['verdict'], 'ko')
+        self.assertIn('hôte revenu à 05:31', trace['detail'])
+        self.assertIn('exécuteurs pas encore rouverts', trace['detail'])
+
+    def test_sans_retour_preflight_is_not_retried(self):
+        """#10116 : en fenêtre non additive, `verifier` prouve l'arrêt des
+        exécuteurs ; attendre leur reprise n'a pas de sens et la trace ne doit
+        pas dire le contraire."""
+        rollback = 'src/ameesh/migrations/rollback/0518_generic_delivery_state.sql'
+        (self.state / 'scenario').write_text(
+            'retour-recent=ameesh-agents-1=05:31\n'
+            'ko-toujours=ameesh-agents-1:verifier\n')
+        env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
+                   STAGING_PREFLIGHT_REESSAI_S='3',
+                   STAGING_PREFLIGHT_PAUSE_S='1')
+        p = self.run_staging('--sans-retour=' + rollback, env=env)
+        self.assertEqual(p.returncode, 1)
+        actions = self.actions()
+        self.assertEqual(actions.count(('ameesh-agents-1', 'verifier')), 1)
+        self.assertEqual(actions.count(('ameesh-agents-1', 'retour-recent')), 0)
+        trace = next(t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1' and t['etape'] == 'verifier')
+        self.assertEqual(trace['verdict'], 'ko')
+        self.assertIn('bail absent', trace['detail'])
+        self.assertNotIn('hôte revenu', trace['detail'])
 
     def test_secondary_base_non_additive_defers_the_poste_before_backup(self):
         """#5692 : une base secondaire bloquee ne fait pas echouer le staging
