@@ -2518,8 +2518,13 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # #10088 : la fusion est constatée mais la clôture retenue pour
             # critère non vérifié : le geste dû est la mesure de l'assigné,
             # hors qa_merge et hors panier (le composeur voit déjà la tête
-            # dans la cible et ne la reprend pas).
-            withheld = _criterion_withheld(freeze, lot_events)
+            # dans la cible et ne la reprend pas). Les jalons et le journal se
+            # relisent pour CE lot : `freeze`/`lot_events` de la boucle
+            # précédente sont ceux du dernier lot lu, pas de celui-ci.
+            row_lot = int(row["lot"])
+            row_freeze = _latest_freeze(milestones_by_lot.get(row_lot, []))
+            withheld = _criterion_withheld(
+                row_freeze, events_by_lot.get(row_lot, []))
             if withheld is not None:
                 assignee = row.get("assignee") or "l'assigné"
                 add_wait("criterion", row, withheld, assignee,

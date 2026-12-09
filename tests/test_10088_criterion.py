@@ -187,3 +187,52 @@ class CriterionDebitTest(unittest.TestCase):
         self.assertNotIn(("criterion", 91), waits)
         self.assertIn(("qa_merge", 91), waits)
 
+    def test_deux_lots_seul_le_retenu_est_criterion(self):
+        """Le lot retenu n'est pas le dernier lu : les jalons et le journal se
+        relisent par lot, pas dans les restes de la boucle précédente."""
+        events = [
+            {"work_item_id": 91, "id": 1, "state": "qa", "at_ts": T - 5 * H,
+             "actor": "ameesh",
+             "note": 'review-designation:91:10: {"reviewers": [{"name": "rev"}]}'},
+            {"work_item_id": 91, "id": 2, "state": "validated",
+             "at_ts": T - 4 * H, "actor": "ameesh",
+             "note": "qa → validated — review quorum (#4423)"},
+            {"work_item_id": 91, "id": 3, "state": "validated",
+             "at_ts": T - 3 * H, "actor": "packet:main",
+             "note": "contenu fusionné, fermeture retenue : critère d'acceptation "
+                     "non vérifié : deux runs — main (merged abcdef123456)"},
+            {"work_item_id": 92, "id": 4, "state": "qa", "at_ts": T - 5 * H,
+             "actor": "ameesh",
+             "note": 'review-designation:92:20: {"reviewers": [{"name": "rev"}]}'},
+            {"work_item_id": 92, "id": 5, "state": "validated",
+             "at_ts": T - 4 * H, "actor": "ameesh",
+             "note": "qa → validated — review quorum (#4423)"},
+        ]
+        report = debit.build(
+            items=[
+                {"id": 91, "title": "retenu", "app": "ameesh",
+                 "assignee": "dev-a", "state": "validated"},
+                # dernier de `by_id` : ses jalons ne doivent pas servir à 91
+                {"id": 92, "title": "ordinaire", "app": "ameesh",
+                 "assignee": "dev-b", "state": "validated"}],
+            milestones=[
+                {"work_item_id": 91, "id": 10, "kind": "frozen",
+                 "at_ts": T - 5 * H, "sha": SHA, "actor": "dev-a",
+                 "verdict": None, "note": ""},
+                {"work_item_id": 91, "id": 11, "kind": "verdict",
+                 "at_ts": T - 4 * H, "sha": SHA, "actor": "rev",
+                 "verdict": "ok", "note": ""},
+                {"work_item_id": 92, "id": 20, "kind": "frozen",
+                 "at_ts": T - 5 * H, "sha": "b" * 40, "actor": "dev-b",
+                 "verdict": None, "note": ""},
+                {"work_item_id": 92, "id": 21, "kind": "verdict",
+                 "at_ts": T - 4 * H, "sha": "b" * 40, "actor": "rev",
+                 "verdict": "ok", "note": ""}],
+            events=events, now=T)
+        waits = [(row["kind"], row["lot"]) for row in report["slow_waits"]]
+        self.assertIn(("criterion", 91), waits)
+        self.assertNotIn(("qa_merge", 91), waits)
+        self.assertIn(("qa_merge", 92), waits)
+        self.assertNotIn(("criterion", 92), waits)
+
+
