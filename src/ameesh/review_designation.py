@@ -993,7 +993,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     ordered = sorted(best.values(), key=order)
     available = [str(candidate.family or "").strip().lower() for candidate in ordered]
     target = review_deltas.minimal_seats(
-        deltas, available, required, already=seat_families)
+        deltas, available, required, already=seat_families,
+        policy_families=families)
     if target is None:
         # #3596/#2447 : la couverture complète est hors de portée, mais les
         # familles présentes sont pourvues tout de suite (au plus les sièges
@@ -1007,7 +1008,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     out["families"] = sorted(set(available) - seat_families)
     families_now = list(seat_families) + [
         str(candidate.family or "").strip().lower() for candidate in chosen]
-    if target is not None and review_deltas.covered(deltas, families_now, required):
+    if target is not None and review_deltas.covered(
+            deltas, families_now, required, policy_families=families):
         why = ("designated %d reviewer(s) covering %d author delta(s)"
                % (len(chosen), len(deltas)))
         if seats:
@@ -1033,7 +1035,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     # Le manque se lit avec **toutes** les familles candidates disponibles :
     # un delta peut n'avoir qu'un avis alors que d'autres familles restent
     # libres pour les autres deltas.
-    gaps = review_deltas.uncovered(deltas, families_now + available, required)
+    gaps = review_deltas.uncovered(deltas, families_now + available, required,
+                                   policy_families=families)
     # #8209 : une famille déjà assise (siège, avis gardé ou désignée à
     # l'instant) n'est plus « éligible » : un second avis de la même famille
     # ne compte pas. La sortie nommait sinon la famille qu'elle venait de

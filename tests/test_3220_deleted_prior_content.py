@@ -214,7 +214,12 @@ class SurvivingRemovalTest(_SurvivingRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
+        # correcteur (codex) ; la politique n'en laisse qu'une éligible
+        # (claude), donc son besoin est borné à un avis
+        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
+        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
@@ -258,7 +263,12 @@ class SamePathReintroducedRemovalTest(_SurvivingRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
+        # correcteur (codex) ; la politique n'en laisse qu'une éligible
+        # (claude), donc son besoin est borné à un avis
+        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
+        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
@@ -352,7 +362,12 @@ class MixedCopyTest(_MixedCopyFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
+        # correcteur (codex) ; la politique n'en laisse qu'une éligible
+        # (claude), donc son besoin est borné à un avis
+        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
+        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
@@ -479,7 +494,12 @@ class MovedRemovalTest(_SurvivingRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
+        # correcteur (codex) ; la politique n'en laisse qu'une éligible
+        # (claude), donc son besoin est borné à un avis
+        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
+        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
@@ -554,7 +574,12 @@ class RegroupedRemovalTest(_RegroupedRemovalFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
+        # correcteur (codex) ; la politique n'en laisse qu'une éligible
+        # (claude), donc son besoin est borné à un avis
+        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
+        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
@@ -834,7 +859,12 @@ class UnrelatedCommonLineTest(_UnrelatedCommonLineFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : ce delta mêle les familles de l'auteur (deepseek) et du
+        # correcteur (codex) ; la politique n'en laisse qu'une éligible
+        # (claude), donc son besoin est borné à un avis
+        # (review_deltas.needed_verdicts). La porte s'ouvre sur l'avis de
+        # dev1 ; l'avis du correcteur cx3 reste refusé (témoin #3220).
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
         self.assertIn("cx3", {row["name"] for row in out["authors"]})

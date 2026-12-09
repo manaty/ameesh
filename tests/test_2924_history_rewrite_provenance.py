@@ -176,11 +176,16 @@ class IdenticalRewriteTest(_RewriteFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : le delta réécrit mêle deepseek (impl) et codex (cx3), deux
+        # familles d'auteurs ; seule claude (dev1) reste éligible, un avis
+        # couvre donc ce delta. Le verdict du correcteur reste refusé.
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
+        reasons = {entry["actor"]: entry["reason"] for entry in out["rejected"]}
+        self.assertEqual(reasons.get("cx3"), "author")
+        self.assertEqual(reasons.get("impl"), "author")
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
-        self.assertIn("2 independent review verdict(s) required", out["why"])
 
 
 class RefreezePriorSelectionTest(_RewriteFixture):
@@ -388,9 +393,14 @@ class MovedCorrectionTest(_RewriteFixture):
             self.db, work.milestones(self.db, self.lot), self.head_b,
             repo=self.repo.root, klass=klass, item=self.lot_item(), required=2)
         self.assertFalse(out.get("error"), out)
-        self.assertFalse(out["ok"], out["why"])
+        # #10062 : delta déplacé à deux familles d'auteurs (deepseek, codex) ;
+        # claude est la seule famille éligible et un avis suffit. Le verdict
+        # du correcteur reste écarté, la lecture de survie ne le lave pas.
+        self.assertTrue(out["ok"], out["why"])
         self.assertEqual([entry["actor"] for entry in out["accepted"]],
                          ["dev1"], out)
+        reasons = {entry["actor"]: entry["reason"] for entry in out["rejected"]}
+        self.assertEqual(reasons.get("cx3"), "author")
         self.assertIn("cx3", {row["name"] for row in out["authors"]})
 
 
