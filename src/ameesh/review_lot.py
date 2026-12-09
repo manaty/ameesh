@@ -820,7 +820,11 @@ def body_of(item: dict, lot: int, *, klass: dict, merged_sha: str = "", pr=None,
         ])
     else:
         lines.append(
-            ("- Relecteur : **la famille en pause** — %s ; avis requis : **1** "
+            ("- Relecteur : **la famille nommée par l'exception owner** — %s ; avis "
+             "requis : **1** verdict indépendant sur la fusion."
+             % (fallback.get("family") or family or "inconnue")
+             if fallback and fallback.get("decision") else
+             "- Relecteur : **la famille en pause** — %s ; avis requis : **1** "
              "verdict indépendant sur la fusion." % (family or "inconnue")
              if fallback else
              "- Relecteur : une **autre famille de modèle** — %s (règle du pilote du 13/10)."
@@ -1612,17 +1616,25 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     # pas une tête B différente fusionnée, ni une résolution qui ajoute du
     # contenu. Les familles de l'auteur et des relecteurs sont celles du canon
     # compilé (#2664), jamais une liste locale.
-    try:
-        heads = _heads_on_merge(db, lot, merged_sha, repo=repo)
-        reviewed = _reviewed_on_head(
-            db, item, heads=heads, required=reviews, author=author,
-            families=families,
-            only_families=((str(fallback.get("family") or ""),)
-                           if fallback is not None else ()),
-            merged=(heads[0] if heads else ""), repo=repo)
-    except Exception:  # noqa: BLE001 - lecture impossible : la relecture reste due
-        reviewed = {"done": False, "accepted": [], "blocked": [],
-                    "validated": None}
+    not_done = {"done": False, "accepted": [], "blocked": [], "validated": None}
+    if fallback is not None and fallback.get("decision"):
+        # #10138 (B ameesh-dev3) : la porte a admis le lot sur un seul avis
+        # prouvé ; un verdict d'avant fusion de la famille `after` qu'elle a
+        # écarté (sans reçu exact, #2928) ne dispense jamais la mission que
+        # l'owner a signée. Elle s'ouvre toujours ; sa clôture
+        # (`guard_delivery`) lit la famille au reçu du verdict (#3578).
+        reviewed = not_done
+    else:
+        try:
+            heads = _heads_on_merge(db, lot, merged_sha, repo=repo)
+            reviewed = _reviewed_on_head(
+                db, item, heads=heads, required=reviews, author=author,
+                families=families,
+                only_families=((str(fallback.get("family") or ""),)
+                               if fallback is not None else ()),
+                merged=(heads[0] if heads else ""), repo=repo)
+        except Exception:  # noqa: BLE001 - lecture impossible : la relecture reste due
+            reviewed = not_done
     if reviewed["done"]:
         proof = reviewed.get("validated") or {}
         reviewed_by = ", ".join("%s (%s)" % (entry["actor"], entry["family"])

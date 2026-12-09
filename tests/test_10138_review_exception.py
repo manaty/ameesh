@@ -262,5 +262,40 @@ class AfterMergeTest(unittest.TestCase):
         self.assertIn("famille **codex**", body)
 
 
+class AfterMergeMissionTest(unittest.TestCase):
+    """B ameesh-dev3 (gel #52644) : un `ok` d'avant fusion de la famille
+    `after`, que la porte a écarté faute de reçu, ne dispense pas la mission."""
+
+    def setUp(self):
+        from . import test_6990_paused_family_fallback as t6990
+        self.case = t6990.AfterMergeTest("test_without_the_mark_no_review_is_opened")
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.case.ops.noted = [{"work_item_id": self.case.LOT, "note":
+                                review_exception.note(GateExceptionTest.EVIDENCE,
+                                                      t6990.HEAD)}]
+        proven = {"schema": review_exception.SCHEMA, "freeze": t6990.HEAD,
+                  "decision": 249585, "option": "a", "family": "codex",
+                  "required": 2, "admitted": 1}
+        patch = mock.patch.object(review_exception, "verified", return_value=proven)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.t = t6990
+
+    def test_a_pre_merge_ok_of_the_after_family_does_not_dispense(self):
+        self.case.verdict("r1", self.t.T - self.t.H)     # deepseek, avis admis
+        self.case.verdict("cx1", self.t.T)               # codex sans reçu exact
+        out = review_lot.open_after_merge(
+            types.SimpleNamespace(), lot=self.case.LOT,
+            klass={"class": "sensitive", "why": "policy of ameesh"},
+            merged_sha=self.t.HEAD)
+        self.assertTrue(out["created"], out)
+        self.assertFalse(out["already_reviewed"], out)
+        self.assertEqual(out["fallback"]["family"], "codex")
+        (item,) = self.case.ops.added
+        self.assertIn("famille nommée par l'exception owner** — codex", item["body"])
+        self.assertNotIn("la famille en pause", item["body"])
+
+
 if __name__ == "__main__":
     unittest.main()
