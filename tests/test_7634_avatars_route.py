@@ -170,11 +170,8 @@ class NotifyAvatarRouteTest(PgTestCase):
         [sent] = self.alerts("bureau")
         self.assertIn("undeliverable mail", sent["body"])
         self.assertEqual(sent["payload"]["human"], "human:smichea")
-        # #7634 : le canal direct ne porte qu'un signal court, sans le texte.
-        [(channel, signal)] = self.sender.sent
-        self.assertEqual(channel, "app")
-        self.assertIn("Ton avatar a besoin de toi", signal.title)
-        self.assertNotIn("undeliverable", signal.body)
+        # #10102 : rien ne sonne au dépôt ; l'avatar a le temps de lire.
+        self.assertEqual(self.sender.sent, [])
         entry = self.entry()
         self.assertEqual((entry["status"], entry["avatar"]), ("avatar", "bureau"))
         self.assertEqual(len(self.events("avatar.routed", alert)), before + 1)
@@ -190,10 +187,9 @@ class NotifyAvatarRouteTest(PgTestCase):
             self.now += 61.0
             self.notifier.run_pass(self.db, current=[alert])
         self.assertEqual(len(self.alerts("bureau")), 1)   # pas de doublon
-        # signal court au dépôt, puis texte entier au repli
-        self.assertEqual([name for name, _ in self.sender.sent], ["app", "app"])
-        self.assertNotIn("undeliverable", self.sender.sent[0][1].body)
-        self.assertIn("undeliverable", self.sender.sent[1][1].body)
+        # #10102 : repli avant le délai du signal : le texte entier seul
+        self.assertEqual([name for name, _ in self.sender.sent], ["app"])
+        self.assertIn("undeliverable", self.sender.sent[0][1].body)
         self.assertTrue(self.entry()["avatar_fallback"])
         self.assertEqual(len(self.events("avatar.fallback", alert)), before + 1)
 
@@ -206,7 +202,8 @@ class NotifyAvatarRouteTest(PgTestCase):
         with mock.patch.object(notify, "AVATAR_FALLBACK_S", 60.0):
             self.now += 3600.0
             self.notifier.run_pass(self.db, current=[alert])
-        self.assertEqual([name for name, _ in self.sender.sent], ["app"])  # le signal
+        # #10102 : lu à temps : ni signal ni repli
+        self.assertEqual(self.sender.sent, [])
         self.assertFalse(self.entry()["avatar_fallback"])
 
     def test_avatar_externe_joignable_mais_non_remis_replie(self):
@@ -223,6 +220,67 @@ class NotifyAvatarRouteTest(PgTestCase):
         self.assertTrue(self.entry()["avatar_fallback"])
         self.assertEqual(len(self.events("avatar.fallback", alert)), before + 1)
         self.assertIn("undeliverable", self.sender.sent[-1][1].body)
+
+    def signals(self) -> list:
+        return [m for _, m in self.sender.sent
+                if m.title == "Ton avatar a besoin de toi"]
+
+    def other_alert(self, agent: str) -> dict:
+        alert = self.alert()
+        alert.update(agent=agent, senders=[agent + "-x"])
+        return alert
+
+    def test_10102_non_lu_apres_le_delai_un_signal_sans_contenu(self):
+        alert = self.alert()
+        self.notifier.run_pass(self.db, current=[alert])
+        self.now += notify.AVATAR_SIGNAL_S - 1.0
+        self.notifier.run_pass(self.db, current=[alert])
+        self.assertEqual(self.signals(), [])
+        self.now += 2.0
+        self.notifier.run_pass(self.db, current=[alert])
+        [signal] = self.signals()
+        self.assertIn("mail_undeliverable", signal.body)
+        self.assertNotIn("undeliverable mail", signal.body)
+        self.assertNotIn("claude3", signal.body)
+        self.assertEqual(self.entry()["status"], "avatar")
+        # passe suivante, puis redémarrage sur l'état persisté : pas de doublon
+        self.now += 10.0
+        self.notifier.run_pass(self.db, current=[alert])
+        restarted = notify.Notifier(
+            self.cfg, self.ncfg, self.notifier.state, sender=self.sender,
+            log=lambda text: None, clock=lambda: self.now)
+        restarted.run_pass(self.db, current=[alert])
+        self.assertEqual(len(self.signals()), 1)
+
+    def test_10102_lu_avant_le_delai_aucun_signal(self):
+        alert = self.alert()
+        self.notifier.run_pass(self.db, current=[alert])
+        self.assertTrue(mail.mark_delivered(self.db, [self.entry()["avatar_mail_id"]]))
+        self.now += notify.AVATAR_SIGNAL_S + 1.0
+        self.notifier.run_pass(self.db, current=[alert])
+        self.assertEqual(self.signals(), [])
+
+    def test_10102_plusieurs_alertes_un_signal_par_fenetre(self):
+        alerts = [self.other_alert("claude%d" % i) for i in range(3)]
+        self.notifier.run_pass(self.db, current=alerts)
+        self.assertEqual(len(self.notifier.state["active"]), 3)
+        with mock.patch.object(notify, "AVATAR_FALLBACK_S", 10 * 3600.0):
+            self.now += notify.AVATAR_SIGNAL_S + 1.0
+            self.notifier.run_pass(self.db, current=alerts)
+            [signal] = self.signals()
+            self.assertIn("3 alertes", signal.body)
+            self.assertIn("mail_undeliverable ×3", signal.body)
+            # une alerte de plus dans la fenêtre : aucun second signal
+            later = alerts + [self.other_alert("claude9")]
+            self.notifier.run_pass(self.db, current=later)
+            self.now += notify.AVATAR_SIGNAL_S + 1.0
+            self.notifier.run_pass(self.db, current=later)
+            self.assertEqual(len(self.signals()), 1)
+            # fenêtre suivante : un second signal, pour la seule nouvelle
+            self.now += notify.AVATAR_SIGNAL_WINDOW_S
+            self.notifier.run_pass(self.db, current=later)
+            self.assertEqual(len(self.signals()), 2)
+            self.assertIn("Une alerte", self.signals()[1].body)
 
     def test_humain_sans_avatar_garde_la_route_directe(self):
         os.unlink(os.path.join(self.root, "agents", "bureau.md"))
