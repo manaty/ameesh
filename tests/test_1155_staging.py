@@ -81,10 +81,27 @@ if [ "$host" = pc-smichea ]; then
   esac
 fi
 printf 'call host=%s action=%s args=%s\n' "$host" "$action" "$*" >> "$state/calls.log"
+# #10116 : un hôte d'agents revenu depuis peu, prises rouvertes. Lecture seule
+# demandée par le staging après un `verifier` ko ; absente, le retour n'est pas
+# récent et le ko est immédiat.
+if [ "$action" = retour-recent ]; then
+  retour=$(sed -n "s/^retour-recent=$host=//p" "$state/scenario" 2>/dev/null | head -1)
+  [ -n "$retour" ] || exit 1
+  printf '%s\n' "$retour"
+  exit 0
+fi
 # #5450 : un geste long laisse le temps d'envoyer TERM au lanceur.
 if grep -qx "lent=$host:$action" "$state/scenario" 2>/dev/null; then
   printf 'slow host=%s action=%s\n' "$host" "$action" >> "$state/calls.log"
   sleep "${DUREE_LENT:-30}"
+fi
+# #10116 : échec qui ne se consomme pas, pour le ko persistant d'un préflight.
+if grep -qx "ko-toujours=$host:$action" "$state/scenario" 2>/dev/null; then
+  if [ "$action" = verifier ]; then
+    printf 'alpha : bail absent, étranger ou expiré, ou preuve illisible — journalctl --user -u ameesh-runner-agent@alpha.service -n 50 (utilisateur ameesh sur root@10.77.0.3)\n' >&2
+  fi
+  echo "echec injecte : $host $action" >&2
+  exit 1
 fi
 if grep -qx "ko=$host:$action" "$state/scenario" 2>/dev/null; then
   grep -vx "ko=$host:$action" "$state/scenario" > "$state/scenario.tmp" || true
@@ -1541,13 +1558,111 @@ class StagingTest(unittest.TestCase):
         self.assertEqual(self.actions(), [
             ('ameesh-agents-1', 'verifier'),
             ('ameesh-agents-2', 'verifier'),
+            # #10116 : lecture seule du retour récent, avant de conclure au ko.
+            ('ameesh-agents-2', 'retour-recent'),
         ])
+        trace = next(t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-2' and t['etape'] == 'verifier')
+        self.assertEqual(trace['verdict'], 'ko')
+        self.assertIn('echec injecte', trace['detail'])
         self.assertFalse([line for line in self.calls()
                           if line.startswith('venv-python ')
                           and 'staging_watch' not in line
                           # #9984 : la lecture d'arrêt soldé précède le
                           # preflight, sans mutation ni notification.
                           and 'staging-off' not in line])
+
+    def test_preflight_recent_return_is_retried_then_passes(self):
+        """#10116 : un hôte d'agents revenu depuis peu, dont les prises sont
+        rouvertes mais dont les exécuteurs ne sont pas encore relancés, est
+        réessayé ; un premier ko ne fait pas échouer la séquence."""
+        (self.state / 'scenario').write_text(
+            'retour-recent=ameesh-agents-1=05:31\n'
+            'ko=ameesh-agents-1:verifier\n')
+        env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
+                   STAGING_PREFLIGHT_REESSAI_S='3',
+                   STAGING_PREFLIGHT_PAUSE_S='1')
+        p = self.run_staging(env=env)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn('hôte revenu à 05:31, exécuteurs pas encore rouverts', p.stdout)
+        actions = self.actions()
+        self.assertEqual(actions.count(('ameesh-agents-1', 'verifier')), 2)
+        self.assertEqual(actions.count(('ameesh-agents-1', 'retour-recent')), 1)
+        traces = self.traces()
+        self.assertFalse([t for t in traces
+                          if t['hote'] == 'ameesh-agents-1'
+                          and t['etape'] == 'verifier' and t['verdict'] == 'ko'])
+        self.assertTrue(any(t['hote'] == 'ameesh-agents-1'
+                            and t['etape'] == 'verifier' and t['verdict'] == 'ok'
+                            for t in traces))
+
+    def test_persistent_preflight_ko_names_the_agent_cause_and_the_return(self):
+        """#10116 : un ko qui persiste après le délai borné porte la raison
+        echec_agent et le retour récent dans le journal, sous forme bornée."""
+        (self.state / 'scenario').write_text(
+            'retour-recent=ameesh-agents-1=05:31\n'
+            'ko-toujours=ameesh-agents-1:verifier\n')
+        env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
+                   STAGING_PREFLIGHT_REESSAI_S='3',
+                   STAGING_PREFLIGHT_PAUSE_S='3')
+        p = self.run_staging(env=env)
+        self.assertEqual(p.returncode, 1)
+        actions = self.actions()
+        self.assertEqual(actions.count(('ameesh-agents-1', 'verifier')), 2)
+        self.assertEqual(actions.count(('ameesh-agents-1', 'retour-recent')), 1)
+        trace = next(t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1' and t['etape'] == 'verifier')
+        self.assertEqual(trace['verdict'], 'ko')
+        self.assertIn('bail absent', trace['detail'])
+        self.assertIn('hôte revenu à 05:31', trace['detail'])
+        self.assertIn('exécuteurs pas encore rouverts', trace['detail'])
+        self.assertNotIn('journalctl', trace['detail'])
+        self.assertLessEqual(len(trace['detail']), 300)
+
+    def test_slow_verifier_consumes_the_retry_deadline(self):
+        """#10116 : la reprise est bornée par une échéance, pas par un nombre
+        d'essais ; un `verifier` lent consomme le délai et ne multiplie pas la
+        durée (l'ancien comptage en aurait lancé quatre)."""
+        (self.state / 'scenario').write_text(
+            'retour-recent=ameesh-agents-1=05:31\n'
+            'ko-toujours=ameesh-agents-1:verifier\n'
+            'lent=ameesh-agents-1:verifier\n')
+        env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
+                   STAGING_PREFLIGHT_REESSAI_S='4',
+                   STAGING_PREFLIGHT_PAUSE_S='1',
+                   DUREE_LENT='2')
+        p = self.run_staging(env=env)
+        self.assertEqual(p.returncode, 1)
+        actions = self.actions()
+        self.assertEqual(actions.count(('ameesh-agents-1', 'verifier')), 2)
+        self.assertEqual(actions.count(('ameesh-agents-1', 'retour-recent')), 1)
+        trace = next(t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1' and t['etape'] == 'verifier')
+        self.assertEqual(trace['verdict'], 'ko')
+        self.assertIn('hôte revenu à 05:31', trace['detail'])
+        self.assertIn('exécuteurs pas encore rouverts', trace['detail'])
+
+    def test_sans_retour_preflight_is_not_retried(self):
+        """#10116 : en fenêtre non additive, `verifier` prouve l'arrêt des
+        exécuteurs ; attendre leur reprise n'a pas de sens et la trace ne doit
+        pas dire le contraire."""
+        rollback = 'src/ameesh/migrations/rollback/0518_generic_delivery_state.sql'
+        (self.state / 'scenario').write_text(
+            'retour-recent=ameesh-agents-1=05:31\n'
+            'ko-toujours=ameesh-agents-1:verifier\n')
+        env = dict(self.env, STAGING_RETOUR_RECENT_S='600',
+                   STAGING_PREFLIGHT_REESSAI_S='3',
+                   STAGING_PREFLIGHT_PAUSE_S='1')
+        p = self.run_staging('--sans-retour=' + rollback, env=env)
+        self.assertEqual(p.returncode, 1)
+        actions = self.actions()
+        self.assertEqual(actions.count(('ameesh-agents-1', 'verifier')), 1)
+        self.assertEqual(actions.count(('ameesh-agents-1', 'retour-recent')), 0)
+        trace = next(t for t in self.traces()
+                     if t['hote'] == 'ameesh-agents-1' and t['etape'] == 'verifier')
+        self.assertEqual(trace['verdict'], 'ko')
+        self.assertIn('bail absent', trace['detail'])
+        self.assertNotIn('hôte revenu', trace['detail'])
 
     def test_secondary_base_non_additive_defers_the_poste_before_backup(self):
         """#5692 : une base secondaire bloquee ne fait pas echouer le staging
