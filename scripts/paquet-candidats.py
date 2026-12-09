@@ -174,7 +174,8 @@ def _origin_url(repo) -> str:
     return value
 
 
-def code_reference(code_repo, project_repo, target_head: str) -> tuple[str, str]:
+def code_reference(code_repo, project_repo, target_head: str,
+                   pinned_base: str = "") -> tuple[str, str]:
     """#3782 : la référence que le code exécuté doit être.
 
     Le dépôt du code (`src` importé) peut être celui du projet composé
@@ -183,12 +184,23 @@ def code_reference(code_repo, project_repo, target_head: str) -> tuple[str, str]
     au SHA du dépôt ameesh : la référence de l'outillage est `origin/main` du
     dépôt du code. Rend `(ref, source)` avec source `project-target`,
     `tooling-origin-main` ou `unknown`.
+
+    #10108 : quand l'appelant épingle la base (`--base`, ainsi le tic
+    paquet-horaire qui tourne depuis un worktree à cette base), l'inventaire
+    est calculé sur cette base et la référence du code est elle (source
+    `project-base`), pas la tête de la cible relue plus tard : une cible
+    avancée entre les deux lectures (commit d'atterrissage d'une release)
+    n'est pas un décalage du code, elle est vue au tic suivant.
     """
     target = str(target_head or "").strip()
+    base = str(pinned_base or "").strip()
     code_url = _origin_url(code_repo)
     project_url = _origin_url(project_repo)
-    if target and code_url and project_url and code_url == project_url:
-        return target, "project-target"
+    if code_url and project_url and code_url == project_url:
+        if base:
+            return base, "project-base"
+        if target:
+            return target, "project-target"
     main = plan_git._out(str(code_repo), "rev-parse", "--verify", "origin/main")
     if main:
         return main, "tooling-origin-main"
@@ -259,8 +271,9 @@ def code_refusal(provenance: dict, code_ref: str,
     relation = str(provenance.get("code_relation") or "unknown")
     if relation == "same":
         return ""
-    label = ("la tête de la cible" if ref_source == "project-target"
-             else "la référence de l'outillage (origin/main du code)")
+    label = {"project-target": "la tête de la cible",
+             "project-base": "la base épinglée (--base)"}.get(
+                 ref_source, "la référence de l'outillage (origin/main du code)")
     return ("le code exécuté n'est pas %s : %s (code %s, référence %s) ; "
             "relancer depuis un worktree à cette référence exacte, ou "
             "--allow-code-mismatch pour assumer le décalage"
@@ -573,8 +586,11 @@ def main(argv: list[str] | None = None) -> int:
         # le code exécuté doit être la référence attendue (tête de la cible
         # pour ce projet, origin/main de l'outillage pour un autre projet). Le
         # calcul est refusé sinon, même si la liste est par ailleurs complète.
+        pinned = (payload.get("base") or ""
+                  if payload.get("base_source") == "option" else "")
         ref, ref_source = code_reference(CODE_REPO, repo,
-                                         payload.get("target_head") or "")
+                                         payload.get("target_head") or "",
+                                         pinned)
         code = code_provenance(CODE_REPO, ref)
         payload.update(code)
         payload["code_ref"] = ref

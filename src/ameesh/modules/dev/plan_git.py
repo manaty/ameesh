@@ -1595,10 +1595,11 @@ def entry_guard(entered_before):
 def dry_run_retention(db, st, row: dict, *, sha: str, repo: str | None,
                       entered_before=None) -> dict | None:
     """La retenue qu'un relevé à blanc annonce : #2744 (blocked, hold), puis
-    #3022 (porte de production hors de la branche de prod) — la même que
-    `work.close_merged` appliquerait, sans verrou ni écriture. Le hold de
-    l'assigné levé par le contenu (#3219, `lift: True`) n'exempte pas de la
-    porte : sa retenue prime, sinon la levée est rendue."""
+    #3022 (porte de production hors de la branche de prod), puis #10088 (critère
+    d'acceptation déclaré et non vérifié) — la même que `work.close_merged`
+    appliquerait, sans verrou ni écriture. Le hold de l'assigné levé par le
+    contenu (#3219, `lift: True`) n'exempte pas de la porte : sa retenue prime,
+    sinon la levée est rendue."""
     retention = content_retention(st, row, entered_before=entered_before)
     if retention is None or retention.get("lift"):
         from ... import prod_gate
@@ -1606,6 +1607,10 @@ def dry_run_retention(db, st, row: dict, *, sha: str, repo: str | None,
                                cfg=getattr(db, "cfg", None))["retention"]
         if gate is not None:
             retention = gate
+    if retention is None or retention.get("lift"):
+        criterion = work_mod.criterion_retention(st, row)
+        if criterion is not None:
+            retention = criterion
     return retention
 
 
@@ -1716,6 +1721,12 @@ def _wake_retention(db, row: dict, retention: dict, *, entry: dict, target: str)
             "a new freeze or explicitly close --delivered after verifying the act")
     if retention.get("what") == "stale-freeze":
         lift = "record a new freeze for the remaining work or explicitly close --delivered"
+    elif retention.get("what") == "criterion":
+        # #10088 : la note de vérification, postérieure au dernier gel, libère
+        # le relevé suivant ; elle nomme la mesure, pas seulement le fait.
+        lift = ("verify the declared acceptance criterion and record a "
+                "`critère vérifié : <measure>` note after the freeze; the next "
+                "sweep then closes the lot")
     elif retention.get("what") == "production":
         # #3022 : c'est la présence sur la branche de prod qui ferme
         lift = ("it closes once the fix reaches the production branch (release or "

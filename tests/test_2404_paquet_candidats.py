@@ -1370,6 +1370,28 @@ class CodeReferenceTest(unittest.TestCase):
             self.repo, project, "a" * 40)
         self.assertEqual((ref, source), ("a" * 40, "project-target"))
 
+    def test_a_pinned_base_is_the_reference_for_the_same_origin(self):
+        # #10108 : la cible a avancé pendant le tic (atterrissage de release) ;
+        # le code est au worktree de la base épinglée, la référence aussi.
+        project = self.project("pinned", self.remote)
+        ref, source = candidates_script.code_reference(
+            self.repo, project, "a" * 40, "c" * 40)
+        self.assertEqual((ref, source), ("c" * 40, "project-base"))
+
+    def test_a_pinned_base_does_not_apply_to_another_project(self):
+        other_remote = os.path.join(self.tmp, "other2.git")
+        _git(self.tmp, "init", "-q", "--bare", "-b", "develop", other_remote)
+        other = self.project("other2", other_remote)
+        ref, source = candidates_script.code_reference(
+            self.repo, other, "b" * 40, "c" * 40)
+        self.assertEqual((ref, source), (self.ref, "tooling-origin-main"))
+
+    def test_the_refusal_names_the_pinned_base(self):
+        text = candidates_script.code_refusal(
+            {"code_relation": "behind", "code_sha": "d" * 40}, "c" * 40,
+            "project-base")
+        self.assertIn("la base épinglée (--base)", text)
+
     def test_another_project_uses_the_tooling_origin_main(self):
         other_remote = os.path.join(self.tmp, "other.git")
         _git(self.tmp, "init", "-q", "--bare", "-b", "develop", other_remote)
@@ -1596,6 +1618,32 @@ class ReadyOutTest(unittest.TestCase):
                  "--ready-out", str(self.path)])
         self.assertEqual(code, 2)
         self.assertFalse(self.path.exists())
+
+    def test_script_passes_the_pinned_base_as_the_code_reference(self):
+        # #10108 : `--base` épinglé (tic paquet-horaire) ; la cible relue a
+        # avancé pendant le tic. La référence est la base, pas la tête.
+        project = SimpleNamespace(name="ameesh", target="main")
+        conn = mock.Mock()
+        payload = self.payload()
+        payload.update(target_head="e" * 40, base="c" * 40, base_source="option")
+        reference = mock.Mock(return_value=("c" * 40, "project-base"))
+        with mock.patch.object(candidates_script.config, "load",
+                               return_value=object()), \
+                mock.patch.object(candidates_script, "resolve_project",
+                                  return_value=(project, True)), \
+                mock.patch.object(candidates_script.db, "connect", return_value=conn), \
+                mock.patch.object(candidates_script.merge_queue, "working_clone",
+                                  return_value=(self.tmp, None)), \
+                mock.patch.object(candidates_script.packet_candidates, "inventory",
+                                  return_value=payload), \
+                mock.patch.object(candidates_script, "code_reference", reference), \
+                mock.patch.object(candidates_script, "code_provenance",
+                                  return_value=self.provenance("same", "c" * 40)):
+            code = candidates_script.main(
+                ["--repo", self.tmp, "--project", "ameesh", "--target", "main",
+                 "--base", "c" * 40, "--ready-out", str(self.path)])
+        self.assertEqual(code, 0)
+        self.assertEqual(reference.call_args.args[2:], ("e" * 40, "c" * 40))
 
     def test_script_runs_an_assumed_mismatch_and_says_it(self):
         project = SimpleNamespace(name="ameesh", target="main")

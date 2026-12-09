@@ -75,7 +75,13 @@ laisse la ligne revenir. #8540 : un lot enrôlé dans un paquet de train
 (`packet_allocated`, phase `_TRAIN_CARRYING`) est porté de la même façon ;
 `in_packet` porte alors la génération de file et `in_train` nomme la cible du
 train. Un train en pause, en drainage, invalidé ou terminé rend la ligne au
-pilote.
+pilote. #10088 : un lot dont la fusion est constatée mais dont le critère
+d'acceptation déclaré n'est pas vérifié (note « contenu fusionné, fermeture
+retenue : critère d'acceptation non vérifié ») n'est pas non plus une attente
+`qa_merge` : le geste dû est la mesure de son assigné, pas un nouveau paquet.
+Le rapport le classe `criterion` (attente lente de l'assigné, hors panier) ;
+une note « critère vérifié : … » postérieure au gel rend la ligne au relevé
+suivant, qui ferme le lot.
 
 #3256 B : la section `capacity` (spec `docs/design/3256-debit-file.md` §3) —
 agents réveillables au repos, heures-agent au repos, lots démarrables, lot de
@@ -202,6 +208,12 @@ GESTURES = {
     "qa_merge_no_slot": "lot relu, en attente du paquet : rappeler au pilote de "
                         "le ranger dans le paquet suivant, dès la fusion du "
                         "paquet en cours (canon §11 bis)",
+    #: #10088 : la fusion est constatée mais la clôture est retenue ; le geste
+    #: dû est la mesure de l'assigné, pas un nouveau paquet (canon §5).
+    "criterion": "contenu fusionné, critère d'acceptation non vérifié : "
+                 "l'assigné {who} mesure et consigne "
+                 "(`ameesh work note {lot} \"critère vérifié : <mesure>\"`) ; "
+                 "le relevé suivant ferme le lot",
     "qa_designation": "désignation en attente : {cause} — traiter la cause puis "
                       "relancer la désignation (`ameesh work reviewers {lot} "
                       "--apply`)",
@@ -705,6 +717,42 @@ def _open_packet_member(row: Mapping[str, Any],
         if packet_head.same_commit(member.get("frozen_sha"), sha):
             return dict(member)
     return None
+
+
+#: #10088 : la note que le relevé écrit quand la fusion est constatée mais que
+#: le critère d'acceptation déclaré n'est pas vérifié
+#: (`plan_git._retention_text`).
+_CRITERION_WITHHELD = re.compile(
+    r"contenu fusionné, fermeture retenue\s*:\s*critère d[’']acceptation "
+    r"non vérifié", re.IGNORECASE)
+
+
+def _criterion_withheld(freeze: Mapping[str, Any] | None,
+                        events: Iterable[Mapping[str, Any]]) -> float | None:
+    """#10088 : l'instant de la retenue « critère » encore ouverte, ou None.
+
+    La note de fermeture retenue n'est écrite que pour un lot qui déclare un
+    critère (`work.acceptance_criterion`) ; le débit n'a donc pas à relire le
+    corps. Elle ne compte qu'après le dernier gel ; une note « critère
+    vérifié : … » postérieure au gel l'a déjà levée. La retenue n'existe
+    qu'après la fusion : avant elle, le lot reste une attente de paquet
+    ordinaire."""
+    if freeze is None:
+        return None
+    from . import work
+
+    since = float(freeze.get("at_ts") or 0.0)
+    withheld_at = None
+    for event in events or ():
+        at = float(event.get("at_ts") or 0.0)
+        if at < since:
+            continue
+        note = str(event.get("note") or "")
+        if work.CRITERION_VERIFIED_RE.search(note):
+            return None
+        if _CRITERION_WITHHELD.search(note):
+            withheld_at = at if withheld_at is None else max(withheld_at, at)
+    return withheld_at
 
 
 def _reopened(events: list[dict], terminal_ts: float | None) -> bool:
@@ -2466,6 +2514,26 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # pilote n'a pas à le ranger dans un prochain paquet (témoin
             # #8528, unique membre du train nexlink en CI à 09:15Z). Un train
             # en pause, invalidé, en drainage ou terminé ne le porte plus.
+
+            # #10088 : la fusion est constatée mais la clôture retenue pour
+            # critère non vérifié : le geste dû est la mesure de l'assigné,
+            # hors qa_merge et hors panier (le composeur voit déjà la tête
+            # dans la cible et ne la reprend pas). Les jalons et le journal se
+            # relisent pour CE lot : `freeze`/`lot_events` de la boucle
+            # précédente sont ceux du dernier lot lu, pas de celui-ci.
+            row_lot = int(row["lot"])
+            row_freeze = _latest_freeze(milestones_by_lot.get(row_lot, []))
+            withheld = _criterion_withheld(
+                row_freeze, events_by_lot.get(row_lot, []))
+            if withheld is not None:
+                assignee = row.get("assignee") or "l'assigné"
+                add_wait("criterion", row, withheld, assignee,
+                         GESTURES["criterion"].format(who=assignee,
+                                                      lot=row["lot"]),
+                         level=2,
+                         human=(_human_wait(state)
+                                or str(assignee).startswith("human:")))
+                continue
             member = _open_packet_member(row, packets_by_lot)
             if member is None:
                 member = _open_packet_member(row, train_packets_by_lot)
