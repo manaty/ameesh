@@ -171,17 +171,88 @@ class GateExceptionTest(unittest.TestCase):
         self.assertIn("could not be recorded", out["why"])
 
 
+class GateFamilyTest(GateExceptionTest):
+    """B2 et P2 de rel-01 sur le gel da539fdc."""
+
+    def test_after_equal_to_the_remaining_review_family_is_refused(self):
+        # r2 est deepseek : une exception qui nomme deepseek pour l'après
+        # fusion ferait valoir l'avis d'avant fusion deux fois.
+        with mock.patch.object(self, "EVIDENCE", dict(self.EVIDENCE, family="deepseek")):
+            out, noted = self.gate(record=True)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["required"], 2)
+        self.assertIn("also the family of the remaining review", out["exception_refused"])
+        noted.assert_not_called()
+
+    def test_a_normal_class_keeps_the_remaining_review_independent(self):
+        # P2 : l'abaissement à un avis ne rend pas la classe permissive ; un
+        # avis de la famille de l'auteur ne suffit pas, drapeau canon absent.
+        klass = dict(self.KLASS, **{"class": "normal"})
+        with mock.patch.object(review_exception, "of_lot", return_value=self.EVIDENCE), \
+                mock.patch.object(merge_queue, "_exact_verdict_receipt", return_value={}), \
+                mock.patch.object(work, "note"):
+            out = merge_queue.review_gate(
+                types.SimpleNamespace(), self.marks(actor="c2"), HEAD, klass=klass,
+                item={"id": 7, "app": "nexlink", "assignee": "author", "state": "qa"},
+                families=FAMILIES,
+                family_of=lambda name: {"author": "claude", "c2": "claude"}.get(name, ""),
+                record=False, packet=True, now=T)
+        self.assertEqual(out.get("required"), 1, out)
+        self.assertFalse(out["ok"], out["why"])
+
+
 class AfterMergeTest(unittest.TestCase):
 
-    def test_the_mark_opens_the_named_family_review(self):
-        text = review_exception.note(GateExceptionTest.EVIDENCE, HEAD.upper())
-        ops = types.SimpleNamespace(
+    def ops_with(self, text):
+        return types.SimpleNamespace(
             events_noted=lambda prefix, since, ids: (
                 [{"note": text}] if prefix == review_exception.PREFIX else []))
-        claims = review_lot._fallback_claims(ops, 7)
+
+    def test_a_verified_mark_opens_the_named_family_review(self):
+        text = review_exception.note(GateExceptionTest.EVIDENCE, HEAD.upper())
+        proven = {"schema": review_exception.SCHEMA, "freeze": HEAD, "decision": 249585,
+                  "option": "a", "family": "codex", "required": 2, "admitted": 1}
+        with mock.patch.object(review_exception, "verified", return_value=proven) as check:
+            claims = review_lot._fallback_claims(self.ops_with(text), 7, object())
         self.assertEqual(len(claims), 1)
         self.assertEqual((claims[0]["freeze"], claims[0]["family"], claims[0]["decision"]),
                          (HEAD, "codex", 249585))
+        self.assertEqual(check.call_args.args[2]["decision"], 249585)
+
+    def test_a_forged_mark_counts_for_nothing(self):
+        # B1 : une note écrite par un agent, sans décision signée qui la couvre.
+        forged = review_exception.note(dict(GateExceptionTest.EVIDENCE, family="deepseek"),
+                                       HEAD)
+        with mock.patch.object(review_exception, "verified", return_value=None):
+            self.assertEqual(review_lot._fallback_claims(self.ops_with(forged), 7, object()),
+                             [])
+        # sans base, aucune marque d'exception n'est même relue
+        self.assertEqual(review_lot._fallback_claims(self.ops_with(forged), 7), [])
+
+    def test_verified_rebuilds_the_family_from_the_signed_decision(self):
+        view = {"id": 249585, "lot": 7, "state": "answered", "needs_signature": True,
+                "question": question(after="codex"), "options": OPTIONS,
+                "answer": {"option": "a"}}
+        fake = types.SimpleNamespace(decisions=types.SimpleNamespace(
+            for_work_item=lambda lot: [{"id": 249585}]))
+        mark = {"schema": review_exception.SCHEMA, "freeze": HEAD, "decision": 249585,
+                "family": "deepseek"}
+        with mock.patch.object(review_exception.storage, "of", return_value=fake), \
+                mock.patch.object(decisions, "view_of", return_value=view), \
+                mock.patch.object(decisions, "verify_proof", return_value=(True, "")), \
+                mock.patch.object(decisions, "require_current"):
+            proven = review_exception.verified(object(), 7, mark, now=T + 40 * H)
+            self.assertEqual(proven["family"], "codex")   # jamais celle de la note
+            self.assertIsNone(review_exception.verified(
+                object(), 7, dict(mark, freeze=OTHER), now=T))
+            self.assertIsNone(review_exception.verified(
+                object(), 7, dict(mark, decision=1), now=T))
+            self.assertIsNone(review_exception.verified(object(), 8, mark, now=T))
+        with mock.patch.object(review_exception.storage, "of", return_value=fake), \
+                mock.patch.object(decisions, "view_of", return_value=view), \
+                mock.patch.object(decisions, "verify_proof", return_value=(False, "x")), \
+                mock.patch.object(decisions, "require_current"):
+            self.assertIsNone(review_exception.verified(object(), 7, mark, now=T))
 
     def test_the_body_names_the_owner_exception(self):
         body = review_lot.body_of(

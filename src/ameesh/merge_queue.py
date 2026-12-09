@@ -1365,6 +1365,22 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         if granted is not None and granted["family"] in excluded_families:
             granted = None
         if granted is not None:
+            # B2 rel-01 (#10138) : la famille due après fusion ne peut pas être
+            # celle de l'avis restant, sinon l'avis d'avant fusion vaudrait
+            # aussi relecture d'après fusion (admission à une seule famille).
+            try:
+                remaining = _verdict_family(latest_ok[0]).strip().lower()
+            except RegistryReadError:
+                remaining = ""
+            if not remaining or remaining == granted["family"]:
+                out["exception_refused"] = (
+                    "the owner's review exception (decision #%d) names family %s "
+                    "for the review after merge, which is %s the family of the "
+                    "remaining review: refused, both reviews kept"
+                    % (granted["decision"], granted["family"],
+                       "not provably different from" if not remaining else "also"))
+                granted = None
+        if granted is not None:
             if packet is False or (packet is None and record):
                 fallback_refused = (
                     "the owner's review exception (decision #%d) is reserved to a "
@@ -1693,7 +1709,11 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     # avis sur une classe normale ; `distinct_families` décide de la double
     # famille au compte 2 (la porte garde le comportement historique sans
     # drapeau lu).
-    strict = (required >= 2 or cls in (lot_class.LIGHT, lot_class.SENSITIVE)
+    # P2 rel-01 (#10138) : un repli ou une exception abaisse `required` à 1 ;
+    # l'avis restant doit rester indépendant de tous les auteurs, comme à deux
+    # avis : la rigueur se lit sur le compte d'avant l'abaissement.
+    strict = (required >= 2 or int(out.get("fallback_required") or 0) >= 2
+              or cls in (lot_class.LIGHT, lot_class.SENSITIVE)
               or exclude_author_family)
     if strict and not recognized:
         # Aucun auteur connu (assigné absent, ni `authors`) : l'indépendance

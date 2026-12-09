@@ -1241,7 +1241,7 @@ def _validated_on_merge(db, item: dict, *, merged: str,
     return None
 
 
-def _fallback_claims(ops, lot: int) -> list:
+def _fallback_claims(ops, lot: int, db=None) -> list:
     """#7012 : les marques de repli lisibles du journal du lot, sans conclure.
 
     Une marque dit que la porte a admis le lot par repli d'une famille en
@@ -1251,12 +1251,35 @@ def _fallback_claims(ops, lot: int) -> list:
     non légère ordinaire, terminale) d'un « repli réclamé mais non prouvé »
     (une mission due, à réessayer quand le clone la prouve). Un journal
     illisible ne rend aucune marque : rien n'est supposé."""
-    from . import review_exception, review_family_paused
+    from . import review_family_paused
     # #10138 : l'exception signée par l'owner ouvre la même relecture de la
-    # famille nommée (`after`) sur la fusion ; sa marque porte `decision`.
+    # famille nommée (`after`) sur la fusion ; seules ses marques revérifiées
+    # contre la décision signée comptent (`_exception_claims`).
     return (review_family_paused.recorded(
         _noted(ops, lot, review_family_paused.FALLBACK_PREFIX))
-        + review_exception.recorded(_noted(ops, lot, review_exception.PREFIX)))
+        + _exception_claims(db, ops, lot))
+
+
+def _exception_claims(db, ops, lot: int) -> list:
+    """B1 rel-01 (#10138) : les marques d'exception **revérifiées**.
+
+    La note du journal est libre (`work note --actor`) : une marque forgée
+    nommant la famille de l'avis d'avant fusion supprimerait la relecture due.
+    Chaque marque est relue contre la décision signée qu'elle nomme
+    (`review_exception.verified`) et remplacée par la version reconstruite
+    depuis cette décision ; sans base ou sans preuve, elle ne compte pas."""
+    from . import review_exception
+    if db is None:
+        return []
+    out = []
+    for payload in review_exception.recorded(_noted(ops, lot, review_exception.PREFIX)):
+        try:
+            proven = review_exception.verified(db, lot, payload, now=time.time())
+        except Exception:  # noqa: BLE001 - preuve illisible : la marque ne vaut rien
+            proven = None
+        if proven is not None:
+            out.append(proven)
+    return out
 
 
 def _fallback_claimed(db, ops, lot: int) -> bool:
@@ -1271,7 +1294,7 @@ def _fallback_claimed(db, ops, lot: int) -> bool:
     if not frozen:
         return False
     return any(plan_git.same_commit(str(payload.get("freeze") or ""), frozen)
-               for payload in _fallback_claims(ops, lot))
+               for payload in _fallback_claims(ops, lot, db))
 
 
 def _fallback_on_merge(db, ops, lot: int, item: dict, merged: str,
@@ -1284,7 +1307,7 @@ def _fallback_on_merge(db, ops, lot: int, item: dict, merged: str,
     un journal illisible, n'ouvre pas de relecture : le repli ne se suppose
     jamais. #7012 : un repli marqué mais non prouvé n'est pas perdu — le
     rattrapage le réessaie (`open_after_merge` rend `fallback_unproven`)."""
-    notes = _fallback_claims(ops, lot)
+    notes = _fallback_claims(ops, lot, db)
     if not notes:
         return None
     heads = _heads_on_merge(db, lot, merged, repo=repo)
@@ -1293,6 +1316,20 @@ def _fallback_on_merge(db, ops, lot: int, item: dict, merged: str,
         if not freeze:
             continue
         if any(plan_git.same_commit(freeze, head) for head in heads):
+            return payload
+    return None
+
+
+def _exception_on_merge(db, ops, lot: int, item: dict, merged: str,
+                        repo: Optional[str] = None) -> Optional[dict]:
+    """#10138 : la marque d'exception revérifiée qui couvre cette fusion."""
+    notes = _exception_claims(db, ops, lot)
+    if not notes:
+        return None
+    heads = _heads_on_merge(db, lot, merged, repo=repo)
+    for payload in notes:
+        freeze = str(payload.get("freeze") or "").strip()
+        if freeze and any(plan_git.same_commit(freeze, head) for head in heads):
             return payload
     return None
 
@@ -1485,6 +1522,18 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
     # prouve que le lot relève de ce repli ; une classe non légère n'ouvre
     # rien sans elle.
     fallback = None
+    if merged_class == lot_class.LIGHT and not critical:
+        # B2 rel-01 (#10138) : un lot admis par exception owner puis reclassé
+        # léger à la fusion garde la relecture de la famille nommée ; sans
+        # marque prouvée, le chemin léger ordinaire reste inchangé.
+        if item is None:
+            item = work.get(db, lot)
+        if item is not None:
+            fallback = _exception_on_merge(db, ops, lot, item, merged_sha, repo)
+            if fallback is not None:
+                out["fallback"] = {"family": str(fallback.get("family") or ""),
+                                   "resume_ts": None, "accounts": [],
+                                   "decision": int(fallback["decision"])}
     if merged_class != lot_class.LIGHT:
         if item is None:
             item = work.get(db, lot)

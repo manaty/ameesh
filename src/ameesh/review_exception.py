@@ -89,6 +89,41 @@ def validate_request(question, options, lot, *, now: float) -> dict | None:
     return rule
 
 
+def _evidence(db, lot: int, view: dict, frozen: str, *, now: float,
+              check_until: bool) -> dict | None:
+    """La preuve d'une décision `view` pour la tête `frozen`, ou `None`.
+
+    Décision du lot, répondue, signée (preuve revérifiée), non remplacée,
+    option accordée, tête exacte ; `check_until` ajoute l'échéance (à la
+    porte). Après fusion, l'échéance ne retire pas la relecture due."""
+    from . import decisions
+    try:
+        rule = parse(view.get("question"), view.get("options") or ())
+    except ExceptionError:
+        return None
+    if rule is None or rule["lot"] != int(lot):
+        return None
+    if str(view.get("lot") or "") != str(int(lot)):
+        return None
+    if view.get("state") != "answered" or not view.get("needs_signature"):
+        return None
+    if rule["sha"] != frozen or (check_until and rule["until"] <= now):
+        return None
+    option = (view.get("answer") or {}).get("option")
+    if option not in rule["grant"]:
+        return None
+    try:
+        decisions.require_current(db, view)
+    except decisions.DecisionError:
+        return None
+    valid, _why = decisions.verify_proof(db, view)
+    if not valid:
+        return None
+    return {"schema": SCHEMA, "decision": int(view["id"]), "option": option,
+            "family": rule["after"], "until": rule["until"], "required": 2,
+            "admitted": 1}
+
+
 def of_lot(db, lot: int, frozen: str, *, now: float) -> dict | None:
     """La preuve d'exception qui couvre la tête gelée `frozen`, ou `None`.
 
@@ -100,32 +135,41 @@ def of_lot(db, lot: int, frozen: str, *, now: float) -> dict | None:
     if len(frozen) != 40:
         return None
     for row in storage.of(db).decisions.for_work_item(str(int(lot))):
+        evidence = _evidence(db, lot, decisions.view_of(row, now), frozen,
+                             now=now, check_until=True)
+        if evidence is not None:
+            return evidence
+    return None
+
+
+def verified(db, lot: int, payload: dict, *, now: float) -> dict | None:
+    """B1 rel-01 : une marque du journal ne vaut que revérifiée.
+
+    La marque est une note libre : n'importe quel agent peut en écrire une. Elle
+    n'est qu'un index (décision, gel) ; la relecture après fusion relit la
+    décision signée qu'elle nomme et rend la marque reconstruite depuis cette
+    décision (famille `after` comprise), jamais depuis la note. Sans base, ou
+    si la décision ne couvre pas ce gel de ce lot, la marque ne vaut rien."""
+    from . import decisions
+    if db is None or not isinstance(payload, dict):
+        return None
+    frozen = str(payload.get("freeze") or "").strip().lower()
+    try:
+        decision = int(payload.get("decision"))
+    except (TypeError, ValueError):
+        return None
+    if len(frozen) != 40:
+        return None
+    for row in storage.of(db).decisions.for_work_item(str(int(lot))):
         view = decisions.view_of(row, now)
-        try:
-            rule = parse(view.get("question"), view.get("options") or ())
-        except ExceptionError:
+        if int(view.get("id") or 0) != decision:
             continue
-        if rule is None or rule["lot"] != int(lot):
-            continue
-        if str(view.get("lot") or "") != str(int(lot)):
-            continue
-        if view.get("state") != "answered" or not view.get("needs_signature"):
-            continue
-        if rule["sha"] != frozen or rule["until"] <= now:
-            continue
-        option = (view.get("answer") or {}).get("option")
-        if option not in rule["grant"]:
-            continue
-        try:
-            decisions.require_current(db, view)
-        except decisions.DecisionError:
-            continue
-        valid, _why = decisions.verify_proof(db, view)
-        if not valid:
-            continue
-        return {"schema": SCHEMA, "decision": int(view["id"]), "option": option,
-                "family": rule["after"], "until": rule["until"], "required": 2,
-                "admitted": 1}
+        evidence = _evidence(db, lot, view, frozen, now=now, check_until=False)
+        if evidence is None:
+            return None
+        return {"schema": SCHEMA, "freeze": frozen, "decision": decision,
+                "option": evidence["option"], "family": evidence["family"],
+                "required": 2, "admitted": 1}
     return None
 
 
