@@ -12,11 +12,13 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from ameesh import storage, work
+from ameesh import debit, storage, work
 
 from .support import PgTestCase
 
 SHA = "a" * 40
+T = 1_800_000_000.0
+H = 3600.0
 
 
 class DeclaredCriterionTest(unittest.TestCase):
@@ -131,3 +133,57 @@ class CriterionRetentionTest(PgTestCase):
         lot = self.lot("Un lot ordinaire, sans mesure.")
         done = work.close_merged(self.db, lot, sha=SHA, actor="test")
         self.assertEqual(done["result"], "merged")
+
+
+class CriterionDebitTest(unittest.TestCase):
+    """#10088 : la retenue « critère » est une attente de l'assigné, pas un
+    `qa_merge` — le porteur est clos et le contenu est déjà dans la cible."""
+
+    def report(self, *, verified: bool = False) -> dict:
+        events = [
+            {"work_item_id": 91, "id": 1, "state": "qa", "at_ts": T - 5 * H,
+             "actor": "ameesh",
+             "note": 'review-designation:91:10: {"reviewers": [{"name": "rev"}]}'},
+            {"work_item_id": 91, "id": 2, "state": "validated", "at_ts": T - 4 * H,
+             "actor": "ameesh", "note": "qa → validated — review quorum (#4423)"},
+            {"work_item_id": 91, "id": 3, "state": "validated", "at_ts": T - 3 * H,
+             "actor": "packet:main",
+             "note": "contenu fusionné, fermeture retenue : critère d'acceptation "
+                     "non vérifié : deux runs consécutifs sous 30 min — main "
+                     "(merged abcdef123456)"},
+        ]
+        if verified:
+            events.append({
+                "work_item_id": 91, "id": 4, "state": "validated",
+                "at_ts": T - 2 * H, "actor": "dev-a",
+                "note": "critère vérifié : 2 runs à 28 min"})
+        return debit.build(
+            items=[{"id": 91, "title": "critère", "app": "ameesh",
+                    "assignee": "dev-a", "state": "validated",
+                    "body": "Objectif. Critère : deux runs consécutifs sous 30 min."}],
+            milestones=[
+                {"work_item_id": 91, "id": 10, "kind": "frozen",
+                 "at_ts": T - 5 * H, "sha": SHA, "actor": "dev-a",
+                 "verdict": None, "note": ""},
+                {"work_item_id": 91, "id": 11, "kind": "verdict",
+                 "at_ts": T - 4 * H, "sha": SHA, "actor": "rev",
+                 "verdict": "ok", "note": ""}],
+            events=events, now=T)
+
+    def test_un_lot_a_critere_fusionne_n_attend_pas_le_paquet(self):
+        report = self.report()
+        waits = [(row["kind"], row["lot"]) for row in report["slow_waits"]]
+        self.assertNotIn(("qa_merge", 91), waits)
+        self.assertIn(("criterion", 91), waits)
+        row = next(row for row in report["slow_waits"]
+                   if (row["kind"], row["lot"]) == ("criterion", 91))
+        self.assertEqual(row["who"], "dev-a")
+        self.assertIn("critère vérifié", row["gesture"])
+        self.assertEqual(report["totals"]["slow_waits"], len(report["slow_waits"]))
+
+    def test_une_note_verifiee_leve_l_attente_du_critere(self):
+        report = self.report(verified=True)
+        waits = [(row["kind"], row["lot"]) for row in report["slow_waits"]]
+        self.assertNotIn(("criterion", 91), waits)
+        self.assertIn(("qa_merge", 91), waits)
+
