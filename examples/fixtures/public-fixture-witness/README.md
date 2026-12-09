@@ -37,7 +37,9 @@ and then, on that database only:
   unavailable refusals without exposing the DSN;
 - registers an agent with `Fixture.agent()` and puts it into two qualification
   states and back with `Fixture.agent_state()` (`lease_expired` then
-  `lease_free`, `canon_stale` then `canon_fresh`), and sees an unknown state
+  `lease_free`, `canon_stale` then `canon_fresh`), places a `kept`
+  reservation on the eve of a DST day and reads the next day without it
+  (`reservation_kept`, then `spend_clear`), and sees an unknown state
   refused with code `refused`. It writes no core table to get there.
 
 It prints one JSON report and exits 0 only if every check passed. The fixture

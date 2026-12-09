@@ -419,6 +419,10 @@ class FixtureDatabaseTest(unittest.TestCase):
         self.assertIn("canon_stale", states["canon_stale"]["reasons"])
         self.assertTrue(states["canon_fresh"]["fresh"])
         self.assertEqual(states["unknown"], {"error": "FixtureRefused", "code": "refused"})
+        # #10104: a kept reservation counts in its period only, DST day included.
+        self.assertEqual(states["reservation_kept"],
+                         {"period": "2026-10-24", "kept": 2,
+                          "next_day": {"period": "2026-10-25", "hours": 25, "kept": 1}})
 
 
 class DeliberateBreakTest(unittest.TestCase):

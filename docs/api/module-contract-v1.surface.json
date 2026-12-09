@@ -5004,7 +5004,8 @@
           "spend_clear",
           "reservation_open",
           "reservation_settled",
-          "cost"
+          "cost",
+          "reservation_kept"
         ],
         "PROCESS_LOT_SCHEMA": "ameesh-fixture-process-lot/1"
       },

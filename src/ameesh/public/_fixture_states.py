@@ -20,12 +20,21 @@ Every state touches only the named agent's rows (and the named billing
 account), and each one has its reverse: ``lease_free`` undoes the leases,
 ``canon_fresh`` the stale canon, ``placement_admitted`` the refusal,
 ``spend_clear`` the marker and the open reservations.
+
+A third fact has no production write path either: a ``kept`` reservation in a
+past accounting period (#10104, manaty/ameesh#7313).  The core only writes a
+reservation in the day of its admission, then marks it ``kept`` when the same
+agent reserves again; ``reservation_kept`` writes that row directly in the
+chosen period, on the fixture's database only.
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import math
+import re
 import time
+import zoneinfo
 from typing import Callable, Dict
 
 from .. import agent_observation, canon_sync, placement, registry, storage
@@ -45,6 +54,7 @@ AGENT_STATES = (
     "reservation_open",
     "reservation_settled",
     "cost",
+    "reservation_kept",
 )
 
 #: lease owner of ``lease_live`` and ``lease_expired`` (the consumer's runner)
@@ -55,6 +65,11 @@ FOREIGN_OWNER = "fixture-foreign"
 FIXTURE_ACCOUNT = "fixture-account"
 #: daily envelope given to a billing account that has none
 DEFAULT_LIMIT_USD = 100.0
+#: zone of an envelope created without one (the core's default)
+DEFAULT_TZ = "Europe/Paris"
+#: closer of a ``kept`` row, as the core's admission writes it
+KEPT_BY = "unsettled turn"
+_PERIOD = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 #: default fixture agent profile; the default host is the agent's own
 #: (``fixture-host-<name>``): the canon state is per host, so a canon state
 #: of one agent never reaches another agent unless they share a host
@@ -87,6 +102,7 @@ STATE_OPTIONS = {
     "reservation_open": ("account", "usd", "spend_key", "limit_usd"),
     "reservation_settled": ("account", "usd", "spend_key", "cost_usd", "limit_usd"),
     "cost": ("usd", "input_tokens", "output_tokens", "spend_key", "account"),
+    "reservation_kept": ("account", "usd", "period", "limit_usd", "spend_key", "tz", "at"),
 }
 
 
@@ -303,16 +319,7 @@ def _reservation_open(fixture, db, name, row, options):
     usd = float(options.get("usd", 1.0))
     spend_key = str(options.get("spend_key") or _spend_key(name))
     budgets = storage.of(db).budgets
-    limit = options.get("limit_usd")
-    if limit is not None:
-        limit = float(limit)
-        # The core stores a strictly positive daily envelope (account_budgets
-        # check) and its CLI refuses the rest: never turn a zero into the
-        # 100 USD default with `or`, refuse it before writing anything.
-        if not math.isfinite(limit) or limit <= 0:
-            raise StateNotReached(
-                "limit_usd must be strictly positive (the core's daily envelope "
-                "check), got %r" % (options["limit_usd"],))
+    limit = _limit(options)
     if limit is not None or not budgets.account_usage(account):
         # An envelope is part of the state: without one the account is
         # unbounded and the report would carry no figure.
@@ -324,6 +331,99 @@ def _reservation_open(fixture, db, name, row, options):
         raise StateNotReached("account %s refused a reservation of %.2f USD (envelope full)"
                               % (account, usd))
     return _budget(db, account, spend_key)
+
+
+def _limit(options):
+    limit = options.get("limit_usd")
+    if limit is None:
+        return None
+    try:
+        limit = float(limit)
+    except ValueError:
+        limit = math.nan
+    # The core stores a strictly positive daily envelope (account_budgets
+    # check) and its CLI refuses the rest: never turn a zero into the
+    # 100 USD default with `or`, refuse it before writing anything.
+    if not math.isfinite(limit) or limit <= 0:
+        raise StateNotReached(
+            "limit_usd must be strictly positive (the core's daily envelope "
+            "check), got %r" % (options["limit_usd"],))
+    return limit
+
+
+def _reservation_kept(fixture, db, name, row, options):
+    # Every option is checked before the first write.
+    account = str(options.get("account") or FIXTURE_ACCOUNT)
+    try:
+        usd = float(options.get("usd", 1.0))
+    except ValueError:
+        usd = math.nan
+    if not math.isfinite(usd) or usd < 0:
+        raise StateNotReached("usd must be a finite amount >= 0, got %r"
+                              % (options.get("usd"),))
+    period = options.get("period")
+    if period is None:
+        raise StateNotReached("reservation_kept needs period (YYYY-MM-DD)")
+    try:
+        if not _PERIOD.match(str(period)):
+            raise ValueError(period)
+        period = datetime.date.fromisoformat(str(period)).isoformat()
+    except ValueError:
+        raise StateNotReached("period must be a calendar day YYYY-MM-DD, got %r"
+                              % (options["period"],)) from None
+    limit = _limit(options)
+    tz = options.get("tz")
+    if tz is not None:
+        try:
+            zoneinfo.ZoneInfo(str(tz))
+        except (ValueError, zoneinfo.ZoneInfoNotFoundError):
+            raise StateNotReached("tz must be an IANA zone, got %r" % (tz,)) from None
+        tz = str(tz)
+    at = options.get("at")
+    if at is not None:
+        try:
+            parsed = datetime.datetime.fromisoformat(str(at))
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.tzinfo is None:
+            raise StateNotReached("at must be an ISO instant with its offset, got %r"
+                                  % (at,))
+        at = parsed.isoformat()
+    spend_key = str(options.get("spend_key") or _spend_key(name))
+    if db.query("SELECT 1 FROM account_reservations WHERE spend_key = %s", (spend_key,)):
+        raise StateNotReached("a reservation already carries spend key %s" % spend_key)
+
+    budgets = storage.of(db).budgets
+    envelope = budgets.account_usage(account)
+    if limit is not None or tz is not None or not envelope:
+        if limit is None:
+            limit = envelope[0]["usd"] if envelope else DEFAULT_LIMIT_USD
+        budgets.account_put(account, limit, actor=_STATE_ACTOR, tz=tz)
+    # One statement: the row is `kept` from its first instant, never an open
+    # reservation left behind.  It was opened at noon of its period in the
+    # envelope's zone and kept a minute later, as an unsettled turn leaves it.
+    rows = db.query(
+        "WITH z AS (SELECT tz FROM account_budgets WHERE billing_account = %s),"
+        " t AS (SELECT (%s::date + time '12:00') AT TIME ZONE z.tz AS opened FROM z)"
+        " INSERT INTO account_reservations (billing_account, agent, usd, period,"
+        " state, spend_key, created_at, closed_at, closed_by)"
+        " SELECT %s, %s, %s, %s::date, 'kept', %s, t.opened,"
+        " t.opened + interval '1 minute', %s FROM t RETURNING id",
+        (account, period, account, name, usd, period, spend_key, KEPT_BY))
+    if not rows:
+        raise StateNotReached("account %s has no envelope" % account)
+    if at is None:
+        # The last second of the period, in the envelope's zone.
+        at = db.query(
+            "SELECT (((%s::date + 1)::timestamp AT TIME ZONE tz) - interval '1 second')"
+            "::text AS at FROM account_budgets WHERE billing_account = %s",
+            (period, account))[0]["at"]
+    report = _budget(db, account, spend_key, at=at)
+    stored = (storage.of(db).budgets.account_get(spend_key) or {}).get("period")
+    _expect(stored == period, "reservation %s is in period %r, not %s"
+            % (spend_key, stored, period))
+    report["reservation"]["period"] = stored
+    return report
 
 
 def _reservation_settled(fixture, db, name, row, options):
@@ -400,13 +500,21 @@ def _spend_key(name):
     return "%s:fixture:%d" % (name, time.time_ns())
 
 
-def _budget(db, account, spend_key):
+def _budget(db, account, spend_key, *, at=None):
     reservation = storage.of(db).budgets.account_get(spend_key) or {}
-    usage = storage.of(db).budgets.account_usage(account)
+    usage = storage.of(db).budgets.account_usage(account, at=at)
     usage = usage[0] if usage else {}
-    return {"account": account, "spend_key": spend_key,
-            "reservation": {"state": reservation.get("state"), "usd": reservation.get("usd")},
-            "budget": {key: usage.get(key) for key in ("usd", "settled", "reserved", "kept")}}
+    keys = ("usd", "settled", "reserved", "kept")
+    if at is not None:
+        # The day read is not today's: say which one, and its bounds.
+        keys += ("tz", "period", "day_start_ts", "reset_ts")
+    report = {"account": account, "spend_key": spend_key,
+              "reservation": {"state": reservation.get("state"),
+                              "usd": reservation.get("usd")},
+              "budget": {key: usage.get(key) for key in keys}}
+    if at is not None:
+        report["budget"]["at"] = at
+    return report
 
 
 # -- what each state must show ---------------------------------------------
@@ -470,6 +578,14 @@ def _check_reservation(expected):
     return check
 
 
+def _check_kept(report, details):
+    reservation = report.get("reservation") or {}
+    _expect(reservation.get("state") == "kept",
+            "reservation of %s is %r, not kept" % (report["agent"], reservation.get("state")))
+    _expect(_PERIOD.match(reservation.get("period") or ""),
+            "reservation of %s has no period" % report["agent"])
+
+
 def _check_cost(report, details):
     _expect(report["cost"]["rows"] >= 1, "no cost row for %s" % report["agent"])
 
@@ -488,6 +604,7 @@ _HANDLERS: Dict[str, Callable] = {
     "reservation_open": _reservation_open,
     "reservation_settled": _reservation_settled,
     "cost": _cost,
+    "reservation_kept": _reservation_kept,
 }
 
 _CHECKS: Dict[str, Callable] = {
@@ -504,6 +621,7 @@ _CHECKS: Dict[str, Callable] = {
     "reservation_open": _check_reservation("open"),
     "reservation_settled": _check_reservation("settled"),
     "cost": _check_cost,
+    "reservation_kept": _check_kept,
 }
 
 assert set(_HANDLERS) == set(AGENT_STATES) == set(_CHECKS) == set(STATE_OPTIONS)
