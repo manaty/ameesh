@@ -597,7 +597,16 @@ déploie ; elle n’est jamais laissée en dessous du commit attesté. Toute aut
 VM d’agents (classe `baseline`, hôte `lost`, prises ouvertes, requête
 pendante, canon ou base illisible) reste requise, et une absence déclarée à
 la main pour une VM d’agents est refusée : seule la preuve de l’adaptateur
-ouvre ce report. Les migrations sont alors appliquées
+ouvre ce report. L’exécuteur de staging (#10097) réveille d’abord toute VM
+d’agents de la séquence **drainée automatiquement** au repos (hors pause
+owner) : même voie que `ameesh host undrain` (intention de retour, `busy`,
+prises rouvertes après un relevé frais), attente bornée (`wake_timeout_s`,
+1200 s par défaut), puis la séquence l’installe et la vérifie. Une VM non
+revenue dans le délai est un refus nommé (« hôte drainé non revenu »), avant
+toute opération ; la requête vivante la garde hors du drain automatique
+(#10031) jusqu’à la fin de la séquence. Un drain manuel, une pause owner ou un
+hôte `lost` ne sont pas réveillés : le report ci-dessus s’applique comme
+avant. Les migrations sont alors appliquées
 depuis une VM d’agents (`HOTE_MIGRATIONS`, par défaut `ameesh-agents-2`) :
 instantané `git archive` de `src`, `ameesh migrate --dry-run --additive-only`
 puis `--additive-only`, comme le chemin bureau-goal ; un échec arrête avant

@@ -566,6 +566,20 @@ def staging_off_hosts(db, canons, topology) -> dict:
     return out
 
 
+def waking_hosts(db, topology) -> list:
+    """#10097: the agent VMs the take will wake (`staging_wake.targets`).
+
+    A read failure wakes nothing: the caller then checks them as before."""
+    from . import staging_wake
+    agents = getattr(topology, "agents", ())
+    if not agents:
+        return []
+    try:
+        return staging_wake.targets(db, agents)
+    except Exception:  # noqa: BLE001 - doubt keeps the host checked
+        return []
+
+
 def sequence_problem(cfg, env, options=None) -> str | None:
     """#6761: the sequence resolves the executor's base, or a named refusal.
 
@@ -612,6 +626,10 @@ def sequence_problem(cfg, env, options=None) -> str | None:
                 canons = ()
                 topology = canon_mod.StagingTopology()
             off = staging_off_hosts(connection, canons, topology) if topology else {}
+            # #10097: a VM drained at rest is woken after the take, before
+            # the sequence: unreachable now is not a refusal of the take.
+            for host in waking_hosts(connection, topology):
+                off.setdefault(host, "drained at rest, woken before the sequence")
             return quiescence_access_problem(env, options, topology, off)
         finally:
             connection.close()
@@ -1601,6 +1619,30 @@ def _drop_retained(repo: str, run) -> None:
         release_cutoff._drop_worktree(repo, folder, tree)
 
 
+def wake_drained_agents(db, cfg, options, request, *, lease, execution):
+    """#10097: wake the canon's agent VMs drained automatically, then wait.
+
+    Returns `(refusal, request)`. The request records the hosts being woken
+    without its blocked reason, so #10031's drain guard holds them while the
+    wait lasts; the woken hosts stay in the attempt as evidence."""
+    from ameesh import release_cutoff, staging_wake
+    request = {k: v for k, v in request.items() if k != "woken"}
+    agents = release_cutoff.staging_topology_of(cfg).agents
+    if not agents:
+        return None, request
+    hosts = staging_wake.targets(db, agents)
+    if not hosts:
+        return None, request
+    request = dict(request, woken=hosts)
+    request.pop("blocked_reason", None)
+    _record(db, options["key"], request, lease=lease)
+    refusal = staging_wake.wake(
+        cfg, db, hosts, actor="staging-executor:%s" % cfg.host,
+        timeout_s=float(options.get("wake_timeout_s", staging_wake.WAKE_TIMEOUT_S)),
+        stopped=execution.lost.is_set)
+    return refusal, request
+
+
 def latest(db, key):
     rows = storage.of(db).events.recent_type(
         EVENT, 60, 1, object="staging-request:" + key)
@@ -2017,6 +2059,12 @@ def tick(db, cfg, options) -> dict:
         project = release_cutoff.ProjectRelease(name=options["project"], repo=repo)
         if staging_pending.regressions(project, sha, db=db):
             return blocked("candidate would roll back active content")
+        # #10097: an agent VM drained at rest is woken and back before the
+        # sequence's preflight reads it; a refusal names it, no host touched.
+        refusal, request = wake_drained_agents(db, cfg, options, request,
+                                               lease=lease, execution=execution)
+        if refusal:
+            return blocked(refusal)
         # #6776: the preparation above may outlast the deadline.
         if start_expired(request):
             return _expire(db, options["key"], request, lease=lease)
