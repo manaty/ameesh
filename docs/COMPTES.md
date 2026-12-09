@@ -791,7 +791,11 @@ Alerts, computed by `ameesh notify` from the table (all hosts):
   One alert per pair; it resolves when a fresh reading lands. A `failing`
   row is read through its probe date alone: an N-1 kept failure writes no
   heartbeat, so it is named by `credential_failing`, not by this guard; a
-  new sentinel `touch` gives it a probe heartbeat again.
+  new sentinel `touch` gives it a probe heartbeat again. A host that has
+  just come back (the start of its current presence session: first fresh
+  reading after boot, or standby exit) is not judged on a probe reading
+  older than that return for one probe period plus the timer's jitter;
+  past that grace a stopped timer alerts again (#10144).
 
 Since #8180 these four credential alerts are **not filtered by
 `notify.types`**: `auth_blocked`, `credential_failing`, `credential_expiring`
