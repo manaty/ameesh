@@ -145,11 +145,11 @@ class FallbackMarkEvidenceTest(PgTestCase):
                          review_family_paused.fallback_evidence(fallback(), FROZEN))
 
 
-def _migration_654():
+def _migration_653():
     for migration in migrations.discover():
-        if migration.version == 654:
+        if migration.version == 653:
             return migration
-    raise AssertionError("migration 0654 introuvable")
+    raise AssertionError("migration 0653 introuvable")
 
 
 class LegacyMarkMigrationTest(PgTestCase):
@@ -208,7 +208,7 @@ class LegacyMarkMigrationTest(PgTestCase):
         return evidence
 
     def migrate(self):
-        self.db.script(_migration_654().sql)
+        self.db.script(_migration_653().sql)
 
     def test_a_legacy_gate_mark_is_authenticated_by_the_migration(self):
         self.write_mark()
