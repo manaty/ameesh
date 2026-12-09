@@ -140,6 +140,35 @@ class PacketCloseTest(_PlanDb):
         # idempotent : les lots sont déjà fusionnés, plus rien à examiner
         self.assertEqual(self.sync()["results"], [])
 
+    def test_un_critere_non_verifie_retient_la_fermeture(self):
+        """#10088 : la fusion est constatée mais le lot reste ouvert tant que
+        son critère d'acceptation n'est pas vérifié par une note postérieure au
+        gel ; la note de vérification libère le relevé suivant."""
+        item = work.add(self.db, title="critère mesurable",
+                        body="Objectif. Critère : deux runs consécutifs sous 30 min.")
+        for state in ("build", "qa"):
+            work.move(self.db, item["id"], state)
+        unit = self.package([item])[0]
+        self.freeze(item, unit["source"])
+
+        dry = self.by_lot(self.sync(dry_run=True))[item["id"]]
+        self.assertEqual(dry["result"], "would-withhold", dry)
+        self.assertIn("critère d'acceptation non vérifié", dry["detail"])
+
+        entry = self.by_lot(self.sync())[item["id"]]
+        self.assertEqual(entry["result"], "withheld", entry)
+        self.assertIn("critère d'acceptation non vérifié", entry["detail"])
+        self.assertEqual(work.get(self.db, item["id"])["state"], "qa")
+        self.assertEqual([m for m in work.milestones(self.db, item["id"])
+                          if m["kind"] == "merged"], [])
+
+        work.note(self.db, item["id"], "critère vérifié : 2 runs à 28 min",
+                  actor="dev-a")
+        entry = self.by_lot(self.sync())[item["id"]]
+        self.assertEqual(entry["result"], "merged", entry)
+        row = work.get(self.db, item["id"])
+        self.assertEqual((row["state"], row["legacy_state"]), ("delivered", "merged"))
+
     def test_le_balayage_transmet_le_depot_a_la_relecture(self):
         """#3201 : la fermeture par manifeste de paquet passe le dépôt du
         relevé à `close_merged`. La classe et la relecture §2 du lot léger
