@@ -477,6 +477,10 @@ class AvatarTest(_PgCase):
         [payload] = self.mails()
         self.assertNotIn("urgent", payload)
         self.assertEqual((payload["app"], payload["app_key"]), (APP, "q1"))
+        # #10102 : le signal attend que l'avatar n'ait pas lu
+        self.assertEqual(self.sender.sent, [])
+        self.now += notify.AVATAR_SIGNAL_S + 1
+        self.pass_()
         [(channel, signal)] = self.sender.sent
         self.assertEqual(channel, "app")
         self.assertFalse(signal.urgent)
@@ -490,7 +494,8 @@ class AvatarTest(_PgCase):
         self.pass_()
         self.pass_()
         self.assertEqual(len(self.mails()), 2)
-        self.assertEqual(len(self.sender.sent), 1)          # le seul signal
+        # #10102 : résolue avant le délai du signal : rien n'a sonné
+        self.assertEqual(len(self.sender.sent), 0)
         self.assertEqual(self.notifier.state["active"], {})
 
     def test_urgente_reveille_l_avatar(self):
@@ -498,6 +503,8 @@ class AvatarTest(_PgCase):
         self.pass_()
         [payload] = self.mails()
         self.assertTrue(payload["urgent"])
+        self.now += notify.AVATAR_SIGNAL_S + 1
+        self.pass_()
         self.assertTrue(self.sender.sent[0][1].urgent)
 
 
