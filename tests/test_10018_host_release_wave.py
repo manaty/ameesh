@@ -68,6 +68,20 @@ class HostReleaseWaveTest(PgTestCase):
         self.assertEqual(alert["orchestrators"],
                          ["pilot-a", "pilot-b", "pilot-c"])
 
+    def test_a_wave_across_a_minute_boundary_stays_one_alert(self):
+        # #10126: the two drains sit 20 ms apart but on either side of a fixed
+        # 60 s bucket; proximity must keep them one wave (CI repro on #10121).
+        boundary = float(int(time.time() // 60) * 60)
+        first = self.stall("vm-a", requested_at=boundary - 0.01)
+        self.stall("vm-b", requested_at=boundary + 0.01)
+        self.assertNotEqual(int((boundary - 0.01) // 60),
+                            int((boundary + 0.01) // 60))
+        found = self.alerts()
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0]["hosts"], ["vm-a", "vm-b"])
+        # The wave's identity is the first drain of the group.
+        self.assertEqual(found[0]["wave"], first["requested_ts"])
+
     def test_one_mail_per_recipient_lists_every_host(self):
         for host in ("vm-a", "vm-b", "vm-c"):
             self.stall(host)

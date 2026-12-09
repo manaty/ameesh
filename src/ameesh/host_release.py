@@ -106,18 +106,42 @@ def _bounded(text, limit=DETAIL_MAX):
 
 
 def _wave_of(control, since, now):
-    """#10018: the release wave of a host control, as a bucketed instant.
+    """#10018/#10126: the drain instant that starts a host's release wave.
 
-    The drain request starts the wave. Hosts drained by the same release
-    therefore share the bucket; a later drain gets another one. A legacy
-    control without `requested_ts` falls back to the alert's own start.
+    The drain request starts the wave. Hosts drained by the same release are
+    gathered by proximity in `_merge_wave_alerts`; the wave's identity is the
+    first drain of the group. A legacy control without `requested_ts` falls
+    back to the alert's own start.
     """
     stamp = resources.finite_float((control or {}).get("requested_ts"))
     if stamp is None:
         stamp = resources.finite_float(since)
     if stamp is None:
         stamp = now
-    return int(float(stamp) // WAVE_WINDOW_S)
+    return float(stamp)
+
+
+def _wave_groups(items):
+    """#10126: group `(wave, alert)` by drain proximity, not a fixed bucket.
+
+    A fixed `stamp // WAVE_WINDOW_S` bucket cuts one release wave in two when
+    the drains straddle a minute boundary (08/12: three hosts 4 s apart, two
+    alerts, two mails per recipient). Sorting by the drain instant and opening
+    a new wave only when the gap exceeds the window keeps that wave whole; its
+    identity stays the first drain, so a host joining later does not change
+    the alert key.
+    """
+    ordered = sorted(items, key=lambda item: (
+        float(item[0]), str((item[1] or {}).get("host") or "")))
+    groups: list[list[tuple[float, dict]]] = []
+    previous = None
+    for stamp, alert in ordered:
+        stamp = float(stamp)
+        if previous is None or stamp - previous > WAVE_WINDOW_S:
+            groups.append([])
+        groups[-1].append((stamp, alert))
+        previous = stamp
+    return groups
 
 
 def _merge_wave_alerts(items):
@@ -129,20 +153,14 @@ def _merge_wave_alerts(items):
     alerts` and `--follow` still name each host while the mail stays single.
     """
     from .exploitation import _alert
-    groups: dict[int, list[dict]] = {}
-    order: list[int] = []
-    for wave, alert in items:
-        if wave not in groups:
-            groups[wave] = []
-            order.append(wave)
-        groups[wave].append(alert)
     out = []
-    for wave in order:
-        group = groups[wave]
-        if len(group) == 1:
-            out.append(group[0])
+    for group in _wave_groups(items):
+        wave = group[0][0]
+        alerts = [alert for _stamp, alert in group]
+        if len(alerts) == 1:
+            out.append(alerts[0])
             continue
-        ordered = sorted(group, key=lambda row: str(row.get("host") or ""))
+        ordered = sorted(alerts, key=lambda row: str(row.get("host") or ""))
         hosts = list(dict.fromkeys(
             str(row.get("host")) for row in ordered if row.get("host")))
         starts = [float(row["since"]) for row in ordered
@@ -2136,7 +2154,7 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
     out = []
     #: #10018: stalled-adapter alerts held back until every control is read,
     #: then merged by release wave (one alert, one mail per recipient).
-    wave_alerts: list[tuple[int, dict]] = []
+    wave_alerts: list[tuple[float, dict]] = []
     try:
         from . import release_progress
         _, unknown = release_progress.due_roles(
