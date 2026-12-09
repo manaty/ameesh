@@ -30,7 +30,10 @@ Un tic (la minuterie `deploy/systemd/ameesh-paquet-horaire.timer`, sous
 
 1. **Réservation (§12).** Un porteur de paquet ouvert sur la cible (branche
    `integration/paquet-*` ou titre « Paquet horaire h-… ») la réserve : le tic
-   suit ce porteur s'il est à lui (étapes 3-4), sinon ne fait rien.
+   suit ce porteur s'il est à lui (étapes 3-4), sinon ne fait rien. #10140 :
+   un porteur horaire dont la tête gelée est ancêtre de `origin/<cible>` mais
+   tenu ouvert (hold de clôture) ne la réserve plus ; le tic le suit puis
+   compose.
 2. **Composition, au moins une fois par heure.** Cible libre et aucun porteur
    horaire créé dans l'heure locale (fuseau du canon compilé) dont la fusion
    ne soit pas vue (#4171 : un porteur fusionné libère le créneau, un porteur
@@ -1385,7 +1388,11 @@ class _CompositionBusy(HoraireError):
     """Un autre composeur tient le bail : le tic n'a rien à faire."""
 
 
-def compose(ctx: Context, rows: list[dict]) -> str:
+def compose(ctx: Context, rows: list[dict],
+            landed: frozenset[int] = frozenset()) -> str:
+    """`landed` (#10140) : porteurs fusionnés tenus ouverts, vus par `tick` ;
+    ils ne consomment ni le créneau ni la cible."""
+    rows = [row for row in rows if int(row.get("id") or 0) not in landed]
     if slot_served(rows, ctx.now, ctx.zone, ctx.project, ctx.target, ctx):
         return "porteur horaire déjà créé dans l'heure, non fusionné : rien à faire"
     ready = ready_lots(ctx)
@@ -1429,7 +1436,8 @@ def compose(ctx: Context, rows: list[dict]) -> str:
     results: list[str] = []
     try:
         if lease is not None:
-            fresh = recent_lots(ctx)
+            fresh = [row for row in recent_lots(ctx)
+                     if int(row.get("id") or 0) not in landed]
             if slot_served(fresh, ctx.now, ctx.zone, ctx.project, ctx.target, ctx):
                 return ("porteur horaire déjà créé dans l'heure, non fusionné : "
                         "rien à faire")
@@ -3107,6 +3115,10 @@ def tick(ctx: Context) -> str:
     rows = open_lots(ctx)
     carriers = [row for row in rows if is_carrier(row, ctx.project, ctx.target)]
     reconciled = False
+    # #10140 : porteurs dont la tête gelée est déjà dans `origin/<cible>` mais
+    # tenus ouverts (hold de clôture) : suivis pour leur clôture, ils ne
+    # réservent plus la cible (§11 bis, §12 : réservée pendant la CI seule).
+    landed: dict[int, dict] = {}
     for row in carriers:
         if not is_hourly(row) or "paquet-horaire" not in str(row.get("source") or ""):
             continue
@@ -3122,6 +3134,7 @@ def tick(ctx: Context) -> str:
         # gel et holds sous le verrou du lot. Un hold garde le porteur ouvert.
         if ctx.git("merge-base", "--is-ancestor", sha, "origin/" + ctx.target).returncode:
             continue
+        landed[int(item["id"])] = item
         if ctx.dry_run:
             continue
         ctx.must("work", "sync-merges", "--id", str(item["id"]),
@@ -3133,6 +3146,8 @@ def tick(ctx: Context) -> str:
         # Relire aussi les autres réservations : ni récursion ni second tic.
         rows = open_lots(ctx)
         carriers = [row for row in rows if is_carrier(row, ctx.project, ctx.target)]
+    held = [row for row in carriers if int(row["id"]) in landed]
+    carriers = [row for row in carriers if int(row["id"]) not in landed]
     if carriers:
         own = [row for row in carriers if is_hourly(row)
                and "paquet-horaire" in str(row.get("source") or "")]
@@ -3152,7 +3167,10 @@ def tick(ctx: Context) -> str:
             return follow(ctx, show(ctx, int(own[0]["id"])))
         return "%s réservée par %s : rien à faire" % (
             ctx.target, ", ".join("#%d" % int(row["id"]) for row in carriers))
-    return compose(ctx, recent_lots(ctx))
+    lines = [follow(ctx, landed[int(row["id"])]) for row in held]
+    lines.append(compose(ctx, recent_lots(ctx), landed=frozenset(
+        int(row["id"]) for row in held)))
+    return "\n".join(lines)
 
 
 def session_epoch(ctx: Context) -> int:
