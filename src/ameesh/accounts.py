@@ -1981,14 +1981,24 @@ def summary_margin_gauge(result, now: float,
                          margin: float = SUMMARY_MARGIN) -> tuple | None:
     """#7006 : la jauge qui impose de quitter le compte avant sa saturation.
 
-    Rend `(jauge, usage effectif)` de la jauge la plus proche de 100 % quand
-    elle est à moins de `margin` de la saturation, sinon None. `used_at`
+    Rend `(jauge, usage effectif)` de la jauge la plus proche de sa limite
+    dure quand elle est à moins de `margin` de celle-ci, sinon None. `used_at`
     (fenêtre remise à zéro : 0 %) : une jauge échue ne retient rien.
+
+    #10085 : la limite dure est la plus basse de 100 % et des plafonds fixes
+    que tient l'agent critique (`fixed_caps(critical=True)` : `cap` déclaré,
+    plafond d'organisation, d'overage) — `summary_possible` refuse aussi le
+    résumé au-delà de ces plafonds : un compte à `cap: 0.9` se quitte à 88 %,
+    pas à 90 % où le résumé n'est déjà plus possible. Aucun plafond n'est
+    relevé : la marge les abaisse seulement pour la continuité.
     """
+    fixed = [cap for cap, _label in fixed_caps(result.profile, result.gauges,
+                                               critical=True)]
+    hard = min([1.0, *fixed])
     worst = None
     for gauge in result.gauges:
         used = float(gauge.used_at(now) or 0.0)
-        if used >= 1.0 - margin and (worst is None or used > worst[1]):
+        if used >= hard - margin and (worst is None or used > worst[1]):
             worst = (gauge, used)
     return worst
 
@@ -3670,8 +3680,8 @@ def choose(db, host: str, harness: str, items: list[Profile], book, *,
         if near is not None:
             gauge, used = near
             why = ("summary margin: %s is at %.1f %% on %s, within %.0f points of "
-                   "saturation; leaving it before the summary under it becomes "
-                   "impossible — %s" % (
+                   "saturation or of its fixed cap; leaving it before the summary under "
+                   "it becomes impossible — %s" % (
                        own.name, used * 100, gauge.key, SUMMARY_MARGIN * 100, why))
         left = own if own is not None else (active if target.name != active.name else None)
         if left is not None and left.name in sick:
