@@ -2964,8 +2964,8 @@ if [ "$MODE" = agents ]; then
     verifier)
       if [ "${FENETRE_NON_ADDITIVE:-0}" = 1 ]; then verifier_fenetre_agents
       else controler_agents; fi ;;
-    retour-recent) retour_recent_agents ;;
     controler) controler_agents ;;
+    retour-recent) retour_recent_agents ;;
     installer) installer_agents "${2:-HEAD}" ;;
     timers) timers_agents ;;
     canon-executant) canon_executant_agents ;;
