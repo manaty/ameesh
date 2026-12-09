@@ -28,7 +28,8 @@ docs/api/module-contract-v1-coverage.md:
   through ``ameesh.public.mail``, closes, and observes the documented schema,
   storage and unavailable refusals without an internal import;
 * an agent is put into two qualification states (an expired lease, a stale
-  canon) and back with ``Fixture.agent_state`` (1.7, #8341), never by writing a
+  canon) and back with ``Fixture.agent_state`` (1.7, #8341), a ``kept``
+  reservation is placed on the eve of a DST day (#10104), never by writing a
   core table, and an unknown state is refused with its code.
 
 Run it with ``AMEESH_FIXTURE_ADMIN_DSN`` set to a DSN allowed to CREATE DATABASE
@@ -590,7 +591,7 @@ def _process_lot(fixture) -> dict:
 
 
 def _states(fixture) -> dict:
-    """Two agent states and their reverse, read back from the fixture report."""
+    """Agent states and their reverse, read back from the fixture report."""
     registered = fixture.agent(STATE_AGENT)
     if registered["lease"]["owner"] or not registered["canon"]["fresh"]:
         raise WitnessFailure("a registered agent is not claimable: %r" % registered)
@@ -606,6 +607,19 @@ def _states(fixture) -> dict:
     fresh = fixture.agent_state(STATE_AGENT, "canon_fresh")
     if fresh["canon"]["fresh"] is not True or "canon_stale" in fresh["reasons"]:
         raise WitnessFailure("canon_fresh: %r" % fresh["canon"])
+    # #10104: a kept reservation of the eve of a DST day (25 h) counts in its
+    # day only; the consumer writes no account_reservations row.
+    kept = fixture.agent_state(STATE_AGENT, "reservation_kept",
+                               account="witness-kept", usd=2, period="2026-10-24",
+                               limit_usd=100)
+    if kept["reservation"]["state"] != "kept" or kept["budget"]["kept"] != 2:
+        raise WitnessFailure("reservation_kept: %r" % kept)
+    rolled = fixture.agent_state(STATE_AGENT, "reservation_kept",
+                                 account="witness-kept", usd=1, period="2026-10-25",
+                                 at="2026-10-25T00:00:00+02:00")
+    if rolled["budget"]["kept"] != 1 or rolled["budget"]["period"] != "2026-10-25":
+        raise WitnessFailure("reservation_kept rollover: %r" % rolled["budget"])
+    fixture.agent_state(STATE_AGENT, "spend_clear")
     refusal = _error(lambda: fixture.agent_state(STATE_AGENT, "no_such_state"),
                      "unknown agent state")
     return {"agent": STATE_AGENT,
@@ -615,6 +629,12 @@ def _states(fixture) -> dict:
             "canon_stale": {"fresh": stale["canon"]["fresh"],
                             "reasons": stale["reasons"]},
             "canon_fresh": {"fresh": fresh["canon"]["fresh"]},
+            "reservation_kept": {
+                "period": kept["reservation"]["period"], "kept": kept["budget"]["kept"],
+                "next_day": {"period": rolled["budget"]["period"],
+                             "hours": (rolled["budget"]["reset_ts"]
+                                       - rolled["budget"]["day_start_ts"]) / 3600,
+                             "kept": rolled["budget"]["kept"]}},
             "unknown": refusal,
             "contract": public_fixture.CONTRACT_VERSION}
 

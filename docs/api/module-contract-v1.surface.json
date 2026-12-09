@@ -1,6 +1,6 @@
 {
   "schema": "ameesh-module-contract-surface/1",
-  "contract": "1.24",
+  "contract": "1.25",
   "document": "docs/api/module-contract-v1.md",
   "baseline": "aeca7e2ebca4994d477cc9e2a7cb2970a4fdf007",
   "cli": {
@@ -5004,7 +5004,8 @@
           "spend_clear",
           "reservation_open",
           "reservation_settled",
-          "cost"
+          "cost",
+          "reservation_kept"
         ],
         "PROCESS_LOT_SCHEMA": "ameesh-fixture-process-lot/1"
       },

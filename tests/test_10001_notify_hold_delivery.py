@@ -342,7 +342,7 @@ class HoldRefusedTest(unittest.TestCase):
         item = entry(notify.key_of(ALERT), now)
         item.update(status="avatar", signal_ts=None)
 
-        notifier._signal_direct(item, "human:owner", now)
+        notifier._signal_direct([item], "human:owner", now)
 
         self.assertIsNone(item.get("signal_ts"))
         self.assertEqual(sent, [])

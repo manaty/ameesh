@@ -459,14 +459,33 @@ class QuietPassTest(_PgCase):
             "SELECT payload FROM agent_mailbox WHERE recipient = 'bureau'")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["payload"]["alert"], "idle_with_mail")
-        # l'avatar lit ; l'humain n'est pas réveillé par le signal direct
+        # l'avatar ne lit pas : le signal direct (#10102, après le délai)
+        # est retenu par la fenêtre et rendu dans la synthèse
         self.assertEqual(self.sender.sent, [])
-        self.db.execute("UPDATE agent_mailbox SET delivered_at = now() "
-                        "WHERE recipient = 'bureau'")
-        self.now = _ts("Asia/Manila", 2026, 11, 28, 7, 0) + 30
+        self.now += notify.AVATAR_SIGNAL_S + 1
         self.passe(notifier, [_alert()])
+        self.assertEqual(self.sender.sent, [])
+        self.now = _ts("Asia/Manila", 2026, 11, 28, 7, 0) + 30
+        # (le repli au texte entier, s'il passe d'abord, est couvert ailleurs)
+        with mock.patch.object(notify, "AVATAR_FALLBACK_S", 86400.0):
+            self.passe(notifier, [_alert()])
         self.assertEqual(len(self.sender.sent), 1)
         self.assertIn("quiet hours", self.sender.sent[0][1].title)
+
+    def test_avatar_qui_lit_pendant_la_fenetre_ne_laisse_aucun_signal(self):
+        """#10102 : l'avatar a lu avant le délai : ni signal ni synthèse."""
+        _avatar(self.root, "bureau", "human:proprio")
+        registry.upsert(self.db, "bureau", harness="claude", host=self.cfg.host)
+        self.assertIsNotNone(registry.claim(self.db, "bureau", "runner-8345", 3600))
+        notifier = self.notifier()
+        self.passe(notifier, [_alert()])
+        self.db.execute("UPDATE agent_mailbox SET delivered_at = now() "
+                        "WHERE recipient = 'bureau'")
+        self.now += notify.AVATAR_SIGNAL_S + 1
+        self.passe(notifier, [_alert()])
+        self.now = _ts("Asia/Manila", 2026, 11, 28, 7, 0) + 30
+        self.passe(notifier, [_alert()])
+        self.assertEqual(self.sender.sent, [])
 
 
 # ==========================================================================

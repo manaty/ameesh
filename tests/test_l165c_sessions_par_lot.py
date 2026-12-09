@@ -1774,6 +1774,14 @@ class ReveilTest(_Base):
                         " - make_interval(secs => %s) WHERE agent = %s AND work_item_id = %s",
                         (float(secondes), name, lot))
 
+    def place(self, name, lot, secondes):
+        """#10105 : dernier réveil posé à `secondes` avant l'horloge murale
+        présente, pas reculé depuis l'instant du réveil : la durée des étapes
+        précédentes (CI lente) ne mange pas la marge du test."""
+        self.db.execute("UPDATE agent_lot_sessions SET last_wake_at = clock_timestamp()"
+                        " - make_interval(secs => %s) WHERE agent = %s AND work_item_id = %s",
+                        (float(secondes), name, lot))
+
     def _solder_reveil(self, worker, spec):
         """#8458 : un réveil délivré par `pick` n'est soldé qu'au tour lancé.
 
@@ -1902,9 +1910,11 @@ class ReveilTest(_Base):
         relance.runner.idle_nudge = 100_000.0    # plafond du délai doublé
         self.assertIsNone(self.pick(relance))
         base = relance.mail_batch() + relance.cfg.lot_wake_margin
-        self.recule("r2", b, 2 * base - 30)
+        # #10105 : posé, pas reculé ; la marge (base/2) ne dépend que de la
+        # durée d'un seul `pick`, pas de celle des étapes précédentes.
+        self.place("r2", b, 2 * base - base / 2)
         self.assertIsNone(self.pick(relance), "délai doublé")
-        self.recule("r2", b, 31)
+        self.place("r2", b, 2 * base + 1)
         second = self.pick(relance)
         self.assertEqual(second["lot"], str(b))
         self._solder_reveil(relance, second)

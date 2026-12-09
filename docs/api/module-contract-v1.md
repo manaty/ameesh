@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.24, 8 December 2026**. Scope: an
+Contract revision: **1.25, 9 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -112,6 +112,14 @@ approval) is written out, `transfer_revision` stays the approved path of a
 later revision, and the fixture can place the pinned lot at a non-initial,
 non-released stage of its card without the consumer writing a core table or
 replacing a verifier; it is additive to 1.23.
+Revision 1.25 adds the agent state `reservation_kept` of the public fixture (#10104,
+manaty/ameesh#7313): a `kept` reservation in a chosen accounting period
+(`period`, with `account`, `usd`, `limit_usd`, `spend_key`, `tz`, `at`), so a
+consumer tests the day rollover, DST days included, without writing
+`account_reservations`; the report reads the budget at `at` (by default the
+last second of the period) and adds `tz`, `period`, `day_start_ts`, `reset_ts`
+and `at`; no admission, usage or settlement path changes; it is additive to
+1.24.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -803,12 +811,29 @@ minor; `ameesh.public.CONTRACT_VERSION` is then at least `"1.7"`.
 | `reservation_open` | the core's admission on the billing account (an envelope of 100 USD per day is set when the account has none) | `reservation.state` `open` | `account`, `usd`, `spend_key`, `limit_usd` |
 | `reservation_settled` | the agent's open reservation (or `spend_key`, or a new one) settled after its cost row, like a turn | `reservation.state` `settled`, `budget.settled` | `account`, `usd`, `spend_key`, `cost_usd`, `limit_usd` |
 | `cost` | one row in the cost ledger | `cost.rows` ≥ 1 | `usd`, `input_tokens`, `output_tokens`, `spend_key`, `account` |
+| `reservation_kept` (#10104) | one reservation written `kept` in the chosen accounting period of the billing account (an envelope is set when the account has none, or when `limit_usd` or `tz` is given), as an unsettled turn leaves it | `reservation.state` `kept`, `reservation.period`, `budget` read at `at` | `account`, `usd`, `period` (required, `YYYY-MM-DD`), `limit_usd`, `spend_key`, `tz` (the envelope's zone, default `Europe/Paris` for a new one), `at` (ISO instant with offset, default the last second of the period) |
 
 `limit_usd` must be strictly positive, as the core's daily envelope is: a zero
 or non-finite limit is refused with `FixtureStateError` before any write, never
 silently replaced by the 100 USD default. A reservation that fills a positive
 envelope tests exhaustion normally: the next one is refused as over its
 envelope.
+
+`reservation_kept` places the row in a day the core's admission cannot reach
+(the core only writes a reservation in the day of its admission): a past day,
+or a DST day of 23 or 25 hours, to test the rollover. The core's usage counts
+a `kept` row only in its own period, so the same account read in the next day
+shows `kept` 0. The row is written in one statement, `kept` from its first
+instant (opened at noon of the period in the envelope's zone, closed one
+minute later by `unsettled turn`): no open reservation is left behind, and the
+agent's own open reservation is not marked `kept`, since no admission runs.
+`period` must be a calendar day, `usd` finite and ≥ 0, `limit_usd` strictly
+positive, `tz` an IANA zone, `at` an instant with its offset, and `spend_key`
+unused; otherwise `FixtureStateError` before any write. Its `budget` adds
+`tz`, `period`, `day_start_ts`, `reset_ts` (the core's bounds of the day read)
+and `at`. Like `canon_stale`, this row has no production write path, since
+time passing produces it: the fixture writes it inside the core package and
+only on its disposable database. `spend_clear` releases it.
 
 `reservation_settled` accepts an existing `spend_key` only for the named
 agent and, when supplied, the requested `account`. A foreign key is refused

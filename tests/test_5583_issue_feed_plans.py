@@ -120,7 +120,12 @@ class IssueFeedPlanDbTest(PgTestCase):
         événements ; 10 corrections `merged → build` (le central en compte 2)
         et une refusion postérieure."""
         db = self.db
-        db.execute("""
+        # #10105 : le remplissage prépare, il ne mesure pas. Sous une CI lente,
+        # les 5 000 jalons à travers `ameesh_module_verdict_guard` (un verrou
+        # `for no key update` par ligne sur work_items) dépassaient le
+        # statement_timeout du banc : délai levé et garde coupée le temps du
+        # remplissage (aide commune `fill`, #5641) ; le flux mesuré n'en dépend pas.
+        self.fill("""
             INSERT INTO work_items (id, type, source, app, title, body, issue_ref,
                                     state, assignee, created_at, updated_at)
             SELECT g, 'bug', 'diag', 'ameesh', 'lot ' || g, %s, 'acme/web#' || g,
@@ -129,14 +134,14 @@ class IssueFeedPlanDbTest(PgTestCase):
               FROM generate_series(1, %s) g
         """, (self.BODY, self.LOTS))
         db.execute("SELECT setval('work_items_id_seq', %s)", (self.LOTS,))
-        db.execute("""
+        self.fill("""
             INSERT INTO work_item_milestones (work_item_id, kind, at, note)
             SELECT g, 'merged', now() - make_interval(mins => g), 'transition'
               FROM generate_series(1, %s) g
-        """, (self.LOTS,))
+        """, (self.LOTS,), triggers=(("work_item_milestones", "ameesh_module_verdict_guard"),))
         # Deux événements par lot : un `build` avant le jalon, la transition
         # `merged` juste après. Rien après la fusion : aucune annulation.
-        db.execute("""
+        self.fill("""
             INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)
             SELECT g, e.state, e.note, 'agent-x',
                    now() - make_interval(mins => g) + e.offset_s * interval '1 second'

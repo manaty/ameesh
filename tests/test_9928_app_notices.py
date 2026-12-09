@@ -332,6 +332,10 @@ class AvatarTest(_NoticeCase):
         self.assertEqual((payload["app"], payload["notice_id"]),
                          (APP, self.notices_()[0]["id"]))
         self.assertEqual(self.notices_()[0]["state"], "delivered")
+        self.assertEqual(self.sender.sent, [])  # #10102: no signal yet
+        with mock.patch.object(notify, "AVATAR_FALLBACK_S", 3600.0):
+            self.now += notify.AVATAR_SIGNAL_S + 1
+            self.pass_()
         self.assertEqual(len(self.sender.sent), 1)      # the signal only
         self.assertNotIn("deadlines", self.sender.sent[0][1].body)
 

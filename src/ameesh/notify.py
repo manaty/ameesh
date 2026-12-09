@@ -2338,7 +2338,10 @@ def empty_state() -> dict:
             "pause_notices_unrouted": {},
             #: #9914 : épisodes de niveau disque tenus au-delà de l'historique
             #: de tendance (hôte → {volume : {used, free}}).
-            "disk_episodes": {}}
+            "disk_episodes": {},
+            #: #10102 : dernier signal « ton avatar a besoin de toi » par
+            #: humain (humain → instant), pour un signal au plus par fenêtre.
+            "avatar_signals": {}}
 
 
 #: #3576 : le document d'envoi et son bail d'exécution sont partagés en base
@@ -2358,6 +2361,13 @@ STATE_LEASE_S = 90.0
 #: #7634 : délai laissé à l'avatar d'un humain pour lire son courrier avant
 #: que la route directe (canaux de l'humain) ne reprenne, avec journal.
 AVATAR_FALLBACK_S = 15 * 60.0
+#: #10102 : le signal court « ton avatar a besoin de toi » ne part plus au
+#: dépôt ; seulement quand le courrier reste non lu après ce délai. Un avatar
+#: qui lit dans les 5 minutes ne fait jamais sonner son humain.
+AVATAR_SIGNAL_S = 5 * 60.0
+#: #10102 : au plus un signal par humain dans cette fenêtre ; il compte les
+#: alertes en attente et nomme leurs types (jamais leur contenu).
+AVATAR_SIGNAL_WINDOW_S = 60 * 60.0
 #: intervalle de renouvellement : trois occasions avant l'expiration
 STATE_RENEW_S = STATE_LEASE_S / 3.0
 #: attente maximale du fil de renouvellement au rendu du bail
@@ -3785,6 +3795,7 @@ class Notifier:
         # #9928 : les avis one-shot des applications passent par le même
         # livreur, mais jamais par `active` ni par une résolution.
         self._notices(db, router, now)
+        self._avatar_signals(db, now)
         self._journal_capacity(db, current, now)
         self._brief_agents(db, current, router, now, unreadable=unreadable)
         self._pause_pose_notices(db, now)
@@ -4473,7 +4484,9 @@ class Notifier:
         Le contenu reste chez l'avatar ; le canal direct ne porte qu'un
         signal court, sans le texte de l'alerte (spec #7627 §5). Le dépôt est
         durable : `_avatar_followup` replie sur le texte entier après
-        `AVATAR_FALLBACK_S` si le message n'a pas été remis."""
+        `AVATAR_FALLBACK_S` si le message n'a pas été remis. Le signal court
+        ne part plus ici : `_avatar_signals` l'envoie après `AVATAR_SIGNAL_S`
+        sans lecture, regroupé par humain (#10102)."""
         alert = entry["alert"]
         message = render(alert, "raised", now, raised_ts=entry.get("raised_ts"))
         payload = {"alert": alert.get("type"), "human": human,
@@ -4531,34 +4544,95 @@ class Notifier:
                      avatar_fallback=False, channels={})
         self._event(db, "avatar.routed", entry.get("key") or "", alert)
         self._record("raised", entry, "avatar", {})
-        self._signal_direct(entry, human, now)
         return True
 
-    def _signal_direct(self, entry: dict, human: str, now: float) -> None:
+    def _avatar_signals(self, db, now: float) -> None:
+        """Les signaux courts des dépôts restés non lus, un par humain (#10102).
+
+        Un dépôt chez l'avatar ne fait sonner son humain que s'il reste non
+        remis `AVATAR_SIGNAL_S` après le dépôt ; les dépôts en attente d'un
+        même humain partent en UN signal, au plus un par
+        `AVATAR_SIGNAL_WINDOW_S`, qui dit combien d'alertes et de quels types.
+        Un dépôt déjà replié (`avatar_fallback`) n'est plus compté : son texte
+        entier est parti par la route directe."""
+        if db is None or self.dry_run or not self._effects_open():
+            return
+        last = self.state.get("avatar_signals")
+        if not isinstance(last, dict):
+            last = self.state["avatar_signals"] = {}
+        for human in list(last):
+            try:
+                stale = now - float(last[human]) >= AVATAR_SIGNAL_WINDOW_S
+            except (TypeError, ValueError):
+                stale = True
+            if stale:
+                del last[human]
+        waiting: dict = {}
+        sources = (list((self.state.get("active") or {}).values())
+                   + list((self.state.get("notices") or {}).values()))
+        for entry in sources:
+            if (not isinstance(entry, dict) or entry.get("status") != "avatar"
+                    or entry.get("avatar_fallback")
+                    or entry.get("signal_ts") is not None
+                    or not entry.get("human")):
+                continue
+            if now - float(entry.get("avatar_sent_ts") or now) < AVATAR_SIGNAL_S:
+                continue
+            if self._avatar_mail_delivered(entry, db):
+                # lu à temps : aucun signal pour ce dépôt, jamais
+                entry["signal_ts"] = now
+                continue
+            waiting.setdefault(entry["human"], []).append(entry)
+        for human, entries in waiting.items():
+            if human in last:
+                continue    # un signal est déjà parti dans la fenêtre
+            if not self._effects_open():
+                return
+            self._signal_direct(entries, human, now)
+
+    def _signal_direct(self, entries: list, human: str, now: float) -> None:
         """Le signal sans contenu : « ton avatar a besoin de toi » (#7634).
 
-        Il part une fois, au dépôt. Les canaux de l'humain ne portent jamais
+        #10102 : il regroupe les dépôts non lus d'un humain et ne nomme que
+        leur nombre et leurs types. Les canaux de l'humain ne portent jamais
         le texte de l'alerte tant que son avatar la lit ; après le délai sans
         remise, `_avatar_followup` envoie le texte entier par la route
         directe."""
-        if entry.get("signal_ts") is not None or self.dry_run:
+        entries = [e for e in entries if e.get("signal_ts") is None]
+        if not entries or self.dry_run:
             return
         channels = self._channels_for(human)
         if not channels:
-            entry["signal_ts"] = now
+            for entry in entries:
+                entry["signal_ts"] = now
+            return
+        loud = []
+        for entry in entries:
+            if self._quiet_hold(entry, human, now, event="raised"):
+                # #8345 : le mail à l'avatar est déjà écrit ; le signal direct
+                # qui réveillerait l'humain attend le résumé de fin de fenêtre.
+                entry["signal_ts"] = now
+                self._record("raised", entry, "resumee", {})
+            else:
+                loud.append(entry)
+        if not loud:
             return
         # #8344 : une alerte d'application non urgente ne fait pas sonner
         # l'humain non plus ; les alertes du mesh gardent leur signal urgent.
-        alert = entry["alert"]
-        if self._quiet_hold(entry, human, now, event="raised"):
-            # #8345 : le mail à l'avatar est déjà écrit ; le signal direct qui
-            # réveillerait l'humain attend le résumé de fin de fenêtre.
-            entry["signal_ts"] = now
-            self._record("raised", entry, "resumee", {})
-            return
-        urgent = bool(alert.get("urgent")) if _app_alert(alert) else True
-        message = Message(title="Ton avatar a besoin de toi",
-                          body="Une alerte attend dans la boîte de ton avatar.",
+        urgent = any(bool(e["alert"].get("urgent")) if _app_alert(e["alert"])
+                     else True for e in loud)
+        counts: dict = {}
+        for entry in loud:
+            kind = str(entry["alert"].get("type") or "?")
+            counts[kind] = counts.get(kind, 0) + 1
+        kinds = ", ".join("%s ×%d" % (k, n) if n > 1 else k
+                          for k, n in sorted(counts.items()))
+        if len(loud) == 1:
+            body = "Une alerte attend dans la boîte de ton avatar (%s)." % kinds
+        else:
+            body = ("%d alertes attendent dans la boîte de ton avatar (%s)."
+                    % (len(loud), kinds))
+        message = Message(title="Ton avatar a besoin de toi", body=body,
                           urgent=urgent, event="raised", kind="signal")
         results = {}
         refused = False
@@ -4570,12 +4644,14 @@ class Notifier:
             results[channel.name] = "ok" if ok else "failed: %s" % error
             if not ok:
                 self.log("[%s] avatar signal → %s, channel %s: %s"
-                         % (entry["alert"].get("type"), human, channel.name, error))
+                         % (kinds, human, channel.name, error))
         if refused and "ok" not in results.values():
             # #10001 : aucun signal n'est parti ; le thaw le reprend.
             return
-        entry["signal_ts"] = now
-        self._record("raised", entry, "signal", results)
+        self.state.setdefault("avatar_signals", {})[human] = now
+        for entry in loud:
+            entry["signal_ts"] = now
+            self._record("raised", entry, "signal", results)
 
     def _avatar_mail_delivered(self, entry: dict, db) -> bool:
         """Le message déposé chez l'avatar a-t-il été remis (lu) ?"""
