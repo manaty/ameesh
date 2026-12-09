@@ -1857,6 +1857,13 @@ def guard_delivery(db, item: dict) -> dict:
                 continue
         elif float(mark.get("at_ts") or 0.0) < created:
             continue                  # fusion sans sha : seuls les avis d'après
+        if designated and float(mark.get("at_ts") or 0.0) < created:
+            # #10138 (B ameesh-dev3, gel #52653) : une mission de famille
+            # nommée (exception owner, repli #6990) n'existe que parce que cet
+            # avis manquait à la porte ; un verdict d'avant la mission, même
+            # sur le bon sha, est celui que la porte a écarté. Seul l'avis
+            # rendu pour la mission la clôt.
+            continue
         actor = str(mark.get("actor") or "").strip()
         if (mark.get("verdict") or "") == "blocked":
             # un blocage courant n'est jamais masqué par l'avis d'un autre

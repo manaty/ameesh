@@ -297,5 +297,36 @@ class AfterMergeMissionTest(unittest.TestCase):
         self.assertNotIn("la famille en pause", item["body"])
 
 
+class GuardDeliveryAfterMissionTest(unittest.TestCase):
+    """B ameesh-dev3 (gel #52653) : la clôture d'une mission de famille nommée
+    n'accepte qu'un verdict rendu après la création de la mission."""
+
+    def guard(self, at_ts, created_ts=T):
+        from . import test_6990_paused_family_fallback as t6990
+        from ameesh import lot_class
+        lot = t6990.AfterMergeTest.LOT
+        item = {"id": 9, "issue_ref": review_lot.ref_of(lot), "created_ts": created_ts}
+        rows = [{"id": 1, "kind": "verdict", "actor": "cx1", "verdict": "ok",
+                 "sha": t6990.HEAD, "at_ts": at_ts}]
+        with mock.patch.object(review_lot, "requirement_of", return_value={
+                "schema": review_lot.MARK_SCHEMA, "source": lot, "sha": t6990.HEAD,
+                "required": 1, "author": "a1", "author_family": "deepseek",
+                "families": ["codex"]}), \
+                mock.patch.object(work, "get",
+                                  return_value={"id": lot, "assignee": "a1", "app": "ameesh"}), \
+                mock.patch.object(work, "milestones", return_value=rows), \
+                mock.patch.object(review_lot, "_repo_of_agent", return_value=""), \
+                mock.patch.object(lot_class, "repository", return_value=""), \
+                mock.patch.object(merge_queue, "verdict_family", return_value="codex"):
+            return review_lot.guard_delivery(None, item)
+
+    def test_a_verdict_from_before_the_mission_does_not_close_it(self):
+        with self.assertRaises(work.WorkError):
+            self.guard(T - 100)
+
+    def test_the_verdict_given_for_the_mission_closes_it(self):
+        self.assertEqual(self.guard(T + 100)["accepted"], ["cx1"])
+
+
 if __name__ == "__main__":
     unittest.main()
