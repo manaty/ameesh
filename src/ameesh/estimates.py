@@ -410,6 +410,44 @@ def _f(value):
     return None if value is None else float(value)
 
 
+def estimate_metric(row) -> str:
+    """#10087 : la grandeur d'une estimation en vigueur : `effort` pour le
+    module (#9775, l'effort agent mesuré), `duration` pour les autres (du
+    début mesuré à la livraison). Une ligne du module sans grandeur lue est
+    un effort, comme dans `module_of`."""
+    metric = row.get("estimate_metric")
+    if not metric and (row.get("estimate_source") or "") == "module":
+        metric = "effort"
+    return metric or "duration"
+
+
+def measured(row, duration):
+    """#10087 : le réel de même nature que l'estimation : l'effort mesuré
+    (`effort_minutes`) pour une estimation d'effort, None tant qu'il n'est
+    pas mesuré ; sinon `duration`. Comparer un effort à une durée gonflait
+    le biais du module (×19) et faisait des dépassements fictifs."""
+    if estimate_metric(row) == "effort":
+        return _f(row.get("effort_minutes"))
+    return duration
+
+
+def attach_effort(db, rows: list[dict]) -> list[dict]:
+    """#10087 : pose `effort_minutes` (`work_item_measures.agent_minutes`,
+    comme le corpus du moteur) sur les lignes `estimate_history` estimées en
+    effort ; une lecture, aucune sans telle ligne. L'effort d'un humain est
+    un trou (#9777)."""
+    ids = [int(row["id"]) for row in rows if estimate_metric(row) == "effort"]
+    if not ids:
+        return rows
+    found = {int(m["work_item_id"]): m for m in storage.of(db).work.measures(ids)}
+    for row in rows:
+        measure = found.get(int(row["id"]))
+        if measure is not None and not str(row.get("assignee") or "").startswith(
+                work_mod.HUMAN_PREFIX):
+            row["effort_minutes"] = measure.get("agent_minutes")
+    return rows
+
+
 def module_of(estimates) -> dict | None:
     """#9775 : la dernière estimation du module dans l'historique du lot
     (`kind = 'module'`), ou None. Rend `{minutes, p80_minutes, metric, by,
@@ -456,15 +494,20 @@ def view(item: dict, *, merged_ts=None, now: float | None = None,
     """L'estimation et le réel d'un lot, pour `work show`, `progress`, la
     frise, `projects` et les issues :
 
-    `{minutes, source, by, at_ts, started_ts, finished_ts, actual_minutes,
-    elapsed_minutes, ratio, gap_minutes, overrun, label}` — `actual_minutes`
+    `{minutes, metric, source, by, at_ts, started_ts, finished_ts,
+    actual_minutes, elapsed_minutes, effort_minutes, ratio, gap_minutes,
+    overrun, label}` — `actual_minutes`
     une fois livré (fusion − début), `elapsed_minutes` en cours ; `ratio` =
     réel (ou écoulé) / estimé ; `overrun` : en cours et au-delà de
     l'estimation. Les valeurs inconnues sont None.
 
     #9775 : avec `estimates` (l'historique `work.estimates`), la vue porte
     `module` (dernière estimation du module) et `divergence` (l'écart à
-    afficher en regard, ou None)."""
+    afficher en regard, ou None).
+
+    #10087 : `metric` = `effort` (estimation du module) : `ratio` et
+    `gap_minutes` comparent à l'effort mesuré (`effort_minutes` du lot,
+    sinon None) et `overrun` reste faux."""
     now = time.time() if now is None else float(now)
     minutes = item.get("estimate_minutes")
     minutes = int(minutes) if minutes else None
@@ -477,17 +520,32 @@ def view(item: dict, *, merged_ts=None, now: float | None = None,
         actual = max(0.0, finished - started) / 60.0
     elif started is not None and not done and state != "closed":
         elapsed = max(0.0, now - started) / 60.0
-    measured = actual if actual is not None else elapsed
-    ratio = round(measured / minutes, 3) if minutes and measured is not None else None
-    gap = round(actual - minutes, 1) if minutes and actual is not None else None
-    out = {"minutes": minutes, "source": item.get("estimate_source") or None,
+    metric = estimate_metric(item)
+    effort = None
+    if metric == "effort":
+        # #10087 : une estimation d'effort (le module) ne se compare qu'à
+        # l'effort mesuré (`effort_minutes`, quand l'appelant le donne),
+        # jamais au temps écoulé : ni écart, ni dépassement sans lui.
+        effort = measured(item, None)
+        real = effort
+    else:
+        real = actual if actual is not None else elapsed
+    ratio = round(real / minutes, 3) if minutes and real is not None else None
+    if metric == "effort":
+        gap = round(effort - minutes, 1) if minutes and effort is not None else None
+    else:
+        gap = round(actual - minutes, 1) if minutes and actual is not None else None
+    out = {"minutes": minutes, "metric": metric,
+           "source": item.get("estimate_source") or None,
            "by": item.get("estimate_by") or None,
            "at_ts": _f(item.get("estimate_ts")), "started_ts": started,
            "finished_ts": finished,
            "actual_minutes": round(actual, 1) if actual is not None else None,
            "elapsed_minutes": round(elapsed, 1) if elapsed is not None else None,
+           "effort_minutes": round(effort, 1) if effort is not None else None,
            "ratio": ratio, "gap_minutes": gap,
-           "overrun": bool(elapsed is not None and ratio is not None and ratio > OVERRUN)}
+           "overrun": bool(metric != "effort" and elapsed is not None
+                           and ratio is not None and ratio > OVERRUN)}
     if estimates is not None:
         out["module"] = module_of(estimates)
         out["divergence"] = divergence(out, out["module"])
@@ -498,8 +556,20 @@ def view(item: dict, *, merged_ts=None, now: float | None = None,
 def describe(v: dict) -> str:
     """« estimé 2 h · réel 2 h 40 (+40 min, ×1,33) », « estimé 2 h · en cours
     depuis 1 h 10 », « sans estimation · réel 3 h »."""
-    parts = ["estimated %s" % label(v["minutes"]) if v.get("minutes") else "no estimate"]
-    if v.get("actual_minutes") is not None:
+    effort = (v.get("metric") or "") == "effort"
+    parts = ["estimated %s%s" % (label(v["minutes"]), " of effort" if effort else "")
+             if v.get("minutes") else "no estimate"]
+    if effort and v.get("effort_minutes") is not None:
+        # #10087 : l'écart d'une estimation d'effort est celui de l'effort
+        if v.get("actual_minutes") is not None:
+            parts.append("actual %s" % label(v["actual_minutes"]))
+        text = "effort %s" % label(v["effort_minutes"])
+        if v.get("gap_minutes") is not None:
+            gap = v["gap_minutes"]
+            text += " (%s%s, %s)" % ("+" if gap >= 0 else "−", label(abs(gap)),
+                                    ratio_text(v["ratio"]))
+        parts.append(text)
+    elif v.get("actual_minutes") is not None:
         text = "actual %s" % label(v["actual_minutes"])
         if v.get("gap_minutes") is not None:
             gap = v["gap_minutes"]
@@ -521,14 +591,16 @@ def cell(v: dict | None) -> str:
     commencé), « 2h40/2h! » (dépassé), « — » (sans estimation)."""
     if not v:
         return "—"
-    measured = v.get("actual_minutes")
-    if measured is None:
-        measured = v.get("elapsed_minutes")
+    real = v.get("actual_minutes")
+    if real is None:
+        real = v.get("elapsed_minutes")
+    if (v.get("metric") or "") == "effort" and v.get("effort_minutes") is not None:
+        real = v["effort_minutes"]      # #10087 : effort contre effort
     if not v.get("minutes"):
-        return "%s/?" % compact(measured) if measured is not None else "—"
-    if measured is None:
+        return "%s/?" % compact(real) if real is not None else "—"
+    if real is None:
         return compact(v["minutes"])
-    return "%s/%s%s" % (compact(measured), compact(v["minutes"]),
+    return "%s/%s%s" % (compact(real), compact(v["minutes"]),
                         "!" if v.get("ratio") and v["ratio"] > OVERRUN else "")
 
 
@@ -566,7 +638,7 @@ def build(rows: list[dict], *, app: str | None = None, now: float | None = None)
     """Le rapport `ameesh-estimates/1` depuis les lots livrés
     (`work.estimate_history`)."""
     now = time.time() if now is None else float(now)
-    lots, no_estimate, no_start = [], [], []
+    lots, no_estimate, no_start, no_effort = [], [], [], []
     for row in rows:
         if row.get("started_ts") is None:
             no_start.append(int(row["id"]))
@@ -574,13 +646,19 @@ def build(rows: list[dict], *, app: str | None = None, now: float | None = None)
         if not row.get("estimate_minutes"):
             no_estimate.append(int(row["id"]))
             continue
-        actual = max(0.0, float(row["merged_ts"]) - float(row["started_ts"])) / 60.0
+        duration = max(0.0, float(row["merged_ts"]) - float(row["started_ts"])) / 60.0
+        # #10087 : le réel de même nature que l'estimation (effort du module)
+        actual = measured(row, duration)
+        if actual is None:
+            no_effort.append(int(row["id"]))
+            continue
         estimate = int(row["estimate_minutes"])
         lots.append({
             "id": int(row["id"]), "title": row.get("title") or "",
             "type": row.get("type") or "?", "app": row.get("app") or row.get("workstream")
             or None, "estimate_by": row.get("estimate_by") or work_mod.UNKNOWN_ACTOR,
             "estimate_source": row.get("estimate_source") or None,
+            "metric": estimate_metric(row),
             "estimate_minutes": estimate, "actual_minutes": round(actual, 1),
             "ratio": round(actual / estimate, 3), "late": bool(row.get("late")),
             "revisions": int(row.get("revisions") or 0),
@@ -601,7 +679,9 @@ def build(rows: list[dict], *, app: str | None = None, now: float | None = None)
         if any(l["late"] for l in lots) else [],
         "revised": sum(1 for l in lots if l["revisions"] > 1),
         "excluded": {"no_estimate": len(no_estimate), "no_start": len(no_start),
-                     "no_estimate_ids": no_estimate[:50], "no_start_ids": no_start[:50]},
+                     "no_effort": len(no_effort),
+                     "no_estimate_ids": no_estimate[:50], "no_start_ids": no_start[:50],
+                     "no_effort_ids": no_effort[:50]},
         "lots": lots,
     }
 
@@ -609,7 +689,7 @@ def build(rows: list[dict], *, app: str | None = None, now: float | None = None)
 def report(db, *, app: str | None = None, limit: int = HISTORY_LIMIT,
            now: float | None = None) -> dict:
     rows = storage.of(db).work.estimate_history(app=app, limit=limit)
-    return build(rows, app=app, now=now)
+    return build(attach_effort(db, rows), app=app, now=now)
 
 
 def _ratio_cell(value) -> str:
@@ -650,6 +730,8 @@ def format_report(rep: dict) -> str:
         notes.append("%d delivered without an estimate" % ex["no_estimate"])
     if ex["no_start"]:
         notes.append("%d without a measured start" % ex["no_start"])
+    if ex.get("no_effort"):
+        notes.append("%d estimated in effort without a measured effort" % ex["no_effort"])
     if notes:
         out.append("")
         out.append("set aside: " + " · ".join(notes))
@@ -784,7 +866,9 @@ def build_reference(rows: list[dict], agents: dict | None = None, *,
 
     `groups` : par niveau de `LEVELS`, la médiane et le p80 de la durée réelle
     (fusion − début, en minutes) ; `estimators` : par auteur d'estimation, le
-    ratio réel/estimé (médiane, p80) des lots estimés avant le début ;
+    ratio réel/estimé (médiane, p80) des lots estimés avant le début, le
+    réel de même nature que l'estimation (#10087 : l'effort mesuré pour une
+    estimation d'effort, lot écarté sans lui) ;
     `bias` : ceux d'au moins MIN_LOTS lots dont la médiane sort de
     ×0,5–×2."""
     now = time.time() if now is None else float(now)
@@ -801,6 +885,9 @@ def build_reference(rows: list[dict], agents: dict | None = None, *,
                      "host": who.get("host") or UNKNOWN,
                      "harness": who.get("harness") or UNKNOWN,
                      "actual": actual, "estimate": estimate,
+                     # #10087 : le biais compare l'estimation au réel de
+                     # même nature (l'effort mesuré pour le module)
+                     "real": measured(row, actual),
                      "by": row.get("estimate_by") or work_mod.UNKNOWN_ACTOR,
                      "late": bool(row.get("late"))})
     groups = []
@@ -822,9 +909,9 @@ def build_reference(rows: list[dict], agents: dict | None = None, *,
         # #8130 : « inconnu » est le pseudo-auteur des lots sans
         # `estimate_by` (`work.UNKNOWN_ACTOR`), pas un estimateur : il n'entre
         # pas dans la table des biais et ne reçoit donc aucune alerte.
-        if lot["estimate"] and not lot["late"] \
+        if lot["estimate"] and not lot["late"] and lot["real"] is not None \
                 and lot["by"] != work_mod.UNKNOWN_ACTOR:
-            by_author.setdefault(lot["by"], []).append(lot["actual"] / lot["estimate"])
+            by_author.setdefault(lot["by"], []).append(lot["real"] / lot["estimate"])
     estimators = []
     for name, ratios in sorted(by_author.items()):
         median = quantile(ratios, 0.5)
@@ -986,10 +1073,14 @@ def publish(db, *, actor: str = "", now: float | None = None,
     # la table garde les `HISTORY_LIMIT` lots les plus récents (les premiers)
     every, observed, complete = estimate_replay.read(
         db, now=time.time() if now is None else now)
-    rows = every[:HISTORY_LIMIT]
     # sans `seen_by` : aucun profil humain n'est lisible (#7034 §8), ces lots
     # nourrissent les groupes sans profil
     observations = observed[:HISTORY_LIMIT]
+    # #10087 : l'effort mesuré de chaque lot, celui du corpus, pour comparer
+    # une estimation d'effort à un effort
+    effort = {obs.get("lot"): obs.get("effort_minutes") for obs in observations}
+    rows = [dict(row, effort_minutes=effort.get(int(row["id"])))
+            for row in every[:HISTORY_LIMIT]]
     replay_cases = estimate_replay.cases(every, observed)
     agents = {a["name"]: a for a in registry.overview(db)}
     mesh = {"identity": account_claims.mesh_identity(db),
