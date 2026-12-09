@@ -5,7 +5,9 @@ On 08/12 three hosts and three pilots produced nine wake-up mails in 4 s for
 one release wave. The pass now merges the per-host
 `host_release_adapter_stalled` alerts of a wave into one alert that lists the
 hosts, so each recipient gets one mail. A later wave stays separate, and a
-host joining a live wave does not change the alert identity (no second mail).
+host joining or leaving a live wave does not change the alert identity (no
+second mail); the wave identity is its first drain, kept by every control's
+durable `requested_ts`.
 """
 from __future__ import annotations
 
@@ -68,6 +70,20 @@ class HostReleaseWaveTest(PgTestCase):
         self.assertEqual(alert["orchestrators"],
                          ["pilot-a", "pilot-b", "pilot-c"])
 
+    def test_a_wave_across_a_minute_boundary_stays_one_alert(self):
+        # #10126: the two drains sit 20 ms apart but on either side of a fixed
+        # 60 s bucket; proximity must keep them one wave (CI repro on #10121).
+        boundary = float(int(time.time() // 60) * 60)
+        first = self.stall("vm-a", requested_at=boundary - 0.01)
+        self.stall("vm-b", requested_at=boundary + 0.01)
+        self.assertNotEqual(int((boundary - 0.01) // 60),
+                            int((boundary + 0.01) // 60))
+        found = self.alerts()
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0]["hosts"], ["vm-a", "vm-b"])
+        # The wave's identity is the first drain of the group.
+        self.assertEqual(found[0]["wave"], first["requested_ts"])
+
     def test_one_mail_per_recipient_lists_every_host(self):
         for host in ("vm-a", "vm-b", "vm-c"):
             self.stall(host)
@@ -93,6 +109,31 @@ class HostReleaseWaveTest(PgTestCase):
                          exploitation.alert_key(together))
         self.assertEqual(notify.brief_key_of(alone),
                          notify.brief_key_of(together))
+
+    def test_the_first_host_leaving_keeps_the_wave_identity(self):
+        # #10126 B: the identity cannot be the first *remaining* alert, or a
+        # host recovering would re-key the wave and mail every recipient again.
+        base = time.time() - 30
+        self.stall("vm-a", requested_at=base)
+        self.stall("vm-b", requested_at=base + 2)
+        self.stall("vm-c", requested_at=base + 4)
+        before = self.alerts()[0]
+        self.assertEqual(before["hosts"], ["vm-a", "vm-b", "vm-c"])
+        self.api.undrain("vm-a", actor="human:op")
+        after = self.alerts()[0]
+        self.assertEqual(after["hosts"], ["vm-b", "vm-c"])
+        self.assertEqual(exploitation.alert_key(before),
+                         exploitation.alert_key(after))
+        self.assertEqual(notify.brief_key_of(before),
+                         notify.brief_key_of(after))
+        # A simple alert (the last remaining host) keeps the same identity too.
+        self.api.undrain("vm-b", actor="human:op")
+        last = self.alerts()[0]
+        self.assertEqual(last["hosts"], ["vm-c"])
+        self.assertEqual(exploitation.alert_key(before),
+                         exploitation.alert_key(last))
+        self.assertEqual(notify.brief_key_of(before),
+                         notify.brief_key_of(last))
 
     def test_a_later_wave_keeps_its_own_alert(self):
         now = time.time()
