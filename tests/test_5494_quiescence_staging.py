@@ -125,7 +125,7 @@ class QuiescenceTest(unittest.TestCase):
         python.write_text(
             '#!/usr/bin/env bash\n'
             'case "$*" in\n'
-            '  *"staging-off ameesh-agents-1"*|*"staging-off ameesh-agents-2"*)\n'
+            '  *"host staging-off ameesh-agents-1"*|*"host staging-off ameesh-agents-2"*)\n'
             '    echo "burst idle-drained: stop request done"; exit 0 ;;\n'
             '  *) exit 1 ;;\n'
             'esac\n')

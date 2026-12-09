@@ -316,7 +316,7 @@ arrete_burst() {  # nom : 0 si l'adaptateur VM a solde l'arret de cet hote
   local nom=$1 sortie
   [ -n "${PYTHON:-}" ] && [ -x "$PYTHON" ] || return 1
   sortie=$(avec_dsn timeout "$DELAI" "$PYTHON" -m ameesh.host_cli \
-    staging-off "$nom" 2>/dev/null) || return 1
+    host staging-off "$nom" 2>/dev/null) || return 1
   case "$sortie" in
     "$MARQUEUR_BURST"*) return 0 ;;
   esac

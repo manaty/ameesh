@@ -570,7 +570,7 @@ arrete_burst() {  # nom : 0 et la raison sur stdout si l'arret est solde
   [ "$A_BLANC" = 0 ] || return 1
   [ -x "$VENV/bin/python" ] || return 1
   sortie=$(PYTHONPATH="$DEPOT/src${PYTHONPATH:+:$PYTHONPATH}" \
-    timeout 20 "$VENV/bin/python" -m ameesh.host_cli staging-off "$nom" 2>/dev/null) || return 1
+    timeout 20 "$VENV/bin/python" -m ameesh.host_cli host staging-off "$nom" 2>/dev/null) || return 1
   case "$sortie" in
     "$MARQUEUR_BURST"*) printf '%s\n' "$sortie"; return 0 ;;
   esac
