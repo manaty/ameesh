@@ -51,6 +51,7 @@ un run réel.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -863,6 +864,16 @@ FALLBACK_MODULES = ("test_cluster", "test_l161f_plan")
 FALLBACK_CAUSES = ("selection-full", "selection-unsafe", "card-missing", "card-stale")
 
 
+def _comparison(prepared: Prepared, base: str, head: str) -> str:
+    """Le commit de comparaison du diff du lot : la base préparée, sinon la
+    base de fusion avec la cible (jamais le tip de la cible)."""
+    comparison = str(getattr(prepared, "base", "") or "").strip() \
+        or str(base or "").strip()
+    if not comparison:
+        comparison = _merge_base(prepared.repo, base or "origin/main", head)
+    return comparison
+
+
 def _changed_paths(prepared: Prepared, base: str, head: str, *,
                    deadline: Deadline | None = None) -> list[tuple[str, str]] | None:
     """Les fichiers de l'intervalle base de fusion → tête, pour #3954.
@@ -873,10 +884,7 @@ def _changed_paths(prepared: Prepared, base: str, head: str, *,
     n'est dû (B/P2 cx3 de #3954), il joue alors tous les contrats transverses
     déclarés, ou refuse plutôt que d'écrire un vert incomplet.
     """
-    comparison = str(getattr(prepared, "base", "") or "").strip() \
-        or str(base or "").strip()
-    if not comparison:
-        comparison = _merge_base(prepared.repo, base or "origin/main", head)
+    comparison = _comparison(prepared, base, head)
     if not comparison:
         return None
     if deadline is not None and deadline.expired():
@@ -951,6 +959,24 @@ FALLBACK_IMPORTERS_PER_ROOT = 9
 #: #8046 : délai de la lecture du graphe d'imports (git + analyse)
 FALLBACK_GRAPH_TIMEOUT = 120
 DURATIONS_PATH = "tests/parts/durees.json"
+#: #10084 : budget, en secondes mesurées, des **témoins directs** du lot —
+#: les tests qui importent un fichier changé et nomment une fonction ou une
+#: classe que le diff touche. Le quota « plus court d'abord » des importateurs
+#: les laissait de côté : test_7745_delta_gate et test_3220 portaient
+#: l'ancienne règle de `merge_queue.review_gate` et ne sont apparus rouges
+#: qu'en CI de paquet (08-09/12). Les témoins passent avec les tests du lot,
+#: dans la première part, avant les importateurs et les contrats.
+FALLBACK_WITNESS_BUDGET_S = 180.0
+#: noms changés retenus au plus (un motif `git grep` par passage)
+FALLBACK_WITNESS_SYMBOLS = 60
+#: un nom plus court, ou trop commun, ne désigne rien dans les tests
+FALLBACK_WITNESS_MIN_LENGTH = 4
+FALLBACK_WITNESS_COMMON = frozenset({
+    "main", "load", "save", "close", "open", "read", "write", "apply",
+    "build", "check", "parse", "start", "stop", "update", "setUp",
+    "tearDown"})
+_DEF_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_HUNK_RE = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
 
 
 def _own_tests(changes, tree_modules: set[str]) -> list[str]:
@@ -1278,12 +1304,26 @@ def _importers(prepared: Prepared, head: str, changes, tree_modules: set[str],
     import sur plusieurs lignes ou dynamique n'est pas vu (la ci-full du paquet
     reste la preuve finale).
     """
+    queues, durations = _importer_queues(prepared, head, changes,
+                                         tree_modules, deadline=deadline)
+    if not queues:
+        return [], []
+    return _budget_importers(
+        queues, durations, set(taken), FALLBACK_IMPORTERS_BUDGET_S)
+
+
+def _importer_queues(prepared: Prepared, head: str, changes,
+                     tree_modules: set[str], *,
+                     deadline: Deadline | None = None
+                     ) -> tuple[dict[str, dict[str, int]], dict[str, float]]:
+    """Les tests importateurs de chaque fichier source changé, avec leur
+    distance, et la table des durées mesurées (`_importers`, `_witnesses`)."""
     if deadline is not None and deadline.expired():
         raise prevalidation.PrevalidationError(
             "run-incomplete",
             "budget de prévalidation épuisé avant les importateurs du lot")
     if not str(getattr(prepared, "repo", "") or ""):
-        return [], []
+        return {}, {}
     roots = []
     for status, path in changes:
         dotted = _dotted(path) if status != "D" else ""
@@ -1292,14 +1332,203 @@ def _importers(prepared: Prepared, head: str, changes, tree_modules: set[str],
         roots.append(dotted)
     roots = roots[:FALLBACK_IMPORTED_FILES]
     if not roots:
-        return [], []
+        return {}, {}
     bounded = prevalidation._bounded_runner(subprocess.run, deadline)
     durations = _durations(prepared, head, bounded)
     graph, _known = _import_graph(prepared, head, deadline=deadline)
-    queues = _importer_candidates(graph, roots, tree_modules)
-    order, dropped = _budget_importers(
-        queues, durations, set(taken), FALLBACK_IMPORTERS_BUDGET_S)
-    return order, dropped
+    return _importer_candidates(graph, roots, tree_modules), durations
+
+
+def _changed_symbols(prepared: Prepared, base: str, head: str, *,
+                     deadline: Deadline | None = None) -> dict[str, set[str]]:
+    """#10084 : `{module: {noms}}` des fonctions et classes que le diff touche.
+
+    `git diff -U0` des fichiers source donne les lignes changées ; le fichier
+    lu au SHA candidat et parsé (`ast`) donne, pour chacune, **toutes** les
+    fonctions et classes qui la contiennent (classe, méthode, fonction
+    englobante d'un helper imbriqué). Le contexte de hunk de git ne suffit
+    pas : il nomme la classe d'une méthode, ou un helper imbriqué qui précède
+    le hunk (`_verdict_family` au lieu de `review_gate`, #10062). Une ligne
+    retirée `def x`/`class x` nomme aussi ce qu'elle retire. Un nom court ou
+    commun (`FALLBACK_WITNESS_COMMON`) est écarté : il désignerait la moitié
+    des tests. Une lecture impossible rend `{}` : les témoins manquent, les
+    importateurs restent (jamais de rétrécissement).
+    """
+    if not str(getattr(prepared, "repo", "") or ""):
+        return {}
+    comparison = _comparison(prepared, base, head)
+    if not comparison:
+        return {}
+    if deadline is not None and deadline.expired():
+        raise prevalidation.PrevalidationError(
+            "run-incomplete",
+            "budget de prévalidation épuisé avant les témoins du lot")
+    bounded = prevalidation._bounded_runner(subprocess.run, deadline)
+    try:
+        proc = bounded(["git", "-C", prepared.repo, *prevalidation.NO_REPLACE,
+                        "diff", "-U0", "--no-color", "--no-renames",
+                        "--no-ext-diff", comparison, head, "--", "src/"],
+                       capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if getattr(proc, "returncode", 1):
+        return {}
+    #: par fichier : les plages de lignes changées au SHA, et les noms
+    #: déclarés par une ligne ajoutée ou retirée
+    ranges: dict[str, list[tuple[int, int, bool]]] = {}
+    declared: dict[str, set[str]] = {}
+    path = ""
+    for line in (getattr(proc, "stdout", "") or "").splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else ""
+            if not _dotted(path):
+                path = ""
+            continue
+        if not path or line.startswith("--- "):
+            continue
+        hunk = _HUNK_RE.match(line)
+        if hunk:
+            first, count = int(hunk.group(1)), int(hunk.group(2) or 1)
+            #: un retrait pur (`+c,0`) se situe entre les lignes c et c+1 :
+            #: seul ce qui contient les deux l'englobe
+            ranges.setdefault(path, []).append(
+                (first, first + count - 1, False) if count
+                else (first, first + 1, True))
+            continue
+        if line[:1] in "+-":
+            found = _DEF_RE.match(line[1:])
+            if found:
+                declared.setdefault(path, set()).add(found.group(1))
+    #: un nom qui est aussi un composant de module (`ameesh`, `storage`…)
+    #: désignerait chaque test qui importe le paquet
+    components = {part for path in set(ranges) | set(declared)
+                  for part in _dotted(path).split(".")}
+    out: dict[str, set[str]] = {}
+    for path in sorted(set(ranges) | set(declared))[:FALLBACK_IMPORTED_FILES]:
+        names = set(declared.get(path) or ())
+        spans = ranges.get(path) or []
+        if spans:
+            names |= _enclosing(prepared, head, path, spans, bounded)
+        kept = {name for name in names
+                if len(name) >= FALLBACK_WITNESS_MIN_LENGTH
+                and name not in FALLBACK_WITNESS_COMMON
+                and name not in components
+                and not (name.startswith("__") and name.endswith("__"))}
+        if kept:
+            out[_dotted(path)] = kept
+    return out
+
+
+def _enclosing(prepared: Prepared, head: str, path: str, spans, run) -> set[str]:
+    """Les fonctions et classes du fichier au SHA qui contiennent une plage."""
+    try:
+        proc = run(["git", "-C", prepared.repo, *prevalidation.NO_REPLACE,
+                    "show", "%s:%s" % (head, path)],
+                   capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if getattr(proc, "returncode", 1):
+        return set()
+    try:
+        tree = ast.parse(getattr(proc, "stdout", "") or "")
+    except (SyntaxError, ValueError):
+        return set()
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+            continue
+        top = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+        bottom = getattr(node, "end_lineno", None) or node.lineno
+        for first, last, removal in spans:
+            #: un retrait pur doit être contenu ; un ajout ou une modification
+            #: n'a qu'à recouper le corps
+            inside = (top <= first and last <= bottom) if removal \
+                else (top <= last and first <= bottom)
+            if inside:
+                out.add(node.name)
+                break
+    return out
+
+
+def _symbol_hits(prepared: Prepared, head: str, symbols, *,
+                 deadline: Deadline | None = None) -> dict[str, dict[str, int]]:
+    """#10084 : `{module de test: {nom: occurrences}}` des tests qui nomment
+    un symbole changé.
+
+    Une seule lecture `git grep -o -w` au SHA candidat sur `tests/test*.py`
+    (motif ERE POSIX, #7930 : `-w` borne le mot, jamais `\\b`)."""
+    names = sorted(set(symbols))[:FALLBACK_WITNESS_SYMBOLS]
+    if not names:
+        return {}
+    bounded = prevalidation._bounded_runner(subprocess.run, deadline)
+    try:
+        proc = bounded(["git", "-C", prepared.repo, *prevalidation.NO_REPLACE,
+                        "grep", "-o", "-w", "-E", "|".join(names), head,
+                        "--", "tests/test*.py"],
+                       capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    #: 1 : aucun test ne nomme un symbole changé (pas une erreur)
+    if getattr(proc, "returncode", 2) not in (0, 1):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for line in (getattr(proc, "stdout", "") or "").splitlines():
+        fields = line.split(":", 2)
+        if len(fields) != 3 or not fields[1].endswith(".py"):
+            continue
+        counts = out.setdefault(os.path.basename(fields[1])[:-3], {})
+        counts[fields[2]] = counts.get(fields[2], 0) + 1
+    return out
+
+
+def _witnesses(prepared: Prepared, head: str, base: str, queues,
+               durations: dict[str, float], taken, *,
+               deadline: Deadline | None = None
+               ) -> tuple[list[str], list[dict]]:
+    """#10084 : les témoins directs du lot sous `FALLBACK_WITNESS_BUDGET_S`.
+
+    Un témoin importe un fichier changé (`queues`, distance ≤ 3, sans quota
+    par racine) et nomme une fonction ou une classe que le diff de ce fichier
+    touche. Ordre : distance d'import, puis secondes mesurées par citation
+    d'un nom changé (le témoin qui exerce le plus la fonction pour son coût
+    d'abord) ; un témoin qui ne tient plus dans le budget est laissé de
+    côté et le suivant, plus court, peut encore passer. Rend `(témoins dans
+    l'ordre de jeu, [{module, seconds}] laissés de côté)` : le rapport les
+    nomme pour que l'auteur les joue lui-même avant le paquet."""
+    if not queues:
+        return [], []
+    symbols = _changed_symbols(prepared, base, head, deadline=deadline)
+    wanted = {root: symbols.get(root) or set() for root in queues}
+    hits = _symbol_hits(prepared, head,
+                        set().union(*wanted.values()), deadline=deadline)
+    if not hits:
+        return [], []
+    distance_of: dict[str, int] = {}
+    cited: dict[str, int] = {}
+    for root, found in queues.items():
+        for name, distance in found.items():
+            if name in taken:
+                continue
+            counts = hits.get(name) or {}
+            here = sum(counts.get(symbol, 0) for symbol in wanted[root])
+            if not here:
+                continue
+            distance_of[name] = min(distance, distance_of.get(name, distance))
+            cited[name] = max(here, cited.get(name, 0))
+    order: list[str] = []
+    skipped: list[dict] = []
+    spent = 0.0
+    for name in sorted(distance_of, key=lambda n: (
+            distance_of[n],
+            durations.get(n, FALLBACK_UNKNOWN_S) / cited[n], n)):
+        seconds = durations.get(name, FALLBACK_UNKNOWN_S)
+        if spent + seconds > FALLBACK_WITNESS_BUDGET_S + 1e-9:
+            skipped.append({"module": name, "seconds": round(seconds, 1)})
+            continue
+        order.append(name)
+        spent += seconds
+    return order, skipped
 
 
 def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
@@ -1417,6 +1646,8 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     #: rétrécir en silence).
     importers: list[str] = []
     importers_skipped: list[str] = []
+    witnesses: list[str] = []
+    witnesses_skipped: list[dict] = []
     if changes is not None:
         changes = [(str(item[0]), str(item[1]))
                    if isinstance(item, (list, tuple)) and len(item) >= 2
@@ -1428,10 +1659,19 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
                    if name in stems or any(stem.endswith("/" + name)
                                            for stem in stems))
         changed_tests = sorted(own)
-        importers, importers_skipped = _importers(
-            prepared, head, changes, tree_modules,
-            set(changed_tests) | set(required) | set(transverse),
-            deadline=deadline)
+        taken = set(changed_tests) | set(required) | set(transverse)
+        queues, durations = _importer_queues(prepared, head, changes,
+                                             tree_modules, deadline=deadline)
+        #: #10084 : les témoins directs d'abord, sous leur propre budget ; les
+        #: importateurs bon marché se partagent ensuite le leur.
+        witnesses, witnesses_skipped = _witnesses(
+            prepared, head, base, queues, durations, taken, deadline=deadline)
+        if queues:
+            importers, importers_skipped = _budget_importers(
+                queues, durations, taken | set(witnesses),
+                FALLBACK_IMPORTERS_BUDGET_S)
+        witnesses_skipped = [item for item in witnesses_skipped
+                             if item["module"] not in importers]
     #: #6186 : les modules de la porte et du superviseur sont un filet propre à
     #: ameesh ; l'inventaire du plan dit si le projet les porte. Sans inventaire
     #: (plan N-1), le filet historique reste appliqué.
@@ -1441,24 +1681,27 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         if inventory:
             historical = tuple(name for name in FALLBACK_MODULES
                                if name in inventory)
-    #: #7823 : deux parts jouées dans l'ordre — le lot (ses tests, puis les
-    #: importateurs de ses fichiers), puis les contrats. Chaque part rend son
-    #: flux en finissant : un budget épuisé pendant les contrats garde la
-    #: preuve du lot, et un rouge du lot est vu avant l'échéance.
+    #: #7823 : parts jouées dans l'ordre — le lot (ses tests et, #10084, ses
+    #: témoins directs), les importateurs de ses fichiers, puis les contrats.
+    #: Chaque part rend son flux en finissant : un budget épuisé plus loin
+    #: garde la preuve du lot, et un rouge du lot est vu avant l'échéance.
     own_part: list[str] = []
-    for name in (*sorted(changed_tests), *importers):
+    for name in (*sorted(changed_tests), *witnesses):
         if name not in own_part:
             own_part.append(name)
+    importer_part = [name for name in dict.fromkeys(importers)
+                     if name not in own_part]
     contract_part: list[str] = []
     for name in (*required, *historical, *sorted(transverse)):
-        if name not in contract_part and name not in own_part:
+        if name not in contract_part and name not in own_part \
+                and name not in importer_part:
             contract_part.append(name)
-    modules = own_part + contract_part
+    modules = own_part + importer_part + contract_part
     if not modules:
         return None
     classes = tuple(getattr(block, "classes", ()) or ())
     rank = classes[0] if classes else "P1"
-    extra = bool(transverse or changed_tests or importers)
+    extra = bool(transverse or changed_tests or importers or witnesses)
     fallback = {
         "cause": chosen.causes[0],
         "causes": list(chosen.causes),
@@ -1469,6 +1712,8 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         "importers": list(importers),
         "importers_dropped": len(importers_skipped),
         "importers_skipped": list(importers_skipped),
+        "witnesses": list(witnesses),
+        "witnesses_skipped": list(witnesses_skipped),
         "transverse_all": not diff_read,
         "diff": "read" if diff_read else "unreadable",
         "modules": list(modules),
@@ -1490,7 +1735,9 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     plan["contract"] = list(required)
     plan["classes"] = {name: [rank, "contrat (#3800)"] for name in modules}
     listed = [(label, names) for label, names in
-              (("psycopg lot", own_part), ("psycopg contrats", contract_part))
+              (("psycopg lot", own_part),
+               ("psycopg importateurs", importer_part),
+               ("psycopg contrats", contract_part))
               if names]
     plan["parts"] = {
         "psycopg": [{"part": index, "of": len(listed), "label": label,
@@ -1542,6 +1789,10 @@ def describe(report: dict) -> str:
         bits.append("tests en échec: " + ", ".join(failed[:6])
                     + (" (+%d)" % (len(failed) - 6) if len(failed) > 6 else ""))
     missing = [str(m) for m in (report.get("missing") or ())]
+    #: #10084 : les modules muets dans l'ordre du plan (le lot d'abord), pas
+    #: dans l'ordre alphabétique où les contrats masquaient les tests du lot.
+    order = {str(m): i for i, m in enumerate(report.get("planned") or ())}
+    missing.sort(key=lambda m: (order.get(m, len(order)), m))
     if missing:
         bits.append("modules non exécutés: " + ", ".join(missing[:4])
                     + (" (+%d)" % (len(missing) - 4) if len(missing) > 4 else ""))
