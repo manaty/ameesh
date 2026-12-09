@@ -19,7 +19,8 @@ from __future__ import annotations
 import json
 import unittest
 
-from ameesh import merge_queue, registry, review_family_paused, review_lot, storage, work
+from ameesh import (merge_queue, migrations, registry, review_family_paused,
+                    review_lot, storage, work)
 
 from .support import PgTestCase
 
@@ -142,6 +143,100 @@ class FallbackMarkEvidenceTest(PgTestCase):
         (payload,) = review_family_paused.recorded([{"note": note}])
         self.assertEqual(payload,
                          review_family_paused.fallback_evidence(fallback(), FROZEN))
+
+
+def _migration_654():
+    for migration in migrations.discover():
+        if migration.version == 654:
+            return migration
+    raise AssertionError("migration 0654 introuvable")
+
+
+class LegacyMarkMigrationTest(PgTestCase):
+    """#10147 : les marques écrites avant la preuve sont migrées sur concordance.
+
+    La porte écrivait le texte seul ; #10140 et #10143, validés et non
+    fusionnés, seraient sinon relus jamais après leur fusion. La migration ne
+    remplit `evidence` que si le gel nommé est un jalon `frozen` du lot et si
+    la désignation de ce gel dit la famille indisponible ; une marque
+    discordante reste ignorée.
+    """
+
+    def setUp(self):
+        super().setUp()
+        registry.upsert(self.db, "author", harness="deepseek", host=self.cfg.host,
+                        cwd=self.tmp, status="idle")
+        self.item = work.add(self.db, title="lot hérité", app="ameesh",
+                             assignee="author")
+        self.lot = int(self.item["id"])
+        self.ops = storage.of(self.db).work
+        self.db.execute(
+            "INSERT INTO work_item_milestones"
+            " (work_item_id, kind, sha, actor, verdict, note, at)"
+            " VALUES (%s, 'frozen', %s, 'author', NULL, '', to_timestamp(%s))",
+            (self.lot, FROZEN, T - 3600))
+        designation = {
+            "freeze": {"id": 1, "sha": FROZEN},
+            "why": ("1 independent review(s) missing (families without an "
+                    "available reviewer: codex)")}
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)"
+            " VALUES (%s, 'qa', %s, %s, to_timestamp(%s))",
+            (self.lot, "review-designation:%d:1: %s"
+             % (self.lot, json.dumps(designation)), work.SYSTEM_SENDER, T - 3500))
+
+    def write_mark(self, *, family="codex", freeze=FROZEN,
+                   actor=work.SYSTEM_SENDER, text=None):
+        note = text if text is not None else review_family_paused.fallback_note(
+            fallback(family), freeze)
+        self.db.execute(
+            "INSERT INTO work_item_events (work_item_id, state, note, actor, created_at)"
+            " VALUES (%s, 'qa', %s, %s, to_timestamp(%s))",
+            (self.lot, note, actor, T - 3400))
+        return note
+
+    def evidence(self):
+        rows = self.db.query(
+            "SELECT evidence FROM work_item_events WHERE work_item_id = %s"
+            " AND note LIKE %s ORDER BY id DESC LIMIT 1",
+            (self.lot, review_family_paused.FALLBACK_PREFIX + "%"))
+        if not rows:
+            return None
+        evidence = rows[0].get("evidence")
+        if isinstance(evidence, str):
+            evidence = json.loads(evidence)
+        return evidence
+
+    def migrate(self):
+        self.db.script(_migration_654().sql)
+
+    def test_a_legacy_gate_mark_is_authenticated_by_the_migration(self):
+        self.write_mark()
+        self.assertEqual(review_lot._fallback_claims(self.ops, self.lot), [])
+        self.migrate()
+        claims = review_lot._fallback_claims(self.ops, self.lot)
+        self.assertEqual([claim["family"] for claim in claims], ["codex"])
+        self.assertEqual(claims[0]["freeze"], FROZEN)
+        self.assertEqual(self.evidence()["family"], "codex")
+
+    def test_a_mark_for_a_family_that_was_not_paused_is_not_migrated(self):
+        self.write_mark(family="claude")
+        self.migrate()
+        self.assertEqual(review_lot._fallback_claims(self.ops, self.lot), [])
+        self.assertIsNone(self.evidence())
+
+    def test_a_mark_for_another_freeze_is_not_migrated(self):
+        self.write_mark(freeze="b" * 40)
+        self.migrate()
+        self.assertEqual(review_lot._fallback_claims(self.ops, self.lot), [])
+        self.assertIsNone(self.evidence())
+
+    def test_an_ill_readable_legacy_note_does_not_stop_the_migration(self):
+        self.write_mark(text=review_family_paused.FALLBACK_PREFIX + "pas du json")
+        self.write_mark()
+        self.migrate()
+        claims = review_lot._fallback_claims(self.ops, self.lot)
+        self.assertEqual([claim["family"] for claim in claims], ["codex"])
 
 
 class ForgedMarkTest(unittest.TestCase):
