@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.24, 8 December 2026**. Scope: an
+Contract revision: **1.25, 9 December 2026**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -112,6 +112,14 @@ approval) is written out, `transfer_revision` stays the approved path of a
 later revision, and the fixture can place the pinned lot at a non-initial,
 non-released stage of its card without the consumer writing a core table or
 replacing a verifier; it is additive to 1.23.
+Revision 1.25 adds the agent state `reservation_kept` of the public fixture (#10104,
+manaty/ameesh#7313): a `kept` reservation in a chosen accounting period
+(`period`, with `account`, `usd`, `limit_usd`, `spend_key`, `tz`, `at`), so a
+consumer tests the day rollover, DST days included, without writing
+`account_reservations`; the report reads the budget at `at` (by default the
+last second of the period) and adds `tz`, `period`, `day_start_ts`, `reset_ts`
+and `at`; no admission, usage or settlement path changes; it is additive to
+1.24.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
