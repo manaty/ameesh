@@ -1346,6 +1346,37 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 out["fallback_required"] = 2
                 required = 1
                 out["required"] = 1
+    # #10138 : l'exception de relecture signée par l'owner (`review_exception`)
+    # abaisse 2 à 1 sur la tête exacte qu'elle nomme, avec la même réserve que
+    # le repli : une admission couverte par la CI complète d'un paquet. Elle ne
+    # lève ni un blocage, ni un plancher de production, ni l'indépendance de
+    # l'avis restant ; la famille due après fusion ne peut pas être exclue.
+    exception = None
+    if (fallback is None and not klass.get("production_reviews_floor")
+            and required == 2 and len(latest_ok) == 1
+            and db is not None and item is not None):
+        from . import review_exception
+        try:
+            granted = review_exception.of_lot(
+                db, int(item.get("id") or 0), frozen,
+                now=time.time() if now is None else float(now))
+        except Exception:  # noqa: BLE001 - preuve illisible : jamais une exception
+            granted = None
+        if granted is not None and granted["family"] in excluded_families:
+            granted = None
+        if granted is not None:
+            if packet is False or (packet is None and record):
+                fallback_refused = (
+                    "the owner's review exception (decision #%d) is reserved to a "
+                    "packet admission covered by the packet's full CI; an effective "
+                    "merge outside a packet keeps both reviews" % granted["decision"])
+                out["fallback_refused"] = fallback_refused
+            else:
+                exception = granted
+                out["exception"] = exception
+                out["fallback_required"] = 2
+                required = 1
+                out["required"] = 1
     if not latest_ok and callable(getattr(db, "query", None)):
         # #3397 : sans aucun `ok`, la porte ferme sans lire la plage gelée.
         # #10062 : un seul `ok` ne suffit plus à fermer, car un delta qui mêle
@@ -1853,6 +1884,19 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 out["error"] = str(exc)
                 out["why"] = ("no review verdict ok on the freeze %s (class: %s): "
                               "the paused-family fallback could not be recorded (%s)"
+                              % (frozen[:12], cls, exc))
+                return out
+        if exception is not None and record:
+            # #10138 : même règle que le repli — sans marque, la relecture de
+            # la famille due après fusion ne se prouve pas ; refus fermé.
+            from . import review_exception
+            try:
+                work.note(db, int(item["id"]), review_exception.note(exception, frozen),
+                          actor=work.SYSTEM_SENDER, once=True)
+            except Exception as exc:  # noqa: BLE001 - exception non tracée : refus
+                out["error"] = str(exc)
+                out["why"] = ("no review verdict ok on the freeze %s (class: %s): "
+                              "the owner's review exception could not be recorded (%s)"
                               % (frozen[:12], cls, exc))
                 return out
         out["ok"] = True

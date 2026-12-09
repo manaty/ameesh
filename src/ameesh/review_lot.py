@@ -761,6 +761,10 @@ def body_of(item: dict, lot: int, *, klass: dict, merged_sha: str = "", pr=None,
     lines = [
         ("Relecture après fusion (canon `processus/lots.md` §2, **porte de fusion** : "
          "deux avis indépendants)." if critical
+         else "Relecture après fusion (exception de relecture signée par l'owner, "
+              "décision #%s : un avis avant fusion, la relecture de la famille nommée "
+              "après fusion)." % fallback["decision"]
+         if fallback and fallback.get("decision")
          else "Relecture après fusion (repli d'une famille en pause budget, décision "
               "owner #213032 a : un avis avant fusion, la relecture de la famille en "
               "pause après fusion)." if fallback
@@ -774,7 +778,13 @@ def body_of(item: dict, lot: int, *, klass: dict, merged_sha: str = "", pr=None,
                                      target or item.get("branch_target") or "sa cible"),
         "- Auteur : %s (harnais %s)." % (who, harness),
     ]
-    if fallback:
+    if fallback and fallback.get("decision"):
+        lines.append(
+            "- **Exception owner #%s (#10138)** : un seul avis indépendant a été "
+            "admis avant fusion sur la CI complète du paquet ; la relecture de la "
+            "famille **%s** est due sur la fusion."
+            % (fallback["decision"], fallback.get("family") or "inconnue"))
+    elif fallback:
         resume = fallback.get("resume_ts")
         try:
             resume_text = datetime.fromtimestamp(
@@ -1241,9 +1251,12 @@ def _fallback_claims(ops, lot: int) -> list:
     non légère ordinaire, terminale) d'un « repli réclamé mais non prouvé »
     (une mission due, à réessayer quand le clone la prouve). Un journal
     illisible ne rend aucune marque : rien n'est supposé."""
-    from . import review_family_paused
-    return review_family_paused.recorded(
+    from . import review_exception, review_family_paused
+    # #10138 : l'exception signée par l'owner ouvre la même relecture de la
+    # famille nommée (`after`) sur la fusion ; sa marque porte `decision`.
+    return (review_family_paused.recorded(
         _noted(ops, lot, review_family_paused.FALLBACK_PREFIX))
+        + review_exception.recorded(_noted(ops, lot, review_exception.PREFIX)))
 
 
 def _fallback_claimed(db, ops, lot: int) -> bool:
@@ -1499,6 +1512,8 @@ def open_after_merge(db, *, lot: int, klass: dict, item: Optional[dict] = None,
         out["fallback"] = {"family": str(fallback.get("family") or ""),
                            "resume_ts": fallback.get("resume_ts"),
                            "accounts": list(fallback.get("accounts") or ())}
+        if fallback.get("decision"):
+            out["fallback"]["decision"] = int(fallback["decision"])
     if item is None:
         item = work.get(db, lot)
     if item is None:
