@@ -187,11 +187,13 @@ RESERVE = 0.10
 #: aucun profil de compte ne fournit son `reserve_usd`
 DEFAULT_RESERVE_USD = 2.0
 #: #7006 : marge de résumé d'un agent critique. Il quitte son compte de session
-#: à sa saturation (100 %) ; or le tour de résumé d'une rotation est refusé sur
-#: une jauge saturée (`account_turn.summary_possible`) : sans cette marge, la
-#: bascule ne peut jamais résumer et repart du brief déterministe. Le critique
-#: quitte donc son compte `SUMMARY_MARGIN` avant 100 %, tant que le résumé sous
-#: l'ancien compte est encore possible. Les jauges sont publiées arrondies au
+#: à sa saturation (100 %, ou son plafond fixe : `cap`, organisation, overage —
+#: #10085) ; or le tour de résumé d'une rotation est refusé sur une jauge
+#: saturée ou au-delà de ce plafond (`account_turn.summary_possible`) : sans
+#: cette marge, la bascule ne peut jamais résumer et repart du brief
+#: déterministe. Le critique quitte donc son compte `SUMMARY_MARGIN` avant
+#: cette limite, tant que le résumé sous l'ancien compte est encore possible ;
+#: la marge prime le maintien de 2 h après une bascule (#7441). Les jauges sont publiées arrondies au
 #: point : le dernier relevé avant 100 % vaut 0,99 (incident du 11/11), une
 #: marge d'un point suffirait tout juste — deux points gardent un relevé
 #: d'avance et couvrent le tour de résumé lui-même.
@@ -1981,14 +1983,24 @@ def summary_margin_gauge(result, now: float,
                          margin: float = SUMMARY_MARGIN) -> tuple | None:
     """#7006 : la jauge qui impose de quitter le compte avant sa saturation.
 
-    Rend `(jauge, usage effectif)` de la jauge la plus proche de 100 % quand
-    elle est à moins de `margin` de la saturation, sinon None. `used_at`
+    Rend `(jauge, usage effectif)` de la jauge la plus proche de sa limite
+    dure quand elle est à moins de `margin` de celle-ci, sinon None. `used_at`
     (fenêtre remise à zéro : 0 %) : une jauge échue ne retient rien.
+
+    #10085 : la limite dure est la plus basse de 100 % et des plafonds fixes
+    que tient l'agent critique (`fixed_caps(critical=True)` : `cap` déclaré,
+    plafond d'organisation, d'overage) — `summary_possible` refuse aussi le
+    résumé au-delà de ces plafonds : un compte à `cap: 0.9` se quitte à 88 %,
+    pas à 90 % où le résumé n'est déjà plus possible. Aucun plafond n'est
+    relevé : la marge les abaisse seulement pour la continuité.
     """
+    fixed = [cap for cap, _label in fixed_caps(result.profile, result.gauges,
+                                               critical=True)]
+    hard = min([1.0, *fixed])
     worst = None
     for gauge in result.gauges:
         used = float(gauge.used_at(now) or 0.0)
-        if used >= 1.0 - margin and (worst is None or used > worst[1]):
+        if used >= hard - margin and (worst is None or used > worst[1]):
             worst = (gauge, used)
     return worst
 
@@ -3467,8 +3479,10 @@ def choose(db, host: str, harness: str, items: list[Profile], book, *,
                 else None)
         # #7441: a pace threshold alone cannot rotate a persona within two
         # hours. Absolute caps, invalid profiles, provider refusals, holds and
-        # actual saturation retain their existing priority.
-        dwell = (own is not None and last_switch
+        # actual saturation retain their existing priority. #10085 (review
+        # #52424): so does the summary margin — retained inside it, the account
+        # reaches its fixed cap and the rotation can no longer summarize.
+        dwell = (near is None and own is not None and last_switch
                  and last_switch.get('to_account') == own.name
                  and 0 <= now - float(last_switch['at_ts']) < 2 * 3600)
         if (dwell and own in candidates and own.name not in ecartes
@@ -3476,7 +3490,7 @@ def choose(db, host: str, harness: str, items: list[Profile], book, *,
                 and own_ev.unpaced_ok and not own_ev.problems and placeable(own_ev, now)
                 and not any(g.used_at(now) >= 1 for g in own_ev.gauges)):
             target = planned_account
-            if target is None and (not own_ev.ok or near is not None):
+            if target is None and not own_ev.ok:
                 for profile in items:
                     ev(profile)
                 alternatives = rank([p for p in candidates if p.name != own.name
@@ -3670,8 +3684,8 @@ def choose(db, host: str, harness: str, items: list[Profile], book, *,
         if near is not None:
             gauge, used = near
             why = ("summary margin: %s is at %.1f %% on %s, within %.0f points of "
-                   "saturation; leaving it before the summary under it becomes "
-                   "impossible — %s" % (
+                   "saturation or of its fixed cap; leaving it before the summary under "
+                   "it becomes impossible — %s" % (
                        own.name, used * 100, gauge.key, SUMMARY_MARGIN * 100, why))
         left = own if own is not None else (active if target.name != active.name else None)
         if left is not None and left.name in sick:

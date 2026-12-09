@@ -592,9 +592,12 @@ otherwise it waits, and the account switch of the next turn rotates.
 A **critical** agent may run up to 100 % of a window (its account's
 `pace_ceiling: 1.0`, or the end-of-window raise). Its account choice keeps a
 **summary margin** (`accounts.SUMMARY_MARGIN`, 2 points): the agent leaves its
-session account before a gauge gets within the margin of saturation, so the
-rotation summary still runs under the old account (`summary_possible` refuses
-a saturated gauge, as the provider would). Two points, because the gauges are
+session account before a gauge gets within the margin of its hard limit — 100 %,
+or the lowest fixed cap the account holds (`cap: 0.9`, organization or overage
+cap, #10085) — so the rotation summary still runs under the old account
+(`summary_possible` refuses a saturated gauge, as the provider would, and a
+gauge beyond a fixed cap). The margin takes precedence over the two-hour dwell
+after a switch (#7441): a pace threshold alone is held, the margin is not. Two points, because the gauges are
 published rounded to the point — the last reading before 100 % is 0.99 — and
 the summary turn itself consumes a little. If no other account is placeable,
 it waits inside the margin instead of burning it; the session stays
