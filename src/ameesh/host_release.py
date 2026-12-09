@@ -106,43 +106,74 @@ def _bounded(text, limit=DETAIL_MAX):
 
 
 def _wave_of(control, since, now):
-    """#10018: the release wave of a host control, as a bucketed instant.
+    """#10018/#10126: the drain instant that starts a host's release wave.
 
-    The drain request starts the wave. Hosts drained by the same release
-    therefore share the bucket; a later drain gets another one. A legacy
-    control without `requested_ts` falls back to the alert's own start.
+    The drain request starts the wave. Hosts drained by the same release are
+    gathered by proximity in `_merge_wave_alerts`; the wave's identity is the
+    first drain of the group. A legacy control without `requested_ts` falls
+    back to the alert's own start.
     """
     stamp = resources.finite_float((control or {}).get("requested_ts"))
     if stamp is None:
         stamp = resources.finite_float(since)
     if stamp is None:
         stamp = now
-    return int(float(stamp) // WAVE_WINDOW_S)
+    return float(stamp)
 
 
-def _merge_wave_alerts(items):
+def _wave_groups(items, anchors=()):
+    """#10126: group `(wave, alert)` by drain proximity, not a fixed bucket.
+
+    A fixed `stamp // WAVE_WINDOW_S` bucket cuts one release wave in two when
+    the drains straddle a minute boundary (08/12: three hosts 4 s apart, two
+    alerts, two mails per recipient). Sorting the drains and opening a new wave
+    only when the gap exceeds the window keeps that wave whole.
+
+    `anchors` are the durable drain instants of every host control, not only
+    the hosts still alerting: a host that recovers keeps its `requested_ts`, so
+    the wave identity (its first drain) survives that host leaving the group
+    and the remaining hosts keep the same mail episode (#10126 B).
+    """
+    stamps = sorted({float(stamp) for stamp, _row in items}
+                    | {float(anchor) for anchor in anchors})
+    group_of: dict[float, float] = {}
+    previous = None
+    first = None
+    for stamp in stamps:
+        if previous is None or stamp - previous > WAVE_WINDOW_S:
+            first = stamp
+        group_of[stamp] = first
+        previous = stamp
+    groups: dict[float, list[dict]] = {}
+    order: list[float] = []
+    for wave, alert in sorted(items, key=lambda item: (
+            float(item[0]), str((item[1] or {}).get("host") or ""))):
+        key = group_of[float(wave)]
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(alert)
+    return [(key, groups[key]) for key in order]
+
+
+def _merge_wave_alerts(items, anchors=()):
     """#10018: one `host_release_adapter_stalled` alert per release wave.
 
-    `items` is `[(wave, alert)]`. A wave of one host keeps its alert as is; a
-    larger one becomes one alert listing every host, its state and its reason.
-    The merged alert keeps `hosts`, `wave` and per-host `causes`, so `ameesh
-    alerts` and `--follow` still name each host while the mail stays single.
+    `items` is `[(wave, alert)]`; `anchors` are the durable drain instants of
+    every host control (see `_wave_groups`). A wave of one host keeps its alert
+    as is; a larger one becomes one alert listing every host, its state and its
+    reason. Both carry the wave identity of the group (its first drain, even
+    when that host has already recovered), so `ameesh alerts` and `--follow`
+    still name each host while the mail stays single per recipient.
     """
     from .exploitation import _alert
-    groups: dict[int, list[dict]] = {}
-    order: list[int] = []
-    for wave, alert in items:
-        if wave not in groups:
-            groups[wave] = []
-            order.append(wave)
-        groups[wave].append(alert)
     out = []
-    for wave in order:
-        group = groups[wave]
-        if len(group) == 1:
-            out.append(group[0])
+    for wave, alerts in _wave_groups(items, anchors):
+        if len(alerts) == 1:
+            alerts[0]["wave"] = wave
+            out.append(alerts[0])
             continue
-        ordered = sorted(group, key=lambda row: str(row.get("host") or ""))
+        ordered = sorted(alerts, key=lambda row: str(row.get("host") or ""))
         hosts = list(dict.fromkeys(
             str(row.get("host")) for row in ordered if row.get("host")))
         starts = [float(row["since"]) for row in ordered
@@ -2136,7 +2167,13 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
     out = []
     #: #10018: stalled-adapter alerts held back until every control is read,
     #: then merged by release wave (one alert, one mail per recipient).
-    wave_alerts: list[tuple[int, dict]] = []
+    wave_alerts: list[tuple[float, dict]] = []
+    #: #10126 B: every durable drain instant anchors a wave, including a host
+    #: that has already recovered and no longer carries an alert. Its
+    #: `requested_ts` survives the return, so the wave identity does too.
+    wave_anchors = [stamp for control in controls
+                    if (stamp := resources.finite_float(
+                        control.get("requested_ts"))) is not None]
     try:
         from . import release_progress
         _, unknown = release_progress.due_roles(
@@ -2448,7 +2485,7 @@ def alerts(cfg, db, now, *, listing=None, orchestrators=()):
                           host=host, state=control.get("release_state"),
                           generation=control.get("generation"),
                           orchestrators=list(orchestrators)))
-    out.extend(_merge_wave_alerts(wave_alerts))
+    out.extend(_merge_wave_alerts(wave_alerts, wave_anchors))
     # #4148 guard: a burst host that the A projection calls idle but whose run
     # source is unknown must not be drained. Name it once, and point at #4147.
     try:

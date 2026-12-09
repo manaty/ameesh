@@ -30,6 +30,14 @@ tient dans une échéance globale (`BUDGET_S`) : une politique ou un dépôt de
 projet lent fait conclure au doute (deux avis), jamais attendre le gel.
 Chaque commande git, jusque dans les aides (`local_commit`, `default_target`,
 `remote_branch`), ne prend que le temps qui reste.
+
+#10122 : le repli de la porte quand une famille est en pause (#6990) abaisse
+l'exigence sans changer un seul compte `reviews`. Un fichier suivi qui gagne
+le repli (`paused_family_reviews: 1` posé ou élargi sur la règle au compte
+maximal qui le couvre) est une baisse, nommée au journal ; l'ouverture ou la
+baisse de `reviews.paused_family_min_hours` aussi (`lowered_settings`). Un
+ordre owner signé qui couvre la baisse reste la voie explicite (sièges ou
+dérogation posés à la main, journalisés) : la sonde ne lit pas les décisions.
 """
 from __future__ import annotations
 
@@ -56,6 +64,8 @@ MAX_LISTED = 20
 BUDGET_S = 20.0
 #: #3572 : drapeaux `reviews` dont un passage true→false abaisse l'exigence
 FLAGS = ("exclude_author_family", "distinct_families")
+#: #10122 : seuil global du repli d'une famille en pause ; 0 = aucun repli
+PAUSED_MIN_HOURS = "paused_family_min_hours"
 #: l'échéance est relue tous les N fichiers d'un dépôt (boucle sans git)
 CHECK_EVERY = 512
 
@@ -90,13 +100,18 @@ class Lowered:
     after_class: str
     before_reviews: int
     after_reviews: int
+    #: #10122 : la baisse quand aucun compte ne bouge (repli d'une famille en pause)
+    reason: str = ""
 
     def to_dict(self) -> dict:
-        return {"project": self.project, "path": self.path,
+        data = {"project": self.project, "path": self.path,
                 "before_class": self.before_class,
                 "after_class": self.after_class,
                 "before_reviews": self.before_reviews,
                 "after_reviews": self.after_reviews}
+        if self.reason:
+            data["reason"] = self.reason
+        return data
 
 
 @dataclass(frozen=True)
@@ -133,15 +148,19 @@ class Detection:
     note: str = ""
     #: #3572 : drapeaux `reviews` passés de true à false (nom du drapeau)
     lowered_flags: tuple = ()
+    #: #10122 : réglages globaux abaissés (« clé avant→après »)
+    lowered_settings: tuple = ()
 
     @property
     def floor(self) -> int:
-        return 2 if (self.lowered or self.lowered_flags or self.errors) else 0
+        return 2 if (self.lowered or self.lowered_flags or self.lowered_settings
+                     or self.errors) else 0
 
     def to_dict(self) -> dict:
         return {"base": self.base, "head": self.head, "floor": self.floor,
                 "lowered": [item.to_dict() for item in self.lowered],
                 "lowered_flags": list(self.lowered_flags),
+                "lowered_settings": list(self.lowered_settings),
                 "hardened": self.hardened, "unchanged": self.unchanged,
                 "scans": [item.to_dict() for item in self.scans],
                 "unmeasured": [list(item) for item in self.unmeasured],
@@ -369,12 +388,38 @@ def _scan_files(canon_repo: str, base: str, head: str, project: str,
                 or after.reviews < before.reviews):
             lowered.append(Lowered(project, path, before_class, after_class,
                                    before.reviews, after.reviews))
+            continue
+        paused_before = _paused_fallback(base_loaded, path)
+        paused_after = _paused_fallback(head_loaded, path)
+        if paused_after and not paused_before:
+            # #10122 : même compte, mais la porte l'admet sur un avis quand la
+            # famille manquante est en pause : c'est une baisse.
+            lowered.append(Lowered(project, path, before_class, after_class,
+                                   before.reviews, after.reviews,
+                                   reason="paused_family_reviews 0→1"))
         elif (review.RANK[after_class] > review.RANK[before_class]
-              or after.reviews > before.reviews):
+              or after.reviews > before.reviews
+              or (paused_before and not paused_after)):
             hardened += 1
         else:
             unchanged += 1
     return tuple(lowered), hardened, unchanged, base_unreadable, len(tracked)
+
+
+def _paused_fallback(loaded, path: str) -> bool:
+    """#10122 : vrai si la porte admet `path` sur moins d'avis en pause de famille.
+
+    Même lecture que `lot_class` (#6990) : parmi les règles `train_reviews` qui
+    couvrent le chemin, toutes celles du compte maximal déclarent un
+    `paused_family_reviews` inférieur à ce compte.
+    """
+    entries = [(rule.reviews, rule.paused_family_reviews)
+               for rule in getattr(loaded, "rules", ()) or ()
+               if any(rx.fullmatch(path) for rx in rule.regexes)]
+    if not entries:
+        return False
+    top = max(count for count, _paused in entries)
+    return all(0 < paused < count for count, paused in entries if count == top)
 
 
 def _same_policy(before, after) -> bool:
@@ -384,7 +429,11 @@ def _same_policy(before, after) -> bool:
 
 
 def _flags(repo: str, base: str, head: str, deadline: Optional[Deadline]):
-    """#3572 : `(drapeaux abaissés, erreurs)` de `processus/mecanique.yaml`.
+    """#3572 : `(drapeaux abaissés, réglages abaissés, erreurs)` du document global.
+
+    #10122 : `reviews.paused_family_min_hours` qui s'ouvre (0→n) ou baisse
+    (n→m, 0 < m < n) ouvre plus tôt le repli d'une famille en pause : un
+    réglage abaissé, nommé « clé avant→après ».
 
     `exclude_author_family` / `distinct_families` valent pour tous les fichiers
     de tous les projets : leur passage true→false est une baisse, sans qu'aucun
@@ -398,14 +447,21 @@ def _flags(repo: str, base: str, head: str, deadline: Optional[Deadline]):
         before = read(base)
     except (mechanics.MechanicsError, canon_mod.CanonError):
         _check(deadline, mechanics.PATH)
-        return (), []
+        return (), (), []
     try:
         after = read(head)
     except (mechanics.MechanicsError, canon_mod.CanonError) as exc:
         _check(deadline, mechanics.PATH)
-        return (), ["%s illisible à la tête: %s" % (mechanics.PATH, str(exc)[:200])]
-    return tuple(name for name in FLAGS
-                 if getattr(before, name) and not getattr(after, name)), []
+        return (), (), ["%s illisible à la tête: %s"
+                        % (mechanics.PATH, str(exc)[:200])]
+    flags = tuple(name for name in FLAGS
+                  if getattr(before, name) and not getattr(after, name))
+    old = int(getattr(before, PAUSED_MIN_HOURS, 0) or 0)
+    new = int(getattr(after, PAUSED_MIN_HOURS, 0) or 0)
+    settings = ()
+    if new > 0 and (old <= 0 or new < old):
+        settings = ("reviews.%s %d→%d" % (PAUSED_MIN_HOURS, old, new),)
+    return flags, settings, []
 
 
 def _scan(cfg, canon_repo: str, base: str, head: str, project: str,
@@ -515,7 +571,7 @@ def _for_lot(cfg, repo: str, base, head, paths,
     hardened = unchanged = 0
     scans: list = []
     unmeasured: list = []
-    flags, errors = _flags(repo, start, head_commit, deadline)
+    flags, settings, errors = _flags(repo, start, head_commit, deadline)
     for project in declared:
         base_loaded, base_error = _load(repo, start, project, deadline)
         head_loaded, head_error = _load(repo, head_commit, project, deadline)
@@ -557,7 +613,8 @@ def _for_lot(cfg, repo: str, base, head, paths,
     return Detection(base=start, head=head_commit, lowered=tuple(lowered),
                      hardened=hardened, unchanged=unchanged,
                      scans=tuple(scans), unmeasured=tuple(unmeasured),
-                     errors=tuple(errors), note=note, lowered_flags=flags)
+                     errors=tuple(errors), note=note, lowered_flags=flags,
+                     lowered_settings=settings)
 
 
 def journal_text(lowering, *, limit: int = MAX_LISTED) -> str:
@@ -578,14 +635,20 @@ def journal_text(lowering, *, limit: int = MAX_LISTED) -> str:
         parts.append("%s: drapeau(x) abaissé(s) %s"
                      % (mechanics.PATH, ", ".join("%s true→false" % name
                                                   for name in flags)))
+    settings = [str(item) for item in data.get("lowered_settings") or () if item]
+    if settings:
+        parts.append("%s: réglage(s) abaissé(s) %s"
+                     % (mechanics.PATH, ", ".join(settings)))
     items = list(data.get("lowered") or ())
     if items:
         names = []
         for item in items[:limit]:
-            names.append("%s:%s %s/%s→%s/%s"
+            reason = str(item.get("reason") or "")
+            names.append("%s:%s %s/%s→%s/%s%s"
                          % (item.get("project"), item.get("path"),
                             item.get("before_class"), item.get("before_reviews"),
-                            item.get("after_class"), item.get("after_reviews")))
+                            item.get("after_class"), item.get("after_reviews"),
+                            " (%s)" % reason if reason else ""))
         tail = ""
         if len(items) > limit:
             tail = " (+%d autre(s))" % (len(items) - limit,)
