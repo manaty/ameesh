@@ -107,8 +107,8 @@ Its original `events.jsonl` trace remains available if the database fails.
 
 An interactive `ameesh attach` has no Recorder (#7047, design 5322 §2.2).
 `_attach_env` sets `AMEESH_ATTACH=1`, and the agent-mail hook
-(`attach_journal`) records the human prompt (`UserPromptSubmit`, author
-`human:<user>@<host>` of the attach) and the final answer (`Stop`:
+(`attach_journal`) records the human prompt (`UserPromptSubmit`) and the
+final answer (`Stop`:
 `last_assistant_message`, otherwise the assistant text after the last user
 entry of the transcript, subagents excluded) as `human_message` and
 `turn_end`, both with an R12 copy. Event ids are
@@ -119,6 +119,17 @@ only under the attach's own live lease (`attach:…` owner): a driven turn,
 even with an inherited `AMEESH_ATTACH`, keeps its Recorder alone. A database
 failure is reported on stderr; the turn and mail delivery go on. Harnesses
 without hooks (ACP) do not record attach exchanges.
+
+The prompt's author (#10070) is, first, the human of a verified distant grant
+(`AMEESH_ATTACH_HUMAN`). A local attach `attach:<user>@<host>` is written
+`human:X` when the canon proves the station is X's: the lease host is this
+host, every configured canon that declares the Host card resolves its
+`responsible` (`canon.resolve_human`) to the same `human:X`, none is
+untrusted, and `<user>@<host>` is one of X's `local_accounts`. A go typed
+there is then an accord of X (#7631, `check_accord_entry` compares the author
+with the approver). Otherwise (no owner, another user, canons that disagree,
+unreadable canon) the author stays `human:<user>@<host>` and its go is
+refused. Entries written before #10070 are not rewritten: retype the go.
 
 ## Readable thread and retention
 
