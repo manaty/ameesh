@@ -69,9 +69,15 @@ def calibrated_minutes(lot, history):
 
     Late estimates do not calibrate earlier predictions. Return the cohort
     size and ratio with every duration so the forecast remains inspectable.
+    #10087 (B de docs-01) : seules les estimations de même grandeur que la
+    cible calibrent — durée/effort pour un effort du module, durée/durée pour
+    une estimation humaine ; une cohorte mixte ne mesure ni l'un ni l'autre.
     """
+    from .estimates import estimate_metric
+    metric = estimate_metric(lot)
     samples = [h for h in history if not h.get("late")
-               and h.get("estimate_minutes") and h.get("actual_minutes") is not None]
+               and h.get("estimate_minutes") and h.get("actual_minutes") is not None
+               and (h.get("metric") or estimate_metric(h)) == metric]
     for h in samples:
         number(h["estimate_minutes"], "historical estimate", positive=True)
         number(h["actual_minutes"], "actual duration")
@@ -83,7 +89,7 @@ def calibrated_minutes(lot, history):
                     for h in cohort]) if cohort else 1.0
     estimate = number(lot.get("estimate_minutes"), "lot #%s estimate" % lot["id"], positive=True)
     # A measured zero is valid history, but a run always occupies some time.
-    return {"estimate_minutes": estimate, "calibration_ratio": ratio,
+    return {"estimate_minutes": estimate, "estimate_metric": metric, "calibration_ratio": ratio,
             "calibration_samples": len(cohort), "duration_minutes": max(estimate * ratio, 1 / 60)}
 
 
@@ -427,7 +433,8 @@ def _duration(lot, snapshot, history, human, quantity):
            "p80_basis": "same as p50" if p80 == p50 else basis}
     if calibration is not None:
         out.update(calibration_ratio=calibration["calibration_ratio"],
-                   calibration_samples=calibration["calibration_samples"])
+                   calibration_samples=calibration["calibration_samples"],
+                   estimate_metric=calibration["estimate_metric"])
     else:
         out.update(calibration_ratio=None, calibration_samples=0)
     if group is not None:
@@ -1174,7 +1181,7 @@ def project_snapshot(db, project, settings, *, canons=None, cfg=None):
     for row in rows:
         ident = int(row["id"])
         item = {key: row.get(key) for key in ("id", "type", "change_size", "estimate_minutes",
-                                             "created_ts", "footprint_paths")}
+                                             "estimate_source", "created_ts", "footprint_paths")}
         item.update(project=project, repository=row.get("app") or project,
                     depends_on=list(row.get("blocking_dependencies") or []),
                     conflicts_with=list(row.get("open_conflicts") or []),

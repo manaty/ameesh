@@ -71,10 +71,32 @@ class SameMetricTest(unittest.TestCase):
         from ameesh import capacity_plan
         history = estimates.build([_module(1, 12), _module(2, 12), _module(3)],
                                   now=NOW)["lots"]
-        lot = {"id": 9, "type": "bug", "change_size": "s", "estimate_minutes": 10}
+        lot = {"id": 9, "type": "bug", "change_size": "s", "estimate_minutes": 10,
+               "estimate_source": "module"}
         out = capacity_plan.calibrated_minutes(lot, history)
         self.assertEqual((out["calibration_ratio"], out["calibration_samples"]), (12.0, 3))
         self.assertEqual(out["duration_minutes"], 120.0)
+
+    def test_capacity_calibration_mixed_history(self):
+        # B de docs-01 : un lot du module (10 estimées, effort 12, durée 2 h)
+        # parmi neuf lots humains (100 estimées, durée 2 h). La cible du
+        # module ne se calibre que sur le module (×12), la cible humaine que
+        # sur les humains (×1,2) ; ni l'une ni l'autre ne rend 12 min.
+        from ameesh import capacity_plan
+        rows = [_module(1, 12)] + [_row(i, "orch", 100, 120, source="design")
+                                   for i in range(2, 11)]
+        history = estimates.build(rows, now=NOW)["lots"]
+        target = {"id": 20, "type": "bug", "change_size": "s", "estimate_minutes": 10}
+        module = capacity_plan.calibrated_minutes(dict(target, estimate_source="module"),
+                                                  history)
+        self.assertEqual((module["estimate_metric"], module["calibration_ratio"],
+                          module["calibration_samples"], module["duration_minutes"]),
+                         ("effort", 12.0, 1, 120.0))
+        human = capacity_plan.calibrated_minutes(dict(target, estimate_source="design"),
+                                                 history)
+        self.assertEqual((human["estimate_metric"], human["calibration_ratio"],
+                          human["calibration_samples"], human["duration_minutes"]),
+                         ("duration", 1.2, 9, 12.0))
 
     def test_reference_bias_compares_effort_to_effort(self):
         rows = [_module(i, 12) for i in range(1, 6)] + [_module(6)]
