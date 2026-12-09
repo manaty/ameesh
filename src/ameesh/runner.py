@@ -7639,6 +7639,10 @@ class AgentWorker(threading.Thread):
         try:
             with self._preparing("choosing turn (accounts, budget, mail)"):
                 selected = self.pick()
+            if selected and selected.get("executor_ack"):
+                # #10086 : la sonde se solde sans tour de modèle — aucune
+                # session de lot à ouvrir ni à remettre de côté.
+                return selected
             with self._preparing("rotating session for lot"):
                 spec = self.rotate_for_lot(selected)
             return spec
@@ -7707,7 +7711,12 @@ class AgentWorker(threading.Thread):
             # #4164 (B1 cx2) : la sonde d'un compte épuisé n'est réservée que
             # pour un tour réellement choisi ; perdue (autre agent), la
             # consigne repart en attente comme ci-dessus.
-            if not self._credits_claim():
+            # #10086 : un accusé de sonde ne consomme aucun modèle — il ne
+            # prend pas la sonde bornée d'un compte épuisé (le prochain tour
+            # réel la réservera).
+            if spec.get("executor_ack"):
+                self._credits_candidate = None
+            elif not self._credits_claim():
                 if spec.get("kind") == "prompt":
                     registry.restore_prompt(self.db, self.name, self.runner.runner_id,
                                             self.epoch)
@@ -9553,6 +9562,13 @@ class AgentWorker(threading.Thread):
         # réellement servis ; plusieurs attributions différentes = ambigu, le
         # tour reste non attribué (jamais deviné, jamais une autorité).
         attribution = cost_attribution.from_messages(retenus)
+        # #10086 : un lot dont TOUT le courrier actif est une sonde de santé se
+        # solde par un accusé d'exécuteur, sans tour de modèle (le passif reste
+        # pour le tour suivant). Le marqueur est posé ici pour que le choix du
+        # tour n'ouvre ni session de lot ni sonde de crédit fournisseur.
+        actifs = [m for m in retenus if not mail.passive_reason(m)]
+        executeur = bool(actifs) and not getattr(self.runner, "mediated", False) \
+            and all(mail.executor_probe(m, self.name) for m in actifs)
         # #2810 : le tour choisi sert ces messages. Publié sous le verrou de
         # préemption : le NOTIFY de l'un d'eux, traité après `_pick`, ne
         # l'arrêtera pas ; une demande pour un AUTRE message, elle, reste un
@@ -9566,6 +9582,7 @@ class AgentWorker(threading.Thread):
             "candidats": list(messages),
             "remaining": reste,
             "attribution": attribution,
+            "executor_ack": executeur,
             "_etapes": self._etapes_initiales(retenus),
         }
 
@@ -9919,6 +9936,121 @@ class AgentWorker(threading.Thread):
                 log("[%s] could not cancel the reservation (%s)"
                     % (self.name, exc))
 
+    def _sonde_sans_tour(self, spec: dict) -> bool:
+        """#10086 : cette sonde peut-elle être soldée par l'exécuteur ?
+
+        Vrai seulement si le tour ne porte que des sondes de santé, sur un
+        exécuteur local, et si la cible est libre et sans erreur au moment du
+        lancement. Un doute (état illisible, agent bloqué) rend faux : le tour
+        part alors au harnais comme avant, sans jamais masquer une erreur.
+        """
+        if getattr(self.runner, "mediated", False):
+            return False
+        rows = spec.get("rows") or ()
+        if not rows or not spec.get("turn_id"):
+            return False
+        if any(mail.executor_probe(row, self.name) is None for row in rows):
+            return False
+        try:
+            etat = registry.get(self.db, self.name) or self.agent or {}
+        except db_mod.DbError:
+            return False
+        if etat.get("last_error"):
+            return False
+        return etat.get("status") in (None, "", "idle", "queued")
+
+    def _solder_sonde(self, spec: dict, jeton: str, ids: list[int]) -> bool:
+        """#10086 : solde une sonde de santé sans tour de modèle.
+
+        Même protocole de remise que le harnais (réservation fencée, remise,
+        ressource de tour), puis l'accusé que la sonde attend est déposé par
+        l'exécuteur lui-même, la ressource est fermée et le tour est clos à
+        coût nul. Les faits restent ceux que `vm_probe_receipt` (#6298) et
+        `sante-courrier.py` (#1155) vérifient : message remis, accusé de la
+        persona sur son hôte, ressource terminée, `last_turn_ts` à jour et
+        aucun `last_error`.
+        """
+        rows = {}
+        for row in spec.get("rows") or ():
+            try:
+                rows[int(row["id"])] = row
+            except (KeyError, TypeError, ValueError):
+                continue
+        sondes = []
+        for mid in ids:
+            sonde = mail.executor_probe(rows.get(mid), self.name)
+            if sonde is None:
+                log("[%s] health probe turn has a non-probe message: normal turn"
+                    % self.name)
+                self._courrier_lance = False
+                return self._run_turn_settled(
+                    dict(spec, executor_ack=False),
+                    close_mail=lambda result: self._close_turn_mail(
+                        spec, jeton, ids, result))
+            sondes.append((mid, sonde))
+        turn_id = spec["turn_id"]
+        self._open_turn_resource(turn_id, None)
+        if not getattr(self, "_turn_open", False):
+            log("[%s] health probe not acknowledged: turn resource unavailable"
+                % self.name)
+            try:
+                mail.release(self.db, self.name, jeton, ids)
+            except db_mod.DbError:
+                pass
+            return False
+        try:
+            livres = mail.deliver(self.db, self.name, self.runner.runner_id,
+                                  self.epoch, jeton, ids)
+        except db_mod.DbError as exc:
+            livres = []
+            log("[%s] health probe delivery not settled (%s)"
+                % (self.name, exc))
+        if sorted(livres) != sorted(ids):
+            manquants = sorted(set(ids) - set(livres))
+            if manquants:
+                try:
+                    mail.release(self.db, self.name, jeton, manquants)
+                except db_mod.DbError:
+                    pass
+            self._close_turn_resource(turn_id, None)
+            log("[%s] health probe not acknowledged: %d message(s) not delivered"
+                % (self.name, len(manquants)))
+            return False
+        self._courrier_lance = True  # remis : aucun `close_mail` ne le libère
+        host = (getattr(self.runner, "host", None)
+                or (self.agent or {}).get("host")
+                or getattr(getattr(self, "cfg", None), "host", None))
+        for mid, sonde in sondes:
+            try:
+                mail.send(self.db, self.name, self.name, sonde["corps"],
+                          host=host, payload={"ack": True, "executeur": True},
+                          thread=False,
+                          idempotency_key="sonde-executeur-%s-%s" % (turn_id, mid))
+            except (db_mod.DbError, ValueError) as exc:
+                self._close_turn_resource(turn_id, None)
+                log("[%s] health probe acknowledgement not deposited (%s)"
+                    % (self.name, exc))
+                return False
+        self._close_turn_resource(turn_id, None)
+        try:
+            closed = registry.end_turn(
+                self.db, self.name, self.runner.runner_id, self.epoch,
+                status="idle",
+                status_text="health probe acknowledged by executor (no model turn)",
+                error=None, cost_usd=0.0, turn_id=turn_id)
+        except db_mod.DbError as exc:
+            log("[%s] health probe turn not closed (%s)" % (self.name, exc))
+            return False
+        self.last_activity = time.monotonic()
+        self._turn_end_mono = self.last_activity  # #3451
+        wake = getattr(self.runner, "wake_all", None)
+        if wake is not None:
+            wake.set()
+        log("[%s] health probe acknowledged by executor: %s (turn %s, no model "
+            "turn)" % (self.name, ", ".join(s["genre"] for _, s in sondes),
+                       turn_id[:8]))
+        return bool(closed)
+
     def _core_interruption(self) -> str | None:
         """#7673 : la cause d'un tour coupé par le cœur, ou None.
 
@@ -10051,6 +10183,15 @@ class AgentWorker(threading.Thread):
         _texte, retenus, reste = mail.prompt_for(self.db, candidats, kind=kind,
                                                  budget=budget, envelopes=envelopes,
                                                  en_retard_avant=retard)
+        # #10086 : un tour de sonde ne réserve que les sondes ; le courrier
+        # passif qui les accompagne reste pour le tour suivant (il n'a rien
+        # demandé). Le filtre est refait ici sur le choix réel, jamais deviné.
+        if spec.get("executor_ack"):
+            sondes = [m for m in retenus if mail.executor_probe(m, self.name)]
+            if sondes:
+                retenus = sondes
+            else:
+                spec = dict(spec, executor_ack=False)
         jeton = mail.new_token()
         try:
             reserves = mail.reserve(
@@ -10083,6 +10224,8 @@ class AgentWorker(threading.Thread):
                     # #6005 : la réservation peut différer de la sélection —
                     # l'attribution suit les messages RÉELLEMENT servis.
                     attribution=cost_attribution.from_messages(inclus))
+        if spec.get("executor_ack") and self._sonde_sans_tour(spec):
+            return self._solder_sonde(spec, jeton, ids)
         self._courrier_lance = False
         return self._run_turn_settled(
             spec,
