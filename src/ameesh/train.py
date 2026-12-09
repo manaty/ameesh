@@ -503,31 +503,23 @@ class Engine:
             if self.policy.build_beta and (state.get("plan") or {}).get("diagnostic"):
                 raise TrainError("diagnostic CI is disabled during build/beta")
             if state["phase"] == "composing":
-                # Bounded by the number of admissions: no CI is dispatched
-                # while incompatible contexts and their dependents are removed.
-                while state["members"]:
-                    try:
-                        state = self._plan(state, state["members"], now)
-                        break
-                    except MemberDeferred as exc:
-                        if exc.admission not in [identity(r) for r in state["members"]]:
-                            raise TrainError("composition deferred an unknown admission") from exc
-                        candidates = [r for r in state["members"] if identity(r) != exc.admission]
-                        available = ordered(candidates, self.ports.dependencies(candidates))
-                        kept = {identity(r) for r in available}
-                        deferred = [r for r in state["members"] if identity(r) not in kept]
-                        state["deferred"].extend(deferred)
-                        state.setdefault("selection", []).append(dict(
-                            admission=exc.admission, reason=str(exc),
-                            deferred=[identity(r) for r in deferred]))
-                        state["members"] = available
-                        state = self._save(state)
-                if state["phase"] == "composing":
-                    state["phase"] = "empty"
-                    state = self._save(state)
+                state = self._compose(state, now)
+                if state["phase"] == "empty":
                     return {"result": "empty", "selection": state.get("selection", [])}
             if state["phase"] == "publishing":
-                self._current(state)
+                try:
+                    self._current(state)
+                except MemberDeferred as exc:
+                    # #10143 : la requalification d'avant publication refuse
+                    # un seul membre (lecture d'auteurs hors budget, nexlink
+                    # #6625). Rien n'est publié : le plan se recompose sans
+                    # lui, comme à la composition, au lieu de tenir la cible
+                    # en `draining` jusqu'à un abandon manuel.
+                    shrunk = self._defer_unpublished(state, exc, now)
+                    if shrunk is None:
+                        raise
+                    state, result = shrunk
+                    return result
                 self._held()
                 # Idempotent compare-and-swap publication of an immutable ref.
                 try:
@@ -553,6 +545,18 @@ class Engine:
                     return {"result": "publication-uncertain", "error": str(exc)}
                 except TrainObjectMissing:
                     raise
+                except MemberDeferred as exc:
+                    # #10143 : la même requalification, relue par le port
+                    # avant son push. Publication prouvée absente seulement.
+                    shrunk = self._defer_unpublished(state, exc, now)
+                    if shrunk is not None:
+                        state, result = shrunk
+                        return result
+                    if not state.get("publication_uncertain"):
+                        state["publication_uncertain"] = True
+                        state = self._save(state)
+                    self.ports.notify(str(exc), state)
+                    return {"result": "publication-uncertain", "error": str(exc)}
                 except TrainError as exc:
                     # A push may have succeeded despite a lost response.
                     # Keep the immutable publication intent for reconciliation.
@@ -659,6 +663,16 @@ class Engine:
                         state["phase"] = "publishing"
                     state["error"] = str(exc)
                     state = self._save(state)
+                    if previous_phase == "publishing" and state["phase"] == "draining" \
+                            and self._never_published(state):
+                        # #10143 : un refus avant tout effet distant. Ni feu,
+                        # ni référence publiée, donc aucune CI ne viendra :
+                        # attendre la passe suivante (une heure sans
+                        # événement) tenait la cible pour rien (#7885 (1)).
+                        return self._drained_terminal(
+                            state, "%s; plan never published, no fire and no CI "
+                            "run: invalidated without promotion" % exc,
+                            stage="publication")
                 self.ports.notify(str(exc), state)
             refused = {"result": "refused", "error": str(exc)}
             if state is not None and state.get("phase") == "draining":
@@ -672,6 +686,87 @@ class Engine:
             if state is None or state.get("phase") in TERMINAL:
                 self.ports.release(epoch)
                 self.epoch = None
+
+    def _compose(self, state, now):
+        """Compose `state["members"]`, deferring refused admissions.
+
+        Bounded by the number of admissions: no CI is dispatched while
+        incompatible contexts and their dependents are removed. Returns the
+        saved state, in `publishing` or (nothing left) `empty`."""
+        while state["members"]:
+            try:
+                return self._plan(state, state["members"], now)
+            except MemberDeferred as exc:
+                state = self._without(state, state["members"], exc)
+                state = self._save(state)
+        state["phase"] = "empty"
+        return self._save(state)
+
+    def _without(self, state, members, exc):
+        """Retire l'admission refusée et ses dépendants, avec la trace."""
+        if exc.admission not in [identity(r) for r in members]:
+            raise TrainError("composition deferred an unknown admission") from exc
+        candidates = [r for r in members if identity(r) != exc.admission]
+        available = ordered(candidates, self.ports.dependencies(candidates))
+        kept = {identity(r) for r in available}
+        deferred = [r for r in members if identity(r) not in kept]
+        state.setdefault("deferred", []).extend(deferred)
+        state.setdefault("selection", []).append(dict(
+            admission=exc.admission, reason=str(exc),
+            deferred=[identity(r) for r in deferred]))
+        state["members"] = available
+        return state
+
+    def _never_published(self, state):
+        """#10143 : ni feu ni référence distante du plan, lue sous le bail.
+
+        Une lecture impossible (y compris un objet manquant) ne prouve rien."""
+        if state.get("fire"):
+            return False
+        try:
+            return self._unpublished(state)
+        except TrainError:
+            return False
+
+    def _defer_unpublished(self, state, exc, now):
+        """#10143 : un membre refusé avant publication sort du plan.
+
+        La composition n'a encore produit aucun effet distant (référence du
+        plan lue absente, aucun feu) : la réduire est la même opération que
+        le report de composition, jamais une éjection de file. Le paquet
+        recomposé est publié à la passe suivante, relancée tout de suite
+        (`recheck`). Rend `(état, résultat)`. Une publication possible
+        (référence présente ou illisible) garde le plan immuable : None,
+        l'appelant garde son refus.
+        """
+        plan = state.get("plan") or {}
+        if plan.get("diagnostic") or not self._never_published(state):
+            # Un plan de diagnostic teste un ensemble exact : le réduire
+            # changerait la question posée.
+            return None
+        members = list(plan.get("members") or ())
+        refused = [r for r in members if identity(r) == exc.admission]
+        state = self._without(state, members, exc)
+        state["phase"] = "composing"
+        state.pop("publication_uncertain", None)
+        state = self._save(state)
+        note = getattr(self.ports, "note_deferred", None)
+        if callable(note) and refused:
+            problem = note(refused[0], "deferred before publication: %s" % exc)
+            if problem:
+                self.ports.notify("deferral note not written: %s" % problem, state)
+        self.ports.notify("train member deferred before publication: %s" % exc, state)
+        state = self._compose(state, now)
+        result = {"result": "deferred", "selection": state.get("selection", []),
+                  "recheck": True}
+        if state["phase"] == "empty":
+            result["result"] = "empty"
+            result.pop("recheck")
+        else:
+            result["plan"] = state["plan"]
+        # L'état rendu remplace celui de l'appelant : son `finally` rend la
+        # réservation d'un plan devenu vide.
+        return state, result
 
     def _prevalidation_red(self, state, exc):
         """Arrête un paquet dont la prévalidation a exécuté et échoué.
