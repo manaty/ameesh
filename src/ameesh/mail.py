@@ -1387,6 +1387,64 @@ def is_probe(row: Any) -> bool:
     return bool(_payload(row).get("vm_probe"))
 
 
+#: #10086 : jeton d'une sonde staging (`sante-courrier.py --sonde`, #1155).
+_SONDE_STAGING = re.compile(r"^sonde-staging-[0-9a-f]{6,64}$")
+#: #10086 : ligne exacte de la consigne d'une sonde staging d'avant le
+#: marqueur `payload.sonde_staging` : le corps reste reconnu.
+_SONDE_STAGING_LIGNE = re.compile(
+    r"(?m)^agent-mail send (\S+) --ack (sonde-staging-[0-9a-f]{6,64})[ \t]*$")
+#: #10086 : l'en-tête du corps de la sonde staging (#1155).
+_SONDE_STAGING_ENTETE = "Sonde de sante staging (#1155)"
+
+
+def executor_probe(row: Any, recipient: str) -> dict | None:
+    """#10086 : la sonde de santé que l'exécuteur peut solder sans tour de modèle.
+
+    Rend ``{"genre": "vm", "nonce": n, "corps": "VM-PROBE-ACK <n>"}`` pour le
+    courrier de retour VM (``payload.vm_probe``, #6298, expéditeur
+    ``vm-adapter``), ou ``{"genre": "staging", "jeton": j, "corps": …}`` pour
+    la sonde staging (#1155, expéditeur système ``ameesh``).
+
+    Le dépôt staging porte ``payload.sonde_staging.jeton`` (#10086). Un corps
+    de l'ancienne version n'est reconnu que s'il est exactement la consigne
+    système : même expéditeur, en-tête ``Sonde de sante staging (#1155)`` et
+    ligne ``agent-mail send <recipient> --ack <jeton>``. Toute autre forme
+    reste un message ordinaire, jamais un accusé automatique : une consigne
+    citée par un agent ou un humain ne se solde pas sans être lue.
+    """
+    if not row:
+        return None
+    exp = str(row.get("sender") or "")
+    dest = str(row.get("recipient") or "")
+    if dest and dest != recipient:
+        return None
+    payload = _payload(row)
+    vm = payload.get("vm_probe")
+    if isinstance(vm, dict) and exp == "vm-adapter":
+        nonce = vm.get("nonce")
+        if isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce):
+            return {"genre": "vm", "nonce": nonce,
+                    "corps": "VM-PROBE-ACK " + nonce}
+        return None
+    if exp != "ameesh":
+        return None
+    staging = payload.get("sonde_staging")
+    jeton = staging.get("jeton") if isinstance(staging, dict) else None
+    if isinstance(jeton, str) and _SONDE_STAGING.match(jeton):
+        return {"genre": "staging", "jeton": jeton,
+                "corps": "Sonde de sante staging (#1155) : accuse executeur, "
+                         "jeton " + jeton}
+    corps = str(row.get("body") or "")
+    if not corps.startswith(_SONDE_STAGING_ENTETE):
+        return None
+    for nom, ligne_jeton in _SONDE_STAGING_LIGNE.findall(corps):
+        if nom == recipient and _SONDE_STAGING.match(ligne_jeton):
+            return {"genre": "staging", "jeton": ligne_jeton,
+                    "corps": "Sonde de sante staging (#1155) : accuse "
+                             "executeur, jeton " + ligne_jeton}
+    return None
+
+
 def is_urgent(row: Any) -> bool:
     """Un événement `urgent` perce le regroupement (C9)."""
     return bool(message_payload(row).get("urgent"))

@@ -36,8 +36,13 @@ Read-only checks, then one real delivery probe:
   human channel, read from the registry (never a hard-coded identity);
 * probe: a system message is dropped to one DRIVEN and FREE persona of the host
   (live lease, not in a turn, not paused by the operator); within ``--attente``
-  the persona must answer it with a tool call (``agent-mail send <self> --ack
-  <token>``) AND the turn that received it must end -> KO otherwise. A persona
+  the persona must answer it (``agent-mail send <self> --ack <token>``) AND the
+  turn that received it must end -> KO otherwise. Since #10086 the runner may
+  acknowledge a probe-only delivery itself, without a model turn: the same
+  facts are required (the persona's own ack on its host, a finished turn with
+  ``last_turn_ts`` past delivery, no error), so the probe proves delivery and a
+  live runner, not that a model turn ran. A probe that lands in a real turn
+  still proves the working tools. A persona
   already in a turn only queues the message until its current turn ends, and a
   persona paused by the operator keeps ``status`` idle but its runner refuses
   the turn: probing either would measure its queue, not the host's chain, so
@@ -67,7 +72,11 @@ Read-only checks, then one real delivery probe:
   is recorded when the harness
   starts, before a refused harness exits 127 (#1460): only the answer proves a
   real turn with working tools, and a failed or blocked turn after delivery is
-  KO at once. The answer alone is not enough either: a blocked harness can
+  KO at once. Since #10086 an executor-acked probe has no harness at all: the
+  answer is the runner's, the finished turn is its own zero-cost close — that
+  verdict proves the mail chain and the runner, and says so in
+  ``accuse_executeur``. The answer alone is not enough either: a blocked
+  harness can
   answer the tool and then stay alive until its timeout, so the turn's end
   (``last_turn_ts``) is required too — unless the target is working a lot in
   ``build``/``qa``: that long turn does real work, the report names it (``travail``)
@@ -743,10 +752,17 @@ def selection(db, pool: list[dict], sonde: str, borne: float, now: float,
     return cible, "remplacante %s : %s" % (cible["name"], motif), remplacement
 
 
+def ack_message(db, name: str, jeton: str) -> dict | None:
+    """The persona's own ack row, even if its next hook already delivered it."""
+    for m in mail.history(db, name, limit=mail.UNREAD_LIMIT):
+        if m.get("sender") == name and jeton in (m.get("body") or ""):
+            return m
+    return None
+
+
 def answered(db, name: str, jeton: str) -> bool:
     """The persona's own ack, even if its next hook already delivered it."""
-    return any(m.get("sender") == name and jeton in (m.get("body") or "")
-               for m in mail.history(db, name, limit=mail.UNREAD_LIMIT))
+    return ack_message(db, name, jeton) is not None
 
 
 def failed_turn(db, name: str, delivered: float, row: dict | None = None) -> str:
@@ -934,7 +950,12 @@ def _probe(db, row: dict, sha: str, attente: float,
         message_id = mail.send(db, work.SYSTEM_SENDER, row["name"], corps, kind="event",
                                payload={"staging": {
                                    "hote": hote_mesure, "sha": sha or "",
-                                   "destinataire_hote": row.get("host") or ""}})
+                                   "destinataire_hote": row.get("host") or ""},
+                                   # #10086 : l'exécuteur reconnaît la sonde
+                                   # sans lire le corps et l'accuse sans tour
+                                   # de modèle. Le corps reste la consigne
+                                   # lisible pour la personne qui la reçoit.
+                                   "sonde_staging": {"jeton": jeton}})
     except storage.RecipientRetired:
         # #4902 : retrait committe depuis revalider() : rien n'est depose, donc
         # rien n'est mesure sur l'hote. Non concluant, jamais un KO (canon §3).
@@ -968,7 +989,13 @@ def _probe(db, row: dict, sha: str, attente: float,
                 # #6013 : le tour de sonde a commence ; le sommeil revient
                 # avant sa fin, aucun autre tour ne s'ouvre ensuite
                 retablir_sommeil(db, siege_)
-            repondu = repondu or answered(db, row["name"], jeton)
+            accuse = ack_message(db, row["name"], jeton)
+            repondu = repondu or accuse is not None
+            if accuse is not None and "accuse_executeur" not in out:
+                # #10086 : dit si l'accusé vient de l'exécuteur (aucun tour de
+                # modèle) ou d'un harnais réel — la preuve n'est pas la même.
+                out["accuse_executeur"] = bool(
+                    mail.message_payload(accuse).get("executeur"))
             # one registry read for both verdicts: a turn ending in error
             # between two reads must not be taken for a clean end
             echec = failed_turn(db, row["name"], livre, etat)
@@ -978,8 +1005,9 @@ def _probe(db, row: dict, sha: str, attente: float,
             if not repondu:
                 out["tour"] = "remis, sans reponse de l'outil"
             elif turn_finished(db, row["name"], livre, etat):
-                # the answer proves the tool ran, the end of the turn proves the
-                # harness finished it (dev4/47164: ack then alive until timeout)
+                # the answer proves the persona or its runner answered; the end
+                # of the turn proves the harness finished it (dev4/47164: ack
+                # then alive until timeout)
                 return dict(out, delai_s=round(time.monotonic() - debut, 1), tour="ok")
             else:
                 travail = travail_en_cours(db, row["name"])
