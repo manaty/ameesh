@@ -187,11 +187,13 @@ RESERVE = 0.10
 #: aucun profil de compte ne fournit son `reserve_usd`
 DEFAULT_RESERVE_USD = 2.0
 #: #7006 : marge de résumé d'un agent critique. Il quitte son compte de session
-#: à sa saturation (100 %) ; or le tour de résumé d'une rotation est refusé sur
-#: une jauge saturée (`account_turn.summary_possible`) : sans cette marge, la
-#: bascule ne peut jamais résumer et repart du brief déterministe. Le critique
-#: quitte donc son compte `SUMMARY_MARGIN` avant 100 %, tant que le résumé sous
-#: l'ancien compte est encore possible. Les jauges sont publiées arrondies au
+#: à sa saturation (100 %, ou son plafond fixe : `cap`, organisation, overage —
+#: #10085) ; or le tour de résumé d'une rotation est refusé sur une jauge
+#: saturée ou au-delà de ce plafond (`account_turn.summary_possible`) : sans
+#: cette marge, la bascule ne peut jamais résumer et repart du brief
+#: déterministe. Le critique quitte donc son compte `SUMMARY_MARGIN` avant
+#: cette limite, tant que le résumé sous l'ancien compte est encore possible ;
+#: la marge prime le maintien de 2 h après une bascule (#7441). Les jauges sont publiées arrondies au
 #: point : le dernier relevé avant 100 % vaut 0,99 (incident du 11/11), une
 #: marge d'un point suffirait tout juste — deux points gardent un relevé
 #: d'avance et couvrent le tour de résumé lui-même.
@@ -3477,8 +3479,10 @@ def choose(db, host: str, harness: str, items: list[Profile], book, *,
                 else None)
         # #7441: a pace threshold alone cannot rotate a persona within two
         # hours. Absolute caps, invalid profiles, provider refusals, holds and
-        # actual saturation retain their existing priority.
-        dwell = (own is not None and last_switch
+        # actual saturation retain their existing priority. #10085 (review
+        # #52424): so does the summary margin — retained inside it, the account
+        # reaches its fixed cap and the rotation can no longer summarize.
+        dwell = (near is None and own is not None and last_switch
                  and last_switch.get('to_account') == own.name
                  and 0 <= now - float(last_switch['at_ts']) < 2 * 3600)
         if (dwell and own in candidates and own.name not in ecartes
@@ -3486,7 +3490,7 @@ def choose(db, host: str, harness: str, items: list[Profile], book, *,
                 and own_ev.unpaced_ok and not own_ev.problems and placeable(own_ev, now)
                 and not any(g.used_at(now) >= 1 for g in own_ev.gauges)):
             target = planned_account
-            if target is None and (not own_ev.ok or near is not None):
+            if target is None and not own_ev.ok:
                 for profile in items:
                     ev(profile)
                 alternatives = rank([p for p in candidates if p.name != own.name

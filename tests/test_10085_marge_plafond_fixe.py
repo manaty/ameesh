@@ -59,6 +59,30 @@ class MargeSousPlafondFixeTest(_MargeBase):
         self.assertIn("summary margin", choix.reason)
         self.assertTrue(self._summary_possible_on("primaire")[0])
 
+    def test_la_marge_prime_le_maintien_apres_une_bascule_recente(self):
+        # revue #52424 : le runner passe `agent` ; une bascule vers primaire il
+        # y a 30 min ouvrait le maintien #7441, qui retenait primaire dans la
+        # marge jusqu'à 90 %, où le résumé n'est plus possible
+        self.db.execute("TRUNCATE account_switches")
+        store = accounts.storage.of(self.db).accounts
+        store.record_agent_switch(self.cfg.host, "claude", from_account="secondaire",
+                                  to_account="primaire", reason="previous switch",
+                                  agent="pilote")
+        row = store.last_agent_switch("claude", "pilote")
+        self.db.execute("UPDATE account_switches SET at = to_timestamp(%s) WHERE id = %s",
+                        (self.now - 1800, row["id"]))
+        self.gauges = {"primaire": self._reading(0.885),
+                       "secondaire": self._reading(0.30)}
+        choix = self._choose(critical=True, session_account="primaire", agent="pilote")
+        self.assertEqual(getattr(choix.profile, "name", None), "secondaire", choix.why)
+        self.assertFalse(choix.retained)
+        self.assertIn("summary margin", choix.why)
+        self.assertTrue(self._summary_possible_on("primaire")[0])
+        # sous la marge, le maintien tient toujours (#7441 inchangé)
+        self.gauges["primaire"] = self._reading(0.85)
+        choix = self._choose(critical=True, session_account="primaire", agent="pilote")
+        self.assertEqual(getattr(choix.profile, "name", None), "primaire")
+
     def test_non_critique_inchange(self):
         # la marge reste propre aux critiques (#7006) : un non-critique sous
         # son rythme n'est pas déplacé par elle
