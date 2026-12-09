@@ -3657,6 +3657,18 @@ class WorkItems(Domain):
         """
 
     @abc.abstractmethod
+    def note_evidence(self, item_id: int, state: str, text: str, actor: str,
+                      evidence: dict, *, once: bool = False) -> None:
+        """#10147 : une note de mécanique et sa preuve structurée.
+
+        La ligne porte `work_item_events.evidence` (la preuve du repli de
+        famille en pause) ; aucune écriture à texte libre du journal ne
+        remplit cette colonne, la note seule ne prouve donc rien. Écrivain
+        système seul (l'exécuteur médié ne l'a pas : opération refusée au
+        contrat L107), `once` sérialise et n'insère pas un texte déjà présent.
+        """
+
+    @abc.abstractmethod
     def record_designation_mark(self, item_id: int, state: str, text: str, actor: str,
                                 evidence: dict) -> None:
         """#6365 : journalise la marque de désignation — ou, #8118, de

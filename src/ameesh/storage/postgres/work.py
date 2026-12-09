@@ -2425,6 +2425,32 @@ class WorkItems(interface.WorkItems):
         self.db.execute("UPDATE work_items SET updated_at = now() WHERE id = %s",
                         (int(item_id),))
 
+    def note_evidence(self, item_id, state, text, actor, evidence, *,
+                      once=False) -> None:
+        """#10147 : la note de mécanique et sa preuve structurée ; écrivain
+        système hors du contrat L107 (aucune écriture à texte libre ne remplit
+        `evidence`)."""
+        if not isinstance(evidence, dict) or not evidence:
+            raise DbError("evidence note without its structured evidence")
+        if once:
+            with self.db.transaction() as tx:
+                rows = tx.query("SELECT state FROM work_items WHERE id = %s FOR NO KEY UPDATE",
+                                (int(item_id),))
+                if not rows:
+                    raise DbError("lot %s not found" % item_id)
+                if tx.query("SELECT id FROM work_item_events"
+                            " WHERE work_item_id = %s AND note = %s"
+                            "   AND evidence IS NOT NULL LIMIT 1",
+                            (int(item_id), text)):
+                    return
+                WorkItems(tx).note_evidence(item_id, rows[0]["state"], text, actor,
+                                            evidence)
+            return
+        self._event(int(item_id), state, text, actor, evidence=evidence,
+                    actual_state=True)
+        self.db.execute("UPDATE work_items SET updated_at = now() WHERE id = %s",
+                        (int(item_id),))
+
     def record_designation_mark(self, item_id, state, text, actor, evidence) -> None:
         """#6365 : la marque de désignation — ou, #8118, de continuation — et
         sa preuve structurée ; écrivain système hors du contrat L107, appelé

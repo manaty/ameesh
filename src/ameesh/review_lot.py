@@ -1250,7 +1250,7 @@ def _validated_on_merge(db, item: dict, *, merged: str,
 
 
 def _fallback_claims(ops, lot: int, db=None) -> list:
-    """#7012 : les marques de repli lisibles du journal du lot, sans conclure.
+    """#7012 : les marques de repli authentifiées du journal du lot, sans conclure.
 
     Une marque dit que la porte a admis le lot par repli d'une famille en
     pause (#6990), sur le gel qu'elle nomme. Elle ne prouve pas que ce gel est
@@ -1258,13 +1258,19 @@ def _fallback_claims(ops, lot: int, db=None) -> list:
     séparée permet au rattrapage de distinguer « aucun repli dû » (une classe
     non légère ordinaire, terminale) d'un « repli réclamé mais non prouvé »
     (une mission due, à réessayer quand le clone la prouve). Un journal
-    illisible ne rend aucune marque : rien n'est supposé."""
+    illisible ne rend aucune marque : rien n'est supposé.
+
+    #10147 : la note est un index libre (`work note --actor`) ; seule une ligne
+    écrite par la porte avec sa preuve structurée compte
+    (`review_family_paused.authentic`). Une marque forgée n'ouvre ni ne
+    supprime aucune relecture."""
     from . import review_family_paused
     # #10138 : l'exception signée par l'owner ouvre la même relecture de la
     # famille nommée (`after`) sur la fusion ; seules ses marques revérifiées
     # contre la décision signée comptent (`_exception_claims`).
-    return (review_family_paused.recorded(
-        _noted(ops, lot, review_family_paused.FALLBACK_PREFIX))
+    return (review_family_paused.authentic(
+        _noted(ops, lot, review_family_paused.FALLBACK_PREFIX),
+        actor=work.SYSTEM_SENDER)
         + _exception_claims(db, ops, lot))
 
 
