@@ -1522,6 +1522,10 @@ class Evaluation:
     #: #8263 : retenu sur un relevé incomplet (`IncompleteCodexGauges`) — un
     #: doute, sans échéance : le compte peut se libérer au relevé suivant
     doubt: bool = False
+    #: #10172 (décision owner #249994 a) : retenu par son seul plafond
+    #: d'allure — aucun plafond fixe, d'organisation ou d'overage, aucune
+    #: fenêtre courte déclarée, aucun relevé douteux ne le retient
+    pace_only: bool = False
 
     @property
     def ok(self) -> bool:
@@ -2100,6 +2104,17 @@ def _release(profile: Profile, depasses, hard, now: float,
     return max(dated, key=lambda pair: pair[0])
 
 
+def relief_cap(profile: Profile, gauge, ceilings: dict, reserve: bool) -> float:
+    """#10172 (décision owner #249994 a) : la borne d'un tour de relecture au-delà
+    de l'allure — le plafond de fin de fenêtre du compte (`pace_ceiling`, ou
+    son relèvement `pace_ceiling_end` prouvé, #1176), moins la réserve des
+    critiques pour un non-critique (L242b). Les plafonds fixes s'y ajoutent
+    (`fixed_caps`) : ils retiennent déjà le compte avant elle."""
+    ceiling = ceilings.get(gauge.key)
+    value = ceiling.value if ceiling is not None else profile.pace_ceiling
+    return max(0.0, float(value) - (RESERVE if reserve else 0.0))
+
+
 def evaluate(book, profile: Profile, items: list[Profile], now: float,
              environ=None, *, record: bool = True, critical: bool = False,
              reserve: bool = False, model=None, probe: bool = False,
@@ -2219,6 +2234,14 @@ def evaluate(book, profile: Profile, items: list[Profile], now: float,
         # compte par défaut, que L242b écarte pour un agent critique. Seul un
         # plafond qui vaut aussi pour lui (compte, overage) est partageable.
         result.hard_all = any(label != CAP_LABEL_PRIMARY for _gauge, (_cap, label) in hard)
+        # #10172 : seul le plafond d'allure retient chaque fenêtre dépassée,
+        # par sa part écoulée — sous son plafond de fin de fenêtre
+        # (`pace_ceiling`, relevé ou non) moins la réserve des critiques, qui
+        # reste un plafond dur pour l'exception de relecture
+        result.pace_only = not hard and all(
+            result.limits[g.key][1] == "pace cap"
+            and g.used_at(now) < relief_cap(profile, g, result.ceilings, reserve)
+            for g in depasses)
         # an absolute cap first in the reason: the pace may be lower, it is
         # not what holds the account
         gauge, (cap, label) = hard[0] if hard else (depasses[0],
@@ -3620,6 +3643,13 @@ def choose(db, host: str, harness: str, items: list[Profile], book, *,
             invalides = no_valid_reason(harness, cache)
             why = "%sall %s accounts at threshold — %s" % (
                 pause_label(cache), harness, _label(cache))
+            # #10172 (décision owner #249994 a) : tous les comptes retenus par
+            # la seule allure — la marque finale le dit au registre, que la
+            # relecture d'une famille en pénurie lit (`review_pace_relief`)
+            if not sick and items and all(
+                    getattr(cache.get(p.name), "pace_only", False) for p in items):
+                from .review_pace_relief import PACE_ONLY_MARK
+                why += "; " + PACE_ONLY_MARK
             ecartes_why = []
             frappes = _paused_names(pauses, cache, now) - retenus - conflits
             if conflits:

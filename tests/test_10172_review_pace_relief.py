@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10172 (décision owner #249994 a) : relecture d'une famille en pénurie au-delà
+du plafond d'allure, jamais au-delà d'un plafond dur ni de l'overage."""
+import unittest
+
+from ameesh import review_designation as rd, review_pace_relief as relief
+from tests.test_4779_reviewer_profile import agent_row
+from tests.test_3292_debit import H, T, event, frozen, item
+from tests.test_5430_debit_waiting_mark import waiting_mark, HEAD, FAMILIES
+
+PACE = ("budget : pause (account primary, seven_day 86%% pace) until reset@%d; "
+        "all codex accounts at threshold — primary: plan codex seven_day: 86%% used "
+        "with 61%% of the window elapsed (pace cap 71%%); " % (T + H)) + relief.PACE_ONLY_MARK
+HARD = ("budget : pause (account primary, seven_day 96%% reset) until reset@%d; "
+        "all codex accounts at threshold — primary: codex plan seven_day: 96%% used "
+        "(overage cap 95%%)" % (T + H))
+
+
+def registry(text=PACE):
+    rows = [agent_row("author", harness="deepseek"), agent_row("reviewer", harness="claude")]
+    for name in ("cx1", "cx2"):
+        row = agent_row(name, harness="codex", status="blocked")
+        row.update(session_account="primary", status_text=text)
+        rows.append(row)
+    return rows
+
+
+def lots(count):
+    inputs = [(item(i, assignee="author"), frozen(i, i + 100, T - 4 * H, sha=HEAD),
+               event(i, i + 200, T - 4 * H, waiting_mark(i, i + 100)))
+              for i in range(1, count + 1)]
+    return ([i[0] for i in inputs], [i[1] for i in inputs], [i[2] for i in inputs])
+
+
+class MarkTest(unittest.TestCase):
+    def test_pace_only_mark_is_read(self):
+        self.assertTrue(relief.is_pace_only(PACE))
+        self.assertTrue(relief.is_pace_only(PACE.replace("budget : ", "budget : critical agent: ")))
+
+    def test_hard_cap_or_unmarked_pause_is_not_pace_only(self):
+        self.assertFalse(relief.is_pace_only(HARD))
+        self.assertFalse(relief.is_pace_only(PACE[:-len(relief.PACE_ONLY_MARK)]))
+        self.assertFalse(relief.is_pace_only("paused by operator " + relief.PACE_ONLY_MARK))
+
+    def test_operator_pause_keeps_the_row_out(self):
+        row = registry()[-1]
+        self.assertTrue(relief.pace_only_row(row))
+        self.assertFalse(relief.pace_only_row(dict(row, operator_paused=True)))
+        self.assertFalse(relief.pace_only_row(dict(row, status="stopped")))
+
+
+class StarvedTest(unittest.TestCase):
+    def compute(self, count, rows=None):
+        items, milestones, events = lots(count)
+        return relief.compute(items, milestones, events,
+                              registry() if rows is None else rows,
+                              families=FAMILIES, now=T)
+
+    def test_three_waiting_lots_starve_the_family(self):
+        self.assertEqual(self.compute(3), {"codex": [1, 2, 3]})
+
+    def test_two_lots_are_not_enough(self):
+        self.assertEqual(self.compute(2), {})
+
+    def test_a_hard_cap_keeps_the_pace(self):
+        rows = registry()
+        rows[-1]["status_text"] = HARD
+        self.assertEqual(self.compute(3, rows), {})
+
+    def test_an_available_reviewer_of_the_family_ends_the_shortage(self):
+        rows = registry() + [agent_row("cx3", harness="codex")]
+        self.assertEqual(self.compute(3, rows), {})
+
+
+class DesignationTest(unittest.TestCase):
+    def select(self, relief_families):
+        candidates = rd.candidates_from_registry(registry(), project="ameesh",
+                                                 families=FAMILIES, relief=relief_families)
+        return rd.select(required=2, authors=[{"name": "author", "family": "deepseek"}],
+                         candidates=candidates, families=FAMILIES)
+
+    def test_without_shortage_the_paced_family_waits(self):
+        result = self.select(())
+        self.assertEqual(result["state"], "waiting")
+
+    def test_shortage_designates_a_pace_held_reviewer(self):
+        result = self.select(("codex",))
+        families = sorted(r["family"] for r in result["reviewers"])
+        self.assertEqual(families, ["claude", "codex"])
+
+    def test_shortage_never_designates_past_a_hard_cap(self):
+        candidates = rd.candidates_from_registry(registry(HARD), project="ameesh",
+                                                 families=FAMILIES, relief=("codex",))
+        self.assertFalse(any(c.available for c in candidates if c.family == "codex"))
+
+
+class MessagesTest(unittest.TestCase):
+    def test_only_review_requests_of_owed_lots_are_served(self):
+        request = {"id": 1, "kind": "request", "work_item_id": 7,
+                   "payload": {"review_designation": {"lot": 7}}}
+        other_lot = dict(request, id=2, work_item_id=8)
+        author_mail = {"id": 3, "kind": "info", "work_item_id": 7, "payload": {}}
+        decision = {"id": 4, "kind": "request", "work_item_id": 7,
+                    "payload": {"decision": 1}}
+        kept = relief.eligible_messages([request, other_lot, author_mail, decision], {7})
+        self.assertEqual([m["id"] for m in kept], [1])
+
+    def test_journal_line_names_the_decision_and_review_date(self):
+        meta = relief.journal_meta(agent="cx2", family="codex", account="secondary",
+                                   lots=[9, 7], reason=PACE)
+        self.assertEqual(meta["action"], relief.JOURNAL_ACTION)
+        self.assertEqual(meta["decision"], "#249994")
+        self.assertEqual(meta["lots"], [7, 9])
+        self.assertEqual(meta["review_by"], "2026-12-17")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+from tests.test_l30_accounts import _Base, _codex_rollout  # noqa: E402
+
+
+class AccountsMarkTest(_Base):
+    """`accounts.choose` marque la pause quand l'allure seule retient."""
+
+    def _items(self):
+        from ameesh import accounts
+        return accounts.parse({"codex": self._codex_comptes()})["codex"]
+
+    def _choose(self, used):
+        import time
+        from ameesh import accounts, cost
+        items = self._items()
+        now = time.time()
+        for profile in items:
+            # 20 % de la fenêtre de 5 h écoulée : rythme 30 %, réserve 10 points
+            _codex_rollout(profile.path, used, now + 4 * 3600)
+        book = cost.CostBook(state_dir=self.cfg.state_dir, db=self.db)
+        return accounts.choose(self.db, self.cfg.host, "codex", items, book, now=now)
+
+    def test_pace_alone_marks_the_pause(self):
+        choix = self._choose(40)
+        self.assertIsNone(choix.profile)
+        self.assertTrue(choix.reason.endswith(relief.PACE_ONLY_MARK), choix.reason)
+
+    def test_a_fixed_cap_never_carries_the_mark(self):
+        choix = self._choose(97)
+        self.assertIsNone(choix.profile)
+        self.assertFalse(choix.reason.endswith(relief.PACE_ONLY_MARK), choix.reason)
