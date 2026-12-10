@@ -436,6 +436,10 @@ PUBLISH_REFUSED = 3
 CONTAINS_DISCARDED_REASON = "contient un lot écarté, coupure suivante"
 #: un rouge local n'est retiré du paquet qu'une fois ; au-delà, un agent lit.
 MAX_RECOMPOSITIONS = 1
+#: #10210 : la garde #9934 a sa recomposition, distincte de celle des tests
+#: d'unité : un retrait par la garde ne consomme pas le retrait d'un rouge de
+#: tests d'une autre unité (avis auditeur à la revue du 10/12).
+MAX_CLIENT_GUARD_RECOMPOSITIONS = 1
 #: #10210 : la garde confidentialité clients (#9934), celle que le job `plan`
 #: de la CI joue sur la tête du paquet. Le composeur la joue avant la poussée
 #: sur l'arbre composé ; un rouge est attribué à l'unité dont le diff touche le
@@ -5212,18 +5216,71 @@ def client_guard_findings(output: str) -> list[str]:
     return []
 
 
-def _client_guard_target(finding: str) -> tuple[str, str]:
-    """`("path", chemin)` ou `("commit", sha)` d'un finding, sinon `("", "")`."""
+def _client_guard_target(finding: str) -> tuple[str, str, int]:
+    """`("path", chemin, ligne)` / `("commit", sha, ligne)` ; `("", "", 0)`.
+
+    La ligne vaut 0 pour un finding de chemin (`chemin (chemin)`) et pour un
+    message sans numéro lisible.
+    """
     text = str(finding or "").strip()
     if text.startswith("commit "):
-        sha = text[len("commit "):].split(":", 1)[0].strip()
-        return ("commit", sha) if SHA_RE.fullmatch(sha) else ("", "")
+        sha, _, line = text[len("commit "):].partition(":")
+        sha = sha.strip()
+        if SHA_RE.fullmatch(sha) and (not line or line.isdigit()):
+            return "commit", sha, int(line) if line.isdigit() else 0
+        return "", "", 0
     if text.endswith("(chemin)"):
-        return "path", text[:-len("(chemin)")].strip()
+        return "path", text[:-len("(chemin)")].strip(), 0
     path, _, line = text.rpartition(":")
     if path and line.isdigit():
-        return "path", path
-    return "", ""
+        return "path", path, int(line)
+    return "", "", 0
+
+
+def _client_guard_line(tree: Path, path: str, line: int) -> str:
+    """Le texte de la ligne `line` de `path`, dans `tree` (`""` si illisible)."""
+    if not path or line <= 0:
+        return ""
+    try:
+        with open(tree / path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return ""
+    return lines[line - 1].strip() if line <= len(lines) else ""
+
+
+def _client_guard_replayed(finding: str, output: str, tree: Path,
+                           line_text: str) -> bool:
+    """Le rejeu d'une unité porte-t-il bien **ce** finding ?
+
+    Un finding de fichier peut avoir bougé de ligne entre le delta de l'unité
+    (`commit^1..commit`) et la tête composée, allongée par une unité suivante :
+    on compare le numéro de ligne, puis le texte de la ligne citée dans le
+    delta. Un finding de chemin (`chemin (chemin)`) ne se compare que par son
+    chemin ; un finding de message (`commit sha:ligne`) par son sha, qui ne
+    bouge pas. Un delta rouge pour un **autre** finding n'attribue donc rien.
+    """
+    kind, value, line = _client_guard_target(finding)
+    if not kind:
+        return False
+    for item in client_guard_findings(output):
+        other_kind, other_value, other_line = _client_guard_target(item)
+        if (other_kind, other_value) != (kind, value):
+            continue
+        if kind == "commit":
+            return True
+        if line == 0:
+            # `chemin (chemin)` : seul un finding de chemin du rejeu répond.
+            if other_line == 0:
+                return True
+            continue
+        if other_line == 0:
+            continue
+        if other_line == line:
+            return True
+        if line_text and _client_guard_line(tree, value, other_line) == line_text:
+            return True
+    return False
 
 
 def _unit_commit_files(worktree: Path, commit: str) -> list[str] | None:
@@ -5259,8 +5316,10 @@ def _locate_client_guard(worktree: Path, composition: Composition,
 
     La garde est rejouée sur le **delta** de chaque unité candidate
     (`commit^1..commit`), dans l'ordre de l'empilement : la première dont le
-    delta est rouge est celle qui a introduit la citation. Un rejeu illisible
-    ou une garde qui ne rougit sur aucun delta ne conclut pas.
+    delta rougit **sur ce finding** est celle qui a introduit la citation
+    (`_client_guard_replayed`, qui tolère une ligne décalée). Un delta rouge
+    pour un autre finding n'attribue rien ; un rejeu illisible ou une garde qui
+    ne reproduit aucun finding ne conclut pas.
     """
     groups = _unit_groups(composition)
     parent = temporary_parent()
@@ -5273,6 +5332,13 @@ def _locate_client_guard(worktree: Path, composition: Composition,
         return {}, ("worktree du delta des unités impossible : %s"
                     % _tail(_decode(added.stderr), 3))
     try:
+        # le texte des lignes citées est lu sur la tête composée, avant tout
+        # `reset` vers le delta d'une unité (la ligne peut y être décalée).
+        composed_lines: dict[str, str] = {}
+        for finding, _owners in ambiguous:
+            kind, value, line = _client_guard_target(finding)
+            if kind == "path" and line:
+                composed_lines[finding] = _client_guard_line(path, value, line)
         located: dict[int, list[str]] = {}
         for finding, owners in ambiguous:
             candidates = {lot for lots in owners for lot in lots}
@@ -5294,7 +5360,8 @@ def _locate_client_guard(worktree: Path, composition: Composition,
                     return {}, ("garde illisible sur le delta de %s : %s"
                                 % (", ".join("#%d" % lot for lot in lots),
                                    _tail(output, 5)))
-                if rc == 1:
+                if rc == 1 and _client_guard_replayed(
+                        finding, output, path, composed_lines.get(finding, "")):
                     found = lots
                     break
             if found is None:
@@ -5375,7 +5442,7 @@ def client_guard_faults(worktree: Path, composition: Composition, base_sha: str,
         unattributed: list[str] = []
         ambiguous: list[tuple[str, list[list[int]]]] = []
         for finding in findings:
-            kind, value = _client_guard_target(finding)
+            kind, value, _line = _client_guard_target(finding)
             if not kind:
                 unattributed.append(finding)
                 continue
@@ -9166,6 +9233,7 @@ def compose_packet(args: argparse.Namespace) -> int:
         runs: list[TestRun] = []
         freeze_seconds = 0.0
         recomp = 0
+        guard_recomp = 0
         # #4304/#7740 : la tête est poussée, gelée et sa ci-full demandée après
         # les contrats et les séries directes sur le préfixe de chaque unité,
         # avant la CI. Un rouge retire l'unité et la tête recomposée est la
@@ -9248,23 +9316,32 @@ def compose_packet(args: argparse.Namespace) -> int:
             return 0
 
         def remove_and_recompose(faulty: list[int], removals: list[Removal],
-                                 why: str, runs: list[TestRun] = ()) -> int | None:
+                                 why: str, runs: list[TestRun] = (),
+                                 by_client_guard: bool = False) -> int | None:
             """Retire les unités fautives, prévient leurs auteurs et recompose.
 
             `why` nomme le contrôle rouge (tests par unité, garde #9934) ; rend
             un code de sortie quand la recomposition ne laisse aucune unité,
-            sinon None. Un retrait au-delà de `MAX_RECOMPOSITIONS` s'arrête en
-            `CompositionRed`.
+            sinon None. Chaque contrôle a sa recomposition : un retrait par la
+            garde n'épuise pas le retrait d'un rouge de tests, et réciproquement.
+            Un retrait au-delà de sa borne s'arrête en `CompositionRed`.
             """
-            nonlocal recomp, composition, candidates, removed_sources
-            if recomp >= MAX_RECOMPOSITIONS:
-                # #6272 : un rouge du contenu encore là après le retrait
-                # automatique n'est pas une panne du composeur ; le pilote est
-                # prévenu par le tic.
-                raise CompositionRed(
-                    "%s ; retrait automatique épuisé, un agent lit"
-                    % why)
-            recomp += 1
+            nonlocal recomp, guard_recomp, composition, candidates, removed_sources
+            if by_client_guard:
+                if guard_recomp >= MAX_CLIENT_GUARD_RECOMPOSITIONS:
+                    # #6272 : un rouge du contenu encore là après le retrait
+                    # automatique n'est pas une panne du composeur ; le pilote
+                    # est prévenu par le tic.
+                    raise CompositionRed(
+                        "%s ; retrait automatique épuisé, un agent lit"
+                        % why)
+                guard_recomp += 1
+            else:
+                if recomp >= MAX_RECOMPOSITIONS:
+                    raise CompositionRed(
+                        "%s ; retrait automatique épuisé, un agent lit"
+                        % why)
+                recomp += 1
             removed = set(faulty)
             if not removals:
                 removals = [Removal(lot) for lot in faulty]
@@ -9364,11 +9441,13 @@ def compose_packet(args: argparse.Namespace) -> int:
                                 attributed=True, proof="client-guard")
                         for lot, findings in guard_faults.items()]
                     print("garde confidentialité clients (#9934) : rouge sur %s"
-                          % ", ".join(guard_faults), flush=True)
+                          % ", ".join("#%d" % lot
+                                      for lot in sorted(guard_faults)),
+                          flush=True)
                     result = remove_and_recompose(
                         sorted(guard_faults), guard_removals,
                         "garde confidentialité clients (#9934) encore rouge "
-                        "après recomposition")
+                        "après recomposition", by_client_guard=True)
                     if result is not None:
                         return result
                     continue

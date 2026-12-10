@@ -10,12 +10,16 @@ test publié par `ci-flow.py`.
 
 Ici, sans base ni forge : la garde est jouée sur une vraie pile git et le
 finding est attribué au diff de l'unité (fichier ou message de commit) ; un
-fichier touché par plusieurs unités est tranché par le delta de chacune. Un
-run rouge de la CI dont l'étape `garde confidentialité clients` a échoué est
-lu de la même façon par `paquet-horaire.client_guard_verdict`.
+fichier touché par plusieurs unités est tranché par le delta de chacune, sur
+le finding pertinent (une ligne décalée est retrouvée par son texte) et non
+sur un autre rouge du même fichier. La boucle de `compose_packet` retire
+l'unité et recompose. Un run rouge de la CI dont l'étape `garde
+confidentialité clients` a échoué est lu de la même façon par
+`paquet-horaire.client_guard_verdict`.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import json
@@ -150,6 +154,60 @@ class ClientGuardFaultsTest(unittest.TestCase):
         self.assertEqual(why, "")
         self.assertEqual(list(found), [2])
 
+    def test_fichier_partage_situe_chaque_finding_sur_son_unite(self) -> None:
+        """A et B touchent le même fichier : le finding de B n'est pas mis sur A.
+
+        L'unité 2 porte le finding de la ligne 3, l'unité 3 celui de la ligne 4
+        (décalés à 3 et 4 par l'unité 4 qui allonge le fichier) ; le rejeu de
+        l'unité 2 est rouge, mais pas sur le finding de l'unité 3.
+        """
+        first = self.repo.unit({"pkg/a.txt": "a\n"}, "unité 1")
+        red_a = self.repo.unit(
+            {"shared.txt": "ligne\n# %s:7\n" % FAKE}, "unité 2")
+        red_b = self.repo.unit(
+            {"shared.txt": "ligne\n# %s:7\n# %s:9\n" % (FAKE, FAKE)},
+            "unité 3")
+        after = self.repo.unit(
+            {"shared.txt": "entête\nligne\n# %s:7\n# %s:9\n" % (FAKE, FAKE)},
+            "unité 4")
+        found, why = auto.client_guard_faults(
+            self.repo.root,
+            self.repo.composition([first, red_a, red_b, after]),
+            self.repo.base, log=lambda _line: None)
+        self.assertEqual(why, "")
+        self.assertEqual(sorted(found), [2, 3])
+        self.assertEqual(found[2], ["shared.txt:3"])
+        self.assertEqual(found[3], ["shared.txt:4"])
+
+    def test_ligne_decalee_situe_l_unite_au_texte(self) -> None:
+        """La ligne citée a bougé entre le delta de l'unité et la tête composée."""
+        first = self.repo.unit({"pkg/a.txt": "a\n"}, "unité 1")
+        guilty = self.repo.unit(
+            {"tests/test_guilty.py": "# %s:7\n" % FAKE}, "unité 2")
+        shifted = self.repo.unit(
+            {"tests/test_guilty.py": "entête\n# %s:7\n" % FAKE}, "unité 3")
+        found, why = auto.client_guard_faults(
+            self.repo.root, self.repo.composition([first, guilty, shifted]),
+            self.repo.base, log=lambda _line: None)
+        self.assertEqual(why, "")
+        self.assertEqual(found, {2: ["tests/test_guilty.py:2"]})
+
+    def test_plusieurs_findings_d_une_unite(self) -> None:
+        first = self.repo.unit({"pkg/a.txt": "a\n"}, "unité 1")
+        guilty = self.repo.unit(
+            {"tests/test_two.py": "# %s:7\n# %s:9\n" % (FAKE, FAKE)},
+            "unité 2")
+        after = self.repo.unit(
+            {"tests/test_two.py": "entête\n# %s:7\n# %s:9\n" % (FAKE, FAKE)},
+            "unité 3")
+        found, why = auto.client_guard_faults(
+            self.repo.root, self.repo.composition([first, guilty, after]),
+            self.repo.base, log=lambda _line: None)
+        self.assertEqual(why, "")
+        self.assertEqual(list(found), [2])
+        self.assertEqual(found[2], ["tests/test_two.py:2",
+                                    "tests/test_two.py:3"])
+
     def test_message_de_commit_situe_l_unite(self) -> None:
         first = self.repo.unit({"pkg/a.txt": "a\n"}, "unité 1")
         guilty = self.repo.unit({"pkg/b.txt": "b\n"},
@@ -184,6 +242,101 @@ class ClientGuardFaultsTest(unittest.TestCase):
             self.repo.root, composition, self.repo.base, log=lambda _line: None)
         self.assertEqual(found, {})
         self.assertIn("non attribuable", why)
+
+
+class ComposePacketClientGuardTest(unittest.TestCase):
+    """La boucle de `compose_packet` retire l'unité citée et recompose (#10210).
+
+    Le rouge de garde était jusqu'ici seulement couvert par des appels directs
+    à `client_guard_faults` : le `join` des clés du dict levait un TypeError
+    avant `remove_and_recompose`, donc le cas visé ne retirait rien.
+    """
+
+    class Stop(Exception):
+        """Arrête la boucle après la recomposition, sans pousser de paquet."""
+
+    def test_garde_rouge_retire_l_unite_et_recompose(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="paquet-10210-flux-")
+        self.addCleanup(tmp.cleanup)
+        repo = pathlib.Path(tmp.name) / "repo"
+        repo.mkdir()
+        worktree = pathlib.Path(tmp.name) / "wt"
+        (worktree / "scripts").mkdir(parents=True)
+        (worktree / "scripts" / "paquet-compose.py").write_text(
+            "", encoding="utf-8")
+        kept = auto.Unit(3801, "1" * 40, "c" * 40)
+        faulty = auto.Unit(3802, "2" * 40, "b" * 40)
+        composition = auto.Composition(units=[kept, faulty], discarded=[],
+                                       head="b" * 40)
+        remaining = auto.Composition(units=[kept], discarded=[],
+                                     head="c" * 40)
+        args = argparse.Namespace(
+            repo=str(repo), name="h-20261210-99", target="main", carrier=99,
+            base=None, local=False, no_packet_record=False,
+            keep_worktree=False, keep_failed_hours=24.0, force=False,
+            tests_timeout=10, pilot="pilote", sender="mesh-design",
+            exclude=[], exclude_reason=[])
+        seen: dict[str, object] = {}
+        guard_calls: list[int] = []
+
+        def guard_side_effect(*_args, **_kwargs):
+            guard_calls.append(1)
+            if len(guard_calls) == 1:
+                return {3802: ["tests/test_guilty.py:3"]}, ""
+            return {}, ""
+
+        def recompose_side_effect(_worktree, _base, candidates, *_args,
+                                  **_kwargs):
+            seen["lots"] = [candidate.lot for candidate in candidates]
+            return remaining
+
+        def freeze_side_effect(*_args, **_kwargs):
+            # La garde a été rejouée verte sur la tête recomposée ; on arrête
+            # ici, la poussée n'est pas l'objet du témoin.
+            raise self.Stop()
+
+        with mock.patch.object(auto, "PackageLock"), \
+                mock.patch.object(auto, "CompositionClaim"), \
+                mock.patch.object(auto, "check_epoch"), \
+                mock.patch.object(auto, "check_carrier_open"), \
+                mock.patch.object(auto, "fresh_base", return_value="a" * 40), \
+                mock.patch.object(auto, "remote_branch", return_value=None), \
+                mock.patch.object(auto, "ensure_carrier_branch"), \
+                mock.patch.object(auto, "prune_stale_worktrees",
+                                  return_value=[]), \
+                mock.patch.object(auto, "make_worktree",
+                                  return_value=worktree), \
+                mock.patch.object(
+                    auto, "compute_candidates",
+                    return_value=([auto.Candidate(3801, "1" * 40),
+                                   auto.Candidate(3802, "2" * 40)],
+                                  {"ready": [3801, 3802], "waiting": []})), \
+                mock.patch.object(
+                    auto, "carried_elsewhere",
+                    side_effect=lambda _tree, _carrier, candidates:
+                        (candidates, [])), \
+                mock.patch.object(auto, "compose_candidates",
+                                  return_value=composition), \
+                mock.patch.object(auto, "client_guard_faults",
+                                  side_effect=guard_side_effect), \
+                mock.patch.object(auto, "notify_removals",
+                                  return_value=[]) as notify, \
+                mock.patch.object(auto, "recompose",
+                                  side_effect=recompose_side_effect), \
+                mock.patch.object(auto, "run_freeze_checks",
+                                  side_effect=freeze_side_effect), \
+                mock.patch.object(auto, "remove_worktree"):
+            with self.assertRaises(self.Stop):
+                auto.compose_packet(args)
+        # une unité portant le finding est retirée, l'autre reste composée.
+        self.assertEqual(seen["lots"], [3801])
+        self.assertEqual(notify.call_count, 1)
+        removals = notify.call_args.args[2]
+        self.assertEqual([removal.lot for removal in removals], [3802])
+        self.assertEqual(removals[0].proof, "client-guard")
+        self.assertEqual(removals[0].evidence,
+                         ["tests/test_guilty.py:3"])
+        self.assertEqual(len(guard_calls), 2)
 
 
 class ClientGuardVerdictTest(unittest.TestCase):
