@@ -50,6 +50,18 @@ _PACKET_MERGE = re.compile(r"^Merge #(\d+) « .* » \((integration/[^\s()]+)\)\s
 #: #9861: read by `release_cutoff.release_slot` under `release.trigger:
 #: packet-merge`, the slot being the newest packet merge on develop
 PACKET_MERGE_PATTERNS = (_PACKET_MERGE,)
+#: #10155: a release landing is the commit that carries the version and its
+#: notes from the frozen candidate to the published tag (canon §12: "version,
+#: notes"). Compiled for this model: the desktop version pair, whose files are
+#: content-checked below (only the version fields may move), and the release
+#: notes, docs by construction. Other release content (site pages, site
+#: release entries such as `releases.ts`, store texts, the mobile config) is
+#: not a version line and keeps its own CI.
+LANDING_VERSION_FILES = ("desktop/package.json", "desktop/package-lock.json")
+LANDING_NOTES_PREFIX = "docs/releases/"
+#: a desktop version is a plain semver, optional pre-release/build suffixes
+_DESKTOP_VERSION = re.compile(
+    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 
 def ci_plan(project, pending):
@@ -1338,9 +1350,135 @@ def handoff_preflight(project, pending):
                            for row in entries]}
 
 
+def _json_object(repo, rev, path):
+    """The JSON object at `rev:path`, or a refusal naming the path."""
+    proc = rc._git(repo, "show", "%s:%s" % (rev, path), check=True)
+    try:
+        value = json.loads(proc.stdout or "")
+    except ValueError as exc:
+        raise rc.ReleaseError("%s at %s is not JSON" % (path, rev[:12])) from exc
+    if not isinstance(value, dict):
+        raise rc.ReleaseError("%s at %s is not a JSON object" % (path, rev[:12]))
+    return value
+
+
+def _desktop_version_bump(repo, old, sha):
+    """Prove the desktop version pair changed only its version fields.
+
+    `package.json` must keep every other field; `package-lock.json` must keep
+    every other node, with its two root version fields (`version` and
+    `packages[""].version`) moved to the same value. A dependency, a script,
+    a nested package or a lock left behind would be code the frozen
+    candidate's CI never tested: it is refused. Returns the new version.
+    """
+    old_package = _json_object(repo, old, "desktop/package.json")
+    new_package = _json_object(repo, sha, "desktop/package.json")
+    old_version = old_package.pop("version", None)
+    new_version = new_package.pop("version", None)
+    for value, rev in ((old_version, old), (new_version, sha)):
+        if not isinstance(value, str) or not _DESKTOP_VERSION.fullmatch(value):
+            raise rc.ReleaseError(
+                "retag landing: desktop/package.json has no valid version at %s"
+                % rev[:12])
+    if new_version == old_version:
+        raise rc.ReleaseError(
+            "retag landing: desktop/package.json keeps its frozen version")
+    if old_package != new_package:
+        raise rc.ReleaseError(
+            "retag landing: desktop/package.json changes more than its version")
+    old_lock = _json_object(repo, old, "desktop/package-lock.json")
+    new_lock = _json_object(repo, sha, "desktop/package-lock.json")
+    for lock, expected, rev in ((old_lock, old_version, old),
+                                (new_lock, new_version, sha)):
+        if lock.pop("version", None) != expected:
+            raise rc.ReleaseError(
+                "retag landing: desktop/package-lock.json root version does not "
+                "match desktop/package.json at %s" % rev[:12])
+        packages = lock.get("packages")
+        root = packages.get("") if isinstance(packages, dict) else None
+        if not isinstance(root, dict) or root.pop("version", None) != expected:
+            raise rc.ReleaseError(
+                "retag landing: desktop/package-lock.json packages[\"\"].version "
+                "does not match desktop/package.json at %s" % rev[:12])
+    if old_lock != new_lock:
+        raise rc.ReleaseError(
+            "retag landing: desktop/package-lock.json changes more than its version")
+    return new_version
+
+
+def landing_delta(repo, old, sha):
+    """The changed paths when `old..sha` is only a release landing, else None.
+
+    `None` leaves the cutoff under the full CI proof. A non-empty list means
+    every path of the delta is a release note or the desktop version pair
+    (checked field by field): the frozen candidate's own green final tree
+    remains the proof of the released code, and no second full CI is needed
+    (canon §12: "version, notes").
+    """
+    proc = rc._git(repo, "diff", "--no-renames", "--name-only", "-z", old, sha,
+                   check=True)
+    paths = [path for path in (proc.stdout or "").split("\0") if path]
+    if not paths:
+        return None
+    version_files = False
+    for path in paths:
+        if path.startswith(LANDING_NOTES_PREFIX) and path.endswith(".md"):
+            continue
+        if path in LANDING_VERSION_FILES:
+            version_files = True
+            continue
+        return None
+    if version_files:
+        _desktop_version_bump(repo, old, sha)
+    return paths
+
+
+def frozen_ci_evidence(pending, sha):
+    """The frozen candidate's final-tree runs, from the durable dispatch ledger.
+
+    A landing delta only moves the version line and the notes, so the
+    candidate's full suite still proves the released tree; a second full CI
+    would test the same code. The ledger is written before each dispatch and
+    updated with its run, so it is the release engine's own proof (the same
+    one `failing_ci_parts` reads).
+    """
+    parts = [part for part in pending.get("ci_parts") or () if isinstance(part, dict)]
+    if not parts:
+        raise rc.ReleaseError(
+            "retag landing: the frozen candidate has no final CI plan")
+    evidence = []
+    for part in parts:
+        workflow = str(part.get("workflow") or "")
+        attempt = (pending.get("dispatches") or {}).get("ci/" + workflow)
+        run = attempt.get("run") if isinstance(attempt, dict) else None
+        if (not workflow or not isinstance(run, dict)
+                or run.get("headSha") != sha
+                or run.get("headBranch") != pending.get("integration")
+                or run.get("event") != "workflow_dispatch"
+                or run.get("status") != "completed"
+                or run.get("conclusion") != "success"):
+            raise rc.ReleaseError(
+                "retag landing: the frozen candidate has no completed green "
+                "final CI for %s" % (workflow or "a part"))
+        evidence.append({"workflow": workflow,
+                         "id": run.get("databaseId") or run.get("id"),
+                         "url": run.get("url")})
+    return evidence
+
 
 def retag(cfg, db, project, *, version, sha, reason, actor, now):
-    """Adopt an already retagged, independently verified final tree."""
+    """Adopt an already retagged final tree, with the proof its delta needs.
+
+    Two deltas from the frozen candidate are admitted:
+
+    * a **release landing** (version + notes only, canon §12): the remote
+      integration branch may stay on the frozen candidate and no second full
+      CI runs — the frozen candidate's own green final tree remains the proof
+      (its runs are read from the durable dispatch ledger);
+    * any other declared delta (a migration declaration, release docs): the
+      integration branch must point at the new SHA and each final-tree part
+      must have its own successful run on it.
+    """
     reason = str(reason or "").strip()
     if not reason or not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
         raise rc.ReleaseError("retag requires a reason and a full commit SHA")
@@ -1368,39 +1506,58 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
         remote_ref = "refs/remotes/%s/%s" % (project.remote, integration)
         rc._git(project.repo, "fetch", "--no-tags", project.remote,
                 "+refs/heads/%s:%s" % (integration, remote_ref), check=True)
-        if rc.commit_of(project.repo, remote_ref) != sha:
-            raise rc.ReleaseError("remote integration branch does not point to the requested SHA")
         if rc.commit_of(project.repo, sha) != sha:
             raise rc.ReleaseError("requested SHA is not a commit")
         if rc._git(project.repo, "merge-base", "--is-ancestor", old, sha).returncode:
             raise rc.ReleaseError("retag must descend from the frozen candidate")
-        paths = rc._git(project.repo, "diff", "--no-renames", "--name-only", "-z",
-                        old, sha, check=True).stdout.split("\0")
-        allowed = (".ameesh/staging-migrations.json",)
-        bad = [path for path in paths if path and path not in allowed
-               and not path.startswith("docs/releases/")
-               and not path.startswith("website/src/app/releases/")]
-        if bad:
-            raise rc.ReleaseError("retag delta contains forbidden paths: " + ", ".join(bad))
+        landing = landing_delta(project.repo, old, sha)
+        remote_tip = rc.commit_of(project.repo, remote_ref)
+        if landing is not None:
+            # #10155: a landing only moves the version and the notes. The
+            # branch that the final-tree CI ran on need not move: requiring it
+            # at `sha` forced a full CI for a tree the candidate already
+            # proves, and §12 excludes landing commits from that rerun.
+            if remote_tip not in (old, sha):
+                raise rc.ReleaseError(
+                    "retag landing: the remote integration branch moved away from "
+                    "the frozen candidate")
+        elif remote_tip != sha:
+            raise rc.ReleaseError(
+                "remote integration branch does not point to the requested SHA")
+        if landing is None:
+            paths = rc._git(project.repo, "diff", "--no-renames", "--name-only", "-z",
+                            old, sha, check=True).stdout.split("\0")
+            allowed = (".ameesh/staging-migrations.json",)
+            bad = [path for path in paths if path and path not in allowed
+                   and not path.startswith("docs/releases/")
+                   and not path.startswith("website/src/app/releases/")]
+            if bad:
+                raise rc.ReleaseError(
+                    "retag delta contains forbidden paths: " + ", ".join(bad))
         candidate = dict(pending, sha=sha)
-        plan = ci_plan(project, candidate)
-        if not plan.get("parts"):
-            raise rc.ReleaseError("retag CI plan is empty")
-        evidence = []
-        for part in plan["parts"]:
-            workflow = part["workflow"]
-            rows = [row for row in runs(project, workflow, pending["integration"], sha)
-                    if row.get("headSha") == sha
-                    and row.get("headBranch") == pending["integration"]
-                    and row.get("event") == "workflow_dispatch"]
-            rows.sort(key=lambda row: row.get("createdAt", ""), reverse=True)
-            if not rows or rows[0].get("status") != "completed" or rows[0].get("conclusion") != "success":
-                raise rc.ReleaseError("retag CI has no successful final run for " + workflow)
-            evidence.append(rows[0])
+        if landing is not None:
+            evidence = frozen_ci_evidence(pending, old)
+        else:
+            plan = ci_plan(project, candidate)
+            if not plan.get("parts"):
+                raise rc.ReleaseError("retag CI plan is empty")
+            evidence = []
+            for part in plan["parts"]:
+                workflow = part["workflow"]
+                rows = [row for row in runs(project, workflow, pending["integration"], sha)
+                        if row.get("headSha") == sha
+                        and row.get("headBranch") == pending["integration"]
+                        and row.get("event") == "workflow_dispatch"]
+                rows.sort(key=lambda row: row.get("createdAt", ""), reverse=True)
+                if not rows or rows[0].get("status") != "completed" or rows[0].get("conclusion") != "success":
+                    raise rc.ReleaseError(
+                        "retag CI has no successful final run for " + workflow)
+                evidence.append(rows[0])
         requirements = migration_requirements(project, sha, pending["main"])
         preflight = handoff_preflight(project, candidate)
         trace = dict(old_sha=old, new_sha=sha, reason=reason, actor=actor, at=now,
-                     ci=evidence, migration_requirements=requirements)
+                     ci=evidence, landing=landing, integration_tip=remote_tip,
+                     migration_requirements=requirements)
         pending["sha"] = sha
         pending["handoff_preflight"] = preflight
         pending.pop("migration_attestation", None)
@@ -1413,15 +1570,26 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
         handoff["rejected"] = {}
         handoff["reported"] = False
         handoff.pop("waiting", None)
-        handoff["instructions"] = _handoff_instructions(project, pending)
+        handoff["instructions"] = _handoff_instructions(
+            project, pending, landing=landing is not None)
         pending.setdefault("retags", []).append(trace)
         rc.save_state(cfg, state)
         report = dict(version=version, **trace)
-        body = ("Nexlink %s : re-tag déclaré de %s vers %s par %s : %s.\n"
+        landing_note = ""
+        if landing is not None:
+            landing_note = (
+                "Delta d'atterrissage seulement (%s) : la CI de la tête gelée %s "
+                "reste la preuve, aucune CI intégrale relancée.%s\n"
+                % (", ".join(landing), old[:12],
+                   " La branche d'intégration reste sur la tête gelée."
+                   if remote_tip == old else
+                   " La branche d'intégration pointe déjà sur la nouvelle tête."))
+        body = ("Nexlink %s : re-tag déclaré de %s vers %s par %s : %s.\n%s"
                 "Remise staging actualisée : les attestations déjà reçues sont "
                 "réexaminées sur la nouvelle tête ; la commande ci-dessous remplace "
                 "la précédente.\n\n%s"
-                % (version, old, sha, actor, reason, _handoff_body(pending)))
+                % (version, old, sha, actor, reason, landing_note,
+                   _handoff_body(pending)))
         delivery = _announce(cfg, db, project, body, report,
                              also=(handoff["to"],))
         if _handoff_delivered(delivery, handoff["to"]):
@@ -1761,11 +1929,13 @@ def _handoff_body(pending):
     return body
 
 
-def _handoff_instructions(project, pending):
+def _handoff_instructions(project, pending, *, landing=False):
     """The durable staging command of the frozen candidate (#6020).
 
     Built again after a declared re-tag (#8477): the bureau receives the new
-    head, the migrations recomputed on it and the matching attest command."""
+    head, the migrations recomputed on it and the matching attest command.
+    `landing` says the proof is the frozen head's CI (a re-tag over a
+    version+notes landing, #10155), not a new final-tree run."""
     rows = pending["handoff_preflight"]["migrations"]
     command = ("ameesh release attest --project %s --version %s --sha %s %s%s"
                % (project.name, pending["version"], pending["sha"],
@@ -1775,13 +1945,16 @@ def _handoff_instructions(project, pending):
                           for row in rows)))
     when = datetime.datetime.fromtimestamp(float(pending["handoff"]["deadline"]),
                                            datetime.timezone.utc)
+    proof = ("CI de la tête gelée verte ; delta d'atterrissage (version + notes) "
+             "sans CI relancée" if landing else "CI de l'arbre final verte")
     instructions = (
-        "Nexlink %s : CI de l'arbre final verte, tag %s posé sur %s "
+        "Nexlink %s : %s, tag %s posé sur %s "
         "(branche release/%s, %s).\n"
         "Staging remis à %s : appliquer les migrations de staging (%s), puis "
         "lancer %s sur release/%s, puis attester (depuis la session de %s) :\n%s\n"
         "Sans attestation à %s, annonce au pilote."
-        % (pending["version"], pending["tag"], pending["sha"], pending["version"],
+        % (pending["version"], proof, pending["tag"], pending["sha"],
+           pending["version"],
            pending.get("pr") or "PR à venir", project.staging_handoff,
            ", ".join("%s %s" % (row["target"], row["name"]) for row in rows) or "aucune",
            ", ".join(STAGING_WORKFLOWS), pending["version"], project.staging_handoff,
