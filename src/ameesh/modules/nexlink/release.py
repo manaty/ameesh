@@ -1339,6 +1339,37 @@ def handoff_preflight(project, pending):
 
 
 
+# #10188: a quick desktop publication lands its version bump on the
+# release branch (landing commit). Only the `version` field may differ;
+# any other change (dependencies, scripts, resolved packages) stays refused.
+VERSION_BUMP_PATHS = ("desktop/package.json", "desktop/package-lock.json")
+
+
+def _version_only_bump(project, old, sha, path):
+    """True when `path` is a desktop manifest whose only change between
+    `old` and `sha` is its version (top-level, and the root package entry
+    of a lockfile)."""
+    if path not in VERSION_BUMP_PATHS:
+        return False
+    trees = []
+    for commit in (old, sha):
+        shown = rc._git(project.repo, "show", "%s:%s" % (commit, path))
+        if shown.returncode:
+            return False
+        try:
+            data = json.loads(shown.stdout)
+        except ValueError:
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get("version"), str):
+            return False
+        data.pop("version")
+        root = data.get("packages", {}).get("") if isinstance(data.get("packages"), dict) else None
+        if isinstance(root, dict):
+            root.pop("version", None)
+        trees.append(data)
+    return trees[0] == trees[1]
+
+
 def retag(cfg, db, project, *, version, sha, reason, actor, now):
     """Adopt an already retagged, independently verified final tree."""
     reason = str(reason or "").strip()
@@ -1379,7 +1410,8 @@ def retag(cfg, db, project, *, version, sha, reason, actor, now):
         allowed = (".ameesh/staging-migrations.json",)
         bad = [path for path in paths if path and path not in allowed
                and not path.startswith("docs/releases/")
-               and not path.startswith("website/src/app/releases/")]
+               and not path.startswith("website/src/app/releases/")
+               and not _version_only_bump(project, old, sha, path)]
         if bad:
             raise rc.ReleaseError("retag delta contains forbidden paths: " + ", ".join(bad))
         candidate = dict(pending, sha=sha)
