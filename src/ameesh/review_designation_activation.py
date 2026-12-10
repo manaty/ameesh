@@ -1978,9 +1978,15 @@ def _answered_seats(db, lot: int, sha: str, listing, families, *,
     ne compte pas, donc il ne masque pas non plus un `ok` plus ancien. La
     famille est celle de la porte (`merge_queue.verdict_family`) : le harnais
     du reçu, à défaut le harnais **déclaré** de l'acteur, jamais celui de sa
-    session courante. Une seule famille couvre un siège. Une lecture de jalons
-    ou de registre illisible ne prouve aucun siège : la désignation attend,
-    elle ne suppose pas un avis.
+    session courante. Un acteur ne compte qu'une fois (son dernier verdict) ;
+    une famille peut apparaître plusieurs fois ici : un auteur ou un correcteur
+    de la tête peut avoir un `ok` dans la famille d'un relecteur indépendant
+    (#10206 B impl-11). La sélection valide les noms puis ne garde qu'un siège
+    par famille, dans le même ordre que la porte : dédupliquer ici, avant le
+    filtre des noms, laissait l'avis d'un auteur masquer l'avis indépendant de
+    sa famille et annoncer un siège manquant. Une lecture de jalons ou de
+    registre illisible ne prouve aucun siège : la désignation attend, elle ne
+    suppose pas un avis.
     """
     try:
         rows = storage.of(db).work.milestones(int(lot), None) or []
@@ -2012,7 +2018,6 @@ def _answered_seats(db, lot: int, sha: str, listing, families, *,
         if key not in latest or order > latest[key][0]:
             latest[key] = (order, row, receipt)
     seats: list = []
-    seen_families: set = set()
     for _order, row, receipt in sorted(latest.values(),
                                        key=lambda entry: entry[0]):
         if str(row.get("verdict") or "") != "ok":
@@ -2023,9 +2028,8 @@ def _answered_seats(db, lot: int, sha: str, listing, families, *,
                 db, row, families=families, receipt=receipt)
         except Exception:  # noqa: BLE001 - registre illisible : aucun siège prouvé
             continue
-        if not family or family in seen_families:
+        if not family:
             continue
-        seen_families.add(family)
         seats.append({"name": name, "family": family})
     return seats
 

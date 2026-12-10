@@ -20,7 +20,7 @@ from __future__ import annotations
 from ameesh import registry, work
 from ameesh.work_reviewers import designated
 
-from .test_2487_designation_carry import _Fixture
+from .test_2487_designation_carry import _Fixture, _git
 
 
 class _VerdictSeatFixture(_Fixture):
@@ -94,6 +94,53 @@ class VerdictSeatTest(_VerdictSeatFixture):
         self.assertEqual({row["name"] for row in outcome["reviewers"]},
                          {"rev1", "rev2"}, outcome)
         # Les deux avis sont déjà rendus : aucune demande ne part.
+        self.assertEqual(self.mailbox(), [])
+
+    def test_a_correctors_ok_does_not_mask_an_independent_same_family_ok(self):
+        # B impl-11 : rev1 (claude), relecteur désigné du premier gel, a rendu
+        # `ok` puis poussé un petit correctif produit : la porte l'exclut par
+        # son nom (correcteur) et sa famille pour son delta, mais elle compte
+        # rev3 (claude), indépendant, déjà `ok` sur la tête, et rev5 (deepseek).
+        # La désignation ne doit pas dédupliquer claude sur rev1 avant le
+        # filtre des noms : elle annoncerait un siège manquant que la porte
+        # tient pour couvert.
+        _, first = self.freeze(self.repo.reviewed)
+        self.assertEqual(first["state"], "designated", first)
+        _git(self.repo.root, "switch", "-q", "lot/9-x")
+        head = self.repo.commit("src/ameesh/lot_fix.py", "fix\n", "small fix")
+        self.db.execute(
+            "INSERT INTO provenance_receipts"
+            " (subject, sha, actor, session, turn, harness, work_item_id)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (subject) DO NOTHING",
+            ("commit:" + head, head, "rev1", "s-claude", "t", "claude", self.lot))
+        for name, harness in (("rev3", "claude"), ("rev5", "deepseek")):
+            registry.upsert(self.db, name, harness=harness, host=self.cfg.host,
+                            cwd=self.repo.root, status="idle")
+            self.db.execute(
+                "UPDATE agent_registry SET team = 'ameesh', capabilities ="
+                " ARRAY['read','report-drift','propose'], roles ="
+                " ARRAY['implementation'] WHERE name = %s", (name,))
+        self.verdict_on_head("rev1", sha=head)
+        self.verdict_on_head("rev2", sha=head)
+        self.verdict_on_head("rev3", sha=head)
+        self.verdict_on_head("rev5", sha=head)
+        self.pause("rev3")
+        self.db.execute("DELETE FROM agent_mailbox")
+        gate = self.gate(head)
+        self.assertTrue(gate["ok"], gate["why"])
+
+        _, outcome = self.freeze(head)
+
+        self.assertEqual(outcome["state"], "designated", outcome)
+        self.assertEqual(outcome["missing"], 0, outcome)
+        # rev1 reste correcteur : son nom ne redevient pas siège. rev3, déjà
+        # `ok` sur la tête, couvre claude sans être redésigné ni relancé.
+        self.assertEqual({row["name"] for row in outcome["reviewers"]},
+                         {"rev2", "rev3", "rev5"}, outcome)
+        self.assertIn("already covered by a verdict", outcome["why"], outcome)
+        self.assertNotIn("families without an available reviewer: claude",
+                         outcome["why"], outcome)
         self.assertEqual(self.mailbox(), [])
 
     def test_a_blocked_last_verdict_covers_no_seat(self):
