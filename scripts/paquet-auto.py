@@ -164,6 +164,16 @@ ne partaient plus. Chaque série directe réserve en plus un plancher
 (`UNIT_SERIES_FLOOR_S`) à chaque unité encore à partir : elles démarrent
 toutes, même si les premières consomment tout leur temps mural.
 
+#10223 : une recomposition (unité retirée, gel changé) ou un redémarrage sur
+une cible avancée ne rejoue plus les séries dont la **portée de test** n'a pas
+changé. La portée est le contenu des modules directs, de leurs imports de
+dépôt suivis récursivement, du support de tests importé (`tests/__init__.py`
+compris), des migrations et des fichiers de configuration du projet ; son
+condensé, l'hôte et les entrées d'exécution forment la clé d'un cache privé
+sous l'état local (`paquet-series`). Une portée illisible (import dynamique
+non résolu dans le harnais de test, parse error, arbre hors dépôt) n'est
+**jamais** réutilisée : la série est rejouée.
+
 #4887/#7740 : sous cette borne, une série directe ne prend plus une part égale
 du budget total (c'est cette part qui la coupait après 29 à 43 s sur
 h-06/h-09) : elle part avec `--tests-timeout`, sur le préfixe composé de son
@@ -1050,6 +1060,9 @@ class TestRun:
     #: #4887 : les modules directs de l'unité (ses propres tests et ses voisins
     #: sélectionnés), tels que la série devait les jouer ; vide pour les contrats.
     direct: list[str] = field(default_factory=list)
+    #: #10223 : la série n'a pas été rejouée sur cette composition : le cache a
+    #: rendu un vert d'une portée identique (valeurs : portée courte, hôte).
+    reused: str = ""
     #: #4887 : rouges de voisins conservés faute de rejeu de base concluant ;
     #: consignés non attribués, la ci-full tranche.
     unattributed: list[str] = field(default_factory=list)
@@ -1256,6 +1269,347 @@ class TestRun:
             chosen = [line for line in raw if found.group(0) in line][:1]
         chosen += raw[-lines:]
         return " | ".join(dict.fromkeys(chosen))
+
+
+# ---------------------------------------------------------------------------
+# #10223 : réutiliser un vert de série dont la portée de test est inchangée
+# ---------------------------------------------------------------------------
+
+#: Un cache de séries ne se relit pas au-delà : la clé couvre l'arbre et
+#: l'environnement, l'âge n'est qu'une borne de disque.
+SERIES_CACHE_SCHEMA = "ameesh-paquet-series/1"
+SERIES_CACHE_MAX_AGE_S = 7 * 24 * 3600
+SERIES_CACHE_MAX_FILES = 2000
+SERIES_CACHE_MAX_OUTPUT = 65536
+#: Fichiers de configuration et de schéma qui changent une série sans être
+#: importés : leur contenu entre toujours dans la portée.
+SERIES_ALWAYS_FILES = ("pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini",
+                       "Makefile", ".python-version")
+SERIES_ALWAYS_DIRS = ("migrations", "src/*/migrations")
+#: Appels qui chargent du code hors graphe d'imports : portée illisible.
+SERIES_DYNAMIC_IMPORTS = frozenset({
+    "__import__", "import_module", "spec_from_file_location", "module_from_spec"})
+
+
+def _module_source(prefix: Path, module: str) -> Path | None:
+    """Le fichier d'un module importable de l'arbre, ou None."""
+    parts = [part for part in str(module or "").split(".") if part]
+    if not parts:
+        return None
+    for root in ("", "src", "scripts"):
+        base = prefix
+        if root:
+            base = base / root
+        for part in parts:
+            base = base / part
+        for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _file_module(prefix: Path, path: Path) -> str:
+    """Le nom de module d'un fichier de l'arbre (`src/` retiré)."""
+    try:
+        parts = list(path.relative_to(prefix).with_suffix("").parts)
+    except ValueError:
+        parts = [path.stem]
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    return ".".join(parts)
+
+
+def _relative_module(name: str, here: str, level: int) -> str:
+    package = here.rsplit(".", 1)[0] if "." in here else ""
+    parts = package.split(".") if package else []
+    if level > 1:
+        parts = parts[:max(0, len(parts) - (level - 1))]
+    if name:
+        parts += name.split(".")
+    return ".".join(part for part in parts if part)
+
+
+SERIES_IMPORT_RE = re.compile(
+    r"^[ \t]*(?:from[ \t]+(?P<from>[.\w]+)[ \t]+import[ \t]+"
+    r"(?P<names>\([^)]*\)|[^\n#]+)"
+    r"|import[ \t]+(?P<plain>[^\n#]+))",
+    re.MULTILINE)
+
+
+def _source_references(source: Path, prefix: Path, *,
+                       strict: bool = True) -> list[str] | None:
+    """Les modules cités par `source` ; None si la lecture n'est pas sûre.
+
+    Un import dynamique (`importlib`, `__import__`, chargement par chemin)
+    peut lire un fichier que le graphe ne montre pas. Dans le harnais de test
+    (`tests/`), la portée est dite illisible et la série sera rejouée, jamais
+    servie par le cache. Dans le code applicatif (`src/`), ces chargements
+    sont des greffons alimentés par la configuration ou des fichiers
+    temporaires : ils ne sont pas suivis, la ci-full tranche.
+
+    Les imports sont lus par expression régulière (lignes `import`/`from`),
+    pas par `ast` : la portée d'une série parcourt plusieurs centaines de
+    fichiers, dont les gros modules du CLI, et `ast.parse` y coûtait 20 s par
+    unité. Une ligne d'import dans une chaîne est prise pour un import : la
+    portée est alors plus large, jamais plus étroite.
+    """
+    try:
+        text = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if strict and re.search(
+            r"\b(?:__import__|import_module|spec_from_file_location|"
+            r"module_from_spec)\s*\(", text):
+        return None
+    here = _file_module(prefix, source)
+    found: list[str] = []
+    for match in SERIES_IMPORT_RE.finditer(text):
+        base = match.group("from")
+        names = match.group("names")
+        if base is not None:
+            level = len(base) - len(base.lstrip("."))
+            if level:
+                base = _relative_module(base[level:], here, level)
+            if base:
+                found.append(base)
+            for alias in (names or "").strip().strip("()").split(","):
+                name = alias.strip().split(" as ", 1)[0].strip()
+                if name and name != "*":
+                    found.append("%s.%s" % (base, name) if base else name)
+        else:
+            for alias in (match.group("plain") or "").split(","):
+                name = alias.strip().split(" as ", 1)[0].strip()
+                if name:
+                    found.append(name)
+    return found
+
+
+def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
+    """#10223 : le condensé du contenu qu'une série peut lire.
+
+    Modules directs, imports de dépôt suivis récursivement, support de tests
+    importé (`tests/__init__.py` compris), migrations et configuration du
+    projet. Deux arbres qui donnent le même condensé ont la même portée pour
+    ces modules : un vert de l'un vaut pour l'autre. None dès qu'un fichier,
+    un import ou un chemin du harnais de test sort du connu.
+    """
+    import hashlib
+    if not prefix.is_dir() or not modules:
+        return None
+    try:
+        root = prefix.resolve()
+    except OSError:
+        return None
+    pending: list[Path] = []
+    sources: dict[str, Path | None] = {}
+
+    def source_of(module: str) -> Path | None:
+        # 15 000 imports cités pour 600 fichiers : la résolution se mémoïse.
+        if module not in sources:
+            sources[module] = _module_source(root, module)
+        return sources[module]
+
+    for module in modules:
+        source = source_of(module)
+        if source is None:
+            return None
+        pending.append(source)
+    # Le paquet de tests n'est pas ajouté en bloc : un faux agent ou un
+    # utilitaire peut charger du code dynamiquement sans être lu par la série.
+    # `tests/__init__.py` est le seul support implicite ; les autres entrent
+    # par le graphe d'imports.
+    tests_init = prefix / "tests" / "__init__.py"
+    if tests_init.is_file():
+        pending.append(tests_init)
+    for pattern in SERIES_ALWAYS_DIRS:
+        for directory in prefix.glob(pattern):
+            if directory.is_dir():
+                pending.extend(path for path in directory.rglob("*")
+                               if path.is_file())
+    for rel in SERIES_ALWAYS_FILES:
+        path = prefix / rel
+        if path.is_file():
+            pending.append(path)
+    digest = hashlib.sha256()
+    seen: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        try:
+            resolved = path.resolve()
+            if root not in resolved.parents and resolved != root:
+                return None
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            data = resolved.read_bytes()
+            relative = resolved.relative_to(root).as_posix()
+        except (OSError, ValueError):
+            return None
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(data).digest())
+        if resolved.suffix == ".py":
+            references = _source_references(
+                resolved, root, strict=relative.startswith("tests/"))
+            if references is None:
+                return None
+            for module in references:
+                source = source_of(module)
+                if source is not None:
+                    pending.append(source)
+    return digest.hexdigest()
+
+
+def series_execution_inputs(worktree: Path | None) -> str:
+    """#10223 : hôte, environnement et outillage qui décident d'un résultat.
+
+    Même liste d'entrées que l'attestation des contrats (`ATTESTATION_ENV` :
+    secrets exclus, Postgres et Python compris), plus le pilote de tests, le
+    lanceur `ameesh` et le script lui-même : un cache n'est pas relu après un
+    changement de ces entrées.
+    """
+    import hashlib
+    environment = {key: value for key, value in os.environ.items()
+                   if key in ATTESTATION_ENV or key.startswith(("PYTHON", "LC_"))
+                   or (key.startswith("PG") and key != "PGAPPNAME")}
+    launcher = shutil.which("ameesh") or ""
+    launcher_digest = launcher
+    if launcher:
+        try:
+            launcher_digest = hashlib.sha256(
+                Path(launcher).read_bytes()).hexdigest()
+        except OSError:
+            pass
+    try:
+        driver = test_driver(worktree) if worktree is not None else ""
+    except Exception:  # noqa: BLE001 — une entrée illisible désactive la clé
+        driver = (os.environ.get("AMEESH_DRIVER")
+                  or os.environ.get("AGENT_MESH_DRIVER") or "")
+    payload = {
+        "host": socket.gethostname(), "environment": environment,
+        "driver": driver, "launcher": launcher_digest,
+    }
+    try:
+        payload["runner"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except OSError:
+        payload["runner"] = ""
+    return hashlib.sha256(json.dumps(payload, sort_keys=True,
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+class SeriesCache:
+    """#10223 : cache privé des séries vertes, par portée de test.
+
+    En mémoire pour la composition courante (une recomposition réutilise le
+    vert d'une unité dont la portée n'a pas bougé) et sous
+    `<état>/paquet-series` pour les relances du même hôte (une cible avancée
+    hors portée ne rejoue pas les séries). Un vert n'est écrit que complet,
+    sans test sauté, et n'est relu que sous `SERIES_CACHE_MAX_AGE_S`. Une
+    écriture impossible laisse le cache en mémoire : elle ne retient rien.
+    """
+
+    def __init__(self, worktree: Path | None = None, *,
+                 root: Path | None = None, log=print) -> None:
+        self.worktree = worktree
+        self.root = root
+        self.log = log
+        self.memory: dict[str, dict] = {}
+        self._inputs: str | None = None
+        self._pruned = False
+
+    def _inputs_digest(self) -> str:
+        if self._inputs is None:
+            try:
+                self._inputs = series_execution_inputs(self.worktree)
+            except Exception as exc:  # noqa: BLE001 — cache mémoire seulement
+                self.log("cache des séries : entrées d'exécution illisibles "
+                         "(%s) : réutilisation en mémoire seulement" % exc)
+                self._inputs = ""
+        return self._inputs
+
+    def _directory(self) -> Path | None:
+        if self.root is not None:
+            return self.root
+        return Path(_state_dir()) / "paquet-series"
+
+    def key(self, scope: str, modules: list[str]) -> str:
+        import hashlib
+        payload = {"schema": SERIES_CACHE_SCHEMA, "scope": scope,
+                   "modules": list(modules), "inputs": self._inputs_digest()}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True)
+                              .encode("utf-8")).hexdigest()
+
+    def get(self, scope: str | None, modules: list[str]) -> dict | None:
+        if not scope or not modules:
+            return None
+        key = self.key(scope, modules)
+        entry = self.memory.get(key)
+        if entry is None:
+            directory = self._directory()
+            if directory is None:
+                return None
+            try:
+                entry = json.loads((directory / (key + ".json"))
+                                   .read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+        if not isinstance(entry, dict) or entry.get("key") != key \
+                or entry.get("modules") != list(modules):
+            return None
+        try:
+            age = time.time() - float(entry.get("at") or 0)
+        except (TypeError, ValueError):
+            return None
+        if age > SERIES_CACHE_MAX_AGE_S:
+            return None
+        self.memory[key] = entry
+        return entry
+
+    def put(self, scope: str | None, modules: list[str], run: TestRun) -> None:
+        if not scope or not modules or not run.green or run.timed_out \
+                or not run.finished or run.returncode != 0 or run.skipped:
+            return
+        output = run.output or ""
+        if len(output.encode("utf-8", "replace")) > SERIES_CACHE_MAX_OUTPUT:
+            return
+        key = self.key(scope, modules)
+        entry = {
+            "schema": SERIES_CACHE_SCHEMA, "key": key, "scope": scope,
+            "modules": list(modules), "at": time.time(),
+            "host": socket.gethostname(), "inputs": self._inputs_digest(),
+            "output": output, "seconds": run.seconds,
+            "executor": ("déport" if output.startswith("déport sur ")
+                         else "local"),
+        }
+        self.memory[key] = entry
+        directory = self._directory()
+        if directory is None:
+            return
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not self._pruned:
+                self._pruned = True
+                self._prune(directory)
+            fd, name = tempfile.mkstemp(prefix=".series-", dir=str(directory))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(entry, stream, sort_keys=True)
+                os.replace(name, directory / (key + ".json"))
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name)
+        except OSError as exc:
+            self.log("cache des séries : écriture impossible (%s) : "
+                     "réutilisation en mémoire seulement" % exc)
+
+    @staticmethod
+    def _prune(directory: Path) -> None:
+        files = sorted(directory.glob("*.json"), key=_mtime, reverse=True)
+        cutoff = time.time() - SERIES_CACHE_MAX_AGE_S
+        for index, path in enumerate(files):
+            if index >= SERIES_CACHE_MAX_FILES or _mtime(path) < cutoff:
+                with contextlib.suppress(OSError):
+                    path.unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -6267,6 +6621,7 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                       contract_report: ContractPass | None = None,
                       legacy_contracts: bool = False,
                       unit_tree=None, owned_on_base=None,
+                      series_cache: SeriesCache | None = None,
                       ) -> tuple[list[TestRun], list[int], list[Removal]]:
     """Exécute les modules des unités puis les contrats.
 
@@ -6348,6 +6703,12 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     temps mural. #9820 : ce temps mural laisse `UNIT_SERIES_FLOOR_S` à chaque
     unité encore à partir (`direct_series_wall`), pour qu'aucune ne sorte
     « non lancée » parce que les premières ont tout consommé.
+
+    #10223 : `series_cache` rend un vert d'une série dont la portée de test
+    (`series_scope_digest`) et les entrées d'exécution n'ont pas changé ; la
+    série n'est alors ni relancée ni comptée dans le plancher de borne. Un
+    cache absent, une portée illisible ou un vert incomplet font rejouer la
+    série, jamais l'inverse.
     """
     contract_run = None
     if contract_report is not None:
@@ -6376,7 +6737,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     slots = {"heavy": True} if parallel > 1 else {}
     factory = unit_tree or unit_prefix_worktree
     planned: list[tuple[Unit, list[str], list[dict], list[str], Path,
-                        Path | None, TestRun | None]] = []
+                        Path | None, TestRun | None, TestRun | None,
+                        str | None]] = []
     prefixes: list[Path] = []
     local = local_commits(worktree)
     try:
@@ -6448,8 +6810,39 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                     % (unit.lot, len(added),
                        ", ".join("%s (%s)" % (row["module"], row["reason"])
                                  for row in added)))
+            # #10223 : un vert de la même portée (même contenu des modules,
+            # imports, support, migrations et configuration) n'est pas rejoué.
+            # La portée se lit sur le préfixe composé ; un préfixe factice de
+            # banc ou une portée illisible laissent la série se jouer.
+            cached: TestRun | None = None
+            scope: str | None = None
+            if series_cache is not None and prefix_path is not None \
+                    and modules and error_run is None:
+                scope = series_scope_digest(prefix_path, modules)
+                entry = (series_cache.get(scope, modules)
+                         if scope is not None else None)
+                if entry is not None:
+                    cached = TestRun(
+                        "unité #%d" % unit.lot, list(modules), 0,
+                        str(entry.get("output") or ""), 0.0)
+                    cached.reused = "%s/%s" % (
+                        (scope or "")[:12], entry.get("host") or "?")
+                    age = max(0.0, time.time() - float(entry.get("at") or 0))
+                    log("tests unité #%d : série RÉUTILISÉE (portée %s "
+                        "inchangée, %d test(s) verts, jouée il y a %s sur %s, "
+                        "%s) : %.0f s économisées"
+                        % (unit.lot, (scope or "")[:12], cached.tests,
+                           ("%d s" % age) if age < 120 else ("%d min" % (age // 60)),
+                           entry.get("host") or "?",
+                           entry.get("executor") or "local",
+                           float(entry.get("seconds") or 0.0)))
+                    # Le préfixe n'a servi qu'à lire la portée.
+                    remove_worktree(worktree, prefix_path)
+                    prefixes.remove(prefix_path)
+                    prefix_path = None
+                    base_tree = worktree
             planned.append((unit, proper, added, modules, base_tree,
-                            prefix_path, error_run))
+                            prefix_path, error_run, cached, scope))
     except BaseException:
         for path in prefixes:
             remove_worktree(worktree, path)
@@ -6512,7 +6905,10 @@ def check_local_tests(worktree: Path, composition: Composition, *,
         return run
 
     def unit_job(label: str, modules: list[str], tree: Path,
-                 error: TestRun | None, pending: int):
+                 error: TestRun | None, pending: int,
+                 cached: TestRun | None = None):
+        if cached is not None:
+            return lambda: cached
         if error is not None:
             return lambda: error
         return lambda: bounded(label, modules, tree=tree, direct=True,
@@ -6540,13 +6936,16 @@ def check_local_tests(worktree: Path, composition: Composition, *,
 
     # #9820 : chaque série directe sait combien d'unités restent à partir
     # (elle comprise) pour leur laisser un plancher ; les unités sans module
-    # (error_run) ne consomment pas de borne et ne comptent pas.
-    runnable = [index for index, item in enumerate(planned) if item[6] is None]
+    # (error_run) ne consomment pas de borne et ne comptent pas. #10223 : une
+    # série rendue par le cache ne consomme pas de borne non plus.
+    runnable = [index for index, item in enumerate(planned)
+                if item[6] is None and item[7] is None]
     pending_by_index = {index: len(runnable) - position
                         for position, index in enumerate(runnable)}
     jobs = [unit_job("unité #%d" % unit.lot, modules, tree, error,
-                     pending_by_index.get(index, 1))
-            for index, (unit, _proper, _added, modules, tree, _prefix, error)
+                     pending_by_index.get(index, 1), cached)
+            for index, (unit, _proper, _added, modules, tree, _prefix, error,
+                        cached, _scope)
             in enumerate(planned)]
     if contract_run is None:
         jobs.append(contract_job)
@@ -6581,11 +6980,15 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     contract = results.pop() if contract_run is None else contract_run
     pending: list[tuple[Unit, TestRun, list[dict], set[str], set[str],
                         set[str]]] = []
-    for (unit, proper, added, modules, _tree, _prefix, _error), run in zip(
-            planned, results):
+    for (unit, proper, added, modules, _tree, _prefix, _error, cached,
+         scope), run in zip(planned, results):
         run.added = added
         run.direct = list(modules)
         runs.append(run)
+        # #10223 : le vert tout juste joué entre au cache, à sa portée ; une
+        # série rendue par le cache n'y est pas réécrite.
+        if cached is None and series_cache is not None and scope:
+            series_cache.put(scope, modules, run)
         if run.inconclusive:
             log("tests unité #%d : NON CONCLUANT (%s) — consigné, le paquet "
                 "continue" % (unit.lot, run.motive()))
@@ -7213,6 +7616,7 @@ def _tests_summary(tests: list[TestRun]) -> str:
               and not run.ignored_red)
     ignored = sum(1 for run in tests if run.ignored_red)
     inconclusive = sum(1 for run in tests if run.inconclusive)
+    reused = sum(1 for run in tests if getattr(run, "reused", ""))
     # #4814 : une série arrêtée par sa borne n'a joué aucun de ses modules
     # jusqu'au bout ; le rapport ne les compte plus comme joués
     finished = {module for run in tests if run.finished for module in run.modules}
@@ -7221,10 +7625,12 @@ def _tests_summary(tests: list[TestRun]) -> str:
     # (unittest -q ne nomme pas les tests sautés). Elle est donc nommée.
     return ("%d séries, %d modules dont %d joués jusqu'au bout, %d tests "
             "exécutés, %d échec(s), %d run(s) rouge(s) sans effet, "
-            "%d non concluant(s), %d test(s) sauté(s) ; "
+            "%d non concluant(s), %d test(s) sauté(s)%s ; "
             "modules des séries : %s"
             % (len(tests), len(modules), len(finished), total, red, ignored,
                inconclusive, skipped,
+               (", %d réutilisée(s) d'une portée inchangée (#10223)" % reused)
+               if reused else "",
                ", ".join("`%s`" % module for module in modules) or "aucun"))
 
 
@@ -7268,6 +7674,11 @@ def _direct_lines(composition: Composition, tests: list[TestRun]) -> list[str]:
             # #7740 : 0 module joué est un non-concluant nommé, jamais un
             # « oui (0/0) » qui laisserait croire à une inclusion verte.
             state = "aucun module direct (non concluant)"
+        elif run.finished and getattr(run, "reused", ""):
+            # #10223 : le vert vient d'une portée identique, pas d'un rejeu de
+            # cette composition ; le manifeste le dit.
+            state = "oui (%d/%d, portée inchangée, réutilisée #10223)" % (
+                len(direct), len(direct))
         elif run.finished:
             state = "oui (%d/%d)" % (len(direct), len(direct))
         else:
@@ -8760,6 +9171,11 @@ def compose_packet(args: argparse.Namespace) -> int:
         for path in stale:
             print("worktree d'échec purgé : %s" % path, flush=True)
         worktree = make_worktree(repo, base_sha, branch)
+        # #10223 : le cache des séries survit aux recompositions de ce
+        # lancement (et, sous `<état>/paquet-series`, aux lancements suivants
+        # du même hôte). Ses entrées sont lues à la première série.
+        series_cache = SeriesCache(
+            worktree, log=lambda line: print(line, flush=True))
         # #6566 : worktree de lecture à la base, créé à la première relecture
         # du gel avant poussée (le worktree composé porte le code des unités).
         reader: Path | None = None
@@ -9093,7 +9509,8 @@ def compose_packet(args: argparse.Namespace) -> int:
                     base_sha=base_sha, guard=tests_guard,
                     parallel=getattr(args, "tests_parallel", DEFAULT_PARALLEL),
                     deadline=deadline, contract_report=contract_report,
-                    legacy_contracts=publication_policy(args) == "legacy")
+                    legacy_contracts=publication_policy(args) == "legacy",
+                    series_cache=series_cache)
             except CarrierSettled as settled:
                 rc = interrupted_by_carrier(args, worktree, branch, head,
                                             settled.state)
