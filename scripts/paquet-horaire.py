@@ -3520,23 +3520,61 @@ def read_composition(project: str):
                                        os.getpid()))
 
 
-def move_excluded(lot: int, trace: str, *, actor: str, connect=_connect) -> str:
+def _load_config():
+    from ameesh import config as config_mod
+    return config_mod.load()
+
+
+def move_excluded(lot: int, trace: str, *, actor: str, connect=_connect,
+                  load_config=_load_config) -> str:
     """#10164 : le lot retiré d'un paquet repasse en build, en processus.
 
     `ameesh work move --package-exclusion` passe par `work.corrector`, qui
     refuse un acteur agent à une session non liée : sous `ameesh role run`
     (AGENT_MAIL_NAME retiré), le retrait laissait le lot en `validated`. Le
-    geste est celui du rôle, sous son bail (EP4 lit AMEESH_ROLE et l'époque),
-    comme le retour du composeur (`packet_unit_red.return_to_build`, #9944).
+    geste reste celui du pilote (#4043), vérifié ici avant le déplacement :
+
+    - sous un rôle (`AMEESH_ROLE`), l'acteur est ce rôle, orchestrateur ou de
+      conception (`work.claims_pilot`), et son époque est celle du bail
+      (`pilot_gesture.gate`, refus d'un rôle sans époque ou périmé) ;
+    - sinon, l'autorité de la CLI (`work.corrector`) : un humain nommé, ou une
+      session liée de pilote, en son nom seulement.
+
+    Une garde de bail (rôle, pilote élu lié) est tenue dans la transaction du
+    déplacement, comme le retour du composeur (#9944) l'est par paquet-auto.
     Rend le motif d'un refus, vide si le lot est en build (déplacé ou déjà) ;
     une panne de base est rendue comme motif, la trace passe alors en note."""
-    from ameesh import work, work_lifecycle as lifecycle
+    from ameesh import pilot_gesture, work, work_lifecycle as lifecycle
     db = None
     try:
         db = connect()
+        cfg = load_config()
+        role = (os.environ.get("AMEESH_ROLE") or "").strip()
         try:
-            work.move(db, lot, lifecycle.IN_PROGRESS, note=trace, actor=actor,
-                      package_exclusion=True)
+            if role:
+                if actor != role:
+                    return ("package exclusion refused: actor %s is not the role %s"
+                            % (actor, role))
+                if not work.claims_pilot(cfg, db, role):
+                    return ("package exclusion refused: role %s is neither an "
+                            "orchestrator nor a design agent" % role)
+            else:
+                actor = work.corrector(cfg, db, actor, what="package exclusion")
+            fence = pilot_gesture.gate(cfg, db, "packet",
+                                       "package exclusion #%d" % int(lot))
+        except (work.WorkError, pilot_gesture.GestureRefused) as exc:
+            return str(exc)
+        try:
+            if fence is None:
+                work.move(db, lot, lifecycle.IN_PROGRESS, note=trace, actor=actor,
+                          package_exclusion=True)
+            else:
+                with db.transaction() as tx:
+                    fence.hold(tx)
+                    work.move(tx, lot, lifecycle.IN_PROGRESS, note=trace,
+                              actor=actor, package_exclusion=True)
+        except pilot_gesture.GestureRefused as exc:
+            return str(exc)
         except work.WorkError as exc:
             # une course a pu ramener le lot en build : le geste est fait
             if lifecycle.phase(work.get(db, lot) or {}) == lifecycle.IN_PROGRESS:

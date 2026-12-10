@@ -17,12 +17,19 @@ move --package-exclusion`, que `work.corrector` refuse à une session non liée
 from __future__ import annotations
 
 import os
+import re
 import unittest
 from unittest import mock
 
 from tests.support import PgTestCase
 from tests.test_3845_paquet_horaire import HEAD, NOW, ph
 from tests.test_4237_paquet_reprise import HoraireBase, carrier
+
+
+IDENTITY_KEYS = ("AGENT_MAIL_NAME", "AMEESH_RUNNER_ID", "AGENT_MESH_RUNNER_ID",
+                 "AMEESH_LEASE_EPOCH", "AGENT_MESH_LEASE_EPOCH", "AMEESH_ROLE",
+                 "AMEESH_ROLE_HOST", "AMEESH_LEASE_OWNER",
+                 "AMEESH_ALERT_ORCHESTRATORS")
 
 
 class _KeepOpen:
@@ -39,38 +46,115 @@ class _KeepOpen:
 
 
 class MoveExcludedTest(PgTestCase):
+    """Le geste en processus garde l'autorité du pilote (B #250019)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from ameesh import registry
+        slug = re.sub(r"[^a-z0-9]+", "-", self._testMethodName.lower()).strip("-")
+        self.role = ("r-" + slug)[:32]
+        registry.upsert(self.db, self.role, harness="claude", host="h1",
+                        cwd=self.tmp, status="idle")
+        self.db.execute(
+            "UPDATE agent_registry SET releve = 'election', candidats = ARRAY[%s, %s] "
+            " WHERE name = %s", ("h1", "h2", self.role))
+        self.db.execute("DELETE FROM host_holds")
+        self.db.execute("DELETE FROM host_lifecycle")
+        lease = registry.claim(self.db, self.role, "runner-h1", 600, host="h1")
+        self.epoch = int(lease["lease_epoch"])
+
     def _lot(self, state: str) -> int:
         return self.db.query(
             "INSERT INTO work_items (title, state) VALUES (%s, %s) RETURNING id",
             ("retiré du paquet", state))[0]["id"]
 
-    def _move(self, lot: int) -> str:
-        env = {k: v for k, v in os.environ.items() if k != "AGENT_MAIL_NAME"}
-        env["AMEESH_ROLE"] = "mesh-design"
-        with mock.patch.dict(os.environ, env, clear=True):
+    def _move(self, lot: int, *, actor: str | None = None, **env) -> str:
+        values = {k: v for k, v in os.environ.items() if k not in IDENTITY_KEYS}
+        values.update({k: str(v) for k, v in env.items()})
+        with mock.patch.dict(os.environ, values, clear=True):
             return ph.move_excluded(lot, ph.MARK_EXCLUDED + "h-x porteur=#4000 run=pilote",
-                                    actor="mesh-design",
-                                    connect=lambda: _KeepOpen(self.db))
+                                    actor=actor or self.role,
+                                    connect=lambda: _KeepOpen(self.db),
+                                    load_config=lambda: self.cfg)
 
-    def test_validated_repasse_en_build_sans_session_liee(self):
+    def _under_role(self, lot: int, **extra) -> str:
+        env = {"AMEESH_ROLE": self.role, "AMEESH_LEASE_EPOCH": self.epoch,
+               "AMEESH_ALERT_ORCHESTRATORS": self.role}
+        env.update(extra)
+        return self._move(lot, **env)
+
+    def _state(self, lot: int) -> str:
+        from ameesh import work
+        return work.get(self.db, lot)["state"]
+
+    def test_role_sous_son_bail_renvoie_en_build_sans_session_liee(self):
         from ameesh import work
         lot = self._lot("validated")
-        self.assertEqual(self._move(lot), "")
+        self.assertEqual(self._under_role(lot), "")
         item = work.get(self.db, lot)
         self.assertEqual((item["state"], int(item["loops"])), ("build", 0))
         event = work.events(self.db, lot)[0]
         self.assertTrue(event["note"].startswith(ph.MARK_EXCLUDED + "h-x porteur=#4000"))
-        self.assertEqual(event["actor"], "mesh-design")
+        self.assertEqual(event["actor"], self.role)
+        # le geste est journalisé sous le bail du rôle
+        receipts = self.db.query(
+            "SELECT 1 FROM ameesh_events WHERE type = 'pilot.gesture' AND object = %s "
+            "AND data->>'ref' = %s", ("agent:" + self.role, "package exclusion #%d" % lot))
+        self.assertEqual(len(receipts), 1)
 
     def test_deja_en_build_est_un_geste_fait(self):
-        lot = self._lot("build")
-        self.assertEqual(self._move(lot), "")
+        self.assertEqual(self._under_role(self._lot("build")), "")
 
     def test_etat_hors_revue_rendu_comme_motif(self):
-        from ameesh import work
         lot = self._lot("blocked")
-        self.assertIn("not in qa", self._move(lot))
-        self.assertEqual(work.get(self.db, lot)["state"], "blocked")
+        self.assertIn("not in qa", self._under_role(lot))
+        self.assertEqual(self._state(lot), "blocked")
+
+    def test_role_d_epoque_perimee_refuse(self):
+        lot = self._lot("validated")
+        self.assertIn("refused", self._under_role(lot, AMEESH_LEASE_EPOCH=self.epoch + 7))
+        self.assertEqual(self._state(lot), "validated")
+
+    def test_role_sans_epoque_refuse(self):
+        lot = self._lot("validated")
+        self.assertIn("AMEESH_LEASE_EPOCH",
+                      self._move(lot, AMEESH_ROLE=self.role,
+                                 AMEESH_ALERT_ORCHESTRATORS=self.role))
+        self.assertEqual(self._state(lot), "validated")
+
+    def test_acteur_autre_que_le_role_refuse(self):
+        lot = self._lot("validated")
+        self.assertIn("is not the role",
+                      self._move(lot, actor="mesh-design", AMEESH_ROLE=self.role,
+                                 AMEESH_LEASE_EPOCH=self.epoch,
+                                 AMEESH_ALERT_ORCHESTRATORS="mesh-design"))
+        self.assertEqual(self._state(lot), "validated")
+
+    def test_role_non_pilote_refuse(self):
+        lot = self._lot("validated")
+        self.assertIn("neither an orchestrator nor a design agent",
+                      self._move(lot, AMEESH_ROLE=self.role,
+                                 AMEESH_LEASE_EPOCH=self.epoch))
+        self.assertEqual(self._state(lot), "validated")
+
+    def test_session_liee_non_pilote_refusee(self):
+        # l'agent lié lance `recompose --exclude` sans AMEESH_ROLE : l'autorité
+        # de la CLI (`work.corrector`) s'applique, refus, lot inchangé
+        lot = self._lot("validated")
+        why = self._move(lot, AGENT_MAIL_NAME=self.role, AMEESH_RUNNER_ID="runner-h1",
+                         AMEESH_LEASE_EPOCH=self.epoch)
+        self.assertIn("package exclusion refused", why)
+        self.assertEqual(self._state(lot), "validated")
+
+    def test_session_non_liee_au_nom_d_un_agent_refusee(self):
+        lot = self._lot("validated")
+        self.assertIn("unbound session", self._move(lot, actor="mesh-design"))
+        self.assertEqual(self._state(lot), "validated")
+
+    def test_humain_nomme_renvoie_en_build(self):
+        lot = self._lot("qa")
+        self.assertEqual(self._move(lot, actor="human:smichea"), "")
+        self.assertEqual(self._state(lot), "build")
 
 
 class ExcludeWiringTest(HoraireBase):
