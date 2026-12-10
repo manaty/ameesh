@@ -401,7 +401,9 @@ process and serves the message again at the head of the queue.
   changes:
   1. the runner finishes the current turn, then **puts the resident to
      sleep**;
-  2. the lease goes to `attach:<user>@<host>` as today;
+  2. the lease goes to `attach:<user>@<host>` as today (the journal writes
+     its prompts as `human:X` when the canon proves the host and the account
+     are X's, #10070, see `docs/CONVERSATIONS.md`);
   3. on exit, the lease returns to the runner, which **restarts the
      resident** on the same session.
 
