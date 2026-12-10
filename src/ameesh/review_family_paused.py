@@ -459,6 +459,12 @@ def authentic(rows, *, actor: str) -> list:
     le système. Le texte et la preuve doivent concorder champ pour champ :
     une preuve recopiée sur une autre famille ou un autre gel ne vaut rien, et
     la charge utile rendue vient de la preuve, jamais du texte.
+
+    Les marques héritées (texte seul, écrites avant #10147) ne sont **pas**
+    promues : un gel réel et une désignation « famille sans relecteur » sont
+    publics, donc une note forgée par `work note --actor ameesh` les
+    satisferait sans admission de la porte (B cx2, 10/12). Elles restent des
+    index inertes ; la relecture due est ouverte par les lots déjà créés.
     """
     out = []
     for row in rows or ():
