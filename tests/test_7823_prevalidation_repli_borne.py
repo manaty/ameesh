@@ -107,15 +107,18 @@ class BoundedFallbackTest(unittest.TestCase):
     def test_the_lot_part_runs_before_the_contracts(self):
         _, plan = self.fallback()
         parts = plan["parts"]["psycopg"]
+        # #10084 : les importateurs ont leur part, entre le lot et les contrats
         self.assertEqual([p["label"] for p in parts],
-                         ["psycopg lot", "psycopg contrats"])
-        self.assertEqual(parts[0]["modules"],
-                         ["test_3611_fire", "test_cible", "test_autre"])
-        self.assertIn("test_cluster", parts[1]["modules"])
-        self.assertEqual([(p["part"], p["of"]) for p in parts], [(1, 2), (2, 2)])
+                         ["psycopg lot", "psycopg importateurs",
+                          "psycopg contrats"])
+        self.assertEqual(parts[0]["modules"], ["test_3611_fire"])
+        self.assertEqual(parts[1]["modules"], ["test_cible", "test_autre"])
+        self.assertIn("test_cluster", parts[2]["modules"])
+        self.assertEqual([(p["part"], p["of"]) for p in parts],
+                         [(1, 3), (2, 3), (3, 3)])
         chosen = pv.selection(plan, head=self.head, base=self.base)
         self.assertTrue(chosen.ok, chosen.why)
-        self.assertEqual(len(chosen.parts), 2)
+        self.assertEqual(len(chosen.parts), 3)
 
     def test_dotted_names(self):
         self.assertEqual(calls._dotted("src/ameesh/ci.py"), "ameesh.ci")
