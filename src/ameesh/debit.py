@@ -51,7 +51,12 @@ sort pas 2 : rien n'est actionnable avant. À l'échéance, le hold redevient
 une attente ordinaire et le réveil échu la signale. #6089 : un hold de pilote
 sur un lot que le quorum a validé (il survit à la transition, #5758) est une
 attente `hold_validated`, jamais humaine : au-delà du seuil compté depuis la
-validation (ou un hold reposé depuis), `--check` sort 2.
+validation (ou un hold reposé depuis), `--check` sort 2. #10167 : le hold de
+l'assigné posé avec son propre réveil (`hold: … --wake-at`, même auteur,
+échéance à moins de `planned_waits.SELF_WAKE_MAX_S`) est rangé de même dans
+`window_waits` (`hold_wake`) jusqu'au réveil. Un lot à plusieurs détenteurs de
+hold n'a qu'une ligne d'attente ; les autres détenteurs sont dans
+`other_holds`.
 
 Un lot relu (tous ses avis rendus) dont `branch_target` est la branche d'un
 autre lot **ouvert** n'est pas une attente de paquet : il ne peut entrer
@@ -2302,6 +2307,14 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 entry["external"] = declared
             if window is not None:
                 entry["observation"] = window
+            elif (self_hold and declared is None and not device
+                  and not undeployed):
+                # #10167 : `hold: … --wake-at` de l'assigné (consigne de
+                # `adapters.SCHEDULED_WAKE_PROMPT`) date son attente, dans une
+                # borne de durée ; le réveil échu la rend à l'attente d'agent.
+                own_wake = planned_waits.self_wake_window(hold, wake=wake, now=now)
+                if own_wake is not None:
+                    entry["self_wake"] = own_wake
             holds_out.append(entry)
             lot_holds.append(entry)
             if device:
@@ -2617,6 +2630,7 @@ def build(*, items: Iterable[Mapping[str, Any]],
         add_wait("blocking_review", row, row["blocked_ts"],
                  row.get("assignee") or row.get("reviewer") or "auteur",
                  gesture, level=1, human=bool(row.get("human")), **extra)
+    hold_waits_from = len(waits)
     for row in holds_out:
         if int(row["lot"]) in external_by_lot:
             continue                    # #3498 : attente externe, pas d'agent
@@ -2624,6 +2638,26 @@ def build(*, items: Iterable[Mapping[str, Any]],
         if (window is not None
                 and now < float(window["observation"]["due_ts"])):
             continue                # #4235 : fenêtre voulue et datée, à part
+        own_wake = row.get("self_wake")
+        if own_wake is not None:
+            # #10167 : rangé parmi les fenêtres datées jusqu'au réveil ; il ne
+            # couvre que le hold de l'assigné, pas ceux des autres détenteurs.
+            window_waits.append({
+                "lot": row["lot"], "title": row.get("title") or "",
+                "app": row.get("app") or None,
+                "assignee": row.get("assignee"),
+                "who": row.get("by"), "kind": "hold_wake",
+                "state": state_by_lot.get(int(row["lot"])),
+                "since_ts": row.get("since_ts"), "since": row.get("since"),
+                "age_s": row.get("age_s"),
+                "gesture": _window_gesture(own_wake, own_wake["due"]),
+                "declared": own_wake["motif"], "hold_by": row.get("by"),
+                "cause": row.get("cause"),
+                "due_ts": own_wake["due_ts"], "due": _iso(own_wake["due_ts"]),
+                "due_in_s": float(own_wake["due_ts"]) - now,
+                **dependents_of(row["lot"]),
+            })
+            continue
         # #9888 : un self-hold qui nomme une dépendance déclarée encore
         # ouverte ne porte pas d'attente d'agent propre — la dépendance a la
         # sienne (même règle que #3437 et #6214). Une attente sur appareil ou
@@ -2721,6 +2755,26 @@ def build(*, items: Iterable[Mapping[str, Any]],
                      GESTURES["hold"].format(who=row.get("by") or "?"), level=2,
                      human=human, flag=row.get("flag"),
                      **dependents_of(row["lot"]))
+    # #10167 : un hold par détenteur (#3219), mais une ligne par lot dans les
+    # attentes : la ligne retenue est celle qui ne dépend pas d'un humain si
+    # elle existe (elle seule fait sortir `--check` 2), sinon la plus ancienne ;
+    # les autres détenteurs passent dans `other_holds`.
+    hold_rows = waits[hold_waits_from:]
+    del waits[hold_waits_from:]
+    by_hold_lot: dict[int, list[dict]] = {}
+    for row in hold_rows:
+        by_hold_lot.setdefault(int(row["lot"]), []).append(row)
+    for rows in by_hold_lot.values():
+        rows.sort(key=lambda row: (bool(row["human"]), -float(row["age_s"]),
+                                   str(row.get("who") or "")))
+        kept = rows[0]
+        if len(rows) > 1:
+            kept["other_holds"] = [
+                {"who": row.get("who"), "kind": row["kind"],
+                 "since": row.get("since"), "age_s": row.get("age_s"),
+                 "human": bool(row["human"])}
+                for row in rows[1:]]
+        waits.append(kept)
     # #3498 : une attente externe déclarée par un hold ne relève pas de
     # `--check` ; elle porte sa relance (échéance déclarée, sinon le seuil du
     # débit), que le rapport répète à chaque passage.
@@ -4745,6 +4799,9 @@ def format_text(report: Mapping[str, Any]) -> str:
                             str(row.get("who") or "?")[:22],
                             str(row.get("title") or "")[:48]))
             lines.append("         → %s" % row.get("gesture"))
+            if row.get("other_holds"):
+                lines.append("         + hold aussi de %s" % ", ".join(
+                    str(other.get("who") or "?") for other in row["other_holds"]))
             if row.get("flag"):
                 lines.append("         ! %s" % row["flag"])
     else:
