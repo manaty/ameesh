@@ -2381,6 +2381,11 @@ def waive(ctx: Context, item: dict, sha: str) -> str:
             "la fusion automatique attend ce geste." % ctx.actor)
 
 
+#: #10215 : refus de `ci run` quand une demande a déjà conclu non verte sur
+#: la tête (`ci.py`, « already ran … none green »).
+ALREADY_RAN_RED_RE = re.compile(r"request\(s\) already ran on PR #\d+ for \S+ .*none green")
+
+
 def publish(ctx: Context, item: dict) -> str:
     """Tête gelée : « verdict non requis » si aucune résolution, puis ci-full."""
     carrier = int(item["id"])
@@ -2446,6 +2451,14 @@ def publish(ctx: Context, item: dict) -> str:
                 # concluant, sans marque `ci demandée` ; le tic suivant redemande.
                 return "#%d : ci-full sur %s reportée, quota GitHub (non concluant) : %s" % (
                     carrier, sha[:12], auto._tail(result.text, 3))
+            if ALREADY_RAN_RED_RE.search(result.text):
+                # #10215 (récidive de #6665) : la demande a déjà tourné et
+                # conclu non verte, mais `ci status` ne la listait pas encore
+                # (relevé en retard de quelques secondes sur la conclusion) ;
+                # pas de marque, pas de rc 1 : le tic suivant lit le run et le
+                # rouge suit son chemin (`finished_red`).
+                return ("#%d : ci-full sur %s déjà conclue non verte, relevé en retard ; "
+                        "le tic suivant suit le rouge" % (carrier, sha[:12]))
             raise HoraireError("ci-full #%d : rc %d : %s"
                                % (carrier, result.returncode, auto._tail(result.text, 20)))
     ctx.note(carrier, MARK_CI + sha)
