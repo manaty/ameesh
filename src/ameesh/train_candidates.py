@@ -325,8 +325,33 @@ class Enrollment:
         if row is None:
             raise TrainError("packet enrollment #%s refused: %s"
                              % (subject["work_item_id"], self._refusal(subject, initial)))
-        self.preparation.repository.check_members(subject["target"], [row])
-        # This rereads the real generation and complete evidence after the
-        # allocation transaction. The runtime repeats it before any effect.
-        proof = self.admissions.qualify([row], base, "packet")
+        try:
+            self.preparation.repository.check_members(subject["target"], [row])
+            # This rereads the real generation and complete evidence after the
+            # allocation transaction. The runtime repeats it before any effect.
+            proof = self.admissions.qualify([row], base, "packet")
+        except Exception as exc:
+            # #10170 : un refus d'admission après l'allocation ne laisse pas
+            # sa ligne dans le train. Sans ce retrait, le lot restait membre
+            # d'un plan que la qualification refusait (le train nexlink a
+            # bloqué `develop` deux heures sur un gel refusé après coup). Le
+            # CAS `entry` ne retire que l'allocation exacte ; un échec du
+            # retrait ne masque jamais le refus d'origine.
+            self._withdraw_allocation(subject, row, actor, exc)
+            raise
         return dict(entry=row, proof=proof)
+
+    def _withdraw_allocation(self, subject, row, actor, error):
+        """#10170 : retire (CAS) l'allocation exacte d'une admission refusée."""
+        try:
+            self.preparation.ops.queue_update(
+                subject["work_item_id"], state="ejected",
+                reason="train admission refused after allocation (#10170): %s"
+                       % str(error)[:400],
+                entry=(row["generation"], row["target"], row["frozen_id"],
+                       row["frozen_sha"]),
+                note="train: admission refused, exact allocation withdrawn (#10170)",
+                actor=actor)
+        except Exception:  # noqa: BLE001 - le refus d'origine fait foi
+            return False
+        return True
