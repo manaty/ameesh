@@ -835,6 +835,14 @@ class PilotRecomposeTest(HoraireBase):
         self.assertEqual(self.shell.ran("work", "move"), [])
         self.assertEqual(self.autos(), [])
 
+    def test_manifeste_mal_forme_refuse_le_retrait(self):
+        self.frozen(ph.MARK_CI + HEAD)
+        self.manifest = "# Paquet\n\nsans composition\n"
+        with self.assertRaisesRegex(ph.InputError, "invérifiable"):
+            ph.pilot_recompose(self.ctx, 4000, [3801], [])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertEqual(self.autos(), [])
+
     def test_recomposition_en_echec_laisse_le_lot(self):
         # B cx2 : un échec de recomposition ne laisse aucune transition
         self.frozen(ph.MARK_CI + HEAD)

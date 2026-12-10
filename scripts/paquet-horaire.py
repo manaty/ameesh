@@ -3401,7 +3401,8 @@ def packet_lots(ctx: Context, item: dict, sha: str) -> set[int]:
     if sha:
         try:
             units = composition_units(manifest_at(ctx, item, sha))
-        except HoraireError as exc:
+        except (HoraireError, auto.PaquetAutoError) as exc:
+            # manifeste absent (HoraireError) ou mal formé (paquet-auto)
             raise InputError("#%s : appartenance des --exclude invérifiable : %s"
                              % (item.get("id"), exc)) from exc
         lots.update(lot for unit in units for lot in unit.lots)
@@ -3445,7 +3446,8 @@ def settle_pilot_exclusions(ctx: Context, item: dict, *, returned: bool = False)
     try:
         kept = {found for unit in composition_units(manifest_at(ctx, item, sha))
                 for found in unit.lots}
-    except HoraireError as exc:
+    except (HoraireError, auto.PaquetAutoError) as exc:
+        # B docs-01 #52906 : un manifeste mal formé lève l'erreur de paquet-auto
         ctx.say("#%d : manifeste gelé %s illisible, retraits du pilote reportés : %s"
                 % (carrier, sha[:12], exc))
         return

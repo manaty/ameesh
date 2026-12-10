@@ -317,6 +317,16 @@ class ExcludeWiringTest(HoraireBase):
         self.assertTrue(any("retraits du pilote reportés" in line
                             for line in self.ctx.log), self.ctx.log)
 
+    def test_manifeste_mal_forme_reporte_le_retrait(self):
+        # B docs-01 #52906 : sans section `## Composition`, paquet-auto lève
+        # son InputError ; le tic reporte au lieu de sortir en échec
+        item = self._interrupted(frozen="f" * 40)
+        self.after = "# Paquet\n\nsans composition\n"
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.moved, [])
+        self.assertTrue(any("retraits du pilote reportés" in line
+                            for line in self.ctx.log), self.ctx.log)
+
     def test_refus_laisse_la_trace_en_note(self):
         self.refusal = "lot 3801 is in blocked"
         self.assertTrue(ph.exclude(self.ctx, 3801, 4000, "h-x", "77", ["t.a"]))
