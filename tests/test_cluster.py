@@ -206,7 +206,7 @@ FERMEES = {
 
     # #6017 (0552) : sonde admise sur un retour clos, tenue par l'adaptateur VM
     # et lue par le prédicat de prise ; fermée aux deux rôles, aucun GRANT modifié.
-    # #10174 (0653) : provenance de l'intention de retour, interne à la
+    # #10174 (0656) : provenance de l'intention de retour, interne à la
     # conversion d'une vidange ; aucun lecteur superviseur.
     "host_lifecycle": {"return_probe", "ci_resume_epoch",
                        "return_requested_automatic"},

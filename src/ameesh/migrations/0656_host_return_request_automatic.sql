@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
--- 0653_host_return_request_automatic — #10174 : provenance d'une intention de
+-- 0656_host_return_request_automatic — #10174 : provenance d'une intention de
 -- retour, pour que la conversion d'une vidange automatique en fenêtre manuelle
 -- efface l'intention recalculable du scanner sans effacer un retour
 -- explicitement demandé par un opérateur (`undrain`).
