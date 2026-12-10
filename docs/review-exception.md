@@ -17,3 +17,9 @@ review-exception/1 lot=<id> sha=<tête gelée, 40 hex> reviews=1 after=<famille 
 - Jamais levés : un verdict bloquant, un plancher de production, l'indépendance de l'avis restant, une famille `after` exclue du lot.
 - Une tête regelée demande une nouvelle décision.
 - À l'admission, la porte écrit `review-exception:#10138:{…}` au journal du lot. Après fusion, `review_lot` ouvre la relecture de la famille `after` sur la fusion, par le chemin du repli #6990.
+
+## Périmètre : seules les décisions qui portent la déclaration
+
+Le mécanisme ne lit qu'une ligne `review-exception/1` exacte. Une décision écrite en prose, même signée et même explicite sur le lot, la tête et l'option, n'abaisse rien : la porte garde ses deux avis. On n'interprète pas de prose, parce qu'une exception de porte doit se vérifier mécaniquement.
+
+C'est le cas de la décision d'origine **#249585** (nexlink #10135, tête 8406757489a4, option a signée le 09/12) : rédigée en prose avant ce mécanisme, elle ne porte pas de déclaration. Elle a été appliquée par la voie manuelle du canon §7 : fusion par le pilote à la tête gelée (`--match-head-commit`), en citant la décision, écart signalé à l'auditeur. #10135 est livré. Le mécanisme couvre les décisions **suivantes**, rédigées avec la ligne ci-dessus. (Arbitrage du périmètre à la suite de l'avis bloquant de mty-amh-impl-11 sur le gel 4d048d74e56b.)

@@ -99,6 +99,34 @@ class OfLotTest(unittest.TestCase):
                 self.assertIsNone(self.read(view))
 
 
+class ProseDecisionTest(unittest.TestCase):
+    """B de mty-amh-impl-11 (gel 4d048d74) : témoin fidèle de la décision
+    d'origine #249585, signée mais rédigée en prose, sans déclaration."""
+
+    PROSE = ("Réinscription du serveur de pages manaty-its (lot #10135, PR "
+             "manaty/nexlink#5049, tête gelée 8406757489a4). C'est le dernier "
+             "bloquant de ton admission manaty-its. Le canon exige, pour du SQL, "
+             "deux avis de deux familles autres que celle de l'auteur (claude) : "
+             "deepseek (mty-nxl-rel-01, désigné) et codex. Codex est en pause "
+             "budget jusqu'au 10/12 07:28Z. Sans exception, l'admission attend "
+             "demain matin.")
+
+    def test_a_signed_prose_decision_lowers_nothing(self):
+        self.assertIsNone(review_exception.parse(self.PROSE, OPTIONS))
+        view = {"id": 249585, "lot": 10135, "state": "answered",
+                "needs_signature": True, "question": self.PROSE,
+                "options": OPTIONS, "answer": {"option": "a"}}
+        fake = types.SimpleNamespace(decisions=types.SimpleNamespace(
+            for_work_item=lambda lot: [{"id": 249585}]))
+        with mock.patch.object(review_exception.storage, "of", return_value=fake), \
+                mock.patch.object(decisions, "view_of", return_value=view), \
+                mock.patch.object(decisions, "verify_proof", return_value=(True, "")) as proof, \
+                mock.patch.object(decisions, "require_current"):
+            self.assertIsNone(review_exception.of_lot(
+                object(), 10135, "8406757489a4" + "0" * 28, now=T))
+        proof.assert_not_called()   # sans déclaration, la preuve n'est même pas lue
+
+
 class GateExceptionTest(unittest.TestCase):
 
     KLASS = {"class": "sensitive", "doubt": False,
