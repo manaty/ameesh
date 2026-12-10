@@ -3727,11 +3727,20 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
 
     `inputs.answered_seats` (#10206) sont les sièges qu'un `ok` de la tête
     couvre déjà : la sélection les compte comme des sièges de ce gel et ne
-    redemande jamais leur avis."""
+    redemande jamais leur avis.
+
+    `force` (#2487) rejoue une désignation **réelle** : les sièges couverts
+    par un `ok` de la tête, report tardif compris, ne sont pas des sièges de
+    cette sélection. Les compter ferait renvoyer la sélection reportée au lieu
+    d'écrire une marque plus récente ; la sélection est donc refaite sans
+    `answered_seats`. Le report reste compté par la porte : `force` ne
+    supprime aucun verdict, il supersède la marque."""
     if force:
         port = _ForcedPort(port)
     port = _TracedPort(port, risk_trace(inputs))
     held = _held_manual(inputs, reported)
+    verdict_seats = (() if force
+                     else list(getattr(inputs, "answered_seats", ()) or ()))
     return rd.apply(
         inputs.item, policy=inputs.policy.rules, paths=list(inputs.paths),
         port=port, freeze_sha=str(inputs.freeze.get("sha") or ""),
@@ -3742,7 +3751,7 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
         already=list(inputs.manual_seats) + [dict(seat) for seat in kept or ()],
         fixers=inputs.correctors, held=held, doubts=inputs.doubts,
         answered=inputs.answered,
-        verdict_seats=list(getattr(inputs, "answered_seats", ()) or ()),
+        verdict_seats=verdict_seats,
         required=inputs.policy.required, advances=inputs.advances,
         deltas=_input_deltas(inputs),
         global_families=getattr(inputs, "global_families", ()),
