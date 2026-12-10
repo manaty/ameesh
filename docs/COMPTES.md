@@ -1429,6 +1429,16 @@ I authorize one named account turn within these bounds:
 {"kind":"ameesh-account-turn-exception/1","agent":"dev-a","harness":"codex","account":"primary","turns":1,"extra_points":15,"expires_at":1800000600}
 ```
 
+La délégation §10 signe une seule ligne qui porte sa mention
+(`signer-owner.sh --text`, #10233) : la même phrase, une espace, le document
+JSON, puis éventuellement une espace et la mention exacte du bureau
+(« — saisi par le bureau, délégation §10 ») ou du relais (« — réponse de
+l'owner relayée par le bureau, source SESSION »). Rien d'autre ne suit le JSON :
+
+```text
+I authorize one named account turn within these bounds: {"kind":"ameesh-account-turn-exception/1","agent":"dev-a","harness":"codex","account":"primary","turns":1,"extra_points":15,"expires_at":1800000600} — saisi par le bureau, délégation §10
+```
+
 `expires_at` est une échéance Unix en secondes. Le propriétaire signe cette
 réponse avec le parcours habituel `ameesh decide … --key …` ; le compte et
 l'agent sont des noms exacts. Le document entier et la décision sont liés à
