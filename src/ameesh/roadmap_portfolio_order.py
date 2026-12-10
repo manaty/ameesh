@@ -137,3 +137,73 @@ def move_before(db, name, project, before, expected_version, decision_id, actor,
             raise Unavailable("portfolio member unavailable")
         return store.public(store.record(tx, name, changed[0]["version"], decision_id, actor,
                                          project, before, approval, binding_id))
+
+
+def change(db, name, expected_version, decision_id, actor, add_delegates=(), add_projects=(),
+           approval=None, binding_id=None):
+    """Add delegates and append members to an existing order (#10191).
+
+    Authorized like a move: an editor without an approval, or a bound
+    delegate with an editor's approval and its active L41 binding, so an
+    agent never names itself delegate without an editor. Projects are
+    appended in the given order; existing members keep their positions. A
+    project that is inactive, unreadable or already a member, or a delegate
+    already named, refuses the whole change. The receipt shares the order's
+    version and `history`; a replay repeats the same lists and approval.
+    """
+    for value, field in ((name, "portfolio name"), (actor, "actor"), (decision_id, "decision ID")):
+        _text(value, field)
+    delegates = _identities(list(add_delegates), "delegates")
+    projects = _identities(list(add_projects), "project IDs")
+    if not delegates and not projects:
+        raise ValueError("a change adds at least one delegate or project")
+    if any(delegate.startswith("human:") for delegate in delegates):
+        raise ValueError("a delegate is an agent; a human editor moves directly")
+    if type(expected_version) is not int or expected_version < 0:
+        raise ValueError("expected_version must be a nonnegative integer")
+    if approval is not None:
+        if actor.startswith("human:"):
+            raise Forbidden("an approval only makes a bound agent delegate's change effective")
+        approval = lifecycle.approval_reference(approval)
+    elif binding_id is not None:
+        raise ValueError("a session binding only makes a delegated change effective")
+    with db.transaction() as tx:
+        portfolio = store.lock(tx, name, actor, approval and approval["human"])
+        if portfolio is None:
+            raise Unavailable("portfolio unavailable")
+        if approval is None and not portfolio["can_edit"]:
+            raise Forbidden("portfolio editor required"
+                            + (", or an editor's approval for a delegate"
+                               if portfolio["can_delegate"] else ""))
+        if approval is not None:
+            if not portfolio["can_delegate"]:
+                raise Forbidden("portfolio delegate required")
+            if (type(binding_id) is not int or binding_id <= 0
+                    or not store.active_binding(tx, binding_id, actor)):
+                raise Forbidden("a delegated change requires this agent's active L41 session binding")
+        prior = store.change_receipt(tx, name, decision_id)
+        if prior is not None:
+            requested = prior.pop("requested_projects")
+            if (not _same_agent(tx, prior["actor"], actor)
+                    or (prior["add_delegates"], requested, prior["version"], prior["approval"])
+                    != (delegates, projects, expected_version + 1, approval)):
+                raise Conflict("decision ID already used for a different change")
+            return store.public(prior)
+        if approval is not None and not portfolio["approved"]:
+            raise Forbidden("the approval must name a human editor of this portfolio")
+        if store.used_key(tx, name, decision_id):
+            raise Conflict("decision ID is unavailable")
+        if expected_version != portfolio["version"]:
+            raise Conflict("portfolio order version changed")
+        refusals = store.change_refusals(tx, name, delegates, projects)
+        if refusals["unavailable"]:
+            raise Unavailable("requested project unavailable")
+        if refusals["members"]:
+            raise ValueError("already a member: " + ", ".join(refusals["members"]))
+        if refusals["delegates"]:
+            raise ValueError("already a delegate: " + ", ".join(refusals["delegates"]))
+        changed = store.apply_change(tx, name, delegates, projects, expected_version)
+        if not changed:
+            raise Conflict("portfolio order version changed")
+        return store.public(store.record_change(tx, name, changed[0]["version"], decision_id,
+                                                actor, delegates, projects, approval, binding_id))

@@ -205,6 +205,9 @@ KEPT = (
     "roadmap_portfolios.editors", "roadmap_portfolios.readers",
     # #10190 (0654) : même lecture résolue que `editors`.
     "roadmap_portfolios.delegates",
+    # #10191 (0658) : l'auteur d'un changement d'ACL ou d'appartenance, à sa
+    # date, comme celui d'un déplacement.
+    "roadmap_portfolio_changes.actor",
     "spend_marker_events.actor",  # Human resolution / runner audit evidence.
     "sandbox_turns.owner",  # Runner lease owner, never an agent identity.
     "standing_approvals.approver", "standing_approvals.registered_by",
@@ -260,6 +263,7 @@ IGNORED = {
     "module_schema_non_additive_migrations.name",
     # #9655 (0627) : clé du portefeuille et référence à cette clé dans son journal.
     "roadmap_portfolios.name", "roadmap_portfolio_moves.name",
+    "roadmap_portfolio_changes.name",  # #10191 (0658), même clé.
 }
 
 #: Colonnes dont la valeur est préfixée par le type d'acteur ; seul `agent:`

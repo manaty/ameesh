@@ -6,12 +6,17 @@
 BEGIN;
 SELECT current_schema() AS mesh_schema,
        to_regclass(format('%I.roadmap_portfolios', current_schema())) IS NULL AND
-       to_regclass(format('%I.roadmap_portfolio_moves', current_schema())) IS NULL AS both_absent \gset
+       to_regclass(format('%I.roadmap_portfolio_moves', current_schema())) IS NULL AS both_absent,
+       to_regclass(format('%I.roadmap_portfolio_changes', current_schema())) IS NOT NULL AS changes_present \gset
 \if :both_absent
   \echo 'roadmap-portfolio: tables absent, rejeu saute'
 \else
   ALTER TABLE :"mesh_schema".roadmap_portfolios ENABLE ROW LEVEL SECURITY;
   ALTER TABLE :"mesh_schema".roadmap_portfolio_moves ENABLE ROW LEVEL SECURITY;
+  -- #10191 : the change journal of migration 0658, absent on older schemas.
+  \if :changes_present
+    ALTER TABLE :"mesh_schema".roadmap_portfolio_changes ENABLE ROW LEVEL SECURITY;
+  \endif
   \echo 'roadmap-portfolio: table access policies active'
 \endif
 COMMIT;

@@ -42,8 +42,21 @@ def _member_of(op):
                                 for column in ("p.editors", "p.readers", "p.delegates"))
 
 
-# An editor's receipt keeps its pre-#10190 keys; only a delegated move shows
-# `delegated` and `approval`.
+# #10191 : a change of delegates or members, in the same `history` and
+# version sequence as moves; `kind` tells it from a move. Only the added
+# projects the caller can still read are listed, as for `project_ids`.
+_CHANGE = """
+    ch.name, ch.version, ch.decision_id, ch.actor, 'change' AS kind, ch.add_delegates,
+    ARRAY(SELECT project.id FROM unnest(ch.add_projects) WITH ORDINALITY item(id, position)
+          JOIN roadmap_projects project ON project.id = item.id
+          ORDER BY item.position) AS add_projects,
+    ch.delegated, ch.approval,
+    to_char(ch.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS recorded_at
+"""
+
+
+# An editor's receipt keeps its pre-#10190 keys; only a delegated move or
+# change shows `delegated` and `approval`.
 _HISTORIC = ("CASE WHEN receipt.delegated THEN to_jsonb(receipt)"
              " ELSE to_jsonb(receipt) - ARRAY['delegated', 'approval'] END")
 
@@ -55,17 +68,30 @@ def public(receipt):
     return {key: value for key, value in receipt.items() if key not in ("delegated", "approval")}
 
 
+def _changes_readable(db):
+    # A service provisioned before #10191 has no grant on the change journal;
+    # its reads keep working and show moves only, as before 0658.
+    return db.query("SELECT coalesce(has_table_privilege(to_regclass('roadmap_portfolio_changes'),"
+                    " 'SELECT'), false) AS ok")[0]["ok"]
+
+
 def read(db, name, actor):
     op = "roadmap.portfolio.read"
+    changes = """
+                        UNION ALL
+                        SELECT receipt.version, """ + _HISTORIC + """
+                          FROM (SELECT """ + _CHANGE + """ FROM roadmap_portfolio_changes ch
+                                 WHERE ch.name = p.name) receipt""" if _changes_readable(db) else ""
     rows = db.query("""
         SELECT p.name, p.version, c.name = ANY(""" + _members("p.editors", op) + """) AS can_edit,
                c.name = ANY(""" + _members("p.delegates", op) + """) AS can_delegate,
                ARRAY(SELECT project.id FROM unnest(p.project_ids) WITH ORDINALITY item(id, position)
                      JOIN roadmap_projects project ON project.id = item.id AND project.active
                      ORDER BY item.position) AS project_ids,
-               (SELECT coalesce(jsonb_agg(""" + _HISTORIC + """ ORDER BY receipt.version), '[]'::jsonb)
-                  FROM (SELECT """ + _RECEIPT + _VISIBLE_MOVES + """
-                         AND m.name = p.name) receipt) AS history
+               (SELECT coalesce(jsonb_agg(entry.receipt ORDER BY entry.version), '[]'::jsonb)
+                  FROM (SELECT receipt.version, """ + _HISTORIC + """ AS receipt
+                          FROM (SELECT """ + _RECEIPT + _VISIBLE_MOVES + """
+                                   AND m.name = p.name) receipt""" + changes + """) entry) AS history
           FROM roadmap_portfolios p, """ + _CALLER + """
          WHERE p.name = %s AND """ + _member_of(op) + """
     """, (actor, op, name))
@@ -112,9 +138,13 @@ def receipt(db, name, decision_id):
 
 
 def used_key(db, name, decision_id):
-    # A now-invisible project may hide a receipt; its key still has no second use.
-    return bool(db.query("SELECT 1 FROM roadmap_portfolio_moves WHERE name = %s AND decision_id = %s",
-                         (name, decision_id)))
+    # A now-invisible project may hide a receipt; its key still has no second
+    # use. One decision ID names one move or one change (#10191), never both.
+    sql, params = "SELECT FROM roadmap_portfolio_moves WHERE name = %s AND decision_id = %s", (name, decision_id)
+    if _changes_readable(db):
+        sql += " UNION ALL SELECT FROM roadmap_portfolio_changes WHERE name = %s AND decision_id = %s"
+        params *= 2
+    return bool(db.query(sql, params))
 
 
 def apply_move(db, name, project, before, version):
@@ -154,4 +184,53 @@ def record(db, name, version, decision_id, actor, project, before, approval=None
                (name, version, decision_id, actor, project, before_project, delegated, approval, binding_id)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s) RETURNING """ + _RECEIPT,
         (name, version, decision_id, actor, project, before, approval is not None,
+         None if approval is None else json.dumps(approval), binding_id))[0]
+
+
+# -- #10191 : delegates and members added to an existing order -------------
+
+def change_receipt(db, name, decision_id):
+    """The recorded change with its full lists, for an exact replay check."""
+    rows = db.query("SELECT " + _CHANGE + """, ch.add_projects AS requested_projects
+                       FROM roadmap_portfolio_changes ch
+                      WHERE ch.name = %s AND ch.decision_id = %s""", (name, decision_id))
+    return rows[0] if rows else None
+
+
+def change_refusals(db, name, delegates, projects):
+    """What forbids these additions now: unreadable or inactive projects,
+    projects already in the order, delegates already named (aliases included)."""
+    op = "roadmap.portfolio.change"
+    return db.query("""
+        SELECT ARRAY(SELECT wanted.id FROM unnest(%s::text[]) wanted(id)
+                      WHERE NOT EXISTS (SELECT FROM roadmap_projects r
+                                         WHERE r.id = wanted.id AND r.active)) AS unavailable,
+               ARRAY(SELECT wanted.id FROM unnest(%s::text[]) wanted(id)
+                      WHERE wanted.id = ANY(p.project_ids)) AS members,
+               ARRAY(SELECT wanted.name FROM unnest(%s::text[]) wanted(name)
+                      WHERE ameesh_resolve_agent_name(wanted.name, %s)
+                            = ANY(""" + _members("p.delegates", op) + """)) AS delegates
+          FROM roadmap_portfolios p WHERE p.name = %s
+    """, (projects, projects, delegates, op, name))[0]
+
+
+def apply_change(db, name, delegates, projects, version):
+    """Append delegates and members; existing members keep their positions."""
+    return db.query("""
+        UPDATE roadmap_portfolios AS p
+           SET delegates = p.delegates || %s::text[], project_ids = p.project_ids || %s::text[],
+               version = p.version + 1
+         WHERE name = %s AND p.version = %s
+        RETURNING p.version
+    """, (delegates, projects, name, version))
+
+
+def record_change(db, name, version, decision_id, actor, delegates, projects,
+                  approval=None, binding_id=None):
+    return db.query("""
+        INSERT INTO roadmap_portfolio_changes AS ch
+               (name, version, decision_id, actor, add_delegates, add_projects,
+                delegated, approval, binding_id)
+        VALUES (%s, %s, %s, %s, %s::text[], %s::text[], %s, %s::jsonb, %s) RETURNING """ + _CHANGE,
+        (name, version, decision_id, actor, delegates, projects, approval is not None,
          None if approval is None else json.dumps(approval), binding_id))[0]
