@@ -319,11 +319,14 @@ entry per distinct name, in command-line order; a repeated name is read once)
 and `failed` (the names in error). A read project is
 `{"project": P, "ok": true, "plan": {...}}` where `plan` is exactly the
 single-project payload (`ameesh-project-plan/1`, `capacity_forecast` included
-when a forecast is recorded). A project the mesh does not know (neither a
-configured canon's, nor `github.projects`, nor a lot's project), an empty name
-or a read failure is `{"project": P, "ok": false, "error": {"code", "message"}}`
-with code `unknown-project`, `invalid-project` or `read-error`, never an empty
-`lots` list; the other projects are still served and the exit code is 1.
+when a forecast is recorded), and `known` tells whether the mesh knows the
+project (a configured canon's, `github.projects` or a lot's project). A project
+the mesh does not know is read like a single read: `ok: true`, `known: false`
+and its empty plan, so a consumer can create its first lot
+(`work add --new-project`) (#10178). An empty name or a read failure is
+`{"project": P, "ok": false, "error": {"code", "message"}}` with code
+`invalid-project` or `read-error`; the other projects are still served and
+the exit code is 1. The exit code is 0 when every project was read.
 `--executor` applies to every project. At most 64 distinct projects are read
 per invocation (`plan_cli.MAX_PLAN_PROJECTS`); more is refused before any
 read. `--capacity-plan` still takes a single `--project`. With a single

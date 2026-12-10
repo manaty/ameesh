@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#10057: `work plan --project` repeated reads several projects in one
-invocation; each read project carries the single-project payload, an unknown
-or unreadable project is an error entry, never an empty plan."""
+invocation; each read project carries the single-project payload, an
+unreadable project is an error entry; #10178: an unknown project is read like
+a single read, an empty plan with `known: false`."""
 from __future__ import annotations
 
 import argparse
@@ -70,17 +71,39 @@ class PlanMultiProjectsTest(_Base):
             self.assertEqual(entry["plan"]["schema"], project_plan.SCHEMA)
         self.assertEqual(out["projects"][3]["plan"]["capacity_forecast"]["end"], "2026-12-20")
 
-    def test_unknown_project_is_an_error_not_an_empty_plan(self):
+    def test_unknown_project_is_an_empty_plan_like_a_single_read(self):
+        # #10178: a consumer that treats an error as "plan unavailable" would
+        # never create the first lot of a new project.
         code, out = self.many(["vide", "inconnu", PROJECTS[0]])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         empty, unknown, served = out["projects"]
         self.assertTrue(empty["ok"])
+        self.assertTrue(empty["known"])
         self.assertEqual(empty["plan"]["lots"], [])
-        self.assertFalse(unknown["ok"])
-        self.assertEqual(unknown["error"]["code"], "unknown-project")
-        self.assertNotIn("plan", unknown)
+        self.assertTrue(unknown["ok"])
+        self.assertFalse(unknown["known"])
+        self.assertNotIn("error", unknown)
+        self.assertEqual(unknown["plan"]["lots"], [])
+        self.assertEqual(unknown["plan"], self.single("inconnu"))
+        self.assertTrue(served["known"])
         self.assertEqual(served["plan"], self.single(PROJECTS[0]))
-        self.assertEqual(out["failed"], ["inconnu"])
+        self.assertEqual(out["failed"], [])
+
+    def test_only_real_read_errors_fail_among_unknown_projects(self):
+        real = project_plan.report
+
+        def report(db, project, **kw):
+            if project == "illisible":
+                raise RuntimeError("connection reset")
+            return real(db, project, **kw)
+
+        with patch.object(project_plan, "report", side_effect=report):
+            code, out = self.many([PROJECTS[0], "inconnu", "illisible"])
+        self.assertEqual(code, 1)
+        self.assertEqual([e["ok"] for e in out["projects"]], [True, True, False])
+        self.assertFalse(out["projects"][1]["known"])
+        self.assertEqual(out["projects"][2]["error"]["code"], "read-error")
+        self.assertEqual(out["failed"], ["illisible"])
 
     def test_read_failure_isolated_among_successes(self):
         real = project_plan.report
@@ -129,9 +152,14 @@ class PlanMultiProjectsTest(_Base):
 
     def test_text_form_lists_errors(self):
         code, text = self.run_plan("--project", PROJECTS[0], "--project", "inconnu")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertIn("%s: evolutions" % PROJECTS[0], text)
-        self.assertIn("inconnu: error unknown-project", text)
+        self.assertIn("inconnu: ", text)
+        self.assertNotIn("error", text)
+        with patch.object(project_plan, "report", side_effect=RuntimeError("down")):
+            code, text = self.run_plan("--project", PROJECTS[0], "--project", "inconnu")
+        self.assertEqual(code, 1)
+        self.assertIn("inconnu: error read-error: RuntimeError: down", text)
 
     def test_capacity_plan_takes_one_project(self):
         with self.assertRaisesRegex(work.WorkError, "single --project"):
@@ -140,7 +168,9 @@ class PlanMultiProjectsTest(_Base):
     def test_public_cli_one_process(self):
         proc = self.mesh("work", "plan", "--project", PROJECTS[0], "--project", "inconnu",
                          "--json")
-        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
-        self.assertEqual(out["failed"], ["inconnu"])
+        self.assertEqual(out["failed"], [])
         self.assertEqual(out["projects"][0]["plan"]["schema"], project_plan.SCHEMA)
+        self.assertEqual(out["projects"][1]["known"], False)
+        self.assertEqual(out["projects"][1]["plan"]["lots"], [])
