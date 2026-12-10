@@ -11,12 +11,22 @@ import json
 import re
 import time
 
-from . import accounts, budget, review_designation as rd, work_lifecycle as lifecycle
+from . import accounts, budget, provider_credits, review_designation as rd, \
+    work_lifecycle as lifecycle
 
 #: #6990 : la marque de journal qui prouve le repli, et que la relecture après
 #: fusion relit. Le préfixe nomme la décision owner (#213032, option a).
 FALLBACK_PREFIX = "paused-family-review-fallback:#213032:"
 FALLBACK_SCHEMA = "ameesh-paused-family-fallback/1"
+
+#: #10232 (décision owner #250952 a, signée le 10/12/2026 17:20Z) : le repli
+#: s'ouvre aussi quand la famille manquante est entièrement retenue pour quota
+#: (pause budget, allure comprise, ou crédits fournisseur épuisés) depuis plus
+#: de `HELD_HOURS` heures, ou sans échéance de reprise lisible. Preuve : l'état
+#: du registre et `status_since_ts`. L'extension expire avec le repli du §2.
+HELD_HOURS = 2
+EXTENSION_UNTIL = datetime.datetime(
+    2026, 12, 12, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()
 
 #: #8264 : les décisions closes relues pour trouver une couverture de pause.
 #: La table ne porte que quelques centaines de décisions ; la borne évite une
@@ -206,7 +216,7 @@ def verified_coverages(db, views, *, families, now):
 
 
 def blocked(designation, listing, *, project, families, now, pilot="", closed_hosts=(),
-            decisions=None):
+            decisions=None, credits=False):
     """Return indispensable paused families, never infer an unknown author.
 
     The pool is the designation's (`review_designation_activation._candidates`):
@@ -216,6 +226,11 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
     `decisions` (#8264) : `{famille: couverture}` de `coverages`. Une pause
     couverte garde son calcul et porte en plus `decision` (id, option,
     échéance) ; sans cette lecture, aucune couverture n'est supposée.
+
+    `credits` (#10232) : un relecteur retenu par l'épuisement des crédits de
+    son compte fournisseur (`provider_credits_exhausted: h/a`) compte comme
+    une pause, sans échéance (la sonde bornée le libère à tout moment). Seul
+    le repli le demande ; les alertes gardent la pause budget seule.
     """
     required = designation.get("required")
     authors = set(designation.get("author_families") or ())
@@ -247,21 +262,24 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
         for candidate in candidates:
             row = by_name[candidate.name]
             text = str(row.get("status_text") or "")
+            held = bool(credits) and provider_credits.is_held(text)
             # A dead/retired/operator-held reviewer is not evidence of a
             # budget pause. Short account windows remain eligible (#3876).
             resumed = dict(row, status="idle", status_text="")
             if (not rd.is_available(resumed)
                     or str(row.get("status") or "").lower() in ("dead", "stopped")
-                    or not text.lower().startswith(budget.PAUSE_PREFIX)
-                    or rd.is_short_window_pause(text)):
+                    or not (held or text.lower().startswith(budget.PAUSE_PREFIX))
+                    or (not held and rd.is_short_window_pause(text))):
                 break
-            deadline = accounts.pause_deadline(text)
+            deadline = None if held else accounts.pause_deadline(text)
             if deadline is not None and deadline <= now:
                 break
-            account = _account(row)
+            account = (text[len(provider_credits.STATUS_PREFIX):].strip()
+                       .partition("/")[2] if held else _account(row))
             pauses.append({"name": candidate.name,
                            "account": account,
-                           "resume_ts": deadline, "reason": text})
+                           "resume_ts": deadline, "reason": text,
+                           "since_ts": row.get("status_since_ts")})
         else:
             if pauses:
                 deadlines = [p["resume_ts"] for p in pauses if p["resume_ts"] is not None]
@@ -290,6 +308,14 @@ def fallback(designation, listing, *, project, families, now, min_hours,
     incomplet), une famille en pause multiple, un auteur inconnu ou un quorum
     déjà acquis ne l'ouvrent pas : le repli ne couvre que la pause budget
     prouvée par `blocked` (#5424), avec une échéance lisible.
+
+    #10232 (décision owner #250952 a, jusqu'à `EXTENSION_UNTIL`) : la famille
+    retenue pour quota — pause budget (allure comprise) ou crédits
+    fournisseur épuisés — ouvre aussi le repli sans échéance de reprise
+    lisible, ou quand elle est entièrement retenue depuis plus de
+    `HELD_HOURS` heures (`status_since_ts` du registre). `basis` dit lequel.
+    Les classes à deux familles du §2 restent fermées par le canon
+    (`paused_family_reviews`), comme avant.
     """
     if type(min_hours) is not int or min_hours <= 0:
         return None
@@ -301,31 +327,45 @@ def fallback(designation, listing, *, project, families, now, min_hours,
     if designation.get("quorum") or designation.get("unknown_authors"):
         return None
     pauses = blocked(designation, listing, project=project, families=families,
-                     now=now, pilot=pilot, closed_hosts=closed_hosts)
+                     now=now, pilot=pilot, closed_hosts=closed_hosts,
+                     credits=float(now) <= EXTENSION_UNTIL)
     if len(pauses) != 1:
         return None
     pause = pauses[0]
     # La reprise de la famille est la plus tôt de ses comptes ; un seul compte
-    # sans échéance lisible rend la famille « peut-être de retour bientôt » :
-    # le délai n'est alors pas prouvé, et le repli ne s'ouvre pas.
-    resumes = []
-    for row in pause.get("pauses") or ():
+    # sans échéance lisible rend la reprise illisible (`None`).
+    resume = None
+    try:
+        resume = min(float(row.get("resume_ts")) for row in pause.get("pauses") or ())
+    except (TypeError, ValueError):
+        resume = None
+    if resume is not None and resume > float(now) + min_hours * 3600:
+        basis = "resume"
+    elif float(now) > EXTENSION_UNTIL:
+        return None
+    elif resume is None:
+        # #10232 (#250952 a) : aucune échéance lisible ouvre le repli.
+        basis = "no-resume"
+    else:
+        # #10232 (#250952 a) : retenue depuis plus de `HELD_HOURS` heures. La
+        # famille n'est entière retenue que depuis son dernier relecteur
+        # retenu ; un `status_since_ts` illisible ne prouve rien.
         try:
-            resumes.append(float(row.get("resume_ts")))
+            since = max(float(row.get("since_ts"))
+                        for row in pause.get("pauses") or ())
         except (TypeError, ValueError):
             return None
-    if not resumes:
-        return None
-    resume = min(resumes)
-    if resume <= float(now) + min_hours * 3600:
-        return None
+        if float(now) - since <= HELD_HOURS * 3600:
+            return None
+        basis = "held"
     accounts_ = sorted({str(row.get("account") or "").strip()
                         for row in pause.get("pauses") or ()
                         if str(row.get("account") or "").strip()})
     return {"schema": FALLBACK_SCHEMA, "family": str(pause.get("family") or ""),
             "pauses": list(pause.get("pauses") or ()),
             "resume_ts": resume, "accounts": accounts_,
-            "min_hours": min_hours, "required": 2, "shortfall": 1}
+            "min_hours": min_hours, "required": 2, "shortfall": 1,
+            "basis": basis}
 
 
 def fallback_note(evidence, frozen: str) -> str:
