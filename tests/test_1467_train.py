@@ -113,6 +113,8 @@ class MemoryPorts:
 
     def reconcile(self, plan, fire, epoch):
         if self.base != plan["head"]:
+            if self.base == plan["base"]:
+                return None  # train_fire.reconcile: nothing pushed
             raise train.TrainError("remote target does not prove promotion")
         self.effects.append(("reconcile", plan["head"]))
         return dict(id=fire["id"], state="landed", plan=copy.deepcopy(plan))
@@ -344,6 +346,44 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(engine.step(3602)["result"], "refused")
         self.assertEqual(self.ports.document["phase"], "promoting")
         self.assertEqual([e[0] for e in self.ports.effects].count("promote"), 1)
+
+    def _promotion_lost_before_effect(self):
+        engine = self.make()
+        plan = engine.step(3600)["plan"]
+        self.ports.ci_by_head[plan["head"]] = "green"
+        def lost(plan, fire, epoch):
+            raise train.TrainError("target reservation lost before automatic promotion")
+        self.ports.promote = lost
+        self.assertEqual(engine.step(3601)["result"], "refused")
+        self.assertEqual(self.ports.document["phase"], "promoting")
+        self.ports.held = False  # the holder's lease expired
+        return train.Engine(self.ports, source=engine.source, target=engine.target,
+                            policy=engine.policy), plan
+
+    def test_10222_promoting_with_target_at_base_terminates_without_promotion(self):
+        resumed, plan = self._promotion_lost_before_effect()
+        result = resumed.step(3602)
+        self.assertEqual(result["result"], "invalidated")
+        self.assertEqual(self.ports.document["phase"], "invalidated")
+        self.assertEqual(self.ports.document["diagnosis"]["stage"], "promotion")
+        self.assertIn("nothing promoted", self.ports.notices[-1])
+        self.assertNotIn("promote", [e[0] for e in self.ports.effects])
+        self.assertEqual(self.ports.base, plan["base"])
+        self.assertFalse(self.ports.held)  # reservation released for a fresh CI
+
+    def test_10222_promoting_target_moved_during_reconciliation_stays_uncertain(self):
+        resumed, plan = self._promotion_lost_before_effect()
+        self.ports.reconcile = lambda *args: dict(id=1, state="landed", plan=plan)
+        self.assertEqual(resumed.step(3602)["result"], "refused")
+        self.assertEqual(self.ports.document["phase"], "promoting")
+
+    def test_10222_promoting_target_neither_base_nor_head_stays_uncertain(self):
+        resumed, _ = self._promotion_lost_before_effect()
+        self.ports.base = "c" * 40
+        result = resumed.step(3602)
+        self.assertEqual(result["result"], "refused")
+        self.assertIn("uncertain promotion: inspect", result["error"])
+        self.assertEqual(self.ports.document["phase"], "promoting")
 
     def test_bisect_then_retest_remaining_union(self):
         engine = self.make([row(1), row(2)], threshold=2)

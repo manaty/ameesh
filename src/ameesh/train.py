@@ -630,7 +630,20 @@ class Engine:
                 state = self._save(state)
                 return {"result": "landed", "plan": state["plan"]}
             if state["phase"] == "promoting":
-                if self.ports.target() == state["plan"]["head"]:
+                observed = self.ports.target()
+                if observed == state["plan"]["base"]:
+                    # #10222 : la cible est restée à la base. La réconciliation
+                    # la relit sous le bail de la cible, à cette époque, et rend
+                    # None quand rien n'a été poussé : le plan se termine sans
+                    # promotion et la passe suivante recompose sur une CI
+                    # fraîche, au lieu de repromouvoir une preuve vieillie.
+                    if self.ports.reconcile(state["plan"], state["fire"], self.epoch) is None:
+                        return self._drained_terminal(
+                            state, "uncertain promotion reconciled: target still at "
+                            "the plan base, nothing promoted; invalidated without "
+                            "promotion", stage="promotion")
+                    raise TrainError("uncertain promotion: target moved during reconciliation")
+                if observed == state["plan"]["head"]:
                     receipt = self.ports.reconcile(state["plan"], state["fire"], self.epoch)
                     if not isinstance(receipt, dict) or receipt.get("state") != "landed" \
                             or receipt.get("id") != state["fire"].get("id") \
