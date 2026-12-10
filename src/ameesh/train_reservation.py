@@ -14,6 +14,14 @@ from . import land
 from .train import EXPIRABLE, TERMINAL, TrainError, digest
 from .train_store import Ledger
 
+#: #10236: phases whose expired ticket still lets the engine take the ordinary
+#: target lock (the ticket is never revived). `promoting` joins EXPIRABLE here
+#: only: the engine never terminalizes it on expiry, it reaches the #10222
+#: reconciliation (target at base: no promotion; at head: landed; elsewhere:
+#: the pilot, target kept). Without it a dead ticket left the plan "busy" for
+#: every later holder, the target lock free, and #10222 unreachable.
+HELD_WHEN_EXPIRED = EXPIRABLE + ("promoting",)
+
 
 class Reservation:
     def __init__(self, provider, *, deadline, clock=time.time):
@@ -57,13 +65,14 @@ class ReservedLedger(Ledger):
     def acquire(self, epoch):
         state = super().load()
         if state and state.get("phase") not in TERMINAL and state.get("plan"):
-            if self._expired(state) and state.get("phase") in EXPIRABLE:
+            if self._expired(state) and state.get("phase") in HELD_WHEN_EXPIRED:
                 # #7967 : le ticket est mort. Le moteur doit encore lire
                 # l'état et établir l'issue des runs avant de terminer ; on
                 # garde donc l'exclusion de la cible sous le verrou ordinaire,
                 # sans ressusciter la réservation (l'échéance reste absolue).
-                # Les phases `publishing`/`promoting` restent fermées : un
-                # push ou un merge a pu partir, le pilote tranche.
+                # `publishing` reste fermée : un push a pu partir, le pilote
+                # tranche. #10236 : `promoting` n'est pas terminé ici ; le
+                # moteur le réconcilie sous ce verrou (#10222).
                 held = super().acquire(epoch)
                 return held if held is not None else super().acquire(None)
             # A restart adopts the persisted epoch. It must never recreate an
@@ -85,6 +94,16 @@ class ReservedLedger(Ledger):
         except self.provider.ReservationError:
             return False
         return self.reservation.clock() >= saved.deadline
+
+    def expired_promoting(self):
+        """#10236: is the persisted plan `promoting` under an expired ticket?
+
+        Then the ordinary lock was taken only to read the target and conclude
+        (#10222); a target neither at base nor at head is the pilot's, and the
+        caller releases that lock instead of holding the target for nobody."""
+        state = super().load()
+        return bool(state and state.get("phase") == "promoting" and state.get("plan")
+                    and self._expired(state))
 
     def _adopt(self, state):
         """#3142: the plan of another runner's train, left in flight when its
@@ -150,7 +169,7 @@ class ReservedLedger(Ledger):
         state = self.load()
         if not state or state.get("phase") in TERMINAL or not state.get("reservation"):
             return None
-        if state.get("phase") in EXPIRABLE and self._expired(state):
+        if state.get("phase") in HELD_WHEN_EXPIRED and self._expired(state):
             # #7967 (B #44835) : le ticket est mort, mais la cible doit rester
             # tenue pendant l'attente de l'issue des runs. Le verrou ordinaire
             # a un TTL plus court que la cadence des passages (1 h, 12 h) :
@@ -167,7 +186,7 @@ class ReservedLedger(Ledger):
         state = self.load()
         if not state or state.get("phase") in TERMINAL or not state.get("reservation"):
             return None
-        if state.get("phase") in EXPIRABLE and self._expired(state):
+        if state.get("phase") in HELD_WHEN_EXPIRED and self._expired(state):
             held = super().acquire(epoch) if epoch is not None else None
             if held is None:
                 held = super().acquire(None)
