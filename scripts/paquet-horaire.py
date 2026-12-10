@@ -292,7 +292,7 @@ COMPOSITION = "composition"
 RECOMPOSITION = "recomposition"
 ATTEMPT_RE = re.compile(
     r"^paquet-horaire: tentative (composition|recomposition) n=(\d+) base=(\S+) "
-    r"par=(\S+):(\d+)(?: run=(\S+) sans=([\d,]*))?(?: epoque=(\d+))?"
+    r"par=(\S+):(\d+)(?: run=(\S+) sans=([\d,]*))?(?: gel=([\d.]+))?(?: epoque=(\d+))?"
     r"(?: publie=(\S+))?(?: motifs=(\[.*\]))?(?: refresh=([\d,]*))?$")
 #: #4237 : le `run=` d'une recomposition demandée par le pilote (sous-commande)
 PILOT_RUN = "pilote"
@@ -317,8 +317,15 @@ EXCLUDE_CI_FULL_REASON = "retiré : ci-full rouge attribuée à son unité (#380
 #: prime sur la carte d'impact.
 EXCLUDE_CI_FULL_PREFIX_REASON = (
     "retiré : ci-full rouge située sur les préfixes de l'empilement (#4217)")
-#: provenance d'un retrait : #3801 confirme, ou les prefixes tranchent (#7691)
+#: #10210 : la ci-full a rougi sur la garde confidentialité clients (#9934),
+#: fichier d'une unité : le retrait vient de la garde, pas d'un test.
+EXCLUDE_CI_FULL_GUARD_REASON = (
+    "retiré : garde confidentialité clients (#9934) rouge sur un fichier "
+    "de son unité")
+#: provenance d'un retrait : #3801 confirme, les prefixes tranchent (#7691),
+#: ou la garde #9934 désigne le fichier de l'unité (#10210)
 PROOF_PREFIXES = "prefixes"
+PROOF_CLIENT_GUARD = "client-guard"
 #: lancements de paquet-auto pour une même étape (même tête de départ)
 MAX_ATTEMPTS = 3
 #: un porteur sans tentative plus jeune que ce délai : création en cours
@@ -518,6 +525,11 @@ class Context:
     #: échecs (`ci.main_red` + `ci.failures`) ; None : aucune lecture (bancs
     #: sans base), donc aucune attente de correctif.
     target_red: object = None
+    #: #10164 : renvoie en build le lot retiré (`work.move` en processus,
+    #: `package_exclusion`) ; rend le motif d'un refus, vide si le lot est en
+    #: build. None : `ameesh work move` (bancs sans base). Sous `ameesh role
+    #: run`, la CLI refuse le geste (session non liée, `work.corrector`).
+    exclusion_move: object = None
 
     def alive(self, pid: int) -> bool:
         """Un processus vit-il encore sous ce pid, sur cet hôte ? (#4501)
@@ -874,6 +886,17 @@ def composition_units(text: str) -> list[UnitRow]:
             for (lots, source), note, commit in zip(rows, notes, commits)]
 
 
+def manifest_base(text: str) -> str:
+    """La tête de la cible dont le manifeste est parti (« Base : main `sha` »)."""
+    for line in (text or "").splitlines():
+        if not line.strip().lower().startswith("base"):
+            continue
+        for token in re.findall(r"`([^`]+)`", line):
+            if re.fullmatch(r"[0-9a-fA-F]{7,64}", token):
+                return token.lower()
+    return ""
+
+
 def manifest_at(ctx: Context, item: dict, sha: str) -> str:
     branch = str(item.get("branch") or "")
     name = branch[len(auto.PACKAGE_PREFIX):] if branch.startswith(auto.PACKAGE_PREFIX) else ""
@@ -1164,7 +1187,14 @@ def classify(run: dict) -> Verdict:
     status = str(run.get("status") or "")
     if status != "failure":
         return Verdict(False, [], [], "run %s, pas un échec de test" % (status or "?"))
-    own = [f for f in run.get("failures") or [] if not f.get("inherited")]
+    failures = run.get("failures") or []
+    own = [f for f in failures if not f.get("inherited")]
+    if not failures:
+        # #10210 : un job rouge sans aucun événement de test (la garde #9934
+        # dans `plan`, par exemple) n'est pas « hérité » : ne rien avoir lu
+        # n'est pas une preuve d'héritage.
+        return Verdict(False, [], [], "aucun échec de test lu sur le run "
+                       "(échec de job sans événement de test)")
     if not own:
         return Verdict(False, [], [], "aucun échec propre au paquet (hérités seulement)")
     if any(str(f.get("part") or "") == "job" or not f.get("test") for f in own):
@@ -1201,6 +1231,88 @@ def classify(run: dict) -> Verdict:
         if lot not in lots:
             lots.append(lot)
     return Verdict(True, lots, tests, "attribué par #3801")
+
+
+def failed_steps(ctx: Context, run: dict) -> set[str]:
+    """Les étapes de job en échec du run, lues à la forge (#10210).
+
+    La garde confidentialité clients (#9934) est une étape du job `plan`, pas
+    un test : ses findings ne passent pas par le flux `ci-flow.py`, et le run
+    n'a alors aucun échec de test. Une forge illisible rend un ensemble vide :
+    aucune attribution n'est inventée.
+    """
+    repo = auto.repo_slug(ctx.repo)
+    if not repo:
+        return set()
+    attempt = int(run.get("run_attempt") or 1)
+    result = ctx.shell.run(
+        ["gh", "api", "repos/%s/actions/runs/%s/attempts/%s/jobs?per_page=100"
+         % (repo, run.get("run_id"), attempt)],
+        cwd=ctx.repo, timeout=COMMAND_TIMEOUT)
+    if result.returncode != 0:
+        return set()
+    try:
+        jobs = json.loads(result.stdout).get("jobs") or []
+    except (ValueError, AttributeError):
+        return set()
+    steps: set[str] = set()
+    for job in jobs:
+        if str(job.get("conclusion") or "") not in ("failure", "timed_out"):
+            continue
+        for step in job.get("steps") or ():
+            if str(step.get("conclusion") or "") == "failure":
+                steps.add(str(step.get("name") or ""))
+    return steps
+
+
+def client_guard_verdict(ctx: Context, item: dict, sha: str,
+                         run: dict) -> Verdict | None:
+    """#10210 : un rouge de la garde #9934, attribué à l'unité du fichier cité.
+
+    Ne s'applique qu'à un run rouge dont une étape de job est la garde
+    confidentialité clients. La composition est relue au manifeste de la tête
+    et la garde est rejouée localement sur l'arbre composé (`paquet-auto`),
+    qui attribue chaque finding au diff d'une unité (ou au delta, quand un
+    fichier est touché par plusieurs). Aucune unité seule : None, le rouge
+    reste consigné au pilote.
+    """
+    steps = failed_steps(ctx, run)
+    if not any("garde" in step.casefold()
+               and "confidentialit" in step.casefold() for step in steps):
+        return None
+    try:
+        text = manifest_at(ctx, item, sha)
+    except HoraireError as exc:
+        ctx.say("garde #9934 : manifeste illisible (%s)" % exc)
+        return None
+    units = composition_units(text)
+    base = manifest_base(text)
+    if not units or not base:
+        ctx.say("garde #9934 : composition ou base illisible au manifeste")
+        return None
+    composition = auto.Composition(
+        units=[auto.Unit(lot, row.source, row.commit)
+               for row in units if row.commit for lot in row.lots],
+        discarded=[], head=sha)
+    if not composition.units:
+        return None
+    try:
+        faulty, why = auto.client_guard_faults(
+            ctx.repo, composition, base, timeout=auto.CLIENT_GUARD_TIMEOUT,
+            log=ctx.say)
+    except (auto.PaquetAutoError, OSError) as exc:
+        ctx.say("garde #9934 : lecture impossible (%s)" % exc)
+        return None
+    if why:
+        ctx.say("garde #9934 : %s" % why)
+        return None
+    if not faulty:
+        return None
+    findings = [finding for items in faulty.values() for finding in items]
+    return Verdict(True, sorted(faulty), findings,
+                   "garde confidentialité clients (#9934) rouge sur un "
+                   "fichier changé par une unité",
+                   proof=PROOF_CLIENT_GUARD)
 
 
 # ---------------------------------------------------------------------------
@@ -1768,6 +1880,9 @@ class Attempt:
     #: #10013 : membres revalidés admis à leur nouvelle tête malgré la
     #: composition conservée (`paquet-auto --refresh`)
     refresh: list[int] = field(default_factory=list)
+    #: #10164 (B cx2) : gel du paquet de départ d'une recomposition du pilote,
+    #: pour la garde #7271 de ses retraits (`gel=` de la marque)
+    packet_frozen_at: float = 0.0
 
     @property
     def key(self) -> str:
@@ -1788,8 +1903,8 @@ def attempts(item: dict) -> list[Attempt]:
         note = str(ev.get("note") or "")
         match = ATTEMPT_RE.match(note)
         if match:
-            (step, n, base, host, pid, run_id, without, epoch, ref, why,
-             refresh) = match.groups()
+            (step, n, base, host, pid, run_id, without, packet_at, epoch, ref,
+             why, refresh) = match.groups()
             try:
                 reasons = [str(text) for text in json.loads(why)] if why else []
             except ValueError:
@@ -1799,7 +1914,8 @@ def attempts(item: dict) -> list[Attempt]:
                 [int(lot) for lot in (without or "").split(",") if lot],
                 ts=float(ev.get("created_ts") or 0), epoch=int(epoch or 0),
                 publish=ref or "", reasons=reasons,
-                refresh=[int(lot) for lot in (refresh or "").split(",") if lot]))
+                refresh=[int(lot) for lot in (refresh or "").split(",") if lot],
+                packet_frozen_at=float(packet_at or 0)))
             continue
         fenced = FENCED_RE.match(note)
         match = fenced or FAILED_RE.match(note)
@@ -1865,6 +1981,8 @@ def attempt(ctx: Context, carrier: int, name: str, this: Attempt) -> str:
                                             this.base or "-", ctx.host, ctx.pid)
     if this.step == RECOMPOSITION:
         mark += " run=%s sans=%s" % (this.run_id, ",".join(str(lot) for lot in this.exclude))
+        if this.packet_frozen_at:
+            mark += " gel=%.3f" % this.packet_frozen_at
     if ctx.epoch:
         mark += " epoque=%d" % ctx.epoch
     if this.publish:
@@ -2039,7 +2157,8 @@ def resume(ctx: Context, item: dict, this: Attempt) -> str:
                 this.step, this.n, this.base, run_id=this.run_id,
                 exclude=list(this.exclude), only=carrier_group(item), force=True,
                 publish=("%s@%s" % (kept[2], kept[1]) if kept else this.publish),
-                reasons=list(this.reasons), refresh=list(this.refresh)))
+                reasons=list(this.reasons), refresh=list(this.refresh),
+                packet_frozen_at=this.packet_frozen_at))
         if MARK_STUCK + this.key in marks(item):
             return "#%d : reprise de la %s épuisée, déjà signalée" % (carrier, this.step)
         ctx.mail(ctx.pilot, carrier,
@@ -2070,7 +2189,8 @@ def resume(ctx: Context, item: dict, this: Attempt) -> str:
                                                publish=("%s@%s" % (kept[2], kept[1])
                                                         if kept else ""),
                                                reasons=list(this.reasons),
-                                               refresh=list(this.refresh)))
+                                               refresh=list(this.refresh),
+                                               packet_frozen_at=this.packet_frozen_at))
 
 
 def tested_since(item: dict, since: float) -> tuple[str, str, str] | None:
@@ -2182,7 +2302,8 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
                 this.publish.rsplit("@", 1)[-1] if strict else this.base,
                 run_id=CONTRACT_PROOF_RUN if strict else this.run_id,
                 exclude=list(this.exclude), only=only,
-                reasons=list(this.reasons), refresh=list(this.refresh)))
+                reasons=list(this.reasons), refresh=list(this.refresh),
+                packet_frozen_at=this.packet_frozen_at))
     elif result.returncode == auto.PAUSED_RC:
         # #5084 : pause posée pendant la tentative, relue avant de pousser ;
         # rien n'est poussé, la tentative n'est pas décomptée (comme un refus
@@ -2222,7 +2343,8 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         return attempt(ctx, carrier, name, Attempt(
             this.step, this.n + 1, this.base, run_id=this.run_id,
             exclude=list(this.exclude), only=list(this.only),
-            reasons=list(this.reasons), refresh=list(this.refresh)))
+            reasons=list(this.reasons), refresh=list(this.refresh),
+            packet_frozen_at=this.packet_frozen_at))
     if result.returncode == auto.COMPOSITION_RED_RC:
         # #6272 : un rouge de composition (contrat, test d'une unité, gel,
         # types clients) n'est pas une panne du composeur. L'échec est
@@ -2322,6 +2444,10 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         return "#%d %s : fusionné pendant les tests par unité, rien à publier" % (
             carrier, name)
     item = show(ctx, carrier)
+    if this.run_id == PILOT_RUN:
+        # #10164 (B cx2) : la reprise d'une recomposition du pilote finalise
+        # ses retraits elle-même, comme l'appel direct.
+        settle_pilot_exclusions(ctx, item, returned=True)
     return publish(ctx, item)
 
 
@@ -2631,6 +2757,12 @@ def follow(ctx: Context, item: dict) -> str:
         # #6563 : le bail partagé du porteur est tenu par un autre composeur
         # (agent désigné, autre clone) ; le tic ne relance rien.
         return "#%d : composition en cours (%s)" % (carrier, claim)
+    # #10164 (B cx2) : une recomposition du pilote achevée par une reprise, ou
+    # dont le processus est mort avant le retour en build, est finalisée ici.
+    try:
+        settle_pilot_exclusions(ctx, item)
+    except HoraireError as exc:
+        ctx.say("#%d : retraits du pilote non finalisés (%s)" % (carrier, exc))
     sha = frozen_sha(item)
     if merged_head(ctx, item, sha):
         # #4506 : un porteur fusionné reste ouvert (qa) le temps de sa clôture
@@ -2706,6 +2838,13 @@ def finished_red(ctx: Context, item: dict, sha: str, run: dict,
     if any(note.startswith(MARK_RED + run_id) for note in noted):
         return "#%d : rouge %s déjà consigné" % (carrier, run_id)
     verdict = classify(run)
+    if not verdict.deterministic and not [f for f in run.get("failures") or []
+                                          if not f.get("inherited")]:
+        # #10210 : un job rouge sans échec de test peut être la garde #9934.
+        # Ses findings désignent le fichier, donc l'unité qui le change.
+        guard = client_guard_verdict(ctx, item, sha, run)
+        if guard is not None:
+            verdict = guard
     # #4237 : une recomposition du pilote n'use pas le retrait automatique
     recomposed = len({a.run_id for a in attempts(item)
                       if a.step == RECOMPOSITION
@@ -2784,7 +2923,9 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
     # #7691 : quand les préfixes contredisent #3801, le manifeste porte leur
     # preuve, pas celle de la carte d'impact.
     prefix_proof = verdict.proof == PROOF_PREFIXES
+    guard_proof = verdict.proof == PROOF_CLIENT_GUARD
     reason = (EXCLUDE_CI_FULL_PREFIX_REASON if prefix_proof
+              else EXCLUDE_CI_FULL_GUARD_REASON if guard_proof
               else EXCLUDE_CI_FULL_REASON)
     for lot in verdict.lots:
         if not exclude(ctx, lot, carrier, name, run_id, verdict.tests,
@@ -2800,15 +2941,21 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
                        "première où le test apparaît sur les préfixes de "
                        "l'empilement (#4217)."
                        % (run_id, frozen_sha(item)[:12]))
+            elif guard_proof:
+                why = ("la ci-full %s (tête %s) est rouge à la garde "
+                       "confidentialité clients (#9934), sur un fichier changé "
+                       "par ton unité."
+                       % (run_id, frozen_sha(item)[:12]))
             else:
                 why = ("la ci-full %s (tête %s) est rouge, attribuée à ton "
                        "unité par la carte d'impact (#3801) et rouge en local."
                        % (run_id, frozen_sha(item)[:12]))
+            label = "Garde #9934" if guard_proof else "Tests"
             ctx.mail(author, lot,
-                     "#%d retiré du paquet %s : %s Tests : %s. Le paquet est "
+                     "#%d retiré du paquet %s : %s %s : %s. Le paquet est "
                      "recomposé sans ton lot ; corrige puis regèle, il reviendra "
                      "à une coupure suivante. %s"
-                     % (lot, name, why, ", ".join(verdict.tests),
+                     % (lot, name, why, label, ", ".join(verdict.tests),
                         run.get("url") or ""))
     detail = ", ".join(verdict.tests)
     if verdict.flaky:
@@ -2821,11 +2968,13 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
                                                exclude=list(verdict.lots),
                                                only=carrier_group(item),
                                                reasons=([reason] * len(verdict.lots)
-                                                        if prefix_proof else [])))
+                                                        if prefix_proof or guard_proof
+                                                        else [])))
 
 
 def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
-            tests: list[str], *, packet_frozen_at: float = 0) -> bool:
+            tests: list[str], *, packet_frozen_at: float = 0,
+            reason: str = "") -> bool:
     """#4028 : le lot retiré pour un test négatif porte sa propre trace et
     repasse en `build` : il attend le correctif de son assigné, et un nouveau
     gel le ramène en qa (puis au paquet). Sans cela il restait en qa, gelé avec
@@ -2835,7 +2984,11 @@ def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
     transition refusée (lot déjà sorti de qa) laisse la trace seule, en note.
     #7271 : seul un gel déclaré après celui du paquet prouve une reprise
     postérieure à sa composition. Une remise ou résolution peut avoir une
-    source différente du gel du lot sans que celui-ci ait changé."""
+    source différente du gel du lot sans que celui-ci ait changé. #10164 :
+    un retrait du pilote porte son motif (`--exclude-reason`) au lieu des
+    tests."""
+    cause = ("motif=%s" % reason if reason
+             else "tests=%s" % (",".join(tests) or "?"))
     if packet_frozen_at > 0:
         try:
             current_item = show(ctx, lot)
@@ -2844,33 +2997,39 @@ def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
             current_item = {}
         current = frozen_sha(current_item)
         if current and frozen_ts(current_item) > packet_frozen_at:
-            trace = ("%s%s porteur=#%d run=%s tests=%s : "
+            trace = ("%s%s porteur=#%d run=%s %s : "
                      "gel courant=%s conservé (postérieur au gel du paquet), "
                      "aucun regel demandé"
-                     % (MARK_EXCLUDED, name, carrier, run_id,
-                        ",".join(tests) or "?", current))
+                     % (MARK_EXCLUDED, name, carrier, run_id, cause, current))
             if ctx.dry_run:
                 ctx.say("[essai] #%d état conservé : %s" % (lot, trace))
             else:
                 ctx.note(lot, trace)
             return False
-    trace = "%s%s porteur=#%d run=%s tests=%s : correctif dû par l'assigné, " \
+    trace = "%s%s porteur=#%d run=%s %s : correctif dû par l'assigné, " \
             "regel pour revenir au paquet" % (MARK_EXCLUDED, name, carrier, run_id,
-                                              ",".join(tests) or "?")
+                                              cause)
     if ctx.dry_run:
         ctx.say("[essai] #%d → build : %s" % (lot, trace))
         return True
-    # #7091 : la liste des tests n'est pas bornée, la note passe par stdin.
-    moved = ctx.ameesh("work", "move", str(lot), "build", "--package-exclusion",
-                       "--note", "-", "--actor", ctx.actor, input_text=trace)
-    if moved.returncode == 0:
+    if ctx.exclusion_move is not None:
+        refused = ctx.exclusion_move(lot, trace)
+    else:
+        # #7091 : la liste des tests n'est pas bornée, la note passe par stdin.
+        moved = ctx.ameesh("work", "move", str(lot), "build", "--package-exclusion",
+                           "--note", "-", "--actor", ctx.actor, input_text=trace)
+        refused = "" if moved.returncode == 0 else auto._tail(moved.text, 5)
+    if not refused:
         return True
-    ctx.say("#%d non repassé en build : %s" % (lot, auto._tail(moved.text, 5)))
+    ctx.say("#%d non repassé en build : %s" % (lot, refused))
     try:
         ctx.note(lot, trace)
     except HoraireError as exc:
         ctx.say("trace d'exclusion de #%d non écrite : %s" % (lot, exc))
     return True
+
+
+exclude_lot = exclude
 
 
 def check_fresh(ctx: Context) -> None:
@@ -3316,6 +3475,14 @@ def _pilot_recompose_once(ctx: Context, carrier: int, exclude: list[int],
     if expected and not sha.startswith(expected):
         return ("#%d : tête gelée %s, plus %s (recomposée entre-temps) : rien à faire"
                 % (carrier, sha[:12], expected[:12]))
+    if exclude:
+        # #10164 (B cx2) : un --exclude hors du paquet renverrait en build un
+        # lot sans rapport ; refusé avant tout geste.
+        outside = sorted(set(exclude) - packet_lots(ctx, item, sha))
+        if outside:
+            raise InputError("#%d : %s hors du paquet (manifeste gelé %s, groupe) : "
+                             "aucun retrait" % (carrier, ", ".join(
+                                 "#%d" % lot for lot in outside), sha[:12] or "-"))
     left = pending(ctx, item, sha)
     if left is not None and running(ctx, left):
         raise Busy("#%d : %s en cours (%s:%d), attendre sa fin"
@@ -3338,10 +3505,99 @@ def _pilot_recompose_once(ctx: Context, carrier: int, exclude: list[int],
     name = str(item.get("branch") or "")[len(auto.PACKAGE_PREFIX):]
     ctx.say("#%d : recomposition du pilote sans %s" % (
         carrier, ", ".join("#%d" % lot for lot in exclude) or "aucun lot"))
+    # #10164 : le lot retiré par le pilote repasse en build comme celui de la
+    # ci-full rouge (#4028) ; paquet-auto n'écrit que le motif, le lot restait
+    # en validated. B cx2 / docs-01 : après une recomposition effective
+    # seulement (`after_compose`, appel direct ou reprise), rejoué par le tic
+    # (`follow`) si le processus meurt avant.
     return attempt(ctx, carrier, name, Attempt(RECOMPOSITION, 1, sha, run_id=PILOT_RUN,
                                                exclude=list(exclude),
                                                only=carrier_group(item),
-                                               reasons=list(reasons)))
+                                               reasons=list(reasons),
+                                               packet_frozen_at=frozen_ts(item)))
+
+
+def packet_lots(ctx: Context, item: dict, sha: str) -> set[int]:
+    """#10164 : les lots du paquet, groupe du porteur et manifeste gelé ; un
+    manifeste illisible rend l'appartenance invérifiable (refus)."""
+    lots = set(carrier_group(item))
+    if sha:
+        try:
+            units = composition_units(manifest_at(ctx, item, sha))
+        except (HoraireError, auto.PaquetAutoError) as exc:
+            # manifeste absent (HoraireError) ou mal formé (paquet-auto)
+            raise InputError("#%s : appartenance des --exclude invérifiable : %s"
+                             % (item.get("id"), exc)) from exc
+        lots.update(lot for unit in units for lot in unit.lots)
+    return lots
+
+
+def settle_pilot_exclusions(ctx: Context, item: dict, *, returned: bool = False) -> None:
+    """#10164 : renvoie en build les lots retirés par la dernière recomposition
+    du pilote, une fois celle-ci effective ; rejouable à chaque tic.
+
+    Effective : la tête gelée a quitté la base de la tentative, par un gel
+    postérieur à sa marque qui n'est pas d'une autre main (#4506), et la
+    tentative ne vit plus. Un porteur clos sans tête neuve n'en est pas une
+    (B docs-01). Un lot encore dans le manifeste gelé courant n'est pas
+    retiré (tête d'une tentative postérieure qui le garde, B docs-01 #52887).
+    Un lot qui porte déjà sa trace de retrait depuis la marque est
+    fait s'il est hors de la revue (qa, validated) ou si sa trace dit son état
+    conservé (#7271, gel de la composition de départ : `gel=` de la marque) ;
+    un refus (trace en note, lot encore en revue) est rejoué, au plus
+    MAX_ATTEMPTS fois (B cx2). `returned` : la tentative vient de rendre la
+    main dans ce processus (pid encore vivant)."""
+    carrier = int(item["id"])
+    last = next((found for found in reversed(attempts(item))
+                 if found.run_id == PILOT_RUN), None)
+    if last is None or not last.exclude:
+        return
+    sha = frozen_sha(item)
+    if not sha or sha == last.base:
+        return
+    declared = (item.get("freeze") or {}).get("declared") or {}
+    at = float(declared.get("at_ts") or 0)
+    if (at and at <= last.ts) or freeze_foreign(item, last.ts):
+        return
+    left = None if returned else pending(ctx, item, sha)
+    if left is not None and running(ctx, left):
+        return
+    # B docs-01 : la tête gelée peut venir d'une tentative postérieure d'un
+    # autre run, repartie de la même base et qui garde le lot ; seul un lot
+    # absent du manifeste gelé courant est retiré. Manifeste illisible : rien,
+    # le tic suivant rejoue.
+    try:
+        kept = {found for unit in composition_units(manifest_at(ctx, item, sha))
+                for found in unit.lots}
+    except (HoraireError, auto.PaquetAutoError) as exc:
+        # B docs-01 #52906 : un manifeste mal formé lève l'erreur de paquet-auto
+        ctx.say("#%d : manifeste gelé %s illisible, retraits du pilote reportés : %s"
+                % (carrier, sha[:12], exc))
+        return
+    name = auto.package_name(str(item.get("branch") or ""))
+    trace = "%s%s porteur=#%d run=%s " % (MARK_EXCLUDED, name, carrier, PILOT_RUN)
+    for index, lot in enumerate(last.exclude):
+        if lot in kept:
+            ctx.say("#%d : #%d encore dans le paquet gelé %s, pas de retour en build"
+                    % (carrier, lot, sha[:12]))
+            continue
+        try:
+            current = show(ctx, lot)
+        except HoraireError:
+            current = {}        # lot illisible : exclude() tolère et trace
+        traces = [str(ev.get("note") or "") for ev in current.get("events") or []
+                  if str(ev.get("note") or "").startswith(trace)
+                  and float(ev.get("created_ts") or 0) >= last.ts]
+        if (current and str(current.get("state") or "") not in ("qa", "validated")) \
+                or any(" conservé " in text for text in traces):
+            continue
+        if len(traces) >= MAX_ATTEMPTS:
+            ctx.say("#%d : retrait de #%d refusé %d fois, laissé au pilote"
+                    % (carrier, lot, len(traces)))
+            continue
+        exclude_lot(ctx, lot, carrier, name, PILOT_RUN, [],
+                    packet_frozen_at=last.packet_frozen_at or last.ts,
+                    reason=last.reasons[index] if index < len(last.reasons) else "")
 
 
 def pose_git_identity(pilot: str) -> dict:
@@ -3495,6 +3751,75 @@ def read_composition(project: str):
         _connect(), project,
         owner=packet_composition.owner("paquet-horaire", socket.gethostname(),
                                        os.getpid()))
+
+
+def _load_config():
+    from ameesh import config as config_mod
+    return config_mod.load()
+
+
+def move_excluded(lot: int, trace: str, *, actor: str, connect=_connect,
+                  load_config=_load_config) -> str:
+    """#10164 : le lot retiré d'un paquet repasse en build, en processus.
+
+    `ameesh work move --package-exclusion` passe par `work.corrector`, qui
+    refuse un acteur agent à une session non liée : sous `ameesh role run`
+    (AGENT_MAIL_NAME retiré), le retrait laissait le lot en `validated`. Le
+    geste reste celui du pilote (#4043), vérifié ici avant le déplacement :
+
+    - sous un rôle (`AMEESH_ROLE`), l'acteur est ce rôle, orchestrateur ou de
+      conception (`work.claims_pilot`), et son époque est celle du bail
+      (`pilot_gesture.gate`, refus d'un rôle sans époque ou périmé) ;
+    - sinon, l'autorité de la CLI (`work.corrector`) : un humain nommé, ou une
+      session liée de pilote, en son nom seulement.
+
+    Une garde de bail (rôle, pilote élu lié) est tenue dans la transaction du
+    déplacement, comme le retour du composeur (#9944) l'est par paquet-auto.
+    Rend le motif d'un refus, vide si le lot est en build (déplacé ou déjà) ;
+    une panne de base est rendue comme motif, la trace passe alors en note."""
+    from ameesh import pilot_gesture, work, work_lifecycle as lifecycle
+    db = None
+    try:
+        db = connect()
+        cfg = load_config()
+        role = (os.environ.get("AMEESH_ROLE") or "").strip()
+        try:
+            if role:
+                if actor != role:
+                    return ("package exclusion refused: actor %s is not the role %s"
+                            % (actor, role))
+                if not work.claims_pilot(cfg, db, role):
+                    return ("package exclusion refused: role %s is neither an "
+                            "orchestrator nor a design agent" % role)
+            else:
+                actor = work.corrector(cfg, db, actor, what="package exclusion")
+            fence = pilot_gesture.gate(cfg, db, "packet",
+                                       "package exclusion #%d" % int(lot))
+        except (work.WorkError, pilot_gesture.GestureRefused) as exc:
+            return str(exc)
+        try:
+            if fence is None:
+                work.move(db, lot, lifecycle.IN_PROGRESS, note=trace, actor=actor,
+                          package_exclusion=True)
+            else:
+                with db.transaction() as tx:
+                    fence.hold(tx)
+                    work.move(tx, lot, lifecycle.IN_PROGRESS, note=trace,
+                              actor=actor, package_exclusion=True)
+        except pilot_gesture.GestureRefused as exc:
+            return str(exc)
+        except work.WorkError as exc:
+            # une course a pu ramener le lot en build : le geste est fait
+            if lifecycle.phase(work.get(db, lot) or {}) == lifecycle.IN_PROGRESS:
+                return ""
+            return str(exc)
+        return ""
+    except Exception as exc:  # noqa: BLE001 - consigné, la note garde la trace
+        return "base : %s" % exc
+    finally:
+        close = getattr(db, "close", None)
+        if close:
+            close()
 
 
 def read_carrier_claim(project: str, carrier: int) -> dict | None:
@@ -3862,7 +4187,10 @@ def main(argv: list[str] | None = None) -> int:
                       args.project, carrier),
                   # #10013 : le rouge de la cible, lu au relevé de CI (L161c)
                   # avec ses tests en échec ; seule la cible du clone compte.
-                  target_red=target_red)
+                  target_red=target_red,
+                  # #10164 : le retrait renvoie en build en processus
+                  exclusion_move=lambda lot, trace: move_excluded(
+                      lot, trace, actor=actor))
     try:
         if args.command in ("compose", "recompose") and not args.attached:
             # #7824 : hors du tour, dans une unité ; l'appelant rend la main

@@ -7,7 +7,7 @@ roles have no visibility or write policy on the two portfolio tables.
 """
 from __future__ import annotations
 
-from . import agent_names
+from . import agent_names, roadmap_project_lifecycle as lifecycle
 from .storage.postgres import roadmap_portfolio_order as store
 
 
@@ -55,23 +55,40 @@ def get(db, name, actor):
     return view
 
 
-def create(db, name, project_ids, readers, editors, actor):
-    """Create one named portfolio. Its creator is always an editor."""
+def create(db, name, project_ids, readers, editors, actor, delegates=()):
+    """Create one named portfolio. Its creator is always an editor.
+
+    `delegates` names agents that may move a project with the approval of one
+    of the order's human editors (#10190); they also read the order.
+    """
     _text(name, "portfolio name")
     _text(actor, "actor")
     members = _identities(project_ids, "project IDs")
     readers = _identities(readers, "readers")
     editors = _identities(editors, "editors")
+    delegates = _identities(list(delegates), "delegates")
+    if any(delegate.startswith("human:") for delegate in delegates):
+        raise ValueError("a delegate is an agent; a human editor moves directly")
     if actor not in editors:
         editors.append(actor)
     with db.transaction() as tx:
-        if not store.create(tx, name, members, readers, editors, actor):
+        if not store.create(tx, name, members, readers, editors, delegates, actor):
             raise Unavailable("portfolio name or requested project unavailable")
         return get(tx, name, actor)
 
 
-def move_before(db, name, project, before, expected_version, decision_id, actor):
-    """Move a project before another member, or to the end when before is null."""
+def move_before(db, name, project, before, expected_version, decision_id, actor,
+                approval=None, binding_id=None):
+    """Move a project before another member, or to the end when before is null.
+
+    An editor moves without an approval. A bound agent named in the order's
+    `delegates` moves with `approval` `{human, at, ref}`, where `human` is an
+    editor of the order at the time of the move, and its active L41
+    `binding_id` (#10190). Its receipt keeps `actor` = the agent and adds
+    `delegated: true` and the approval. A replay must repeat the same approval
+    exactly, as for delegated dates; any other human, instant or reference is
+    a conflict.
+    """
     for value, field in ((name, "portfolio name"), (actor, "actor"), (project, "project"),
                          (decision_id, "decision ID")):
         _text(value, field)
@@ -81,19 +98,36 @@ def move_before(db, name, project, before, expected_version, decision_id, actor)
         raise ValueError("a project cannot be its own anchor")
     if type(expected_version) is not int or expected_version < 0:
         raise ValueError("expected_version must be a nonnegative integer")
+    if approval is not None:
+        if actor.startswith("human:"):
+            raise Forbidden("an approval only makes a bound agent delegate's move effective")
+        approval = lifecycle.approval_reference(approval)
+    elif binding_id is not None:
+        raise ValueError("a session binding only makes a delegated move effective")
     with db.transaction() as tx:
-        portfolio = store.lock(tx, name, actor)
+        portfolio = store.lock(tx, name, actor, approval and approval["human"])
         if portfolio is None:
             raise Unavailable("portfolio unavailable")
-        if not portfolio["can_edit"]:
-            raise Forbidden("portfolio editor required")
+        if approval is None and not portfolio["can_edit"]:
+            raise Forbidden("portfolio editor required"
+                            + (", or an editor's approval for a delegate"
+                               if portfolio["can_delegate"] else ""))
+        if approval is not None:
+            if not portfolio["can_delegate"]:
+                raise Forbidden("portfolio delegate required")
+            if (type(binding_id) is not int or binding_id <= 0
+                    or not store.active_binding(tx, binding_id, actor)):
+                raise Forbidden("a delegated move requires this agent's active L41 session binding")
         prior = store.receipt(tx, name, decision_id)
         if prior is not None:
             if (not _same_agent(tx, prior["actor"], actor)
-                    or (prior["project"], prior["before"], prior["version"])
-                    != (project, before, expected_version + 1)):
+                    or (prior["project"], prior["before"], prior["version"], prior["approval"])
+                    != (project, before, expected_version + 1, approval)):
                 raise Conflict("decision ID already used for a different move")
-            return prior
+            return store.public(prior)
+        # Checked now, not on replay: a receipt stays valid once recorded.
+        if approval is not None and not portfolio["approved"]:
+            raise Forbidden("the approval must name a human editor of this portfolio")
         if store.used_key(tx, name, decision_id):
             raise Conflict("decision ID is unavailable")
         if expected_version != portfolio["version"]:
@@ -101,4 +135,5 @@ def move_before(db, name, project, before, expected_version, decision_id, actor)
         changed = store.apply_move(tx, name, project, before, expected_version)
         if not changed:
             raise Unavailable("portfolio member unavailable")
-        return store.record(tx, name, changed[0]["version"], decision_id, actor, project, before)
+        return store.public(store.record(tx, name, changed[0]["version"], decision_id, actor,
+                                         project, before, approval, binding_id))

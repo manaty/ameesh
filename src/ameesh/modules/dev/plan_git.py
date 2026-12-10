@@ -1674,7 +1674,7 @@ def record_content_withheld(db, st, row: dict, entry: dict, retention: dict, *,
     elle, a déjà été refusée sous le verrou du lot."""
     text = _retention_text(retention, entry, target)
     lot = int(row["id"])
-    if not _first_observation(st, lot, text):
+    if not _first_observation(st, lot, text, motif=retention.get("motif")):
         return
     try:
         work_mod.note(db, lot, text, actor=actor)
@@ -1683,12 +1683,34 @@ def record_content_withheld(db, st, row: dict, entry: dict, retention: dict, *,
     _wake_retention(db, row, retention, entry=entry, target=target)
 
 
-def _first_observation(st, lot: int, text: str) -> bool:
+def _first_observation(st, lot: int, text: str, *, motif: str | None = None) -> bool:
     """#2744 : cette retenue n'est-elle pas déjà au journal ? (une note et un
-    réveil par observation, pas un par balayage)."""
+    réveil par observation, pas un par balayage).
+
+    #10179 : la ligne nomme la tête de la cible où le gel a été vu ; chaque
+    mouvement de main en faisait une nouvelle observation (cinq notes et cinq
+    courriers pour #10142). Une retenue au même `motif` déjà notée depuis le
+    dernier gel suffit : une relance par gel et par motif. Un nouveau gel ou
+    un motif changé (critère réécrit, autre retenue) relance ; avec un motif,
+    même le texte identique d'un gel précédent ne compte plus (le débit
+    l'ignore aussi)."""
     try:
-        return not any((e.get("note") or "").strip() == text
-                       for e in st.work.events(lot, 40))
+        events = st.work.events(lot, None)
+        head = ("contenu fusionné, fermeture retenue : %s — " % motif) if motif else None
+        since = 0.0
+        if head:
+            since = max((float(mark.get("at_ts") or 0.0)
+                         for mark in st.work.milestones(lot, None) or ()
+                         if mark.get("kind") == "frozen"), default=0.0)
+        for event in events or ():
+            note = (event.get("note") or "").strip()
+            if not head:
+                if note == text:
+                    return False
+            elif ((note == text or note.startswith(head))
+                    and float(event.get("created_ts") or 0.0) >= since):
+                return False
+        return True
     except Exception:  # noqa: BLE001 — une lecture impossible ne bloque pas la note
         return True
 
@@ -1724,9 +1746,14 @@ def _wake_retention(db, row: dict, retention: dict, *, entry: dict, target: str)
     elif retention.get("what") == "criterion":
         # #10088 : la note de vérification, postérieure au dernier gel, libère
         # le relevé suivant ; elle nomme la mesure, pas seulement le fait.
+        # #10179 : ce courrier part une fois par gel ; une fenêtre de mesure
+        # se rappelle par un réveil armé à son échéance, pas par le relevé.
         lift = ("verify the declared acceptance criterion and record a "
                 "`critère vérifié : <measure>` note after the freeze; the next "
-                "sweep then closes the lot")
+                "sweep then closes the lot. This notice is sent once per freeze: "
+                "if the measure needs an observation window, arm a wake at its "
+                "end (`ameesh work note %d \"<window>\" --wake-at <time>`)"
+                % int(row["id"]))
     elif retention.get("what") == "production":
         # #3022 : c'est la présence sur la branche de prod qui ferme
         lift = ("it closes once the fix reaches the production branch (release or "

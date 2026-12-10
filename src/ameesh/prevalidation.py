@@ -430,10 +430,24 @@ class Selection:
             own = len(self.fallback.get("changed_tests") or ())
             importers = len(self.fallback.get("importers") or ())
             dropped = int(self.fallback.get("importers_dropped") or 0)
-            if own or importers or dropped:
-                line += ("; lot : %d test(s) changé(s), %d importateur(s)%s"
-                         % (own, importers,
+            #: #10084 : les témoins directs (tests qui nomment une fonction
+            #: changée), et ceux que leur budget n'a pas laissé jouer : à jouer
+            #: par l'auteur avant le paquet.
+            witnesses = len(self.fallback.get("witnesses") or ())
+            left = [item for item in (self.fallback.get("witnesses_skipped") or ())
+                    if isinstance(item, dict)]
+            if own or importers or dropped or witnesses or left:
+                line += ("; lot : %d test(s) changé(s), %d témoin(s), "
+                         "%d importateur(s)%s"
+                         % (own, witnesses, importers,
                             " (%d au-delà du budget)" % dropped if dropped else ""))
+            if left:
+                line += ("; témoins non joués (budget), à jouer avant le "
+                         "paquet : %s%s"
+                         % (", ".join("%s (%s s)" % (item.get("module"),
+                                                    item.get("seconds"))
+                                      for item in left[:4]),
+                            " (+%d)" % (len(left) - 4) if len(left) > 4 else ""))
             detail.append(line)
         if excluded:
             detail.append(
@@ -546,6 +560,10 @@ class Selection:
         for cause in causes:
             if cause not in unique:
                 unique.append(cause)
+        if "run-incomplete" in unique and len(planned_parts) > 1:
+            #: #10084 : dire ce qui a été joué — une part du lot finie verte
+            #: avant l'échéance se lit en tête, avant les modules muets.
+            detail.insert(0, _played_line(self.parts, fins_par_part))
         report = {
             "schema": REPORT_SCHEMA,
             "lot": int(lot), "sha": self.head, "base": self.base,
@@ -574,6 +592,19 @@ class Selection:
         if tree is not None:
             report["tree"] = tree
         return report
+
+
+def _played_line(parts: Sequence[dict], fins_par_part: dict) -> str:
+    """#10084 : l'état de chaque part d'un run incomplet, dans l'ordre joué."""
+    shown = []
+    for part in parts:
+        label = part_label(part)
+        name = str(part.get("label") or "").strip()
+        shown.append("%s%s (%d module(s)) : %s"
+                     % (label, " " + name if name else "",
+                        len(part.get("modules") or ()),
+                        fins_par_part.get(label) or "sans fin"))
+    return "joué : " + ", ".join(shown)
 
 
 def _repeated_line(repeated: Sequence[str], others: dict) -> str:

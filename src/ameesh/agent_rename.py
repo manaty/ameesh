@@ -203,6 +203,8 @@ KEPT = (
     # #9655 : résolus à la lecture par ameesh_resolve_agent_name ; ne pas
     # réécrire : CHECK (created_by = ANY(editors)) de 0627.
     "roadmap_portfolios.editors", "roadmap_portfolios.readers",
+    # #10190 (0654) : même lecture résolue que `editors`.
+    "roadmap_portfolios.delegates",
     "spend_marker_events.actor",  # Human resolution / runner audit evidence.
     "sandbox_turns.owner",  # Runner lease owner, never an agent identity.
     "standing_approvals.approver", "standing_approvals.registered_by",

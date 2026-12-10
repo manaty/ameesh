@@ -922,6 +922,13 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                 signature_required = True
         except (prod_go.ProdGoError, prod_go.mechanics.MechanicsError) as exc:
             raise DecisionError(str(exc)) from exc
+        # #10138 : une exception de relecture ne vaut que signée, sur son lot
+        from . import review_exception
+        try:
+            if review_exception.validate_request(question, opts, item["id"], now=now):
+                signature_required = True
+        except review_exception.ExceptionError as exc:
+            raise DecisionError(str(exc)) from exc
         try:
             route = validations.routing(cfg, project, domain, owner or OWNER_ANY)
         except (ValueError, KeyError) as exc:
