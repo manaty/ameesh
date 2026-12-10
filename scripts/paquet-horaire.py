@@ -518,6 +518,11 @@ class Context:
     #: échecs (`ci.main_red` + `ci.failures`) ; None : aucune lecture (bancs
     #: sans base), donc aucune attente de correctif.
     target_red: object = None
+    #: #10164 : renvoie en build le lot retiré (`work.move` en processus,
+    #: `package_exclusion`) ; rend le motif d'un refus, vide si le lot est en
+    #: build. None : `ameesh work move` (bancs sans base). Sous `ameesh role
+    #: run`, la CLI refuse le geste (session non liée, `work.corrector`).
+    exclusion_move: object = None
 
     def alive(self, pid: int) -> bool:
         """Un processus vit-il encore sous ce pid, sur cet hôte ? (#4501)
@@ -2864,12 +2869,16 @@ def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
     if ctx.dry_run:
         ctx.say("[essai] #%d → build : %s" % (lot, trace))
         return True
-    # #7091 : la liste des tests n'est pas bornée, la note passe par stdin.
-    moved = ctx.ameesh("work", "move", str(lot), "build", "--package-exclusion",
-                       "--note", "-", "--actor", ctx.actor, input_text=trace)
-    if moved.returncode == 0:
+    if ctx.exclusion_move is not None:
+        refused = ctx.exclusion_move(lot, trace)
+    else:
+        # #7091 : la liste des tests n'est pas bornée, la note passe par stdin.
+        moved = ctx.ameesh("work", "move", str(lot), "build", "--package-exclusion",
+                           "--note", "-", "--actor", ctx.actor, input_text=trace)
+        refused = "" if moved.returncode == 0 else auto._tail(moved.text, 5)
+    if not refused:
         return True
-    ctx.say("#%d non repassé en build : %s" % (lot, auto._tail(moved.text, 5)))
+    ctx.say("#%d non repassé en build : %s" % (lot, refused))
     try:
         ctx.note(lot, trace)
     except HoraireError as exc:
@@ -3511,6 +3520,37 @@ def read_composition(project: str):
                                        os.getpid()))
 
 
+def move_excluded(lot: int, trace: str, *, actor: str, connect=_connect) -> str:
+    """#10164 : le lot retiré d'un paquet repasse en build, en processus.
+
+    `ameesh work move --package-exclusion` passe par `work.corrector`, qui
+    refuse un acteur agent à une session non liée : sous `ameesh role run`
+    (AGENT_MAIL_NAME retiré), le retrait laissait le lot en `validated`. Le
+    geste est celui du rôle, sous son bail (EP4 lit AMEESH_ROLE et l'époque),
+    comme le retour du composeur (`packet_unit_red.return_to_build`, #9944).
+    Rend le motif d'un refus, vide si le lot est en build (déplacé ou déjà) ;
+    une panne de base est rendue comme motif, la trace passe alors en note."""
+    from ameesh import work, work_lifecycle as lifecycle
+    db = None
+    try:
+        db = connect()
+        try:
+            work.move(db, lot, lifecycle.IN_PROGRESS, note=trace, actor=actor,
+                      package_exclusion=True)
+        except work.WorkError as exc:
+            # une course a pu ramener le lot en build : le geste est fait
+            if lifecycle.phase(work.get(db, lot) or {}) == lifecycle.IN_PROGRESS:
+                return ""
+            return str(exc)
+        return ""
+    except Exception as exc:  # noqa: BLE001 - consigné, la note garde la trace
+        return "base : %s" % exc
+    finally:
+        close = getattr(db, "close", None)
+        if close:
+            close()
+
+
 def read_carrier_claim(project: str, carrier: int) -> dict | None:
     """#6563 : le bail de composition d'un porteur existant, ou None.
 
@@ -3876,7 +3916,10 @@ def main(argv: list[str] | None = None) -> int:
                       args.project, carrier),
                   # #10013 : le rouge de la cible, lu au relevé de CI (L161c)
                   # avec ses tests en échec ; seule la cible du clone compte.
-                  target_red=target_red)
+                  target_red=target_red,
+                  # #10164 : le retrait renvoie en build en processus
+                  exclusion_move=lambda lot, trace: move_excluded(
+                      lot, trace, actor=actor))
     try:
         if args.command in ("compose", "recompose") and not args.attached:
             # #7824 : hors du tour, dans une unité ; l'appelant rend la main
