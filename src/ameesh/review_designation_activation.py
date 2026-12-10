@@ -243,6 +243,16 @@ class Inputs:
     #: #4582 : les acteurs qui ont déjà un verdict sur la tête gelée (SHA
     #: identique ou préfixe) : un siège manuel qui y figure n'est pas relancé.
     answered: tuple = ()
+    #: #10206 : les sièges dont le **dernier** verdict sur la tête gelée est
+    #: `ok` (un verdict reporté en est un : `verdict_carry` copie le jalon),
+    #: `{name, family}`. La porte compte ce verdict ; la désignation doit
+    #: compter son siège, même quand la famille n'a aucun candidat vivant au
+    #: gel. `answered` reste la liste de tous les acteurs entendus.
+    answered_seats: list = field(default_factory=list)
+    #: #10206 : la classe de la tête exige-t-elle le reçu exact d'un verdict
+    #: (`merge_queue` en classe sensible) ? Lu une fois dans `prepare`, réutilisé
+    #: sous le verrou : `_fresh_prepared` ne relit pas la classe (lecture Git).
+    receipts_required: bool = False
     #: the raw `-none` waiver of the lot (`work reviewer --no-verdict`)
     waiver: bool = False
     #: {family: advance in points over its plan pace} (#2668); empty when no
@@ -1951,6 +1961,79 @@ def _verdicts_on(db, lot: int, sha: str) -> tuple:
     return tuple(names)
 
 
+def _answered_seats(db, lot: int, sha: str, listing, families, *,
+                    receipts_required: bool = False) -> list:
+    """Les sièges qu'un verdict `ok` couvre déjà sur la tête gelée (#10206).
+
+    Un verdict reporté est un jalon `verdict` copié sur la nouvelle tête
+    (#2442) : la porte le compte, la désignation doit compter son siège. Sans
+    cela, une famille dont le relecteur est en pause au gel (ou partie) est
+    annoncée « sans relecteur disponible » alors que son avis `ok` est déjà
+    sur la tête — le constat du lot nexlink #6625 du 10/12.
+
+    Seul le **dernier** verdict de chaque acteur décide (un `blocked` après un
+    `ok` ne couvre rien, un `ok` après un `blocked` couvre) ; c'est la même
+    règle « dernier de chaque relecteur » que la porte, appliquée après le
+    même filtre de preuve : en classe sensible, un verdict sans son reçu exact
+    ne compte pas, donc il ne masque pas non plus un `ok` plus ancien. La
+    famille est celle de la porte (`merge_queue.verdict_family`) : le harnais
+    du reçu, à défaut le harnais **déclaré** de l'acteur, jamais celui de sa
+    session courante. Un acteur ne compte qu'une fois (son dernier verdict) ;
+    une famille peut apparaître plusieurs fois ici : un auteur ou un correcteur
+    de la tête peut avoir un `ok` dans la famille d'un relecteur indépendant
+    (#10206 B impl-11). La sélection valide les noms puis ne garde qu'un siège
+    par famille, dans le même ordre que la porte : dédupliquer ici, avant le
+    filtre des noms, laissait l'avis d'un auteur masquer l'avis indépendant de
+    sa famille et annoncer un siège manquant. Une lecture de jalons ou de
+    registre illisible ne prouve aucun siège : la désignation attend, elle ne
+    suppose pas un avis.
+    """
+    try:
+        rows = storage.of(db).work.milestones(int(lot), None) or []
+    except Exception:  # noqa: BLE001 - lecture impossible : aucun siège prouvé
+        return []
+    target = str(sha or "").strip().lower()
+    if not target:
+        return []
+    from . import merge_queue
+    from .merge_queue import _exact_verdict_receipt
+    exact = bool(receipts_required)
+    latest: dict = {}
+    for row in rows or ():
+        row = dict(row or {})
+        if str(row.get("kind") or "") != "verdict":
+            continue
+        if not rd._same_freeze(target, row.get("sha")):
+            continue
+        actor = str(row.get("actor") or "").strip()
+        if not actor:
+            continue
+        receipt = None
+        if exact and not actor.startswith(work.HUMAN_PREFIX):
+            receipt = _exact_verdict_receipt(db, row)
+            if receipt is None:
+                continue
+        order = (float(row.get("at_ts") or 0.0), int(row.get("id") or 0))
+        key = actor.casefold()
+        if key not in latest or order > latest[key][0]:
+            latest[key] = (order, row, receipt)
+    seats: list = []
+    for _order, row, receipt in sorted(latest.values(),
+                                       key=lambda entry: entry[0]):
+        if str(row.get("verdict") or "") != "ok":
+            continue
+        name = str(row.get("actor") or "").strip()
+        try:
+            family = merge_queue.verdict_family(
+                db, row, families=families, receipt=receipt)
+        except Exception:  # noqa: BLE001 - registre illisible : aucun siège prouvé
+            continue
+        if not family:
+            continue
+        seats.append({"name": name, "family": family})
+    return seats
+
+
 # --------------------------------------------------------------------------
 # the inputs of one freeze
 # --------------------------------------------------------------------------
@@ -2146,6 +2229,14 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     listing = registry.overview(db)
     notify = _notify(cfg, db, project, listing)
     families = policy.families
+    # #10206 : les sièges qu'un verdict `ok` de la tête couvre déjà, report
+    # compris ; la sélection les compte comme des sièges automatiques. La
+    # preuve du verdict est celle de la porte : en classe sensible, il lui faut
+    # son reçu exact, et sa famille vient de ce reçu.
+    receipts_required = bool(answered) and _exact_receipts_required(
+        cfg, db, int(lot), frozen_sha, repo=repo)
+    answered_seats = _answered_seats(db, int(lot), frozen_sha, listing, families,
+                                     receipts_required=receipts_required)
     unreadable: list = []
     # #3328 : l'hôte perdu est la preuve de non-remise que lit agent-mail
     # (#3036). Une lecture en échec ne ferme aucun hôte : on ne devine pas
@@ -2196,6 +2287,8 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                   unknown_authors=unknown, correctors=correctors,
                   candidates=candidates, notify=notify,
                   manual=manual, waiver=waiver, answered=answered,
+                  answered_seats=answered_seats,
+                  receipts_required=receipts_required,
                   manual_seats=_manual_seats(manual, listing, authors, families,
                                              correctors=correctors,
                                              closed_hosts=closed_hosts,
@@ -3630,11 +3723,24 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
     `reported` (#4582) : les acteurs dont le verdict va être reporté sur la
     tête par le report (#2442), quand il ne couvre qu'une partie des sièges.
     Leur siège ne reçoit pas de nouvelle demande : l'avis est déjà sur la
-    tête. `inputs.answered` écarte de même les avis déjà rendus sur elle."""
+    tête. `inputs.answered` écarte de même les avis déjà rendus sur elle.
+
+    `inputs.answered_seats` (#10206) sont les sièges qu'un `ok` de la tête
+    couvre déjà : la sélection les compte comme des sièges de ce gel et ne
+    redemande jamais leur avis.
+
+    `force` (#2487) rejoue une désignation **réelle** : les sièges couverts
+    par un `ok` de la tête, report tardif compris, ne sont pas des sièges de
+    cette sélection. Les compter ferait renvoyer la sélection reportée au lieu
+    d'écrire une marque plus récente ; la sélection est donc refaite sans
+    `answered_seats`. Le report reste compté par la porte : `force` ne
+    supprime aucun verdict, il supersède la marque."""
     if force:
         port = _ForcedPort(port)
     port = _TracedPort(port, risk_trace(inputs))
     held = _held_manual(inputs, reported)
+    verdict_seats = (() if force
+                     else list(getattr(inputs, "answered_seats", ()) or ()))
     return rd.apply(
         inputs.item, policy=inputs.policy.rules, paths=list(inputs.paths),
         port=port, freeze_sha=str(inputs.freeze.get("sha") or ""),
@@ -3645,6 +3751,7 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
         already=list(inputs.manual_seats) + [dict(seat) for seat in kept or ()],
         fixers=inputs.correctors, held=held, doubts=inputs.doubts,
         answered=inputs.answered,
+        verdict_seats=verdict_seats,
         required=inputs.policy.required, advances=inputs.advances,
         deltas=_input_deltas(inputs),
         global_families=getattr(inputs, "global_families", ()),
@@ -4097,15 +4204,31 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
     # verrou, il est relu pour ne pas relancer un siège qui a déjà son avis.
     answered = _verdicts_on(tx, int(item.get("id") or 0),
                             str(freeze.get("sha") or ""))
+    # #10206 : les sièges couverts par un `ok` sont relus avec la même lecture ;
+    # un verdict rendu, reporté ou levé pendant la préparation change la
+    # sélection préparée.
+    listing = registry.overview(tx)
+    receipts_required = bool(getattr(inputs, "receipts_required", False))
+    if not receipts_required and tuple(answered) != tuple(inputs.answered):
+        # Un verdict est arrivé pendant la préparation : la classe n'avait pas
+        # été lue (aucun verdict alors). Elle l'est ici, une fois, pour que la
+        # preuve du nouveau venu soit celle de la porte.
+        receipts_required = _exact_receipts_required(
+            cfg, tx, int(item.get("id") or 0), str(freeze.get("sha") or ""),
+            repo=inputs.repo)
+    answered_seats = _answered_seats(
+        tx, int(item.get("id") or 0), str(freeze.get("sha") or ""), listing,
+        inputs.policy.families, receipts_required=receipts_required)
     if (list(manual) == list(inputs.manual)
             and bool(waiver) == bool(inputs.waiver)
-            and tuple(answered) == tuple(inputs.answered)):
+            and tuple(answered) == tuple(inputs.answered)
+            and answered_seats == list(getattr(inputs, "answered_seats", ()) or ())):
         return dataclasses.replace(inputs, item=dict(item), freeze=dict(freeze),
                                    answered=answered)
-    listing = registry.overview(tx)
     return dataclasses.replace(
         inputs, item=dict(item), freeze=dict(freeze), manual=list(manual),
         waiver=bool(waiver), answered=answered,
+        answered_seats=answered_seats, receipts_required=receipts_required,
         manual_seats=_manual_seats(manual, listing, inputs.authors,
                                    inputs.policy.families,
                                    correctors=inputs.correctors,
@@ -5787,7 +5910,8 @@ def _reviewer_rows(listing: Iterable[Mapping]) -> dict:
     return by_name
 
 
-def _exact_receipts_required(cfg, db, lot: int, sha: str) -> bool:
+def _exact_receipts_required(cfg, db, lot: int, sha: str,
+                            repo: Optional[str] = None) -> bool:
     """Whether the merge gate counts only verdicts with their exact receipt (#3369).
 
     In a **sensitive** class the gate filters out a verdict without its #1465
@@ -5799,7 +5923,7 @@ def _exact_receipts_required(cfg, db, lot: int, sha: str) -> bool:
     try:
         item = work.get(db, int(lot))
         reading = lot_class.of_lot(db, int(lot), cfg=cfg, item=item,
-                                   head=str(sha or "").strip())
+                                   repo=repo, head=str(sha or "").strip())
     except Exception:  # noqa: BLE001 - an unreadable class is a doubt: sensitive
         return True
     if not isinstance(reading, Mapping) or reading.get("doubt"):

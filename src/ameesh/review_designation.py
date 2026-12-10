@@ -882,7 +882,7 @@ def _fixer_provenance_text(rows: Iterable) -> str:
 
 def _by_delta_select(*, required: int, authors, candidates, families, already,
                      fixers, hypothetical=(), deltas, global_families=(),
-                     advances=None, automatic=(), preferred=(),
+                     advances=None, automatic=(), verdict_seats=(), preferred=(),
                      excluded_families=()):
     """#7745 : la sélection quand la provenance se lit par delta d'auteur.
 
@@ -898,6 +898,11 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     Seule une famille qui a écrit **tous** les deltas (ou une famille globale,
     #2924) ne couvre rien. Les noms restent exclus partout : un auteur
     ou un correcteur de la tête ne relit aucun de ses commits (#2888).
+
+    `verdict_seats` (#10206) sont les sièges déjà couverts par un verdict `ok`
+    sur la tête gelée, report compris. Ils se valident et se comptent comme
+    les sièges automatiques du même gel : une famille déjà assise par un avis
+    n'est ni redésignée ni annoncée manquante.
     """
     from . import review_deltas
     deltas = [frozenset(str(value).strip().lower() for value in delta or ()
@@ -952,6 +957,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
 
     seats: list = []
     kept: list = []
+    voted: list = []
     seat_families: set = set()
     seat_names: set = set()
     for row in already or ():
@@ -969,8 +975,21 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         kept.append(seat)
         seat_families.add(seat["family"])
         seat_names.add(seat["name"])
+    # #10206 : les sièges déjà couverts par un verdict `ok` sur la tête gelée
+    # (report compris) comptent comme les sièges automatiques de ce gel : une
+    # famille assise par son avis n'est ni redésignée ni dite manquante. Le
+    # manual et le siège déjà désigné gardent la priorité sur le même nom ou la
+    # même famille.
+    for row in verdict_seats or ():
+        seat = valid_seat(row)
+        if (seat is None or seat["name"] in seat_names
+                or seat["family"] in seat_families):
+            continue
+        voted.append(seat)
+        seat_families.add(seat["family"])
+        seat_names.add(seat["name"])
     out.update({"manual": seats, "seat_families": sorted(seat_families),
-                "seats": [dict(row) for row in seats + kept]})
+                "seats": [dict(row) for row in seats + kept + voted]})
     pace = _normalise_advances(advances)
     preferred_order = {str(name): index for index, name in enumerate(preferred or ())}
 
@@ -1003,6 +1022,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         target = available[:max(required - len(seat_families), 0)]
     chosen = [best[family] for family in (target or ()) if family in best]
     reviewers = [dict(row) for row in kept]
+    reviewers.extend(dict(row) for row in voted)
     reviewers.extend({"name": c.name, "family": c.family} for c in chosen)
     out["reviewers"] = reviewers
     out["families"] = sorted(set(available) - seat_families)
@@ -1017,6 +1037,9 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
                 "%s/%s" % (seat["name"], seat["family"]) for seat in seats)
         if kept:
             why += " (kept %d already designated for this freeze)" % len(kept)
+        if voted:
+            why += (" (%d seat(s) already covered by a verdict on this head)"
+                    % len(voted))
         if fixer_names or hypothetical_names:
             why += (" (corrector(s) excluded: %s)"
                     % (", ".join(sorted(fixer_names | hypothetical_names))))
@@ -1077,6 +1100,7 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
            families, already: Iterable = (), fixers: Iterable = (),
            hypothetical: Iterable = (),
            advances: Optional[Mapping] = None, automatic: Iterable = (),
+           verdict_seats: Iterable = (),
            preferred: Iterable = (), deltas=None, global_families=(),
            excluded_families: Iterable = ()) -> dict:
     """Chooses `required` (1 or 2) independent reviewers, by plan pace then load.
@@ -1114,6 +1138,13 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
       ones. They count like the manual seats, never twice (a name or family
       already covered by a manual seat is skipped), and they stay automatic:
       a new freeze retires them as today;
+    - `verdict_seats` names the reviewers whose `ok` verdict is already on the
+      frozen head, a carried verdict included (#10206). The gate counts that
+      verdict; the designation must count its seat too, otherwise a family
+      whose reviewer is paused at the freeze is announced missing while its
+      opinion exists. They count like the automatic seats of this freeze (one
+      family covers one seat, an author or corrector covers none) and are never
+      mailed again. Only an `ok` verdict is a seat: a `blocked` one stays due;
     - `preferred` names the previous freeze's automatic seats (#7442). Only
       current eligible candidates can retain a seat: manual seats and current
       automatic seats win, and author/corrector exclusions, live family and
@@ -1171,8 +1202,8 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
             families=families, already=already, fixers=fixers,
             hypothetical=hypothetical, deltas=deltas,
             global_families=global_families, advances=advances,
-            automatic=automatic, preferred=preferred,
-            excluded_families=excluded_families)
+            automatic=automatic, verdict_seats=verdict_seats,
+            preferred=preferred, excluded_families=excluded_families)
         if selected is not None:
             return selected
     registered_fixers = list(fixers or ())
@@ -1207,12 +1238,23 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
         seats = [row for row in seats
                  if row["name"] not in kept_names
                  and row["family"] not in kept_families]
+    # #10206 : un verdict `ok` déjà rendu sur la tête (report compris) couvre
+    # son siège comme la porte le compte. Les sièges déjà manuels ou désignés
+    # pour ce gel gardent la priorité sur le même nom ou la même famille.
+    voted = automatic_seats(verdict_seats, authors=authors, fixers=all_fixers,
+                            families=families, excluded_families=excluded)
+    if voted:
+        covered_names = {row["name"] for row in seats + kept}
+        covered_families = {row["family"] for row in seats + kept}
+        voted = [row for row in voted
+                 if row["name"] not in covered_names
+                 and row["family"] not in covered_families]
     # #3968 : `forbidden` ne porte que les familles **d'auteurs** (et de
     # correcteurs). Les familles déjà couvertes par un siège (manuel ou
     # automatique du même gel) sont une autre preuve : les confondre dans le
     # même mot faisait lire « codex interdit comme auteur » alors que codex
     # était le siège manuel de codex1, sur une tête sans commit codex.
-    seat_rows = [dict(row) for row in seats + kept]
+    seat_rows = [dict(row) for row in seats + kept + voted]
     seat_families = {row["family"] for row in seat_rows}
     out = {"state": NONE, "required": required, "reviewers": [], "missing": 0,
            "manual": seats, "why": "no review required",
@@ -1224,24 +1266,34 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
            "fixers": sorted(fixer_names)}
     if required == 0:
         return out
-    out["families"] = sorted({row["family"] for row in kept})
-    remaining = max(required - len(seats) - len(kept), 0)
+    out["families"] = sorted({row["family"] for row in kept + voted})
+    remaining = max(required - len(seats) - len(kept) - len(voted), 0)
     if remaining == 0:
+        if kept and voted:
+            covered = ("%d seat(s) already designated for this freeze and %d seat(s)"
+                       " already covered by a verdict on this head cover the"
+                       " required reviews" % (len(kept), len(voted)))
+        elif kept:
+            covered = ("reviewer(s) already designated for this freeze cover"
+                       " the required reviews")
+        elif voted:
+            covered = ("verdict(s) already on this head cover the required"
+                       " reviews")
+        else:
+            covered = "manual reviewer(s) already cover the required reviews"
         out.update({"state": DESIGNATED, "missing": 0,
-                    "reviewers": [dict(row) for row in kept],
-                    "why": ("reviewer(s) already designated for this freeze cover"
-                            " the required reviews") if kept
-                           else "manual reviewer(s) already cover the required reviews"})
+                    "reviewers": [dict(row) for row in kept + voted],
+                    "why": covered})
         return out
     unknown = unknown_families(authors)
     if unknown:
         # An author with no known real family: independence is not proven, so
         # we wait instead of discarding the only name (canon §2).
         out.update({"state": WAITING, "missing": remaining,
-                    "reviewers": [dict(row) for row in kept],
+                    "reviewers": [dict(row) for row in kept + voted],
                     "why": "author family unknown: %s" % ", ".join(unknown)})
         return out
-    seat_names = {row["name"] for row in seats} | {row["name"] for row in kept}
+    seat_names = {row["name"] for row in seats + kept + voted}
     eligible = [c for c in candidates or ()
                 if c.eligible(forbidden_names=(names | seat_names | fixer_names
                                                | hypothetical_names),
@@ -1275,9 +1327,10 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
     ordered.sort(key=order)
     chosen = ordered[:remaining]
     reviewers = [dict(row) for row in kept]
+    reviewers.extend(dict(row) for row in voted)
     reviewers.extend({"name": c.name, "family": c.family} for c in chosen)
     out["reviewers"] = reviewers
-    out["families"] = sorted(set(best) | {row["family"] for row in kept})
+    out["families"] = sorted(set(best) | {row["family"] for row in kept + voted})
     if len(chosen) < remaining:
         # #3968 : le refus nomme sa cause en deux ensembles distincts. Les
         # familles d'auteurs interdisent un avis ; les familles des sièges déjà
@@ -1316,6 +1369,9 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
     why = "designated %d reviewer(s)" % len(chosen)
     if kept:
         why += " (kept %d already designated for this freeze)" % len(kept)
+    if voted:
+        why += (" (%d seat(s) already covered by a verdict on this head)"
+                % len(voted))
     if fixer_names or hypothetical_names:
         why += " (corrector(s) excluded: %s)" % excluded_fixers_text()
     if pace:
@@ -1824,7 +1880,7 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
           unknown_authors: Iterable = (), families,
           already: Iterable = (), fixers: Iterable = (), required: Optional[int] = None,
           advances: Optional[Mapping] = None, held: Iterable = (),
-          answered: Iterable = (), doubts: Iterable = (),
+          answered: Iterable = (), verdict_seats: Iterable = (), doubts: Iterable = (),
           deltas=None, global_families=(), production_floor=False,
           excluded_families: Iterable = ()) -> dict:
     """Designates the reviewers of the lot's latest freeze, or says why it waits.
@@ -1889,6 +1945,16 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     still provided and asked (the second family of a two-opinion freeze), so
     an isolated verdict never passes for a complete designation.
 
+    `verdict_seats` (#10206) names the reviewers whose last verdict on the
+    frozen head is `ok`, a verdict carried onto it included (`verdict_carry`
+    copies the milestone). Their family covers one seat exactly like an
+    automatic seat of this freeze: the gate counts the verdict, so the
+    designation counts its seat, even when the reviewer's family has no live
+    candidate at the freeze. A family that authored every delta, an author, a
+    corrector or an excluded family still covers nothing. A `blocked` last
+    verdict is not a seat. They are never mailed again, whether or not
+    `answered` also names them.
+
     `excluded_families` (#9939) are the families the lot excludes from its
     review. They are never designated and a manual seat of one covers no
     opinion; `required` is unchanged, so an exclusion that leaves too few
@@ -1910,6 +1976,7 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     lot = int(item.get("id") or 0)
     if not lot:
         raise DesignationError("lot without id")
+    verdict_seats = tuple(verdict_seats or ())
     rules = policy if isinstance(policy, (tuple, list)) else rules_of(policy)
     rules = tuple(rules)
     authors = tuple(authors or ())
@@ -1986,7 +2053,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     else:
         selection = select(required=required, authors=authors, candidates=candidates,
                            families=families, already=already, fixers=fixers,
-                           advances=advances, automatic=previous, preferred=preferred,
+                           advances=advances, automatic=previous,
+                           verdict_seats=verdict_seats, preferred=preferred,
                            deltas=deltas, global_families=global_families,
                            excluded_families=excluded_families)
     # #4679 B/P2 : un reçu de correctif introuvable **sans rattachement de lot**
@@ -2011,6 +2079,13 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     state = selection["state"]
     answered_names = {str(name or "").strip().lower()
                       for name in answered or () if str(name or "").strip()}
+    # #10206 : un siège couvert par un verdict `ok` de la tête ne reçoit jamais
+    # une nouvelle demande, même si l'appelant n'a pas doublé la liste dans
+    # `answered` (les deux entrées viennent de la même lecture à l'activation).
+    answered_names |= {str(row.get("name") or "").strip().lower()
+                       for row in verdict_seats
+                       if isinstance(row, Mapping)
+                       and str(row.get("name") or "").strip()}
     manual = [dict(row) for row in selection.get("manual") or ()]
     by_name = {str(row.get("name") or "").strip(): row for row in manual}
     held_seats: list = []
