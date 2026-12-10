@@ -296,7 +296,9 @@ class TrainRunnerTest(PgTestCase):
         self.addCleanup(runtime.release, epoch)
         passage = self.passage(owner="competing", candidate=reader,
                                initial=lambda db, **context: True)
-        self.assertEqual(passage.step(self.db, self.now), {"result": "busy"})
+        result = passage.step(self.db, self.now)
+        self.assertEqual(result["result"], "busy", result)
+        self.assertIn("lock train:", result["holder"])  # #10236
         reader.assert_not_called()
         self.assertEqual(self.ops.queue(None), [])
         self.assertFalse(os.path.exists(passage.repository_path()))
@@ -513,7 +515,9 @@ class TrainRunnerTest(PgTestCase):
         self.assertNotEqual(first_runtime.repository.clone.path, radar.clone_dir(self.cfg, self.project.name))
         result = first.step(self.db, self.now)
         self.assertEqual(result["result"], "ci", result)
-        self.assertEqual(second.step(self.db, self.now + 1), {"result": "busy"})
+        busy = second.step(self.db, self.now + 1)
+        self.assertEqual(busy["result"], "busy", busy)
+        self.assertIn("lock train:", busy["holder"])  # #10236
         self.assertFalse(os.path.exists(second_runtime.repository.clone.path))
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
 
