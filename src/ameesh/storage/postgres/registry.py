@@ -923,12 +923,15 @@ class Agents(interface.Agents):
         # #5101 (N1 auditeur) : `review_hold` et `retired_at` peuvent manquer
         # sur un schéma en retard ; une seule latérale `to_jsonb` par ligne
         # évite le 42703 sans répéter l'évaluation (même motif qu'overview).
+        # #10240 : `harness` (déclaré) et `session_harness` (session vivante)
+        # sont deux textes courts, nécessaires à la passe de redésignation
+        # pour reconnaître un siège dont le tenant a changé de famille.
         return self.db.query(
             "SELECT name, aliases,"
             "       (j.__row->>'review_hold')::jsonb AS review_hold,"
             "       extract(epoch from (j.__row->>'retired_at')::timestamptz)::float8"
             "           AS retired_ts,"
-            "       mode, status, status_text, host"
+            "       mode, status, status_text, host, harness, session_harness"
             "  FROM agent_registry"
             "  LEFT JOIN LATERAL ("
             "      SELECT to_jsonb(agent_registry) AS __row OFFSET 0) j ON true"
