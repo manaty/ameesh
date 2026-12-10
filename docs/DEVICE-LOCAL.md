@@ -86,6 +86,14 @@ is mediated or `--once`.
 }
 ```
 
+* `runners[].loaded_modules` lists external providers this runner process has
+  successfully loaded and validated, by name and distribution version. After a
+  package update, compare the value for each PID with the installed version
+  from `ameesh module list`. A missing field means the runner predates this
+  report. An empty list means its loader has observed no provider yet. A
+  `null` version means the loader could not establish which distribution
+  supplied the code, for example when it was already imported. Reading this
+  status does not load a provider or select it for a project.
 * `meshes[]` groups the personas by canon (the organisation); a per-agent
   runner reports its own agents, so the client merges the meshes of every
   socket. `organisation` is the canon's id.
