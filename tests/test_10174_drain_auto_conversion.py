@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#10174: un drain manuel --for reprend une vidange automatique sans réveiller.
+
+AG1, 10/12 02:22:19Z : `ameesh host drain ameesh-agents-1 --for 3h` sur un
+hôte burst déjà idle-drained en automatique. Le stockage rendait la ligne
+inchangée (idempotence) : `automatic` restait vrai, sans échéance, et le CLI
+appelait ensuite `enter_draining`, qui voyait `hook_state=idle-drained` et
+émettait `busy` — l'adaptateur a rallumé la VM.
+
+Le comportement attendu :
+* la vidange manuelle convertit le contrôle : `automatic=false`, `return_at`
+  posée à maintenant + durée, acteur de la commande (pas le runner qui avait
+  posé le retrait automatique), même génération et même état acquitté ;
+* aucun hook `busy`, donc aucune demande de réveil : l'hôte déjà libéré reste
+  libéré ;
+* à l'échéance, le chemin `--for` habituel reprend (retour, `busy`, lectures).
+* inchangés : un drain sur un hôte disponible/busy, et un drain sur une
+  vidange manuelle déjà posée (idempotent).
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import io
+import os
+import sys
+import tempfile
+import textwrap
+import time
+
+from unittest import mock
+
+from ameesh import db as db_mod, host_lifecycle, host_release, registry, storage
+from .support import PgTestCase, scaled
+
+
+HOST = "vm"
+
+
+class DrainConversionTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE host_lifecycle, host_release_locks, "
+                        "host_resources, host_holds, vm_adapter_requests CASCADE")
+        self.api = storage.of(self.db)
+        self.tmpdir = tempfile.mkdtemp(dir=self.tmp)
+        self.log = os.path.join(self.tmpdir, "hook.log")
+        self.script = os.path.join(self.tmpdir, "hook.py")
+        with open(self.script, "w", encoding="utf-8") as fh:
+            fh.write(textwrap.dedent("""\
+                import os, sys
+                state, host = sys.argv[1], sys.argv[2]
+                with open(os.environ["HOOK_LOG"], "a", encoding="utf-8") as fh:
+                    fh.write("%s %s\\n" % (state, host))
+                """))
+        self._old = os.environ.get("HOOK_LOG")
+        os.environ["HOOK_LOG"] = self.log
+        self.addCleanup(self._restore_env)
+        self._runs = mock.patch.object(
+            host_release, "runs_evidence", return_value=(True, 0, "host measure"))
+        self._runs.start()
+        self.addCleanup(self._runs.stop)
+        self.cfg = dataclasses.replace(
+            self.cfg, host=HOST, resource_interval=60, idle_after_s=60,
+            host_release_settle=0, host_release_drain_bound=3600,
+            host_release_retry=1, host_release_interval=0,
+            lifecycle_hook_timeout=scaled(5),
+            lifecycle_hooks={HOST: "%s %s" % (sys.executable, self.script)})
+
+    def _restore_env(self):
+        if self._old is None:
+            os.environ.pop("HOOK_LOG", None)
+        else:
+            os.environ["HOOK_LOG"] = self._old
+
+    # -- fixtures ---------------------------------------------------------
+    def add_agent(self, name="worker"):
+        registry.upsert(self.db, name, harness="deepseek", host=HOST,
+                        cwd="/work/" + name, mode="execute")
+        self.db.execute(
+            "UPDATE agent_registry SET status='idle', status_since=now()-interval '1 hour', "
+            "admitted_hosts=string_to_array(%s, ',') WHERE name=%s",
+            (HOST, name))
+
+    def reading(self, *, ts=None, turns=0):
+        row = self.api.hosts.record({
+            "host": HOST, "turns_in_progress": turns, "cpu_count": 8,
+            "mem_total_bytes": 16 * 1024 ** 3, "mem_available_bytes": 12 * 1024 ** 3,
+            "app_cpu": 0.1, "load1": 0.1,
+            "cgroup": {"container": False, "limits_readable": True}})
+        if ts is not None:
+            self.db.execute("UPDATE host_resources SET sampled_at=to_timestamp(%s) "
+                            "WHERE id=%s", (float(ts), row["id"]))
+            row["sampled_ts"] = float(ts)
+        return row
+
+    def quiet_history(self, *, now=None, idle=120):
+        now = time.time() if now is None else float(now)
+        for offset in (idle, idle / 2.0, 0):
+            self.reading(ts=now - offset)
+
+    def states(self):
+        try:
+            with open(self.log, encoding="utf-8") as fh:
+                return [line.split()[0] for line in fh if line.strip()]
+        except FileNotFoundError:
+            return []
+
+    def clear_calls(self):
+        open(self.log, "w", encoding="utf-8").close()
+
+    def once(self, *, local_host=None, now=None):
+        return host_release.once(self.cfg, self.db, local_host=local_host,
+                                 actor="runner-test", now=now)
+
+    def control(self):
+        return self.api.host_lifecycle.get(HOST)
+
+    def event_mark(self):
+        return self.db.query(
+            "SELECT coalesce(max(id), 0) AS id FROM ameesh_events")[0]["id"]
+
+    def converted_events(self, mark):
+        return self.db.query(
+            "SELECT data FROM ameesh_events WHERE id > %s "
+            "AND type='host.drain_converted' ORDER BY id", (mark,))
+
+    def auto_drain_to_released(self):
+        """The exact AG1 state: automatic, acknowledged, idle-drained."""
+        self.add_agent()
+        self.quiet_history()
+        self.once(local_host=HOST, now=time.time())
+        self.assertEqual(self.control()["mode"], "draining")
+        self.assertTrue(self.control()["automatic"])
+        self.reading()
+        self.once(now=time.time())
+        control = self.control()
+        self.assertEqual((control["release_state"], control["hook_state"]),
+                         ("idle-drained", "idle-drained"))
+        self.assertFalse(control["claims_open"])
+        self.clear_calls()
+        return control
+
+    def run_cli(self, argv):
+        real_connect = db_mod.connect
+
+        def connect(_cfg):
+            return real_connect(self.cfg)
+
+        with mock.patch.object(host_lifecycle.config, "load", return_value=self.cfg), \
+                mock.patch.object(host_lifecycle.db_mod, "connect",
+                                  side_effect=connect):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = host_lifecycle.main(argv)
+        return code, out.getvalue()
+
+    # -- the regression ---------------------------------------------------
+    def test_manual_for_converts_a_released_automatic_drain_without_busy(self):
+        old = self.auto_drain_to_released()
+        before = time.time()
+        mark = self.event_mark()
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        control = self.control()
+        self.assertEqual(control["mode"], "draining")
+        self.assertFalse(control["automatic"])
+        self.assertEqual(control["actor"], "human:bureau")
+        # Same withdrawal: same generation, same acknowledged release state.
+        self.assertEqual(control["generation"], old["generation"])
+        self.assertEqual((control["release_state"], control["hook_state"]),
+                         ("idle-drained", "idle-drained"))
+        self.assertFalse(control["claims_open"])
+        self.assertGreater(control["return_ts"], before + 3 * 3600 - 60)
+        self.assertLessEqual(control["return_ts"], before + 3 * 3600 + 60)
+        # A released host moves its release epoch: a `busy` a scanner may have
+        # decided on the automatic row is fenced.
+        self.assertEqual(control["release_epoch"], old["release_epoch"] + 1)
+        # No hook at all: in particular no `busy`, so no wake request.
+        self.assertEqual(self.states(), [])
+        self.assertEqual(
+            [item for item in self.api.host_lifecycle.transition_journal(HOST)
+             if item["state"] == "busy"], [])
+        self.assertEqual(
+            self.db.query("SELECT state FROM vm_adapter_requests "
+                          "WHERE host=%s AND status='pending'", (HOST,)), [])
+        # The decision is journaled with the command's actor.
+        event = self.converted_events(mark)[0]["data"]
+        self.assertEqual(event["actor"], "human:bureau")
+        self.assertEqual(event["previous_actor"], old["actor"])
+        self.assertEqual(event["generation"], old["generation"])
+        self.assertEqual(event["duration_s"], 3 * 3600)
+
+    def test_the_announced_return_still_takes_the_usual_return_path(self):
+        self.auto_drain_to_released()
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.states(), [])
+        # The window falls due: the existing L232e planned return applies.
+        self.db.execute("UPDATE host_lifecycle SET return_at=now()-interval '1 second' "
+                        "WHERE host=%s", (HOST,))
+        self.api.host_lifecycle.expire_returns(open_claims=False)
+        control = self.control()
+        self.assertEqual(control["mode"], "returning")
+        self.assertFalse(control["claims_open"])
+        self.once(now=time.time() + 1)
+        self.assertEqual(self.states(), ["busy"])
+        self.assertFalse(self.control()["claims_open"])
+        self.reading()
+        self.once(now=time.time() + 10)
+        self.assertTrue(self.control()["claims_open"])
+
+    def test_manual_drain_on_an_open_host_keeps_the_usual_order(self):
+        self.add_agent()
+        self.quiet_history()
+        before = time.time()
+        mark = self.event_mark()
+        result = host_lifecycle.drain(
+            self.cfg, self.db, HOST, duration=3 * 3600, actor="human:op")
+        self.assertEqual(result["mode"], "draining")
+        self.assertFalse(result["automatic"])
+        self.assertEqual(result["actor"], "human:op")
+        self.assertGreater(result["return_ts"], before + 3 * 3600 - 60)
+        host_lifecycle.enter_draining(self.cfg, self.db, HOST, actor="human:op")
+        self.assertEqual(self.states(), ["draining"])
+        self.assertEqual(self.converted_events(mark), [])
+
+    def test_manual_drain_on_a_manual_withdrawal_stays_idempotent(self):
+        self.add_agent()
+        self.quiet_history()
+        mark = self.event_mark()
+        first = host_lifecycle.drain(
+            self.cfg, self.db, HOST, duration=3600, actor="human:first")
+        second = host_lifecycle.drain(
+            self.cfg, self.db, HOST, duration=7200, actor="human:second")
+        self.assertEqual(second["generation"], first["generation"])
+        self.assertEqual(second["actor"], "human:first")
+        self.assertEqual(second["return_ts"], first["return_ts"])
+        self.assertFalse(second["automatic"])
+        self.assertEqual(self.converted_events(mark), [])
+
+    def test_conversion_also_applies_while_the_automatic_drain_is_still_up(self):
+        self.add_agent()
+        self.quiet_history()
+        self.once(local_host=HOST, now=time.time())
+        old = self.control()
+        self.assertEqual(old["hook_state"], "draining")
+        self.assertFalse(old["claims_open"])
+        self.clear_calls()
+        before = time.time()
+        result = host_lifecycle.drain(
+            self.cfg, self.db, HOST, duration=3 * 3600, actor="human:op")
+        self.assertFalse(result["automatic"])
+        self.assertEqual(result["actor"], "human:op")
+        self.assertGreater(result["return_ts"], before + 3 * 3600 - 60)
+        # Still up: the epoch is not moved, so an in-flight `idle-drained`
+        # can still acknowledge and stop the host.
+        self.assertEqual(result["release_epoch"], old["release_epoch"])
+        host_lifecycle.enter_draining(self.cfg, self.db, HOST, actor="human:op")
+        # `draining` was acknowledged for this generation: no replay, no busy.
+        self.assertEqual(self.states(), [])
+
+    def test_a_forced_short_conversion_keeps_the_forced_trace(self):
+        self.auto_drain_to_released()
+        mark = self.event_mark()
+        result = host_lifecycle.drain(
+            self.cfg, self.db, HOST, duration=1800, actor="human:op",
+            force_short_reason="incident")
+        self.assertFalse(result["automatic"])
+        event = self.db.query(
+            "SELECT data FROM ameesh_events WHERE id > %s "
+            "AND type='host.drain_short_forced' ORDER BY id", (mark,))[0]["data"]
+        self.assertEqual((event["actor"], event["reason"]), ("human:op", "incident"))
+        self.assertEqual(event["duration_s"], 1800)

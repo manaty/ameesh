@@ -1926,9 +1926,19 @@ def enter_draining(cfg, db, host, *, actor, runner=None, clock=time.time):
         return row
     if not hook:
         return row
-    if row.get("hook_state") == "idle-drained" or (
-            row.get("hook_state") == "draining" and row.get("mode") == "draining"
-            and not _draining_acknowledged(api, row)):
+    # #10174: a manual drain that converted an automatic withdrawal already
+    # in progress (same generation) must not replay `busy` on a host the
+    # automatic drain had released: that call would wake the machine. The
+    # `draining` of this generation is already journaled, so the withdrawal
+    # needs no resync; only a fresh withdrawal (a new generation, whose
+    # `draining` is not acknowledged) keeps the `busy`-first order of #7913.
+    acknowledged = (row.get("mode") == "draining"
+                    and _draining_acknowledged(api, row))
+    converted = acknowledged and row.get("hook_state") == "idle-drained"
+    busy_first = (row.get("hook_state") == "idle-drained" or (
+        row.get("hook_state") == "draining" and row.get("mode") == "draining"
+        and not acknowledged))
+    if busy_first and not converted:
         # #7913: a `draining` of an earlier generation is resynced too.
         _run_transition(cfg, api, canons, row, "busy", actor=actor,
                         runner=runner, clock=clock)

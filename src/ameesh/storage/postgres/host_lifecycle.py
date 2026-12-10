@@ -89,6 +89,68 @@ def _release_elected(tx, host):
         "RETURNING name", (host,))
 
 
+def _convert_automatic_drain(tx, old, *, actor, duration,
+                             force_short_reason=None):
+    """#10174 : une vidange manuelle reprend une vidange automatique en cours.
+
+    Le retrait automatique d'un hôte burst appartient à ameesh : il revient
+    dès qu'un courrier ordinaire demande l'hôte (#8029), et son échéance est
+    nulle. L'opérateur qui pose `drain --for` pendant ce retrait en prend la
+    responsabilité : `automatic` tombe, `return_at` devient SON échéance et
+    `actor` dit qui l'a décidé. La génération, les obligations de retour et
+    l'état acquitté (`hook_state`/`release_state`) ne bougent pas : l'hôte
+    déjà libéré reste libéré, aucun appel d'adaptateur n'est décidé ici.
+
+    Sur un hôte déjà libéré, `release_epoch` avance pour invalider un `busy`
+    qu'un scanner aurait décidé sur la ligne automatique (la file de
+    l'adaptateur rend alors sa requête obsolète) : c'est la nouvelle décision
+    qui fait foi. Un hôte encore allumé garde son époque, pour qu'un
+    `idle-drained` déjà en vol puisse s'acquitter normalement et l'éteindre.
+    L'événement `host.drain_converted` garde l'ancien acteur et l'ancienne
+    échéance.
+    """
+    rows = tx.query(
+        "UPDATE host_lifecycle SET actor=%s,automatic=false,"
+        "return_at=CASE WHEN %s::int IS NULL THEN NULL "
+        "ELSE clock_timestamp()+make_interval(secs=>%s) END,"
+        "release_epoch=CASE WHEN release_state='idle-drained' "
+        "THEN release_epoch+1 ELSE release_epoch END,"
+        "updated_at=clock_timestamp() "
+        "WHERE host=%s AND mode='draining' AND automatic "
+        "RETURNING " + _ROW,
+        (actor, duration, duration, old["host"]))
+    if not rows:
+        # Another writer converted it first: the manual drain is idempotent.
+        return old
+    row = rows[0]
+    tx.execute(
+        "INSERT INTO ameesh_events(type,object,project,data) "
+        "VALUES ('host.drain_converted',%s,NULL,%s::jsonb)",
+        ("host:" + old["host"], json.dumps({
+            "actor": actor,
+            "previous_actor": old.get("actor"),
+            "generation": row["generation"],
+            "duration_s": duration,
+            "previous_return_ts": old.get("return_ts"),
+            "return_ts": row.get("return_ts"),
+            "hook_state": row.get("hook_state"),
+            "release_state": row.get("release_state"),
+        }, sort_keys=True)))
+    if force_short_reason is not None:
+        # The operator overrode the short-drain bound on the converted window:
+        # keep the same trace as a fresh forced drain.
+        tx.execute(
+            "INSERT INTO ameesh_events(type,object,project,data) "
+            "VALUES ('host.drain_short_forced',%s,NULL,%s::jsonb)",
+            ("host:" + old["host"], json.dumps({
+                "actor": actor,
+                "reason": force_short_reason,
+                "generation": row["generation"],
+                "duration_s": duration,
+            }, sort_keys=True)))
+    return row
+
+
 _LIVE_LEASE = ("host=%s AND released_at IS NULL "
                "AND expires_at > clock_timestamp()")
 
@@ -615,6 +677,17 @@ class HostLifecycle(interface.HostLifecycle):
             # aussi. Un hôte perdu garde la règle du TTL.
             if old["mode"] == "draining":
                 _release_elected(tx, host)
+                # #10174: an operator drain (with or without `--for`) takes
+                # over a withdrawal ameesh started by itself. The automatic
+                # drain has no deadline and wakes on ordinary mail; the
+                # operator's window is dated and its actor is the command's.
+                # The host keeps its generation and acknowledged release
+                # state: in particular an idle-drained host stays released
+                # and is not woken by a `busy` resync.
+                if old.get("automatic") and not automatic:
+                    old = _convert_automatic_drain(
+                        tx, old, actor=actor, duration=duration,
+                        force_short_reason=force_short_reason)
             return old
         rows = tx.query(
             "INSERT INTO host_lifecycle(host,mode,actor,return_at,release_state,"

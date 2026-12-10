@@ -342,6 +342,15 @@ without it the command refuses instead of guessing. Missing helper, secret
 requirements and host-scoped logins remain named refusals. These paths
 currently use simulated adapters.
 
+A manual drain issued while ameesh is draining the host by itself (an idle
+burst host, #8029) converts that withdrawal in place: same generation and
+acknowledged release state, `automatic` clears, `return_at` becomes the
+operator's deadline and the actor is the command's, not the runner that had
+started the automatic drain (`host.drain_converted`). An already released
+(`idle-drained`) host stays released: no `busy` hook is replayed, so the
+command wakes nothing, and the ordinary `--for` return applies at the
+deadline. Repeating a manual drain is idempotent and changes nothing (#10174).
+
 The runner detects a known host as `lost` after its latest resource sample
 is older than the larger of 180 seconds and three resource intervals, and
 none of its executing agents has a live lease. It rechecks both facts after
