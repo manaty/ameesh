@@ -925,9 +925,12 @@ class TrainRunnerTest(PgTestCase):
         restarted = self.automatic_passage()
         with mock.patch.object(train_git.Repository, "promote", side_effect=AssertionError("no replay")):
             result = restarted.step(self.db, self.now + 2)
-        self.assertEqual(result["result"], "refused", result)
+        # #10222 : la cible relue à la base sous le bail termine le plan sans
+        # promotion (CI fraîche à la passe suivante), jamais par un rejeu.
+        self.assertEqual(result["result"], "invalidated", result)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
         self.assertEqual(self.ops.train_read(self.key)["plan"]["id"], plan["id"])
+        self.assertEqual(self.ops.train_read(self.key)["phase"], "invalidated")
 
     def test_automatic_lost_push_response_reconciles_without_second_push(self):
         passage = self.automatic_passage()
