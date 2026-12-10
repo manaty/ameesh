@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Public portfolio protocol, input validation and caller-scoped reads."""
 import argparse
+import contextlib
+import io
 import json
 import unittest
 import uuid
+from unittest import mock
 
 from ameesh import db as db_mod, roadmap_portfolio as portfolio
 from .support import PgTestCase
@@ -41,6 +44,46 @@ class DecisionContract(unittest.TestCase):
                                         target="2027-Q1"), status)
         self.assertEqual((noted["first_milestone"], noted["target"]),
                          ("Kickoff", "2027-Q1"))
+
+
+class MoveCommandLine(unittest.TestCase):
+    """#10190 : --to-end and a delegated move's approval on stdin."""
+
+    def run_main(self, argv, stdin=""):
+        calls = []
+        def run(db, cfg, args, doc=None):
+            calls.append((args, doc))
+            return {}
+        with mock.patch.object(portfolio, "run", run), \
+                mock.patch.object(portfolio.config, "load"), \
+                mock.patch.object(portfolio.database, "connect"), \
+                mock.patch.object(portfolio.database, "require_schema"), \
+                mock.patch("sys.stdin", io.StringIO(stdin)), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = portfolio.main(argv)
+        return code, calls
+
+    def test_to_end_and_before_are_exclusive(self):
+        base = ["move-before", "web", "acme/a", "--if-version", "0", "--decision-id", "d"]
+        code, calls = self.run_main(base + ["--to-end"])
+        self.assertEqual((code, calls[0][0].before, calls[0][1]), (0, None, None))
+        self.assertEqual(self.run_main(base + ["acme/b"])[1][0][0].before, "acme/b")
+        for argv in (base, base + ["acme/b", "--to-end"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                self.run_main(argv)
+
+    def test_approval_is_read_from_stdin(self):
+        approval = {"human": "human:editor", "at": "2026-12-10T04:10:00Z", "ref": "ima:7"}
+        base = ["move-before", "web", "acme/a", "--to-end", "--if-version", "0", "--decision-id", "d"]
+        code, calls = self.run_main(base + ["--approval", "-"], json.dumps(approval))
+        self.assertEqual((code, calls[0][1]), (0, approval))
+        for text in (json.dumps(dict(approval, extra=1)), json.dumps([approval]),
+                     json.dumps(approval).replace('"ref"', '"ref": "x", "ref"')):
+            with self.subTest(text=text):
+                self.assertEqual(self.run_main(base + ["--approval", "-"], text), (1, []))
+        with self.assertRaises(SystemExit):
+            self.run_main(base + ["--approval", "file.json"])
 
 
 class PortfolioAccess(PgTestCase):

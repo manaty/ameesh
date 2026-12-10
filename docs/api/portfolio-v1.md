@@ -10,9 +10,9 @@ The machine-readable schemas describe the decision envelope and the responses av
 | `ameesh portfolio get ID` | `definition`, `definition_history`, `lifecycle`, `work`, `link_history`. A retired card remains available by ID. An unavailable ID yields an error. |
 | `ameesh portfolio affected LOT` | `lot` is the execution lot number. Each entry of `projects` gives the active project's `project_id`, its `relations` and the matching `paths`. |
 | `ameesh portfolio apply ID FILE [--actor human:ID]` | `project` and `event` identify the project and its durable receipt. Supply `-` to read the decision from stdin. |
-| `ameesh portfolio create NAME [--id ID] [--editor PRINCIPAL] [--reader PRINCIPAL] [--actor human:ID]` | Creates the named portfolio. Repeat each option as needed. The ID sequence sets the initial order. Its creator also has edit rights. Returns `portfolio`. |
-| `ameesh portfolio order NAME [--actor human:ID]` | A reader or editor receives `portfolio.name`, `version`, `projects` (ordered readable IDs), `can_edit` and ordered `history`. |
-| `ameesh portfolio move-before NAME PROJECT BEFORE --if-version N --decision-id KEY [--actor human:ID]` | An editor moves one member immediately before another. The receipt in `event` gives the actor, decision ID, projects, timestamp and resulting version. |
+| `ameesh portfolio create NAME [--id ID] [--editor PRINCIPAL] [--reader PRINCIPAL] [--delegate AGENT] [--actor human:ID]` | Creates the named portfolio. Repeat each option as needed. The ID sequence sets the initial order. Its creator also has edit rights. A delegate is an agent that may move with an editor's approval (see below). Returns `portfolio`. |
+| `ameesh portfolio order NAME [--actor human:ID]` | A reader, editor or delegate receives `portfolio.name`, `version`, `projects` (ordered readable IDs), `can_edit`, `can_delegate` and ordered `history`. |
+| `ameesh portfolio move-before NAME PROJECT (BEFORE \| --to-end) --if-version N --decision-id KEY [--approval -] [--actor human:ID]` | An editor moves one member immediately before another, or to the end with `--to-end`. A bound delegate adds `--approval -` and reads the approval from stdin. The receipt in `event` gives the actor, decision ID, projects (`before` is `null` for `--to-end`), timestamp and resulting version. |
 
 Summary fields are `id`, `title`, `outcome`, `responsible`, `revision`, `first_milestone`, `target`, `state`, `initial_delivery_target`, `delivery_forecast`, `next_milestone` and `last_verified`. `first_milestone` and `target` are the Project card's optional planning notes; an absent note is `null`. Delivery dates refer to the explicitly designated delivery milestone. The next milestone is a milestone object. An absent fact is `null`. A deliberately unknown date has precision `unknown`. Undated projects remain selectable.
 
@@ -99,7 +99,7 @@ The standard staging role replay enables row-level security on the two new table
 python -m ameesh.droits_roles --sql-dir deploy/sql --only role-roadmap-portfolio.sql
 ```
 
-For a separately provisioned application service, the RLS policies recognize membership in the SQL group `ameesh_roadmap_portfolio`. Provision this group and its privileges through the normal deployment process if needed. The migration creates the policies without granting access to existing roles. The service needs schema USAGE, SELECT and INSERT on `roadmap_portfolios` and `roadmap_portfolio_moves`, UPDATE on the `project_ids` and `version` columns of `roadmap_portfolios`, and its existing project and identity reads: SELECT on `agent_registry`, and INSERT on `agent_name_resolutions` with USAGE on its sequence, so that `ameesh_resolve_agent_name` can resolve and audit a renamed agent's old spelling in `readers` and `editors`. The local table owner can also run these operations.
+For a separately provisioned application service, the RLS policies recognize membership in the SQL group `ameesh_roadmap_portfolio`. Provision this group and its privileges through the normal deployment process if needed. The migration creates the policies without granting access to existing roles. The service needs schema USAGE, SELECT and INSERT on `roadmap_portfolios` and `roadmap_portfolio_moves`, UPDATE on the `project_ids` and `version` columns of `roadmap_portfolios` (not on `delegates` or the other access lists), SELECT on `session_bindings` for delegated moves, and its existing project and identity reads: SELECT on `agent_registry`, and INSERT on `agent_name_resolutions` with USAGE on its sequence, so that `ameesh_resolve_agent_name` can resolve and audit a renamed agent's old spelling in `readers`, `editors` and `delegates`. The local table owner can also run these operations.
 
 Before an edit, keep the version returned by `order`. Use a stable decision ID per intended move. A successful replay returns the original receipt. If another editor changed the order, a request based on the older version exits with status 3 and writes an `ameesh-portfolio/1` object with `error: "conflict"` on stderr. Refresh the order and ask the editor to confirm their intent before issuing a new decision.
 
@@ -109,9 +109,24 @@ ameesh portfolio create field-programme --id acme/expo --id acme/north \
 ameesh portfolio order field-programme --actor human:coordinator
 ameesh portfolio move-before field-programme acme/north acme/expo \
   --if-version 0 --decision-id move-01 --actor human:coordinator
+ameesh portfolio move-before field-programme acme/north --to-end \
+  --if-version 1 --decision-id move-02 --actor human:coordinator
 # From the analyst's authorized terminal
 ameesh portfolio order field-programme --actor human:analyst
 ```
+
+### Delegated move
+
+A web page can let a human editor reorder a portfolio through a bound agent (#10190). Name the agent with `create --delegate AGENT`; the list sits beside `readers` and `editors`. Adding a delegate to an existing portfolio is a separate access-list change. A delegate reads the order and, from a session with an active L41 binding, moves a member with `--approval -`. Stdin holds exactly `{"human": "human:ID", "at": "<ISO 8601 instant with timezone>", "ref": "<external approval reference, at most 500 characters>"}`. `human` must be an editor of the portfolio when the move is recorded, compared as for the access list (renamed agent spellings included). The agent is still the `actor` of the receipt, which adds `delegated: true` and the `approval`. `order` returns both fields in `history` for delegated moves. Receipts of editor moves, including earlier ones, keep exactly their previous fields. A replay with the same decision ID returns the original receipt only when the move and the approval are identical, as for delegated dates. A different `human`, `at` or `ref` is a conflict. An agent outside `delegates`, a session without a binding, a non-editor approval, or a human actor with `--approval` is refused. The approval proves a human decision recorded by the client; ameesh checks its shape and the approving editor, not the external confirmation.
+
+```sh
+ameesh portfolio move-before field-programme acme/expo --to-end \
+  --if-version 2 --decision-id web-0042 --approval - <<'JSON'
+{"human":"human:deputy","at":"2026-12-10T09:30:00Z","ref":"web:approval:0042"}
+JSON
+```
+
+Storage enforces the same rule. A `delegated` row needs a well-formed approval and the L41 `binding_id`, and an editor row cannot carry either (CHECK `roadmap_portfolio_moves_delegation`). An insert guard rechecks that the actor is a registered agent listed in `delegates`, that the approving human is in `editors`, and that the binding is that agent's active binding. Migration 0654 is additive. Existing portfolios get empty `delegates`, and existing receipts read `delegated = false`.
 
 ### Gantt snapshot
 

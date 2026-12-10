@@ -606,9 +606,10 @@ HORS_CONTRAT = {
     # #9655 (0627) : la sélection, les droits de lecture et d'édition et le
     # journal de l'ordre partagé sont propres aux membres de chaque portefeuille.
     "roadmap_portfolios": {"name", "project_ids", "readers", "editors", "version",
-                           "created_by", "created_at"},
+                           "created_by", "created_at", "delegates"},
     "roadmap_portfolio_moves": {"name", "version", "decision_id", "actor", "project",
-                                "before_project", "recorded_at"},
+                                "before_project", "recorded_at", "delegated", "approval",
+                                "binding_id"},
     # #9569 : dernier relevé sain de la file et gel de la création. État
     # interne de la porte de création, lu par les passes de découpage, la
     # veille GitHub et `ameesh work creation-gate` ; fermé aux deux rôles
