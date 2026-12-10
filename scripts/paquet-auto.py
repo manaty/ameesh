@@ -436,6 +436,17 @@ PUBLISH_REFUSED = 3
 CONTAINS_DISCARDED_REASON = "contient un lot écarté, coupure suivante"
 #: un rouge local n'est retiré du paquet qu'une fois ; au-delà, un agent lit.
 MAX_RECOMPOSITIONS = 1
+#: #10210 : la garde confidentialité clients (#9934), celle que le job `plan`
+#: de la CI joue sur la tête du paquet. Le composeur la joue avant la poussée
+#: sur l'arbre composé ; un rouge est attribué à l'unité dont le diff touche le
+#: fichier cité (ou dont le message de commit est cité), puis retiré.
+CLIENT_GUARD_SCRIPT = "scripts/garde-confidentialite-clients.py"
+#: le fichier d'empreintes que la garde lit (relatif à la racine scannée)
+CLIENT_GUARD_PRINTS = "tests/client_fingerprints.txt"
+#: borne d'une lecture de la garde (arbre entier ou delta d'une unité)
+CLIENT_GUARD_TIMEOUT = 300
+#: l'en-tête de la sortie d'un rouge de la garde (les findings suivent)
+CLIENT_GUARD_RED = "nom de client cité dans le dépôt public"
 #: #4304/#7740 : la ligne du manifeste poussé avant les séries directes
 #: (relue par `prevalidation_calls.composer_tested`, #4136 : ne pas la
 #: reformuler seule). #7740 : les tests ne tournent plus après la poussée en
@@ -5174,6 +5185,243 @@ def run_freeze_checks(worktree: Path, *, timeout: int) -> tuple[int, str, float]
     return proc.returncode, _output(proc), time.monotonic() - start
 
 
+def _client_guard_run(tree: Path, base: str, *, timeout: int) -> tuple[int, str]:
+    """#10210 : joue la garde #9934 sur `tree`, bornée à `base`.
+
+    Même lecture que la CI sur une PR : les fichiers changés depuis `base` et
+    les messages `base..HEAD`. Un script ou un fichier d'empreintes absent rend
+    le code 2 de la garde (jamais un vert muet), comme une lecture impossible.
+    """
+    script = tree / CLIENT_GUARD_SCRIPT
+    if not script.is_file():
+        return 2, "garde absente de l'arbre : %s" % CLIENT_GUARD_SCRIPT
+    if not (tree / CLIENT_GUARD_PRINTS).is_file():
+        return 2, "empreintes absentes de l'arbre : %s" % CLIENT_GUARD_PRINTS
+    proc = run_command([project_python(tree), str(script), "--root", ".",
+                        "--changed-since", base, "--commits", "%s..HEAD" % base],
+                       cwd=tree, timeout=timeout, env=python_env(tree))
+    return proc.returncode, _output(proc)
+
+
+def client_guard_findings(output: str) -> list[str]:
+    """Les findings (`chemin:ligne`, `commit sha:ligne`) d'une sortie rouge."""
+    lines = str(output or "").splitlines()
+    for index, line in enumerate(lines):
+        if CLIENT_GUARD_RED in line:
+            return [text.strip() for text in lines[index + 1:] if text.strip()]
+    return []
+
+
+def _client_guard_target(finding: str) -> tuple[str, str]:
+    """`("path", chemin)` ou `("commit", sha)` d'un finding, sinon `("", "")`."""
+    text = str(finding or "").strip()
+    if text.startswith("commit "):
+        sha = text[len("commit "):].split(":", 1)[0].strip()
+        return ("commit", sha) if SHA_RE.fullmatch(sha) else ("", "")
+    if text.endswith("(chemin)"):
+        return "path", text[:-len("(chemin)")].strip()
+    path, _, line = text.rpartition(":")
+    if path and line.isdigit():
+        return "path", path
+    return "", ""
+
+
+def _unit_commit_files(worktree: Path, commit: str) -> list[str] | None:
+    """Les fichiers d'une unité (`diff commit^1 commit`), None si illisible."""
+    if not commit:
+        return None
+    proc = git(worktree, "diff", "--name-only", "-z", "--no-renames",
+               commit + "^1", commit, check=False)
+    if proc.returncode != 0:
+        return None
+    return [name for name in _decode(proc.stdout).split("\0") if name]
+
+
+def _unit_groups(composition: Composition) -> list[tuple[str, list[int]]]:
+    """Les unités de l'empilement : un commit cumulé et ses lots.
+
+    Une unité de résolution porte plusieurs lots sur le même commit.
+    """
+    groups: list[tuple[str, list[int]]] = []
+    for unit in composition.units:
+        if groups and groups[-1][0] == unit.commit:
+            groups[-1][1].append(unit.lot)
+        else:
+            groups.append((unit.commit, [unit.lot]))
+    return groups
+
+
+def _locate_client_guard(worktree: Path, composition: Composition,
+                         ambiguous: list[tuple[str, list[list[int]]]], *,
+                         timeout: int, log=print, guard=None
+                         ) -> tuple[dict[int, list[str]], str]:
+    """Tranche les findings touchés par plusieurs unités, dans l'ordre du stack.
+
+    La garde est rejouée sur le **delta** de chaque unité candidate
+    (`commit^1..commit`), dans l'ordre de l'empilement : la première dont le
+    delta est rouge est celle qui a introduit la citation. Un rejeu illisible
+    ou une garde qui ne rougit sur aucun delta ne conclut pas.
+    """
+    groups = _unit_groups(composition)
+    parent = temporary_parent()
+    path = Path(tempfile.mkdtemp(prefix="paquet-auto-garde-unite-", dir=str(parent)))
+    path.rmdir()
+    added = git(worktree, "worktree", "add", "--detach", str(path),
+                composition.head, check=False)
+    if added.returncode != 0:
+        shutil.rmtree(path, ignore_errors=True)
+        return {}, ("worktree du delta des unités impossible : %s"
+                    % _tail(_decode(added.stderr), 3))
+    try:
+        located: dict[int, list[str]] = {}
+        for finding, owners in ambiguous:
+            candidates = {lot for lots in owners for lot in lots}
+            found: list[int] | None = None
+            for commit, lots in groups:
+                if not candidates.intersection(lots):
+                    continue
+                if guard is not None:
+                    guard()
+                moved = git(path, "reset", "--hard", commit, check=False)
+                if moved.returncode != 0:
+                    return {}, ("delta de %s illisible : %s"
+                                % (", ".join("#%d" % lot for lot in lots),
+                                   _tail(_decode(moved.stderr), 3)))
+                git(path, "clean", "-fdq", check=False)
+                rc, output = _client_guard_run(path, commit + "^1",
+                                               timeout=timeout)
+                if rc == 2:
+                    return {}, ("garde illisible sur le delta de %s : %s"
+                                % (", ".join("#%d" % lot for lot in lots),
+                                   _tail(output, 5)))
+                if rc == 1:
+                    found = lots
+                    break
+            if found is None:
+                return {}, ("garde rouge non reproduite sur le delta des unités "
+                            "candidates : %s" % finding)
+            for lot in found:
+                located.setdefault(lot, []).append(finding)
+            log("garde #9934 : %s situé sur %s"
+                % (finding, ", ".join("#%d" % lot for lot in found)))
+        return located, ""
+    finally:
+        remove_worktree(worktree, path)
+
+
+def client_guard_faults(worktree: Path, composition: Composition, base_sha: str,
+                        *, timeout: int = CLIENT_GUARD_TIMEOUT,
+                        log=print, guard=None) -> tuple[dict[int, list[str]], str]:
+    """#10210 : la garde #9934 rouge sur l'arbre composé, située par unité.
+
+    La tête est lue d'abord, exactement comme la CI lira la PR (« fichiers
+    changés depuis la base » et messages `base..HEAD`) : verte, rien à faire.
+    Un rouge est attribué au **diff** de chaque unité (`commit^1..commit`) :
+    le fichier cité est dans le diff d'une seule unité, ou le message de commit
+    cité est celui d'une seule. Un fichier touché par plusieurs unités est
+    tranché par la garde rejouée sur le delta de chacune, dans l'ordre de
+    l'empilement (`_locate_client_guard`).
+
+    Rend `({lot: [findings]}, "")` pour les unités fautives, `({}, "")` si la
+    garde est verte, `({}, pourquoi)` si elle est illisible ou si un finding
+    n'est attribuable à aucune unité seule : l'appelant ne retire alors rien.
+    """
+    units = composition.units
+    if not units:
+        return {}, "composition sans unité"
+    if not base_sha:
+        return {}, "base du paquet inconnue"
+    if rev(worktree, composition.head) is None:
+        # Une tête absente du dépôt n'est pas une composition réelle (banc à
+        # gestes simulés, ou tentative interrompue) : la poussée la refusera de
+        # toute façon. Rien à garder ici, et aucun vert n'est publié.
+        log("garde #9934 : tête %s absente du dépôt, contrôle non joué"
+            % str(composition.head)[:12])
+        return {}, ""
+    tree = worktree
+    scratch: Path | None = None
+    try:
+        if rev(worktree, "HEAD") != composition.head:
+            parent = temporary_parent()
+            scratch = Path(tempfile.mkdtemp(prefix="paquet-auto-garde-",
+                                            dir=str(parent)))
+            scratch.rmdir()
+            added = git(worktree, "worktree", "add", "--detach", str(scratch),
+                        composition.head, check=False)
+            if added.returncode != 0:
+                shutil.rmtree(scratch, ignore_errors=True)
+                scratch = None
+                return {}, ("worktree de la tête composée impossible : %s"
+                            % _tail(_decode(added.stderr), 3))
+            tree = scratch
+        if guard is not None:
+            guard()
+        rc, output = _client_guard_run(tree, base_sha, timeout=timeout)
+        if rc == 0:
+            return {}, ""
+        if rc == 2:
+            return {}, "garde illisible (code 2) : %s" % _tail(output, 8)
+        findings = client_guard_findings(output)
+        if not findings:
+            return {}, ("garde rouge sans finding lisible : %s"
+                        % _tail(output, 8))
+        groups = _unit_groups(composition)
+        sources: dict[str, list[int]] = {}
+        for unit in units:
+            if unit.source:
+                sources.setdefault(unit.source, []).append(unit.lot)
+        files: dict[str, list[str] | None] = {}
+        blamed: dict[int, list[str]] = {}
+        unattributed: list[str] = []
+        ambiguous: list[tuple[str, list[list[int]]]] = []
+        for finding in findings:
+            kind, value = _client_guard_target(finding)
+            if not kind:
+                unattributed.append(finding)
+                continue
+            if kind == "commit":
+                owners = [lots for commit, lots in groups
+                          if commit.startswith(value)]
+                for source, lots in sources.items():
+                    if source.startswith(value) and lots not in owners:
+                        owners.append(lots)
+            else:
+                owners = []
+                for commit, lots in groups:
+                    if commit not in files:
+                        files[commit] = _unit_commit_files(worktree, commit)
+                    paths = files[commit]
+                    if paths is None:
+                        return {}, ("diff de %s illisible"
+                                    % ", ".join("#%d" % lot for lot in lots))
+                    if value in paths:
+                        owners.append(lots)
+            if not owners:
+                unattributed.append(finding)
+            elif len(owners) == 1:
+                for lot in owners[0]:
+                    blamed.setdefault(lot, []).append(finding)
+            else:
+                ambiguous.append((finding, owners))
+        if ambiguous:
+            located, why = _locate_client_guard(
+                worktree, composition, ambiguous, timeout=timeout, log=log,
+                guard=guard)
+            if why:
+                return {}, why
+            for lot, items in located.items():
+                blamed.setdefault(lot, []).extend(items)
+        if unattributed:
+            return {}, ("garde rouge non attribuable à des unités : %s"
+                        % ", ".join(unattributed[:5]))
+        if not blamed:
+            return {}, "garde rouge sans unité fautive identifiée"
+        return blamed, ""
+    finally:
+        if scratch is not None:
+            remove_worktree(worktree, scratch)
+
+
 def _changed_paths(worktree: Path, base_sha: str) -> list[str] | None:
     """#4887 : les chemins changés par la composition, ou None (diff illisible)."""
     if not base_sha:
@@ -7887,6 +8135,12 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
                    "au préfixe (%s)"
                    % (" ; ".join(removal.evidence[:3])
                       or "préfixes de l'empilement"))
+        elif removal.proof == "client-guard":
+            why = ("la garde confidentialité clients (#9934) est rouge sur un "
+                   "fichier changé par ton unité (%s) ; l'unité est retirée du "
+                   "paquet avant sa poussée."
+                   % (" ; ".join(removal.evidence[:3])
+                      or "fichier cité illisible"))
         elif removal.attributed:
             why = ("les tests ciblés de la composition ont rougi sur la tête "
                    "composée, et la lecture #3801 désigne ton unité (%s)"
@@ -7921,11 +8175,12 @@ def notify_removals(repo: Path, name: str, removals: list[Removal], *,
         if not author:
             log("auteur de #%d inconnu : courrier non envoyé" % removal.lot)
             continue
+        label = "Garde #9934" if removal.proof == "client-guard" else "Tests"
         body = (
-            "#%d retiré du paquet %s : %s. Tests : %s. Le paquet est recomposé "
+            "#%d retiré du paquet %s : %s. %s : %s. Le paquet est recomposé "
             "sans ton lot ; corrige puis regèle, il reviendra à une coupure "
             "suivante."
-            % (removal.lot, name, why, tests))
+            % (removal.lot, name, why, label, tests))
         if sources is not None:
             body += (' Source : %s. Mémoire sur le lot : cette source est exclue '
                      'pendant au plus %s depuis le premier retrait ; '
@@ -8992,9 +9247,131 @@ def compose_packet(args: argparse.Namespace) -> int:
             empty = True
             return 0
 
+        def remove_and_recompose(faulty: list[int], removals: list[Removal],
+                                 why: str, runs: list[TestRun] = ()) -> int | None:
+            """Retire les unités fautives, prévient leurs auteurs et recompose.
+
+            `why` nomme le contrôle rouge (tests par unité, garde #9934) ; rend
+            un code de sortie quand la recomposition ne laisse aucune unité,
+            sinon None. Un retrait au-delà de `MAX_RECOMPOSITIONS` s'arrête en
+            `CompositionRed`.
+            """
+            nonlocal recomp, composition, candidates, removed_sources
+            if recomp >= MAX_RECOMPOSITIONS:
+                # #6272 : un rouge du contenu encore là après le retrait
+                # automatique n'est pas une panne du composeur ; le pilote est
+                # prévenu par le tic.
+                raise CompositionRed(
+                    "%s ; retrait automatique épuisé, un agent lit"
+                    % why)
+            recomp += 1
+            removed = set(faulty)
+            if not removals:
+                removals = [Removal(lot) for lot in faulty]
+            reasons = []
+            for removal in removals:
+                modules = next(
+                    (run.modules for run in runs
+                     if run.label == "unité #%d" % removal.lot), [])
+                if not removal.tests:
+                    removal.tests = list(modules)
+                if removal.proof == "prefixes":
+                    reason = ("tests ciblés rouges (%s), situés au premier "
+                              "préfixe de l'empilement, retirés de la "
+                              "recomposition"
+                              % (", ".join(removal.tests[:3])
+                                 or "tests illisibles"))
+                    detail = " ; ".join(removal.evidence[:3])
+                elif removal.proof == "client-guard":
+                    reason = ("garde confidentialité clients (#9934) rouge sur "
+                              "un fichier changé par son unité (%s), retirée de "
+                              "la recomposition"
+                              % (", ".join(removal.tests[:3])
+                                 or "findings illisibles"))
+                    detail = " ; ".join(removal.evidence[:3])
+                elif removal.attributed:
+                    reason = ("tests ciblés rouges (%s), attribués à son "
+                              "unité (#3801), retirés de la recomposition"
+                              % (", ".join(removal.tests[:3])
+                                 or "tests illisibles"))
+                    detail = " ; ".join(removal.evidence[:3])
+                else:
+                    reason = ("tests locaux rouges (%s), retiré de la "
+                              "recomposition"
+                              % (", ".join(modules) or "modules illisibles"))
+                    detail = ""
+                reasons.append(Discarded(removal.lot, reason, detail))
+            # #5971 : mémoire et signalement avant de perdre les sources de
+            # la composition retirée, même si la recomposition échoue ensuite.
+            if not getattr(args, 'local', False):
+                failed = notify_removals(
+                    worktree, args.name, removals,
+                    sender=getattr(args, 'sender', None),
+                    sources={candidate.lot: candidate.source
+                             for candidate in candidates},
+                    target=args.target, base=base_sha)
+                if failed:
+                    print('mémoire/courriers de retrait non enregistrés : %s'
+                          % ' ; '.join(failed), file=sys.stderr, flush=True)
+            print("recomposition : retrait de %s"
+                  % ", ".join("#%d" % lot for lot in faulty), flush=True)
+            removed_sources.update(
+                (candidate.lot, candidate.source) for candidate in candidates
+                if candidate.lot in removed)
+            candidates = [candidate for candidate in candidates
+                          if candidate.lot not in removed]
+            # les écartés déjà écrits (liste calculée, recomposition
+            # précédente) restent au manifeste : le contrôle d'inclusion les lit
+            previous = list(composition.discarded)
+            composition = recompose(
+                worktree, base_sha, candidates, args.carrier,
+                compose_script=compose_script,
+                record_package=not args.no_packet_record,
+                expect_pushed=lease or "", removed=removed_sources,
+                guard=guard,
+                contract_date=getattr(args, "contract_date", "") or "")
+            composed = {unit.lot for unit in composition.units}
+            composition.admitted = [lot for lot in admitted_lots
+                                    if lot in composed]
+            composition.discarded = unique_discarded(
+                previous + composition.discarded + reasons,
+                composition.units)
+            if not composition.units:
+                return empty_after_recomposition(why)
+            return None
+
         while True:
             if guard is not None:
                 guard()
+            if not args.no_packet_record:
+                # #10210 : la garde #9934 est jouée sur l'arbre composé avant
+                # la poussée, comme la CI la jouera sur la PR. Un rouge est
+                # attribué à l'unité dont le diff touche le fichier cité ; elle
+                # est retirée et le paquet recomposé sans elle, sans attendre
+                # une ci-full perdue.
+                guard_faults, guard_why = client_guard_faults(
+                    worktree, composition, base_sha,
+                    timeout=CLIENT_GUARD_TIMEOUT, log=print)
+                if guard_why:
+                    # #6272 : la garde rouge est un rouge du contenu (rc 1) ou
+                    # une lecture impossible (rc 2), jamais un vert muet.
+                    raise CompositionRed(
+                        "garde confidentialité clients (#9934) non concluante "
+                        "sur la tête composée : %s" % guard_why)
+                if guard_faults:
+                    guard_removals = [
+                        Removal(lot, list(findings), evidence=list(findings),
+                                attributed=True, proof="client-guard")
+                        for lot, findings in guard_faults.items()]
+                    print("garde confidentialité clients (#9934) : rouge sur %s"
+                          % ", ".join(guard_faults), flush=True)
+                    result = remove_and_recompose(
+                        sorted(guard_faults), guard_removals,
+                        "garde confidentialité clients (#9934) encore rouge "
+                        "après recomposition")
+                    if result is not None:
+                        return result
+                    continue
             freeze_rc, freeze_output, freeze_seconds = run_freeze_checks(
                 worktree, timeout=FREEZE_TIMEOUT)
             if freeze_rc != 0:
@@ -9251,80 +9628,13 @@ def compose_packet(args: argparse.Namespace) -> int:
                     raise PaquetAutoError(
                         "PR de %s %s pendant les tests par unité : rien n'est "
                         "recomposé, un agent lit" % (branch, state.lower()))
-            if recomp >= MAX_RECOMPOSITIONS:
-                # #6272 : des tests d'unité encore rouges après le retrait
-                # automatique sont un rouge du contenu, pas une panne du
-                # composeur ; le pilote est prévenu par le tic.
-                raise CompositionRed(
-                    "tests locaux encore rouges après recomposition : %s ; "
-                    "retrait automatique épuisé, un agent lit les modules"
-                    % ", ".join("#%d" % lot for lot in faulty))
-            recomp += 1
-            removed = set(faulty)
-            if not removals:
-                removals = [Removal(lot) for lot in faulty]
-            reasons = []
-            for removal in removals:
-                modules = next(
-                    (run.modules for run in runs
-                     if run.label == "unité #%d" % removal.lot), [])
-                if not removal.tests:
-                    removal.tests = list(modules)
-                if removal.proof == "prefixes":
-                    reason = ("tests ciblés rouges (%s), situés au premier "
-                              "préfixe de l'empilement, retirés de la "
-                              "recomposition"
-                              % (", ".join(removal.tests[:3])
-                                 or "tests illisibles"))
-                    detail = " ; ".join(removal.evidence[:3])
-                elif removal.attributed:
-                    reason = ("tests ciblés rouges (%s), attribués à son "
-                              "unité (#3801), retirés de la recomposition"
-                              % (", ".join(removal.tests[:3])
-                                 or "tests illisibles"))
-                    detail = " ; ".join(removal.evidence[:3])
-                else:
-                    reason = ("tests locaux rouges (%s), retiré de la "
-                              "recomposition"
-                              % (", ".join(modules) or "modules illisibles"))
-                    detail = ""
-                reasons.append(Discarded(removal.lot, reason, detail))
-            # #5971 : mémoire et signalement avant de perdre les sources de
-            # la composition retirée, même si la recomposition échoue ensuite.
-            if not getattr(args, 'local', False):
-                failed = notify_removals(
-                    worktree, args.name, removals,
-                    sender=getattr(args, 'sender', None),
-                    sources={candidate.lot: candidate.source for candidate in candidates},
-                    target=args.target, base=base_sha)
-                if failed:
-                    print('mémoire/courriers de retrait non enregistrés : %s'
-                          % ' ; '.join(failed), file=sys.stderr, flush=True)
-            print("recomposition : retrait de %s"
-                  % ", ".join("#%d" % lot for lot in faulty), flush=True)
-            removed_sources.update(
-                (candidate.lot, candidate.source) for candidate in candidates
-                if candidate.lot in removed)
-            candidates = [candidate for candidate in candidates
-                          if candidate.lot not in removed]
-            # les écartés déjà écrits (liste calculée, recomposition
-            # précédente) restent au manifeste : le contrôle d'inclusion les lit
-            previous = list(composition.discarded)
-            composition = recompose(
-                worktree, base_sha, candidates, args.carrier,
-                compose_script=compose_script,
-                record_package=not args.no_packet_record,
-                expect_pushed=lease or "", removed=removed_sources,
-                guard=guard,
-                contract_date=getattr(args, "contract_date", "") or "")
-            composed = {unit.lot for unit in composition.units}
-            composition.admitted = [lot for lot in admitted_lots
-                                    if lot in composed]
-            composition.discarded = unique_discarded(
-                previous + composition.discarded + reasons,
-                composition.units)
-            if not composition.units:
-                return empty_after_recomposition("tests par unité rouges")
+            result = remove_and_recompose(
+                faulty, removals,
+                "tests locaux encore rouges après recomposition : %s"
+                % ", ".join("#%d" % lot for lot in faulty),
+                runs=runs)
+            if result is not None:
+                return result
         inconclusive = sum(1 for run in runs if run.inconclusive)
         tests_note = ("verts" if not inconclusive
                       else "verts + %d non concluant(s) consigné(s)" % inconclusive)
