@@ -1363,10 +1363,18 @@ def _version_only_bump(project, old, sha, path):
         if not isinstance(data, dict) or not isinstance(data.get("version"), str):
             return False
         data.pop("version")
-        root = data.get("packages", {}).get("") if isinstance(data.get("packages"), dict) else None
-        if isinstance(root, dict):
-            root.pop("version", None)
-        trees.append(data)
+        if path.endswith("package-lock.json"):
+            # B cx1: the root package entry carries the version only in the
+            # lockfile; in package.json `packages` is ordinary content.
+            packages = data.get("packages")
+            root = packages.get("") if isinstance(packages, dict) else None
+            if isinstance(root, dict):
+                root.pop("version", None)
+        # B cx1: Python equality says 1 == True and 0 == False (and 1 == 1.0);
+        # canonical JSON text keeps JSON types apart, so a configuration flip
+        # from true to 1 stays a forbidden change.
+        trees.append(json.dumps(data, sort_keys=True, ensure_ascii=False,
+                                separators=(",", ":")))
     return trees[0] == trees[1]
 
 

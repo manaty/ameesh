@@ -53,6 +53,25 @@ class VersionOnlyBumpTests(unittest.TestCase):
         self.assertTrue(self.allowed(new, 'desktop/package.json'))
         self.assertTrue(self.allowed(new, 'desktop/package-lock.json'))
 
+    def test_true_to_one_is_refused(self):
+        # B cx1: Python equality says True == 1; a configuration flip from a
+        # JSON boolean to a number is not a version bump.
+        self.package['build'] = {'asar': True, 'retries': 0}
+        self.old = self.commit('base with config')
+        self.package['version'] = '0.2.18'
+        self.package['build'] = {'asar': 1, 'retries': False}
+        new = self.commit('bump and flip types')
+        self.assertFalse(self.allowed(new, 'desktop/package.json'))
+
+    def test_root_package_exception_is_lockfile_only(self):
+        # B cx1: in package.json, packages[""] is ordinary content.
+        self.package['packages'] = {'': {'version': '1.0.0'}}
+        self.old = self.commit('base with packages')
+        self.package['version'] = '0.2.18'
+        self.package['packages']['']['version'] = '9.9.9'
+        new = self.commit('bump and change packages')
+        self.assertFalse(self.allowed(new, 'desktop/package.json'))
+
     def test_dependency_change_is_refused(self):
         self.package['version'] = '0.2.18'
         self.package['dependencies']['electron'] = '^31.0.0'
