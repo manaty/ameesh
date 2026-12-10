@@ -74,7 +74,7 @@ class MoveCommandLine(unittest.TestCase):
                 self.run_main(argv)
 
     def test_approval_is_read_from_stdin(self):
-        approval = {"human": "human:editor", "at": "2026-12-10T04:10:00Z", "ref": "ima:7"}
+        approval = {"human": "human:editor", "at": "2026-12-10T04:10:00Z", "ref": "contoso:7"}
         base = ["move-before", "web", "acme/a", "--to-end", "--if-version", "0", "--decision-id", "d"]
         code, calls = self.run_main(base + ["--approval", "-"], json.dumps(approval))
         self.assertEqual((code, calls[0][1]), (0, approval))

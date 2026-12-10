@@ -243,7 +243,7 @@ class NamedPortfolioTest(_PortfolioFixture):
 # -- #10190 : a bound agent moves with a human editor's approval -----------
 
 DELEGATE = "p10190-agent"
-APPROVAL = {"human": EDITOR, "at": "2026-12-10T04:10:00Z", "ref": "ima:approval:7"}
+APPROVAL = {"human": EDITOR, "at": "2026-12-10T04:10:00Z", "ref": "contoso:approval:7"}
 
 
 class DelegatedMoveTest(_PortfolioFixture):
@@ -318,7 +318,7 @@ class DelegatedMoveTest(_PortfolioFixture):
         first = self.move(C, A, 0, "web-1")
         self.assertEqual(self.move(C, A, 0, "web-1"), first)
         for approval in (dict(APPROVAL, human=OWNER), dict(APPROVAL, at="2026-12-10T05:00:00Z"),
-                         dict(APPROVAL, ref="ima:approval:8")):
+                         dict(APPROVAL, ref="contoso:approval:8")):
             with self.subTest(approval=approval), self.assertRaises(order.Conflict):
                 self.move(C, A, 0, "web-1", approval=approval)
         with self.assertRaises(order.Conflict):
