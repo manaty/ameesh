@@ -2700,14 +2700,18 @@ class LotBranchTest(unittest.TestCase):
             self.assertGreaterEqual(plan.lot_part_count("psycopg", mods, card(5.0)), 4)
 
     def test_selected_matrix_never_exceeds_the_parts_cap(self):
-        # un lot très large (60 s par module) reste dans PARTS : quatre parts
-        # psycopg et trois parts psql au plus, comme la suite complète
+        # #10243 : un lot très large relève ses parts sous le plafond du job,
+        # jamais au-delà de PARTS : la sélection n'est plus figée à quatre
+        # parts psycopg et trois psql (CI 48608132501 : psql 3/3 à 57 min).
         classes = self._classes(**{m: "x" for m in self.mods})
         p = self._plan(classes=classes, card={"modules": {
             m: {"durees": {"psycopg": 60.0, "psql": 60.0}} for m in self.mods}})
         self.assertEqual(p["selection"]["mode"], "impacted")
-        self.assertEqual({ps["of"] for ps in p["parts"]["psycopg"]}, {4})
-        self.assertEqual({ps["of"] for ps in p["parts"]["psql"]}, {3})
+        for driver in ("psycopg", "psql"):
+            got = p["parts"][driver]
+            self.assertEqual({ps["of"] for ps in got}, {len(got)})
+            self.assertLessEqual(len(got), plan.PARTS[driver][1])
+        self.assertGreater(len(p["parts"]["psycopg"]), plan.PARTS["psycopg"][0])
         self.assertEqual(self._ran(p), sorted(self.mods))
 
 

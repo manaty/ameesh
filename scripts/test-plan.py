@@ -327,6 +327,21 @@ PSQL_FULL_PARTS_MIN = 16
 #: 2,5-3x sous saturation, 300 s tiennent dans le plafond de 45 min de psycopg
 #: comme dans celui de 60 min de psql (#1251).
 PR_TARGET_PART_S = 300
+#: #10243 : les plafonds des jobs de part, leur `timeout-minutes` dans
+#: `tests.yml`. Le découpage d'un lot doit borner chaque part sous ce plafond,
+#: marge comprise : la sélection impactés + contrat peut être assez lourde
+#: pour que les 3 parts psql (4 psycopg) d'un lot soient elles-mêmes au-delà
+#: (CI 48608132501 : psql 3/3 arrêtée à 57 min, 0 échec). Le test #10243
+#: accorde ces constantes aux deux déclarations du workflow.
+PART_CAP_MIN = {"psycopg": 60, "psql": 60}
+#: #10243 : secondes d'estimation du plan tenues par seconde de mur d'une
+#: part de lot. C'est l'estimation que `nombre_de_parts` compare, jamais la
+#: « charge » que `test-parts.py` recalcule de son côté. Run 48608132501 :
+#: psql 1/3 ~5 701 s pour 2 737 s de mur, 2/3 ~5 738 pour 3 218, 3/3
+#: ~5 556 coupée à 57 min (< 1,63) ; psycopg 1/4 et 2/4 ~5 422 s annulées à
+#: 60 min. 1,3 garde la marge de `MARGE_PLAFOND` : 60 × 60 × 0,9 × 1,3 =
+#: 4 212 s d'estimation par part, soit 54 min au débit mesuré.
+LOT_PART_DEBIT = 1.3
 #: L1211 : une PR dont la source ou la cible est sur ces branches est une PR
 #: de release (canon §3, §12) : suite complète, les deux pilotes, sans voie
 #: version/doc ni liste pilote psql.
@@ -1790,6 +1805,17 @@ def psql_full_target_s() -> float:
     return PSQL_FULL_PLAFOND_MIN * 60 * parts.MARGE_PLAFOND * PSQL_FULL_DEBIT
 
 
+def part_target_s(driver: str) -> float:
+    """#10243 : l'estimation qu'une part de lot tient sous son plafond.
+
+    `PART_CAP_MIN` est le `timeout-minutes` du job ; `LOT_PART_DEBIT` la
+    vitesse mesurée d'une part parallèle, et `MARGE_PLAFOND` la marge sous le
+    plafond (la part s'arrête 3 min avant, `--echeance`). Une part au-delà de
+    cette cible est signalée au plan ; le découpage relève les parts jusqu'à
+    `PARTS[driver][1]` pour l'éviter."""
+    return PART_CAP_MIN[driver] * 60 * parts.MARGE_PLAFOND * LOT_PART_DEBIT
+
+
 #: #8549 : la flotte CI n'est pas homogène. Sur les paquets h-10 et h-11
 #: (runs 46263017075, 46269383939), toutes les parts partent à t0 et les
 #: hôtes sont saturés (PSI cpu 50-97 %, vol nul) : à estimation égale, une
@@ -2397,8 +2423,20 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         # les parts de main. Trois parts psql ne tiennent pas sous le plafond
         # de 60 min (run 40089991398 : psql 1/3 encore en cours à 60m).
         n = n_pr if lot and chosen_set is not None else n_other
+        weighed = None
         if chosen_set is not None:
             n = min(n, lot_part_count(driver, selected, card))
+            #: #10243 : le compte d'un lot n'est qu'un plancher, pas un
+            #: plafond. Une sélection impactés + contrat peut être assez
+            #: lourde pour que ses 3 parts psql (4 psycopg) soient au-delà du
+            #: `timeout-minutes` du job (CI 48608132501 : psql 3/3 arrêtée à
+            #: 57 min, 0 échec, deux tentatives). On relève les parts jusqu'à
+            #: `PARTS[driver][1]` tant que la plus lourde, à la vitesse
+            #: mesurée d'une part parallèle, dépasse la cible sous le
+            #: plafond ; `annotations` signale une part qui y reste.
+            weighed = weights(selected, driver, card)
+            n = parts.nombre_de_parts(weighed, n, PART_CAP_MIN[driver],
+                                      n_other, debit=LOT_PART_DEBIT)
         if driver == "psql" and psql_full and chosen_set is None:
             n = psql_full_count({m: pleine[m] for m in selected})
         #: #7590/#8436 : hors sélection d'un lot, la suite est complète. Le
@@ -2407,9 +2445,10 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         #: psycopg sur la suite entière, psql sur sa liste pilote et le
         #: contrat, que la table `psql` mesure depuis #8436 (elle décrivait
         #: auparavant une autre suite, d'où la carte pour ce pilote).
-        weighed = (pleine if driver == "psql" and psql_full
-                   else split_weights(selected, driver, card)
-                   if not lot else None)
+        if weighed is None:
+            weighed = (pleine if driver == "psql" and psql_full
+                       else split_weights(selected, driver, card)
+                       if not lot else None)
         plan["parts"][driver] = []
         if not skip:
             pending[driver] = (selected, n, weighed)
@@ -2616,6 +2655,23 @@ def annotations(plan: dict) -> list[str]:
                 f"(plafond de la fenêtre 06Z : {PSQL_FULL_ADMISSIONS} admissions × "
                 f"{PSQL_FULL_WAVES} vagues de {PSQL_FULL_PLAFOND_MIN} min) ; une part de "
                 "plus serait refusée à l'admission (#8292)")
+    elif plan.get("selection", {}).get("mode") == "impacted":
+        #: #10243 : une part d'un lot au-delà de la cible sous le plafond du
+        #: job (module insécable, ou `PARTS` atteint) est signalée ; le plan a
+        #: déjà relevé les parts tant qu'il le pouvait. Hors lot (suite
+        #: complète, repli), le découpage garde ses parts de main et la
+        #: mesure de la cible n'est pas celle de la sélection.
+        for driver, ps in sorted(plan.get("parts", {}).items()):
+            if driver not in PART_CAP_MIN:
+                continue
+            cible = part_target_s(driver)
+            for p in ps:
+                if p.get("estimate_s", 0.0) > cible:
+                    lines.append(
+                        f"::warning title=Part au plafond::{p['label']} estimée "
+                        f"{p['estimate_s']:.0f} s de tests (cible ~{cible:.0f} s, "
+                        f"{LOT_PART_DEBIT:g} s par seconde de mur) : risque de coupure "
+                        f"à {PART_CAP_MIN[driver]} min (#10243)")
     sha = (m.get("commit") or "")[:12]
     lines.extend(
         f"::notice file={u['file']},line={u['lines'][0]},endLine={u['lines'][1]},"
@@ -2695,6 +2751,17 @@ def summary(plan: dict) -> str:
         elif sel.get("mode") == "full":
             lines.append(f"* psql (#3749): pilot list + contract, {psql_n} module(s); "
                          "the whole suite under psql runs at night (psql-nocturne.yml)")
+        if sel.get("mode") == "impacted":
+            #: #10243 : le compte d'un lot a été relevé pour tenir sous le
+            #: plafond du job ; le résumé dit de combien.
+            raised = []
+            for driver in ("psycopg", "psql"):
+                ps = plan["parts"].get(driver) or []
+                if ps and ps[0]["of"] > PARTS[driver][0]:
+                    raised.append(f"{driver} {ps[0]['of']}")
+            if raised:
+                lines.append("* parts raised under the job cap (#10243): "
+                             + ", ".join(raised))
     routing = plan.get("routing")
     if routing and routing.get("routed"):
         source = routing.get("source") or "?"
