@@ -185,20 +185,26 @@ class ExcludeWiringTest(HoraireBase):
     def _interrupted(self, *, frozen: str, extra=()):
         """Tentative du pilote marquée (pid d'un autre hôte, périmée), puis gel."""
         self.marked = NOW - ph.ATTEMPT_STALE - 600
+        self.packet_at = self.marked - 3600
         item = self.shell.items[4000]
         item["events"] = [
             {"note": ph.MARK_CI + HEAD, "created_ts": NOW - 3000},
             {"note": ph.MARK_ATTEMPT + "recomposition n=1 base=%s par=agents-9:7 "
-             "run=pilote sans=3801 motifs=[\"rouge\"]" % HEAD,
+             "run=pilote sans=3801 gel=%.3f motifs=[\"rouge\"]"
+             % (HEAD, self.packet_at),
              "created_ts": self.marked}, *extra]
         item["freeze"] = {"declared": {"sha": frozen, "at_ts": self.marked + 60}}
         return item
 
     def _trace_on_move(self):
         def mover(lot, trace):
+            # un refus n'écrit rien ; exclude() pose alors la trace en note
             self.moved.append((lot, trace))
+            if self.refusal:
+                return self.refusal
             self.shell.items[lot].setdefault("events", []).append(
                 {"note": trace, "created_ts": NOW})
+            self.shell.items[lot]["state"] = "build"
             return ""
         self.ctx.exclusion_move = mover
 
@@ -235,6 +241,47 @@ class ExcludeWiringTest(HoraireBase):
         item["state"] = "merged"
         ph.settle_pilot_exclusions(self.ctx, item)
         self.assertEqual(self.moved, [])
+
+    def test_marque_porte_le_gel_du_paquet(self):
+        item = self._interrupted(frozen="f" * 40)
+        self.assertEqual(ph.attempts(item)[-1].packet_frozen_at, self.packet_at)
+
+    def test_refus_transitoire_rejoue_puis_deplace(self):
+        # B cx2 : un refus écrit la trace en note, le lot reste en revue ; le
+        # tic suivant rejoue le déplacement
+        self._trace_on_move()
+        item = self._interrupted(frozen="f" * 40)
+        self.refusal = "base : connexion perdue"
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.shell.items[3801]["state"], "validated")
+        self.refusal = ""
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.shell.items[3801]["state"], "build")
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(len(self.moved), 2)
+
+    def test_refus_persistant_borne(self):
+        self._trace_on_move()
+        item = self._interrupted(frozen="f" * 40)
+        self.refusal = "lot 3801 refusé"
+        for _ in range(ph.MAX_ATTEMPTS + 2):
+            ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(len(self.moved), ph.MAX_ATTEMPTS)
+        self.assertTrue(any("laissé au pilote" in line for line in self.ctx.log))
+
+    def test_lot_regele_avant_la_demande_du_pilote_conserve(self):
+        # B cx2 : regel du lot après le gel du paquet mais avant la marque du
+        # pilote ; la garde #7271 compare au gel du paquet de départ
+        self._trace_on_move()
+        item = self._interrupted(frozen="f" * 40)
+        self.shell.items[3801]["freeze"] = {"declared": {
+            "sha": "c" * 40, "at_ts": self.packet_at + 60}}
+        ph.settle_pilot_exclusions(self.ctx, item)
+        ph.settle_pilot_exclusions(self.ctx, item)
+        self.assertEqual(self.moved, [])
+        self.assertEqual(self.shell.items[3801]["state"], "validated")
+        kept = [n for n in ph.marks(self.shell.items[3801]) if " conservé " in n]
+        self.assertEqual(len(kept), 1, kept)
 
     def test_refus_laisse_la_trace_en_note(self):
         self.refusal = "lot 3801 is in blocked"

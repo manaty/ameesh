@@ -292,7 +292,7 @@ COMPOSITION = "composition"
 RECOMPOSITION = "recomposition"
 ATTEMPT_RE = re.compile(
     r"^paquet-horaire: tentative (composition|recomposition) n=(\d+) base=(\S+) "
-    r"par=(\S+):(\d+)(?: run=(\S+) sans=([\d,]*))?(?: epoque=(\d+))?"
+    r"par=(\S+):(\d+)(?: run=(\S+) sans=([\d,]*))?(?: gel=([\d.]+))?(?: epoque=(\d+))?"
     r"(?: publie=(\S+))?(?: motifs=(\[.*\]))?(?: refresh=([\d,]*))?$")
 #: #4237 : le `run=` d'une recomposition demandée par le pilote (sous-commande)
 PILOT_RUN = "pilote"
@@ -1773,6 +1773,9 @@ class Attempt:
     #: #10013 : membres revalidés admis à leur nouvelle tête malgré la
     #: composition conservée (`paquet-auto --refresh`)
     refresh: list[int] = field(default_factory=list)
+    #: #10164 (B cx2) : gel du paquet de départ d'une recomposition du pilote,
+    #: pour la garde #7271 de ses retraits (`gel=` de la marque)
+    packet_frozen_at: float = 0.0
 
     @property
     def key(self) -> str:
@@ -1793,8 +1796,8 @@ def attempts(item: dict) -> list[Attempt]:
         note = str(ev.get("note") or "")
         match = ATTEMPT_RE.match(note)
         if match:
-            (step, n, base, host, pid, run_id, without, epoch, ref, why,
-             refresh) = match.groups()
+            (step, n, base, host, pid, run_id, without, packet_at, epoch, ref,
+             why, refresh) = match.groups()
             try:
                 reasons = [str(text) for text in json.loads(why)] if why else []
             except ValueError:
@@ -1804,7 +1807,8 @@ def attempts(item: dict) -> list[Attempt]:
                 [int(lot) for lot in (without or "").split(",") if lot],
                 ts=float(ev.get("created_ts") or 0), epoch=int(epoch or 0),
                 publish=ref or "", reasons=reasons,
-                refresh=[int(lot) for lot in (refresh or "").split(",") if lot]))
+                refresh=[int(lot) for lot in (refresh or "").split(",") if lot],
+                packet_frozen_at=float(packet_at or 0)))
             continue
         fenced = FENCED_RE.match(note)
         match = fenced or FAILED_RE.match(note)
@@ -1870,6 +1874,8 @@ def attempt(ctx: Context, carrier: int, name: str, this: Attempt) -> str:
                                             this.base or "-", ctx.host, ctx.pid)
     if this.step == RECOMPOSITION:
         mark += " run=%s sans=%s" % (this.run_id, ",".join(str(lot) for lot in this.exclude))
+        if this.packet_frozen_at:
+            mark += " gel=%.3f" % this.packet_frozen_at
     if ctx.epoch:
         mark += " epoque=%d" % ctx.epoch
     if this.publish:
@@ -2044,7 +2050,8 @@ def resume(ctx: Context, item: dict, this: Attempt) -> str:
                 this.step, this.n, this.base, run_id=this.run_id,
                 exclude=list(this.exclude), only=carrier_group(item), force=True,
                 publish=("%s@%s" % (kept[2], kept[1]) if kept else this.publish),
-                reasons=list(this.reasons), refresh=list(this.refresh)))
+                reasons=list(this.reasons), refresh=list(this.refresh),
+                packet_frozen_at=this.packet_frozen_at))
         if MARK_STUCK + this.key in marks(item):
             return "#%d : reprise de la %s épuisée, déjà signalée" % (carrier, this.step)
         ctx.mail(ctx.pilot, carrier,
@@ -2075,7 +2082,8 @@ def resume(ctx: Context, item: dict, this: Attempt) -> str:
                                                publish=("%s@%s" % (kept[2], kept[1])
                                                         if kept else ""),
                                                reasons=list(this.reasons),
-                                               refresh=list(this.refresh)))
+                                               refresh=list(this.refresh),
+                                               packet_frozen_at=this.packet_frozen_at))
 
 
 def tested_since(item: dict, since: float) -> tuple[str, str, str] | None:
@@ -2187,7 +2195,8 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
                 this.publish.rsplit("@", 1)[-1] if strict else this.base,
                 run_id=CONTRACT_PROOF_RUN if strict else this.run_id,
                 exclude=list(this.exclude), only=only,
-                reasons=list(this.reasons), refresh=list(this.refresh)))
+                reasons=list(this.reasons), refresh=list(this.refresh),
+                packet_frozen_at=this.packet_frozen_at))
     elif result.returncode == auto.PAUSED_RC:
         # #5084 : pause posée pendant la tentative, relue avant de pousser ;
         # rien n'est poussé, la tentative n'est pas décomptée (comme un refus
@@ -2227,7 +2236,8 @@ def after_compose(ctx: Context, carrier: int, name: str, result: Result,
         return attempt(ctx, carrier, name, Attempt(
             this.step, this.n + 1, this.base, run_id=this.run_id,
             exclude=list(this.exclude), only=list(this.only),
-            reasons=list(this.reasons), refresh=list(this.refresh)))
+            reasons=list(this.reasons), refresh=list(this.refresh),
+            packet_frozen_at=this.packet_frozen_at))
     if result.returncode == auto.COMPOSITION_RED_RC:
         # #6272 : un rouge de composition (contrat, test d'une unité, gel,
         # types clients) n'est pas une panne du composeur. L'échec est
@@ -3380,7 +3390,8 @@ def _pilot_recompose_once(ctx: Context, carrier: int, exclude: list[int],
     return attempt(ctx, carrier, name, Attempt(RECOMPOSITION, 1, sha, run_id=PILOT_RUN,
                                                exclude=list(exclude),
                                                only=carrier_group(item),
-                                               reasons=list(reasons)))
+                                               reasons=list(reasons),
+                                               packet_frozen_at=frozen_ts(item)))
 
 
 def packet_lots(ctx: Context, item: dict, sha: str) -> set[int]:
@@ -3405,8 +3416,11 @@ def settle_pilot_exclusions(ctx: Context, item: dict, *, returned: bool = False)
     postérieur à sa marque qui n'est pas d'une autre main (#4506), et la
     tentative ne vit plus. Un porteur clos sans tête neuve n'en est pas une
     (B docs-01). Un lot qui porte déjà sa trace de retrait depuis la marque est
-    fait (déplacé, refusé ou conservé) : aucun second geste. `returned` : la
-    tentative vient de rendre la main dans ce processus (pid encore vivant)."""
+    fait s'il est hors de la revue (qa, validated) ou si sa trace dit son état
+    conservé (#7271, gel de la composition de départ : `gel=` de la marque) ;
+    un refus (trace en note, lot encore en revue) est rejoué, au plus
+    MAX_ATTEMPTS fois (B cx2). `returned` : la tentative vient de rendre la
+    main dans ce processus (pid encore vivant)."""
     carrier = int(item["id"])
     last = next((found for found in reversed(attempts(item))
                  if found.run_id == PILOT_RUN), None)
@@ -3426,15 +3440,21 @@ def settle_pilot_exclusions(ctx: Context, item: dict, *, returned: bool = False)
     trace = "%s%s porteur=#%d run=%s " % (MARK_EXCLUDED, name, carrier, PILOT_RUN)
     for index, lot in enumerate(last.exclude):
         try:
-            done = any(str(ev.get("note") or "").startswith(trace)
-                       and float(ev.get("created_ts") or 0) >= last.ts
-                       for ev in show(ctx, lot).get("events") or [])
+            current = show(ctx, lot)
         except HoraireError:
-            done = False        # lot illisible : exclude() tolère et trace
-        if done:
+            current = {}        # lot illisible : exclude() tolère et trace
+        traces = [str(ev.get("note") or "") for ev in current.get("events") or []
+                  if str(ev.get("note") or "").startswith(trace)
+                  and float(ev.get("created_ts") or 0) >= last.ts]
+        if (current and str(current.get("state") or "") not in ("qa", "validated")) \
+                or any(" conservé " in text for text in traces):
+            continue
+        if len(traces) >= MAX_ATTEMPTS:
+            ctx.say("#%d : retrait de #%d refusé %d fois, laissé au pilote"
+                    % (carrier, lot, len(traces)))
             continue
         exclude_lot(ctx, lot, carrier, name, PILOT_RUN, [],
-                    packet_frozen_at=last.ts,
+                    packet_frozen_at=last.packet_frozen_at or last.ts,
                     reason=last.reasons[index] if index < len(last.reasons) else "")
 
 

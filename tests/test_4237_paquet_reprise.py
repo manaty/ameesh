@@ -791,6 +791,13 @@ class PilotRecomposeTest(HoraireBase):
                 if "paquet-auto.py" in " ".join(c)]
         self.assertGreater(moved, auto[0])
 
+    def test_marque_du_pilote_porte_le_gel_du_paquet(self):
+        item = self.frozen(ph.MARK_CI + HEAD)
+        item["freeze"]["declared"]["at_ts"] = NOW - 3500
+        ph.pilot_recompose(self.ctx, 4000, [3801], ["x"])
+        tried = [ph.attempts(item)[-1]]
+        self.assertEqual(tried[0].packet_frozen_at, NOW - 3500)
+
     def test_exclusion_hors_du_paquet_refusee_avant_tout_geste(self):
         # B cx2 : #3999 n'est ni au manifeste gelé ni au groupe du porteur
         self.frozen(ph.MARK_CI + HEAD)
