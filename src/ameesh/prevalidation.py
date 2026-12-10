@@ -564,6 +564,29 @@ class Selection:
             #: #10084 : dire ce qui a été joué — une part du lot finie verte
             #: avant l'échéance se lit en tête, avant les modules muets.
             detail.insert(0, _played_line(self.parts, fins_par_part))
+        #: #10091 : un repli publie deux verdicts séparés — le lot (témoins
+        #: directs et voisins) et les contrats. Le verdict du lot reste lisible
+        #: quand le budget coupe les contrats ; un rouge du lot, même nommé
+        #: avant la fin de sa part, n'est jamais effacé par le run incomplet.
+        verdicts = None
+        if self.fallback:
+            refused = [c for c in unique if c not in ("run-incomplete", "run-red")]
+            verdicts = _fallback_verdicts(
+                self, executed=set(executed), fins_par_part=fins_par_part,
+                red=red, failed=failed, environment=environment,
+                failed_by_part=(flow.get("failed_by_part") or {}),
+                excluded_names=excluded_names, refused=refused,
+                skipped_contracts=skipped_contracts, outcome=outcome)
+            #: #10091 : un rouge **nommé** avant la fin de sa part est un
+            #: résultat, pas une indisponibilité. Le run reste incomplet pour
+            #: les contrats, mais l'issue globale est rouge : le gel et la
+            #: porte du paquet lisent le même fait que le verdict du lot.
+            if any(v.get("state") == "red" for v in verdicts.values()) \
+                    and outcome != "run-red":
+                outcome = "run-red"
+                if "run-red" not in unique:
+                    unique.append("run-red")
+                detail.append("rouge nommé avant l'échéance (run incomplet)")
         report = {
             "schema": REPORT_SCHEMA,
             "lot": int(lot), "sha": self.head, "base": self.base,
@@ -589,9 +612,149 @@ class Selection:
         if self.fallback:
             report["selection"] = "contract"
             report["fallback"] = dict(self.fallback)
+        if verdicts is not None:
+            report["verdicts"] = verdicts
         if tree is not None:
             report["tree"] = tree
         return report
+
+
+#: #10091 : les deux preuves d'un repli contractuel. « lot » couvre les tests
+#: changés, les témoins directs (#10084) et les voisins d'import (importateurs,
+#: #7823/#8046), joués avant les contrats ; « contrats » couvre les contrats
+#: déclarés, le filet historique et les contrats transverses. Un lot vert garde
+#: sa valeur quand le budget épuisé coupe les contrats : `meets_canon` garde
+#: son exigence complète et la CI du paquet reste la preuve des contrats.
+VERDICT_LOT = "lot"
+VERDICT_CONTRACTS = "contracts"
+VERDICT_KINDS = (VERDICT_LOT, VERDICT_CONTRACTS)
+
+
+def _verdict_parts(selection: Selection) -> dict[str, list[dict]]:
+    """#10091 : les parts du repli, rangées sous la preuve qu'elles portent.
+
+    Le plan de ``contract_fallback`` marque chaque part (`verdict`) ; un plan
+    de repli antérieur ne porte pas la marque et se range par les listes du
+    bloc ``fallback`` (tests changés, témoins, importateurs), jamais par son
+    étiquette. Une part sans liste de modules n'existe pas (`selection` la
+    refuse) ; une part sans marque ni module du lot est un contrat, le repli
+    n'ayant qu'un lot et des contrats."""
+    fallback = selection.fallback or {}
+    own: set[str] = set()
+    for key in ("changed_tests", "witnesses", "importers"):
+        own |= {str(name) for name in (fallback.get(key) or ())}
+    groups: dict[str, list[dict]] = {kind: [] for kind in VERDICT_KINDS}
+    for part in selection.parts:
+        modules = {str(name) for name in (part.get("modules") or ())}
+        mark = str(part.get("verdict") or "")
+        if mark in groups:
+            groups[mark].append(part)
+        elif modules and modules <= own:
+            groups[VERDICT_LOT].append(part)
+        else:
+            groups[VERDICT_CONTRACTS].append(part)
+    return groups
+
+
+def _verdict_state(kind: str, parts: Sequence[dict], *,
+                   executed, fins_par_part: dict, red, failed, environment,
+                   failed_by_part: dict, excluded_names, refused,
+                   skipped_contracts, outcome: str) -> dict:
+    """#10091 : l'état d'une preuve du repli, concluant vert ou rouge.
+
+    Vert : chaque part de la preuve a sa fin ``succes``, chaque module attendu
+    a été exécuté, et aucun test de la preuve n'a échoué hors environnement.
+    Rouge : un test de la preuve a réellement échoué — nommé hors environnement
+    et hors module exclu du guest (canon §3) —, y compris avant la fin de sa
+    part : un rouge ne se perd pas dans une part coupée. Non concluant
+    autrement (part sans fin, module muet, contrat sauté, part finie en échec
+    sans test nommé) : le budget ou l'infrastructure n'est pas un vert."""
+    planned: list[str] = []
+    for part in parts:
+        for name in part.get("modules") or ():
+            text = str(name)
+            if text not in planned and text not in excluded_names:
+                planned.append(text)
+    labels = [part_label(part) for part in parts]
+    planned_set = set(planned)
+    played = [name for name in planned if name in executed]
+    missing = [name for name in planned if name not in executed]
+    failed_here = [str(t) for t in failed
+                   if test_module(str(t)) in planned_set]
+    real = [t for t in failed_here if t not in environment]
+    #: #10091 : une part `echec` n'est rouge que si un de ses échecs nommés
+    #: n'est pas d'environnement ; sans échec nommé, seul un run terminé
+    #: (sortie rouge) la qualifie — une part coupée ne dit rien (canon §3).
+    red_parts: list[str] = []
+    for label in labels:
+        if label not in red:
+            continue
+        named = [str(t) for t in (failed_by_part.get(label) or ())
+                 if test_module(str(t)) not in excluded_names]
+        if any(t not in environment for t in named):
+            red_parts.append(label)
+        elif not named and outcome == "run-red":
+            red_parts.append(label)
+    skipped = [name for name in skipped_contracts if name in planned_set]
+    state = "incomplete"
+    why = ""
+    if refused:
+        why = "rapport refusé : %s" % ", ".join(str(c) for c in refused[:2])
+    elif not parts or not planned:
+        why = ("aucun témoin ni voisin du lot dans le plan"
+               if kind == VERDICT_LOT else "aucun contrat dans le plan")
+    elif real or red_parts:
+        state = "red"
+        named = real or [t for t in failed_here]
+        if named:
+            why = ("tests en échec: %s%s"
+                   % (", ".join(named[:4]),
+                      " (+%d)" % (len(named) - 4) if len(named) > 4 else ""))
+        else:
+            why = "parts rouges: " + ", ".join(red_parts[:4])
+    elif failed_here and all(t in environment for t in failed_here):
+        why = ("échecs d'environnement seuls: %s%s"
+               % (", ".join(failed_here[:4]),
+                  " (+%d)" % (len(failed_here) - 4)
+                  if len(failed_here) > 4 else ""))
+    elif missing:
+        why = ("modules non exécutés: %s%s"
+               % (", ".join(missing[:4]),
+                  " (+%d)" % (len(missing) - 4) if len(missing) > 4 else ""))
+    elif any(fins_par_part.get(label) not in ("succes",) for label in labels):
+        why = ("parts sans fin verte: %s"
+               % ", ".join("%s (%s)" % (label, fins_par_part.get(label)
+                                         or "sans fin")
+                           for label in labels
+                           if fins_par_part.get(label) != "succes"))
+    elif skipped:
+        why = ("contrats sautés (non concluants): %s"
+               % ", ".join(skipped[:4]))
+    elif outcome not in ("green", "run-red", "run-incomplete"):
+        why = "run %s" % (outcome or "sans issue")
+    else:
+        #: #10091 : le run peut rester incomplet à cause d'une **autre**
+        #: preuve ; une preuve dont toutes les parts ont fini verte et dont
+        #: tous les modules ont tourné est concluante pour elle-même.
+        state = "green"
+    return {"state": state, "conclusive": state in ("green", "red"),
+            "modules": planned, "played": played, "missing": missing,
+            "parts": labels, "failed": failed_here, "why": why}
+
+
+def _fallback_verdicts(selection: Selection, *, executed, fins_par_part,
+                       red, failed, environment, failed_by_part,
+                       excluded_names, refused, skipped_contracts,
+                       outcome) -> dict:
+    """#10091 : les deux verdicts du repli, calculés sur le même flux."""
+    groups = _verdict_parts(selection)
+    return {kind: _verdict_state(
+                kind, groups[kind], executed=executed,
+                fins_par_part=fins_par_part, red=red, failed=failed,
+                environment=environment, failed_by_part=failed_by_part,
+                excluded_names=excluded_names, refused=refused,
+                skipped_contracts=skipped_contracts, outcome=outcome)
+            for kind in VERDICT_KINDS}
 
 
 def _played_line(parts: Sequence[dict], fins_par_part: dict) -> str:
@@ -842,10 +1005,16 @@ def selection(plan: dict, *, head: str, base: str = "", plan_path: str = "",
                 causes.append("selection-unsafe")
                 why.append("part %s %s sans liste de modules" % (driver, label))
                 continue
-            parts.append({"driver": str(driver), "part": part.get("part"),
-                          "of": part.get("of"), "label": part.get("label") or "",
-                          "modules": tuple(str(m) for m in listed_modules),
-                          "estimate_s": part.get("estimate_s")})
+            entry = {"driver": str(driver), "part": part.get("part"),
+                     "of": part.get("of"), "label": part.get("label") or "",
+                     "modules": tuple(str(m) for m in listed_modules),
+                     "estimate_s": part.get("estimate_s")}
+            #: #10091 : le plan de repli marque la preuve que porte la part
+            #: (« lot » ou « contrats ») ; le rapport la relit, jamais une
+            #: étiquette de présentation.
+            if str(part.get("verdict") or ""):
+                entry["verdict"] = str(part["verdict"])
+            parts.append(entry)
     announced = sel.get("selected")
     if isinstance(announced, int) and not isinstance(announced, bool) \
             and announced != len(modules):
