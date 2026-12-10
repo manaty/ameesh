@@ -1875,14 +1875,30 @@ def review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     if fallback_refused:
         out["why"] += "; " + fallback_refused
     if per_delta and missing:
+        # #10170 : le refus nomme la famille qui manque, pas seulement celles
+        # qui comptent déjà. `row["eligible"]` liste les familles retenues ;
+        # le besoin se lit sur les familles déclarées par la politique, moins
+        # celles de l'auteur du delta.
+        def _missing_families(row):
+            if not families:
+                return []
+            declared = review_deltas.eligible_families(
+                delta_sets[row["index"]], families, distinct=distinct)
+            return [family for family in declared
+                    if family not in row["eligible"]]
+
+        def _delta_refusal(row):
+            text = ("%s (author families: %s; %d missing, eligible families: %s"
+                    % (delta_commits[row["index"]][:12],
+                       ", ".join(row["families"]) or "none",
+                       row["missing"], ", ".join(row["eligible"]) or "none"))
+            absent = _missing_families(row)
+            if absent:
+                text += "; missing families: %s" % ", ".join(absent)
+            return text + ")"
+
         out["why"] += ("; delta(s) without the required independent review: %s"
-                       % "; ".join(
-                           "%s (author families: %s; %d missing, eligible families: %s)"
-                           % (delta_commits[row["index"]][:12],
-                              ", ".join(row["families"]) or "none",
-                              row["missing"],
-                              ", ".join(row["eligible"]) or "none")
-                           for row in missing))
+                       % "; ".join(_delta_refusal(row) for row in missing))
     # #3968 : le refus nomme les familles d'auteurs de la tête et chaque avis
     # écarté avec sa cause. Une famille « interdite » sans cette preuve se
     # lisait comme un défaut d'attribution (nexlink #3882 : la famille codex
