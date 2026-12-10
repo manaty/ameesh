@@ -186,7 +186,7 @@ class RecipientDomainsTest(ActionsBase):
                 ["*.acme.example"],
                 ["@acme.example"],
                 ["a,b.com"],
-                ["the packengers.com"],
+                ["contoso example.com"],
                 ["acme.example", "ACME.example"],  # doublon par casse
                 [1],
         ):
