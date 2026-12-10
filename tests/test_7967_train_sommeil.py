@@ -224,7 +224,9 @@ class ExpiredReservationTest(unittest.TestCase):
         self.expire(1500.0)
         state = self.ports.document
         state["phase"] = "promoting"
-        state["plan"] = dict(state["plan"], base="a" * 40, head="b" * 40)
+        # Cible (« a ») ni base ni tête : seule l'expiration est en jeu ; la
+        # cible relue à la base se conclut sans promotion (#10222).
+        state["plan"] = dict(state["plan"], base="c" * 40, head="b" * 40)
         state["fire"] = {"id": 1}
         result = self.engine.step(1500.0)
         self.assertEqual(result["result"], "refused", result)
