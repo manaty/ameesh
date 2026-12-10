@@ -626,9 +626,10 @@ par lui-même (une lecture, pas un sous-agent) :
 1. **Mesurer** : `ameesh work estimates --json`, puis `--app <projet>` pour
    chaque projet actif. Les groupes `by_type` et `by_author` donnent la
    médiane et le p80 du ratio réel/estimé sur les lots livrés, estimés AVANT
-   le début du travail ; `late` compte à part les estimations posées après
+   le début du travail (réel de même nature : effort mesuré pour le module,
+   durée sinon, #10087) ; `late` compte à part les estimations posées après
    le début, `revised` les lots ré-estimés, `excluded` les lots livrés sans
-   estimation ou sans début mesuré.
+   estimation, sans début mesuré ou estimés en effort sans effort mesuré.
 2. **Comparer** au relevé de la nuit précédente (le sien, dans le fil du
    projet `ameesh`) : un groupe qui dérive, un auteur nouveau, un type qui
    n'a jamais été calibré (moins de cinq lots : pas de conclusion).

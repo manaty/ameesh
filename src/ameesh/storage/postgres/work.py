@@ -4459,6 +4459,11 @@ class WorkItems(interface.WorkItems):
             "       coalesce(b.minutes, f.minutes, w.estimate_minutes) AS estimate_minutes,"
             "       coalesce(b.estimated_by, f.estimated_by, w.estimate_by) AS estimate_by,"
             "       coalesce(b.source, f.source, w.estimate_source) AS estimate_source,"
+            # #10087 : la grandeur de l'estimation retenue (`effort` pour le
+            # module), lue sur la MÊME ligne que ses minutes ; None pour une
+            # estimation humaine (une durée).
+            "       CASE WHEN b.minutes IS NOT NULL THEN b.metric"
+            "            WHEN f.minutes IS NOT NULL THEN f.metric END AS estimate_metric,"
             "       (b.minutes IS NULL AND (f.minutes IS NOT NULL"
             "                               OR w.estimate_minutes IS NOT NULL)) AS late,"
             "       coalesce(n.n, 0)::int AS revisions"
@@ -4487,7 +4492,7 @@ class WorkItems(interface.WorkItems):
             # l'estimation en vigueur au début. L'état au début se lit APRÈS le
             # dernier effacement : une estimation suivie d'un `clear` avant le
             # début ne compte plus (avis B, 06/12).
-            "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
+            "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source, e.metric"
             "                       FROM work_item_estimates e"
             "                      WHERE e.work_item_id = w.id AND w.started_at IS NOT NULL"
             "                        AND e.at <= w.started_at"
@@ -4503,7 +4508,7 @@ class WorkItems(interface.WorkItems):
             # `clear` a retirées, sinon une estimation effacée avant le début
             # reviendrait par le repli ; il ne reprend pas non plus une ligne
             # antérieure au début.
-            "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source"
+            "  LEFT JOIN LATERAL (SELECT e.minutes, e.estimated_by, e.source, e.metric"
             "                       FROM work_item_estimates e WHERE e.work_item_id = w.id"
             "                        AND coalesce(e.kind, 'human') <> 'clear'"
             "                        AND (w.started_at IS NULL OR e.at > w.started_at)"
