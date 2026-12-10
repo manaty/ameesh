@@ -167,13 +167,15 @@ toutes, même si les premières consomment tout leur temps mural.
 #10223 : une recomposition (unité retirée, gel changé) ou un redémarrage sur
 une cible avancée ne rejoue plus les séries dont la **portée de test** n'a pas
 changé. La portée est le contenu des modules directs, de leurs imports de
-dépôt suivis récursivement, du support de tests importé (`tests/__init__.py`
-compris) et de tous les fichiers suivis non-Python (workflows, scripts,
-données, migrations) qu'un test peut lire ou exécuter sans les importer ; son
-condensé, l'hôte et les entrées d'exécution forment la clé d'un cache privé
-sous l'état local (`paquet-series`). Une portée illisible (import dynamique
-dans `tests/` ou `src/`, parse error, arbre modifié ou hors dépôt) n'est
-**jamais** réutilisée : la série est rejouée.
+dépôt suivis récursivement (lignes continuées jointes, `__init__.py` parents
+compris), du support de tests importé (`tests/__init__.py` compris), de tous
+les fichiers suivis non-Python (workflows, scripts, données, migrations) et
+des `.py` de `scripts/` et `tests/` qu'un test peut lire ou exécuter sans les
+importer ; son condensé, l'hôte et les entrées d'exécution forment la clé
+d'un cache privé sous l'état local (`paquet-series`). Une portée illisible
+(import dynamique non résolu dans `tests/`, parse error, arbre modifié ou
+hors dépôt) n'est **jamais** réutilisée : la série est rejouée ; dans `src/`,
+un import dynamique non résolu fait entrer tout `src/` dans la portée.
 
 #4887/#7740 : sous cette borne, une série directe ne prend plus une part égale
 du budget total (c'est cette part qui la coupait après 29 à 43 s sur
@@ -1444,6 +1446,7 @@ def _source_references(source: Path, prefix: Path) -> list[str] | None:
     except (OSError, UnicodeDecodeError):
         return None
     here = _file_module(prefix, source)
+    joined = re.sub(r"\\\r?\n[ \t]*", " ", text)
     dynamic: list[str] = []
     if re.search(
             r"\b(?:__import__|import_module|spec_from_file_location|"
@@ -1456,7 +1459,7 @@ def _source_references(source: Path, prefix: Path) -> list[str] | None:
         else:
             dynamic = extra
     found: list[str] = []
-    for match in SERIES_IMPORT_RE.finditer(text):
+    for match in SERIES_IMPORT_RE.finditer(joined):
         base = match.group("from")
         names = match.group("names")
         if base is not None:
@@ -1483,11 +1486,14 @@ def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
 
     Un test lit ou exécute des fichiers qu'il n'importe pas : workflows,
     scripts de déploiement, empreintes, consignes, données, migrations hors
-    glob, et les `.py` de `scripts/` chargés par chemin. Tous les fichiers
-    suivis non-Python et les `.py` de `scripts/` entrent dans la portée ; les
-    autres `.py` sont suivis par le graphe d'imports. `git ls-files -s` donne
-    le condensé de blob sans lire le contenu ; un arbre modifié (blobs
-    périmés) est illisible. Hors dépôt git (banc), l'arbre est parcouru.
+    glob, les `.py` de `scripts/` chargés par chemin et les `.py` de `tests/`
+    lus ou énumérés (garde de contrats, `rglob`). Tous les fichiers suivis
+    non-Python, les `.py` de `scripts/` et de `tests/` entrent dans la
+    portée ; les autres `.py` sont suivis par le graphe d'imports. Un retrait
+    d'unité ne change pas les préfixes des unités antérieures, qui restent
+    réutilisés. `git ls-files -s` donne le condensé de blob sans lire le
+    contenu ; un arbre modifié (blobs périmés) est illisible. Hors dépôt git
+    (banc), l'arbre est parcouru.
     """
     import hashlib
     proc = git(prefix, "ls-files", "-s", "-z", check=False)
@@ -1508,7 +1514,8 @@ def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
             if mode == b"160000":  # sous-module : son contenu n'est pas suivi
                 return None
             relative = raw.decode("utf-8", "surrogateescape")
-            if relative.endswith(".py") and not relative.startswith("scripts/"):
+            if relative.endswith(".py") and not relative.startswith(
+                    ("scripts/", "tests/")):
                 continue
             entries.append((relative, blob.decode("ascii")))
         return entries
@@ -1519,7 +1526,8 @@ def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
             continue
         as_posix = relative.as_posix()
         if not path.is_file() or (as_posix.endswith(".py")
-                                  and not as_posix.startswith("scripts/")):
+                                  and not as_posix.startswith(
+                                      ("scripts/", "tests/"))):
             continue
         try:
             data = path.read_bytes()
@@ -1532,12 +1540,13 @@ def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
 def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
     """#10223 : le condensé du contenu qu'une série peut lire.
 
-    Modules directs, imports de dépôt suivis récursivement, support de tests
-    importé (`tests/__init__.py` compris), et tous les fichiers suivis
-    non-Python de l'arbre (workflows, scripts, données, migrations). Deux
-    arbres qui donnent le même condensé ont la même portée : un vert de l'un
-    vaut pour l'autre. None dès qu'un fichier, un import dynamique ou un
-    chemin sort du connu.
+    Modules directs, imports de dépôt suivis récursivement (`__init__.py`
+    parents compris), support de tests importé (`tests/__init__.py` compris),
+    fichiers suivis non-Python, et `.py` de `scripts/` et `tests/` (lus ou
+    énumérés sans import). Deux arbres qui donnent le même condensé ont la
+    même portée : un vert de l'un vaut pour l'autre. None dès qu'un fichier,
+    un import dynamique non résolu dans `tests/` ou un chemin sort du connu ;
+    dans `src/`, un import dynamique non résolu fait entrer tout `src/`.
     """
     import hashlib
     if not prefix.is_dir() or not modules:
@@ -1558,11 +1567,22 @@ def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
             sources[module] = _module_source(root, module)
         return sources[module]
 
+    def parents_of(module: str) -> list[Path]:
+        # `import a.b.c` exécute les `__init__.py` de a, a.b, a.b.c.
+        parts = [part for part in str(module or "").split(".") if part]
+        found: list[Path] = []
+        for index in range(1, len(parts)):
+            parent = source_of(".".join(parts[:index]))
+            if parent is not None and parent.name == "__init__.py":
+                found.append(parent)
+        return found
+
     for module in modules:
         source = source_of(module)
         if source is None:
             return None
         pending.append(source)
+        pending.extend(parents_of(module))
     # Le paquet de tests n'est pas ajouté en bloc : un faux agent ou un
     # utilitaire peut charger du code dynamiquement sans être lu par la série.
     # `tests/__init__.py` est le seul support implicite ; les autres entrent
@@ -1606,6 +1626,7 @@ def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
                 source = source_of(module)
                 if source is not None:
                     pending.append(source)
+                    pending.extend(parents_of(module))
     return digest.hexdigest()
 
 

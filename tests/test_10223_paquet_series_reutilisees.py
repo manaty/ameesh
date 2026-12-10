@@ -353,6 +353,79 @@ class SeriesReuseTest(unittest.TestCase):
         self.assertEqual([call[0] for call in self.calls], ["unité #1"])
         self.assertFalse(runs[0].reused)
 
+    def test_un_import_continue_entre_dans_la_portee(self):
+        """Un import continué par barre oblique inverse n'est pas tronqué."""
+        continued = ("import unittest\n"
+                     "from ameesh import value, \\\n"
+                     "    other\n\n"
+                     "class T(unittest.TestCase):\n"
+                     "    def test_ok(self):\n"
+                     "        self.assertEqual(value.VALUE + other.OTHER, 3)\n")
+        p1 = self.prefix("c1", {"tests/test_u1.py": continued,
+                                "src/ameesh/__init__.py": "",
+                                "src/ameesh/value.py": "VALUE = 1\n",
+                                "src/ameesh/other.py": "OTHER = 2\n"})
+        one = _composition((1,))
+        self.checks(one, {one.units[0].commit: p1})
+        self.calls.clear()
+
+        p2 = self.prefix("c2", {"tests/test_u1.py": continued,
+                                "src/ameesh/__init__.py": "",
+                                "src/ameesh/value.py": "VALUE = 1\n",
+                                "src/ameesh/other.py": "OTHER = 3\n"})
+        runs, _faulty, _ = self.checks(
+            one, {one.units[0].commit: p2},
+            cache=paquet_auto.SeriesCache(root=self.cache_root))
+        self.assertEqual([call[0] for call in self.calls], ["unité #1"])
+        self.assertFalse(runs[0].reused)
+
+    def test_un_fichier_de_tests_non_importe_entre_dans_la_portee(self):
+        """Des tests lisent tests/*.py sans les importer (garde, énumération)."""
+        reader = ("import pathlib\nimport unittest\n\n"
+                  "REPO = pathlib.Path(__file__).resolve().parents[1]\n\n"
+                  "class T(unittest.TestCase):\n"
+                  "    def test_ok(self):\n"
+                  "        (REPO / 'tests' / 'test_cluster.py').read_text()\n")
+        p1 = self.prefix("t1", {"tests/test_u1.py": reader,
+                                "tests/test_cluster.py": "A\n"})
+        one = _composition((1,))
+        self.checks(one, {one.units[0].commit: p1})
+        self.calls.clear()
+
+        p2 = self.prefix("t2", {"tests/test_u1.py": reader,
+                                "tests/test_cluster.py": "B\n"})
+        runs, _faulty, _ = self.checks(
+            one, {one.units[0].commit: p2},
+            cache=paquet_auto.SeriesCache(root=self.cache_root))
+        self.assertEqual([call[0] for call in self.calls], ["unité #1"])
+        self.assertFalse(runs[0].reused)
+
+    def test_un_init_de_paquet_parent_entre_dans_la_portee(self):
+        """`import a.b.c` exécute les __init__.py des paquets parents."""
+        consumer = ("import unittest\n\n"
+                    "from ameesh.modules.dev.merge import MERGE\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertEqual(MERGE, 1)\n")
+        tree = {"tests/test_u1.py": consumer,
+                "src/ameesh/__init__.py": "# racine\n",
+                "src/ameesh/modules/__init__.py": "# modules\n",
+                "src/ameesh/modules/dev/__init__.py": "# dev\n",
+                "src/ameesh/modules/dev/merge.py": "MERGE = 1\n"}
+        p1 = self.prefix("i1", tree)
+        one = _composition((1,))
+        self.checks(one, {one.units[0].commit: p1})
+        self.calls.clear()
+
+        bumped = dict(tree)
+        bumped["src/ameesh/modules/dev/__init__.py"] = "# dev v2\n"
+        p2 = self.prefix("i2", bumped)
+        runs, _faulty, _ = self.checks(
+            one, {one.units[0].commit: p2},
+            cache=paquet_auto.SeriesCache(root=self.cache_root))
+        self.assertEqual([call[0] for call in self.calls], ["unité #1"])
+        self.assertFalse(runs[0].reused)
+
     def test_une_portee_illisible_n_est_pas_reutilisee(self):
         """Un import dynamique peut lire hors graphe : la série se rejoue."""
         dynamic = ("import importlib\nimport os\n"
