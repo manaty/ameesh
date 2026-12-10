@@ -176,22 +176,43 @@ def final_answer(data: dict) -> str | None:
 LOCAL_LEASE = re.compile(r"([A-Za-z0-9._-]{1,64})@([A-Za-z0-9._-]{1,253})")
 
 
+def strict_canons(cfg) -> list | None:
+    """#10070: EVERY configured canon, or None.
+
+    `canon.load_configured` skips an unreadable canon and a duplicate id: fine
+    for display, not for an identity proof, since the canon it drops may
+    declare the same host with another responsible. Here one canon that does
+    not load, or two with the same id, and no owner is proven (fail closed).
+    """
+    try:
+        from . import canon as canon_mod
+        out = []
+        for index, entry in enumerate(canon_mod.configured(cfg)):
+            loaded = canon_mod.from_config(cfg) if index == 0 \
+                else canon_mod.from_config(cfg, entry=entry)
+            if any(c.id == loaded.id for c in out):
+                return None
+            out.append(loaded)
+        return out
+    except Exception:  # noqa: BLE001 - canon illisible : aucun owner prouvé
+        return None
+
+
 def local_owner(cfg, user: str, host: str) -> str | None:
     """#10070: `human:X` when this local attach is X's own, else None.
 
     The proof comes from the canon only (fail closed): the lease host is this
     host, every configured canon that declares the Host card resolves its
     `responsible` (`canon.resolve_human`, strict) to the same `human:X`, none
-    of them is untrusted, and `user@host` is one of X's `local_accounts` in
-    those canons. Anything else (no owner, another user, canons that
-    disagree, unreadable canon) keeps the lease suffix, whose go stays refused.
+    of them is untrusted, every configured canon loads (`strict_canons`), and
+    `user@host` is one of X's `local_accounts` in those canons. Anything else
+    (no owner, another user, canons that disagree, an unreadable or duplicate
+    canon) keeps the lease suffix, whose go stays refused.
     """
     if cfg is None or not user or not host or host != getattr(cfg, "host", None):
         return None
-    try:
-        from . import canon as canon_mod
-        canons = canon_mod.load_configured(cfg)
-    except Exception:  # noqa: BLE001 - canon illisible : aucun owner prouvé
+    canons = strict_canons(cfg)
+    if canons is None:
         return None
     owners: set[str | None] = set()
     accounts: set[str] = set()

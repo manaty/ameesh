@@ -44,7 +44,7 @@ class HumanAuthorTest(PgTestCase):
         self.addCleanup(env.stop)
 
     def author(self, canons, owner=None):
-        with mock.patch.object(canon, "load_configured", return_value=canons):
+        with mock.patch.object(A, "strict_canons", return_value=canons):
             return A.human_author(binding(owner or self.local), self.cfg)
 
     def owned(self, **kwargs):
@@ -97,9 +97,41 @@ class HumanAuthorTest(PgTestCase):
                          "human:alice@%s" % self.host)
 
     def test_canon_illisible(self):
-        with mock.patch.object(canon, "load_configured", side_effect=RuntimeError("x")):
+        with mock.patch.object(A, "strict_canons", return_value=None):
             self.assertEqual(A.human_author(binding(self.local), self.cfg),
                              "human:alice@%s" % self.host)
+
+    def loaded(self, *results):
+        """`strict_canons` over two configured canons whose loads give `results`."""
+        entries = (SimpleNamespace(path="/a"), SimpleNamespace(path="/b"))
+        with mock.patch.object(canon, "configured", return_value=entries), \
+                mock.patch.object(canon, "from_config", side_effect=list(results)):
+            return A.strict_canons(self.cfg)
+
+    def test_chargement_partiel_refuse(self):
+        """B ameesh-cx2 : un canon configuré illisible ne laisse pas l'autre prouver."""
+        owned = self.owned()
+        owned.id = "un"
+        self.assertIsNone(self.loaded(owned, canon.CanonError("illisible")))
+        self.assertIsNone(self.loaded(canon.CanonError("illisible"), owned))
+        with mock.patch.object(canon, "configured", return_value=(SimpleNamespace(),) * 2), \
+                mock.patch.object(canon, "from_config",
+                                  side_effect=[owned, canon.CanonError("x")]):
+            self.assertEqual(A.human_author(binding(self.local), self.cfg),
+                             "human:alice@%s" % self.host)
+
+    def test_identifiants_en_double_refuses(self):
+        one, two = self.owned(), a_canon([host(self.host, "human:bob")], [member("bob")])
+        one.id = two.id = "meme"
+        self.assertIsNone(self.loaded(one, two))
+
+    def test_tous_les_canons_charges(self):
+        one, two = self.owned(), self.owned()
+        one.id, two.id = "un", "deux"
+        self.assertEqual(self.loaded(one, two), [one, two])
+        with mock.patch.object(canon, "configured", return_value=(SimpleNamespace(),) * 2), \
+                mock.patch.object(canon, "from_config", side_effect=[one, two]):
+            self.assertEqual(A.human_author(binding(self.local), self.cfg), ALICE)
 
     def test_grant_distant_prioritaire(self):
         with mock.patch.dict("os.environ", {attach_session.ENV_HUMAN: "human:bob"}):
@@ -122,7 +154,7 @@ class AccordDeBoutEnBoutTest(AccordBase):
         self.canons = [a_canon([host(h, ALICE)], [member("alice", "alice@%s" % h)])]
 
     def receipt_from_attach(self, user):
-        with mock.patch.object(canon, "load_configured", return_value=self.canons):
+        with mock.patch.object(A, "strict_canons", return_value=self.canons):
             author = A.human_author(binding("attach:%s@%s" % (user, self.cfg.host)),
                                     self.cfg)
         request = make_request(ALICE)

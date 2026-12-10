@@ -125,11 +125,13 @@ The prompt's author (#10070) is, first, the human of a verified distant grant
 `human:X` when the canon proves the station is X's: the lease host is this
 host, every configured canon that declares the Host card resolves its
 `responsible` (`canon.resolve_human`) to the same `human:X`, none is
-untrusted, and `<user>@<host>` is one of X's `local_accounts`. A go typed
-there is then an accord of X (#7631, `check_accord_entry` compares the author
-with the approver). Otherwise (no owner, another user, canons that disagree,
-unreadable canon) the author stays `human:<user>@<host>` and its go is
-refused. Entries written before #10070 are not rewritten: retype the go.
+untrusted, and `<user>@<host>` is one of X's `local_accounts`. Every
+configured canon must load, with distinct ids: one canon that does not load
+(or a duplicate id) could declare the host with another responsible, so no
+owner is proven. A go typed there is then an accord of X (#7631,
+`check_accord_entry` compares the author with the approver). Otherwise (no
+owner, another user, canons that disagree, an unreadable or duplicate canon)
+the author stays `human:<user>@<host>` and its go is refused. Entries written before #10070 are not rewritten: retype the go.
 
 ## Readable thread and retention
 
