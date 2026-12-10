@@ -207,9 +207,10 @@ def add_parsers(work_sub, func) -> None:
     p_plan.add_argument("--project", action="append", metavar="PROJECT",
                         help="read the project dispatch plan and waiting reasons; #10057: "
                              "repeat it to read up to %d projects in one invocation "
-                             "(schema ameesh-project-plans/1, one entry per project, "
-                             "an unknown or unreadable project is an error entry and "
-                             "the exit code is 1)" % MAX_PLAN_PROJECTS)
+                             "(schema ameesh-project-plans/1, one entry per project; "
+                             "#10178: an unknown project is read like a single read, "
+                             "empty plan with known: false; an unreadable project is "
+                             "an error entry and the exit code is 1)" % MAX_PLAN_PROJECTS)
     p_plan.add_argument("--executor", metavar="NAME",
                         help="#6043: with --project, the lots reserved to this external "
                              "executor count as ready for it (every project read)")
@@ -522,9 +523,10 @@ def _print_project_plan(project: str, out: dict) -> None:
 
 def _project_plans(db, names, executor, as_json: bool, cfg=None) -> int:
     """#10057 : plusieurs projets en une invocation, une connexion. Chaque
-    projet lu porte le payload mono-projet ; un projet inconnu ou illisible
-    est une entrée d'erreur (jamais un plan vide) et le code de sortie vaut 1.
-    Doublons : première occurrence gardée, ordre de la ligne de commande."""
+    projet lu porte le payload mono-projet ; un projet illisible est une
+    entrée d'erreur et le code de sortie vaut 1. #10178 : un projet inconnu
+    rend, comme la lecture simple, son plan vide (`known: false`), pour que
+    son premier lot puisse être créé. Doublons : première occurrence gardée, ordre de la ligne de commande."""
     from . import work_projects
     projects = list(dict.fromkeys(str(name).strip() for name in names))
     if len(projects) > MAX_PLAN_PROJECTS:
@@ -536,13 +538,10 @@ def _project_plans(db, names, executor, as_json: bool, cfg=None) -> int:
     for project in projects:
         if not project:
             error = {"code": "invalid-project", "message": "empty project name"}
-        elif project not in known:
-            error = {"code": "unknown-project",
-                     "message": "unknown project %r: neither a configured canon's nor "
-                                "`github.projects` nor a lot's project" % project}
         else:
             try:
                 entries.append({"project": project, "ok": True,
+                                "known": project in known,
                                 "plan": _project_plan(db, project, executor)})
                 continue
             except Exception as exc:  # un projet illisible n'arrête pas les autres
