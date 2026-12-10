@@ -570,7 +570,13 @@ class Selection:
         #: avant la fin de sa part, n'est jamais effacé par le run incomplet.
         verdicts = None
         if self.fallback:
-            refused = [c for c in unique if c not in ("run-incomplete", "run-red")]
+            #: #10091 (B cx2) : `gate-preempted` est une indisponibilité
+            #: d'infrastructure, pas un refus de la preuve. Un échec nommé du
+            #: lot reste rouge même si la porte a arrêté le run ensuite ; seul,
+            #: `gate-preempted` laisse la preuve non concluante.
+            refused = [c for c in unique
+                       if c not in ("run-incomplete", "run-red",
+                                    "gate-preempted")]
             verdicts = _fallback_verdicts(
                 self, executed=set(executed), fins_par_part=fins_par_part,
                 red=red, failed=failed, environment=environment,
@@ -659,7 +665,8 @@ def _verdict_parts(selection: Selection) -> dict[str, list[dict]]:
 def _verdict_state(kind: str, parts: Sequence[dict], *,
                    executed, fins_par_part: dict, red, failed, environment,
                    failed_by_part: dict, excluded_names, refused,
-                   skipped_contracts, outcome: str) -> dict:
+                   skipped_contracts, outcome: str,
+                   declared: Sequence[str] = ()) -> dict:
     """#10091 : l'état d'une preuve du repli, concluant vert ou rouge.
 
     Vert : chaque part de la preuve a sa fin ``succes``, chaque module attendu
@@ -668,8 +675,17 @@ def _verdict_state(kind: str, parts: Sequence[dict], *,
     et hors module exclu du guest (canon §3) —, y compris avant la fin de sa
     part : un rouge ne se perd pas dans une part coupée. Non concluant
     autrement (part sans fin, module muet, contrat sauté, part finie en échec
-    sans test nommé) : le budget ou l'infrastructure n'est pas un vert."""
+    sans test nommé) : le budget ou l'infrastructure n'est pas un vert.
+
+    #10091 (B cx2) : `declared` porte les contrats déclarés par la sélection.
+    Un contrat promu dans la part du lot (test changé, témoin ou importateur)
+    reste un contrat : son échec ou son absence ne peut donc pas laisser la
+    preuve des contrats verte."""
     planned: list[str] = []
+    for name in declared:
+        text = str(name)
+        if text not in planned and text not in excluded_names:
+            planned.append(text)
     for part in parts:
         for name in part.get("modules") or ():
             text = str(name)
@@ -753,7 +769,9 @@ def _fallback_verdicts(selection: Selection, *, executed, fins_par_part,
                 fins_par_part=fins_par_part, red=red, failed=failed,
                 environment=environment, failed_by_part=failed_by_part,
                 excluded_names=excluded_names, refused=refused,
-                skipped_contracts=skipped_contracts, outcome=outcome)
+                skipped_contracts=skipped_contracts, outcome=outcome,
+                declared=(selection.contracts
+                          if kind == VERDICT_CONTRACTS else ()))
             for kind in VERDICT_KINDS}
 
 

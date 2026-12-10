@@ -51,7 +51,7 @@ class VerdictFixture(unittest.TestCase):
                         for name in names)
         return pv.Selection(
             head="a" * 40, base="b" * 40, modules=modules,
-            parts=tuple(parts),
+            parts=tuple(parts), contracts=tuple(contracts),
             fallback={"cause": "selection-full",
                       "causes": ["selection-full"],
                       "changed_tests": list(lot),
@@ -188,6 +188,54 @@ class BlockingLotRedTest(VerdictFixture):
         self.assertEqual(calls.report_state(got), "red")
         self.assertIn("prevalidation: ROUGE",
                       calls.freeze_line({"state": "red", "report": got}))
+
+    def test_gate_preempted_does_not_erase_a_named_lot_red(self):
+        # B cx2 : la porte peut arrêter le run après un échec nommé du lot.
+        # `gate-preempted` est une indisponibilité d'infrastructure : il ne
+        # doit pas transformer ce rouge en preuve non concluante.
+        test = "tests.test_lot.T.test_x"
+        got = self.proof(
+            self.selection(),
+            outcome="gate-preempted",
+            modules=("test_lot",),
+            failed=(test,), failed_by_part={"psycopg:1": (test,)})
+        self.assertIn("gate-preempted", got["causes"])
+        self.assertEqual(got["verdicts"]["lot"]["state"], "red")
+        self.assertTrue(got["verdicts"]["lot"]["conclusive"])
+        self.assertEqual(calls.report_state(got), "red")
+        self.assertIn("prevalidation: ROUGE",
+                      calls.freeze_line({"state": "red", "report": got}))
+
+    def test_a_promoted_contract_failure_is_not_lost(self):
+        # B cx2 : un contrat promu dans la part du lot reste un contrat. Son
+        # échec ne peut pas laisser la preuve des contrats verte.
+        test = "tests.test_c1.T.test_x"
+        selection = self.selection(lot=("test_lot", "test_c1"),
+                                   contracts=("test_c2",))
+        selection = replace(selection, contracts=("test_c1", "test_c2"))
+        got = self.proof(
+            selection,
+            modules=("test_lot", "test_imp", "test_c2"),
+            fins={"psycopg:1": "succes", "psycopg:2": "succes",
+                  "psycopg:3": "succes"},
+            failed=(test,), failed_by_part={"psycopg:1": (test,)})
+        self.assertEqual(got["verdicts"]["contracts"]["state"], "red")
+        self.assertIn(test, got["verdicts"]["contracts"]["failed"])
+
+    def test_a_promoted_contract_absence_is_not_green(self):
+        # B cx2 : absent du run, le contrat promu manque à la preuve des
+        # contrats ; elle reste non concluante, jamais verte.
+        selection = self.selection(lot=("test_lot", "test_c1"),
+                                   contracts=("test_c2",))
+        selection = replace(selection, contracts=("test_c1", "test_c2"))
+        got = self.proof(
+            selection,
+            modules=("test_lot", "test_imp", "test_c2"),
+            fins={"psycopg:1": "succes", "psycopg:2": "succes",
+                  "psycopg:3": "succes"})
+        self.assertEqual(got["verdicts"]["contracts"]["state"], "incomplete")
+        self.assertIn("test_c1", got["verdicts"]["contracts"]["missing"])
+        self.assertIn("test_c1", got["verdicts"]["contracts"]["why"])
 
     def test_a_contract_red_blocks_but_leaves_the_lot_green(self):
         test = "tests.test_c1.T.test_x"
