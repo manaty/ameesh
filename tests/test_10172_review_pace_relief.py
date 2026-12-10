@@ -167,7 +167,7 @@ class MixedHoldTest(unittest.TestCase):
 
 
 class RunnerReliefTest(unittest.TestCase):
-    """`AgentWorker._pace_relief_spec` : la continuité de session tient (B ameesh-dev3)."""
+    """`AgentWorker._pace_relief_plan/_turn` : la continuité de session tient (B ameesh-dev3)."""
 
     def spec(self, session_account, *, session_harness="codex", pace_only=True):
         from types import SimpleNamespace
@@ -203,7 +203,8 @@ class RunnerReliefTest(unittest.TestCase):
                                   return_value=SimpleNamespace(ok=False, pace_only=pace_only)), \
                 mock.patch.object(account_budget, "reason", return_value=""), \
                 mock.patch.object(runner.cost_mod, "CostBook"):
-            out = runner.AgentWorker._pace_relief_spec(worker)
+            plan = runner.AgentWorker._pace_relief_plan(worker)
+            out = None if plan is None else runner.AgentWorker._pace_relief_turn(worker, plan)
         return out, worker
 
     def test_same_session_account_serves_the_review_request(self):
@@ -228,6 +229,73 @@ class RunnerReliefTest(unittest.TestCase):
     def test_past_the_relief_cap_keeps_the_pause(self):
         out, _worker = self.spec("primary", pace_only=False)
         self.assertIsNone(out)
+
+
+
+from tests.test_8552_sonde_courrier import ProbeMailBase, PROBE  # noqa: E402
+
+
+class PickGuardsTest(ProbeMailBase):
+    """B ameesh-dev5 (gel #53048) : le tour d'exception passe par les gardes
+    du flux normal — sonde de retour (#8552), déplacement de conversation
+    (#7050) — avant de servir la demande de relecture."""
+
+    def relief_worker(self):
+        from unittest import mock
+        _runner, worker = self.worker()
+        request = {"id": 0, "kind": "request", "work_item_id": 7,
+                   "payload": {"review_designation": {"lot": 7}}}
+        plan = {"messages": [request], "family": "codex", "starved": [7, 8, 9],
+                "reason": PACE}
+        served = []
+
+        def turn(p):
+            served.append(p)
+            return {"kind": "mail", "ids": [0], "relief": True}
+        for name, value in (("budget_ok", lambda: False),
+                            ("_pace_relief_plan", lambda: plan),
+                            ("_pace_relief_turn", turn)):
+            patcher = mock.patch.object(worker, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return worker, served
+
+    def test_relief_turn_is_served_after_the_guards(self):
+        self.returning()
+        self.open_claims()
+        worker, served = self.relief_worker()
+        spec = worker.pick()
+        self.assertIsNotNone(spec)
+        self.assertTrue(spec.get("relief"))
+        self.assertEqual(spec["ids"], [0])
+        self.assertEqual(len(served), 1)
+
+    def test_probe_return_window_holds_the_relief_turn(self):
+        self.ordinary()
+        self.returning()
+        worker, served = self.relief_worker()
+        self.probe()
+        self.assertTrue(worker.probe_return_window())
+        self.assertIsNone(worker.pick())
+        self.assertEqual(served, [])
+
+    def test_conversation_move_holds_the_relief_turn(self):
+        from unittest import mock
+        self.returning()
+        self.open_claims()
+        worker, served = self.relief_worker()
+        with mock.patch.object(worker, "_conversation_move_open", lambda: True):
+            self.assertIsNone(worker.pick())
+        self.assertEqual(served, [])
+
+    def test_host_not_ready_holds_the_relief_turn(self):
+        from unittest import mock
+        self.returning()
+        self.open_claims()
+        worker, served = self.relief_worker()
+        with mock.patch.object(worker, "host_ready", lambda: False):
+            self.assertIsNone(worker.pick())
+        self.assertEqual(served, [])
 
 
 if __name__ == "__main__":
