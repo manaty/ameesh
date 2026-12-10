@@ -2428,15 +2428,60 @@ def exclude_discards(requested: list[int], reasons: list[str],
     return discards
 
 
+#: #10237 : fusions de la cible remontées au plus pour relire une composition.
+TARGET_MERGE_DEPTH = 8
+
+
+def target_merge_parent(repo: Path, head: str, target: str | None) -> str | None:
+    """#10237 : le premier parent de `head` si `head` n'est qu'une fusion
+    propre de la cible dans le paquet, sinon None.
+
+    Propre : deux parents, le second contenu dans `origin/<cible>`, et l'arbre
+    de `head` égal à la fusion mécanique des deux parents (aucune retouche à
+    la main). La composition du paquet est alors celle du premier parent.
+    """
+    if not target:
+        return None
+    parents = out(repo, "rev-list", "--parents", "-n", "1", head,
+                  check=False).split()[1:]
+    tip = rev(repo, "origin/" + target)
+    if len(parents) != 2 or not tip:
+        return None
+    if git(repo, "merge-base", "--is-ancestor", parents[1], tip,
+           check=False).returncode != 0:
+        return None
+    merged = git(repo, "merge-tree", "--write-tree", parents[0], parents[1],
+                 check=False)
+    tree = _decode(merged.stdout).split("\n", 1)[0].strip()
+    if merged.returncode != 0 or not tree or tree != tree_of(repo, head):
+        return None
+    return parents[0]
+
+
 def composition_text(repo: Path, head: str, name: str, *,
-                     target: str | None = None, carrier: int = 0) -> str:
-    """#7477: exact receipt first, historical Git rendering on absence."""
+                     target: str | None = None, carrier: int = 0,
+                     through_target_merge: bool = False) -> str:
+    """#7477: exact receipt first, historical Git rendering on absence.
+
+    `through_target_merge` (#10237, récidive de #9922) : une tête sans reçu
+    ni manifeste qui n'est qu'une fusion propre de la cible (`main` fusionnée
+    à la main dans le paquet, puis gelée) se relit sur son premier parent.
+    Réservé aux lecteurs qui recomposent ou situent (tic, --keep-composition),
+    jamais à la publication d'une tête.
+    """
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from ameesh import packet_snapshot
-    text = packet_snapshot.text(checkout=str(repo), head=head,
-        branch=package_branch(name), target=target, package_id=carrier or None,
-        fallback=lambda: _decode(git(repo, "show",
-            "%s:%s" % (head, manifest_rel(name)), check=False).stdout))
+    read = head
+    for _ in range(TARGET_MERGE_DEPTH + 1):
+        text = packet_snapshot.text(checkout=str(repo), head=read,
+            branch=package_branch(name), target=target, package_id=carrier or None,
+            fallback=lambda: _decode(git(repo, "show",
+                "%s:%s" % (read, manifest_rel(name)), check=False).stdout))
+        if text or not through_target_merge:
+            break
+        read = target_merge_parent(repo, read, target)
+        if not read:
+            break
     if not text:
         raise InputError("composition illisible à la tête %s" % head)
     return text
@@ -2450,7 +2495,8 @@ def composition_manifest(repo: Path, reference: str, name: str, *,
         raise InputError("--keep-composition : référence %r introuvable" % reference)
     rel = manifest_rel(name)
     try:
-        return composition_text(repo, sha, name, target=target, carrier=carrier)
+        return composition_text(repo, sha, name, target=target, carrier=carrier,
+                                through_target_merge=True)
     except InputError as error:
         raise InputError(
             "--keep-composition : %s illisible sur %s : %s"

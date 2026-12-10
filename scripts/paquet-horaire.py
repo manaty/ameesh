@@ -906,8 +906,11 @@ def manifest_at(ctx: Context, item: dict, sha: str) -> str:
     from ameesh.packet_snapshot import SnapshotError
     from ameesh.db import DbError
     try:
+        # #10237 : une fusion propre de la cible poussée à la main se relit
+        # sur la composition qu'elle porte, sans faire échouer le tic.
         return auto.composition_text(ctx.repo, sha, name,
-                                     target=ctx.target, carrier=int(item["id"]))
+                                     target=ctx.target, carrier=int(item["id"]),
+                                     through_target_merge=True)
     except (auto.InputError, SnapshotError, DbError) as exc:
         raise HoraireError("composition de %s illisible sur %s : %s"
                            % (branch, sha[:12], exc)) from exc
