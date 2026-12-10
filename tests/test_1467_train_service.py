@@ -146,6 +146,31 @@ class TrainServiceTest(unittest.TestCase):
         self.assertIsNone(service._refused_by)
         work.land_holder.assert_called_with(train_runner.SERVICE_LEASE_KEY)
 
+    def test_10236_a_busy_passage_names_its_holder_once_per_holder(self):
+        passage = mock.Mock()
+        passage.project.name = "nexlink"
+        passage.scheduled_step.side_effect = [
+            ({"result": "busy", "holder": "ticket train:a epoch 3"}, 700)] * 2 + [
+            ({"result": "ci"}, 800), ({"result": "busy", "holder": "ticket train:a epoch 3"}, 900)]
+        service = self.service(passage)
+        with mock.patch("ameesh.scoped_db.ScopedDb", return_value=mock.Mock()):
+            for now in (100, 200, 300, 400):
+                service.pass_once(0, now)
+        lines = [c.args[0] for c in service.report.call_args_list]
+        self.assertEqual(lines, ["train passage nexlink busy: target reservation not "
+                                 "acquired (ticket train:a epoch 3)"] * 2)
+
+    def test_10236_busy_holder_reads_the_ticket_and_the_lock(self):
+        runtime = mock.Mock()
+        runtime.ledger.load.return_value = {"reservation": {
+            "owner": "train:r6", "epoch": 3816, "deadline": 0}}
+        runtime.ledger.ops.land_holder.return_value = None
+        self.assertEqual(train_runner.Passage._busy_holder(runtime),
+                         "ticket train:r6 epoch 3816 until 1970-01-01T00:00:00Z; lock free")
+        runtime.ledger.load.side_effect = RuntimeError("down")
+        self.assertEqual(train_runner.Passage._busy_holder(runtime),
+                         "unreadable (RuntimeError)")
+
     def test_stop_prevents_new_connection_and_passage(self):
         passage = mock.Mock()
         service = self.service(passage)

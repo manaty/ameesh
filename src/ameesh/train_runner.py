@@ -553,6 +553,16 @@ class Passage:
         engine.epoch = self.epoch
         try:
             result = engine.step(now)
+            expired = getattr(runtime.ledger, "expired_promoting", None)
+            if isinstance(result, dict) and result.get("result") == "refused" \
+                    and engine.epoch is not None and callable(expired) and expired():
+                # #10236: a dead ticket's plan the target does not settle
+                # (neither base nor head) goes to the pilot, lock released.
+                runtime.release(engine.epoch)
+                engine.epoch = None
+                result["released"] = True
+            if isinstance(result, dict) and result.get("result") == "busy":
+                result["holder"] = self._busy_holder(runtime)
             adopted = getattr(runtime.ledger, "adopted", None)
             if adopted:
                 self.notify("train reservation adopted from %s (epoch %s -> %s)" % (
@@ -565,6 +575,22 @@ class Passage:
             self.epoch = engine.epoch
             self.maintenance_at = (runtime.ledger.next_maintenance()
                 if self.reservation is not None and self.epoch is not None else None)
+
+
+    @staticmethod
+    def _busy_holder(runtime):
+        """#10236: the ticket and target lock behind a "busy", for the journal."""
+        try:
+            ticket = (runtime.ledger.load() or {}).get("reservation") or {}
+            lock = runtime.ledger.ops.land_holder(runtime.ledger.key) or {}
+        except Exception as exc:  # noqa: BLE001 - a diagnostic, never a guard
+            return "unreadable (%s)" % type(exc).__name__
+        when = ticket.get("deadline")
+        when = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+                if isinstance(when, (int, float)) else "?")
+        return "ticket %s epoch %s until %s; lock %s" % (
+            ticket.get("owner") or "none", ticket.get("epoch", "?"), when,
+            lock.get("owner") or "free")
 
 
 class Service:
@@ -592,6 +618,8 @@ class Service:
         self._role_held = None
         #: #10236: owner of the lease last reported as refusing this service.
         self._refused_by = None
+        #: #10236: last "busy" holder reported per passage, None when not busy.
+        self._busy = {}
         for passage in self.passages:
             passage.guard = lease.effect if lease is not None else None
             passage.lease = lease
@@ -685,6 +713,7 @@ class Service:
         try:
             with self._heartbeat():
                 result, deadline = self.passages[index].scheduled_step(db, now)
+            self._report_busy(index, result)
             if isinstance(result, dict) and result.get("result") in (
                     "landed", "invalidated", "abandoned"):
                 # #9866: the target just freed (landed, invalidated or
@@ -752,6 +781,21 @@ class Service:
             finally:
                 if db is not None:
                     db.close()
+
+    def _report_busy(self, index, result):
+        """#10236: say once, per holder, why a passage could not take its target.
+
+        "busy" was silent and rechecked every BUSY_RECHECK_S: a dead ticket
+        kept a train stuck for hours with nothing in the journal."""
+        holder = None
+        if isinstance(result, dict) and result.get("result") == "busy":
+            holder = result.get("holder") or "?"
+        if self._busy.get(index) == holder:
+            return
+        self._busy[index] = holder
+        if holder is not None:
+            self.report("train passage %s busy: target reservation not acquired (%s)"
+                        % (self.passages[index].project.name, holder))
 
     def maintain_once(self, index, now):
         from .scoped_db import ScopedDb
