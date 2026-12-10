@@ -1,6 +1,6 @@
 {
- "_generated": "2026-12-08",
- "_source": "#10064 (08/12/2026) : le paquet h-13 (run 48159552730, tête d0d8a9c53, 24 parts vertes) mesure le placement : ci-2 sur AMD EPYC 7401P (PSI cpu 75,5 %) contre ci-1/ci-3 sur 7402P (PSI 67,0 et 48,2), d'après les lignes #8532. À poids 0,95, les parts de ci-2 (5 094 s psql et 3 002 s psycopg estimées, contre 5 362 et 3 160 sur ci-1/ci-3, soit 5 % de moins) durent 31,8-38,1 min quand celles de ci-1/ci-3 durent 16,8-25,8 : vitesse relative 0,5. Le 0,95 de #10060 venait d'un quotient « secondes de tests / mur » (24,4 / 23,8 / 23,9) qui ne mesure pas la vitesse (les tests ralentissent avec l'hôte, le quotient s'annule) et d'un run (h-11, 48130871801) déjà à 0,5, où ci-2 recevait des parts plus légères (23,1-25,8 min) ; la part psql 5/12 de ci-3, 31,6 min au h-11, dure 22,1 min au h-13. 0,5 est la vitesse de #10055 ; h-13 écarte 0,95 et h-11 à 0,5 donnait 23,1-25,8 min sur ci-2. Remesurer quand le placement change : la ligne #8532 de chaque part donne CPU et PSI.",
+ "_generated": "2026-12-10",
+ "_source": "#10163 (10/12/2026) : depuis le 09/12 vers 02:00Z, ameesh-ci-3 tourne sur AMD EPYC 7401P (lignes #8532), comme ci-2 ; ci-1 reste sur 7402P. À poids 1,0, les parts psql et psycopg 5-8/12 de ci-3 (6 900-8 812 s estimées, comme celles de ci-1) durent 48-57 min contre 24-30 min sur ci-1 : psql 5/12 atteint son échéance de 57 min dans les paquets h-04 à h-09 du 09/12 (runs 48224119901 à 48366607350) et dure 54 min dans h-03 (48207167763), alors que les mêmes parts duraient 24-29 min le 08/12 sur 7402P (run 48180516198). ci-3 passe donc à 0,5, la vitesse de ci-2 sur le même CPU (#10055, #10064). #10064 (08/12) : ci-2 sur 7401P mesuré à 0,5 (paquet h-13, run 48159552730). Remesurer quand le placement change : la ligne #8532 de chaque part donne CPU et PSI.",
  "hosts": {
   "ameesh-ci-1": {
    "runners": 8,
@@ -12,7 +12,7 @@
   },
   "ameesh-ci-3": {
    "runners": 8,
-   "speed": 1.0
+   "speed": 0.5
   }
  }
 }
