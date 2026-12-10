@@ -26,7 +26,9 @@ from . import (merge_queue, radar, resolutions, storage, train, train_admissions
 #: until it can acquire it again. #3134: the runner's shutdown closes it even
 #: when a passage outlives the stop (the process then exits immediately); the
 #: TTL only covers a crash. 900 s is kept: the lease is renewed between
-#: passages only, and a passage (prevalidation, CI read) may exceed 300 s.
+#: passages and, #10217, by a heartbeat during a passage (a composition that
+#: scans every member's history exceeded 900 s; another runner then took the
+#: lease, adopted the target and refused every save of the running passage).
 #: #3142: its holder adopts the target reservations a previous holder's
 #: runner left behind (`train_store.Ledger.adopt`), fenced by a new epoch.
 SERVICE_LEASE_KEY = "train-service"
@@ -64,6 +66,9 @@ BUSY_RECHECK_S = 600.0
 #: flight (push, promotion, SQL write) before releasing the lease. Far below
 #: the runner units' `TimeoutStopSec`; past it the lease expires with its TTL.
 SERVICE_STOP_EFFECT_S = 120.0
+#: #10217: how long the end of a passage waits for its lease heartbeat to stop
+#: (a renewal in flight); the thread is a daemon and only ever renews.
+HEARTBEAT_JOIN_S = 5.0
 
 
 class HostLease:
@@ -108,6 +113,14 @@ class HostLease:
         self.lock = threading.RLock()
         self.closed = False
         self.depth = 0
+        # #10217: the epoch is guarded by its own lock, never by `lock`. An
+        # effect holds `lock` for its whole duration (an enrolment scanning
+        # every member's history took 7 min 45): the passage heartbeat's
+        # `renew` must not wait behind it, or the lease expires under a live
+        # passage. `close` still waits for the effect in flight on `lock`,
+        # then takes `state` in `release` (order lock -> state, never the
+        # reverse).
+        self.state = threading.Lock()
 
     def bind_role(self, name: str, epoch: int | None) -> bool:
         """Bind the service key to the role tenure; True when the key changed.
@@ -130,7 +143,7 @@ class HostLease:
     def acquire(self, db, now=None):
         """Take the service lease; False when another host holds it."""
         now = self.clock() if now is None else float(now)
-        with self.lock:
+        with self.state:
             if self.closed:
                 self.epoch, self.next_at = None, now + self.retry
                 return False
@@ -144,8 +157,10 @@ class HostLease:
     def renew(self, db, now=None):
         """Keep the same epoch; False when the lease is gone."""
         now = self.clock() if now is None else float(now)
-        with self.lock:
-            if self.epoch is None:
+        with self.state:
+            # #10217: a close kept the lease under an effect in flight so that
+            # it expires with its TTL; the heartbeat must not extend it.
+            if self.epoch is None or self.closed:
                 return False
             epoch = storage.of(db).work.land_lock(self.key, self.owner, self.ttl,
                                                   epoch=self.epoch)
@@ -157,7 +172,7 @@ class HostLease:
 
     def release(self, db):
         """Release this service's lease; never touch another holder's."""
-        with self.lock:
+        with self.state:
             if self.epoch is None:
                 return False
             epoch, self.epoch = self.epoch, None
@@ -666,7 +681,8 @@ class Service:
             return retry
         db = ScopedDb(self.cfg, family="runner.scoped.train.pass")
         try:
-            result, deadline = self.passages[index].scheduled_step(db, now)
+            with self._heartbeat():
+                result, deadline = self.passages[index].scheduled_step(db, now)
             if isinstance(result, dict) and result.get("result") in (
                     "landed", "invalidated", "abandoned"):
                 # #9866: the target just freed (landed, invalidated or
@@ -685,6 +701,55 @@ class Service:
             return self.clock() + PASSAGE_RETRY_S
         finally:
             db.close()
+
+    @contextlib.contextmanager
+    def _heartbeat(self):
+        """#10217: keep the service lease renewed while one passage runs.
+
+        Renewal used to happen between passages only. A passage longer than
+        the TTL (composition scanning each member's history) let another
+        runner acquire the lease and adopt the target at a new epoch; every
+        save of the running passage was then refused, and the train never
+        left `composing`. The heartbeat renews the same epoch on its own
+        connection; a lost lease is not re-acquired here: the passage's later
+        effects are refused by `effect` and `run` waits as before.
+        """
+        if self.lease is None or self.lease.epoch is None:
+            yield
+            return
+        done = threading.Event()
+        beat = threading.Thread(target=self._beat, args=(done,), daemon=True,
+                                name="integration-trains-lease")
+        beat.start()
+        try:
+            yield
+        finally:
+            done.set()
+            beat.join(timeout=HEARTBEAT_JOIN_S)
+
+    def _beat(self, done):
+        from .scoped_db import ScopedDb
+        while not done.is_set() and not self.stop.is_set():
+            if self.lease.epoch is None:
+                return
+            delay = self.lease.next_at - self.clock()
+            if delay > 0:
+                done.wait(timeout=delay)
+                continue
+            db = None
+            try:
+                db = ScopedDb(self.cfg, family="runner.scoped.train.heartbeat")
+                if not self.lease.renew(db, self.clock()):
+                    self.report("train service lease lost during a passage;"
+                                " its later effects are refused")
+                    return
+            except Exception as exc:  # noqa: BLE001 - retried within the TTL
+                self.report("train service lease not renewed during a passage (%s: %s)"
+                            % (type(exc).__name__, exc))
+                done.wait(timeout=self.lease.retry)
+            finally:
+                if db is not None:
+                    db.close()
 
     def maintain_once(self, index, now):
         from .scoped_db import ScopedDb

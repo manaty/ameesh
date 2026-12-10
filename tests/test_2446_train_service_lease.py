@@ -459,6 +459,157 @@ class RunnerShutdownSqlTest(PgTestCase):
         self.assertEqual(row[0]["owner"], second.owner)
 
 
+class PassageHeartbeatTest(unittest.TestCase):
+    """#10217 : un passage plus long que le bail le renouvelle pendant qu'il tourne."""
+
+    def setUp(self):
+        self.ops = Ops()
+        self.storage = mock.patch("ameesh.train_runner.storage.of",
+                                  return_value=types.SimpleNamespace(work=self.ops))
+        self.storage.start()
+        self.addCleanup(self.storage.stop)
+        self.connect = mock.patch("ameesh.scoped_db.ScopedDb")
+        self.connect.start()
+        self.addCleanup(self.connect.stop)
+        self.cfg = types.SimpleNamespace(runner="runner-a@host-a", host="host-a")
+        self.now = [1000.0]
+
+    def service(self, lease, step):
+        passage = types.SimpleNamespace(policy=types.SimpleNamespace(enabled=True),
+                                        scheduled_step=step)
+        return train_runner.Service(self.cfg, [passage], stop=threading.Event(),
+                                    report=mock.Mock(), clock=lambda: self.now[0],
+                                    lease=lease)
+
+    def renewals(self):
+        return [call for call in self.ops.calls if call[0] == "lock" and call[4] is not None]
+
+    def test_a_passage_past_the_renewal_deadline_keeps_its_epoch(self):
+        lease = train_runner.HostLease(self.cfg, ttl=900, clock=lambda: self.now[0])
+        self.assertTrue(lease.acquire(object(), now=1000))
+        renewed = threading.Event()
+        land_lock = self.ops.land_lock
+
+        def counted(*args, **kwargs):
+            result = land_lock(*args, **kwargs)
+            if kwargs.get("epoch") is not None:
+                renewed.set()
+            return result
+
+        self.ops.land_lock = counted
+
+        def step(db, now):
+            # The passage outlives the renewal deadline (ttl / 3).
+            self.assertTrue(renewed.wait(5), "lease not renewed during the passage")
+            with lease.effect():
+                pass
+            return {"result": "idle"}, now + 60
+
+        self.now[0] = 1400.0
+        service = self.service(lease, step)
+        self.assertEqual(service.pass_once(0, 1400.0), 1460.0)
+        self.assertEqual(lease.epoch, 1)
+        self.assertEqual(lease.next_at, 1700.0)
+        self.assertEqual(len(self.renewals()), 1)
+
+    def test_a_fenced_enrolment_past_the_ttl_does_not_block_the_heartbeat(self):
+        """B mty-amh-impl-11 : `_fenced` garde tout `Runtime.enroll` sous
+        `effect`. L'échéance du battement tombe PENDANT cet effet, qui dure
+        plus que le bail entier : le renouvellement n'attend pas l'effet."""
+        lease = train_runner.HostLease(self.cfg, ttl=0.6, retry=0.05)
+        self.assertTrue(lease.acquire(object()))
+        renewed = threading.Event()
+        land_lock = self.ops.land_lock
+
+        def counted(*args, **kwargs):
+            result = land_lock(*args, **kwargs)
+            if kwargs.get("epoch") is not None:
+                renewed.set()
+            return result
+
+        self.ops.land_lock = counted
+
+        def enroll():
+            # Only a renewal made while this effect holds the lock counts.
+            renewed.clear()
+            self.assertTrue(renewed.wait(10), "heartbeat blocked by the effect in flight")
+            time.sleep(0.6)  # the enrolment outlives a whole TTL
+            return "enrolled"
+
+        runtime = types.SimpleNamespace(enroll=enroll, ledger=None, repository=None,
+                                        migrations=None)
+        train_runner._fenced(runtime, lease.effect)
+
+        def step(db, now):
+            self.assertEqual(runtime.enroll(), "enrolled")
+            with lease.effect():
+                pass
+            return {"result": "idle"}, now + 60
+
+        passage = types.SimpleNamespace(policy=types.SimpleNamespace(enabled=True),
+                                        scheduled_step=step)
+        service = train_runner.Service(self.cfg, [passage], stop=threading.Event(),
+                                       report=mock.Mock(), lease=lease)
+        self.assertEqual(service.pass_once(0, 1000.0), 1060.0)
+        self.assertEqual(lease.epoch, 1)
+        self.assertEqual(self.ops.locks["train-service"], (lease.owner, 1))
+        service.report.assert_not_called()
+
+    def test_a_lease_lost_during_a_passage_refuses_its_later_effects(self):
+        lease = train_runner.HostLease(self.cfg, ttl=900, clock=lambda: self.now[0])
+        self.assertTrue(lease.acquire(object(), now=1000))
+        self.ops.locks.clear()
+        self.ops.locks["train-service"] = ("other-runner", 2)
+        lost = threading.Event()
+
+        def step(db, now):
+            for _ in range(500):
+                if lease.epoch is None:
+                    lost.set()
+                    break
+                time.sleep(0.01)
+            with lease.effect():
+                self.fail("effect after the lease was lost")
+
+        self.now[0] = 1400.0
+        service = self.service(lease, step)
+        self.assertEqual(service.pass_once(0, 1400.0), 1460.0)
+        self.assertTrue(lost.is_set())
+        reports = [call.args[0] for call in service.report.call_args_list]
+        self.assertTrue(any("lost during a passage" in text for text in reports))
+        self.assertTrue(any("stale train effect refused" in text for text in reports))
+        self.assertEqual(self.ops.locks["train-service"], ("other-runner", 2))
+
+    def test_no_heartbeat_before_the_deadline_nor_after_the_passage(self):
+        lease = train_runner.HostLease(self.cfg, ttl=900, clock=lambda: self.now[0])
+        self.assertTrue(lease.acquire(object(), now=1000))
+        service = self.service(lease, lambda db, now: ({"result": "idle"}, now + 60))
+        service.pass_once(0, 1000.0)
+        self.now[0] = 1400.0
+        time.sleep(0.05)
+        self.assertEqual(self.renewals(), [])
+
+    def test_a_closed_lease_is_never_renewed(self):
+        lease = train_runner.HostLease(self.cfg, ttl=900)
+        self.assertTrue(lease.acquire(object(), now=1000))
+        inside, leave = threading.Event(), threading.Event()
+
+        def push():
+            with lease.effect():
+                inside.set()
+                leave.wait(5)
+
+        thread = threading.Thread(target=push)
+        thread.start()
+        self.assertTrue(inside.wait(5))
+        # The close keeps the lease under the effect in flight (TTL expiry).
+        self.assertIsNone(lease.close(object(), timeout=0.05))
+        leave.set()
+        thread.join(5)
+        self.assertFalse(lease.renew(object(), now=1400))
+        self.assertEqual(self.renewals(), [])
+
+
 class RunnerWiringTest(unittest.TestCase):
     def test_shadow_passage_needs_no_reservation_and_receives_the_service_lease(self):
         runner = Runner.__new__(Runner)
