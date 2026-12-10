@@ -1287,9 +1287,17 @@ SERIES_CACHE_MAX_OUTPUT = 65536
 SERIES_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache",
                               ".mypy_cache", ".ruff_cache", ".venv", "venv",
                               "node_modules"})
-#: Appels qui chargent du code hors graphe d'imports : portée illisible.
-SERIES_DYNAMIC_IMPORTS = frozenset({
-    "__import__", "import_module", "spec_from_file_location", "module_from_spec"})
+#: Appels qui chargent un module par nom : suivis s'ils sont résolubles,
+#: illisibles sinon (le nom peut venir de la configuration ou d'un appelant).
+SERIES_DYNAMIC_IMPORTS = frozenset({"__import__", "import_module"})
+#: Appels qui chargent un fichier par chemin : le fichier entre dans la
+#: portée par les fichiers suivis non-Python et les scripts ; un chemin hors
+#: dépôt relève de l'environnement (hôte, installation), déjà dans la clé.
+SERIES_DYNAMIC_PATHS = frozenset({
+    "spec_from_file_location", "module_from_spec"})
+#: Sentinelle : un chargement dynamique non résolu dans le code applicatif
+#: peut atteindre n'importe quel module de `src/`, qui entre alors en bloc.
+SERIES_ALL_SRC = "\0all-src"
 
 
 def _module_source(prefix: Path, module: str) -> Path | None:
@@ -1337,30 +1345,116 @@ SERIES_IMPORT_RE = re.compile(
     re.MULTILINE)
 
 
+def _literal_strings(node) -> list[str] | None:
+    """Les chaînes portées par un littéral (str, liste/tuple/ensemble/dict)."""
+    import ast
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        values: list[str] = []
+        for item in node.elts:
+            part = _literal_strings(item)
+            if part is None:
+                return None
+            values.extend(part)
+        return values
+    if isinstance(node, ast.Dict):
+        values = []
+        for item in node.values:
+            part = _literal_strings(item)
+            if part is None:
+                return None
+            values.extend(part)
+        return values
+    return None
+
+
+def _dynamic_module_argument(node,
+                             literals: dict[str, list[str]]
+                             ) -> list[str] | None:
+    """Les noms de modules d'un argument d'import dynamique, ou None."""
+    import ast
+    values = _literal_strings(node)
+    if values is not None:
+        return values
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        return literals.get(node.value.id)
+    return None
+
+
+def _dynamic_references(text: str) -> list[str] | None:
+    """Les modules chargés dynamiquement par `text`, None si non résolubles.
+
+    `import_module("a.b")` et `import_module(TABLE[...])`, où TABLE est un
+    dictionnaire littéral du module (`mesh_cli.DISCOVERY_SOURCES`), sont
+    suivis : leurs cibles entrent dans la portée. Un nom calculé (variable,
+    format, environnement : capacité, relais, sandbox, veille) rend la portée
+    illisible. Les chargements par chemin sont ignorés ici : les fichiers
+    suivis non-Python et les scripts entrent déjà dans la portée.
+    """
+    import ast
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    literals: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            values = _literal_strings(node.value)
+            if values is not None:
+                literals[node.targets[0].id] = values
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else (
+            func.id if isinstance(func, ast.Name) else "")
+        if name in SERIES_DYNAMIC_PATHS:
+            continue
+        if name not in SERIES_DYNAMIC_IMPORTS:
+            continue
+        if not node.args:
+            return None
+        targets = _dynamic_module_argument(node.args[0], literals)
+        if targets is None:
+            return None
+        found.extend(targets)
+    return found
+
+
 def _source_references(source: Path, prefix: Path) -> list[str] | None:
     """Les modules cités par `source` ; None si la lecture n'est pas sûre.
 
-    Un import dynamique (`importlib`, `__import__`, chargement par chemin)
-    peut lire un fichier que le graphe ne montre pas : dans le harnais de
-    test comme dans le code applicatif (`src/ameesh/mesh_cli`,
-    `DISCOVERY_SOURCES`, veille, relais, capacité, sandbox), la portée est
-    dite illisible et la série sera rejouée, jamais servie par le cache.
+    Un import dynamique peut lire un module que le graphe ne montre pas.
+    Quand sa cible est un littéral ou une table littérale, elle est suivie ;
+    quand le nom est calculé (configuration, appelant), tout `src/` entre
+    dans la portée pour le code applicatif (une avancée de `src/` rejoue la
+    série), et la portée est illisible pour un fichier de `tests/`.
 
-    Les imports sont lus par expression régulière (lignes `import`/`from`),
-    pas par `ast` : la portée d'une série parcourt plusieurs centaines de
-    fichiers, dont les gros modules du CLI, et `ast.parse` y coûtait 20 s par
-    unité. Une ligne d'import dans une chaîne est prise pour un import : la
-    portée est alors plus large, jamais plus étroite.
+    Les imports sont lus par expression régulière (lignes `import`/`from`)
+    car `ast.parse` sur les centaines de fichiers d'une portée coûtait 20 s
+    par unité ; l'AST n'est pris que pour les fichiers qui contiennent un
+    chargement dynamique. Une ligne d'import dans une chaîne est prise pour
+    un import : la portée est alors plus large, jamais plus étroite.
     """
     try:
         text = source.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    here = _file_module(prefix, source)
+    dynamic: list[str] = []
     if re.search(
             r"\b(?:__import__|import_module|spec_from_file_location|"
             r"module_from_spec)\s*\(", text):
-        return None
-    here = _file_module(prefix, source)
+        extra = _dynamic_references(text)
+        if extra is None:
+            if here == "tests" or here.startswith("tests."):
+                return None
+            dynamic = [SERIES_ALL_SRC]
+        else:
+            dynamic = extra
     found: list[str] = []
     for match in SERIES_IMPORT_RE.finditer(text):
         base = match.group("from")
@@ -1380,6 +1474,7 @@ def _source_references(source: Path, prefix: Path) -> list[str] | None:
                 name = alias.strip().split(" as ", 1)[0].strip()
                 if name:
                     found.append(name)
+    found.extend(dynamic)
     return found
 
 
@@ -1388,10 +1483,11 @@ def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
 
     Un test lit ou exécute des fichiers qu'il n'importe pas : workflows,
     scripts de déploiement, empreintes, consignes, données, migrations hors
-    glob. Tous les fichiers suivis non-Python entrent dans la portée ; leurs
-    `.py` sont suivis par le graphe d'imports. `git ls-files -s` donne le
-    condensé de blob sans lire le contenu ; un arbre modifié (blobs périmés)
-    est illisible. Hors dépôt git (banc), l'arbre est parcouru et condensé.
+    glob, et les `.py` de `scripts/` chargés par chemin. Tous les fichiers
+    suivis non-Python et les `.py` de `scripts/` entrent dans la portée ; les
+    autres `.py` sont suivis par le graphe d'imports. `git ls-files -s` donne
+    le condensé de blob sans lire le contenu ; un arbre modifié (blobs
+    périmés) est illisible. Hors dépôt git (banc), l'arbre est parcouru.
     """
     import hashlib
     proc = git(prefix, "ls-files", "-s", "-z", check=False)
@@ -1412,7 +1508,7 @@ def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
             if mode == b"160000":  # sous-module : son contenu n'est pas suivi
                 return None
             relative = raw.decode("utf-8", "surrogateescape")
-            if relative.endswith(".py"):
+            if relative.endswith(".py") and not relative.startswith("scripts/"):
                 continue
             entries.append((relative, blob.decode("ascii")))
         return entries
@@ -1421,7 +1517,9 @@ def _non_python_entries(prefix: Path) -> list[tuple[str, str]] | None:
         relative = path.relative_to(prefix)
         if any(part in SERIES_SKIP_DIRS for part in relative.parts):
             continue
-        if not path.is_file() or relative.as_posix().endswith(".py"):
+        as_posix = relative.as_posix()
+        if not path.is_file() or (as_posix.endswith(".py")
+                                  and not as_posix.startswith("scripts/")):
             continue
         try:
             data = path.read_bytes()
@@ -1500,6 +1598,11 @@ def series_scope_digest(prefix: Path, modules: list[str]) -> str | None:
             if references is None:
                 return None
             for module in references:
+                if module == SERIES_ALL_SRC:
+                    pending.extend(path for path
+                                   in (root / "src").rglob("*.py")
+                                   if path.is_file())
+                    continue
                 source = source_of(module)
                 if source is not None:
                     pending.append(source)

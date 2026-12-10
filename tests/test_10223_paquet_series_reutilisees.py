@@ -15,8 +15,9 @@ Témoins :
 * dès qu'un fichier de la portée change (module direct, import de dépôt,
   workflow ou script non importé), la série est rejouée : le cache ne
   transforme pas un arbre neuf en vert ;
-* un import dynamique dans le code applicatif (`src/`) rend la portée
-  illisible, comme dans le harnais de test : la série est rejouée.
+* un import dynamique non résolu dans le code applicatif (`src/`) fait
+  entrer tout `src/` dans la portée : une avancée de `src/` rejoue la série ;
+  un import dynamique non résolu dans `tests/` rend la portée illisible.
 
 Aucune base, aucun réseau : les préfixes sont des répertoires de banc et
 `run_tests` est simulé.
@@ -288,8 +289,8 @@ class SeriesReuseTest(unittest.TestCase):
         self.assertEqual([call[0] for call in self.calls], ["unité #1"])
         self.assertFalse(replayed[0].reused)
 
-    def test_un_import_dynamique_dans_src_rend_la_portee_illisible(self):
-        """Le code applicatif charge aussi des modules par nom : rejouer."""
+    def test_un_import_dynamique_non_resolu_couvre_tout_src(self):
+        """Le code applicatif charge des modules par nom : tout src/ compte."""
         plugin = ("import importlib\n"
                   "def load(name):\n"
                   "    return importlib.import_module(name)\n")
@@ -299,23 +300,63 @@ class SeriesReuseTest(unittest.TestCase):
                     "    def test_ok(self):\n"
                     "        self.assertTrue(callable(load))\n")
         p1 = self.prefix("s1", {"tests/test_u1.py": consumer,
-                                "src/ameesh/plugin.py": plugin})
+                                "src/ameesh/plugin.py": plugin,
+                                "src/ameesh/value.py": "VALUE = 1\n"})
         one = _composition((1,))
         self.checks(one, {one.units[0].commit: p1})
         self.calls.clear()
 
-        runs, _faulty, _ = self.checks(
+        # Même arbre : la portée reste lisible, tout src/ étant couvert.
+        reused, _faulty, _ = self.checks(
             one, {one.units[0].commit: p1},
+            cache=paquet_auto.SeriesCache(root=self.cache_root))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(reused[0].reused)
+        self.assertIsNotNone(paquet_auto.series_scope_digest(
+            p1, ["tests.test_u1"]))
+
+        # Un module que le nom calculé pourrait atteindre change : rejouer.
+        p2 = self.prefix("s2", {"tests/test_u1.py": consumer,
+                                "src/ameesh/plugin.py": plugin,
+                                "src/ameesh/value.py": "VALUE = 2\n"})
+        runs, _faulty, _ = self.checks(
+            one, {one.units[0].commit: p2},
             cache=paquet_auto.SeriesCache(root=self.cache_root))
         self.assertEqual([call[0] for call in self.calls], ["unité #1"])
         self.assertFalse(runs[0].reused)
-        self.assertIsNone(paquet_auto.series_scope_digest(
-            p1, ["tests.test_u1"]))
+
+    def test_un_import_dynamique_litteral_entre_dans_la_portee(self):
+        """`import_module(TABLE[...])` d'un dictionnaire littéral est suivi."""
+        plugin = ("import importlib\n"
+                  "SOURCES = {'value': 'ameesh.value'}\n"
+                  "def load(name):\n"
+                  "    return importlib.import_module(SOURCES[name])\n")
+        consumer = ("import unittest\n\n"
+                    "from ameesh.plugin import load\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(callable(load))\n")
+        p1 = self.prefix("lit1", {"tests/test_u1.py": consumer,
+                                  "src/ameesh/plugin.py": plugin,
+                                  "src/ameesh/value.py": "VALUE = 1\n"})
+        one = _composition((1,))
+        self.checks(one, {one.units[0].commit: p1})
+        self.calls.clear()
+
+        # Le module chargé dynamiquement change : la portée le couvre.
+        p2 = self.prefix("lit2", {"tests/test_u1.py": consumer,
+                                  "src/ameesh/plugin.py": plugin,
+                                  "src/ameesh/value.py": "VALUE = 2\n"})
+        runs, _faulty, _ = self.checks(
+            one, {one.units[0].commit: p2},
+            cache=paquet_auto.SeriesCache(root=self.cache_root))
+        self.assertEqual([call[0] for call in self.calls], ["unité #1"])
+        self.assertFalse(runs[0].reused)
 
     def test_une_portee_illisible_n_est_pas_reutilisee(self):
         """Un import dynamique peut lire hors graphe : la série se rejoue."""
-        dynamic = ("import importlib\n"
-                   "value = importlib.import_module('ameesh.value')\n")
+        dynamic = ("import importlib\nimport os\n"
+                   "value = importlib.import_module(os.environ['AMEESH_MODULE'])\n")
         p1 = self.prefix("d1", {"tests/test_u1.py": dynamic,
                                 "src/ameesh/__init__.py": "",
                                 "src/ameesh/value.py": "VALUE = 1\n"})
