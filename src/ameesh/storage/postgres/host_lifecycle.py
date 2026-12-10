@@ -142,9 +142,12 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
     row = rows[0]
     if dropped:
         # The CI lease carried the same automatic return: left set, the VM
-        # adapter would resume the host during the operator's window.
+        # adapter would resume the host during the operator's window. But the
+        # flag also carries an independent CI reservation (0655): preserve
+        # that cause, only the host intent's mirror is dropped.
         tx.execute(
-            "UPDATE ci_vm_transition_lease SET return_requested=false,"
+            "UPDATE ci_vm_transition_lease SET "
+            "return_requested=return_requested AND return_requested_ci,"
             "updated_at=clock_timestamp() "
             "WHERE singleton AND host=%s AND return_requested", (old["host"],))
         tx.execute(

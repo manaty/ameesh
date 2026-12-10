@@ -355,11 +355,13 @@ generation, release epoch and `automatic` flag it read: a decision computed
 on the automatic withdrawal cannot revive a host the conversion has since
 made manual, and the stale pass stands down for the next one to reread the
 row. The conversion also drops a scanner intent already persisted before it
-(`return_requested_at`/`_by` and the CI lease's `return_requested`, journaled
+(`return_requested_at`/`_by` and the CI lease's host mirror, journaled
 `host.return_request_dropped`): the next pass recomputes the cause under the
 manual window, so due work still wakes the host while a CI queue or a
 prevalidation waits for the announced return. An operator's own return
-(`undrain`) is not recomputable and survives the conversion.
+(`undrain`) is not recomputable and survives the conversion, and an
+independent CI reservation recorded on the lease (`return_requested_ci`,
+migration 0655) keeps its halt fence when the host mirror is dropped.
 
 The runner detects a known host as `lost` after its latest resource sample
 is older than the larger of 180 seconds and three resource intervals, and

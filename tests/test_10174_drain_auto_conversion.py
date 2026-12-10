@@ -30,7 +30,8 @@ import time
 
 from unittest import mock
 
-from ameesh import db as db_mod, host_lifecycle, host_release, registry, storage
+from ameesh import db as db_mod, host_lifecycle, host_release, registry, storage, work
+from ameesh.storage.postgres.vm_adapter import Queue
 from .support import PgTestCase, scaled
 
 
@@ -47,6 +48,7 @@ class DrainConversionTest(PgTestCase):
             "UPDATE ci_vm_transition_lease SET host=NULL, epoch=0, "
             "expires_at=NULL, phase='idle', resume_epoch=NULL, "
             "proof_after=NULL, return_requested=false, "
+            "return_requested_ci=false, "
             "updated_at=clock_timestamp() WHERE singleton")
         self.api = storage.of(self.db)
         self.tmpdir = tempfile.mkdtemp(dir=self.tmp)
@@ -470,3 +472,35 @@ class DrainConversionTest(PgTestCase):
         self.assertIsNotNone(control["return_requested_ts"])
         self.assertEqual(control["return_requested_by"], "human:op")
         self.assertFalse(control["return_requested_automatic"])
+
+    def test_a_ci_reservation_between_intent_and_conversion_keeps_its_fence(self):
+        # B impl-11 : le drapeau du bail porte aussi une réservation CI
+        # indépendante. Elle arrive après l'intention automatique, avant la
+        # conversion : celle-ci ne doit effacer que le miroir de l'hôte.
+        self.auto_drain_to_released()
+        self.persist_automatic_intent()
+        item = work.add(self.db, title="CI reservation during conversion",
+                        app="ameesh", actor="test")
+        work.note(self.db, int(item["id"]), "ci-label reserve test", actor="test")
+        slot = self.db.query(
+            "SELECT epoch, return_requested, return_requested_ci "
+            "FROM ci_vm_transition_lease WHERE singleton")[0]
+        self.assertTrue(slot["return_requested"])
+        self.assertTrue(slot["return_requested_ci"])
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        control = self.control()
+        self.assertIsNone(control["return_requested_ts"])
+        self.assertFalse(control["return_requested_automatic"])
+        slot = self.db.query(
+            "SELECT epoch, return_requested, return_requested_ci "
+            "FROM ci_vm_transition_lease WHERE singleton")[0]
+        # The independent reservation survives: only the host mirror is gone.
+        self.assertTrue(slot["return_requested"])
+        self.assertTrue(slot["return_requested_ci"])
+        # Its halt fence is intact: a halt is still refused for this epoch.
+        self.db.execute("UPDATE ci_vm_transition_lease SET phase='draining' "
+                        "WHERE singleton")
+        self.assertFalse(Queue(self.db).ci_transition_authorize(
+            HOST, slot["epoch"], "example/project", [], 7200))

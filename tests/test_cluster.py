@@ -212,8 +212,10 @@ FERMEES = {
                        "return_requested_automatic"},
     # #9779 (0640): CI transition coordination and loss evidence are internal
     # to the adapter; neither supervisor role receives access.
+    # #10174 (0655): the independent CI return cause is internal too.
     "ci_vm_transition_lease": {"singleton", "host", "epoch", "expires_at", "phase",
-                               "resume_epoch", "proof_after", "return_requested", "updated_at"},
+                               "resume_epoch", "proof_after", "return_requested",
+                               "return_requested_ci", "updated_at"},
     "ci_vm_loss_inspection": {"epoch", "host", "repo", "candidates", "state", "authorized_at",
                               "halt_started_at", "timeout_s", "deadline_at", "next_scan_at", "scans"},
     "ci_vm_runner_loss": {"repo", "run_id", "run_attempt", "job_id", "head_sha", "host",
