@@ -464,6 +464,44 @@ def observation_for_hold(hold: dict, *, wake: dict | None = None
     return observation_due(hold.get("note"), due=due)
 
 
+#: #10167 : au-delà de cette durée entre la pose du réveil et son échéance, le
+#: réveil daté de l'assigné ne range plus son hold parmi les fenêtres : un
+#: rendez-vous lointain n'excuse pas une attente d'agent.
+SELF_WAKE_MAX_S = 7 * 86400.0
+
+
+def self_wake_window(hold: dict, *, wake: dict | None, now: float,
+                     max_s: float = SELF_WAKE_MAX_S) -> dict | None:
+    """#10167 : le hold de l'assigné couvert par son propre réveil daté.
+
+    Les consignes des agents (`adapters.SCHEDULED_WAKE_PROMPT`) disent
+    d'écrire `hold: … --wake-at` : le réveil armé du **même auteur**, posé
+    avec le hold ou après, à échéance future et à moins de `max_s` de sa
+    pose, date l'attente comme une fenêtre. Rend `{motif, due, due_ts}` ou
+    None (réveil absent, d'un autre, échu, illisible ou trop lointain).
+    L'appelant vérifie que le hold est celui de l'assigné."""
+    if not wake or wake.get("due_ts") is None or not hold.get("by"):
+        return None
+    if (" ".join(str(wake.get("by") or "").split()).casefold()
+            != " ".join(str(hold["by"]).split()).casefold()):
+        return None
+    posed = float(wake.get("since") or 0.0)
+    due_ts = float(wake["due_ts"])
+    if posed < float(hold.get("since") or 0.0):
+        return None
+    if due_ts <= float(now) or due_ts - posed > float(max_s):
+        return None
+    motif = re.sub(r"^hold\s*:\s*", "", str(hold.get("note") or "").strip(),
+                   flags=re.I)
+    motif = _EXTERNAL_WAKE.sub("", motif)
+    motif = _EXTERNAL_TOKEN.sub("", motif).strip(" \t:;,.—–-")
+    return {"motif": motif or "reprendre le lot",
+            "due": datetime.datetime.fromtimestamp(
+                due_ts, tz=datetime.timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "due_ts": due_ts}
+
+
 def expired_window(holds: dict | None, now: float, *, events=()) -> float | None:
     """#5735 : l'échéance passée de la fenêtre qui retient seule le lot.
 
