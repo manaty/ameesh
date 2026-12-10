@@ -317,8 +317,15 @@ EXCLUDE_CI_FULL_REASON = "retiré : ci-full rouge attribuée à son unité (#380
 #: prime sur la carte d'impact.
 EXCLUDE_CI_FULL_PREFIX_REASON = (
     "retiré : ci-full rouge située sur les préfixes de l'empilement (#4217)")
-#: provenance d'un retrait : #3801 confirme, ou les prefixes tranchent (#7691)
+#: #10210 : la ci-full a rougi sur la garde confidentialité clients (#9934),
+#: fichier d'une unité : le retrait vient de la garde, pas d'un test.
+EXCLUDE_CI_FULL_GUARD_REASON = (
+    "retiré : garde confidentialité clients (#9934) rouge sur un fichier "
+    "de son unité")
+#: provenance d'un retrait : #3801 confirme, les prefixes tranchent (#7691),
+#: ou la garde #9934 désigne le fichier de l'unité (#10210)
 PROOF_PREFIXES = "prefixes"
+PROOF_CLIENT_GUARD = "client-guard"
 #: lancements de paquet-auto pour une même étape (même tête de départ)
 MAX_ATTEMPTS = 3
 #: un porteur sans tentative plus jeune que ce délai : création en cours
@@ -879,6 +886,17 @@ def composition_units(text: str) -> list[UnitRow]:
             for (lots, source), note, commit in zip(rows, notes, commits)]
 
 
+def manifest_base(text: str) -> str:
+    """La tête de la cible dont le manifeste est parti (« Base : main `sha` »)."""
+    for line in (text or "").splitlines():
+        if not line.strip().lower().startswith("base"):
+            continue
+        for token in re.findall(r"`([^`]+)`", line):
+            if re.fullmatch(r"[0-9a-fA-F]{7,64}", token):
+                return token.lower()
+    return ""
+
+
 def manifest_at(ctx: Context, item: dict, sha: str) -> str:
     branch = str(item.get("branch") or "")
     name = branch[len(auto.PACKAGE_PREFIX):] if branch.startswith(auto.PACKAGE_PREFIX) else ""
@@ -1169,7 +1187,14 @@ def classify(run: dict) -> Verdict:
     status = str(run.get("status") or "")
     if status != "failure":
         return Verdict(False, [], [], "run %s, pas un échec de test" % (status or "?"))
-    own = [f for f in run.get("failures") or [] if not f.get("inherited")]
+    failures = run.get("failures") or []
+    own = [f for f in failures if not f.get("inherited")]
+    if not failures:
+        # #10210 : un job rouge sans aucun événement de test (la garde #9934
+        # dans `plan`, par exemple) n'est pas « hérité » : ne rien avoir lu
+        # n'est pas une preuve d'héritage.
+        return Verdict(False, [], [], "aucun échec de test lu sur le run "
+                       "(échec de job sans événement de test)")
     if not own:
         return Verdict(False, [], [], "aucun échec propre au paquet (hérités seulement)")
     if any(str(f.get("part") or "") == "job" or not f.get("test") for f in own):
@@ -1206,6 +1231,88 @@ def classify(run: dict) -> Verdict:
         if lot not in lots:
             lots.append(lot)
     return Verdict(True, lots, tests, "attribué par #3801")
+
+
+def failed_steps(ctx: Context, run: dict) -> set[str]:
+    """Les étapes de job en échec du run, lues à la forge (#10210).
+
+    La garde confidentialité clients (#9934) est une étape du job `plan`, pas
+    un test : ses findings ne passent pas par le flux `ci-flow.py`, et le run
+    n'a alors aucun échec de test. Une forge illisible rend un ensemble vide :
+    aucune attribution n'est inventée.
+    """
+    repo = auto.repo_slug(ctx.repo)
+    if not repo:
+        return set()
+    attempt = int(run.get("run_attempt") or 1)
+    result = ctx.shell.run(
+        ["gh", "api", "repos/%s/actions/runs/%s/attempts/%s/jobs?per_page=100"
+         % (repo, run.get("run_id"), attempt)],
+        cwd=ctx.repo, timeout=COMMAND_TIMEOUT)
+    if result.returncode != 0:
+        return set()
+    try:
+        jobs = json.loads(result.stdout).get("jobs") or []
+    except (ValueError, AttributeError):
+        return set()
+    steps: set[str] = set()
+    for job in jobs:
+        if str(job.get("conclusion") or "") not in ("failure", "timed_out"):
+            continue
+        for step in job.get("steps") or ():
+            if str(step.get("conclusion") or "") == "failure":
+                steps.add(str(step.get("name") or ""))
+    return steps
+
+
+def client_guard_verdict(ctx: Context, item: dict, sha: str,
+                         run: dict) -> Verdict | None:
+    """#10210 : un rouge de la garde #9934, attribué à l'unité du fichier cité.
+
+    Ne s'applique qu'à un run rouge dont une étape de job est la garde
+    confidentialité clients. La composition est relue au manifeste de la tête
+    et la garde est rejouée localement sur l'arbre composé (`paquet-auto`),
+    qui attribue chaque finding au diff d'une unité (ou au delta, quand un
+    fichier est touché par plusieurs). Aucune unité seule : None, le rouge
+    reste consigné au pilote.
+    """
+    steps = failed_steps(ctx, run)
+    if not any("garde" in step.casefold()
+               and "confidentialit" in step.casefold() for step in steps):
+        return None
+    try:
+        text = manifest_at(ctx, item, sha)
+    except HoraireError as exc:
+        ctx.say("garde #9934 : manifeste illisible (%s)" % exc)
+        return None
+    units = composition_units(text)
+    base = manifest_base(text)
+    if not units or not base:
+        ctx.say("garde #9934 : composition ou base illisible au manifeste")
+        return None
+    composition = auto.Composition(
+        units=[auto.Unit(lot, row.source, row.commit)
+               for row in units if row.commit for lot in row.lots],
+        discarded=[], head=sha)
+    if not composition.units:
+        return None
+    try:
+        faulty, why = auto.client_guard_faults(
+            ctx.repo, composition, base, timeout=auto.CLIENT_GUARD_TIMEOUT,
+            log=ctx.say)
+    except (auto.PaquetAutoError, OSError) as exc:
+        ctx.say("garde #9934 : lecture impossible (%s)" % exc)
+        return None
+    if why:
+        ctx.say("garde #9934 : %s" % why)
+        return None
+    if not faulty:
+        return None
+    findings = [finding for items in faulty.values() for finding in items]
+    return Verdict(True, sorted(faulty), findings,
+                   "garde confidentialité clients (#9934) rouge sur un "
+                   "fichier changé par une unité",
+                   proof=PROOF_CLIENT_GUARD)
 
 
 # ---------------------------------------------------------------------------
@@ -2731,6 +2838,13 @@ def finished_red(ctx: Context, item: dict, sha: str, run: dict,
     if any(note.startswith(MARK_RED + run_id) for note in noted):
         return "#%d : rouge %s déjà consigné" % (carrier, run_id)
     verdict = classify(run)
+    if not verdict.deterministic and not [f for f in run.get("failures") or []
+                                          if not f.get("inherited")]:
+        # #10210 : un job rouge sans échec de test peut être la garde #9934.
+        # Ses findings désignent le fichier, donc l'unité qui le change.
+        guard = client_guard_verdict(ctx, item, sha, run)
+        if guard is not None:
+            verdict = guard
     # #4237 : une recomposition du pilote n'use pas le retrait automatique
     recomposed = len({a.run_id for a in attempts(item)
                       if a.step == RECOMPOSITION
@@ -2809,7 +2923,9 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
     # #7691 : quand les préfixes contredisent #3801, le manifeste porte leur
     # preuve, pas celle de la carte d'impact.
     prefix_proof = verdict.proof == PROOF_PREFIXES
+    guard_proof = verdict.proof == PROOF_CLIENT_GUARD
     reason = (EXCLUDE_CI_FULL_PREFIX_REASON if prefix_proof
+              else EXCLUDE_CI_FULL_GUARD_REASON if guard_proof
               else EXCLUDE_CI_FULL_REASON)
     for lot in verdict.lots:
         if not exclude(ctx, lot, carrier, name, run_id, verdict.tests,
@@ -2825,15 +2941,21 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
                        "première où le test apparaît sur les préfixes de "
                        "l'empilement (#4217)."
                        % (run_id, frozen_sha(item)[:12]))
+            elif guard_proof:
+                why = ("la ci-full %s (tête %s) est rouge à la garde "
+                       "confidentialité clients (#9934), sur un fichier changé "
+                       "par ton unité."
+                       % (run_id, frozen_sha(item)[:12]))
             else:
                 why = ("la ci-full %s (tête %s) est rouge, attribuée à ton "
                        "unité par la carte d'impact (#3801) et rouge en local."
                        % (run_id, frozen_sha(item)[:12]))
+            label = "Garde #9934" if guard_proof else "Tests"
             ctx.mail(author, lot,
-                     "#%d retiré du paquet %s : %s Tests : %s. Le paquet est "
+                     "#%d retiré du paquet %s : %s %s : %s. Le paquet est "
                      "recomposé sans ton lot ; corrige puis regèle, il reviendra "
                      "à une coupure suivante. %s"
-                     % (lot, name, why, ", ".join(verdict.tests),
+                     % (lot, name, why, label, ", ".join(verdict.tests),
                         run.get("url") or ""))
     detail = ", ".join(verdict.tests)
     if verdict.flaky:
@@ -2846,7 +2968,8 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
                                                exclude=list(verdict.lots),
                                                only=carrier_group(item),
                                                reasons=([reason] * len(verdict.lots)
-                                                        if prefix_proof else [])))
+                                                        if prefix_proof or guard_proof
+                                                        else [])))
 
 
 def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
