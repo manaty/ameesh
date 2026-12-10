@@ -208,6 +208,21 @@ class ClientGuardFaultsTest(unittest.TestCase):
         self.assertEqual(found[2], ["tests/test_two.py:2",
                                     "tests/test_two.py:3"])
 
+    def test_meme_ligne_remplacee_par_une_autre_citation(self) -> None:
+        """Le numéro ne prouve pas le finding : B remplace A au même endroit."""
+        first = self.repo.unit({"pkg/a.txt": "a\n"}, "unité 1")
+        red_a = self.repo.unit(
+            {"shared.txt": "ligne\n# %s:7\n" % FAKE}, "unité 2")
+        red_b = self.repo.unit(
+            {"shared.txt": "ligne\n# %s:9\n" % FAKE}, "unité 3")
+        found, why = auto.client_guard_faults(
+            self.repo.root, self.repo.composition([first, red_a, red_b]),
+            self.repo.base, log=lambda _line: None)
+        # La citation de l'unité 2 a disparu de la tête ; celle de l'unité 3
+        # est à la même ligne 2, mais ce n'est pas le même finding.
+        self.assertEqual(why, "")
+        self.assertEqual(found, {3: ["shared.txt:2"]})
+
     def test_message_de_commit_situe_l_unite(self) -> None:
         first = self.repo.unit({"pkg/a.txt": "a\n"}, "unité 1")
         guilty = self.repo.unit({"pkg/b.txt": "b\n"},

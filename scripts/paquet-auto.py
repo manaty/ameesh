@@ -5253,12 +5253,14 @@ def _client_guard_replayed(finding: str, output: str, tree: Path,
                            line_text: str) -> bool:
     """Le rejeu d'une unité porte-t-il bien **ce** finding ?
 
-    Un finding de fichier peut avoir bougé de ligne entre le delta de l'unité
-    (`commit^1..commit`) et la tête composée, allongée par une unité suivante :
-    on compare le numéro de ligne, puis le texte de la ligne citée dans le
-    delta. Un finding de chemin (`chemin (chemin)`) ne se compare que par son
-    chemin ; un finding de message (`commit sha:ligne`) par son sha, qui ne
-    bouge pas. Un delta rouge pour un **autre** finding n'attribue donc rien.
+    Le numéro de ligne ne prouve pas le finding : une unité suivante peut
+    remplacer une citation par une autre au même endroit. On compare donc le
+    texte de la ligne citée, dans le delta de l'unité (`commit^1..commit`)
+    comme dans la tête composée, ce qui couvre aussi une ligne décalée par une
+    unité suivante ; le numéro ne sert de repli que si ce texte est illisible.
+    Un finding de chemin (`chemin (chemin)`) ne se compare que par son chemin ;
+    un finding de message (`commit sha:ligne`) par son sha, qui ne bouge pas.
+    Un delta rouge pour un **autre** finding n'attribue donc rien.
     """
     kind, value, line = _client_guard_target(finding)
     if not kind:
@@ -5276,9 +5278,10 @@ def _client_guard_replayed(finding: str, output: str, tree: Path,
             continue
         if other_line == 0:
             continue
-        if other_line == line:
-            return True
-        if line_text and _client_guard_line(tree, value, other_line) == line_text:
+        if line_text:
+            if _client_guard_line(tree, value, other_line) == line_text:
+                return True
+        elif other_line == line:
             return True
     return False
 
@@ -5317,9 +5320,10 @@ def _locate_client_guard(worktree: Path, composition: Composition,
     La garde est rejouée sur le **delta** de chaque unité candidate
     (`commit^1..commit`), dans l'ordre de l'empilement : la première dont le
     delta rougit **sur ce finding** est celle qui a introduit la citation
-    (`_client_guard_replayed`, qui tolère une ligne décalée). Un delta rouge
-    pour un autre finding n'attribue rien ; un rejeu illisible ou une garde qui
-    ne reproduit aucun finding ne conclut pas.
+    (`_client_guard_replayed`, qui compare le texte de la ligne citée et tolère
+    un décalage). Un delta rouge pour un autre finding, même au même numéro de
+    ligne, n'attribue rien ; un rejeu illisible ou une garde qui ne reproduit
+    aucun finding ne conclut pas.
     """
     groups = _unit_groups(composition)
     parent = temporary_parent()
