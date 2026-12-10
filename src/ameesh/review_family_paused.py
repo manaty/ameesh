@@ -215,6 +215,24 @@ def verified_coverages(db, views, *, families, now):
                      verify=lambda view: bool(decisions.verify_proof(db, view)[0]))
 
 
+def _held_since(row):
+    """#10232 (B1 impl-01) : le début de la retenue, ou None s'il est illisible.
+
+    `status_since_ts` date le statut (`blocked`), pas son motif : un agent
+    retenu depuis 3 h pour une autre cause puis pour quota depuis 10 min
+    garde un `status_since` de 3 h (migration 0446). Le début du motif
+    (`status_reason_since_ts`) est exigé ; le plus récent des deux fait foi.
+    """
+    try:
+        reason = float(row.get("status_reason_since_ts"))
+    except (TypeError, ValueError):
+        return None
+    try:
+        return max(reason, float(row.get("status_since_ts")))
+    except (TypeError, ValueError):
+        return reason
+
+
 def blocked(designation, listing, *, project, families, now, pilot="", closed_hosts=(),
             decisions=None, credits=False):
     """Return indispensable paused families, never infer an unknown author.
@@ -279,7 +297,7 @@ def blocked(designation, listing, *, project, families, now, pilot="", closed_ho
             pauses.append({"name": candidate.name,
                            "account": account,
                            "resume_ts": deadline, "reason": text,
-                           "since_ts": row.get("status_since_ts")})
+                           "since_ts": _held_since(row)})
         else:
             if pauses:
                 deadlines = [p["resume_ts"] for p in pauses if p["resume_ts"] is not None]
@@ -313,7 +331,8 @@ def fallback(designation, listing, *, project, families, now, min_hours,
     retenue pour quota — pause budget (allure comprise) ou crédits
     fournisseur épuisés — ouvre aussi le repli sans échéance de reprise
     lisible, ou quand elle est entièrement retenue depuis plus de
-    `HELD_HOURS` heures (`status_since_ts` du registre). `basis` dit lequel.
+    `HELD_HOURS` heures (début du motif, `status_reason_since_ts` du
+    registre). `basis` dit lequel.
     Les classes à deux familles du §2 restent fermées par le canon
     (`paused_family_reviews`), comme avant.
     """
@@ -347,9 +366,9 @@ def fallback(designation, listing, *, project, families, now, min_hours,
         # #10232 (#250952 a) : aucune échéance lisible ouvre le repli.
         basis = "no-resume"
     else:
-        # #10232 (#250952 a) : retenue depuis plus de `HELD_HOURS` heures. La
-        # famille n'est entière retenue que depuis son dernier relecteur
-        # retenu ; un `status_since_ts` illisible ne prouve rien.
+        # #10232 (#250952 a) : retenue pour quota depuis plus de `HELD_HOURS`
+        # heures. La famille n'est entière retenue que depuis son dernier
+        # relecteur retenu ; un début de motif illisible ne prouve rien.
         try:
             since = max(float(row.get("since_ts"))
                         for row in pause.get("pauses") or ())
@@ -380,7 +399,9 @@ def fallback_note(evidence, frozen: str) -> str:
                "freeze": str(frozen or "").strip().lower(),
                "family": str(evidence.get("family") or ""),
                "required": 2, "admitted": 1,
-               "resume_ts": float(evidence.get("resume_ts") or 0.0),
+               # #10232 (N1 impl-01) : sans échéance lisible, `null`, jamais 0.
+               "resume_ts": (float(evidence["resume_ts"])
+                             if evidence.get("resume_ts") else None),
                "accounts": sorted(str(account) for account in
                                   evidence.get("accounts") or () if str(account))}
     return FALLBACK_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True)
