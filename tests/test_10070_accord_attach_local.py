@@ -27,7 +27,8 @@ def host(title, responsible):
 
 def a_canon(hosts, members, *, untrusted=False):
     sources = [SimpleNamespace(mode="untrusted" if untrusted else "git")]
-    return canon.Canon(root="/unused", sources=sources, members=members, hosts=hosts)
+    return canon.Canon(root="/unused", sources=sources, members=members, hosts=hosts,
+                       readable=True)
 
 
 def binding(owner):
@@ -117,6 +118,21 @@ class HumanAuthorTest(PgTestCase):
         with mock.patch.object(canon, "configured", return_value=(SimpleNamespace(),) * 2), \
                 mock.patch.object(canon, "from_config",
                                   side_effect=[owned, canon.CanonError("x")]):
+            self.assertEqual(A.human_author(binding(self.local), self.cfg),
+                             "human:alice@%s" % self.host)
+
+    def test_canon_rendu_illisible_refuse(self):
+        """B ameesh-cx2 / impl-05 : `canon.load` rend un Canon `readable=False`
+        sans lever ; à côté d'un canon valide, aucun owner n'est prouvé."""
+        owned = self.owned()
+        owned.id = "un"
+        unreadable = canon.Canon(root="/absent", sources=[], members=[], hosts=[])
+        unreadable.id = "deux"
+        self.assertFalse(unreadable.readable)
+        self.assertIsNone(self.loaded(owned, unreadable))
+        self.assertIsNone(self.loaded(unreadable, owned))
+        with mock.patch.object(canon, "configured", return_value=(SimpleNamespace(),) * 2), \
+                mock.patch.object(canon, "from_config", side_effect=[owned, unreadable]):
             self.assertEqual(A.human_author(binding(self.local), self.cfg),
                              "human:alice@%s" % self.host)
 

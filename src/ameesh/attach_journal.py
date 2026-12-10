@@ -183,6 +183,8 @@ def strict_canons(cfg) -> list | None:
     for display, not for an identity proof, since the canon it drops may
     declare the same host with another responsible. Here one canon that does
     not load, or two with the same id, and no owner is proven (fail closed).
+    `canon.load` turns a git or OS error into a Canon with `readable=False`
+    rather than raising: that canon is refused the same way (B ameesh-cx2).
     """
     try:
         from . import canon as canon_mod
@@ -190,7 +192,7 @@ def strict_canons(cfg) -> list | None:
         for index, entry in enumerate(canon_mod.configured(cfg)):
             loaded = canon_mod.from_config(cfg) if index == 0 \
                 else canon_mod.from_config(cfg, entry=entry)
-            if any(c.id == loaded.id for c in out):
+            if not loaded.readable or any(c.id == loaded.id for c in out):
                 return None
             out.append(loaded)
         return out
