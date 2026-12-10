@@ -60,7 +60,8 @@ class Queue:
             rows = tx.query(
                 "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,"
                 "expires_at=clock_timestamp()+make_interval(secs=>%s),"
-                "phase='draining',proof_after=to_timestamp(%s),return_requested=false,updated_at=clock_timestamp() "
+                "phase='draining',proof_after=to_timestamp(%s),return_requested=false,"
+                "return_requested_ci=false,updated_at=clock_timestamp() "
                 "WHERE singleton AND host IS NULL AND phase='idle' RETURNING epoch", (host, ttl_s, proof_after))
             return rows[0]['epoch'] if rows else None
 
@@ -100,7 +101,8 @@ class Queue:
                 if not rows:
                     return False
             tx.execute("UPDATE ci_vm_transition_lease SET host=NULL,expires_at=NULL,phase='idle',proof_after=NULL,"
-                       "return_requested=false,updated_at=clock_timestamp() WHERE singleton")
+                       "return_requested=false,return_requested_ci=false,"
+                       "updated_at=clock_timestamp() WHERE singleton")
             return True
 
     def ci_transition_current(self):
@@ -205,7 +207,8 @@ class Queue:
                 return None
             rows = tx.query(
                 "UPDATE ci_vm_transition_lease SET host=%s,epoch=epoch+1,phase='recovering',proof_after=NULL,"
-                "resume_epoch=%s,return_requested=false,expires_at=clock_timestamp()+make_interval(secs=>%s),"
+                "resume_epoch=%s,return_requested=false,return_requested_ci=false,"
+                "expires_at=clock_timestamp()+make_interval(secs=>%s),"
                 "updated_at=clock_timestamp() WHERE singleton AND host IS NULL AND phase='idle' RETURNING epoch",
                 (host, resume_epoch, ttl_s))
             return rows[0]['epoch'] if rows else None
@@ -221,7 +224,8 @@ class Queue:
             if not debt or debt[0]['ci_resume_epoch'] != resume_epoch:
                 return False
             rows = tx.query("UPDATE ci_vm_transition_lease SET host=NULL,phase='idle',resume_epoch=NULL,"
-                            "expires_at=NULL,return_requested=false,updated_at=clock_timestamp() "
+                            "expires_at=NULL,return_requested=false,return_requested_ci=false,"
+                            "updated_at=clock_timestamp() "
                             "WHERE singleton AND host=%s AND epoch=%s AND resume_epoch=%s "
                             "AND phase='recovering' RETURNING epoch", (host, guard_epoch, resume_epoch))
             if not rows:
@@ -263,7 +267,8 @@ class Queue:
         if not isinstance(host, str) or not host:
             raise ValueError('invalid CI host')
         return bool(self.db.query(
-            "UPDATE ci_vm_transition_lease SET return_requested=true,updated_at=clock_timestamp() "
+            "UPDATE ci_vm_transition_lease SET return_requested=true,"
+            "return_requested_ci=true,updated_at=clock_timestamp() "
             "WHERE singleton AND host=%s RETURNING epoch", (host,)))
 
     def ci_runner_loss_emit(self, host, event):

@@ -206,11 +206,18 @@ FERMEES = {
 
     # #6017 (0552) : sonde admise sur un retour clos, tenue par l'adaptateur VM
     # et lue par le prédicat de prise ; fermée aux deux rôles, aucun GRANT modifié.
-    "host_lifecycle": {"return_probe", "ci_resume_epoch"},
+    # #10174 (0656) : provenance de l'intention de retour, interne à la
+    # conversion d'une vidange ; aucun lecteur superviseur.
+    "host_lifecycle": {"return_probe", "ci_resume_epoch",
+                       "return_requested_automatic"},
     # #9779 (0640): CI transition coordination and loss evidence are internal
     # to the adapter; neither supervisor role receives access.
+    # #10174 (0655): the independent CI return cause and the host mirror's
+    # write instant are internal too.
     "ci_vm_transition_lease": {"singleton", "host", "epoch", "expires_at", "phase",
-                               "resume_epoch", "proof_after", "return_requested", "updated_at"},
+                               "resume_epoch", "proof_after", "return_requested",
+                               "return_requested_ci", "return_requested_host_at",
+                               "updated_at"},
     "ci_vm_loss_inspection": {"epoch", "host", "repo", "candidates", "state", "authorized_at",
                               "halt_started_at", "timeout_s", "deadline_at", "next_scan_at", "scans"},
     "ci_vm_runner_loss": {"repo", "run_id", "run_attempt", "job_id", "head_sha", "host",
