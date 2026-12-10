@@ -1173,9 +1173,10 @@ ameesh portfolio affected LOT                    # active projects a lot contrib
 ameesh portfolio gantt [--id ID]…                # milestone forecasts, human calendars, agent budget (#9791)
 ameesh portfolio apply ID FILE|- [--actor human:ID]   # apply or replay one versioned decision
 ameesh portfolio scope PROJECT FILE|- [--actor human:ID]   # clause of an owner-signed delegated date or link (#9802)
-ameesh portfolio create NAME [--id ID]… [--editor P]… [--reader P]… [--actor human:ID]
+ameesh portfolio create NAME [--id ID]… [--editor P]… [--reader P]… [--delegate AGENT]… [--actor human:ID]
 ameesh portfolio order NAME [--actor human:ID]   # a named portfolio, its version and history
-ameesh portfolio move-before NAME PROJECT BEFORE --if-version N --decision-id KEY [--actor human:ID]
+ameesh portfolio move-before NAME PROJECT (BEFORE | --to-end) --if-version N --decision-id KEY \
+  [--approval -] [--actor human:ID]              # --approval: a bound delegate, {human, at, ref} on stdin (#10190)
 ```
 
 Every command writes one `ameesh-portfolio/1` JSON object on stdout. A project

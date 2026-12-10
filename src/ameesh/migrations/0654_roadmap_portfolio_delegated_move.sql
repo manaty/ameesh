@@ -24,12 +24,17 @@ ALTER TABLE roadmap_portfolio_moves
     ADD COLUMN IF NOT EXISTS approval jsonb,
     ADD COLUMN IF NOT EXISTS binding_id bigint;
 
+-- The CHECK only constrains the three new columns; an N-1 writer leaves them
+-- at their defaults (false, null, null), which the first branch accepts.
+-- ameesh: constraint not tightened
 ALTER TABLE roadmap_portfolio_moves
     DROP CONSTRAINT IF EXISTS roadmap_portfolio_moves_delegation;
 ALTER TABLE roadmap_portfolio_moves
     ADD CONSTRAINT roadmap_portfolio_moves_delegation CHECK (
         (NOT delegated AND approval IS NULL AND binding_id IS NULL)
-        OR (delegated AND binding_id > 0
+        -- Explicit IS NOT NULL: a null approval or binding would otherwise make
+        -- this branch NULL, which a CHECK accepts.
+        OR (delegated AND approval IS NOT NULL AND binding_id IS NOT NULL AND binding_id > 0
             AND NOT starts_with(actor, 'human:')
             AND jsonb_typeof(approval) = 'object'
             AND approval ?& ARRAY['human', 'at', 'ref']
@@ -71,6 +76,8 @@ BEGIN
     RETURN NEW;
 END
 $$;
+-- The guard returns NEW unchanged for `delegated = false`, every N-1 row.
+-- ameesh: trigger compatible with previous code
 DROP TRIGGER IF EXISTS roadmap_portfolio_delegated_move ON roadmap_portfolio_moves;
 CREATE TRIGGER roadmap_portfolio_delegated_move BEFORE INSERT ON roadmap_portfolio_moves
     FOR EACH ROW EXECUTE FUNCTION ameesh_roadmap_portfolio_delegated_move();

@@ -339,6 +339,29 @@ class DelegatedMoveTest(_PortfolioFixture):
         receipt = self.move(C, A, 0, "after-rename", actor="p10190-renamed")
         self.assertEqual((receipt["actor"], receipt["delegated"]), ("p10190-renamed", True))
 
+    def test_previous_writer_rows_read_as_editor_moves(self):
+        # #5690 : N-1 SQL of `create` and `record`, without the 0654 columns.
+        self.previous_write(
+            "INSERT INTO roadmap_portfolios (name, project_ids, readers, editors, created_by)"
+            " VALUES (%s, %s, %s, %s, %s)", ("Legacy", [A, B], [], [EDITOR], EDITOR),
+            added=("delegates",))
+        self.db.execute("UPDATE roadmap_portfolios SET project_ids = %s, version = 1"
+                        " WHERE name = 'Legacy'", ([B, A],))
+        self.previous_write(
+            "INSERT INTO roadmap_portfolio_moves AS m (name, version, decision_id, actor, project,"
+            " before_project) VALUES (%s, %s, %s, %s, %s, %s)",
+            ("Legacy", 1, "old-move", EDITOR, B, A), added=("delegated", "approval", "binding_id"))
+        view = order.get(self.db, "Legacy", EDITOR)
+        self.assertEqual((view["project_ids"], view["can_edit"], view["can_delegate"]),
+                         ([B, A], True, False))
+        self.assertEqual(len(view["history"]), 1)
+        self.assertNotIn("delegated", view["history"][0])
+        self.assertNotIn("approval", view["history"][0])
+        replayed = order.move_before(self.db, "Legacy", B, A, 0, "old-move", EDITOR)
+        self.assertEqual(replayed, view["history"][0])
+        with self.assertRaises(order.Unavailable):
+            order.get(self.db, "Legacy", DELEGATE)
+
     def test_storage_refuses_delegated_without_approval_or_delegation(self):
         insert = ("INSERT INTO roadmap_portfolio_moves (name, version, decision_id, actor, project,"
                   " delegated, approval, binding_id) VALUES ('Web', 1, %s, %s, %s, %s, %s::jsonb, %s)")
@@ -353,5 +376,14 @@ class DelegatedMoveTest(_PortfolioFixture):
                 "not a delegate": ("f", "p10190-other", A, True, approval, self.binding)}.items():
             with self.subTest(case=case), self.assertRaises(database.DbError):
                 with self.db.transaction() as tx:
+                    tx.execute(insert, values)
+        # The CHECK alone refuses a null approval or binding, before the guard.
+        for values in (("g", DELEGATE, A, True, None, self.binding),
+                       ("h", DELEGATE, A, True, approval, None)):
+            with self.subTest(values=values), \
+                    self.assertRaisesRegex(database.DbError, "roadmap_portfolio_moves_delegation"):
+                with self.db.transaction() as tx:
+                    tx.execute("ALTER TABLE roadmap_portfolio_moves"
+                               " DISABLE TRIGGER roadmap_portfolio_delegated_move")
                     tx.execute(insert, values)
         self.assertEqual(order.get(self.db, "Web", EDITOR)["history"], [])
