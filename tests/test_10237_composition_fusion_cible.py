@@ -88,12 +88,12 @@ class TargetMergeReadTest(TestCase):
 
 class HourlyReaderTest(TestCase):
     def test_tick_reads_through_a_clean_target_merge(self):
-        from tests import test_3845_paquet_horaire as t3845
-        base = t3845.Base("run")
-        base.setUp()
-        self.addCleanup(base.doCleanups)
-        with mock.patch.object(t3845.ph.auto, "composition_text",
+        from types import SimpleNamespace
+        from tests.test_3845_paquet_horaire import ph
+        ctx = SimpleNamespace(repo=Path("/unused"), target="main",
+                              git=mock.Mock(return_value=ph.Result(0, "")))
+        item = {"id": 10229, "branch": "integration/paquet-" + NAME}
+        with mock.patch.object(ph.auto, "composition_text",
                                return_value=MANIFEST) as read:
-            self.assertEqual(MANIFEST, t3845.ph.manifest_at(
-                base.ctx, t3845.carrier(), t3845.HEAD))
+            self.assertEqual(MANIFEST, ph.manifest_at(ctx, item, "a" * 40))
         self.assertTrue(read.call_args.kwargs["through_target_merge"])
