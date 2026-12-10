@@ -590,6 +590,8 @@ class Service:
         #: None keeps the historical `train.host` pin only.
         self.role = role
         self._role_held = None
+        #: #10236: owner of the lease last reported as refusing this service.
+        self._refused_by = None
         for passage in self.passages:
             passage.guard = lease.effect if lease is not None else None
             passage.lease = lease
@@ -821,7 +823,9 @@ class Service:
         try:
             if self.lease.epoch is None:
                 if not self.lease.acquire(db, now):
+                    self._report_holder(db)
                     return False
+                self._refused_by = None
                 with self.condition:
                     self.pending.update(range(len(self.passages)))
                 self.report("train service lease acquired (%s)" % self.lease.owner)
@@ -838,6 +842,23 @@ class Service:
             return False
         finally:
             db.close()
+
+    def _report_holder(self, db):
+        """#10236: name the live holder of a refused service lease, once per holder.
+
+        Several runners of the pinned host assemble the service and contend for
+        one lease; without this line the loser's journal shows only its startup
+        and its wake-ups seem lost. A diagnostic read, never a guard."""
+        try:
+            holder = storage.of(db).work.land_holder(self.lease.key) or {}
+        except Exception as exc:  # noqa: BLE001 - the refusal stands either way
+            holder = {"owner": "unreadable (%s)" % type(exc).__name__}
+        owner = holder.get("owner") or "?"
+        if owner == self._refused_by:
+            return
+        self._refused_by = owner
+        self.report("train service lease held by %s (epoch %s, until %s): passages wait"
+                    % (owner, holder.get("epoch", "?"), holder.get("expires_at", "?")))
 
     def _release_tenure(self):
         """Release the current tenure but keep the lease re-acquirable.

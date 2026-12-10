@@ -122,6 +122,30 @@ class TrainServiceTest(unittest.TestCase):
                 self.assertTrue(service.stop.is_set())
                 passage.scheduled_step.assert_not_called()
 
+    def test_10236_a_refused_lease_names_its_holder_once_per_holder(self):
+        """#10236: the losing runner of the pinned host says who holds the lease."""
+        lease = train_runner.HostLease(types.SimpleNamespace(runner="r-a", host="h"),
+                                       clock=lambda: 100)
+        service = self.service(mock.Mock(), lease=lease)
+        work = mock.Mock()
+        work.land_lock.return_value = None
+        holders = [{"owner": "train-service:r-b@h:x", "epoch": 7,
+                    "expires_at": "2026-12-10T18:37:44Z"}] * 2 \
+            + [{"owner": "train-service:r-c@h:y", "epoch": 8, "expires_at": "z"}]
+        work.land_holder.side_effect = holders
+        with mock.patch("ameesh.scoped_db.ScopedDb", return_value=mock.Mock()), \
+             mock.patch("ameesh.storage.of", return_value=types.SimpleNamespace(work=work)):
+            for _ in holders:
+                self.assertFalse(service._lease_ready(100))
+            lines = [c.args[0] for c in service.report.call_args_list]
+            self.assertEqual(len(lines), 2)
+            self.assertIn("held by train-service:r-b@h:x (epoch 7", lines[0])
+            self.assertIn("r-c@h:y", lines[1])
+            work.land_lock.return_value = 9
+            self.assertTrue(service._lease_ready(100))
+        self.assertIsNone(service._refused_by)
+        work.land_holder.assert_called_with(train_runner.SERVICE_LEASE_KEY)
+
     def test_stop_prevents_new_connection_and_passage(self):
         passage = mock.Mock()
         service = self.service(passage)
