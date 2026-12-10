@@ -42,6 +42,12 @@ class DrainConversionTest(PgTestCase):
         super().setUp()
         self.db.execute("TRUNCATE host_lifecycle, host_release_locks, "
                         "host_resources, host_holds, vm_adapter_requests CASCADE")
+        # The singleton CI lease outlives the truncated control rows.
+        self.db.execute(
+            "UPDATE ci_vm_transition_lease SET host=NULL, epoch=0, "
+            "expires_at=NULL, phase='idle', resume_epoch=NULL, "
+            "proof_after=NULL, return_requested=false, "
+            "updated_at=clock_timestamp() WHERE singleton")
         self.api = storage.of(self.db)
         self.tmpdir = tempfile.mkdtemp(dir=self.tmp)
         self.log = os.path.join(self.tmpdir, "hook.log")
@@ -124,6 +130,45 @@ class DrainConversionTest(PgTestCase):
         return self.db.query(
             "SELECT data FROM ameesh_events WHERE id > %s "
             "AND type='host.drain_converted' ORDER BY id", (mark,))
+
+    def ci_lease_return_requested(self):
+        return self.db.query(
+            "SELECT return_requested FROM ci_vm_transition_lease "
+            "WHERE singleton")[0]["return_requested"]
+
+    def hold_transition(self):
+        """Another adapter call holds the transition slot: `busy` stays due."""
+        self.db.execute(
+            "UPDATE host_lifecycle SET hook_attempt_at=clock_timestamp(), "
+            "hook_attempt_state='busy', hook_attempt_generation=generation, "
+            "hook_attempt_epoch=release_epoch WHERE host=%s", (HOST,))
+
+    def release_transition(self):
+        self.db.execute(
+            "UPDATE host_lifecycle SET "
+            "hook_attempt_at=clock_timestamp()-interval '1 hour' "
+            "WHERE host=%s", (HOST,))
+
+    def persist_automatic_intent(self):
+        """The scanner persisted a return (CI queue waiting) before conversion.
+
+        The transition slot is still held by another adapter call, so `busy`
+        remains pending and the intent is what the next pass would read.
+        """
+        self.db.execute(
+            "UPDATE ci_vm_transition_lease SET host=%s, epoch=1, "
+            "expires_at=clock_timestamp()+interval '1 hour', phase='halted', "
+            "return_requested=false, updated_at=clock_timestamp() "
+            "WHERE singleton", (HOST,))
+        self.hold_transition()
+        with mock.patch.object(host_release, "ci_wake_evidence",
+                               return_value={"state": "waiting"}):
+            self.once(now=time.time())
+        control = self.control()
+        self.assertIsNotNone(control["return_requested_ts"])
+        self.assertTrue(control["return_requested_automatic"])
+        self.assertTrue(self.ci_lease_return_requested())
+        self.assertEqual(self.states(), [])
 
     def auto_drain_to_released(self):
         """The exact AG1 state: automatic, acknowledged, idle-drained."""
@@ -335,3 +380,93 @@ class DrainConversionTest(PgTestCase):
         # No `busy`: the scanner's stale decision did not wake the host.
         self.assertEqual(self.states(), [])
         self.assertEqual(control["mode"], "draining")
+
+    def test_a_persisted_automatic_intent_is_dropped_by_the_conversion(self):
+        # B de l'auditeur : intent already persisted before `drain --for`.
+        self.auto_drain_to_released()
+        self.persist_automatic_intent()
+        mark = self.event_mark()
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        control = self.control()
+        self.assertIsNone(control["return_requested_ts"])
+        self.assertIsNone(control["return_requested_by"])
+        self.assertFalse(control["return_requested_automatic"])
+        self.assertFalse(self.ci_lease_return_requested())
+        dropped = self.db.query(
+            "SELECT data FROM ameesh_events WHERE id > %s "
+            "AND type='host.return_request_dropped' ORDER BY id", (mark,))
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0]["data"]["previous_by"], "runner-test")
+        # Next tick: the CI queue is recomputed under the manual window and
+        # waits for the announced return instead of waking the host.
+        self.release_transition()
+        with mock.patch.object(host_release, "ci_wake_evidence",
+                               return_value={"state": "waiting"}):
+            self.once(now=time.time())
+        self.assertEqual(self.states(), [])
+        self.assertIsNone(self.control()["return_requested_ts"])
+        self.assertEqual(self.control()["mode"], "draining")
+
+    def test_a_persisted_automatic_intent_still_wakes_for_due_work(self):
+        # Same order, but the manual window does not cover due work: the next
+        # tick recomputes the cause and asks the host back.
+        self.auto_drain_to_released()
+        self.persist_automatic_intent()
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        self.release_transition()
+        self.clear_calls()
+        with mock.patch.object(host_release, "due_map",
+                               return_value={"worker": {10174}}), \
+                mock.patch.object(host_release, "ci_wake_evidence",
+                                  return_value={"state": "idle"}):
+            self.once(now=time.time())
+        self.assertEqual(self.states(), ["busy"])
+        control = self.control()
+        self.assertIsNotNone(control["return_requested_ts"])
+        self.assertTrue(control["return_requested_automatic"])
+
+    def test_an_operator_intent_upgrades_an_automatic_one_and_survives(self):
+        # The explicit note is not recomputable: it must outlive the
+        # conversion, even when it was upgraded over an automatic intent.
+        self.auto_drain_to_released()
+        self.persist_automatic_intent()
+        upgraded = self.api.host_lifecycle.note_return_request(
+            HOST, actor="human:op", reason="operator undrain", automatic=False)
+        self.assertIsNotNone(upgraded)
+        self.assertFalse(upgraded["return_requested_automatic"])
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        control = self.control()
+        self.assertIsNotNone(control["return_requested_ts"])
+        self.assertFalse(control["return_requested_automatic"])
+        self.assertTrue(self.ci_lease_return_requested())
+        # The operator's return still wins over the window.
+        self.release_transition()
+        self.clear_calls()
+        self.once(now=time.time())
+        self.assertEqual(self.states(), ["busy"])
+
+    def test_an_n1_writer_leaves_an_explicit_intent(self):
+        # N-1: the previous note_return_request names the intent columns but
+        # not the new provenance one. The new reader must treat that intent as
+        # explicit, and the conversion must keep it.
+        self.auto_drain_to_released()
+        self.previous_write(
+            "UPDATE host_lifecycle SET return_requested_at=clock_timestamp(),"
+            " return_requested_by=%s WHERE host=%s",
+            ("human:op", HOST), added=("return_requested_automatic",))
+        control = self.control()
+        self.assertIsNotNone(control["return_requested_ts"])
+        self.assertFalse(control["return_requested_automatic"])
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        control = self.control()
+        self.assertIsNotNone(control["return_requested_ts"])
+        self.assertEqual(control["return_requested_by"], "human:op")
+        self.assertFalse(control["return_requested_automatic"])

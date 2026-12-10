@@ -354,7 +354,12 @@ A scanner's return decision is written under a compare-and-set of the
 generation, release epoch and `automatic` flag it read: a decision computed
 on the automatic withdrawal cannot revive a host the conversion has since
 made manual, and the stale pass stands down for the next one to reread the
-row.
+row. The conversion also drops a scanner intent already persisted before it
+(`return_requested_at`/`_by` and the CI lease's `return_requested`, journaled
+`host.return_request_dropped`): the next pass recomputes the cause under the
+manual window, so due work still wakes the host while a CI queue or a
+prevalidation waits for the announced return. An operator's own return
+(`undrain`) is not recomputable and survives the conversion.
 
 The runner detects a known host as `lost` after its latest resource sample
 is older than the larger of 180 seconds and three resource intervals, and

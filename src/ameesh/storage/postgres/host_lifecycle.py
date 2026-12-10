@@ -29,7 +29,7 @@ _ROW = ("host, mode, generation, actor, "
         "release_generation, automatic, "
         "extract(epoch from released_at)::float8 AS released_ts, "
         "extract(epoch from return_requested_at)::float8 AS return_requested_ts, "
-        "return_requested_by, "
+        "return_requested_by, return_requested_automatic, "
         "release_error, release_error_state, "
         "extract(epoch from release_error_at)::float8 AS release_error_ts, "
         "extract(epoch from release_error_since)::float8 AS release_error_since_ts, "
@@ -108,11 +108,28 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
     `idle-drained` déjà en vol puisse s'acquitter normalement et l'éteindre.
     L'événement `host.drain_converted` garde l'ancien acteur et l'ancienne
     échéance.
+
+    #10174 (B de l'auditeur) : le scanner a pu persister une intention de
+    retour automatique (courrier, file CI, prévalidation) avant la conversion,
+    avec le drapeau du bail CI. La conversion l'efface ici, dans la même
+    transaction et sous le verrou de l'hôte : le passage suivant recalcule la
+    cause sous les règles de la fenêtre manuelle. Une intention posée par un
+    opérateur (`undrain`, `return_requested_automatic=false`) n'est pas
+    recalculable : elle reste.
     """
+    dropped = bool(old.get("return_requested_automatic"))
     rows = tx.query(
         "UPDATE host_lifecycle SET actor=%s,automatic=false,"
         "return_at=CASE WHEN %s::int IS NULL THEN NULL "
         "ELSE clock_timestamp()+make_interval(secs=>%s) END,"
+        # #10174: an automatic return intent is a scanner decision the next
+        # pass can take again; it must not survive the operator's window.
+        "return_requested_at=CASE WHEN return_requested_automatic THEN NULL "
+        "ELSE return_requested_at END,"
+        "return_requested_by=CASE WHEN return_requested_automatic THEN NULL "
+        "ELSE return_requested_by END,"
+        "return_requested_automatic=CASE WHEN return_requested_automatic "
+        "THEN false ELSE return_requested_automatic END,"
         "release_epoch=CASE WHEN release_state='idle-drained' "
         "THEN release_epoch+1 ELSE release_epoch END,"
         "updated_at=clock_timestamp() "
@@ -123,6 +140,23 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
         # Another writer converted it first: the manual drain is idempotent.
         return old
     row = rows[0]
+    if dropped:
+        # The CI lease carried the same automatic return: left set, the VM
+        # adapter would resume the host during the operator's window.
+        tx.execute(
+            "UPDATE ci_vm_transition_lease SET return_requested=false,"
+            "updated_at=clock_timestamp() "
+            "WHERE singleton AND host=%s AND return_requested", (old["host"],))
+        tx.execute(
+            "INSERT INTO ameesh_events(type,object,project,data) "
+            "VALUES ('host.return_request_dropped',%s,NULL,%s::jsonb)",
+            ("host:" + old["host"], json.dumps({
+                "actor": actor,
+                "previous_by": old.get("return_requested_by"),
+                "generation": row["generation"],
+                "release_epoch": row["release_epoch"],
+                "reason": "automatic return intent dropped by manual conversion",
+            }, sort_keys=True)))
     tx.execute(
         "INSERT INTO ameesh_events(type,object,project,data) "
         "VALUES ('host.drain_converted',%s,NULL,%s::jsonb)",
@@ -1205,7 +1239,14 @@ class HostLifecycle(interface.HostLifecycle):
         `expect_automatic` compare the intent with the row the caller read,
         under the host gate. A scanner decision computed on an automatic
         drain is refused once an operator has converted that drain to a
-        manual window (or once a newer wave started)."""
+        manual window (or once a newer wave started).
+
+        The provenance is kept on the row: `return_requested_automatic` is
+        true when the last written intent came from the scanner, false for an
+        operator's. A later explicit note upgrades an automatic intent (it is
+        not recalculable); a later automatic note never masks an explicit one.
+        The conversion of an automatic drain can therefore drop only the
+        automatic intent, atomically."""
         if not isinstance(actor, str) or not actor.strip() \
                 or any(ord(c) < 32 for c in actor):
             raise ValueError("return actor required")
@@ -1246,9 +1287,16 @@ class HostLifecycle(interface.HostLifecycle):
                 "UPDATE host_lifecycle SET "
                 "return_requested_at=coalesce(return_requested_at,clock_timestamp()),"
                 "return_requested_by=coalesce(return_requested_by,%s),"
+                # #10174: the first intent keeps its provenance; a later
+                # explicit note upgrades an automatic one, and a later
+                # automatic note never downgrades an explicit one.
+                "return_requested_automatic=CASE "
+                "  WHEN return_requested_at IS NULL THEN %s "
+                "  WHEN %s THEN return_requested_automatic "
+                "  ELSE false END,"
                 "updated_at=clock_timestamp() "
                 "WHERE host=%s AND mode IN ('draining','returning') RETURNING " + _ROW,
-                (actor, host))
+                (actor, bool(automatic), bool(automatic), host))
             if first and rows:
                 tx.execute(
                     "INSERT INTO ameesh_events(type,object,project,data) "

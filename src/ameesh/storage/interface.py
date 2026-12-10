@@ -6574,6 +6574,11 @@ class HostLifecycle(Domain):
         A scanner's decision computed on an automatic drain must not be
         written after an operator converted that drain to a manual window:
         the note returns None and the caller rereads the row.
+
+        The row keeps the provenance of the last intent
+        (`return_requested_automatic`): the conversion of an automatic drain
+        drops a scanner intent (recomputable at the next pass) but keeps an
+        operator's return (`automatic=False`), which no reading replaces.
         """
 
     @abc.abstractmethod
