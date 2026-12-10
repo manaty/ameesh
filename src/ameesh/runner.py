@@ -6245,6 +6245,7 @@ class AgentWorker(threading.Thread):
         compteur que l'auditeur revoit (`REVIEW_BY`)."""
         from . import lot_workdir, mechanics
         from . import review_pace_relief as relief
+        from .accounts import profiles as accounts_profiles
         raison = getattr(self, "_budget_fresh", "") or ""
         if not raison.endswith(relief.PACE_ONLY_MARK):
             return None
@@ -6270,6 +6271,26 @@ class AgentWorker(threading.Thread):
             return None
         hors = account_turn.choose(self, None, pause=False, probe=False) or ""
         if hors or self._account is None or getattr(self, "_borrowed", None):
+            self._account = None
+            return None
+        # B ameesh-dev3 (gel #53039) : la décision ne lève que l'allure, pas
+        # la continuité de session (0034 §4, L30). Une session ouverte sous un
+        # autre harnais ou un autre compte demanderait une rotation avec
+        # résumé : le tour d'exception ne la fait pas, la pause tient.
+        try:
+            harness = account_turn.own_harness(self)
+            ouverte = bool(self.current_session())
+            if ouverte and (
+                    account_turn.session_harness(self) != harness
+                    or account_turn.session_account(
+                        self, accounts_profiles(self.cfg, harness))
+                    != getattr(self._account, "name", None)):
+                self._account = None
+                return None
+        except db_mod.Unavailable:
+            raise
+        except Exception:  # noqa: BLE001 - doute : la pause tient
+            self._account = None
             return None
         # le compte retenu sans le rythme reste sous sa borne de relecture
         # (`accounts.relief_cap` : plafond de fin de fenêtre moins la réserve

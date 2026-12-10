@@ -154,10 +154,11 @@ def compute(items, milestones, events, listing, *, families, now: float,
                 and str(row.get("host") or "").strip() not in closed]
         if any(rd.is_available(row, closed_hosts=closed) for row in rows):
             continue
-        paused = [row for row in rows if str(row.get("status") or "").lower() == "blocked"
-                  and str(row.get("status_text") or "").lower().startswith(
-                      budget.PAUSE_PREFIX.strip().lower())]
-        if not paused or not all(pace_only_row(row) for row in paused):
+        # B ameesh-dev3 (gel #53039) : toute ligne indisponible de la famille
+        # doit l'être par l'allure seule — pause budget non marquée, blocage
+        # d'authentification, de comptes ou d'hôte, arrêt : le doute garde le
+        # rythme (comme `review_family_paused.blocked` pour un arrêt)
+        if not rows or not all(pace_only_row(row) for row in rows):
             continue
         if len(set(held)) >= MIN_LOTS:
             out[family] = sorted(set(held))

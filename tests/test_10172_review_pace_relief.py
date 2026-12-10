@@ -114,10 +114,6 @@ class MessagesTest(unittest.TestCase):
         self.assertEqual(meta["review_by"], "2026-12-17")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 from tests.test_l30_accounts import _Base, _codex_rollout  # noqa: E402
 
 
@@ -148,3 +144,91 @@ class AccountsMarkTest(_Base):
         choix = self._choose(97)
         self.assertIsNone(choix.profile)
         self.assertFalse(choix.reason.endswith(relief.PACE_ONLY_MARK), choix.reason)
+
+
+class MixedHoldTest(unittest.TestCase):
+    """B ameesh-dev3 : un relecteur retenu pour une autre cause que l'allure
+    (authentification, pause budget non marquée) garde le rythme."""
+
+    def compute(self, rows):
+        items, milestones, events = lots(3)
+        return relief.compute(items, milestones, events, rows, families=FAMILIES, now=T)
+
+    def test_an_auth_blocked_reviewer_keeps_the_pace(self):
+        rows = registry()
+        rows[-2]["status_text"] = "auth_blocked: credential failing"
+        self.assertEqual(self.compute(rows), {})
+
+    def test_a_stopped_reviewer_keeps_the_pace(self):
+        rows = registry()
+        rows[-2].update(status="stopped", status_text="")
+        self.assertEqual(self.compute(rows), {})
+
+
+
+class RunnerReliefTest(unittest.TestCase):
+    """`AgentWorker._pace_relief_spec` : la continuité de session tient (B ameesh-dev3)."""
+
+    def spec(self, session_account, *, session_harness="codex", pace_only=True):
+        from types import SimpleNamespace
+        from unittest import mock
+        from ameesh import runner, account_turn, accounts, account_budget, lot_workdir, mechanics
+        primary = SimpleNamespace(name="primary")
+        worker = SimpleNamespace(
+            _budget_fresh=PACE, _compta_en_echec=False, name="cx2",
+            agent=registry()[-1], cfg=SimpleNamespace(state_dir="/nonexistent"), db=None,
+            _lot_deferred=None, _account=None, _borrowed=None, notes=[],
+            current_session=lambda: "session-1" if session_account else None,
+            _live_mail=lambda rows: rows,
+            _fil_note=lambda text, meta=None: worker.notes.append(meta),
+            _courrier_spec=lambda kind, messages: {"kind": kind, "ids": [m["id"] for m in messages]})
+        request = {"id": 5, "kind": "request", "work_item_id": 7,
+                   "payload": {"review_designation": {"lot": 7}}}
+
+        def choose(w, book, pause=True, probe=False, **_):
+            w._account = primary
+            return ""
+        with mock.patch.object(mechanics, "configured", return_value=SimpleNamespace(families=FAMILIES)), \
+                mock.patch.object(relief, "starved", return_value={"codex": [7, 8, 9]}), \
+                mock.patch.object(relief, "review_lots", return_value={7}), \
+                mock.patch.object(lot_workdir, "deliverable_unread", return_value=[request]), \
+                mock.patch.object(account_turn, "choose", side_effect=choose), \
+                mock.patch.object(account_turn, "own_harness", return_value="codex"), \
+                mock.patch.object(account_turn, "is_critical", return_value=False), \
+                mock.patch.object(account_turn, "session_model", return_value=""), \
+                mock.patch.object(account_turn, "session_harness", return_value=session_harness), \
+                mock.patch.object(account_turn, "session_account", return_value=session_account), \
+                mock.patch.object(accounts, "profiles", return_value=[]), \
+                mock.patch.object(accounts, "evaluate",
+                                  return_value=SimpleNamespace(ok=False, pace_only=pace_only)), \
+                mock.patch.object(account_budget, "reason", return_value=""), \
+                mock.patch.object(runner.cost_mod, "CostBook"):
+            out = runner.AgentWorker._pace_relief_spec(worker)
+        return out, worker
+
+    def test_same_session_account_serves_the_review_request(self):
+        out, worker = self.spec("primary")
+        self.assertEqual(out, {"kind": "mail", "ids": [5]})
+        self.assertEqual(worker.notes[0]["lots"], [7])
+
+    def test_no_session_serves_the_review_request(self):
+        out, _worker = self.spec(None)
+        self.assertEqual(out, {"kind": "mail", "ids": [5]})
+
+    def test_session_on_another_account_keeps_the_pause(self):
+        out, worker = self.spec("secondary")
+        self.assertIsNone(out)
+        self.assertIsNone(worker._account)
+        self.assertEqual(worker.notes, [])
+
+    def test_session_under_another_harness_keeps_the_pause(self):
+        out, _worker = self.spec("primary", session_harness="claude")
+        self.assertIsNone(out)
+
+    def test_past_the_relief_cap_keeps_the_pause(self):
+        out, _worker = self.spec("primary", pace_only=False)
+        self.assertIsNone(out)
+
+
+if __name__ == "__main__":
+    unittest.main()
