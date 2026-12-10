@@ -27,12 +27,13 @@ import sys
 import tempfile
 import textwrap
 import time
+from pathlib import Path
 
 from unittest import mock
 
 from ameesh import db as db_mod, host_lifecycle, host_release, registry, storage, work
 from ameesh.storage.postgres.vm_adapter import Queue
-from .support import PgTestCase, scaled
+from .support import PgTestCase, REPO, scaled
 
 
 HOST = "vm"
@@ -48,7 +49,7 @@ class DrainConversionTest(PgTestCase):
             "UPDATE ci_vm_transition_lease SET host=NULL, epoch=0, "
             "expires_at=NULL, phase='idle', resume_epoch=NULL, "
             "proof_after=NULL, return_requested=false, "
-            "return_requested_ci=false, "
+            "return_requested_ci=false, return_requested_host_at=NULL, "
             "updated_at=clock_timestamp() WHERE singleton")
         self.api = storage.of(self.db)
         self.tmpdir = tempfile.mkdtemp(dir=self.tmp)
@@ -137,6 +138,12 @@ class DrainConversionTest(PgTestCase):
         return self.db.query(
             "SELECT return_requested FROM ci_vm_transition_lease "
             "WHERE singleton")[0]["return_requested"]
+
+    def ci_lease(self):
+        return self.db.query(
+            "SELECT epoch, return_requested, return_requested_ci, "
+            "return_requested_host_at FROM ci_vm_transition_lease "
+            "WHERE singleton")[0]
 
     def hold_transition(self):
         """Another adapter call holds the transition slot: `busy` stays due."""
@@ -504,3 +511,92 @@ class DrainConversionTest(PgTestCase):
                         "WHERE singleton")
         self.assertFalse(Queue(self.db).ci_transition_authorize(
             HOST, slot["epoch"], "example/project", [], 7200))
+
+    def test_an_n1_ci_return_writer_between_intent_and_conversion_keeps_its_fence(self):
+        # B impl-11 : un écrivain N-1 (ci_transition_request_return d'avant
+        # #10174) ne nomme pas return_requested_ci. Son écriture, intercalée
+        # après l'intention automatique et avant la conversion, doit rester
+        # une cause indépendante : la conversion n'efface que le miroir.
+        self.auto_drain_to_released()
+        self.persist_automatic_intent()
+        before = self.ci_lease()
+        self.assertIsNotNone(before["return_requested_host_at"])
+        self.assertFalse(before["return_requested_ci"])
+        self.previous_write(
+            "UPDATE ci_vm_transition_lease SET return_requested=true,"
+            "updated_at=clock_timestamp() WHERE singleton AND host=%s",
+            (HOST,), added=("return_requested_ci", "return_requested_host_at"))
+        slot = self.ci_lease()
+        self.assertTrue(slot["return_requested"])
+        self.assertTrue(slot["return_requested_ci"])
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        control = self.control()
+        self.assertIsNone(control["return_requested_ts"])
+        self.assertFalse(control["return_requested_automatic"])
+        slot = self.ci_lease()
+        # The N-1 demand survives as an independent cause: the host mirror is
+        # gone, its halt fence is not.
+        self.assertTrue(slot["return_requested"])
+        self.assertTrue(slot["return_requested_ci"])
+        self.assertIsNone(slot["return_requested_host_at"])
+        self.db.execute("UPDATE ci_vm_transition_lease SET phase='draining' "
+                        "WHERE singleton")
+        self.assertFalse(Queue(self.db).ci_transition_authorize(
+            HOST, slot["epoch"], "example/project", [], 7200))
+
+    def test_a_repeated_host_note_is_not_taken_for_an_independent_cause(self):
+        # Le trigger distingue une note de l'hôte d'un écrivain N-1 par
+        # l'avance de return_requested_host_at. Une note répétée garde donc la
+        # seule cause de l'hôte et la conversion l'efface sans réveil.
+        self.auto_drain_to_released()
+        self.persist_automatic_intent()
+        self.api.host_lifecycle.note_return_request(
+            HOST, actor="runner-test", reason="CI queue still waiting",
+            automatic=True)
+        self.assertFalse(self.ci_lease()["return_requested_ci"])
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(self.control()["return_requested_ts"])
+        self.assertFalse(self.ci_lease_return_requested())
+
+    def test_a_ci_demand_present_before_0655_keeps_its_fence(self):
+        # Une demande CI antérieure à la migration ne nomme pas sa cause. La
+        # migration la garde dans return_requested_ci au lieu de la remettre à
+        # false avec le défaut de la nouvelle colonne.
+        self.auto_drain_to_released()
+        self.persist_automatic_intent()
+        self.db.execute("ALTER TABLE ci_vm_transition_lease "
+                        "DISABLE TRIGGER ci_vm_return_request_cause")
+        self.addCleanup(self._enable_return_cause_trigger)
+        self.db.execute(
+            "UPDATE ci_vm_transition_lease SET return_requested=true,"
+            "return_requested_ci=false,return_requested_host_at=NULL "
+            "WHERE singleton")
+        self.db.script(Path(
+            REPO, "src/ameesh/migrations/0655_ci_reservation_return_cause.sql"
+        ).read_text())
+        slot = self.ci_lease()
+        self.assertTrue(slot["return_requested"])
+        self.assertTrue(slot["return_requested_ci"])
+        code, out = self.run_cli(
+            ["drain", HOST, "--for", "3h", "--actor", "human:bureau"])
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(self.control()["return_requested_ts"])
+        slot = self.ci_lease()
+        self.assertTrue(slot["return_requested"])
+        self.assertTrue(slot["return_requested_ci"])
+        self.db.execute("UPDATE ci_vm_transition_lease SET phase='draining' "
+                        "WHERE singleton")
+        self.assertFalse(Queue(self.db).ci_transition_authorize(
+            HOST, slot["epoch"], "example/project", [], 7200))
+
+    def _enable_return_cause_trigger(self):
+        row = self.db.query(
+            "SELECT 1 FROM pg_trigger WHERE tgrelid='ci_vm_transition_lease'::regclass "
+            "AND tgname='ci_vm_return_request_cause'")
+        if row:
+            self.db.execute("ALTER TABLE ci_vm_transition_lease "
+                            "ENABLE TRIGGER ci_vm_return_request_cause")

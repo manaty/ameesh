@@ -115,7 +115,10 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
     transaction et sous le verrou de l'hôte : le passage suivant recalcule la
     cause sous les règles de la fenêtre manuelle. Une intention posée par un
     opérateur (`undrain`, `return_requested_automatic=false`) n'est pas
-    recalculable : elle reste.
+    recalculable : elle reste. Le drapeau du bail peut aussi porter une cause
+    CI indépendante, y compris écrite par un écrivain N-1 qui ne nomme pas
+    `return_requested_ci` : le trigger de 0655 la range dans cette colonne, et
+    seule la cause de l'hôte (`return_requested_host_at`) est effacée ici.
     """
     dropped = bool(old.get("return_requested_automatic"))
     rows = tx.query(
@@ -144,10 +147,12 @@ def _convert_automatic_drain(tx, old, *, actor, duration,
         # The CI lease carried the same automatic return: left set, the VM
         # adapter would resume the host during the operator's window. But the
         # flag also carries an independent CI reservation (0655): preserve
-        # that cause, only the host intent's mirror is dropped.
+        # that cause, only the host intent's mirror is dropped. A writer from
+        # the previous version names no cause; the schema trigger keeps its
+        # demand in return_requested_ci, so the AND below cannot lose it.
         tx.execute(
-            "UPDATE ci_vm_transition_lease SET "
-            "return_requested=return_requested AND return_requested_ci,"
+            "UPDATE ci_vm_transition_lease SET return_requested_host_at=NULL,"
+            "return_requested=return_requested_ci,"
             "updated_at=clock_timestamp() "
             "WHERE singleton AND host=%s AND return_requested", (old["host"],))
         tx.execute(
@@ -828,7 +833,12 @@ class HostLifecycle(interface.HostLifecycle):
                  release_epoch, release_epoch, attempt_stale_after,
                  attempt_stale_after))
             if rows:
+                # The host's own return, not an independent CI demand: the
+                # moving host timestamp keeps the 0655 trigger from filing it
+                # as a CI cause.
                 tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                           "return_requested_host_at=greatest(clock_timestamp(),"
+                           "return_requested_host_at+interval '1 microsecond'),"
                            "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             return rows[0] if rows else HostLifecycle(tx).get(host)
 
@@ -893,7 +903,11 @@ class HostLifecycle(interface.HostLifecycle):
                     (open_claims, row["host"], open_claims, row["host"],
                      row["host"], row["generation"]))
                 if updated:
+                    # The scheduled `--for` return belongs to the host, not to
+                    # an independent CI demand: name that cause explicitly.
                     tx.execute("UPDATE ci_vm_transition_lease SET return_requested=true,"
+                               "return_requested_host_at=greatest(clock_timestamp(),"
+                               "return_requested_host_at+interval '1 microsecond'),"
                                "updated_at=clock_timestamp() WHERE singleton AND host=%s", (row["host"],))
                 # #9718: the scheduled return is a cancellation of the drain
                 # too; name it like an explicit one, once per wave (the update
@@ -1281,9 +1295,14 @@ class HostLifecycle(interface.HostLifecycle):
                 return None
             # The native return and CI halt authorization must share the
             # durable slot row, in the same transaction as the native intent.
-            # The host gate also orders return with slot acquisition.
+            # The host gate also orders return with slot acquisition. The
+            # moving host timestamp names this cause for the migration 0655
+            # trigger: an N-1 writer that only sets the boolean is kept as an
+            # independent CI demand instead of being cleared with this mirror.
             tx.execute(
                 "UPDATE ci_vm_transition_lease SET return_requested=true,"
+                "return_requested_host_at=greatest(clock_timestamp(),"
+                "return_requested_host_at+interval '1 microsecond'),"
                 "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
             first = control.get("return_requested_ts") is None
             rows = tx.query(

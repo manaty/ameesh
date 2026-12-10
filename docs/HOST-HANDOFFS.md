@@ -361,7 +361,11 @@ manual window, so due work still wakes the host while a CI queue or a
 prevalidation waits for the announced return. An operator's own return
 (`undrain`) is not recomputable and survives the conversion, and an
 independent CI reservation recorded on the lease (`return_requested_ci`,
-migration 0655) keeps its halt fence when the host mirror is dropped.
+migration 0655) keeps its halt fence when the host mirror is dropped. A row
+written before that migration, or by a previous-version writer that only sets
+`return_requested`, is kept as an independent cause too: the 0655 trigger
+moves an unnamed demand to `return_requested_ci`, and only the host mirror
+(`return_requested_host_at`) is cleared by the conversion.
 
 The runner detects a known host as `lost` after its latest resource sample
 is older than the larger of 180 seconds and three resource intervals, and
