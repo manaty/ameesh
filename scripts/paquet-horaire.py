@@ -2825,7 +2825,8 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
 
 
 def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
-            tests: list[str], *, packet_frozen_at: float = 0) -> bool:
+            tests: list[str], *, packet_frozen_at: float = 0,
+            reason: str = "") -> bool:
     """#4028 : le lot retiré pour un test négatif porte sa propre trace et
     repasse en `build` : il attend le correctif de son assigné, et un nouveau
     gel le ramène en qa (puis au paquet). Sans cela il restait en qa, gelé avec
@@ -2835,7 +2836,11 @@ def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
     transition refusée (lot déjà sorti de qa) laisse la trace seule, en note.
     #7271 : seul un gel déclaré après celui du paquet prouve une reprise
     postérieure à sa composition. Une remise ou résolution peut avoir une
-    source différente du gel du lot sans que celui-ci ait changé."""
+    source différente du gel du lot sans que celui-ci ait changé. #10164 :
+    un retrait du pilote porte son motif (`--exclude-reason`) au lieu des
+    tests."""
+    cause = ("motif=%s" % reason if reason
+             else "tests=%s" % (",".join(tests) or "?"))
     if packet_frozen_at > 0:
         try:
             current_item = show(ctx, lot)
@@ -2844,19 +2849,18 @@ def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
             current_item = {}
         current = frozen_sha(current_item)
         if current and frozen_ts(current_item) > packet_frozen_at:
-            trace = ("%s%s porteur=#%d run=%s tests=%s : "
+            trace = ("%s%s porteur=#%d run=%s %s : "
                      "gel courant=%s conservé (postérieur au gel du paquet), "
                      "aucun regel demandé"
-                     % (MARK_EXCLUDED, name, carrier, run_id,
-                        ",".join(tests) or "?", current))
+                     % (MARK_EXCLUDED, name, carrier, run_id, cause, current))
             if ctx.dry_run:
                 ctx.say("[essai] #%d état conservé : %s" % (lot, trace))
             else:
                 ctx.note(lot, trace)
             return False
-    trace = "%s%s porteur=#%d run=%s tests=%s : correctif dû par l'assigné, " \
+    trace = "%s%s porteur=#%d run=%s %s : correctif dû par l'assigné, " \
             "regel pour revenir au paquet" % (MARK_EXCLUDED, name, carrier, run_id,
-                                              ",".join(tests) or "?")
+                                              cause)
     if ctx.dry_run:
         ctx.say("[essai] #%d → build : %s" % (lot, trace))
         return True
@@ -2871,6 +2875,9 @@ def exclude(ctx: Context, lot: int, carrier: int, name: str, run_id: str,
     except HoraireError as exc:
         ctx.say("trace d'exclusion de #%d non écrite : %s" % (lot, exc))
     return True
+
+
+exclude_lot = exclude
 
 
 def check_fresh(ctx: Context) -> None:
@@ -3338,6 +3345,13 @@ def _pilot_recompose_once(ctx: Context, carrier: int, exclude: list[int],
     name = str(item.get("branch") or "")[len(auto.PACKAGE_PREFIX):]
     ctx.say("#%d : recomposition du pilote sans %s" % (
         carrier, ", ".join("#%d" % lot for lot in exclude) or "aucun lot"))
+    # #10164 : le lot retiré par le pilote repasse en build comme celui de la
+    # ci-full rouge (#4028) ; paquet-auto n'écrit que le motif, le lot restait
+    # en validated.
+    for index, lot in enumerate(exclude):
+        exclude_lot(ctx, lot, carrier, name, PILOT_RUN, [],
+                    packet_frozen_at=frozen_ts(item),
+                    reason=reasons[index] if reasons else "")
     return attempt(ctx, carrier, name, Attempt(RECOMPOSITION, 1, sha, run_id=PILOT_RUN,
                                                exclude=list(exclude),
                                                only=carrier_group(item),

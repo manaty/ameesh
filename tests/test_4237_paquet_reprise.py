@@ -771,6 +771,39 @@ class PilotRecomposeTest(HoraireBase):
         # la composition gelée moins les exclus.
         self.assertEqual(cmd[cmd.index("--keep-composition") + 1], HEAD)
 
+    def test_lot_retire_par_le_pilote_repasse_en_build(self):
+        # #10164 : #10116 restait validated après son retrait par le pilote ;
+        # le retrait renvoie en build avec sa trace, comme la ci-full rouge.
+        self.frozen(ph.MARK_CI + HEAD)
+        self.shell.items[3801] = {"id": 3801, "state": "validated",
+                                  "assignee": "mty-amh-impl-02"}
+        ph.pilot_recompose(self.ctx, 4000, [3801], ["test_5947 rouge"])
+        move = self.shell.ran("work", "move", "3801", "build")
+        self.assertEqual(len(move), 1)
+        self.assertIn("--package-exclusion", move[0])
+        trace = move[0][move[0].index("--note") + 1]
+        self.assertTrue(trace.startswith(ph.MARK_EXCLUDED + "h-20261027-04 porteur=#4000 "
+                                         "run=pilote motif=test_5947 rouge : "), trace)
+        # le retrait précède la recomposition
+        moved = self.shell.calls.index(move[0])
+        auto = [i for i, c in enumerate(self.shell.calls)
+                if "paquet-auto.py" in " ".join(c)]
+        self.assertLess(moved, auto[0])
+
+    def test_retrait_du_pilote_sans_motif_et_attente_sans_geste(self):
+        self.frozen(ph.MARK_CI + HEAD)
+        ph.pilot_recompose(self.ctx, 4000, [3801], [])
+        move = self.shell.ran("work", "move", "3801", "build")
+        trace = move[0][move[0].index("--note") + 1]
+        self.assertIn("run=pilote tests=? : ", trace)
+        # tentative vivante : refus avant tout retrait
+        self.shell.calls.clear()
+        self.frozen(ph.MARK_ATTEMPT + "recomposition n=1 base=%s par=agents-2:7 run=77 "
+                    "sans=3801 epoque=289" % HEAD)
+        with self.assertRaisesRegex(ph.InputError, "en cours"):
+            ph.pilot_recompose(self.ctx, 4000, [3807], [])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+
     def test_recomposition_du_pilote_perdue_reprise_avec_ses_motifs(self):
         item = self.frozen(
             ph.MARK_CI + HEAD,
