@@ -103,28 +103,53 @@ class ProseDecisionTest(unittest.TestCase):
     """B de mty-amh-impl-11 (gel 4d048d74) : témoin fidèle de la décision
     d'origine #249585, signée mais rédigée en prose, sans déclaration."""
 
-    PROSE = ("Réinscription du serveur de pages manaty-its (lot #10135, PR "
-             "manaty/nexlink#5049, tête gelée 8406757489a4). C'est le dernier "
-             "bloquant de ton admission manaty-its. Le canon exige, pour du SQL, "
-             "deux avis de deux familles autres que celle de l'auteur (claude) : "
-             "deepseek (mty-nxl-rel-01, désigné) et codex. Codex est en pause "
-             "budget jusqu'au 10/12 07:28Z. Sans exception, l'admission attend "
-             "demain matin.")
+    #: texte exact de `ameesh decide show 249585` (question et options)
+    PROSE = "Réinscription du serveur de pages manaty-its (lot #10135, PR manaty/nexlink#5049, tête gelée 8406757489a4). C'est le dernier bloquant de ton admission manaty-its : le serveur f142146b a perdu ses clés d'origine à la recréation de son volume le 07/12, et le hub refuse ses clés actuelles.\nLe correctif est une migration SQL additive (827). page_host_server_register reprend un membre serveur RÉVOQUÉ, en pending, avec ses clés actuelles. Des clés changées sans révocation restent refusées, comme un serveur retiré. L'activation ne passe que par une enveloppe admin. Rollback 827_restore.sql, tests SQL 62 verts selon l'auteur (claude2).\nLe canon exige, pour du SQL, deux avis de deux familles autres que celle de l'auteur (claude) : deepseek (mty-nxl-rel-01, désigné) et codex. Codex est en pause budget jusqu'au 10/12 07:28Z. Sans exception, l'admission attend demain matin.\na) Exception pour ce seul lot : avis deepseek + CI SQL complète du paquet avant fusion, avis codex dû après fusion (correctif prioritaire s'il est bloquant), sur le modèle du repli #213032 a. Puis release, prod (sous ton go) et geste bureau #10134.\nb) Attendre l'avis codex (reprise le 10/12 07:28Z), sans exception."
+    OPTIONS_249585 = [
+        {"key": "a",
+         "label": "exception : avis deepseek + CI SQL avant fusion, avis codex après fusion"},
+        {"key": "b", "label": "attendre l'avis codex demain"}]
+    #: tête gelée réelle de #10135 (gel #52617)
+    HEAD_10135 = "8406757489a48d0e4e0657438cf29f24b3cf21dd"
 
-    def test_a_signed_prose_decision_lowers_nothing(self):
-        self.assertIsNone(review_exception.parse(self.PROSE, OPTIONS))
+    def patched(self):
         view = {"id": 249585, "lot": 10135, "state": "answered",
                 "needs_signature": True, "question": self.PROSE,
-                "options": OPTIONS, "answer": {"option": "a"}}
+                "options": self.OPTIONS_249585, "answer": {"option": "a"}}
         fake = types.SimpleNamespace(decisions=types.SimpleNamespace(
             for_work_item=lambda lot: [{"id": 249585}]))
-        with mock.patch.object(review_exception.storage, "of", return_value=fake), \
-                mock.patch.object(decisions, "view_of", return_value=view), \
-                mock.patch.object(decisions, "verify_proof", return_value=(True, "")) as proof, \
-                mock.patch.object(decisions, "require_current"):
+        return (mock.patch.object(review_exception.storage, "of", return_value=fake),
+                mock.patch.object(decisions, "view_of", return_value=view),
+                mock.patch.object(decisions, "verify_proof", return_value=(True, "")),
+                mock.patch.object(decisions, "require_current"))
+
+    def test_a_signed_prose_decision_lowers_nothing(self):
+        self.assertIsNone(review_exception.parse(self.PROSE, self.OPTIONS_249585))
+        a, b, c, d = self.patched()
+        with a, b, c as proof, d:
             self.assertIsNone(review_exception.of_lot(
-                object(), 10135, "8406757489a4" + "0" * 28, now=T))
+                object(), 10135, self.HEAD_10135, now=T))
         proof.assert_not_called()   # sans déclaration, la preuve n'est même pas lue
+
+    def test_the_gate_keeps_two_reviews_on_the_real_head(self):
+        a, b, c, d = self.patched()
+        marks = [{"id": 1, "kind": "frozen", "sha": self.HEAD_10135, "actor": "author",
+                  "at_ts": T - 4 * H},
+                 {"id": 2, "kind": "verdict", "sha": self.HEAD_10135,
+                  "actor": "r2", "verdict": "ok", "at_ts": T - H}]
+        with a, b, c, d, mock.patch.object(merge_queue, "_exact_verdict_receipt",
+                                           return_value={}):
+            out = merge_queue.review_gate(
+                types.SimpleNamespace(), marks, self.HEAD_10135,
+                klass=GateExceptionTest.KLASS,
+                item={"id": 10135, "app": "nexlink", "assignee": "author",
+                      "state": "qa"},
+                families=FAMILIES,
+                family_of=lambda name: {"author": "claude", "r2": "deepseek"}.get(name, ""),
+                record=False, packet=True, now=T)
+        self.assertFalse(out["ok"], out["why"])
+        self.assertEqual(out["required"], 2)
+        self.assertNotIn("exception", out)
 
 
 class GateExceptionTest(unittest.TestCase):
